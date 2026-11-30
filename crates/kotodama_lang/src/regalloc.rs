@@ -677,34 +677,6 @@ fn fused_relational_operands(block: &BasicBlock) -> Option<(Temp, Temp)> {
         None
     }
 }
-fn push_split_clusters(
-    candidates: &mut Vec<SplitCandidate>,
-    temp: Temp,
-    positions: &[usize],
-    clobbers: &ArgumentRegisterClobbers,
-) {
-    let mut cluster_start = 0usize;
-    while cluster_start < positions.len() {
-        let mut cluster_end = cluster_start + 1;
-        while cluster_end < positions.len()
-            && positions[cluster_end].saturating_sub(positions[cluster_end - 1])
-                <= MAX_SPLIT_USE_GAP
-            && !clobbers.crosses(positions[cluster_start], positions[cluster_end])
-        {
-            cluster_end += 1;
-        }
-        let cluster = &positions[cluster_start..cluster_end];
-        if cluster.len() >= 2 {
-            candidates.push(SplitCandidate {
-                temp,
-                start: cluster[0],
-                end: cluster[cluster.len() - 1],
-                use_count: cluster.len(),
-            });
-        }
-        cluster_start = cluster_end;
-    }
-}
 fn collect_split_candidates(
     func: &Function,
     home: &Allocation,
@@ -748,50 +720,56 @@ fn collect_split_candidates(
         }
     }
     for block in &func.blocks {
-        // A generation boundary after every definition prevents a read-only
-        // segment from observing a stale register value after its stack home
-        // has been updated. Generations reset at block boundaries so every
-        // control-flow path reloads independently.
-        let mut generation = HashMap::<Temp, usize>::new();
-        let mut uses = HashMap::<(Temp, usize), Vec<usize>>::new();
+        let mut open = HashMap::<Temp, SplitCandidate>::new();
         let fused = fused_relational_operands(block);
-        for (instruction_index, instruction) in block.instrs.iter().enumerate() {
-            let is_fused_compare = fused.is_some() && instruction_index + 1 == block.instrs.len();
-            if !is_fused_compare {
-                split_candidate_uses(instruction, |temp| {
-                    if home.stack.contains_key(&temp) && !rematerializable.contains(&temp) {
-                        let epoch = generation.get(&temp).copied().unwrap_or(0);
-                        uses.entry((temp, epoch)).or_default().push(position);
+        // The terminator occupies the next position after the last instruction.
+        for index in 0..=block.instrs.len() {
+            let mut record_use = |temp| {
+                if !home.stack.contains_key(&temp) || rematerializable.contains(&temp) {
+                    return;
+                }
+                let cluster = open.entry(temp).or_insert(SplitCandidate {
+                    temp,
+                    start: position,
+                    end: position,
+                    use_count: 0,
+                });
+                if position != cluster.end
+                    && (position - cluster.end > MAX_SPLIT_USE_GAP
+                        || clobbers.crosses(cluster.start, position))
+                {
+                    if cluster.use_count >= 2 {
+                        candidates.push(*cluster);
+                    }
+                    cluster.start = position;
+                    cluster.use_count = 0;
+                }
+                cluster.end = position;
+                cluster.use_count += 1;
+            };
+            if let Some(instruction) = block.instrs.get(index) {
+                if fused.is_none() || index + 1 != block.instrs.len() {
+                    split_candidate_uses(instruction, &mut record_use);
+                }
+                // A read in this instruction still uses the old stack value.
+                visit_instr_defs(instruction, |temp| {
+                    if let Some(cluster) = open.remove(&temp)
+                        && cluster.use_count >= 2
+                    {
+                        candidates.push(cluster);
                     }
                 });
+            } else if let Some((left, right)) = fused {
+                record_use(left);
+                record_use(right);
+            } else {
+                split_candidate_terminator_uses(&block.terminator, record_use);
             }
-            visit_instr_defs(instruction, |temp| {
-                let epoch = generation.entry(temp).or_default();
-                *epoch = epoch.saturating_add(1);
-            });
             position = position.saturating_add(1);
         }
-        if let Some((left, right)) = fused {
-            for temp in [left, right] {
-                if home.stack.contains_key(&temp) && !rematerializable.contains(&temp) {
-                    let epoch = generation.get(&temp).copied().unwrap_or(0);
-                    uses.entry((temp, epoch)).or_default().push(position);
-                }
-            }
-        } else {
-            split_candidate_terminator_uses(&block.terminator, |temp| {
-                if home.stack.contains_key(&temp) && !rematerializable.contains(&temp) {
-                    let epoch = generation.get(&temp).copied().unwrap_or(0);
-                    uses.entry((temp, epoch)).or_default().push(position);
-                }
-            });
-        }
-        position = position.saturating_add(1);
-        let mut block_uses = uses.into_iter().collect::<Vec<_>>();
-        block_uses.sort_unstable_by_key(|((temp, epoch), _)| (temp.0, *epoch));
-        for ((temp, _), positions) in block_uses {
-            push_split_clusters(&mut candidates, temp, &positions, clobbers);
-        }
+        // Each control-flow path starts from its own stack home. Priority order
+        // is established after every block has contributed its complete ranges.
+        candidates.extend(open.into_values().filter(|cluster| cluster.use_count >= 2));
     }
     candidates
 }
@@ -802,6 +780,10 @@ fn build_split_segments(
     clobbers: &ArgumentRegisterClobbers,
 ) -> Vec<SplitSegment> {
     if home.stack.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates = collect_split_candidates(func, home, clobbers);
+    if candidates.is_empty() {
         return Vec::new();
     }
     let home_registers = home.regs.values().copied().collect::<BTreeSet<_>>();
@@ -823,7 +805,6 @@ fn build_split_segments(
                 .push((interval.start, interval.end));
         }
     }
-    let mut candidates = collect_split_candidates(func, home, clobbers);
     candidates.sort_unstable_by(|left, right| {
         right
             .use_count
@@ -2860,6 +2841,85 @@ mod tests {
                 },
             ],
             "a definition must terminate the prior read-only split segment"
+        );
+    }
+    #[test]
+    fn split_clusters_preserve_gap_clobber_definition_and_fused_branch_boundaries() {
+        use crate::ast::BinaryOp;
+
+        let [value, scratch, single_use, condition] = [0, 1, 2, 3].map(Temp);
+        let binary = |dest, op, left, right| Instr::Binary {
+            dest,
+            op,
+            left,
+            right,
+        };
+        let mut instrs: Vec<_> = (0..28)
+            .map(|value| Instr::Const {
+                dest: scratch,
+                value,
+            })
+            .collect();
+        instrs[0] = binary(scratch, BinaryOp::Add, value, value);
+        instrs[8] = binary(scratch, BinaryOp::Add, value, single_use);
+        instrs[17] = binary(scratch, BinaryOp::Add, value, scratch);
+        instrs[25] = Instr::Call {
+            callee: "clobber".into(),
+            args: vec![value],
+            dest: None,
+        };
+        // Both reads use the old value. The new definition ends their cluster.
+        instrs[26] = binary(value, BinaryOp::Add, value, value);
+        instrs[27] = binary(condition, BinaryOp::Lt, value, value);
+        let function = Function {
+            name: "cluster_boundaries".into(),
+            params: vec![],
+            entry: Label(0),
+            location: crate::ast::SourceLocation { line: 1, column: 1 },
+            blocks: vec![
+                BasicBlock {
+                    label: Label(0),
+                    instrs,
+                    terminator: Terminator::Branch {
+                        cond: condition,
+                        then_bb: Label(1),
+                        else_bb: Label(2),
+                    },
+                },
+                BasicBlock {
+                    label: Label(1),
+                    instrs: vec![],
+                    terminator: Terminator::Return(Some(value)),
+                },
+                BasicBlock {
+                    label: Label(2),
+                    instrs: vec![],
+                    terminator: Terminator::Return(None),
+                },
+            ],
+        };
+        let home = Allocation {
+            regs: HashMap::new(),
+            stack: HashMap::from([(value, 0), (single_use, 8)]),
+            frame_size: 16,
+        };
+        let (_, clobbers) = collect_allocation_inputs(&function);
+        assert_eq!(clobbers.positions, [25]);
+        let mut spans: Vec<_> = collect_split_candidates(&function, &home, &clobbers)
+            .into_iter()
+            .map(|c| (c.temp, c.start, c.end, c.use_count))
+            .collect();
+        spans.sort_unstable_by_key(|&(temp, start, _, _)| (temp.0, start));
+        assert_eq!(
+            spans,
+            [
+                (value, 0, 8, 3),
+                (value, 17, 25, 2),
+                (value, 26, 26, 2),
+                // The fused comparison reads its operands at the branch (28).
+                // The successor's lone return use (29) forms a separate cluster.
+                (value, 28, 28, 2),
+            ]
         );
     }
     #[test]
