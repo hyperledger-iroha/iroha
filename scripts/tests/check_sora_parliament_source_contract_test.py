@@ -2166,6 +2166,8 @@ def test_construction_guard_requires_each_exact_paired_cfg(
      'get_or_insert_with(|| da_hydration::DaRewindReleases::new(foreign))'),
     (CONSTRUCTION_HYDRATION_PATH, '.try_read()\n            .is_some_and(|ready|',
      '.read()\n            .is_some_and(|ready|'),
+    (CONSTRUCTION_HYDRATION_PATH, 'bundle.intents().to_vec()',
+     'bundle.intents().iter().rev().cloned().collect()'),
     (CONSTRUCTION_HYDRATION_PATH, 'matches!(ready.as_ref(), Some(Ok(())))',
      'ready.as_ref().is_some()'),
     (CONSTRUCTION_HYDRATION_PATH, 'indexes: LaneLifecycleReleases::new(state),', 'indexes: LaneLifecycleReleases::new(foreign),'),

@@ -1,33 +1,69 @@
 #!/usr/bin/env python3
 """Retain scoped arena qualification diagnostics from the repository root.
 
-Requires Python3.11/pytest, Rust1.93.1, and the separately built/pinned oracle.
-No environment variables, builds or production writes. Output replaces only
-this directory's current validation reports/logs. A timeout leaves a child
-running and records its PID; this runner never signals another process.
+Requires Python 3.11+ with pytest, the repository Rust toolchain with rust-docs
+and rustfmt, and a separately built arena_trace_replay executable. Output replaces
+this directory's current validation reports/logs. On timeout the runner records
+the child's PID and leaves it running.
 """
-from pathlib import Path
+import argparse
 import datetime
 import hashlib
 import json
+import os
+from pathlib import Path
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[3]
 OUT = Path(__file__).resolve().parent
-COMMANDS = [
-    ("source-model", ["python3.11", "scripts/check_parliament_ballot_arena_sufficiency.py", "--rustdoc-root", "/Users/mtakemiya/.rustup/toolchains/1.93.1-aarch64-apple-darwin/share/doc/rust/html/src", "--output", str(OUT / "source-model.json"), "--require-qualified"], 2),
-    ("native-oracle", ["python3.11", "scripts/check_parliament_ballot_arena_oracle.py", "--oracle", "/tmp/parliament-arena-trace-replay", "--output", str(OUT / "native-oracle.json")], 0),
-    ("python-tests", ["python3.11", "-m", "pytest", "-q", "scripts/tests/parliament_ballot_arena_model_test.py", "scripts/tests/parliament_ballot_arena_backend_test.py", "scripts/tests/parliament_ballot_arena_frontend_test.py", "scripts/tests/parliament_ballot_arena_sufficiency_test.py", "scripts/tests/parliament_ballot_arena_oracle_test.py", "scripts/tests/parliament_ballot_stack_audit_test.py"], 0),
-    ("rustfmt", ["rustfmt", "--edition", "2024", "--check", "crates/iroha_parliament_ballot_proof/examples/arena_trace_replay.rs"], 0),
-    ("codec", ["bash", "scripts/check_no_legacy_codec.sh"], 0),
-    ("core-source-contract", ["python3.11", "scripts/formal/check_sora_parliament_source_contract.py"], None),
-]
-if __name__ == "__main__":
+
+
+def validation_commands(oracle: Path) -> list[tuple[str, list[str], int | None]]:
+    """Discover the repository toolchain's source docs and assemble the checks."""
+    sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], cwd=ROOT, text=True).strip()
+    rustdoc_root = Path(sysroot) / "share/doc/rust/html/src"
+    if not rustdoc_root.is_dir():
+        raise FileNotFoundError(
+            f"Rust source documentation is missing at {rustdoc_root}. "
+            "Run `rustup component add rust-docs` from the repository root."
+        )
+    return [
+        ("source-model", [sys.executable, "scripts/check_parliament_ballot_arena_sufficiency.py",
+                          "--rustdoc-root", str(rustdoc_root), "--output", str(OUT / "source-model.json"),
+                          "--require-qualified"], 2),
+        ("native-oracle", [sys.executable, "scripts/check_parliament_ballot_arena_oracle.py",
+                           "--oracle", str(oracle), "--output", str(OUT / "native-oracle.json")], 0),
+        ("python-tests", [sys.executable, "-m", "pytest", "-q",
+                          "scripts/tests/parliament_ballot_arena_model_test.py",
+                          "scripts/tests/parliament_ballot_arena_backend_test.py",
+                          "scripts/tests/parliament_ballot_arena_frontend_test.py",
+                          "scripts/tests/parliament_ballot_arena_sufficiency_test.py",
+                          "scripts/tests/parliament_ballot_arena_oracle_test.py",
+                          "scripts/tests/parliament_ballot_stack_audit_test.py"], 0),
+        ("rustfmt", ["rustfmt", "--edition", "2024", "--check",
+                     "crates/iroha_parliament_ballot_proof/examples/arena_trace_replay.rs"], 0),
+        ("codec", ["bash", "scripts/check_no_legacy_codec.sh"], 0),
+        ("core-source-contract", [sys.executable, "scripts/formal/check_sora_parliament_source_contract.py"], None),
+    ]
+
+
+def main() -> None:
+    """Run the scoped checks and record their commands, outputs and source hashes."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--oracle", required=True, type=Path, help="path to a built arena_trace_replay executable")
+    oracle = parser.parse_args().oracle.resolve()
+    if not oracle.is_file() or not os.access(oracle, os.X_OK):
+        parser.error(f"--oracle must name an executable file: {oracle}")
+    try:
+        commands = validation_commands(oracle)
+    except (OSError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
     scope = sorted({p for glob in ("scripts/*parliament_ballot_arena*.py", "scripts/tests/*parliament_ballot_arena*_test.py", "scripts/*parliament_ballot_stack*.py", "scripts/tests/*parliament_ballot_stack*_test.py") for p in ROOT.glob(glob)} | {ROOT / "crates/iroha_parliament_ballot_proof/examples/arena_trace_replay.rs", Path(__file__)})
     hashes = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in scope}
     rows = []
-    for label, command, expected in COMMANDS:
+    for label, command, expected in commands:
         start = time.monotonic()
         log = OUT / (label + ".txt")
         utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -47,3 +83,7 @@ if __name__ == "__main__":
         print(json.dumps(row), flush=True)
         if code is None or changed or (expected is not None and code != expected):
             raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1638,8 +1638,8 @@ def require_block_start_construction(state: str) -> None:
         (runtime_path, "e41e1b591e85ae5c2388051a9dc97fbdfc4e953de9352427db6172c7b8525d85"),
         (policy_path, "cb1254ebf9560191d283805b3bd89f3f7369cd4216b56f9596648b69e6ffc00a"),
         (acquisition_path, "6a64d3d0231415fc30520a2a1d4466964e5ffd0f7470aff7f375fabc1649223c"),
-        # Optional proposal selection reads the existing hydration result with try_read().
-        (hydration_path, "9c22d1de740ba0c367d60a7a74673def99e1d03408698fda6a82b15f787e035d"),
+        # Proposal readiness uses try_read(); hydration clones the original bundle slice in wire order.
+        (hydration_path, "481bedf128822f19d4e790b4a912da95e4cbea1b116cfc3f0e0af593dbe52783"),
     ):
         if rust_token_digest(sources[location]) != expected:
             raise RuntimeError(f"{location}: start construction changed its defining module tokens")
