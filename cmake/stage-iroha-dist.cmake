@@ -102,16 +102,18 @@ endif()
 set(archive "${DIST_DIR}/${STAGE_NAME}${ARCHIVE_EXT}")
 file(REMOVE "${archive}")
 if(WIN32)
-    # cmake -E tar silently falls back to uncompressed tar even for a
-    # .zip name on some platforms; use PowerShell which always emits a
-    # real zip archive.
+    # cmake -E tar cannot write zip at all (silently emits tar for a
+    # .zip name). Compress-Archive emits backslash entry separators,
+    # which breaks unzip on Linux/macOS — use a small PowerShell script
+    # that writes spec-compliant forward-slash entries instead.
     execute_process(
-        COMMAND powershell -NoProfile -NonInteractive -Command
-            "Compress-Archive -Path '${STAGE}' -DestinationPath '${archive}' -Force"
+        COMMAND powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass
+            -File "${CMAKE_CURRENT_LIST_DIR}/make-dist-zip.ps1"
+            -StageDir "${STAGE}" -Archive "${archive}"
         RESULT_VARIABLE rc
     )
     if(NOT rc EQUAL 0)
-        message(FATAL_ERROR "Compress-Archive failed (rc=${rc})")
+        message(FATAL_ERROR "make-dist-zip.ps1 failed (rc=${rc})")
     endif()
 else()
     # cmake -E tar: 'z' enables gzip compression (for .tar.gz); zip is
