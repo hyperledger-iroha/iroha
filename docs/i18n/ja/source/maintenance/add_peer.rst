@@ -74,7 +74,7 @@ Peer <../develop/api/permissions.html#can-remove-peer>`__
     def add_peer():
         peer1 = primitive_pb2.Peer()
         peer1.address = '192.168.1.1:50541'
-        peer1.peer_key = '716fe505f69f18511a1b083915aa9ff73ef36e6688199f3959750db38b8f4bfc'
+        peer1.peer_key = '01d2be0d1a22e6c53e0b2e9932bbbcdb64ca3b8f077e3b6bef70e6fdc482807e'
         tx = iroha.transaction([
             iroha.command('AddPeer', peer=peer1)
         ], creator_account=ADMIN_ACCOUNT_ID, quorum=1)

@@ -10,7 +10,7 @@ import common.writer
 
 
 HOSTNAME = os.environ['HOSTNAME']
-ADMIN_PRIVATE_KEY = 'f101537e319568c765b2cc89698325604991dca57b9716b58016b253506cab70'
+ADMIN_PRIVATE_KEY = 'b9a3c2fc876a523854b6e2d810e95577ad6879daed7e13a9e77139bfb9ccad0e'
 
 class IrohaClient(IrohaGrpc):
     """

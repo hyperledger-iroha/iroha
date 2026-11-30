@@ -68,7 +68,7 @@ Sayfalama durumunda isteğe ne eklenir
     :widths: 15, 30, 20, 15
 
     "Sayfa boyutu", "sorgu tarafından döndürülecek sayfanın boyutu; yanıt sayfa boyutundan daha az işlem içeriyorsa, yanıttaki sonraki işlem özeti boş olur", "page_size > 0", "5"
-    "İlk işlem özeti", "sayfadaki ilk işlemin özeti. Bu alan ayarlanmamışsa — ilk işlemler döndürülür", "onaltılık formatta özet", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+    "İlk işlem özeti", "sayfadaki ilk işlemin özeti. Bu alan ayarlanmamışsa — ilk işlemler döndürülür", "onaltılık formatta özet", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
     "ordering", "sonuçların nasıl sıralanması gerektiği (sayfalama uygulanmadan önce)", "aşağıdaki alanlara bakın", "aşağıdaki alanlara bakın"
     "ordering.sequence", "SQL ORDER BY'daki gibi sıralama tanımı", "alanlar ve yönler dizisi", "[{kCreatedTime, kAscending}, {kPosition, kDescending}]"
     "İlk işlem zamanı", "sorgu sonucundaki ilk işlemin zamanı. Bu alan ayarlanmamışsa — ilk işlemden başlayarak işlemler döndürülür", "Google Protocol Buffer Timestamp tipi", "0001-01-01T00:00:00Z <= first tx time <= 9999-12-31T23:59:59.999999999Z"
@@ -465,7 +465,7 @@ ve sonraki sayfayı sorgulamak için gereken bilgiyi (varsa) içerir.
         "Transactions", "bekleyen işlemlerin dizisi", "Bekleyen işlemler", "{tx1, tx2…}"
         "All transactions size", "saklanan işlemlerin sayısı", "all_transactions_size >= 0", "0"
         "Next batch info", "sonraki sayfaya referans — yanıt içinde bu ileti ayarlanmamış olabilir", "", ""
-        "İlk işlem özeti", "sonraki gruptaki ilk işlemin özeti",  "onaltılık formatta özet", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+        "İlk işlem özeti", "sonraki gruptaki ilk işlemin özeti",  "onaltılık formatta özet", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
         "Batch size", "sonraki grubu getirmek için gereken minimum sayfa boyutu", "batch_size > 0", "3"
 
 Bekleyen İşlemleri Al (kullanımdan kaldırılmış)
@@ -582,7 +582,7 @@ Yanıt Yapısı
 
     "Transactions", "verilen hesap için işlemlerin dizisi", "İşlenmiş işlemler", "{tx1, tx2…}"
     "All transactions size", "verilen hesap tarafından oluşturulan toplam işlem sayısı", "", "100"
-    "Next transaction hash", "sayfadaki son işlemden sonraki işleme işaret eden özet. Sayfa, verilen hesap için son işlemi içeriyorsa boştur", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+    "Next transaction hash", "sayfadaki son işlemden sonraki işleme işaret eden özet. Sayfa, verilen hesap için son işlemi içeriyorsa boştur", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
 
 Hesap Varlık İşlemlerini Al
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -637,7 +637,7 @@ Yanıt Yapısı
 
     "Transactions", "verilen hesap ve varlık için işlemlerin dizisi", "İşlenmiş işlemler", "{tx1, tx2…}"
     "All transactions size", "verilen hesap ve varlık için toplam işlem sayısı", "", "100"
-    "Next transaction hash", "sayfadaki son işlemden sonraki işleme işaret eden özet. Sayfa, verilen hesap ve varlık için son işlemi içeriyorsa boştur", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+    "Next transaction hash", "sayfadaki son işlemden sonraki işleme işaret eden özet. Sayfa, verilen hesap ve varlık için son işlemi içeriyorsa boştur", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
 
 Olası Durumlu Doğrulama Hataları
 ---------------------------------

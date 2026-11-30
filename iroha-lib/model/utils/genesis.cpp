@@ -29,6 +29,9 @@ RolePermissionSet adminPermissions() {
     RolePermissionSet perms{};
     for (auto p : {Role::kCreateDomain,
                    Role::kCreateAccount,
+                   Role::kCreateRole,
+                   Role::kAppendRole,
+                   Role::kDetachRole,
                    Role::kAddPeer,
                    Role::kSetQuorum,
                    Role::kAddSignatory,

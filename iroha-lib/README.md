@@ -83,7 +83,7 @@ All ported examples read connection settings from environment variables, with de
 | `IROHA_HOST_ADDR` | `127.0.0.1` | Iroha node address |
 | `IROHA_PORT` | `50051` | Torii (gRPC) port |
 | `ADMIN_ACCOUNT_ID` | `admin@test` | Account used to sign transactions/queries |
-| `ADMIN_PRIVATE_KEY` | `f101537e…cab70` | Admin private key as hex (no key file needed) |
+| `ADMIN_PRIVATE_KEY` | `b9a3c2fc…ad0e` | Admin private key as hex (no key file needed) |
 | `IROHA_TLS_ROOT_CERT` | *(empty)* | Path to a PEM root certificate — when set, examples connect over TLS (see `examples/TlsExample.cpp`) |
 
 Private keys are accepted directly as hex strings via `Utils::generateKeypairFromPrivateKey`, so no key files are required.

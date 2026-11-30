@@ -844,6 +844,33 @@ TEST_F(RocksDBTest, Quorum) {
   }
 }
 
+TEST_F(RocksDBTest, PutMustNotExist) {
+  RocksDbCommon common(tx_context_);
+
+  // First conditional insert succeeds.
+  common.encode(42);
+  auto first =
+      forQuorum<kDbOperation::kPut, kDbEntry::kMustNotExist>(common, "acc", "dom");
+  ASSERT_FALSE(iroha::expected::hasError(first));
+
+  // Inserting the same key again must fail — the probe sees the
+  // uncommitted write of this transaction.
+  common.encode(43);
+  auto second =
+      forQuorum<kDbOperation::kPut, kDbEntry::kMustNotExist>(common, "acc", "dom");
+  ASSERT_TRUE(iroha::expected::hasError(second));
+
+  // Unconditional put still overwrites.
+  common.encode(44);
+  auto overwrite = forQuorum<kDbOperation::kPut>(common, "acc", "dom");
+  ASSERT_FALSE(iroha::expected::hasError(overwrite));
+
+  auto q = forQuorum<kDbOperation::kGet, kDbEntry::kMustExist>(
+      common, "acc", "dom");
+  ASSERT_FALSE(iroha::expected::hasError(q));
+  ASSERT_EQ(q.assumeValue(), 44);
+}
+
 TEST_F(RocksDBTest, SortingOrder) {
   RocksDbCommon common(tx_context_);
   common.filterDelete(1ull, RocksDBPort::ColumnFamilyType::kWsv, "");

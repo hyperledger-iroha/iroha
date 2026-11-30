@@ -69,7 +69,7 @@ Co jest dodawane do struktury żądania w przypadku paginacji
     :widths: 15, 30, 20, 15
 
     "Rozmiar strony", "rozmiar strony, która ma zostać zwrócona przez zapytanie; jeśli odpowiedź zawiera mniej transakcji niż rozmiar strony, w odpowiedzi hash kolejnej transakcji będzie pusty", "page_size > 0", "5"
-    "Hash pierwszej transakcji", "hash pierwszej transakcji na stronie. Jeśli to pole nie jest ustawione — zwracane są pierwsze transakcje", "hash w formacie hex", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+    "Hash pierwszej transakcji", "hash pierwszej transakcji na stronie. Jeśli to pole nie jest ustawione — zwracane są pierwsze transakcje", "hash w formacie hex", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
     "ordering", "w jaki sposób wyniki powinny być uporządkowane (przed zastosowaniem paginacji)", "zobacz pola poniżej", "zobacz pola poniżej"
     "ordering.sequence", "specyfikacja porządkowania, jak w SQL ORDER BY", "sekwencja pól i kierunków", "[{kCreatedTime, kAscending}, {kPosition, kDescending}]"
     "Czas pierwszej transakcji", "czas pierwszej transakcji w wyniku zapytania. Jeśli to pole nie jest ustawione — zwracane są transakcje zaczynające się od pierwszej", "typ Google Protocol Buffer Timestamp", "0001-01-01T00:00:00Z <= first tx time <= 9999-12-31T23:59:59.999999999Z"
@@ -467,7 +467,7 @@ oraz informacje wymagane do odpytania kolejnej strony (jeśli istnieje).
         "Transactions", "tablica oczekujących transakcji", "Oczekujące transakcje", "{tx1, tx2…}"
         "All transactions size", "liczba zapisanych transakcji", "all_transactions_size >= 0", "0"
         "Next batch info", "Odwołanie do następnej strony — ta wiadomość może nie być ustawiona w odpowiedzi", "", ""
-        "First tx hash", "hash pierwszej transakcji w następnej partii",  "hash w formacie hex", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+        "First tx hash", "hash pierwszej transakcji w następnej partii",  "hash w formacie hex", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
         "Batch size", "Minimalny rozmiar strony wymagany do pobrania następnej partii", "batch_size > 0", "3"
 
 Pobierz oczekujące transakcje (przestarzałe)
@@ -584,7 +584,7 @@ Struktura odpowiedzi
 
     "Transactions", "tablica transakcji dla danego konta", "Zatwierdzone transakcje", "{tx1, tx2…}"
     "All transactions size", "całkowita liczba transakcji utworzonych przez dane konto", "", "100"
-    "Next transaction hash", "hash wskazujący na następną transakcję po ostatniej transakcji na stronie. Pusty, jeśli strona zawiera ostatnią transakcję dla danego konta", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+    "Next transaction hash", "hash wskazujący na następną transakcję po ostatniej transakcji na stronie. Pusty, jeśli strona zawiera ostatnią transakcję dla danego konta", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
 
 Pobierz transakcje aktywów konta
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -639,7 +639,7 @@ Struktura odpowiedzi
 
     "Transactions", "tablica transakcji dla danego konta i aktywa", "Zatwierdzone transakcje", "{tx1, tx2…}"
     "All transactions size", "całkowita liczba transakcji dla danego konta i aktywa", "", "100"
-    "Next transaction hash", "hash wskazujący na następną transakcję po ostatniej transakcji na stronie. Pusty, jeśli strona zawiera ostatnią transakcję dla danego konta i aktywa", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+    "Next transaction hash", "hash wskazujący na następną transakcję po ostatniej transakcji na stronie. Pusty, jeśli strona zawiera ostatnią transakcję dla danego konta i aktywa", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
 
 Możliwe błędy walidacji stanowych
 ---------------------------------

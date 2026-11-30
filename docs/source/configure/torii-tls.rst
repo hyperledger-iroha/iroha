@@ -66,4 +66,4 @@ such that if you have a key at ``/path/to/server.key`` and a certificate at
 ``/path/to/server.crt``, you need to specify
 ``torii_tls_keypair=/path/to/server``
 
-.. note:: In `the examples directory <https://github.com/baziorek/iroha1-cpp/tree/iroha1-main/example/torii_tls>`_ there are sample certificates, but to enable TLS you need to have a new certificate for your server (the sample will not work).
+.. note:: In `the examples directory <https://github.com/baziorek/iroha1-cpp/tree/iroha1-main/example/torii_tls>`_ there are sample certificates, but to enable TLS you need to have a new certificate for your server (the sample will not work — gRPC rejects its key format with ``TSI_INVALID_ARGUMENT``). The certificate CN/SAN must match the hostname you connect to: with the sample's ``CN=localhost`` connect via ``localhost``, not ``127.0.0.1``.

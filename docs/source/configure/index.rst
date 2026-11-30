@@ -136,7 +136,7 @@ Environment-specific parameters
   "initial_peers": [
     {
       "address": "127.0.0.1:10001",
-      "public_key": "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+      "public_key": "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
     }
   ]
 
@@ -242,7 +242,7 @@ In configuration file:
   "initial_peers": [
     {
       "address": "127.0.0.1:10001",
-      "public_key": "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+      "public_key": "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
     },
     {
       "address": "127.0.0.1:10002",
@@ -255,7 +255,7 @@ In environment variables:
 .. code-block:: bash
 
   IROHA_INITIAL_PEERS_0_ADDRESS=127.0.0.1:10001
-  IROHA_INITIAL_PEERS_0_PUBLIC_KEY=bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929
+  IROHA_INITIAL_PEERS_0_PUBLIC_KEY=7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4
   IROHA_INITIAL_PEERS_1_ADDRESS=127.0.0.1:10002
   IROHA_INITIAL_PEERS_1_PUBLIC_KEY=bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308920
 

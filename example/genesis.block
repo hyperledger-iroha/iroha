@@ -1,125 +1,136 @@
 {
-   "block_v1":{
-     "payload":{
-        "transactions":[
-           {
-              "payload":{
-                 "reducedPayload":{
-                    "commands":[
-                       {
-                          "addPeer":{
-                             "peer":{
-                                "address":"127.0.0.1:10001",
-                                "peerKey":"bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
-                             }
-                          }
-                       },
-                       {
-                          "createRole":{
-                             "roleName":"admin",
-                             "permissions":[
-                                "can_add_peer",
-                                "can_add_signatory",
-                                "can_create_account",
-                                "can_create_domain",
-                                "can_get_all_acc_ast",
-                                "can_get_all_acc_ast_txs",
-                                "can_get_all_acc_detail",
-                                "can_get_all_acc_txs",
-                                "can_get_all_accounts",
-                                "can_get_all_signatories",
-                                "can_get_all_txs",
-                                "can_get_blocks",
-                                "can_get_roles",
-                                "can_read_assets",
-                                "can_remove_signatory",
-                                "can_set_quorum"
-                             ]
-                          }
-                       },
-                       {
-                          "createRole":{
-                             "roleName":"user",
-                             "permissions":[
-                                "can_add_signatory",
-                                "can_get_my_acc_ast",
-                                "can_get_my_acc_ast_txs",
-                                "can_get_my_acc_detail",
-                                "can_get_my_acc_txs",
-                                "can_get_my_account",
-                                "can_get_my_signatories",
-                                "can_get_my_txs",
-                                "can_grant_can_add_my_signatory",
-                                "can_grant_can_remove_my_signatory",
-                                "can_grant_can_set_my_account_detail",
-                                "can_grant_can_set_my_quorum",
-                                "can_grant_can_transfer_my_assets",
-                                "can_receive",
-                                "can_remove_signatory",
-                                "can_set_quorum",
-                                "can_transfer"
-                             ]
-                          }
-                       },
-                       {
-                          "createRole":{
-                             "roleName":"money_creator",
-                             "permissions":[
-                                "can_add_asset_qty",
-                                "can_create_asset",
-                                "can_receive",
-                                "can_transfer"
-                             ]
-                          }
-                       },
-                       {
-                          "createDomain":{
-                             "domainId":"test",
-                             "defaultRole":"user"
-                          }
-                       },
-                       {
-                          "createAsset":{
-                             "assetName":"coin",
-                             "domainId":"test",
-                             "precision":2
-                          }
-                       },
-                       {
-                          "createAccount":{
-                             "accountName":"admin",
-                             "domainId":"test",
-                             "publicKey":"313a07e6384776ed95447710d15e59148473ccfc052a681317a72a69f2a49910"
-                          }
-                       },
-                       {
-                          "createAccount":{
-                             "accountName":"test",
-                             "domainId":"test",
-                             "publicKey":"716fe505f69f18511a1b083915aa9ff73ef36e6688199f3959750db38b8f4bfc"
-                          }
-                       },
-                       {
-                          "appendRole":{
-                             "accountId":"admin@test",
-                             "roleName":"admin"
-                          }
-                       },
-                       {
-                          "appendRole":{
-                             "accountId":"admin@test",
-                             "roleName":"money_creator"
-                          }
-                       }
-                    ],
-                    "quorum":1
-                 }
-              }
-           }
-        ],
-        "txNumber":1,
-        "height":"1",
-        "prevBlockHash":"0000000000000000000000000000000000000000000000000000000000000000"
-     }
-   }
+  "blockV1": {
+    "payload": {
+      "transactions": [
+        {
+          "payload": {
+            "reducedPayload": {
+              "commands": [
+                {
+                  "addPeer": {
+                    "peer": {
+                      "address": "127.0.0.1:10001",
+                      "peerKey": "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
+                    }
+                  }
+                },
+                {
+                  "createRole": {
+                    "roleName": "admin",
+                    "permissions": [
+                      "can_get_all_engine_receipts",
+                      "can_get_blocks",
+                      "can_get_all_acc_ast_txs",
+                      "can_get_all_acc_detail",
+                      "can_get_all_acc_ast",
+                      "can_append_role",
+                      "can_get_all_acc_txs",
+                      "can_create_role",
+                      "can_create_domain",
+                      "can_detach_role",
+                      "can_read_assets",
+                      "can_add_peer",
+                      "can_get_all_accounts",
+                      "can_add_signatory",
+                      "can_get_all_txs",
+                      "can_remove_signatory",
+                      "can_set_quorum",
+                      "can_get_all_signatories",
+                      "can_create_account",
+                      "can_get_roles"
+                    ]
+                  }
+                },
+                {
+                  "createRole": {
+                    "roleName": "user",
+                    "permissions": [
+                      "can_get_my_engine_receipts",
+                      "can_grant_can_set_my_account_detail",
+                      "can_transfer",
+                      "can_grant_can_add_my_signatory",
+                      "can_receive",
+                      "can_get_my_acc_detail",
+                      "can_grant_can_remove_my_signatory",
+                      "can_get_my_account",
+                      "can_get_my_signatories",
+                      "can_get_my_acc_ast",
+                      "can_get_my_acc_txs",
+                      "can_get_my_acc_ast_txs",
+                      "can_get_my_txs",
+                      "can_grant_can_set_my_quorum",
+                      "can_grant_can_transfer_my_assets"
+                    ]
+                  }
+                },
+                {
+                  "createRole": {
+                    "roleName": "money_creator",
+                    "permissions": [
+                      "can_receive",
+                      "can_transfer",
+                      "can_create_asset",
+                      "can_add_asset_qty"
+                    ]
+                  }
+                },
+                {
+                  "createDomain": {
+                    "domainId": "test",
+                    "defaultRole": "user"
+                  }
+                },
+                {
+                  "createAsset": {
+                    "assetName": "coin",
+                    "domainId": "test",
+                    "precision": 2
+                  }
+                },
+                {
+                  "createAccount": {
+                    "accountName": "admin",
+                    "domainId": "test",
+                    "publicKey": "fd7a4aeb4f0500fe506d741a34faf98b414ac89e37209cf4d05466d7546eb154"
+                  }
+                },
+                {
+                  "createAccount": {
+                    "accountName": "test",
+                    "domainId": "test",
+                    "publicKey": "01d2be0d1a22e6c53e0b2e9932bbbcdb64ca3b8f077e3b6bef70e6fdc482807e"
+                  }
+                },
+                {
+                  "appendRole": {
+                    "accountId": "admin@test",
+                    "roleName": "admin"
+                  }
+                },
+                {
+                  "appendRole": {
+                    "accountId": "admin@test",
+                    "roleName": "money_creator"
+                  }
+                }
+              ],
+              "creatorAccountId": "admin@test",
+              "createdTime": "1796030847079",
+              "quorum": 1
+            }
+          },
+          "signatures": [
+            {
+              "publicKey": "fd7a4aeb4f0500fe506d741a34faf98b414ac89e37209cf4d05466d7546eb154",
+              "signature": "d34ce9f9015de8651bc22928a9bca2070af0b9fe6e75e3d3e27ec92aaedbc4db570c1471e1a0a1926971f0be518c86bdf4e0de779e5dd4025b41bfd75578e002"
+            }
+          ]
+        }
+      ],
+      "txNumber": 1,
+      "height": "1",
+      "prevBlockHash": "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+      "createdTime": "1796030847080"
+    }
+  }
 }

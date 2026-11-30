@@ -41,7 +41,7 @@ yarn 経由
 .. code-block:: javascript
 
   const commandOptions = {
-    privateKeys: ['f101537e319568c765b2cc89698325604991dca57b9716b58016b253506cab70'], // Array of private keys in hex format
+    privateKeys: ['b9a3c2fc876a523854b6e2d810e95577ad6879daed7e13a9e77139bfb9ccad0e'], // Array of private keys in hex format
     creatorAccountId: '', // Account id, ex. admin@test
     quorum: 1,
     commandService: null
@@ -59,7 +59,7 @@ yarn 経由
     grpc.credentials.createInsecure()
   )
 
-  const adminPriv = 'f101537e319568c765b2cc89698325604991dca57b9716b58016b253506cab70'
+  const adminPriv = 'b9a3c2fc876a523854b6e2d810e95577ad6879daed7e13a9e77139bfb9ccad0e'
 
   commands.setAccountDetail({
     privateKeys: [adminPriv],
@@ -80,7 +80,7 @@ yarn 経由
 .. code-block:: javascript
 
   const queryOptions = {
-    privateKey: 'f101537e319568c765b2cc89698325604991dca57b9716b58016b253506cab70', // Private key in hex format
+    privateKey: 'b9a3c2fc876a523854b6e2d810e95577ad6879daed7e13a9e77139bfb9ccad0e', // Private key in hex format
     creatorAccountId: '', // Account id, ex. admin@test
     queryService: null
   }
@@ -97,7 +97,7 @@ yarn 経由
     grpc.credentials.createInsecure()
   )
 
-  const adminPriv = 'f101537e319568c765b2cc89698325604991dca57b9716b58016b253506cab70'
+  const adminPriv = 'b9a3c2fc876a523854b6e2d810e95577ad6879daed7e13a9e77139bfb9ccad0e'
 
   queries.getAccountDetail({
     privateKey: adminPriv,
@@ -121,7 +121,7 @@ yarn 経由
 
   const IROHA_ADDRESS = 'localhost:50051'
   const adminPriv =
-    'f101537e319568c765b2cc89698325604991dca57b9716b58016b253506cab70'
+    'b9a3c2fc876a523854b6e2d810e95577ad6879daed7e13a9e77139bfb9ccad0e'
 
   const commandService = new CommandService_v1Client(
     IROHA_ADDRESS,

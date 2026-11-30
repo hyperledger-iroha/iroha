@@ -1333,9 +1333,21 @@ namespace iroha::ametsuchi {
     rocksdb::Status status;
     if constexpr (kOp == kDbOperation::kGet || kOp == kDbOperation::kCheck)
       status = common.get(cf_type, std::forward<Args>(args)...);
-    else if constexpr (kOp == kDbOperation::kPut)
+    else if constexpr (kOp == kDbOperation::kPut) {
+      if constexpr (kSc == kDbEntry::kMustNotExist) {
+        // rocksdb::Put cannot express a conditional insert, so probe the key
+        // first. TransactionDB::Get observes uncommitted writes of this
+        // transaction, which keeps the check atomic with respect to earlier
+        // commands applied in the same block. get() reuses valueBuffer(), so
+        // the value to be written is saved and restored around the probe.
+        auto const saved_value = common.valueBuffer();
+        auto const probe = common.get(cf_type, args...);
+        RDB_ERROR_CHECK(checkStatus<kDbEntry::kMustNotExist>(
+            probe, std::forward<OperationDescribtionF>(op_formatter)));
+        common.valueBuffer() = saved_value;
+      }
       status = common.put(cf_type, std::forward<Args>(args)...);
-    else if constexpr (kOp == kDbOperation::kDel)
+    } else if constexpr (kOp == kDbOperation::kDel)
       status = common.del(cf_type, std::forward<Args>(args)...);
 
     static_assert(kOp == kDbOperation::kGet || kOp == kDbOperation::kCheck

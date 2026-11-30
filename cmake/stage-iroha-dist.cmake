@@ -101,19 +101,33 @@ endif()
 # --- archive ---
 set(archive "${DIST_DIR}/${STAGE_NAME}${ARCHIVE_EXT}")
 file(REMOVE "${archive}")
-# cmake -E tar: 'z' enables gzip compression (for .tar.gz); zip is
-# compressed natively by the archive writer.
-if(ARCHIVE_EXT STREQUAL ".tar.gz")
-    set(tar_flags "czf")
+if(WIN32)
+    # cmake -E tar silently falls back to uncompressed tar even for a
+    # .zip name on some platforms; use PowerShell which always emits a
+    # real zip archive.
+    execute_process(
+        COMMAND powershell -NoProfile -NonInteractive -Command
+            "Compress-Archive -Path '${STAGE}' -DestinationPath '${archive}' -Force"
+        RESULT_VARIABLE rc
+    )
+    if(NOT rc EQUAL 0)
+        message(FATAL_ERROR "Compress-Archive failed (rc=${rc})")
+    endif()
 else()
-    set(tar_flags "cf")
-endif()
-execute_process(
-    COMMAND "${CMAKE_COMMAND}" -E tar ${tar_flags} "${archive}" "${STAGE_NAME}"
-    WORKING_DIRECTORY "${DIST_DIR}"
-    RESULT_VARIABLE rc
-)
-if(NOT rc EQUAL 0)
-    message(FATAL_ERROR "cmake -E tar failed (rc=${rc})")
+    # cmake -E tar: 'z' enables gzip compression (for .tar.gz); zip is
+    # compressed natively by the archive writer.
+    if(ARCHIVE_EXT STREQUAL ".tar.gz")
+        set(tar_flags "czf")
+    else()
+        set(tar_flags "cf")
+    endif()
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E tar ${tar_flags} "${archive}" "${STAGE_NAME}"
+        WORKING_DIRECTORY "${DIST_DIR}"
+        RESULT_VARIABLE rc
+    )
+    if(NOT rc EQUAL 0)
+        message(FATAL_ERROR "cmake -E tar failed (rc=${rc})")
+    endif()
 endif()
 message(STATUS "Created ${archive}")

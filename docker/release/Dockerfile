@@ -19,5 +19,13 @@ WORKDIR /opt/iroha_data
 
 COPY entrypoint.sh wait-for-it.sh /
 RUN chmod +x /entrypoint.sh /wait-for-it.sh
+
+# /healthcheck is served by the built-in HTTP server (default port 50508,
+# configurable via "healthcheck_port" in config.json).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/${IROHA_HEALTHCHECK_PORT:-50508} && \
+        printf "GET /healthcheck HTTP/1.0\r\n\r\n" >&3 && \
+        grep -q "200" <&3' || exit 1
+
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["irohad"]
