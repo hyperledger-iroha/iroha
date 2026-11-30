@@ -3511,6 +3511,10 @@
           "alias": {
             "description": "Alias string to resolve.",
             "type": "string"
+          },
+          "rekey_from_account_id": {
+            "description": "Optional canonical I105 account identifier. When present, the alias resolves only if its active account is this account or a native signer-authorized rekey descendant of it; otherwise the alias reads as not found.",
+            "type": "string"
           }
         },
         "required": [
@@ -3533,6 +3537,10 @@
             "description": "Deterministic alias index if available.",
             "format": "uint64",
             "type": "integer"
+          },
+          "rekey_from_account_id": {
+            "description": "Exact requested rekey anchor whose native controller continuity was checked. Present only when the request supplied it.",
+            "type": "string"
           },
           "source": {
             "description": "Backend source for the alias mapping.",
