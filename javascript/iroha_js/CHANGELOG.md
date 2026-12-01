@@ -4,6 +4,9 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 
 ## [Unreleased]
 
+- Added browser account QR reads and typed Explorer asset rows. Asset detail now reads
+  the canonical `value` field returned by Torii.
+
 - Removed the `ToriiClient` trigger registry methods `listTriggers`, `iterateTriggers`,
   `getTrigger`, `registerTrigger`, `registerTriggerTyped`, `deleteTrigger`,
   `deleteTriggerTyped`, `queryTriggers` and `iterateTriggersQuery`, together with the

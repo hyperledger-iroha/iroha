@@ -1,3 +1,4 @@
+import { explorerAccountQrPath, normalizeExplorerAccountQr } from "./explorerAccountQr.js";
 import { kagemushaWalletReadSelection, requireKagemushaWalletReadEndpoint, validateKagemushaWalletOriginalResponse } from "./kagemushaWalletRead.js";
 import { requireMultisigId, requireMultisigNonce } from "./multisigIdentifiers.js";
 import { deriveMultisigProposalId } from "./multisigOccurrence.js";
@@ -6336,10 +6337,9 @@ export class ToriiClient {
    */
   async getExplorerAccountQr(accountId, options = {}) {
     const { signal } = normalizeExplorerRequestOptions(options);
-    const normalizedId = normalizeAccountPathLiteral(accountId, "accountId");
     const response = await this._request(
       "GET",
-      `/v1/explorer/accounts/${encodeURIComponent(normalizedId)}/qr`,
+      explorerAccountQrPath(accountId),
       {
         headers: JSON_ACCEPT_HEADERS,
         signal,
@@ -6351,7 +6351,7 @@ export class ToriiClient {
     if (!payload) {
       rejectError("explorer account QR endpoint returned no payload");
     }
-    return normalizeExplorerAccountQrResponse(payload, "explorer account qr response");
+    return normalizeExplorerAccountQr(payload, accountId);
   }
 
   async _vpnRequest(method, path, options = {}) {
@@ -14767,44 +14767,6 @@ function normalizeExplorerRwaRecord(payload, context) {
     isFrozen: record.is_frozen,
     metadata,
     raw: cloneJsonValue(record, `${context}.raw`),
-  };
-}
-
-function normalizeExplorerAccountQrResponse(payload, context) {
-  const record = ensureRecord(payload ?? {}, context);
-  const canonicalId = requireNonEmptyString(
-    record.canonical_id ?? "",
-    `${context}.canonical_id`,
-  );
-  const literal = requireNonEmptyString(record.literal ?? "", `${context}.literal`);
-  const networkPrefix = ToriiClient._normalizeUnsignedInteger(
-    record.network_prefix ?? 0,
-    `${context}.network_prefix`,
-    { allowZero: false },
-  );
-  const errorCorrection = requireNonEmptyString(
-    record.error_correction ?? "",
-    `${context}.error_correction`,
-  );
-  const modules = ToriiClient._normalizeUnsignedInteger(
-    record.modules ?? 0,
-    `${context}.modules`,
-    { allowZero: false },
-  );
-  const qrVersion = ToriiClient._normalizeUnsignedInteger(
-    record.qr_version ?? 0,
-    `${context}.qr_version`,
-    { allowZero: false },
-  );
-  const svg = requireNonEmptyString(record.svg ?? "", `${context}.svg`);
-  return {
-    canonicalId,
-    literal,
-    networkPrefix,
-    errorCorrection,
-    modules,
-    qrVersion,
-    svg,
   };
 }
 

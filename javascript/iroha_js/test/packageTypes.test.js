@@ -986,6 +986,16 @@ test("dedicated browser declarations compile without ambient Node types", () => 
     fs.writeFileSync(
       path.join(tempRoot, "browser-consumer.ts"),
       [
+        'import { ToriiBrowserClient, type ToriiBrowserExplorerAsset, type ToriiExplorerAccountQrSnapshot } from "@iroha/iroha-js/torii-browser";',
+        "declare const explorer: ToriiBrowserClient, canonicalAccountId: string;",
+        "const qr: Promise<ToriiExplorerAccountQrSnapshot> = explorer.getExplorerAccountQr(canonicalAccountId, { signal: new AbortController().signal });",
+        "const asset: Promise<ToriiBrowserExplorerAsset> = explorer.getExplorerAsset('asset-id');",
+        "const selectedValues: Promise<(string | null)[]> = explorer.explorerAssets.list({ select: ['value'] }).then((page) => page.items.map((row) => row.value));",
+        "// @ts-expect-error An asset row uses the canonical value field.",
+        "void asset.then((row) => row.quantity);",
+        "// @ts-expect-error The QR endpoint accepts only the abort signal.",
+        "void explorer.getExplorerAccountQr(canonicalAccountId, { format: 'svg' });",
+        "void qr; void selectedValues;",
         'import { createConnectAppSession, createConnectCanonicalRequestAuth, TORII_CANONICAL_REQUEST_DOMAIN_TAG, type BrowserConnectApproval, type BrowserConnectCanonicalRequestAuth } from "@iroha/iroha-js/connect-browser";',
         'import { NexusAppClient, type NexusFinalizeOptions } from "@iroha/iroha-js/nexus-app";',
         'import { browserTransactionCodec } from "@iroha/iroha-js/transaction-codec";',
