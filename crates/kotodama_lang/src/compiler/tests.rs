@@ -14,17 +14,16 @@ mod state_operands;
 use super::{
     ACCOUNT_WILDCARD_KEY, AUTHORITY_ACCOUNT_KEY, AccessHintDiagnostics, AccessSets,
     COLLECTION_ITERATION_CAP, Compiler, CompilerMode, CompilerOptions, DEFAULT_ZK_TRACE_CYCLES,
-    DOMAIN_WILDCARD_KEY, DataKind, DeferredTransfer, GLOBAL_WILDCARD_KEY,
+    DOMAIN_WILDCARD_KEY, DataKey, DeferredTransfer, GLOBAL_WILDCARD_KEY,
     HINT_SKIP_CONTRACT_CALL_TARGET, HINT_SKIP_DYNAMIC_INSTRUCTION_BRIDGE,
     HINT_SKIP_DYNAMIC_STATE_PATH, HINT_SKIP_LITERAL_TRIGGER_SPEC_DECODE, HINT_SKIP_OPAQUE_ISI,
-    IMM14_MAX, IMM14_MIN, IrAccessClass, Isa, LiteralFixups, NFT_COARSE_KEY, OFFSET24_MAX,
+    IMM14_MAX, IMM14_MIN, IrAccessClass, Isa, LiteralPool, NFT_COARSE_KEY, OFFSET24_MAX,
     STATE_WILDCARD_KEY, TRAMPOLINE_ISLAND_BYTES, TransferKind, classify_ir_access,
     collect_dynamic_access_hints, decoded_control_target, emit_addi,
-    emit_get_private_input_arguments, emit_load64, emit_parallel_register_moves,
+    emit_get_private_input_arguments, emit_literal_load, emit_load64, emit_parallel_register_moves,
     emit_private_numeric_valcom_arguments, emit_store64, encode_addi, encode_jal, encode_nop,
-    patch_indexed_literal_load, patch_literal_load, pointer_type_for_kind, push_word,
-    record_isi_access, relax_control_transfers_with_trampolines, reserve_word,
-    stack_slot_offset_bytes,
+    pointer_type_for_kind, push_word, record_isi_access, relax_control_transfers_with_trampolines,
+    reserve_word, stack_slot_offset_bytes,
 };
 use crate::instruction::wide::{JAL_OFFSET_MAX, JAL_OFFSET_MIN};
 use crate::{IvmEngine, IvmProfileId, SyscallPolicy};
@@ -42,7 +41,7 @@ use crate::{
 use indexmap::IndexSet;
 use iroha_data_model::asset::{AssetBalanceScope, id::AssetDefinitionId};
 use iroha_model_base::domain::DomainId;
-use ivm_abi::syscalls;
+use ivm_abi::{metadata::LiteralKindV1, syscalls};
 use kotodama_surface::builtins::BuiltinAccess;
 use std::collections::{HashMap, HashSet};
 
@@ -856,22 +855,12 @@ fn emit_addi_combines_a_small_immediate_with_the_initial_copy() {
 #[test]
 fn emit_load64_uses_bounded_indexed_offset() {
     let mut code = Vec::new();
-    let fixups = LiteralFixups::default();
+    let literals = LiteralPool::new(Isa::C10);
     let offset = i64::from(IMM14_MAX) + 1;
-    emit_load64(Isa::C10, &mut code, &fixups, 5, 6, offset, None).expect("emit load64");
-    let recorded = fixups.into_inner();
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].0, 0);
-    assert_eq!(recorded[0].1, super::LITERAL_SHIFT_REG);
-    assert_eq!((recorded[0].2).0, DataKind::I64);
-    patch_indexed_literal_load(
-        Isa::C10,
-        &mut code,
-        recorded[0].0,
-        recorded[0].1,
-        0,
-        ivm_abi::metadata::LiteralKindV1::I64,
-    );
+    emit_load64(Isa::C10, &mut code, &literals, 5, 6, offset, None).expect("emit load64");
+    let keys = literals.finish([]).unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0], DataKey::I64(offset));
     let words = code
         .as_chunks::<4>()
         .0
@@ -880,8 +869,12 @@ fn emit_load64_uses_bounded_indexed_offset() {
         .collect::<Vec<_>>();
     assert_eq!(words.len(), 3);
     assert_eq!(
-        instruction::wide::opcode(words[0]),
-        instruction::wide::memory::LDI64
+        words[0],
+        encoding::wide::encode_literal(
+            instruction::wide::memory::LDI64,
+            super::LITERAL_SHIFT_REG,
+            0
+        )
     );
     assert_eq!(
         instruction::wide::opcode(words[1]),
@@ -895,19 +888,12 @@ fn emit_load64_uses_bounded_indexed_offset() {
 #[test]
 fn emit_store64_uses_bounded_indexed_offset() {
     let mut code = Vec::new();
-    let fixups = LiteralFixups::default();
+    let literals = LiteralPool::new(Isa::C10);
     let offset = i64::from(IMM14_MAX) + 1;
-    emit_store64(Isa::C10, &mut code, &fixups, 6, 5, offset, 7).expect("emit store64");
-    let recorded = fixups.into_inner();
-    assert_eq!(recorded.len(), 1);
-    patch_indexed_literal_load(
-        Isa::C10,
-        &mut code,
-        recorded[0].0,
-        recorded[0].1,
-        0,
-        ivm_abi::metadata::LiteralKindV1::I64,
-    );
+    emit_store64(Isa::C10, &mut code, &literals, 6, 5, offset, 7).expect("emit store64");
+    let keys = literals.finish([]).unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0], DataKey::I64(offset));
     let words = code
         .as_chunks::<4>()
         .0
@@ -916,8 +902,12 @@ fn emit_store64_uses_bounded_indexed_offset() {
         .collect::<Vec<_>>();
     assert_eq!(words.len(), 3);
     assert_eq!(
-        instruction::wide::opcode(words[0]),
-        instruction::wide::memory::LDI64
+        words[0],
+        encoding::wide::encode_literal(
+            instruction::wide::memory::LDI64,
+            super::LITERAL_SHIFT_REG,
+            0
+        )
     );
     assert_eq!(
         instruction::wide::opcode(words[1]),
@@ -946,17 +936,118 @@ fn stack_frame_alignment_is_checked_and_includes_odd_eight_byte_prefixes() {
     }
     assert!(crate::call_abi::checked_align_stack_frame_size(usize::MAX).is_err());
 }
+fn literal_word(isa: Isa, opcode: u8, register: u8, index: u16) -> [u8; 4] {
+    match isa {
+        Isa::Baseline => ivm_abi::baseline::encoding::wide::encode_literal(opcode, register, index),
+        Isa::C10 => encoding::wide::encode_literal(opcode, register, index),
+    }
+    .to_le_bytes()
+}
+/// Check a load in each named function against the complete wire bytes at its literal ordinal.
+fn assert_compiled_literal_loads(source: &str, expected: &[(&str, LiteralKindV1, Vec<u8>)]) {
+    for profile in [IvmProfileId::BASELINE_ABI_V1, IvmProfileId::C10_ABI_V1] {
+        let output = Compiler::new_with_options(CompilerOptions {
+            engine: profile.engine(),
+            ..CompilerOptions::c10()
+        })
+        .compile_source_output(source, None)
+        .expect("compile literal source");
+        let bytes = &output.artifact;
+        let parsed =
+            ProgramMetadata::parse_for_profile(bytes, profile).expect("parse literal artifact");
+        let section = parsed.literal_section.expect("literal table");
+        let entries = (0..section.count)
+            .map(|ordinal| {
+                let at = section.entries_start + ordinal * 8;
+                let word = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                let (kind, offset) = ivm_abi::metadata::decode_literal_descriptor(word).unwrap();
+                (kind, section.start + usize::try_from(offset).unwrap())
+            })
+            .collect::<Vec<_>>();
+        let code = &bytes[parsed.code_offset..];
+        for (name, expected_kind, wire_bytes) in expected {
+            let function = output
+                .report
+                .source_map
+                .iter()
+                .find(|function| function.function_name == *name)
+                .expect("source function in the report");
+            let function_code = &code[function.pc_start as usize..function.pc_end as usize];
+            let opcode = match expected_kind {
+                LiteralKindV1::I64 => instruction::wide::memory::LDI64,
+                LiteralKindV1::PointerTlv => instruction::wide::memory::LDLIT,
+            };
+            assert!(
+                function_code
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|bytes_in_word| {
+                        let word = u32::from_le_bytes(*bytes_in_word);
+                        if instruction::wide::opcode(word) != opcode {
+                            return false;
+                        }
+                        let ordinal = instruction::wide::literal_index(word);
+                        let (kind, start) = entries[ordinal];
+                        let end = entries
+                            .get(ordinal + 1)
+                            .map_or(section.data_end, |entry| entry.1);
+                        kind == *expected_kind && &bytes[start..end] == wire_bytes.as_slice()
+                    }),
+                "{profile:?} function {name} must load the exact typed literal bytes"
+            );
+        }
+    }
+}
 #[test]
-fn indexed_literal_fixup_is_one_word() {
-    let mut code = Vec::new();
-    let start = reserve_word(&mut code);
-    patch_literal_load(&mut code, start, 5, u16::MAX);
-    assert_eq!(code.len(), 4);
-    let word = u32::from_le_bytes(code[start..start + 4].try_into().unwrap());
-    let (op, rd, index) = encoding::wide::decode_literal(word);
-    assert_eq!(op, instruction::wide::memory::LDLIT);
-    assert_eq!(rd, 5);
-    assert_eq!(index, u16::MAX);
+fn scalar_literals_load_exact_signed_bytes_on_both_engines() {
+    // Epochs use the full u64 host word. Their high bit becomes the sign bit of the i64 literal.
+    let source = r#"seiyaku Epochs {
+        view fn minimum() authorize(anyone) -> Option<bytes> { crypto::vrf::epoch_seed(epoch: 9223372036854775808) }
+        view fn maximum() authorize(anyone) -> Option<bytes> { crypto::vrf::epoch_seed(epoch: 9223372036854775807) }
+        view fn below() authorize(anyone) -> Option<bytes> { crypto::vrf::epoch_seed(epoch: 18446744073709543423) }
+        view fn above() authorize(anyone) -> Option<bytes> { crypto::vrf::epoch_seed(epoch: 8192) }
+    }"#;
+    let cases = [
+        ("minimum", i64::MIN),
+        ("maximum", i64::MAX),
+        ("below", -8193),
+        ("above", 8192),
+    ]
+    .map(|(name, value)| (name, LiteralKindV1::I64, value.to_le_bytes().to_vec()));
+    assert_compiled_literal_loads(source, &cases);
+}
+#[test]
+fn indexed_literal_loads_follow_first_use_before_constructor_only_keys() {
+    use instruction::wide::memory::{LDI64, LDLIT};
+
+    for isa in [Isa::Baseline, Isa::C10] {
+        let literals = LiteralPool::new(isa);
+        let scalar = DataKey::I64(5);
+        let pointer = DataKey::Pointer(ir::DataRefKind::Int, "5".into());
+        let text = DataKey::Utf8("0x6162".into());
+        let blob = DataKey::Pointer(ir::DataRefKind::Blob, "0x6162".into());
+        let mut code = Vec::new();
+        emit_literal_load(&mut code, &literals, 5, pointer.clone());
+        emit_literal_load(&mut code, &literals, 6, scalar.clone());
+        emit_literal_load(&mut code, &literals, 7, pointer.clone());
+        emit_literal_load(&mut code, &literals, 8, text.clone());
+
+        let expected = [
+            literal_word(isa, LDLIT, 5, 0),
+            literal_word(isa, LDI64, 6, 1),
+            literal_word(isa, LDLIT, 7, 0),
+            literal_word(isa, LDLIT, 8, 2),
+        ];
+        assert_eq!(code.as_slice(), expected.as_flattened());
+        let keys = literals
+            .finish([scalar.clone(), blob.clone(), blob.clone()])
+            .unwrap();
+        assert_eq!(
+            keys.into_iter().collect::<Vec<_>>(),
+            [pointer, scalar, text, blob]
+        );
+    }
 }
 /// Byte offset of the first word beyond the direct signed 19-bit `JAL` range.
 fn first_word_beyond_jal() -> usize {
@@ -1187,8 +1278,44 @@ fn deferred_far_call_links_once_and_trampolines_without_relinking() {
 }
 #[test]
 fn indexed_literal_count_accepts_full_u16_domain() {
-    assert!(super::validate_literal_count(usize::from(u16::MAX) + 1).is_ok());
-    assert!(super::validate_literal_count(usize::from(u16::MAX) + 2).is_err());
+    let max_index = u16::MAX;
+    for (isa, overflow) in [(Isa::C10, false), (Isa::Baseline, true)] {
+        let literals = LiteralPool::new(isa);
+        let mut code = Vec::new();
+        for index in 0..max_index {
+            emit_literal_load(&mut code, &literals, 6, DataKey::I64(i64::from(index)));
+        }
+        let final_key = DataKey::Pointer(ir::DataRefKind::Int, max_index.to_string());
+        let start = code.len();
+        emit_literal_load(&mut code, &literals, 5, final_key.clone());
+        assert_eq!(
+            &code[start..],
+            literal_word(isa, instruction::wide::memory::LDLIT, 5, max_index).as_slice()
+        );
+        if overflow {
+            let extra = DataKey::Utf8("extra".into());
+            emit_literal_load(&mut code, &literals, 5, extra.clone());
+            assert_eq!(&code[start..start + 4], &code[start + 4..]);
+            assert_eq!(
+                literals
+                    .finish([extra, DataKey::Utf8("unused".into())])
+                    .unwrap_err(),
+                "too many unique literals: 65538; indexed literal loads support at most 65536"
+            );
+        } else {
+            let keys = literals.finish([final_key.clone()]).unwrap();
+            assert_eq!(keys.len(), usize::from(max_index) + 1);
+            assert_eq!(keys[usize::from(max_index)], final_key);
+        }
+    }
+    let constructor_keys = (0..=usize::from(max_index) + 1)
+        .map(|index| DataKey::Pointer(ir::DataRefKind::Int, index.to_string()));
+    assert_eq!(
+        LiteralPool::new(Isa::C10)
+            .finish(constructor_keys)
+            .unwrap_err(),
+        "too many unique literals: 65537; indexed literal loads support at most 65536"
+    );
 }
 #[test]
 fn literal_and_call_heavy_minimal_program_has_no_stub_padding() {
@@ -1487,19 +1614,39 @@ fn access_hints_propagate_transitively_through_helper_calls() {
 fn access_hint_fixed_point_handles_recursive_ir_cycles() {
     let program = ir::Program {
         functions: vec![
-            call_graph_function("left", vec![direct_call("right")]),
-            call_graph_function("right", vec![direct_call("left")]),
+            call_graph_function(
+                "left",
+                vec![
+                    direct_call("right"),
+                    direct_call("middle"),
+                    direct_call("left"),
+                ],
+            ),
+            call_graph_function("right", vec![direct_call("leaf"), direct_call("left")]),
+            call_graph_function("middle", vec![direct_call("tail"), direct_call("leaf")]),
+            call_graph_function("leaf", vec![direct_call("left")]),
+            call_graph_function("tail", vec![direct_call("middle")]),
         ],
     };
-    let mut access_sets = vec![super::AccessSets::default(); 2];
+    let mut access_sets = vec![super::AccessSets::default(); program.functions.len()];
     access_sets[0].reads.insert("state:left".to_owned());
     access_sets[1].writes.insert("state:right".to_owned());
-    let mut hint_skips = vec![IndexSet::new(); 2];
+    let mut hint_skips = vec![IndexSet::new(); program.functions.len()];
+    for (skips, function) in hint_skips.iter_mut().zip(&program.functions) {
+        skips.insert(function.name.clone());
+        skips.insert("shared".to_owned());
+    }
     super::propagate_transitive_access_hints(&program, &mut access_sets, &mut hint_skips);
     for access in &access_sets {
         assert!(access.reads.contains("state:left"));
         assert!(access.writes.contains("state:right"));
     }
+    // The direct callees precede their leaves. Both branches reach the same
+    // leaf, and every function contributes the shared reason.
+    assert_eq!(
+        hint_skips[0].iter().map(String::as_str).collect::<Vec<_>>(),
+        ["left", "shared", "right", "middle", "leaf", "tail"],
+    );
 }
 #[test]
 fn unresolved_and_indirect_calls_are_conservative() {
@@ -1838,18 +1985,18 @@ fn encode_jal_rejects_unaligned_offsets() {
 #[test]
 fn emit_load64_requires_scratch_when_rd_equals_base() {
     let mut code = Vec::new();
-    let fixups = LiteralFixups::default();
-    let err = emit_load64(Isa::C10, &mut code, &fixups, 5, 5, 0, None).unwrap_err();
+    let literals = LiteralPool::new(Isa::C10);
+    let err = emit_load64(Isa::C10, &mut code, &literals, 5, 5, 0, None).unwrap_err();
     assert!(err.contains("emit_load64 requires scratch"));
 }
 #[test]
 fn emit_store64_requires_distinct_scratch() {
     let mut code = Vec::new();
-    let fixups = LiteralFixups::default();
+    let literals = LiteralPool::new(Isa::C10);
     let err = emit_store64(
         Isa::C10,
         &mut code,
-        &fixups,
+        &literals,
         5,
         6,
         i64::from(IMM14_MAX) + 1,
@@ -7201,6 +7348,27 @@ fn source_string_pointer_encoding_keeps_hex_prefix_literal() {
     let encoded = super::encode_pointer_tlv_bytes(ir::DataRefKind::Blob, "0x6162", false)
         .expect("byte carrier hex still decodes");
     assert_eq!(&encoded[7..9], b"ab");
+
+    let source = r#"seiyaku Pointers {
+        view fn integer() authorize(anyone) -> int { -129 }
+        view fn scaled() authorize(anyone) -> decimal { 1.2500 }
+        view fn amount() authorize(anyone) -> quantity { 9 }
+        view fn text() authorize(anyone) -> string { "0x6162" }
+        view fn raw() authorize(anyone) -> bytes { b"ab" }
+    }"#;
+    use ivm_abi::numeric_tlv::{encode_decimal, encode_envelope, encode_int, encode_quantity};
+    let cases = [
+        ("integer", encode_int(&(-129_i64).into()).unwrap()),
+        ("scaled", encode_decimal(&"1.25".parse().unwrap()).unwrap()),
+        ("amount", encode_quantity(&"9".parse().unwrap()).unwrap()),
+        (
+            "text",
+            encode_envelope(PointerType::Blob, b"0x6162").unwrap(),
+        ),
+        ("raw", encode_envelope(PointerType::Blob, b"ab").unwrap()),
+    ]
+    .map(|(name, bytes)| (name, LiteralKindV1::PointerTlv, bytes));
+    assert_compiled_literal_loads(source, &cases);
 }
 #[test]
 fn state_codegen_rejects_legacy_name_literal_carrier() {
@@ -7861,6 +8029,56 @@ fn every_builtin_codegen_matches_its_registry_operation_syscalls() {
         "registry builtins the sweep cannot synthesize a call for"
     );
     assert!(checked > 100, "only {checked} builtins were probed");
+}
+
+#[test]
+fn message_entries_preserve_order_and_reuse_owned_strings() {
+    use crate::ast::{MessageEntry, MessageTranslation};
+
+    let entries = vec![
+        MessageEntry {
+            msg_id: "notice".into(),
+            translations: vec![
+                MessageTranslation {
+                    lang: "ja".into(),
+                    text: "完了".into(),
+                },
+                MessageTranslation {
+                    lang: "fr".into(),
+                    text: "terminé".into(),
+                },
+            ],
+        },
+        MessageEntry {
+            msg_id: "empty".into(),
+            translations: vec![],
+        },
+    ];
+    let id = entries[0].msg_id.as_ptr();
+    let lang = entries[0].translations[0].lang.as_ptr();
+    let text = entries[0].translations[0].text.as_ptr();
+    let source = "seiyaku Notice { view fn status() authorize(anyone) -> int { 1 } }";
+    let mut typed = analyze(&crate::parser::parse(source).unwrap()).unwrap();
+    typed.message_entries = entries.clone();
+    let result = super::build_message_entries(entries);
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].msg_id, "notice");
+    assert_eq!(result[0].msg_id.as_ptr(), id);
+    assert_eq!(result[0].translations[0].lang.as_ptr(), lang);
+    assert_eq!(result[0].translations[0].text.as_ptr(), text);
+    let translations: Vec<_> = result[0]
+        .translations
+        .iter()
+        .map(|entry| (entry.lang.as_str(), entry.text.as_str()))
+        .collect();
+    assert_eq!(translations, [("ja", "完了"), ("fr", "terminé")]);
+    assert_eq!(result[1].msg_id, "empty");
+    assert!(result[1].translations.is_empty());
+    let compiled = crate::session::CompilerSession::c10()
+        .build_typed_program(typed, Some("notice.ko"))
+        .unwrap();
+    assert_eq!(compiled.contract_interface.kotoba, result);
+    assert_eq!(compiled.manifest.kotoba.as_deref(), Some(result.as_slice()));
 }
 
 #[test]
