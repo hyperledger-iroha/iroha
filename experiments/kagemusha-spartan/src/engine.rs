@@ -3254,7 +3254,7 @@ impl Engine for NativeEngine {
         // mostly single-threaded. The secondary's arrays then coexist
         // with the primary's first phase, below the later proof peaks, where
         // both circuits are resident anyway.
-        self.require_stage_memory(cp.first_phase_memory_bytes())?;
+        self.require_stage_memory(cp.first_phase_memory_bytes().max(cp.packed_witness_bytes()))?;
         let (primary, secondary) = rayon::join(
             || {
                 spartan::retain_linked_witness(
