@@ -1,4 +1,4 @@
-//! Symlink-safe output-path checks shared by [`crate::taikai`] and the `taikai_car` binary.
+//! Symlink-safe output-path checks shared by the `taikai` library module and the `taikai_car` binary.
 //!
 //! The library declares this file as `taikai::output_fs`; `src/bin/taikai_car.rs` includes the
 //! same file with `#[path]`, so the binary reuses it without widening the library API.

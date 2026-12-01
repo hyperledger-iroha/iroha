@@ -2580,10 +2580,18 @@ def install_dist_info(wheel):
 
 
 def seal(path):
-    metadata = os.stat(path, follow_symlinks=False)
-    return verifier.FileSeal.from_stat(
-        hashlib.sha256(path.read_bytes()).hexdigest(), metadata
-    ).render()
+    # The independent shell producer seals the open file. On Windows Python
+    # can report creation time as pathname ctime and change time on the handle.
+    with path.open("rb") as source:
+        before = os.fstat(source.fileno())
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+        after = os.fstat(source.fileno())
+        named = os.stat(path, follow_symlinks=False)
+        assert stat.S_ISREG(before.st_mode) and before.st_nlink == after.st_nlink == 1
+        assert os.path.samestat(before, after) and os.path.samestat(after, named)
+        expected = verifier.FileSeal.from_stat(digest, before)
+        assert expected == verifier.FileSeal.from_stat(digest, after)
+    return expected.render()
 
 
 def expect_failure(fragment, callback):

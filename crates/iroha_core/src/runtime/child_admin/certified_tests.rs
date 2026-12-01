@@ -211,7 +211,7 @@ fn draft(chain: &CertifiedTestChain, height: u64, marker: u8) -> ChangeSetV1 {
     crate::runtime::draft_addition(
         chain.state().view().world(),
         chain.network_id(),
-        crate::runtime::catalog::additions::ACCOUNT_SIGNING_KEYS.module,
+        crate::runtime::catalog::parameters::MODULE,
         height,
         [marker; 32],
     )
@@ -243,6 +243,50 @@ fn child_upgrade_and_replay() {
         assert_eq!(authority.root.dataspace, HOME);
         assert_eq!(authority.next_nonce, 0);
     }
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let signing_keys = catalog
+        .additions
+        .iter()
+        .find(|addition| {
+            addition.module == crate::runtime::catalog::additions::ACCOUNT_SIGNING_KEYS.module
+        })
+        .unwrap();
+    let mismatch = iroha_data_model::runtime::lifecycle::ChangeSetError::Selection(
+        iroha_data_model::runtime::definition::SelectionError::ForeignServices(
+            signing_keys.implementation,
+        ),
+    );
+    assert!(matches!(
+        crate::runtime::draft_addition(chain.state().view().world(), chain.network_id(), signing_keys.module, 8, [0x41; 32]),
+        Err(crate::runtime::catalog::CatalogError::Addition { module, reason })
+            if module == signing_keys.module && reason == mismatch.to_string()
+    ));
+    let parameters = catalog.parameter_definitions();
+    assert!(!parameters.is_empty());
+    assert!(parameters.iter().all(|id| {
+        !chain
+            .state()
+            .world_view()
+            .runtime_selection()
+            .active
+            .contains(id)
+    }));
+    let relay_asset = AssetId::with_scope(
+        iroha_config::parameters::defaults::nexus::fees::genesis_policy().fee_asset_id,
+        iroha_test_samples::ALICE_ID.clone(),
+        AssetBalanceScope::Dataspace(HOME),
+    );
+    let relay_balance = |chain: &CertifiedTestChain| {
+        chain
+            .state()
+            .world_view()
+            .assets()
+            .get(&relay_asset)
+            .unwrap()
+            .as_ref()
+            .clone()
+    };
+    let before_schedule = relay_balance(&chain);
     let cancelled = draft(&chain, 8, 0x41);
     let cancelled_id = cancelled.id().unwrap();
     let schedule = action(
@@ -253,6 +297,10 @@ fn child_upgrade_and_replay() {
         },
     );
     assert!(submit(&mut chain, schedule.clone()));
+    assert!(
+        relay_balance(&chain) < before_schedule,
+        "the ordinary relayer paid for the signed schedule"
+    );
     let cancel = action(&chain, ChildRuntimeAdminActionV1::Cancel(cancelled_id));
     assert!(submit(&mut chain, cancel));
     assert!(
@@ -347,6 +395,11 @@ fn child_upgrade_and_replay() {
         assert_eq!(
             view.world().runtime_selection().id().unwrap(),
             change.successor
+        );
+        assert!(
+            parameters
+                .iter()
+                .all(|id| view.world().runtime_selection().active.contains(id))
         );
         let authority = view.world().runtime_child_admin_state().as_ref().unwrap();
         assert_eq!(authority.policy, rotated);

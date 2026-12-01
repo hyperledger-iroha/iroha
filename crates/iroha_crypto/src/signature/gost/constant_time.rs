@@ -529,9 +529,9 @@ const fn curve_from_constants<const LIMBS: usize>(
         std::cmp::Ordering::Less
     ));
     // One subtraction reduces a full-width digest when q has its top bit set.
-    assert!(order.as_ref().bits_vartime() == Uint::<LIMBS>::BITS);
+    assert!(order.as_ref().leading_zeros() == 0);
     let gx = Uint::<LIMBS>::from_be_hex(constants.gx);
-    assert!(gx.bits_vartime() <= 2);
+    assert!(gx.cmp_vartime(&Uint::from_word(3)).is_le());
     // Check the generator equation against the literal b before omitting b
     // from the runtime curve. Both small operands are at most 27.
     let gx_word = gx.as_words()[0];

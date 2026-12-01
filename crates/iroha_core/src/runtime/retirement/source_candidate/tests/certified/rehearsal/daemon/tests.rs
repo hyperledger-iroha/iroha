@@ -92,11 +92,70 @@ fn partial_log_records_and_oversized_logs_do_not_complete_startup() {
     }
     let listener = lines[3].trim_end_matches('\n');
     output.file_mut().write_all(listener.as_bytes()).unwrap();
-    assert!(!read_progress(&mut reader, 7, 10).unwrap().listening);
+    assert!(
+        !read_progress(&output, &mut reader, 7, 10)
+            .unwrap()
+            .listening
+    );
     output.file_mut().write_all(b"\n").unwrap();
-    assert!(read_progress(&mut reader, 7, 10).unwrap().listening);
+    assert!(
+        read_progress(&output, &mut reader, 7, 10)
+            .unwrap()
+            .listening
+    );
+    // A partial character is not yet a complete record. Once terminated, it is invalid.
+    output.file_mut().write_all(&[0xC3]).unwrap();
+    assert!(
+        read_progress(&output, &mut reader, 7, 10)
+            .unwrap()
+            .listening
+    );
+    output.file_mut().write_all(b"\n").unwrap();
+    assert!(read_progress(&output, &mut reader, 7, 10).is_err());
     output.file().set_len(LOG_LIMIT + 1).unwrap();
-    assert!(read_progress(&mut reader, 7, 10).is_err());
+    assert!(read_progress(&output, &mut reader, 7, 10).is_err());
+}
+
+#[test]
+fn daemon_log_progress_refuses_another_reader_and_replaced_original() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("daemon.jsonl");
+    let output = RetainedFile::create_new_private(&path).unwrap();
+    let mut reader = RetainedFile::open_private(&path).unwrap();
+    let other = directory.path().join("other.jsonl");
+    let mut substitute = RetainedFile::create_new_private(&other).unwrap();
+    for line in startup(7, 10) {
+        substitute.file_mut().write_all(line.as_bytes()).unwrap();
+    }
+    assert!(read_progress(&output, &mut substitute, 7, 10).is_err());
+    std::fs::rename(&path, directory.path().join("original.jsonl")).unwrap();
+    std::fs::rename(other, &path).unwrap();
+    assert!(read_progress(&output, &mut reader, 7, 10).is_err());
+    assert!(output.seal().is_err());
+}
+
+#[test]
+fn final_daemon_log_refuses_an_append_after_sealing() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("daemon.jsonl");
+    let mut owner = RetainedFile::create_new_private(&path).unwrap();
+    let mut reader = RetainedFile::open_private(&path).unwrap();
+    for line in startup(7, 10) {
+        owner.file_mut().write_all(line.as_bytes()).unwrap();
+    }
+    let sealed = owner.seal().unwrap();
+    assert!(
+        read_progress(&sealed, &mut reader, 7, 10)
+            .unwrap()
+            .listening
+    );
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(b"changed")
+        .unwrap();
+    assert!(read_progress(&sealed, &mut reader, 7, 10).is_err());
 }
 
 #[test]

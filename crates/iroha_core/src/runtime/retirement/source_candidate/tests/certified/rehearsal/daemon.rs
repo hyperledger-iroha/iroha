@@ -558,8 +558,20 @@ fn check_terminal_store(input: &DaemonInput) {
     input.recheck();
 }
 
-fn read_progress(reader: &mut RetainedFile, floor: u64, tip: u64) -> Result<Progress, String> {
-    reader.revalidate().map_err(|error| error.to_string())?;
+fn read_progress(
+    owner: &RetainedFile,
+    reader: &mut RetainedFile,
+    floor: u64,
+    tip: u64,
+) -> Result<Progress, String> {
+    // The child appends through the creator's descriptor. Its independent reader
+    // must name that original inode without sharing the child's write position.
+    owner.revalidate().map_err(|error| error.to_string())?;
+    if reader.identity().map_err(|error| error.to_string())?
+        != owner.identity().map_err(|error| error.to_string())?
+    {
+        return Err("daemon log reader differs from its original writer".into());
+    }
     if reader
         .file()
         .metadata()
@@ -573,21 +585,25 @@ fn read_progress(reader: &mut RetainedFile, floor: u64, tip: u64) -> Result<Prog
         .file_mut()
         .rewind()
         .map_err(|error| error.to_string())?;
-    let mut log = String::new();
+    let mut log = Vec::new();
     reader
         .file_mut()
         .take(LOG_LIMIT + 1)
-        .read_to_string(&mut log)
+        .read_to_end(&mut log)
         .map_err(|error| error.to_string())?;
-    reader.revalidate().map_err(|error| error.to_string())?;
+    owner.revalidate().map_err(|error| error.to_string())?;
     if log.len() as u64 > LOG_LIMIT {
         return Err("bounded daemon log exceeded".into());
     }
     let mut progress = Progress::default();
-    // The final partial record is not an observed event until its newline arrives.
-    for line in log
-        .split_inclusive('\n')
-        .filter(|line| line.ends_with('\n'))
+    // An append may stop inside either a JSON record or a UTF-8 character.
+    let complete = log
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    for line in std::str::from_utf8(&log[..complete])
+        .map_err(|error| error.to_string())?
+        .lines()
     {
         progress.observe(line, floor, tip)?;
     }
@@ -626,7 +642,8 @@ pub(super) fn start_originals(binary: &Arc<RetainedBuildInput>, inputs: [DaemonI
                 child.try_wait().unwrap().is_none(),
                 "daemon exited before native startup"
             );
-            let progress = read_progress(&mut reader, input.floor, input.tip).unwrap();
+            let progress =
+                read_progress(&output_owner, &mut reader, input.floor, input.tip).unwrap();
             if progress.listening {
                 complete = true;
                 break;
@@ -652,8 +669,9 @@ pub(super) fn start_originals(binary: &Arc<RetainedBuildInput>, inputs: [DaemonI
             "normal Strict native startup was not observed within its deadline"
         );
         assert!(status.success(), "daemon's graceful shutdown failed");
+        let output_owner = output_owner.seal().unwrap();
         assert!(
-            read_progress(&mut reader, input.floor, input.tip)
+            read_progress(&output_owner, &mut reader, input.floor, input.tip)
                 .unwrap()
                 .stopped
         );
