@@ -1558,6 +1558,33 @@ test("ToriiBrowserClient requires canonical raw lowercase receipt identities", a
   }
 });
 
+test("ToriiBrowserClient binds the transaction receipt to the configured pipeline URL", async () => {
+  const transaction = compactHashSignedTransactionFixture();
+  const hash = browserSignedTransactionHashHex(transaction, 753);
+  const baseUrl = "https://torii.example/proxy";
+  const pipelineUrl = baseUrl + "/v1/pipeline/transactions";
+  let responseUrl = pipelineUrl;
+  const client = new ToriiBrowserClient(baseUrl, {
+    networkPrefix: 753,
+    fetchImpl: async (url) => {
+      assert.equal(String(url), pipelineUrl);
+      const response = jsonResponse({ accepted: true }, {
+        status: 202,
+        headers: { "x-iroha-entrypoint-hash": hash, "x-iroha-signed-transaction-hash": hash },
+      });
+      Object.defineProperty(response, "url", { value: responseUrl });
+      return response;
+    },
+  });
+  assert.deepEqual(await client.submitTransaction(transaction), { accepted: true });
+  for (responseUrl of [
+    "https://other.example/proxy/v1/pipeline/transactions",
+    "https://torii.example/v1/pipeline/transactions",
+  ]) {
+    await assert.rejects(client.submitTransaction(transaction), /receipt URL/u);
+  }
+});
+
 for (const status of [200, 201, 204]) {
   test(`ToriiBrowserClient rejects noncanonical HTTP ${status} transaction admission`, async () => {
     const signedTransaction = compactHashSignedTransactionFixture();
