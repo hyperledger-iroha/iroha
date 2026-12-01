@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import IrohaSwift
 
@@ -137,10 +138,23 @@ final class ZkAssetMerklePathTests: XCTestCase {
             entries: [(commitment, localPath, localPath.siblings)]
         )
 
+        let auth = canonicalAuth
+        let accountHeader = try AccountAddress.parseEncoded(auth.accountId).canonicalHex()
+        let verificationKey = try Curve25519.Signing.PrivateKey(rawRepresentation: signingSeed).publicKey
         ZkMerklePathStubURLProtocol.handler = { request in
             XCTAssertEqual(request.httpMethod, "POST")
             XCTAssertEqual(request.url?.path, "/v1/zk/merkle-path")
             let body = try requestBodyData(request)
+            XCTAssertEqual(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerAccount), accountHeader)
+            let timestamp = try XCTUnwrap(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerTimestampMs).flatMap(UInt64.init))
+            let nonce = try XCTUnwrap(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerNonce))
+            let encoded = try XCTUnwrap(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerSignature))
+            let signature = try XCTUnwrap(Data(base64Encoded: encoded))
+            let message = try ToriiCanonicalRequest.signatureMessage(
+                networkId: TestNetworkIds.canonical, method: "POST", url: XCTUnwrap(request.url),
+                body: body, timestampMs: timestamp, nonce: nonce
+            )
+            XCTAssertTrue(verificationKey.isValidSignature(signature, for: message))
             let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
             XCTAssertEqual(object["asset_id"] as? String, "usd#bank")
             XCTAssertEqual(object["commitments"] as? [String], [commitment.hexEncodedString()])
@@ -163,7 +177,7 @@ final class ZkAssetMerklePathTests: XCTestCase {
         let path = try await client.getMerklePathForCommitment(
             asset: "usd#bank",
             commitment: commitment,
-            canonicalAuth: canonicalAuth
+            canonicalAuth: auth
         )
         XCTAssertEqual(path.rootAtHeight, root)
         XCTAssertEqual(path.siblings, localPath.siblings)
