@@ -375,6 +375,75 @@ def test_rejects_broken_portable_default_closure() -> None:
     )
 
 
+def test_consensus_selects_the_portable_ed25519_feature() -> None:
+    document = _guarded_document("iroha_crypto")
+    assert _guarded_errors("iroha_crypto", document) == []
+    for feature, member in (("consensus", "ed25519-native"), ("ed25519-native", "dep:graviola")):
+        changed = copy.deepcopy(document)
+        changed["features"][feature].remove(member)
+        assert any(
+            f"feature `{feature}` must be" in error
+            for error in _guarded_errors("iroha_crypto", changed)
+        )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["absent", "unconditional", "one-architecture", "mandatory", "defaults", "alias"],
+)
+def test_graviola_is_optional_only_on_its_two_supported_architectures(mutation: str) -> None:
+    document = copy.deepcopy(_guarded_document("iroha_crypto"))
+    native = 'cfg(any(target_arch = "aarch64", target_arch = "x86_64"))'
+    dependencies = document["target"][native]["dependencies"]
+    spec = dependencies["graviola"]
+    if mutation == "absent":
+        del dependencies["graviola"]
+    elif mutation == "unconditional":
+        document["dependencies"]["graviola"] = dependencies.pop("graviola")
+    elif mutation == "one-architecture":
+        document["target"]['cfg(target_arch = "aarch64")'] = document["target"].pop(native)
+    elif mutation == "mandatory":
+        del spec["optional"]
+    elif mutation == "defaults":
+        del spec["default-features"]
+    else:
+        document["dependencies"]["other-native"] = {**spec, "package": "graviola"}
+    errors = _guarded_errors("iroha_crypto", document)
+    assert any("Ed25519 backend `graviola`" in error for error in errors)
+
+
+@pytest.mark.parametrize("name", ["ed25519-dalek", "curve25519-dalek"])
+@pytest.mark.parametrize("mutation", ["absent", "optional", "defaults"])
+def test_ed25519_portable_backends_remain_unconditional(name: str, mutation: str) -> None:
+    document = copy.deepcopy(_guarded_document("iroha_crypto"))
+    if mutation == "absent":
+        del document["dependencies"][name]
+    elif mutation == "optional":
+        document["dependencies"][name]["optional"] = True
+    else:
+        document["dependencies"][name]["default-features"] = True
+    errors = _guarded_errors("iroha_crypto", document)
+    assert any(f"Ed25519 backend `{name}`" in error for error in errors)
+
+
+def test_crypto_backend_versions_and_feature_order_are_independent_of_portability() -> None:
+    document = copy.deepcopy(_guarded_document("iroha_crypto"))
+    native = 'cfg(any(target_arch = "aarch64", target_arch = "x86_64"))'
+    document["target"][native]["dependencies"]["graviola"]["version"] = "0.4.6"
+    document["dependencies"]["ed25519-dalek"]["version"] = "=3.0.1"
+    document["dependencies"]["curve25519-dalek"]["version"] = "5.0.1"
+    document["dependencies"]["ed25519-dalek"]["features"].reverse()
+    assert _guarded_errors("iroha_crypto", document) == []
+
+
+@pytest.mark.parametrize("feature", ["alloc", "rand_core", "zeroize"])
+def test_portable_signing_retains_its_required_dalek_features(feature: str) -> None:
+    document = copy.deepcopy(_guarded_document("iroha_crypto"))
+    document["dependencies"]["ed25519-dalek"]["features"].remove(feature)
+    errors = _guarded_errors("iroha_crypto", document)
+    assert any("Ed25519 backend `ed25519-dalek`" in error for error in errors)
+
+
 def test_rejects_exact_portable_forwarder_mutation() -> None:
     document = copy.deepcopy(_guarded_document("iroha_core"))
     document["features"]["gost"] = []

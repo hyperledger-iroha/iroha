@@ -1,101 +1,94 @@
-name: Verify joined retirement and native proof readback
+name: Verify Parliament lifecycle and affected Rust lanes
 
-on:
+"on":
   push:
     branches: [codex/ci-5688-retirement-diagnostic]
+    paths: [.github/workflows/retirement_diagnostic.yml]
 
 permissions:
   contents: read
 
 env:
+  CANDIDATE: "aca60c8bc2cf04c52df8bbb34782f22543ae7b28"
+  CANDIDATE_TREE: "ad2c784edbf75b738c38f5ce8bc581cd6d4c5c79"
   CARGO_TERM_COLOR: always
-  NEXTEST_PROFILE: ci
+  IROHA_CLI_DIR: "/__w/${{ github.event.repository.name }}/${{ github.event.repository.name }}/test"
   TEST_NETWORK_TMP_DIR: /tmp
-  CANDIDATE: 7848ece1389126b2377d8724986f1a15403af19b
-  CANDIDATE_TREE: 23ea2a5ecf1d3327082c40be14465d36f570a198
+  NEXTEST_PROFILE: ci
 
 jobs:
   ci_image:
     uses: ./.github/workflows/ci_image_preflight.yml
 
-  retirement:
-    name: Run four Core tests and the deploy readback test
+  parliament:
+    name: Run the four-validator Parliament lifecycle
     needs: ci_image
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    timeout-minutes: 150
     env:
-      IROHA_CLI_DIR: ${{ github.workspace }}/test
+      CARGO_TARGET_DIR: target/sora-parliament-lifecycle
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - &checkout-candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 7848ece1389126b2377d8724986f1a15403af19b
+          ref: ${{ env.CANDIDATE }}
           persist-credentials: false
-
-      - name: Verify the source commit and tree
+      - &verify-candidate
+        name: Verify the candidate commit and tree
+        shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ && "$CANDIDATE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse --verify HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse --verify 'HEAD^{tree}')" = "$CANDIDATE_TREE"
           git diff --quiet HEAD --
           git log -1 --format='Testing %H tree %T'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: sora-parliament-lifecycle
+          workspaces: ". -> ${{ env.CARGO_TARGET_DIR }}"
+      - name: Verify isolated Parliament corridor source contract
+        run: python3 -I -S scripts/tests/sora_parliament_lifecycle_corridor_source_test.py
+      - name: Run exact four-validator Parliament lifecycle corridor
+        run: bash ci/check_sora_parliament_lifecycle.sh
 
+  rust_lanes:
+    name: Rust ${{ matrix.lane }} (${{ matrix.package_count }} packages)
+    needs: ci_image
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: tooling
+            package_count: 11
+            packages: executor_custom_data_model,iroha_native_source_delivery,iroha_process_bridge,iroha_python_rs,iroha_schema_gen,kotlin-fixture-gen,mint_rose_trigger_data_model,norito_codegen_exporter,oss-scanner-build-features,telemetry-schema-diff,xtask
+          - lane: services
+            package_count: 27
+            packages: connect_norito_bridge,iroha_js_codec,iroha_js_host,iroha_musubi_service,iroha_private_settlement,iroha_sccp,iroha_sccp_rpc,iroha_sccp_wallet,iroha_storage_client,mochi-core,mochi-integration,mochi-ui,musubi,settlement_router,sora-vpn-backend,sora-vpn-helper,soradns-resolver,sorafs_car,sorafs_chunker,sorafs_manifest,sorafs_node,sorafs_orchestrator,soranet-handshake-harness,soranet-puzzle-service,soranet-relay,soranet_incentives,soranet_pq
+    steps:
+      - *checkout-candidate
+      - *verify-candidate
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
         with:
           cache: "false"
           toolchain: 1.99.1
-
-      - uses: ./.github/actions/start-core-test-container
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          image: ${{ needs.ci_image.outputs.image }}
-
-      - name: Prepare the checked test command
-        id: runner
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/retirement-results"
-          cat > "$RUNNER_TEMP/retirement-test" <<'BASH'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          name=$1
-          expected=$2
-          shift 2
-          log="$RUNNER_TEMP/retirement-results/$name.log"
-          docker exec --env CARGO_BUILD_WARNINGS=deny \
-            --env CI --env GITHUB_ACTIONS --env GITHUB_WORKSPACE \
-            --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS \
-            iroha-core-tests cargo test --locked "$@" 2>&1 | tee "$log"
-          grep -Eq "^test result: ok\\. $expected passed; 0 failed; 0 ignored;" "$log"
-          BASH
-          chmod +x "$RUNNER_TEMP/retirement-test"
-
-      - name: Run all three replay retirement cases together
-        run: |
-          "$RUNNER_TEMP/retirement-test" replay 3 \
-            --no-fail-fast --features iroha_core/dev-tools -p iroha_core --lib -- \
-            --exact --nocapture --color never \
-            sumeragi::executor::replay::tests::historical_replay_retires_original_pools_and_reader_notices_after_state_fences \
-            sumeragi::executor::replay::tests::historical_replay_archive_failure_retries_exact_owner_then_retires_after_state_fences \
-            sumeragi::executor::replay::tests::historical_replay_post_visibility_unwind_retires_originals_after_state_fences
-
-      - name: Run the full certified parent and child retirement join
-        if: ${{ !cancelled() && steps.runner.outcome == 'success' }}
-        run: |
-          "$RUNNER_TEMP/retirement-test" joined 1 \
-            --no-fail-fast --features iroha_core/dev-tools -p iroha_core --lib -- \
-            --exact --nocapture --color never \
-            runtime::retirement::source_candidate::tests::certified::original_parent_and_registered_child_receipts_join_every_reviewed_native_alias
-
-      - name: Run the native account proof readback
-        if: ${{ !cancelled() && steps.runner.outcome == 'success' }}
-        run: |
-          "$RUNNER_TEMP/retirement-test" deploy 1 -p iroha_deploy --lib \
-            cold_origin_joins_genuine_native_account_proof_before_any_provider_data_request \
-            -- --nocapture --color never
-
-      - name: Retain test output from the candidate
-        if: ${{ !cancelled() && steps.runner.outcome == 'success' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: retirement-and-readback-7848ece1
-          path: ${{ runner.temp }}/retirement-results/*.log
-          if-no-files-found: error
+          cache-on-failure: "true"
+          shared-key: rust-lane-1.99.1-${{ matrix.lane }}
+      - name: Install native font libraries for the Mochi GUI checks
+        if: matrix.lane == 'services'
+        shell: bash
+        run: bash ci/install_arch_fontconfig.sh
+      - name: Run locked affected checks
+        run: >
+          python3 scripts/rust_ci.py run
+          --packages "${{ matrix.packages }}"
+          --checks clippy,build,test,doc
