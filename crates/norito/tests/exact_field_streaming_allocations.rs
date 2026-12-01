@@ -95,6 +95,125 @@ fn allocations_during(operation: impl FnOnce()) -> usize {
     TRACKING.with(|tracking| tracking.set(false));
     ALLOCATIONS.with(Cell::get)
 }
+
+#[test]
+fn three_column_ncb_byte_rows_only_allocate_the_body_and_flag_mask() {
+    use norito::columnar;
+
+    const N: usize = 1023;
+    let field = [0xff, 0, 0x81, 1, 2];
+    for nearby in [false, true] {
+        let rows: Vec<_> = (0..N)
+            .map(|i| {
+                let id = if nearby {
+                    5000 - i as u64
+                } else {
+                    [0, u64::MAX][i % 2]
+                };
+                (id, &field[..i % (field.len() + 1)], i % 3 == 0)
+            })
+            .collect();
+        let mut expected = (N as u32).to_le_bytes().to_vec();
+        expected.extend_from_slice(&[if nearby { 0x54 } else { 0x14 }, 0, 0, 0]);
+        if nearby {
+            expected.extend_from_slice(&5000u64.to_le_bytes());
+            // Each ID difference is -1, encoded as 1 by ZigZag.
+            expected.resize(expected.len() + N - 1, 1);
+            expected.resize(expected.len().next_multiple_of(4), 0);
+        } else {
+            for row in &rows {
+                expected.extend_from_slice(&row.0.to_le_bytes());
+            }
+        }
+        let mut offset = 0u32;
+        expected.extend_from_slice(&offset.to_le_bytes());
+        for row in &rows {
+            offset += row.1.len() as u32;
+            expected.extend_from_slice(&offset.to_le_bytes());
+        }
+        for row in &rows {
+            expected.extend_from_slice(row.1);
+        }
+        for group in rows.chunks(8) {
+            let mut flags = 0u8;
+            for (index, row) in group.iter().enumerate() {
+                flags |= u8::from(row.2) << index;
+            }
+            expected.push(flags);
+        }
+        let tagged = columnar::encode_rows_u64_bytes_bool_adaptive(&rows);
+        assert_eq!(
+            tagged.split_first(),
+            Some((&columnar::ADAPTIVE_TAG_NCB, expected.as_slice()))
+        );
+        let mut actual = Vec::new();
+        REQUESTED_ALLOCATION_BYTES.with(|bytes| bytes.set(0));
+        let calls = allocations_during(|| actual = columnar::encode_ncb_u64_bytes_bool(&rows));
+        let requested = REQUESTED_ALLOCATION_BYTES.with(Cell::get);
+        assert_eq!(actual, expected);
+        assert_eq!(calls, 2);
+        assert_eq!(requested, expected.len() + N.div_ceil(8));
+    }
+}
+
+#[test]
+fn three_column_small_byte_rows_keep_aos_on_an_equal_size() {
+    use norito::{
+        aos, columnar,
+        core::{WireLayout, WireLayoutGuard},
+    };
+    let _layout = WireLayoutGuard::enter(WireLayout::Compact);
+    let field = [0xff; 128];
+    let rows = [
+        (0, field.as_slice(), true),
+        (1, field.as_slice(), false),
+        (2, field.as_slice(), true),
+        (1 << 20, &[], false),
+    ];
+    let aos = aos::encode_rows_u64_bytes_bool(&rows);
+    let ncb = columnar::encode_ncb_u64_bytes_bool(&rows);
+    assert_eq!((aos.len(), ncb.len()), (429, 429));
+    let tagged = columnar::encode_rows_u64_bytes_bool_adaptive(&rows);
+    assert_eq!(
+        tagged.split_first(),
+        Some((&columnar::ADAPTIVE_TAG_AOS, aos.as_slice()))
+    );
+}
+
+#[test]
+fn large_adaptive_byte_rows_write_tag_and_aos_body_in_one_allocation() {
+    use norito::{
+        aos, columnar,
+        core::{WireLayout, WireLayoutGuard},
+    };
+
+    let fields = [0x81; 128];
+    let rows: Vec<_> = (0..1024)
+        .map(|i| {
+            let len = if i % 3 == 0 { 128 } else { 4 };
+            (
+                [0, u64::MAX][i % 2],
+                &fields[..len],
+                [0, u32::MAX][i % 2],
+                i % 3 == 0,
+            )
+        })
+        .collect();
+    for layout in [WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        let expected = aos::encode_rows_u64_bytes_u32_bool(&rows);
+        let mut actual = columnar::encode_rows_u64_bytes_u32_bool_adaptive(&rows);
+        let allocations = allocations_during(|| {
+            actual = columnar::encode_rows_u64_bytes_u32_bool_adaptive(&rows);
+        });
+        assert_eq!(
+            actual.split_first(),
+            Some((&columnar::ADAPTIVE_TAG_AOS, expected.as_slice()))
+        );
+        assert_eq!(allocations, 1);
+    }
+}
+
 fn large_allocations_during(threshold: usize, operation: impl FnOnce()) -> usize {
     TRACKING.with(|tracking| tracking.set(false));
     LARGE_ALLOCATION_THRESHOLD.with(|current| current.set(threshold));

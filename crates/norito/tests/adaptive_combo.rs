@@ -159,6 +159,126 @@ fn adaptive_bytes_u32_large_prefers_ncb() {
     assert_eq!(decoded, rows_owned);
 }
 #[test]
+fn four_column_bytes_select_the_shorter_body_under_each_layout() {
+    use norito::core::{WireLayout, WireLayoutGuard};
+
+    for n in [64, 65, 1024] {
+        let mut fields: Vec<_> = (0..n)
+            .map(|i| vec![i as u8, (i >> 8) as u8, 0, 0xff])
+            .collect();
+        if n == 65 {
+            // Cross a name-length prefix boundary and end the blob one byte past word alignment.
+            fields[0].clear();
+            fields[1].truncate(2);
+            fields[2].resize(127, 0x80);
+            fields[3].resize(128, 0xff);
+        }
+        for (wide_ids, wide_values) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let rows: Vec<_> = fields
+                .iter()
+                .enumerate()
+                .map(|(i, field)| {
+                    let id = if wide_ids {
+                        [0, u64::MAX][i % 2]
+                    } else {
+                        i as u64
+                    };
+                    let value = if wide_values {
+                        [0, u32::MAX][i % 2]
+                    } else {
+                        i as u32
+                    };
+                    (id, field.as_slice(), value, i % 3 == 1)
+                })
+                .collect();
+            for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+                let _layout = WireLayoutGuard::enter(layout);
+                let aos = norito::aos::encode_rows_u64_bytes_u32_bool(&rows);
+                let ncb = ncb::encode_ncb_u64_bytes_u32_bool(&rows);
+                let chosen = encode_rows_u64_bytes_u32_bool_adaptive(&rows);
+                if wide_ids && wide_values && layout != WireLayout::Fixed {
+                    assert!(aos.len() < ncb.len());
+                    if n == 1024 {
+                        assert_eq!((1 + ncb.len(), 1 + aos.len()), (20_621, 18_436));
+                    }
+                } else {
+                    assert!(ncb.len() < aos.len());
+                }
+                let expected = if aos.len() < ncb.len() {
+                    (ADAPTIVE_TAG_AOS, aos)
+                } else {
+                    (ADAPTIVE_TAG_NCB, ncb)
+                };
+                assert_eq!(
+                    (chosen[0], &chosen[1..]),
+                    (expected.0, expected.1.as_slice())
+                );
+                let decoded = decode_rows_u64_bytes_u32_bool_adaptive(&chosen).unwrap();
+                assert!(
+                    decoded
+                        .iter()
+                        .map(|(id, bytes, value, flag)| (*id, bytes.as_slice(), *value, *flag))
+                        .eq(rows.iter().copied())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn four_column_bytes_ties_keep_the_previous_adaptive_tag() {
+    use norito::core::{WireLayout, WireLayoutGuard};
+
+    let field: &[u8] = &[0xff, 0, 0x80, 2];
+    let long_field = [0xff; 128];
+    for (n, last_value, long_fields, ncb_minus_aos) in [
+        (64usize, 1u32 << 17, 0, -1isize),
+        (64, 1 << 21, 0, 0),
+        (64, 1 << 28, 0, 1),
+        (65, 1 << 17, 0, -1),
+        (65, 1 << 21, 0, 0),
+        (65, 1 << 28, 0, 1),
+        (65, 1 << 28, 1, 0),
+        (65, 1 << 28, 2, -1),
+    ] {
+        // Ten five-byte deltas, followed by a three-, four- or five-byte delta.
+        // Longer fields each add 124 blob bytes to both layouts and a prefix byte only to AoS.
+        let rows: Vec<_> = (0..n)
+            .map(|i| {
+                let id = [0, u64::MAX][i % 2];
+                let value = if i <= 10 {
+                    [0, u32::MAX][i % 2]
+                } else {
+                    last_value
+                };
+                let bytes = if i < long_fields {
+                    &long_field[..]
+                } else {
+                    field
+                };
+                (id, bytes, value, i % 2 == 0)
+            })
+            .collect();
+        for layout in [WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            let aos = norito::aos::encode_rows_u64_bytes_u32_bool(&rows);
+            let ncb = ncb::encode_ncb_u64_bytes_u32_bool(&rows);
+            assert_eq!(ncb.len() as isize - aos.len() as isize, ncb_minus_aos);
+            let expected = if ncb_minus_aos < 0 || (n == 65 && ncb_minus_aos == 0) {
+                (ADAPTIVE_TAG_NCB, ncb)
+            } else {
+                (ADAPTIVE_TAG_AOS, aos)
+            };
+            let actual = encode_rows_u64_bytes_u32_bool_adaptive(&rows);
+            assert_eq!(
+                (actual[0], &actual[1..]),
+                (expected.0, expected.1.as_slice())
+            );
+        }
+    }
+}
+#[test]
 fn small_n_str_bool_long_repeated_prefers_ncb() {
     // Long repeated strings allow dictionary to dominate even at small N
     let s = "x".repeat(64);
