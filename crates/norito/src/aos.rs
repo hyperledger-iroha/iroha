@@ -283,6 +283,43 @@ pub(crate) fn encode_tagged_rows_u64_bytes_u32_bool(
     debug_assert!(out.len() - 1 <= body_capacity);
     out
 }
+// Read a leading run of equal, one-byte compact lengths with a fixed row stride.
+// Each complete row still admits its own declared length through the ordinary
+// prefix reader. A different prefix or incomplete row stays with the cursor.
+fn decode_equal_short_fields(
+    rows: &[u8],
+    count: usize,
+    flags: u8,
+    out: &mut Vec<(u64, Vec<u8>, u32, bool)>,
+) -> Result<usize, Error> {
+    let Some(&length) = rows.get(8) else {
+        return Ok(0);
+    };
+    let stride = 8 + 1 + usize::from(length) + 4 + 1;
+    if length >= 128 || rows.get(stride + 8) != Some(&length) {
+        return Ok(0);
+    }
+    let mut consumed = 0;
+    for row in rows.chunks_exact(stride).take(count) {
+        if row[8] != length {
+            break;
+        }
+        let admitted = core::read_len_from_slice_with_flags(&row[8..9], flags)?;
+        debug_assert_eq!(admitted, (usize::from(length), 1));
+        let (id, rest) = row.split_first_chunk::<8>().expect("complete AoS row ID");
+        let (field, &[a, b, c, d, flag]) = rest[1..]
+            .split_last_chunk::<5>()
+            .expect("complete AoS row suffix");
+        out.push((
+            u64::from_le_bytes(*id),
+            field.to_vec(),
+            u32::from_le_bytes([a, b, c, d]),
+            flag != 0,
+        ));
+        consumed += stride;
+    }
+    Ok(consumed)
+}
 /// Decode AoS rows `(u64, Vec<u8>, u32, bool)` from an ad-hoc body.
 #[allow(clippy::type_complexity)]
 pub fn decode_rows_u64_bytes_u32_bool(
@@ -291,7 +328,10 @@ pub fn decode_rows_u64_bytes_u32_bool(
     let (n, mut off) = read_len_and_ver(body)?;
     let flags = core::effective_layout_flags();
     let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
+    if n >= 2 && core::compact_len_enabled_for_flags(flags) {
+        off += decode_equal_short_fields(&body[off..], n, flags, &mut out)?;
+    }
+    for _ in out.len()..n {
         let mut idb = [0u8; 8];
         idb.copy_from_slice(take_bytes(body, &mut off, 8)?);
         let id = u64::from_le_bytes(idb);
@@ -529,6 +569,86 @@ mod tests {
         let enc = encode_rows_u64_str_u32_bool(&borrowed);
         let dec = decode_rows_u64_str_u32_bool(&enc).expect("decode");
         assert_eq!(rows_owned, dec);
+    }
+    #[test]
+    fn equal_short_fields_preserve_decode_charges_and_prefix_access() {
+        use crate::core::{DecodeLimits, WireLayout};
+
+        for layout in [WireLayout::Compact, WireLayout::Dense] {
+            let _layout = core::WireLayoutGuard::enter(layout);
+            let rows: &[(u64, &[u8], u32, bool)] = &[
+                (u64::MAX, &[0xff, 0, 3, 4], u32::MAX, true),
+                (0, &[4, 3, 0, 0xff], 17, false),
+                (91, &[1, 2, 3, 4], 0, true),
+            ];
+            let body = encode_rows_u64_bytes_u32_bool(rows);
+            let inspect = |bytes: &[u8], max_field, max_allocation| {
+                let limits = DecodeLimits::new(3, max_field, 3, max_allocation, 8);
+                core::with_payload_ctx_flags(bytes, layout.code(), || {
+                    let (result, usage) = core::with_decode_limits_measured(limits, || {
+                        decode_rows_u64_bytes_u32_bool(bytes)
+                    });
+                    assert_eq!(usage.total_elements(), 3);
+                    (
+                        result,
+                        usage.total_allocated_bytes(),
+                        core::payload_ctx_max_access().unwrap(),
+                    )
+                })
+            };
+            // Header size 2, row stride 18, length prefixes end at 11, 29 and 47.
+            let (result, allocated, accessed) = inspect(&body, 4, 15);
+            let decoded = result.unwrap();
+            assert!(
+                decoded
+                    .iter()
+                    .map(|(id, field, val, flag)| (*id, field.as_slice(), *val, *flag))
+                    .eq(rows.iter().copied())
+            );
+            assert_eq!((allocated, accessed), (15, 47));
+
+            let (result, allocated, accessed) = inspect(&body, 3, 15);
+            assert!(matches!(
+                result,
+                Err(Error::FieldLengthExceeded {
+                    length: 4,
+                    limit: 3
+                })
+            ));
+            assert_eq!((allocated, accessed), (3, 11));
+            let (result, allocated, accessed) = inspect(&body, 4, 10);
+            assert!(matches!(
+                result,
+                Err(Error::TotalAllocationExceeded {
+                    attempted: 11,
+                    limit: 10
+                })
+            ));
+            assert_eq!((allocated, accessed), (7, 29));
+
+            // A complete prefix still charges its field before a truncated body fails.
+            let truncated = &body[..49];
+            let (result, allocated, accessed) = inspect(truncated, 4, 15);
+            let expected = Error::length_mismatch_detail("reading AoS slice", 47, 4, 2);
+            assert_eq!(
+                format!("{:?}", result.unwrap_err()),
+                format!("{expected:?}")
+            );
+            assert_eq!((allocated, accessed), (15, 47));
+
+            // A mismatching final prefix resumes the ordinary variable-width parser.
+            let mut varied = body[..46].to_vec();
+            varied.extend_from_slice(&[0x80, 1]);
+            varied.extend_from_slice(&[0x81; 128]);
+            varied.extend_from_slice(&[0xfe, 0, 0, 0, 2]);
+            let (result, allocated, accessed) = inspect(&varied, 128, 139);
+            assert_eq!(result.unwrap()[2], (91, vec![0x81; 128], 254, true));
+            assert_eq!((allocated, accessed), (139, 48));
+            varied[47] = 0;
+            let (result, allocated, accessed) = inspect(&varied, 128, 139);
+            assert!(matches!(result, Err(Error::LengthMismatch)));
+            assert_eq!((allocated, accessed), (11, 29));
+        }
     }
     #[test]
     fn aos_opt_str_bool_roundtrip() {

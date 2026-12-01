@@ -1845,6 +1845,8 @@ decoder checks the complete byte-row structure, then validates UTF-8 while
 reusing each name's allocation.
 Compact field lengths below 128 occupy one byte, which the row writer appends
 directly. The count prefix already records the body's compact-length use.
+The four-column byte decoder can step through consecutive equal short fields
+using their common row width. It checks and accounts for each row's own prefix.
 
 ## Derived Record Layout
 
