@@ -12,6 +12,9 @@ use iroha_data_model::{
     },
     asset::AssetDefinitionId,
     isi::alias_setup::EnsureAlias,
+    nexus::DataSpaceRetirementsV1,
+    parameter::Parameters,
+    query::executor::FindParameters,
     sns::{
         ACCOUNT_ALIAS_SUFFIX_ID, DATASPACE_ALIAS_SUFFIX_ID, DOMAIN_NAME_SUFFIX_ID, NameRecordV1,
         NameSelectorV1, NameStatus, SuffixPolicyV1, pricing::quote_lease_price,
@@ -56,14 +59,15 @@ pub struct PrivateDataspaceNamespaceQuote {
     pub valid_until_ms: u64,
 }
 
-/// Prepare canonical private dataspace and owner-alias leases without a physical parent lane/catalog.
+/// Prepare private data space and owner-alias leases, including a retired physical data space
+/// whose active SNS owner and ownership generation still match the protected parent record.
 /// The caller has already selected and authenticated the parent network. These read-only policy
 /// observations prepare an ordinary paid request; the native planner and committed execution
 /// recheck exact owner, namespace, price and generation. They do not establish parent finality.
-/// All discovery, status, pricing and optional existing-name reads share one absolute deadline.
+/// All discovery, pricing, lease and protected parent-parameter reads share one absolute deadline.
 ///
 /// # Errors
-/// Rejects a noncanonical or reserved alias, changed network/profile, physical parent collision,
+/// Rejects a noncanonical or reserved alias, changed network/profile, an unretired or conflicting physical namespace,
 /// another owner or inactive lease, malformed policy, exhausted deadline or invalid rent guard.
 pub fn prepare_private_dataspace_request(
     config: &Config,
@@ -115,6 +119,13 @@ pub fn prepare_private_dataspace_request(
         status.observed_at_ms,
         config.transaction_ttl,
         &status.dataspace_catalog,
+        status.blocks,
+        || {
+            client
+                .client()
+                .query_single(FindParameters)
+                .wrap_err("read parent retirement parameters")
+        },
         record.as_ref(),
         &account_policy,
         owner_alias,
@@ -167,6 +178,8 @@ fn quote_private_dataspace(
     observed_at_ms: u64,
     ttl: Duration,
     catalog: &[NexusDataspaceCatalogStatus],
+    committed_height: u64,
+    read_parameters: impl FnOnce() -> Result<Parameters>,
     record: Option<&NameRecordV1>,
     account_policy: &SuffixPolicyV1,
     account_alias: ResolvedAccountAliasV1,
@@ -174,14 +187,9 @@ fn quote_private_dataspace(
 ) -> Result<PrivateDataspaceNamespaceQuote> {
     let alias = selector.normalized_label();
     let dataspace_id = DataSpaceId::from_hash(&selector.name_hash());
-    if observed_at_ms == 0
-        || dataspace_id == DataSpaceId::UNIVERSAL
-        || catalog
-            .iter()
-            .any(|entry| entry.alias == alias || entry.dataspace_id == dataspace_id.as_u64())
-    {
+    if observed_at_ms == 0 || dataspace_id == DataSpaceId::UNIVERSAL {
         return Err(eyre!(
-            "private dataspace requires fresh time and an independent namespace"
+            "private data space requires node time and a non-universal identifier"
         ));
     }
     if let Some(record) = record
@@ -191,6 +199,42 @@ fn quote_private_dataspace(
         return Err(eyre!(
             "existing dataspace lease differs from the selected owner or derived id"
         ));
+    }
+    let mut physical = false;
+    for entry in catalog {
+        let same_alias = entry.alias == alias;
+        let same_id = entry.dataspace_id == dataspace_id.as_u64();
+        if same_alias != same_id {
+            return Err(eyre!(
+                "private namespace conflicts with another physical catalog identity"
+            ));
+        }
+        physical |= same_alias;
+    }
+    if physical {
+        let lease =
+            record.ok_or_else(|| eyre!("physical namespace requires its active SNS lease"))?;
+        let parameters = read_parameters()?;
+        let parameter = parameters
+            .custom()
+            .get(&DataSpaceRetirementsV1::parameter_id())
+            .ok_or_else(|| eyre!("physical data space has no protected retirement record"))?;
+        let retirements = DataSpaceRetirementsV1::from_custom_parameter(parameter)?
+            .ok_or_else(|| eyre!("unexpected parent retirement parameter"))?;
+        let retired = retirements
+            .get(dataspace_id)
+            .ok_or_else(|| eyre!("physical data space has not been retired"))?;
+        // The registration can execute in the next block. The reported head must already
+        // include the retirement; Core rechecks the owner, generation and execution height.
+        if retired.alias != alias
+            || retired.owner != owner
+            || retired.ownership_generation != lease.ownership_generation
+            || retired.retirement_height > committed_height
+        {
+            return Err(eyre!(
+                "retirement does not match the active lease and committed parent height"
+            ));
+        }
     }
     let lifetime_ms = u64::try_from(ttl.as_millis())
         .unwrap_or(u64::MAX)
