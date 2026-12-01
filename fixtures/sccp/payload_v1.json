@@ -157,6 +157,46 @@
       "source": "ton-mainnet",
       "source_domain": 4,
       "target": "sora-taira"
+    },
+    {
+      "amount": "79228162514264337593543950335",
+      "deadline_ms": 1800086400000,
+      "dest_domain": 6,
+      "label": "sora-taira->ton-testnet",
+      "lane_bytes": "0x40111111111111111111111111111111111111111111111111111111111111111145fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd",
+      "message_id": "0xa6145d6ee21c662e6fe2552d1f8216af7df9b934f2dd849741b791c753d5019d",
+      "nonce": 10,
+      "payload": "0x02010000000000000006000000000000000a00000001000001a31d82ac0000000000010003786f7200000000ffffffffffffffffffffffff030024020001208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c070024000000007410695710c9c300755ba39cfa4486b48000cdc88c5bbb62487ca71e47837fdd01001574616972615f746f6e5f746573746e65745f786f72",
+      "payload_hash": "0x2d2d9fdd8e1621454910e42b22bbd75b9f68a03a0dd2938612af2c781c9c947d",
+      "recipient": "0x000000007410695710c9c300755ba39cfa4486b48000cdc88c5bbb62487ca71e47837fdd",
+      "recipient_codec": 7,
+      "route_id": "taira_ton_testnet_xor",
+      "route_revision": 1,
+      "sender": "0x020001208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "sender_codec": 3,
+      "source": "sora-taira",
+      "source_domain": 0,
+      "target": "ton-testnet"
+    },
+    {
+      "amount": "79228162514264337593543950335",
+      "deadline_ms": 0,
+      "dest_domain": 0,
+      "label": "ton-testnet->sora-taira",
+      "lane_bytes": "0x45fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd401111111111111111111111111111111111111111111111111111111111111111",
+      "message_id": "0x81ab998bb1b6404d7953e230a013230c953704d70a3a4438c08dfb311334b7b5",
+      "nonce": 6,
+      "payload": "0x02010000000600000000000000000000000600000002000000000000000000000000010003786f7200000000ffffffffffffffffffffffff070024000000007410695710c9c300755ba39cfa4486b48000cdc88c5bbb62487ca71e47837fdd030023020120fe439550017ce82d494f724ff9924d3954fe10f9b4dffa0780e97445d291f46201001574616972615f746f6e5f746573746e65745f786f72",
+      "payload_hash": "0x87b594a3818e790471cc6dbca788baab21d225b85306e0e0eb238e3dc331d386",
+      "recipient": "0x020120fe439550017ce82d494f724ff9924d3954fe10f9b4dffa0780e97445d291f462",
+      "recipient_codec": 3,
+      "route_id": "taira_ton_testnet_xor",
+      "route_revision": 2,
+      "sender": "0x000000007410695710c9c300755ba39cfa4486b48000cdc88c5bbb62487ca71e47837fdd",
+      "sender_codec": 7,
+      "source": "ton-testnet",
+      "source_domain": 6,
+      "target": "sora-taira"
     }
   ],
   "generator": "crates/iroha_sccp/tests/v1_vectors.rs",
@@ -196,6 +236,15 @@
       "profile": "ton-mainnet",
       "route_id": "taira_ton_xor",
       "tag": 68
+    },
+    {
+      "account_codec": 7,
+      "domain": 6,
+      "identity_word": "0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd",
+      "network_bytes": "0x45fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd",
+      "profile": "ton-testnet",
+      "route_id": "taira_ton_testnet_xor",
+      "tag": 69
     }
   ],
   "rejected_amounts": [

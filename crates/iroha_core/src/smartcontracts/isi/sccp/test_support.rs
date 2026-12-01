@@ -632,6 +632,15 @@ pub const ONE_XOR: u128 = 1_000_000_000;
 /// Return a state in which `holder` owns the Taira XOR definition and holds `balance` Taira
 /// units of XOR.
 pub fn funded_xor_state(holder: &AccountId, balance: u128) -> State {
+    funded_xor_state_with_network(holder, balance, None)
+}
+
+/// Fund the sender on an explicitly selected fixture genesis when replaying shared SCCP vectors.
+pub fn funded_xor_state_with_network(
+    holder: &AccountId,
+    balance: u128,
+    network: Option<NetworkId>,
+) -> State {
     use iroha_data_model::{
         Registrable,
         account::Account,
@@ -656,11 +665,18 @@ pub fn funded_xor_state(holder: &AccountId, balance: u128) -> State {
         )],
         [],
     );
-    let state = State::new_for_testing(
-        world,
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-    );
+    let kura = Kura::blank_kura_for_testing();
+    let queries = LiveQueryStore::start_test();
+    let state = match network {
+        Some(network) => State::new_with_chain_and_network_id_for_testing(
+            world,
+            kura,
+            queries,
+            "fc56984b-2be7-431d-840e-21514d1883f0".into(),
+            network,
+        ),
+        None => State::new_for_testing(world, kura, queries),
+    };
     let policy = iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(
         Algorithm::ALL.to_vec(),
     )
@@ -676,7 +692,7 @@ pub fn funded_xor_state(holder: &AccountId, balance: u128) -> State {
     state
 }
 
-/// Initialize SCCP (Taira default parameters and the three route escrows) unless it already
+/// Initialize SCCP (Taira default parameters and the route escrows) unless it already
 /// exists, and add revision `revision` of `network` with `activation` and the cap
 /// `max_wrapped_supply`. `RegisterRoute` enactment is fail-closed, so tests seed their routes.
 pub fn install_value_route(

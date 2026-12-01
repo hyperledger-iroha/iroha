@@ -28,6 +28,7 @@ import "@contracts/sccp-errors"
 import "@contracts/sccp-fees"
 import "@contracts/sccp-finality"
 import "@contracts/sccp-messages"
+import "@contracts/sccp-profile"
 import "@contracts/sccp-recovery"
 import "@contracts/sccp-storage"
 import "@contracts/sccp-verify"
@@ -51,6 +52,39 @@ const TEST_VALIDITY_MS = 1209600000
 /// Value attached to a replayed fixture call: far above every step value, so
 /// a replayed outcome never depends on fees.
 const REPLAY_VALUE = 50000000000
+
+// ---------------------------------------------------------------------------
+// TON profiles (§2.1).
+
+/// `ton-mainnet`: the profile of the fixture scenarios and of the default
+/// test deployment.
+fun mainnetProfile(): SccpTonProfile {
+    return { globalId: SCCP_TON_MAINNET_GLOBAL_ID };
+}
+
+/// `ton-testnet`.
+fun testnetProfile(): SccpTonProfile {
+    return { globalId: SCCP_TON_TESTNET_GLOBAL_ID };
+}
+
+/// Sets `GLOBALID` of the emulated chain (config parameter 19). The emulator
+/// starts as TON mainnet (−239).
+///
+/// `testing.setConfig` also rewrites the unpacked price mirrors of the test's
+/// own VM, from the initial storage prices rather than the current ones the
+/// emulator charges. Only parameter 19 changes here, so the mirrors are put
+/// back: fees a test computes stay the fees the emulated contracts compute.
+fun setChainGlobalId(id: int) {
+    val unpacked = (testing.getC7OutsideContract().get(0) as tuple).get(14);
+    var config = testing.getConfig();
+    config.setParamRaw(19, beginCell().storeInt(id, 32).endCell());
+    expect(testing.setConfig(config)).toBeTrue();
+    var c7 = testing.getC7OutsideContract();
+    var params = c7.get(0) as tuple;
+    params.set(unpacked, 14);
+    c7.set(params, 0);
+    testing.setC7OutsideContract(c7);
+}
 
 // ---------------------------------------------------------------------------
 // Committees (§3.7).
@@ -506,7 +540,7 @@ fun historyLeaves(blocks: int, index: int, height: int, root: int, count: int): 
 // ---------------------------------------------------------------------------
 // Payloads.
 
-/// Taira→TON payload (§3.2) with a 35-byte sender.
+/// Taira→`ton-mainnet` payload (§3.2) with a 35-byte sender.
 fun inboundPayloadCell(
     nonce: int,
     revision: int,
@@ -524,8 +558,60 @@ fun inboundPayloadCell(
     );
 }
 
-/// Taira→TON payload (§3.2) with a `senderLen`-byte sender (1..=1024).
+/// Taira→`ton-mainnet` payload (§3.2) with a `senderLen`-byte sender
+/// (1..=1024).
 fun inboundPayloadWithSender(
+    nonce: int,
+    revision: int,
+    deadlineMs: int,
+    amount: int,
+    recipientHash: int,
+    senderLen: int,
+): cell {
+    return inboundPayloadFor(
+        mainnetProfile(),
+        nonce,
+        revision,
+        deadlineMs,
+        amount,
+        recipientHash,
+        senderLen,
+    );
+}
+
+/// Taira→TON payload (§3.2) of the lane to `profile` with a `senderLen`-byte
+/// sender (1..=1024). The profile is written from its constants, not through
+/// the contract's accessors.
+fun inboundPayloadFor(
+    profile: SccpTonProfile,
+    nonce: int,
+    revision: int,
+    deadlineMs: int,
+    amount: int,
+    recipientHash: int,
+    senderLen: int,
+): cell {
+    val testnet = profile.globalId == SCCP_TON_TESTNET_GLOBAL_ID;
+    return inboundPayloadOfRoute(
+        testnet ? SCCP_DOMAIN_TON_TESTNET : SCCP_DOMAIN_TON_MAINNET,
+        testnet ? SCCP_ROUTE_ID_TON_TESTNET : SCCP_ROUTE_ID_TON_MAINNET,
+        testnet ? SCCP_ROUTE_ID_TON_TESTNET_LEN : SCCP_ROUTE_ID_TON_MAINNET_LEN,
+        nonce,
+        revision,
+        deadlineMs,
+        amount,
+        recipientHash,
+        senderLen,
+    );
+}
+
+/// A Taira→TON payload (§3.2) with the destination domain `destDomain` and
+/// the `routeIdLen`-byte route id `routeId` as given, which need not belong
+/// to one profile.
+fun inboundPayloadOfRoute(
+    destDomain: int,
+    routeId: int,
+    routeIdLen: int,
     nonce: int,
     revision: int,
     deadlineMs: int,
@@ -537,7 +623,7 @@ fun inboundPayloadWithSender(
     w.writeUint(SCCP_PAYLOAD_KIND_TRANSFER, 1);
     w.writeUint(SCCP_PAYLOAD_VERSION, 1);
     w.writeUint(SCCP_DOMAIN_TAIRA, 4);
-    w.writeUint(SCCP_DOMAIN_TON, 4);
+    w.writeUint(destDomain, 4);
     w.writeUint(nonce, 8);
     w.writeUint(revision, 4);
     w.writeUint(deadlineMs, 8);
@@ -558,8 +644,8 @@ fun inboundPayloadWithSender(
     w.writeUint(0, 4);
     w.writeUint(recipientHash, 32);
     w.writeUint(SCCP_CODEC_CANONICAL_TEXT, 1);
-    w.writeUint(SCCP_ROUTE_ID_TON_LEN, 2);
-    w.writeUint(SCCP_ROUTE_ID_TON, SCCP_ROUTE_ID_TON_LEN);
+    w.writeUint(routeIdLen, 2);
+    w.writeUint(routeId, routeIdLen);
     return sccpSnakeCellFromChunks(w.chunks());
 }
 
@@ -583,18 +669,33 @@ fun snakeOfLength(len: int): cell {
     return sccpSnakeCellFromChunks(w.chunks());
 }
 
-/// `message_id`, leaf and parsed fields of an inbound payload for `minter`.
+/// The leaf of a `ton-mainnet` inbound payload for `minter`.
 fun inboundLeaf(networkId: int, payload: cell, minter: address): int {
-    val parsed = sccpParseInboundPayload(payload, TEST_REVISION, minter.accountId());
+    return inboundLeafFor(mainnetProfile(), networkId, payload, minter);
+}
+
+/// The `message_id` of a `ton-mainnet` inbound payload for `minter`.
+fun inboundMessageId(networkId: int, payload: cell, minter: address): int {
+    return inboundMessageIdFor(mainnetProfile(), networkId, payload, minter);
+}
+
+/// The leaf of an inbound payload of the lane to `profile` for `minter`.
+fun inboundLeafFor(profile: SccpTonProfile, networkId: int, payload: cell, minter: address): int {
     return sccpTransferLeaf(
-        sccpInboundMessageId(networkId, parsed.payloadHash),
+        inboundMessageIdFor(profile, networkId, payload, minter),
         minter.accountId(),
     );
 }
 
-fun inboundMessageId(networkId: int, payload: cell, minter: address): int {
-    val parsed = sccpParseInboundPayload(payload, TEST_REVISION, minter.accountId());
-    return sccpInboundMessageId(networkId, parsed.payloadHash);
+/// The `message_id` of an inbound payload of the lane to `profile`.
+fun inboundMessageIdFor(
+    profile: SccpTonProfile,
+    networkId: int,
+    payload: cell,
+    minter: address,
+): int {
+    val parsed = sccpParseInboundPayload(profile, payload, TEST_REVISION, minter.accountId());
+    return sccpInboundMessageId(profile, networkId, parsed.payloadHash);
 }
 
 // ---------------------------------------------------------------------------
@@ -611,11 +712,14 @@ struct Env {
     /// The pinned generation and its committee.
     generation: int
     committee: TestCommittee
+    /// The TON profile the minter is bound to; the helpers build payloads and
+    /// leaves of its lane.
+    profile: SccpTonProfile
 }
 
-/// Canonical initial data (§5.3.1) of a deployment pinned to `pin`, whose
-/// committee has the keys `keys` in canonical order. Nothing ties `keys` to
-/// `pin.root` here: `sccp_init` checks that.
+/// Canonical initial data (§5.3.1) of a `ton-mainnet` deployment pinned to
+/// `pin`, whose committee has the keys `keys` in canonical order. Nothing
+/// ties `keys` to `pin.root` here: `sccp_init` checks that.
 fun canonicalStorage(
     networkId: int,
     instance: int,
@@ -624,7 +728,29 @@ fun canonicalStorage(
     pin: InitialPin,
     keys: array<slice>,
 ): MinterStorage {
+    return canonicalStorageOn(
+        SCCP_TON_MAINNET_GLOBAL_ID,
+        networkId,
+        instance,
+        revision,
+        maxSupply,
+        pin,
+        keys,
+    );
+}
+
+/// [canonicalStorage] bound to the TON network with `GLOBALID = globalId`.
+fun canonicalStorageOn(
+    globalId: int,
+    networkId: int,
+    instance: int,
+    revision: int,
+    maxSupply: int,
+    pin: InitialPin,
+    keys: array<slice>,
+): MinterStorage {
     val config: MinterConfig = {
+        globalId,
         tairaNetworkId: networkId,
         consensusInstance: instance,
         routeRevision: revision,
@@ -696,19 +822,19 @@ fun pinnedMinterAddress(): address {
     return address.fromWorkchainAndHash(BASECHAIN, VEC_MINTER_ACCOUNT_ID);
 }
 
-/// Moves the deployed account `from` to the pinned minter address with its
+/// Moves the deployed account `from` to the fixture minter address `to` with its
 /// code, data and balance, and removes it at `from` (white box). The minter
 /// derives every child address from its own address at run time, so wallets
 /// and buckets follow the pinned address.
-fun relocateToPinned(from: address) {
+fun relocateToPinned(from: address, to: address) {
     var shard = testing.getShardAccount(from)!;
     val account = shard.account.load();
     if (account is TlbAccountInfo) {
         var info = account;
-        info.addr = pinnedMinterAddress();
+        info.addr = to;
         // `TlbAccountInfo` carries its own `0b1` union prefix
         shard.account = (info.toCell() as cell) as Cell<TlbAccount>;
-        testing.setShardAccount(pinnedMinterAddress(), shard);
+        testing.setShardAccount(to, shard);
         testing.setShardAccount(from, null);
         return;
     }
@@ -716,12 +842,18 @@ fun relocateToPinned(from: address) {
 }
 
 /// Deploys `storage`, completes it with `sccp_init` and places the
-/// initialized minter at the pinned account id `0:35…35`.
-fun deployPinned(storage: MinterStorage, deployer: address, value: coins): SccpTairaXorMinter {
+/// initialized minter at the fixture account id, which defaults to `0:35…35`.
+fun deployPinned(
+    storage: MinterStorage,
+    deployer: address,
+    value: coins,
+    accountId: int = VEC_MINTER_ACCOUNT_ID,
+): SccpTairaXorMinter {
     val (minter, res) = deployWithInit(storage, deployer, value);
     expect(res).toHaveSuccessfulDeploy({ to: minter.address });
-    relocateToPinned(minter.address);
-    val pinned = SccpTairaXorMinter.fromAddress(pinnedMinterAddress());
+    val target = address.fromWorkchainAndHash(BASECHAIN, accountId);
+    relocateToPinned(minter.address, target);
+    val pinned = SccpTairaXorMinter.fromAddress(target);
     expect(pinned.getSccpState().initialized).toBeTrue();
     return pinned;
 }
@@ -733,26 +865,46 @@ fun installPinned(storage: MinterStorage, deployer: address, value: coins): Sccp
     val minter = SccpTairaXorMinter.fromStorage(storage);
     val res = minter.deploy(deployer, { value, bounce: false });
     expect(res).toHaveSuccessfulDeploy({ to: minter.address });
-    relocateToPinned(minter.address);
+    relocateToPinned(minter.address, pinnedMinterAddress());
     return SccpTairaXorMinter.fromAddress(pinnedMinterAddress());
 }
 
-/// Deployed and initialized pinned minter with a committee of the first `n`
-/// test keys.
+/// Deployed and initialized pinned `ton-mainnet` minter with a committee of
+/// the first `n` test keys.
 fun setupEnvWith(n: int, maxSupply: int): Env {
     return setupEnvFunded(n, maxSupply, sccpMinterFloor() + grams("10"));
 }
 
 /// [setupEnvWith] deployed with `value` (below `MINTER_FLOOR` when small).
 fun setupEnvFunded(n: int, maxSupply: int, value: coins): Env {
+    return setupEnvOn(mainnetProfile(), TEST_REVISION, n, maxSupply, value);
+}
+
+/// A deployed and initialized pinned minter of route revision `revision`
+/// bound to `profile`. The emulator starts as TON mainnet, and a
+/// `ton-mainnet` deployment leaves its configuration untouched; for
+/// `ton-testnet` the chain's `GLOBALID` is set first. A test that deploys a
+/// `ton-mainnet` minter after a `ton-testnet` one restores the id itself
+/// (`setChainGlobalId`).
+fun setupEnvOn(
+    profile: SccpTonProfile,
+    revision: int,
+    n: int,
+    maxSupply: int,
+    value: coins,
+): Env {
     testing.setNow(T0);
+    if (profile.globalId != SCCP_TON_MAINNET_GLOBAL_ID) {
+        setChainGlobalId(profile.globalId);
+    }
     val deployer = testing.treasury("deployer");
     val committee = testCommittee(n, 0);
     val minter = deployPinned(
-        canonicalStorage(
+        canonicalStorageOn(
+            profile.globalId,
             VEC_NETWORK_ID,
             VEC_CONSENSUS_INSTANCE,
-            TEST_REVISION,
+            revision,
             maxSupply,
             defaultPin(committee),
             committee.keys,
@@ -767,7 +919,23 @@ fun setupEnvFunded(n: int, maxSupply: int, value: coins): Env {
         instance: VEC_CONSENSUS_INSTANCE,
         generation: TEST_GENERATION,
         committee,
+        profile,
     };
+}
+
+/// [setupEnvWith] for a `ton-testnet` minter on a chain with `GLOBALID = −3`.
+fun setupTestnetEnvWith(n: int, maxSupply: int): Env {
+    return setupEnvOn(
+        testnetProfile(),
+        TEST_REVISION,
+        n,
+        maxSupply,
+        sccpMinterFloor() + grams("10"),
+    );
+}
+
+fun setupTestnetEnv(): Env {
+    return setupTestnetEnvWith(4, TEST_MAX_SUPPLY);
 }
 
 fun setupEnv(): Env {
@@ -1021,14 +1189,16 @@ fun deliverAt(
     leafIndex: int,
     leafCount: int,
 ): Delivery {
-    val payload = inboundPayloadCell(
+    val payload = inboundPayloadFor(
+        env.profile,
         nonce,
         TEST_REVISION,
         deadlineMs,
         amount,
         recipient.accountId(),
+        TEST_SENDER_LEN,
     );
-    val leaf = inboundLeaf(env.networkId, payload, env.minter.address);
+    val leaf = inboundLeafFor(env.profile, env.networkId, payload, env.minter.address);
     val leaves = leavesWith(leaf, leafIndex, leafCount);
     val x = blockX(env.networkId, generation, committee.root(), height, leaves);
     return {
@@ -1036,7 +1206,7 @@ fun deliverAt(
         x,
         cert: certifyFor(env, committee, x),
         proof: messageProofCell(leafIndex, treePath(leaves, leafIndex), payload, ownBlockRef(x)),
-        messageId: inboundMessageId(env.networkId, payload, env.minter.address),
+        messageId: inboundMessageIdFor(env.profile, env.networkId, payload, env.minter.address),
     };
 }
 
@@ -1440,6 +1610,7 @@ fun fastPauseControl(nonce: int, parliamentPaused: bool, fastPauseUntilMs: int):
 /// The leaf Taira records for `control` on the lane to `env.minter`.
 fun controlLeafOf(env: Env, control: TestControl): int {
     return sccpControlLeaf(
+        env.profile,
         env.networkId,
         env.minter.address.accountId(),
         TEST_REVISION,
@@ -1793,6 +1964,7 @@ fun replayEnvOf(
         instance: VEC_CONSENSUS_INSTANCE,
         generation: pin.generation,
         committee: { keys, secrets: [] },
+        profile: mainnetProfile(),
     };
 }
 
