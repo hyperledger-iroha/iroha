@@ -4910,7 +4910,7 @@
    "crates/fastpq_prover/src/metal_config.rs": ["poseidon"],
    "crates/fastpq_prover/src/metal_digest384.rs": ["digest384", "poseidon"],
    "crates/fastpq_prover/src/metal_helper_tests.rs": ["poseidon"],
-   "crates/fastpq_prover/src/metal_keccak256.rs": ["keccak", "sha3"],
+   "crates/fastpq_prover/src/metal_keccak256.rs": ["digest384", "keccak", "sha3"],
    "crates/fastpq_prover/src/metal_tests.rs": ["digest384", "iroha-hash", "poseidon", "sha3"],
    "crates/fastpq_prover/src/ordering.rs": ["iroha-hash"],
    "crates/fastpq_prover/src/poseidon.rs": ["poseidon"],
