@@ -1342,3 +1342,70 @@ fn named_profile_artifact_verification_and_lifecycle_guidance_preserve_exact_ide
     assert!(lifecycle::LifecycleHook::from_artifact(&request.artifact).is_none());
     Ok(())
 }
+
+#[test]
+fn transaction_intent_readback_matches_each_original_and_refuses_a_substituted_review() -> Result<()>
+{
+    let (config, record) = fixture()?;
+    let service = DeploymentService::new(config)?;
+    let prepared = PreparedDeployment {
+        record: record.clone(),
+    };
+    let expected = prepared.preflight().clone();
+    let temporary = tempfile::tempdir()?;
+    let path = temporary.path().join("journal");
+    service.persist(&prepared, &path)?;
+    let original = std::fs::read(path.join("plan.json"))?;
+    let collect = |intent: DeploymentTransactionIntent<'_>| {
+        (
+            intent.name.to_owned(),
+            intent.transaction_hash.to_owned(),
+            intent.payload.clone(),
+        )
+    };
+    let originals = record
+        .transactions
+        .iter()
+        .map(|step| {
+            let signed = decode_transaction(step)?;
+            Ok((
+                step.name.clone(),
+                signed.hash().to_string(),
+                signed.payload().clone(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(!originals.is_empty());
+    let mut fresh = Vec::new();
+    prepared.visit_transaction_intents(|intent| fresh.push(collect(intent)))?;
+    assert_eq!(fresh, originals);
+    let mut retained = Vec::new();
+    service.visit_retained_transaction_intents(&path, &expected, |intent| {
+        retained.push(collect(intent))
+    })?;
+    assert_eq!(retained, originals);
+    assert_eq!(std::fs::read(path.join("plan.json"))?, original);
+
+    let mut wrong_review = expected.clone();
+    wrong_review.transaction_hashes.reverse();
+    assert_ne!(wrong_review.transaction_hashes, expected.transaction_hashes);
+    assert!(
+        service
+            .visit_retained_transaction_intents(&path, &wrong_review, |_| panic!(
+                "an unreviewed plan exposed a transaction"
+            ))
+            .is_err()
+    );
+
+    let mut damaged = record;
+    damaged.transactions.last_mut().unwrap().norito_hex.clear();
+    std::fs::write(path.join("plan.json"), norito::json::to_vec(&damaged)?)?;
+    assert!(
+        service
+            .visit_retained_transaction_intents(&path, &expected, |_| panic!(
+                "invalid later step exposed an earlier intent"
+            ))
+            .is_err()
+    );
+    Ok(())
+}

@@ -23,6 +23,13 @@ provenance; neither the receipt nor readback claims that provenance was replaced
 An owned domain acquired through the canonical paid `EnsureAlias` flow supplies
 only the exact alias scope needed within that domain.
 
+`PreparedDeployment::visit_transaction_intents` exposes each step name, signed
+transaction hash and original payload for review before submission. For a retained
+journal, `DeploymentService::visit_retained_transaction_intents` requires the
+original signing authority and the caller’s independently retained full preflight.
+It authenticates all journal steps before visiting any payload and performs the
+review locally.
+
 Artifact-derived `LifecycleHook` and `DeploymentLifecycleGuidance` let native
 frontends explain a required initialization call separately from the Applied
 deployment receipt. Guidance never claims the hook's current state or submits
