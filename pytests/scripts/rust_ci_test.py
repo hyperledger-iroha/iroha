@@ -1505,9 +1505,10 @@ def test_swap_routing_preserves_network_ownership_and_focused_guard(binary_packa
     network = result["binary_matrix"]["include"]
     def members(rows):
         return [p for row in rows for p in row["packages"].split(",")]
-    assert sorted(members(swap) + members(standard) + members(network)) == sorted(packages)
+    node = result["node_packages"].split(",") if result["has_node_rust"] else []
+    assert sorted(node + members(swap) + members(standard) + members(network)) == sorted(packages)
     assert sorted(members(network)) == sorted(binary_packages)
-    assert ("iroha_core" in members(swap)) == ("iroha_core" not in binary_packages)
+    assert ("iroha_core" in node) == ("iroha_core" not in binary_packages)
     assert ("iroha_core_other" in members(standard)) == ("iroha_core" in binary_packages)
     assert next(row for row in swap if "new_execution_package" in row["packages"])["lane"] == "execution"
     budgets = [row for row in swap if row["compile_unit_budget"]]
@@ -1622,3 +1623,95 @@ def test_privacy_workflow_keeps_the_selected_shared_feature_group() -> None:
     assert result["binary_matrix"]["include"][0]["packages"] == "iroha_pasta"
     assert [row["packages"] for row in result["swap_matrix"]["include"]] == ["ivm"]
     assert result["privacy_compile_unit_budget"]
+
+
+@pytest.mark.parametrize(("packages", "pool"), [
+    (("iroha_core",), "node"),
+    (("iroha_core", "iroha_cli_lib", "iroha_torii"), "node"),
+    (("iroha_cli_lib",), "swap"),
+    (("iroha_cli", "iroha_cli_lib", "iroha_config"), "swap"),
+    (("iroha_cli", "iroha_torii"), "standard"),
+    (("iroha_cli_lib_extra",), "standard"),
+    ((), ""),
+])
+def test_node_routes_core_or_the_required_cli_host(packages, pool, tmp_path) -> None:
+    """Only the selected Core graph needs the archive, and small CLI tests need SSH."""
+    selection = rust_ci.Classification((), packages, packages, {"node": packages} if packages else {}, False, ())
+    result = selection.as_dict()
+    assert result["has_node_rust"] is (pool == "node")
+    assert result["has_swap_rust"] is (pool == "swap")
+    assert result["has_standard_rust"] is (pool == "standard")
+    assert result["has_binary_free_rust"] is bool(packages)
+    assert result["node_packages"] == (",".join(packages) if pool == "node" else "")
+    if pool in ("standard", "swap"):
+        [row] = result[f"{pool}_matrix"]["include"]
+        assert row["lane"] == "node" and row["packages"] == ",".join(packages)
+    output = tmp_path / "output"
+    rust_ci._write_github_output(output, selection)
+    fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert fields["has_node_rust"] == str(pool == "node").lower()
+    assert fields["node_packages"] == result["node_packages"]
+
+
+def test_full_node_route_preserves_the_original_package_and_feature_selection() -> None:
+    """Keep the complete native group together after routing the independent network test."""
+    manifest = rust_ci.load_lane_manifest()
+    packages = manifest.lanes["node"]
+    selection = rust_ci.Classification((), packages, packages, {"node": packages}, True, (),
+                                       package_binaries=manifest.package_binaries).as_dict()
+    [original] = selection["binary_free_matrix"]["include"]
+    [network] = selection["binary_matrix"]["include"]
+    assert network["packages"] == "iroha_test_network"
+    assert original["package_count"] == len(packages) - 1
+    assert original["packages"] == selection["node_packages"]
+    assert sorted((*selection["node_packages"].split(","), network["packages"])) == sorted(packages)
+    assert not selection["has_swap_rust"] and not selection["has_standard_rust"]
+    [test] = rust_ci.commands_for_checks(selection["node_packages"].split(","), ["test"])
+    assert test[test.index("--features") + 1].split(",") == [
+        "iroha_torii/test-fixtures", "iroha_release_bundle/dev-tools", "iroha_core/dev-tools",
+    ]
+
+
+def test_node_workflow_builds_the_selected_group_and_requires_every_whole_harness() -> None:
+    """The verified archive, exact worker selection, and mandatory receipts share one source checkout."""
+    caller = (ROOT / ".github/workflows/pr.yml").read_text()
+    assert "if: needs.rust_changes.outputs.has_node_rust == 'true'" in caller
+    assert "uses: ./.github/workflows/rust_node_tests.yml" in caller
+    assert "packages: ${{ needs.rust_changes.outputs.node_packages }}" in caller
+    assert "scripts/tests/node_test_archives_test.py" in caller
+    workflow = (ROOT / ".github/workflows/rust_node_tests.yml").read_text()
+    build, rest = workflow.split("\n  tests:\n")
+    workers, verify = rest.split("\n  verify:\n")
+    assert "shared-key: rust-lane-1.99.1-node" in build
+    assert '--packages "$NODE_PACKAGES" --checks clippy,build,doc' in build
+    assert 'ci/node_test_archives.py --build --packages "$NODE_PACKAGES"' in build
+    assert "ci/node_test_archives.py --plan target/ci/node/complete.json" in build
+    for group in ("core", "torii", "other"):
+        assert f"if: contains(fromJSON(steps.plan.outputs.matrix).include.*.group, '{group}')" in build
+        assert f"name: node-native-archive-{group}" in build
+        assert f"path: target/ci/node/{group}.tar.zst" in build
+    for stage in (build, workers):
+        assert "uses: ./.github/actions/start-archived-test-container" in stage
+        assert "image: ${{ inputs.image }}" in stage and "timeout-minutes: 360" in stage
+        assert "contains(format(',{0},', inputs.packages), ',iroha_cli_lib,')" in stage
+        assert "--env CARGO_BUILD_WARNINGS=deny --env CI --env GITHUB_ACTIONS" in stage
+        assert "--env GITHUB_WORKSPACE --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS" in stage
+    assert "matrix.group == 'other' &&" in workers
+    assert "needs: build" in workers and "fail-fast: false" in workers
+    assert "matrix: ${{ fromJSON(needs.build.outputs.matrix) }}" in workers
+    assert "name: node-native-coverage-complete" in workers
+    assert "name: node-native-archive-${{ matrix.group }}" in workers
+    assert 'ci/node_test_archives.py --run "$GROUP"' in workers
+    assert '--input target/ci/node --receipt "target/ci/node/receipt-$GROUP.json"' in workers
+    assert "name: node-native-coverage-${{ matrix.group }}" in workers
+    assert "if: always()" in verify and "needs: [build, tests]" in verify
+    assert 'test "$BUILD" = success' in verify and 'test "$TESTS" = success' in verify
+    assert "pattern: node-native-coverage-*" in verify
+    assert "ci/node_test_archives.py --verify target/ci/node" in verify
+    assert "continue-on-error:" not in workflow
+    action = (ROOT / ".github/actions/start-archived-test-container/action.yml").read_text()
+    assert action.index("uses: ./.github/actions/start-core-test-container") < action.index("sha256sum --check")
+    assert "openssh-client: ${{ inputs.openssh-client }}" in action
+    assert "docker exec iroha-core-tests cargo nextest --version" in action
+    privacy = (ROOT / ".github/workflows/rust_privacy_tests.yml").read_text()
+    assert privacy.count("uses: ./.github/actions/start-archived-test-container") == 2

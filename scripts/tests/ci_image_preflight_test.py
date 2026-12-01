@@ -16,7 +16,7 @@ COUNTS = {
     "nightly_sumeragi.yml": 10,
     "nightly_sumeragi_soak.yml": 2,
     "openapi.yml": 1,
-    "pr.yml": 12,
+    "pr.yml": 13,
     "pr_python_static.yml": 1,
     "publish.yml": 1,
     "publish_custom.yml": 1,
