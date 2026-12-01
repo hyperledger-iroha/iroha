@@ -49,7 +49,7 @@ jobs:
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = de7e6d35f9d40c3c1e5aa84117a94dfd28073947
+          test "$(git cat-file commit HEAD | sed -n "s/^parent //p")" = d65702d4a75166be410fad98685153f906b297b9
           echo 'a149327bca8c718781ca23785ddec103ecf75b4e3ecfe2e27b40ee69d4ea973d  integration_tests/tests/child_runtime_admin.rs' | sha256sum --check
           echo 'be92dd85c6d3a8b83e4c7e9bc7df4b1c8e263a2b610315cec483a97c4a1d1f22  integration_tests/tests/misc.rs' | sha256sum --check
           git diff --quiet HEAD
@@ -77,6 +77,7 @@ jobs:
           rm "$archive"
           echo 'Using original run 46646541782 binary artifact 15511377013 (PR head 60c694df9779f8bea41074717c33cdb28214ac85).'
       - name: Prepare the network binaries and private test directories
+        id: programs
         shell: bash
         run: |
           set -euo pipefail
@@ -102,7 +103,7 @@ jobs:
             printf 'TEST_NETWORK_BIN_SORAFS_CLI=%s/sorafs_cli\n' "$binaries"
           } >> "$GITHUB_ENV"
       - name: Exercise misc_status_endpoints_smoke
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
         shell: bash
         timeout-minutes: 100
         env:
@@ -131,7 +132,7 @@ jobs:
           if rc or not seen or not passed: raise SystemExit(rc or 1)
           PYTHON
       - name: Exercise four_validators_authorize_support_activate_and_restart_child_runtime
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
         shell: bash
         timeout-minutes: 100
         env:
