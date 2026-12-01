@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::state::{World, WorldBlock, generic_carrier_storage::CarrierFixtureStorage};
+use iroha_allocation::{AllocationRefusal, ChargedBufferError};
 use iroha_data_model::runtime::{
     carrier::{CarrierStorageKeyV1, CarrierValueV1, encode_carrier_key_v1, encode_carrier_v1},
     definition::{
@@ -159,14 +160,29 @@ fn actual_physical_rows_commit_only_virtual_names_bare_keys_and_bare_values() {
         }),
         None
     );
+    let storage_budget = AllocationBudget::new(0);
+    let capture_bytes = output.budget().reserved_bytes();
     let refusal = output
-        .build_carrier(&selected, &AllocationBudget::new(0), &block)
+        .build_carrier(&selected, &storage_budget, &block)
         .err()
         .expect("original pool refusal");
-    assert!(matches!(
-        refusal,
-        KeyedCaptureError::Tree(KeyedStateError::Admission(_))
-    ));
+    let KeyedCaptureError::Tree(KeyedStateError::Buffer(ChargedBufferError::Admission(
+        AllocationRefusal::ExceedsLimit {
+            requested_bytes,
+            limit_bytes,
+        },
+    ))) = refusal
+    else {
+        panic!("unexpected leaf storage refusal: {refusal:?}");
+    };
+    // The first leaf stores its table name, separator, bare u16 key and bare u16 value.
+    assert_eq!(
+        requested_bytes,
+        "app.z_rows".len() + 1 + 2 * size_of::<u16>()
+    );
+    assert_eq!(limit_bytes, storage_budget.limit_bytes());
+    assert_eq!(storage_budget.reserved_bytes(), 0);
+    assert_eq!(output.budget().reserved_bytes(), capture_bytes);
 }
 
 #[test]
