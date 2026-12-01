@@ -31103,6 +31103,17 @@
           ]
         },
         {
+          "reason": "JSON Schema oneOf accepts exactly one matching branch. The MCP argument validator stops counting after the second match so it can reject ambiguous input.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/mcp.rs",
+              "sites": {
+                ".take(2)": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "The finalized physical-transfer owner reads at most two matching source-call identities solely to distinguish exactly one match from duplicates. The following count != 1 rejects DuplicateSourceCall; two is a uniqueness-check sentinel, not an admissible source-entry limit. PhysicalTransferWork::SourceEntries still enforces limits.max_source_entries before this join.",
           "files": [
             {

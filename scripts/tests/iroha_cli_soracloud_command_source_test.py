@@ -15,7 +15,7 @@ PREIMAGE_SHA256 = "aa1a2f2e6113915b33107d68d255f66194bd3813f853bd031125fe4459a57
 
 HELPER_START = "struct SoracloudCli<'a>"
 HELPER_END = "async fn wait_for_soracloud_json_command"
-HELPER_HASH = "fb04d7521419f56ecdd70a298d21b1dc55a72db545d6cc089087136cae495b64"
+HELPER_HASH = "87a553bd468396a9a76c4ad7544ecb74dbbcf571743477829d3b27d9ce1b3c80"
 
 # Hash, bounded-success calls, bounded raw calls, shared success assertions, live network.
 FUNCTION_CONTRACTS = {'soracloud_status_uses_live_torii_control_plane': ('4e4817290b210fcf8e7290a556a04959ee05a0c357413208c659b4e36f8d351d',
@@ -23,12 +23,12 @@ FUNCTION_CONTRACTS = {'soracloud_status_uses_live_torii_control_plane': ('4e4817
                                                     1,
                                                     0,
                                                     True),
- 'soracloud_mutations_use_live_torii_control_plane': ('490d3eb5c825479238735b71dd002760bad11819579e61b292ca443ff2c8afd0',
+ 'soracloud_mutations_use_live_torii_control_plane': ('3a1a503b6e728fc7c2cc4912016ad446792a98d292be940bd1b3304a045a95a0',
                                                       0,
                                                       0,
                                                       4,
                                                       True),
- 'soracloud_scr_host_admission_rejects_invalid_manifests_live_torii_control_plane': ('06b3e11efa89201ed28bf3aa3ec915e18c70e51ab64fee3210552a4f9357ef60',
+ 'soracloud_scr_host_admission_rejects_invalid_manifests_live_torii_control_plane': ('8838a8ce486cb4580d602439670da50f9eb6ae0749a1b0cf1e3df6ccf588e9c1',
                                                                                      0,
                                                                                      2,
                                                                                      0,
@@ -38,37 +38,37 @@ FUNCTION_CONTRACTS = {'soracloud_status_uses_live_torii_control_plane': ('4e4817
                                                                                 0,
                                                                                 0,
                                                                                 True),
- 'soracloud_hf_shared_lease_commands_use_live_torii_control_plane': ('8162ba24b0a3add844b47c1b730a039f040f97976c86aa6ad5cdf8d02e03d466',
+ 'soracloud_hf_shared_lease_commands_use_live_torii_control_plane': ('3eca753c1319a0187e2c78f045c74b01d1ccd0ebdb4f10f98ce7798725065e93',
                                                                      0,
                                                                      0,
                                                                      6,
                                                                      True),
- 'soracloud_hf_pre_expiry_renewal_queues_and_promotes_next_window': ('3598c6aed3746dd466a64917aa96a3746b10d3b3bef049b3f7a923656d867a07',
+ 'soracloud_hf_pre_expiry_renewal_queues_and_promotes_next_window': ('e285bd1a4e513c9e338f8469c7370e13a527caadb424eb9360ecdfb771b7c4ee',
                                                                      0,
                                                                      0,
                                                                      4,
                                                                      True),
- 'soracloud_hf_shared_lease_prorates_refunds_across_multiple_accounts': ('9b5d225ebc2e75529d2ee4aa85632b8eb2e0c581874c54b83dd0671b27f0b462',
+ 'soracloud_hf_shared_lease_prorates_refunds_across_multiple_accounts': ('cd308d2a17e5d753c1186e2f198baba89f19b438d489302f4c151da3a54db27f',
                                                                          0,
                                                                          0,
                                                                          3,
                                                                          True),
- 'soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback': ('c7aace7264a816bfaa02ccdb655e998db821ca0e3f6629de5a6d26555bc74376',
+ 'soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback': ('81fe8492caf8e56b58e564cf8342f636811ff3c7e923caac1cb4975ccd6e210e',
                                                                           8,
                                                                           0,
                                                                           0,
                                                                           True),
- 'soracloud_agent_autonomy_controls_use_live_torii_control_plane': ('088fb5c60479e33dcaa2c843f4aed6e2f8cec141328571b5c8389fc605839a42',
+ 'soracloud_agent_autonomy_controls_use_live_torii_control_plane': ('09f64faf178a03eeb8452411f2fbf54504fd16a4f0b54190d45af4cef3d9c39c',
                                                                     4,
                                                                     0,
                                                                     0,
                                                                     True),
- 'soracloud_agent_wallet_mailbox_and_lease_recovery_use_live_torii_control_plane': ('41beb959959359f9a76ccaa3371098e485674fc0096ff6977ac08dd7c2fe61f5',
+ 'soracloud_agent_wallet_mailbox_and_lease_recovery_use_live_torii_control_plane': ('987e8499d087824b6f759bfe675b7bcc3aa7a0cbdf9d34da1e7cdf4047c5a7f1',
                                                                                     11,
                                                                                     1,
                                                                                     0,
                                                                                     True),
- 'soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_control_plane': ('39f31fcac6a263db1052d55974d7017d1835cc2d9cef5642e1f1f3b11d7b2855',
+ 'soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_control_plane': ('ef82fcc802eebf7a41ad12fc25485eb4ac9e0d170c82ff35a79a96679bd52b7e',
                                                                                         12,
                                                                                         0,
                                                                                         0,
@@ -97,7 +97,9 @@ FUNCTION_CONTRACTS = {'soracloud_status_uses_live_torii_control_plane': ('4e4817
 REQUIRED_HELPER_TOKENS = (
     "cwd: &'a Path",
     "config: &'a ProgramConfig",
-    'command.current_dir(self.cwd).arg("soracloud");',
+    '.current_dir(self.cwd)',
+    '.args(["--fee-payer", "authority"])',
+    '.arg("soracloud");',
     "command.envs(self.config.envs());",
     "Ok(tokio_output_with_timeout(command, process_timeout()).await?)",
     "failure_context: &'static str",
@@ -366,6 +368,19 @@ class IrohaCliSoracloudCommandSourceTests(unittest.TestCase):
     def test_control_plane_diagnostic_mutation_is_rejected(self) -> None:
         old = 'assert_soracloud_success(&deploy, "hf-join");'
         self.assert_rejected(_replace_once(self.source, old, old.replace("hf-join", "hf-status")))
+
+    def test_command_fee_payer_must_be_the_authority(self) -> None:
+        old = '.args(["--fee-payer", "authority"])'
+        helper = _helper_region(self.source)
+        changed = _replace_once(helper, old, old.replace("authority", "sponsor"))
+        self.assert_rejected(_replace_once(self.source, helper, changed))
+
+    def test_lease_audit_action_cannot_be_replaced_by_the_command_label(self) -> None:
+        name = "soracloud_hf_shared_lease_commands_use_live_torii_control_plane"
+        original = 'join_payload\n            .get("latest_audit_event")'
+        self.assert_rejected(_replace_in_function(
+            self.source, name, original, original.replace("latest_audit_event", "action")
+        ))
 
     def test_helper_argument_emission_mutation_is_rejected(self) -> None:
         old = "$(command.arg($arg);)+"
