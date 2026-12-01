@@ -48,6 +48,21 @@ pub(crate) fn checked_ed25519_verifying_key_from_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Create an owner-private directory for fixtures whose readers verify ancestor custody.
+    pub(super) fn private_test_tempdir_in(base: std::path::PathBuf) -> tempfile::TempDir {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("soranet-relay-test-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        builder
+            .tempdir_in(base)
+            .expect("create private test directory")
+    }
+
     const SMALL_ORDER_ED25519_POINT: [u8; ed25519_dalek::PUBLIC_KEY_LENGTH] = [
         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0,

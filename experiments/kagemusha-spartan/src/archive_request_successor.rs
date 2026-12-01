@@ -106,6 +106,7 @@ pub(in crate::native::engine) fn append(
     }
 }
 
+#[cfg(test)]
 pub(in crate::native::engine) fn expected_words(bytes: &[u8]) -> Vec<Fp> {
     assert_eq!(bytes.len(), request::BODY_BYTES + request::SIGNATURE_BYTES);
     bytes

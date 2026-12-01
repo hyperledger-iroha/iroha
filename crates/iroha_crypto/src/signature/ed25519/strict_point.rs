@@ -107,7 +107,8 @@ pub(crate) fn is_strict_encoding(bytes: &[u8; 32]) -> bool {
     let mut wp = root_u + root_u;
     let mut e2 = e.square();
     let twice_e = e + e;
-    let up = u + u + A * e2 - (twice_e + twice_e) * root_product;
+    let twice_u = u + u;
+    let up = twice_u + A * e2 - (twice_e + twice_e) * root_product;
 
     // Invert the second 2-isogeny. For nonsquare up, switch to the isomorphic
     // model scaled by sqrt(2up), taking the other preimage with negative w.

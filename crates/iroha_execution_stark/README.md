@@ -158,7 +158,9 @@ cargo test -p iroha_execution_stark --release
 optional lookups-per-helper (1–4); anything else exits with status 2. It prints the binary hash,
 arguments, Rayon threads, circuit identity, replay digest and proof hash before the timings. The
 benchmark selects `prove_with_phase_timings` when its timing variable is present. Library callers
-can use that entry point to obtain the same report for one proof. The ordinary `prove` entry
+can use that entry point to obtain the same report for one proof. Phase CPU time counts all
+process threads. Windows samples kernel and user time with `GetProcessTimes` and reports
+`unavailable` for a phase when either sample fails. The ordinary `prove` entry
 point leaves phase timing disabled.
 
 The tests cover field, NTT, Merkle, transcript and FRI units, a toy game with tampering and

@@ -3985,7 +3985,7 @@ where
         }
         "sorafs-gateway" => {
             let remaining: Vec<String> = args.collect();
-            let command = sorafs::parse_gateway_cli(remaining.into_iter())?;
+            let command = sorafs::parse_gateway_cli(remaining)?;
             Ok(CommandKind::SorafsGatewayCli {
                 command: Box::new(command),
             })
@@ -14504,10 +14504,17 @@ fn openapi_path_identity(path: &Path) -> PathBuf {
     normalized
 }
 fn parse_gate_date(value: &str) -> Result<Date, Box<dyn Error>> {
-    let spec = format_description::parse("[year]-[month]-[day]")
+    let spec = format_description::parse_borrowed::<1>("[year]-[month]-[day]")
         .map_err(|err| -> Box<dyn Error> { format!("invalid gate date spec: {err}").into() })?;
     Date::parse(value, &spec)
         .map_err(|err| -> Box<dyn Error> { format!("invalid date `{value}`: {err}").into() })
+}
+#[test]
+fn gate_date_accepts_a_leap_day_and_rejects_invalid_dates() {
+    let date = parse_gate_date("2024-02-29").expect("valid leap day");
+    assert_eq!(date.to_calendar_date(), (2024, time::Month::February, 29));
+    assert!(parse_gate_date("2023-02-29").is_err());
+    assert!(parse_gate_date("20240229").is_err());
 }
 fn parse_attachment_spec(spec: &str) -> Result<(String, PathBuf), Box<dyn Error>> {
     let Some((label, path)) = spec.split_once('=') else {

@@ -16,8 +16,8 @@ use crate::{
     ipa::{Aff, Claim, F, Gens, add_weighted_source, s_vector},
 };
 use ff::{Field, PrimeField};
-use group::{Curve, Group};
 use iroha_pasta::msm::{MemoryBudget, SharedMemoryBudget, msm_public, msm_public_cancellable};
+#[cfg(test)]
 use iroha_pasta::poseidon::PoseidonField;
 use iroha_pasta::{PastaAffine, PastaCurve};
 use rayon::prelude::*;
@@ -124,6 +124,7 @@ impl Layout {
 
 #[derive(Clone)]
 pub struct Trace<C: PastaCurve> {
+    #[cfg(test)]
     pub relation: [u8; 32],
     pub layout: Layout,
     pub shared: Vec<u128>,
@@ -550,6 +551,7 @@ where
 }
 
 /// Fresh operation entropy is mandatory at production call sites.
+#[cfg(test)]
 pub fn prove<C: PastaCurve>(
     gens: &Gens<C>,
     relation: [u8; 32],
@@ -562,6 +564,7 @@ where
 {
     prove_with_rng(gens, relation, sources, &mut entropy.stream(purpose))
 }
+#[cfg(test)]
 pub(crate) fn prove_with_rng<C: PastaCurve>(
     gens: &Gens<C>,
     relation: [u8; 32],
@@ -573,6 +576,7 @@ where
 {
     prove_with_rng_at(gens, relation, sources, BLOCK_DEPTH, rng)
 }
+#[cfg(test)]
 fn prove_with_rng_at<C: PastaCurve>(
     gens: &Gens<C>,
     relation: [u8; 32],
@@ -967,6 +971,7 @@ pub fn trace<C: PastaCurve>(
     shared.push(0);
     assert_eq!(shared.len(), layout.len);
     Some(Trace {
+        #[cfg(test)]
         relation,
         layout,
         shared,
@@ -983,13 +988,14 @@ pub fn trace<C: PastaCurve>(
         commitment,
     })
 }
+#[cfg(test)]
 pub fn verify<C: PastaCurve>(gens: &Gens<C>, relation: [u8; 32], fold: &Fold<C>) -> bool {
     trace(gens, relation, fold).is_some() && decide(gens, &fold.output)
 }
 
 #[path = "generator_claim_scalar.rs"]
 mod scalar;
-pub use scalar::{ScalarPorts, append_scalar};
+pub use scalar::append_scalar;
 
 #[cfg(test)]
 #[path = "generator_claim_blocks_tests.rs"]

@@ -27,8 +27,6 @@ pub struct Witness {
 
 pub(crate) struct MapCells {
     pub pending_root: Source,
-    pub fee_root: Source,
-    pub has_fee: Source,
 }
 
 fn source(array: usize, cell: usize) -> Source {
@@ -143,9 +141,5 @@ pub(crate) fn append(
         joins.eq(a.linear(), b.linear());
     }
     w.push(joins.a);
-    MapCells {
-        pending_root,
-        fee_root,
-        has_fee: source(local, has_fee),
-    }
+    MapCells { pending_root }
 }

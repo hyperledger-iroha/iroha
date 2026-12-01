@@ -19,10 +19,13 @@ SOURCES = frozenset((
     'crates/iroha_pasta/src/field/fp.rs',
     'crates/iroha_pasta/src/field/fq.rs',
     'crates/iroha_pasta/src/field/mod.rs',
+    'crates/iroha_pasta/src/field/sqrt.rs',
     'crates/iroha_pasta/src/params.rs',
     'crates/iroha_pasta/src/poseidon/mod.rs',
+    'crates/iroha_pasta/src/poseidon/partial.rs',
     'crates/iroha_pasta/src/poseidon/rp57_fp.bin',
     'crates/iroha_pasta/src/poseidon/rp57_fq.bin',
+    'crates/iroha_plonk/src/contract.rs',
     'crates/iroha_plonk/src/pcs/ipa/generator_prefix.rs',
     'crates/iroha_plonk/src/pcs/ipa/mod.rs',
     'crates/iroha_plonk/src/transcript/mod.rs',
@@ -45,7 +48,8 @@ SOURCES = frozenset((
 ))
 INPUT_DOMAIN = int.from_bytes(b'pipa-in1', 'little')
 PURPOSES = {'SigmaBatch': (1, b'sigfold1'), 'AInitial': (0, b'a0pfold1'),
-            'AContinuation': (0, b'acpfold1'), 'ATerminal': (0, b'atpfold1')}
+            'AContinuation': (0, b'acpfold1'), 'ATerminal': (0, b'atpfold1'),
+            'FoldWrapPallas': (0, b'fwpfold1'), 'FoldWrapVesta': (1, b'fwvfold1')}
 DOMAIN = int.from_bytes(b'pipa-as1', 'little')
 IV = (1 << 64, 0, 0)
 K = 16

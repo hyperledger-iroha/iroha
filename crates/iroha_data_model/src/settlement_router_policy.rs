@@ -1,13 +1,13 @@
 //! Committed settlement router policy of a chain.
 //!
-//! [`SettlementRouterPolicyV1`] is the typed payload of the custom parameter
-//! [`SettlementRouterPolicyV1::PARAMETER_ID_STR`]. It carries the inputs of the
+//! [`SettlementRouterPolicyV1`](crate::settlement_router_policy::SettlementRouterPolicyV1) is the typed payload of the custom parameter
+//! [`SettlementRouterPolicyV1::PARAMETER_ID_STR`](crate::settlement_router_policy::SettlementRouterPolicyV1::PARAMETER_ID_STR). It carries the inputs of the
 //! deterministic XOR settlement router: the TWAP window, the base safety
 //! margin, the buffer guard-rail thresholds and the buffer coverage horizon.
 //!
 //! Like `content_policy_v1`, a root recognizes it only after a governed change
 //! set activates the Parameter definition the release publishes for it;
-//! activation writes [`SettlementRouterPolicyV1::protocol_default`], and an
+//! activation writes [`SettlementRouterPolicyV1::protocol_default`](crate::settlement_router_policy::SettlementRouterPolicyV1::protocol_default), and an
 //! authorized `SetParameter` then changes it with effect from the next block.
 //! A root that does not recognize it applies the protocol default.
 //!

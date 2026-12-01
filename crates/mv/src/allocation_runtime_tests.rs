@@ -47,14 +47,17 @@ fn real_epoch_reclamation_returns_capacity_and_its_release_notification() {
     assert!(poll(&mut wait, &wakes).is_pending());
     drop(unrelated_pin);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while budget.reserved_bytes() != registration_bytes {
+    // Another collector can refund the credits before it publishes the wake.
+    while wakes.0.load(SeqCst) == 0 {
         assert!(
             Instant::now() < deadline,
-            "retired allocation was not reclaimed"
+            "epoch reclamation did not wake the pending reservation"
         );
         crossbeam_epoch::pin().flush();
         std::thread::yield_now();
     }
+    assert_eq!(budget.reserved_bytes(), registration_bytes);
+    assert_eq!(wakes.0.load(SeqCst), 1);
     assert!(poll(&mut wait, &wakes).is_ready());
     drop(budget.try_reserve(allocation).unwrap());
     drop(wait);

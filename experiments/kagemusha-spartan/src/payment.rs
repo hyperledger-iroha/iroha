@@ -52,6 +52,7 @@ pub fn proof_digest(pair: &[u8]) -> Result<Fp, &'static str> {
 
 pub struct Digests {
     pub proof: Fp,
+    #[cfg(test)]
     pub package: Fp,
     pub payment: Fp,
 }
@@ -84,6 +85,7 @@ pub fn digests(
     assert_eq!(transcript.len(), TRANSCRIPT_BYTES);
     Ok(Digests {
         proof,
+        #[cfg(test)]
         package,
         payment: byte_digest(PAYMENT_DOMAIN, &transcript),
     })
@@ -93,6 +95,7 @@ pub fn digests(
 /// permanent credit record. Its private fields forbid substituting a claimed
 /// digest for the exact composition of constrained original/proof sources.
 pub struct BoundPayment {
+    #[cfg(test)]
     package: Source,
     payment: Source,
 }
@@ -100,6 +103,7 @@ impl BoundPayment {
     pub fn digest(&self) -> Source {
         self.payment
     }
+    #[cfg(test)]
     pub fn package_digest(&self) -> Source {
         self.package
     }
@@ -233,6 +237,7 @@ pub fn append_digest(
         &mut rng,
     );
     BoundPayment {
+        #[cfg(test)]
         package: port(local, package_output[1]),
         payment: port(local, payment_output[1]),
     }

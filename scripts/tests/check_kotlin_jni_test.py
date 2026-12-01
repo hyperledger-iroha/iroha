@@ -774,6 +774,12 @@ def test_kotlin_ships_only_the_kagemusha_wallet_v1_surface():
         "KagemushaWalletActivateInstructionV1.kt",
         "core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/core/model/instructions/"
         "KagemushaWalletActivateInstructionV1Test.kt",
+        "core-jvm/src/main/java/org/hyperledger/iroha/sdk/core/model/instructions/"
+        "KagemushaSpartanActivateInstructionV1.kt",
+        "core-jvm/src/main/java/org/hyperledger/iroha/sdk/core/model/instructions/"
+        "KagemushaSpartanUnloadInstructionV1.kt",
+        "core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/core/model/instructions/"
+        "KagemushaSpartanUnloadInstructionV1Test.kt",
         f"core-jvm/src/main/java/{offline}/KagemushaP256Codec.kt",
         f"core-jvm/src/main/java/{offline}/KagemushaWalletWireV1.kt",
         f"core-jvm/src/main/java/{offline}/KagemushaWalletEnrollmentBindingV1.kt",
@@ -877,6 +883,7 @@ def test_kotlin_ships_only_the_kagemusha_wallet_v1_surface():
         f"{wallet}/androidTest/java/{offline}/wallet/KagemushaProbeActivityBinding.kt",
         f"{wallet}/androidTest/java/{offline}/wallet/KagemushaProbeActivityObservationTest.kt",
         f"{wallet}/main/java/{offline}/wallet/KagemushaSpartanWalletV1.kt",
+        f"{wallet}/main/java/{offline}/wallet/KagemushaSpartanAndroidConfirmationV1.kt",
         f"{wallet}/test/kotlin/{offline}/wallet/KagemushaSpartanWalletV1Test.kt",
         f"{wallet}/androidTest/java/{offline}/wallet/KagemushaSpartanHardwareProbeTest.kt",
         f"{wallet}/androidTest/java/{offline}/wallet/KagemushaSpartanRuntimeDeviceTest.kt",
@@ -1029,6 +1036,8 @@ def test_swift_ships_no_old_kagemusha_surface():
         "Sources/IrohaSwift/KagemushaWalletFoldProgressV1.swift",
         "Sources/IrohaSwift/KagemushaWalletLedgerFinalitySyncV1.swift",
         "Sources/IrohaSwift/KagemushaSpartanWalletV1.swift",
+        "Sources/IrohaSwift/KagemushaSpartanDebitTermsV1.swift",
+        "Sources/IrohaSwift/KagemushaSpartanPeerNfcBindingV1.swift",
         "Sources/IrohaSwift/KagemushaWalletReviewedExecutionV1.swift",
         "Sources/IrohaSwift/KagemushaWalletSuffixUnloadNativeV1.swift",
         "Sources/IrohaSwift/KagemushaWalletSuffixUnloadReviewV1.swift",
@@ -1038,6 +1047,7 @@ def test_swift_ships_no_old_kagemusha_surface():
         "Tests/IrohaSwiftTests/KagemushaWalletFoldProgressV1Tests.swift",
         "Tests/IrohaSwiftTests/KagemushaWalletLedgerFinalitySyncV1Tests.swift",
         "Tests/IrohaSwiftTests/KagemushaSpartanWalletV1Tests.swift",
+        "Tests/IrohaSwiftTests/KagemushaSpartanUnloadInstructionTests.swift",
         "Tests/IrohaSwiftTests/KagemushaWalletReviewedExecutionV1Tests.swift",
         "Tests/IrohaSwiftTests/KagemushaWalletSuffixUnloadV1Tests.swift",
     }

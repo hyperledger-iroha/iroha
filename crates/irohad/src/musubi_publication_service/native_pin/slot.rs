@@ -320,6 +320,7 @@ impl Slot {
             signed_persisted: Cell::new(false),
         })
     }
+    #[cfg(test)]
     pub(in crate::musubi_publication_service) fn open(
         path: &Path,
         expected: &SlotRequest,

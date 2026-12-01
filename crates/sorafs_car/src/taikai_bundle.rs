@@ -565,7 +565,7 @@ fn set_no_follow_nonblocking(_options: &mut OpenOptions) -> io::Result<()> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn platform_nonblocking_flag() -> i32 {
-    rustix::fs::OFlags::NONBLOCK.bits() as i32
+    rustix::fs::OFlags::NONBLOCK.bits().cast_signed()
 }
 
 /// `O_NONBLOCK` on Apple platforms and the BSDs.

@@ -23,7 +23,7 @@ use ff::{Field, PrimeField};
 use rayon::prelude::*;
 
 use crate::fs::Scalar;
-use crate::grid::{eq_table, pow3};
+use crate::grid::eq_table;
 use crate::r1cs::{Circuit, Instance, MASK_COLS, Rel, Shape, Witness};
 
 pub type Term<F> = (u32, F);

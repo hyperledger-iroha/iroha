@@ -231,9 +231,6 @@ pub struct Pool<F> {
 #[derive(Clone, Copy, Debug)]
 pub struct PoolIdx {
     pub input: usize,
-    pub full: usize,
-    pub family: usize,
-    pub kappa: usize,
     pub perms: usize,
 }
 
@@ -411,9 +408,6 @@ impl<F: Scalar + PoseidonField> Pool<F> {
         );
         PoolIdx {
             input: ip,
-            full: at + RP_FULL,
-            family: fam,
-            kappa: kap,
             perms: n,
         }
     }
@@ -497,12 +491,6 @@ impl VerifiedPredecessor {
     pub fn head(&self) -> crate::send_arithmetic::Source {
         self.at(HEAD_IO)
     }
-    pub fn statement_digest(&self) -> crate::send_arithmetic::Source {
-        self.at(STATEMENT_IO)
-    }
-    pub fn receipt_digest(&self) -> crate::send_arithmetic::Source {
-        self.at(RECEIPT_IO)
-    }
     pub fn context(&self) -> [crate::send_arithmetic::Source; crate::bootstrap_context::FIELDS] {
         std::array::from_fn(|i| self.at(crate::bootstrap_context::CONTEXT_IO + i))
     }
@@ -577,51 +565,6 @@ fn native_profile(w: &mut Wiring<Fp>, family: usize, profile: &[Fp; 64]) -> usiz
         ]],
         values: vec![values],
     })
-}
-
-pub(crate) fn native_incoming(
-    w: &mut Wiring<Fp>,
-    family: usize,
-    payment: &crate::native::VerifiedIncomingPayment,
-) -> IncomingProofFacts {
-    let io = native_profile(w, family, payment.profile());
-    let digest = crate::payment::proof_digest(payment.exact_pair()).expect("verified bounded pair");
-    let array = w.push(Array {
-        name: "sealed native verified proof facts",
-        family,
-        rho: 0,
-        r_count: 1,
-        fixed: false,
-        lookups: Vec::new(),
-        widths: vec![1, 255],
-        rows: vec![
-            [
-                plus(&own(0, 1), &constant(vec![-Fp::ONE])),
-                constant(vec![Fp::ONE]),
-                Vec::new(),
-            ],
-            [
-                plus(&own(1, 1), &constant(vec![-digest])),
-                constant(vec![Fp::ONE]),
-                Vec::new(),
-            ],
-        ],
-        values: vec![vec![Fp::ONE], vec![digest]],
-    });
-    IncomingProofFacts {
-        io,
-        leaves: 64,
-        validity: crate::send_arithmetic::Source {
-            array,
-            cell: 0,
-            instance: 0,
-        },
-        proof_digest: crate::send_arithmetic::Source {
-            array,
-            cell: 1,
-            instance: 0,
-        },
-    }
 }
 
 pub(crate) fn native_incoming_candidate(
@@ -750,8 +693,6 @@ impl IncomingProofFacts {
 pub struct HeadIdx {
     /// Private context: predecessor head at row 0, operation kind at row 1.
     pub context: usize,
-    /// One public field element at `HEAD_IO`.
-    pub head: usize,
 }
 
 /// The signed context of a research transition. Bootstrap has no
@@ -946,6 +887,7 @@ impl Op {
     /// byte encodings, about 1,000 logic rows. Not in it: the wallet's comb
     /// tables from its key (one time, `operation::bootstrap_cost`, about
     /// 253k constraints at m = 16), which no uniform gadget builds yet.
+    #[cfg(test)]
     pub const BOOTSTRAP: Op = Op {
         label: "Bootstrap",
         kind: BOOTSTRAP,
@@ -1022,20 +964,18 @@ fn leaf(k: Fp, v: Fp, n: Fp) -> Fp {
 /// Indices of the own relation's parts (tests and the full pair).
 pub struct OwnIdx {
     pub pool: PoolIdx,
-    pub e_out: usize,
     pub statement: Vec<usize>,
-    pub digest_perms: Vec<usize>,
     /// The insertions' arrays (none without insertions).
+    #[cfg(test)]
     pub insertion_values: Option<usize>,
+    #[cfg(test)]
     pub roots: Option<usize>,
-    pub sha: usize,
     pub comb: usize,
+    #[cfg(test)]
     pub comparisons: usize,
-    pub u128s: usize,
     /// The byte encodings (none in Send).
+    #[cfg(test)]
     pub bytes: Option<usize>,
-    pub logic: usize,
-    pub gfam: usize,
     /// Present in the recursive Send, Receive and Bootstrap relations.
     pub head: Option<HeadIdx>,
 }
@@ -1239,10 +1179,8 @@ fn own_relation_with_head(
     };
     let head = head.map(|(context, _)| {
         let last = *statement.last().expect("a signed statement");
-        HeadIdx {
-            context,
-            head: head_output(w, gfam, e_out, last, pool.out(last)),
-        }
+        head_output(w, gfam, e_out, last, pool.out(last));
+        HeadIdx { context }
     });
     let mut own = signed_and_small(w, pool, e_out, gfam, op, key, statement, ins, roots);
     own.head = head;
@@ -1376,8 +1314,8 @@ fn signed_and_small(
     op: &Op,
     key: &WalletKey,
     statement: Vec<usize>,
-    ins: Option<usize>,
-    roots: Option<usize>,
+    _ins: Option<usize>,
+    _roots: Option<usize>,
 ) -> OwnIdx {
     let digest_perms = statement[op.statement_perms - op.signatures..].to_vec();
     let messages: Vec<Fp> = digest_perms.iter().map(|p| pool.out(*p)[0]).collect();
@@ -1449,30 +1387,22 @@ fn signed_and_small(
         from,
     );
     // The small blocks.
-    let comparisons = comparisons(w, gfam, op.comparisons);
-    let u128s = u128_checks(w, gfam, op.u128s);
-    let bytes = (op.bytes > 0).then(|| byte_encodings(w, gfam, op.bytes));
-    let logic = logic_rows(w, gfam, op.logic);
+    let _comparisons = comparisons(w, gfam, op.comparisons);
+    u128_checks(w, gfam, op.u128s);
+    let _bytes = (op.bytes > 0).then(|| byte_encodings(w, gfam, op.bytes));
+    logic_rows(w, gfam, op.logic);
     OwnIdx {
-        pool: PoolIdx {
-            input: 0,
-            full: 0,
-            family: 0,
-            kappa: 0,
-            perms: 0,
-        },
-        e_out,
+        pool: PoolIdx { input: 0, perms: 0 },
         statement,
-        digest_perms,
-        insertion_values: ins,
-        roots,
-        sha: sha_at,
+        #[cfg(test)]
+        insertion_values: _ins,
+        #[cfg(test)]
+        roots: _roots,
         comb: comb_at,
-        comparisons,
-        u128s,
-        bytes,
-        logic,
-        gfam,
+        #[cfg(test)]
+        comparisons: _comparisons,
+        #[cfg(test)]
+        bytes: _bytes,
         head: None,
     }
 }
@@ -2906,9 +2836,8 @@ pub struct ScalarIdx<S> {
     pub q_pad: usize,
     /// Slot instances of the slot data array (the slots are the last ones).
     pub slot_instances: usize,
-    pub endo: usize,
-    pub limbs: usize,
     pub io: usize,
+    #[cfg(test)]
     pub inputs: usize,
     pub expected: Vec<(&'static str, usize, usize, usize, S)>,
 }
@@ -3278,6 +3207,7 @@ where
         }
         [row, constant(vec![S::<C>::ONE; n]), Vec::new()]
     };
+    #[cfg(test)]
     let mut inputs = 0;
     {
         let sd = &mut w.arrays[first + scalar::S_SLOT];
@@ -3285,7 +3215,10 @@ where
             for (d, &cell) in cells[..shape.k].iter().enumerate() {
                 let feeds: Vec<Option<Feed>> = (0..n_s).map(|x| feed[x][d]).collect();
                 if feeds.iter().any(|f| f.is_some()) {
-                    inputs += feeds.iter().filter(|f| f.is_some()).count();
+                    #[cfg(test)]
+                    {
+                        inputs += feeds.iter().filter(|f| f.is_some()).count();
+                    }
                     sd.rows.push(wire(n_s, cell, &feeds));
                 }
             }
@@ -3298,22 +3231,27 @@ where
             .map(|r| (r % q_pad == 0 && r / q_pad < l).then(|| u_feed[r / q_pad]))
             .collect();
         bits.rows.push(wire(n_b, scalar::U, &feeds));
-        inputs += l;
+        #[cfg(test)]
+        {
+            inputs += l;
+        }
     }
     {
         let glue = &mut w.arrays[first + scalar::S_GLUE];
         for (cell, feed) in &glue_feed {
             glue.rows.push(wire(1, *cell, &[Some(*feed)]));
         }
-        inputs += glue_feed.len();
+        #[cfg(test)]
+        {
+            inputs += glue_feed.len();
+        }
     }
     ScalarIdx {
         side: first,
         q_pad,
         slot_instances: n_s,
-        endo: endo_a,
-        limbs: limbs_a,
         io: first + scalar::S_IO,
+        #[cfg(test)]
         inputs,
         expected: expected
             .into_iter()
@@ -3579,19 +3517,10 @@ pub(crate) fn kind_stride(installed: usize) -> usize {
     }
 }
 
-/// The circuit's own kind as public io, its two selector bits at `KIND_IO`
-/// and `KIND_IO + 1`, pinned to `kind`'s: a verifier reads them from the
-/// proof's io and takes the matching key and matrices. Returns (the io
-/// array, the pinned array).
-#[cfg_attr(not(test), allow(dead_code))]
-fn kind_pin<S: Scalar>(w: &mut Wiring<S>, gfam: usize, kind: usize) -> (usize, usize) {
-    kind_pin_in(w, gfam, 4, kind)
-}
-
-/// `kind_pin` in a generation of `installed` kinds. Every program of a
+/// Pin the kind coordinates for a generation of `installed` kinds. Every program of a
 /// five-kind generation also exposes and pins its third selector bit at
 /// `KIND_C2_IO` (zero except for ArchiveSent), so no proof of it leaves the
-/// word free. Fewer kinds build exactly `kind_pin`'s two arrays.
+/// word free. Earlier generations use the original two arrays.
 pub(crate) fn kind_pin_in<S: Scalar>(
     w: &mut Wiring<S>,
     gfam: usize,
@@ -4082,35 +4011,9 @@ pub fn next_gens_with_control_at(
     }
 }
 
-/// A later generation's five programs: the four of
-/// `next_gens_with_control_at` and ArchiveSent's at corner (0, 0, 1). No
-/// ordinary mode word selects ArchiveSent; its own key and matrices are the
-/// fifth kind's, so an ordinary step's predecessor slot can take it. Every
-/// program must share the common layout and io length (the any-kind slot's
-/// verifier structure); a program that does not is refused, never admitted
-/// as a constant-kind slot.
-pub fn next_gens_with_archive_at(
-    recv: &UniformPair,
-    send: &UniformPair,
-    boot: &UniformPair,
-    control: &UniformPair,
-    archive: &UniformPair,
-    dimensions: ((usize, usize), (usize, usize)),
-) -> PairGens {
-    assert_eq!(archive.kind, ARCHIVE_SENT, "pair of kind ArchiveSent");
-    next_gens_with_archive_programs_at(
-        recv,
-        send,
-        boot,
-        control,
-        &archive.cp,
-        &archive.cs,
-        dimensions,
-    )
-}
-
 /// Construct the compiler's next matrix polynomials and verification keys from
 /// exact public programs. Seed tapes only size the next recursive pass.
+#[cfg(test)]
 pub(crate) fn next_gens_with_archive_programs_at(
     recv: &UniformPair,
     send: &UniformPair,
@@ -4251,7 +4154,6 @@ pub(crate) fn trace_with_fixed_keys(
 pub struct PRecvIdx {
     /// Census-only benchmark relation. Monetary entry points never populate it.
     pub own: Option<OwnIdx>,
-    pub monetary: Option<CompleteOperation>,
     pub points: crate::points::PointsIdx,
     pub scalars: Vec<ScalarIdx<Fp>>,
     pub shared: usize,
@@ -4261,7 +4163,6 @@ pub struct PRecvIdx {
     /// Per pair, the shared index of its P proof's table commitment's four
     /// limbs (when its circuit has a wallet row).
     pub tables: Vec<Option<usize>>,
-    pub io_digest: usize,
     pub defer: DeferIdx<Fp>,
 }
 
@@ -4412,6 +4313,7 @@ fn expose_operation(
 
 /// Compose real monetary semantics with the hard recursive wallet predecessor.
 /// The incoming Receive branch additionally requires the total proof owner.
+#[cfg(test)]
 pub fn p_operation(
     witness: OperationWitness<'_>,
     gens: &PairGens,
@@ -4428,6 +4330,7 @@ pub fn p_operation(
 /// folds as Receive. The receiver slot's kind bits are its verified io values; they
 /// select its program's keys and matrices on both curves. The relation's receiver
 /// verdict and correction inputs are derived here, never supplied by the host.
+#[cfg(test)]
 pub(crate) fn p_archive_operation(
     relation: &dyn ArchiveRelation,
     gens: &PairGens,
@@ -4446,6 +4349,7 @@ pub(crate) fn p_archive_operation(
 /// same two slots. A five-kind program pins the ArchiveSent selector. The
 /// receiver slot's P proof key is selected by the same shared kind bits, and its S
 /// io is held to the exact projection of that kind.
+#[cfg(test)]
 pub(crate) fn s_archive_operation(
     gens: &PairGens,
     pairs: &[TracedPair],
@@ -4990,7 +4894,7 @@ fn p_circuit_impl(
     } else {
         None
     };
-    let monetary = if let Some(operation) = operation {
+    if let Some(operation) = operation {
         let predecessor = VerifiedPredecessor::from_verified_slot(&w, scalars[0].io);
         let complete =
             match operation {
@@ -5037,10 +4941,7 @@ fn p_circuit_impl(
                 modes.expect("monetary mode profile"),
             );
         }
-        complete
-    } else {
-        None
-    };
+    }
     let mut seen = std::collections::HashSet::new();
     w.tables.retain(|(_, t)| seen.insert(*t));
     let mut own_idx = own_idx;
@@ -5051,14 +4952,12 @@ fn p_circuit_impl(
         w,
         PRecvIdx {
             own: own_idx,
-            monetary,
             points,
             scalars,
             shared,
             values: values.len(),
             kind_at,
             tables: table_offs,
-            io_digest,
             defer,
         },
     ))
@@ -5158,8 +5057,6 @@ fn assert_io_bound<C: iroha_pasta::PastaCurve>(
 /// folded into the circuit's accumulator.
 pub struct DeferIdx<S> {
     pub fold: crate::deferral::FoldArrays,
-    /// The io array of the folded claim (late io from io index 64 on).
-    pub late: usize,
     /// The four claims in curve order: proof 0's accumulator and fresh claim,
     /// proof 1's.
     pub claims: [crate::deferral::Claim<S>; 4],
@@ -5694,6 +5591,7 @@ fn incoming_facts(
 /// any combined polynomial. Every other kind folds its predecessor's
 /// accumulator as it is.
 #[allow(clippy::type_complexity)]
+#[cfg(test)]
 pub fn defer_into<C: iroha_pasta::PastaCurve>(
     w: &mut Wiring<crate::ipa::F<C>>,
     gfam: usize,
@@ -6048,10 +5946,9 @@ where
     w.arrays[fold.values].rows.extend(vrows);
     // The folded claim is the proof's late io, after the early io (64 values
     // at most).
-    let late = deferral::expose(w, gfam, &fold, LATE_IO);
+    deferral::expose(w, gfam, &fold, LATE_IO);
     DeferIdx {
         fold,
-        late,
         claims,
         mask: mask.to_vec(),
         q,
@@ -6464,10 +6361,8 @@ fn native_binding(
 
 /// Where S-recv's parts sit.
 pub struct SRecvIdx {
-    pub points: crate::points::PointsIdx,
     pub scalars: Vec<ScalarIdx<crate::verifier::Fq>>,
     pub shared: usize,
-    pub io_digest: usize,
     pub perms: usize,
     pub values: usize,
     /// Pair i's kind coordinates begin at `kind_at + kind_stride(installed) * i`.
@@ -6509,6 +6404,7 @@ pub fn s_circuit(
 
 /// Secondary half of the complete monetary backend. Receive's incoming slot
 /// produces a total verdict and folds corrected matrix claims on this side.
+#[cfg(test)]
 pub fn s_operation(
     own_kind: usize,
     mode: Option<crate::control::Mode>,
@@ -6693,7 +6589,7 @@ fn s_circuit_impl(
     for (pr, sc) in pairs.iter().zip(&scalars) {
         assert_io_bound(&pr.inst_s, &pr.tr_s, &items, sc.io, false);
     }
-    let io_digest = io_digests(&mut w, &mut pool, gfam, e_out, e_zero, shared, &items);
+    io_digests(&mut w, &mut pool, gfam, e_out, e_zero, shared, &items);
     if archive {
         pin_receiver_secondary_projection(&mut w, gfam, &pairs[1].inst_s, scalars[1].io);
     }
@@ -6814,10 +6710,8 @@ fn s_circuit_impl(
     (
         w,
         SRecvIdx {
-            points,
             scalars,
             shared,
-            io_digest,
             perms,
             values: values.len(),
             kind_at,
@@ -6830,14 +6724,12 @@ fn s_circuit_impl(
 /// Where a Bootstrap circuit's parts sit.
 pub struct BootIdx {
     /// Bootstrap's own relation (P only).
+    #[cfg(test)]
     pub own: Option<OwnIdx>,
     /// The kind bits' pinned cells (their io array is the one before).
     pub kind_pin: usize,
     /// The empty claim's pinned cells (its late io array is the one before).
     pub empty: usize,
-    /// The wallet's comb tables, when derived: their first array and the
-    /// counts (doublings, additions, one-, two- and four-product checks).
-    pub key_tables: Option<(usize, [usize; 5])>,
 }
 
 /// Bootstrap's shared values: its own kind, so that the pair binding has a
@@ -6874,10 +6766,10 @@ pub fn p_boot_from_inputs(
     Ok((
         w,
         BootIdx {
+            #[cfg(test)]
             own: None,
             kind_pin: pin,
             empty,
-            key_tables: None,
         },
     ))
 }
@@ -6921,10 +6813,10 @@ pub fn s_boot(gens: &PairGens) -> (Wiring<crate::verifier::Fq>, BootIdx) {
     (
         w,
         BootIdx {
+            #[cfg(test)]
             own: None,
             kind_pin: pin,
             empty,
-            key_tables: None,
         },
     )
 }

@@ -27,7 +27,6 @@
 //! the binding chain.
 
 use ff::{Field, PrimeField};
-use group::Group;
 use iroha_pasta::PastaCurve;
 use iroha_pasta::poseidon::PoseidonField;
 
@@ -44,7 +43,6 @@ use crate::verifier::{Kind, Trace, shared_scalars};
 use complete::coords;
 #[path = "generator_claim_points.rs"]
 mod generator_claim_points;
-pub use generator_claim_points::{GeneratorEquality, GeneratorPoints};
 
 /// A point the DAG produces: an input point, an addition, an endoscaling, a
 /// multiplication.
@@ -267,11 +265,6 @@ where
             finite: Vec::new(),
             perms: 0,
         }
-    }
-
-    /// The builder's identity rule.
-    pub fn identity(&self) -> IdentityPoints {
-        self.identity
     }
 
     /// Whether the builder lays out complete (identity-capable) arithmetic:
@@ -883,11 +876,6 @@ impl TotalPoints {
             self.verdict,
         )
     }
-    /// The exact raw proof's own folded generator, before any correction.
-    pub fn own_generator(&self, built: &PointsIdx) -> [(usize, usize, usize); 2] {
-        let i = self.wire_nodes[self.wire_nodes.len() - 2];
-        [(built.points, 0, i), (built.points, 1, i)]
-    }
     pub fn wire_points(&self, built: &PointsIdx) -> Vec<[(usize, usize, usize); 2]> {
         self.wire_nodes
             .iter()
@@ -901,12 +889,12 @@ impl TotalPoints {
 pub struct PointsIdx {
     pub points: usize,
     pub adds: usize,
+    #[cfg(test)]
     pub endo_base: usize,
-    pub endo_step: usize,
+    #[cfg(test)]
     pub mixed_base: usize,
-    pub mixed_end: usize,
+    #[cfg(test)]
     pub squeeze: usize,
-    pub squeeze_full: usize,
     pub validity: Option<usize>,
 }
 
@@ -1487,8 +1475,8 @@ where
             }
         }
         let pm1 = modulus::<Fb<C>>() - 1u32;
-        let squeeze = self.build_squeeze(w, gfam, &vsq, false, &pm1);
-        let squeeze_full = self.build_squeeze(w, gfam, &fsq, true, &pm1);
+        let _squeeze = self.build_squeeze(w, gfam, &vsq, false, &pm1);
+        self.build_squeeze(w, gfam, &fsq, true, &pm1);
         let ch_src = |c: ChRef| -> (usize, usize) {
             match c {
                 ChRef::Half(s, second) => (if second { self.e.c2 } else { self.e.c1 }, inst[s]),
@@ -1717,12 +1705,12 @@ where
         PointsIdx {
             points,
             adds,
+            #[cfg(test)]
             endo_base: eb,
-            endo_step: es,
+            #[cfg(test)]
             mixed_base: mb,
-            mixed_end: mend,
-            squeeze,
-            squeeze_full,
+            #[cfg(test)]
+            squeeze: _squeeze,
             validity,
         }
     }

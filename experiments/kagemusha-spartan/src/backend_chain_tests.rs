@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     bootstrap_layout::{self, Requirements},
-    chain_fixture::{self, Chain},
+    chain_fixture::Chain,
     deferral::{self, Kind, MatPoly},
     ipa::Gens,
     payment_wire,

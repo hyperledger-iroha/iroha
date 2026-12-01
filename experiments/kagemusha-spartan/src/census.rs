@@ -40,7 +40,6 @@ fn matrix_mle() -> usize {
 #[derive(Clone, Copy, Debug)]
 pub struct StepCost {
     pub rows: usize,
-    pub full: usize,
     pub narrow: usize,
 }
 
@@ -48,7 +47,6 @@ impl StepCost {
     /// Gate 1b's estimate: 700 constraints, all charged full width.
     pub const ESTIMATE: StepCost = StepCost {
         rows: NONNATIVE_STEP,
-        full: NONNATIVE_STEP,
         narrow: 0,
     };
 }

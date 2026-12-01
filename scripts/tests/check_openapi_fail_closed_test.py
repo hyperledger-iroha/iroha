@@ -619,8 +619,12 @@ def test_explorer_openapi_matches_dataspace_auth_and_history_cursor_contract() -
         parameters = {parameter["name"]: parameter for parameter in operation["parameters"]}
         assert set(parameters) == {"filter", "select", "limit", "cursor"}
         assert parameters["cursor"]["schema"]["maxLength"] == 4096
+        # Block summaries are fixed-size rows; only the block feed pages 1,000 of them.
+        maximum, query_schema = (
+            (1000, "ExplorerBlockListQuery") if feed == "blocks" else (100, "ExplorerListQuery")
+        )
         assert parameters["limit"]["schema"]["default"] == 25
-        assert parameters["limit"]["schema"]["maximum"] == 100
+        assert parameters["limit"]["schema"]["maximum"] == maximum
         assert parameters["limit"]["schema"]["minimum"] == 1
         assert operation["responses"]["200"]["content"]["application/json"]["schema"] == {
             "$ref": f"#/components/schemas/Explorer{row}Page"
@@ -633,8 +637,10 @@ def test_explorer_openapi_matches_dataspace_auth_and_history_cursor_contract() -
         assert post["security"] == optional_canonical_security
         assert post["x-iroha-tool-effect"] == "read"
         assert post["requestBody"]["content"]["application/json"]["schema"] == {
-            "$ref": "#/components/schemas/ExplorerListQuery"
+            "$ref": f"#/components/schemas/{query_schema}"
         }
+        assert schemas[query_schema]["properties"]["limit"]["maximum"] == maximum
+        assert page["properties"]["items"]["maxItems"] == maximum
     assert "ExplorerCursorMeta" not in schemas
     assert "ExplorerHistoryCursorMeta" not in schemas
     lifecycle = schemas["GovernedContractLifecycleV1"]

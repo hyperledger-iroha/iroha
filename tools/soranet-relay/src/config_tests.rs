@@ -2438,14 +2438,15 @@ fn token_config_merges_inline_and_file_revocations() {
             .collect(),
     );
     let json = norito::json::to_string_pretty(&json_value).expect("serialise revocations");
-    let file = NamedTempFile::new().expect("revocation file");
+    let directory = crate::tests::private_test_tempdir_in(std::env::temp_dir());
+    let file = NamedTempFile::new_in(directory.path()).expect("revocation file");
     std::fs::write(file.path(), format!("{json}\n")).expect("write revocation file");
     let mut cfg = TokenConfig {
         enabled: true,
         issuer_public_key_hex: Some(issuer_hex),
         max_ttl_secs: 300,
         clock_skew_secs: 5,
-        replay_store_path: file.path().with_extension("replays.norito"),
+        replay_store_path: directory.path().join("replays.norito"),
         revocation_list_hex: vec![hex::encode([0x33; 32])],
         revocation_list_path: Some(file.path().to_path_buf()),
         ..TokenConfig::default()
@@ -2511,12 +2512,11 @@ fn certificate_config_requires_mldsa65_issuer_key() {
 }
 #[test]
 fn token_config_rejects_invalid_issuer_key_without_panic() {
-    let replay_file = NamedTempFile::new().expect("replay path");
-    let replay_store_path = replay_file.path().with_extension("replays.norito");
+    let directory = crate::tests::private_test_tempdir_in(std::env::temp_dir());
     let mut cfg = TokenConfig {
         enabled: true,
         issuer_public_key_hex: Some(hex::encode([0x42; 32])),
-        replay_store_path,
+        replay_store_path: directory.path().join("replays.norito"),
         ..TokenConfig::default()
     };
     cfg.apply_defaults();

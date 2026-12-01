@@ -2227,7 +2227,7 @@ mod exact12_fixture {
     pub struct PrivacyExact12FixtureBundleV1 {
         /// Exact first-release bundle version.
         pub version: u32,
-        /// Twelve rows in [`PrivacyProtocolIdV1::EXACT12_PROTOCOLS`] order.
+        /// Twelve rows in [`crate::privacy::PrivacyRuntimeProtocolIdV1::EXACT12_PROTOCOLS`] order.
         pub rows: Vec<PrivacyExact12TypedFixtureRowV1>,
     }
     /// Maximum accepted encoded size of the complete exact-12 fixture bundle.

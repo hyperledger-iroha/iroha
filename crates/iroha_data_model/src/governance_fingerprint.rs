@@ -83,7 +83,7 @@ pub fn fingerprint(domain: &[u8], proposal: &impl Encode) -> [u8; 32] {
 /// Stream the existing fingerprint preimage while retaining the original codec refusal.
 ///
 /// The domain length, domain and bare Norito payload are exactly those of
-/// [`fingerprint`]. This checked entrypoint does not allocate an output frame or change
+/// `fingerprint`. This checked entrypoint does not allocate an output frame or change
 /// the installed fingerprint function.
 ///
 /// # Errors

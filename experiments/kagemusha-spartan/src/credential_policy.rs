@@ -122,6 +122,7 @@ fn le64(c: &mut Cells, body: &[u8; BODY_BYTES], a: usize, b: usize) -> usize {
 /// Cells 0..532 must be the exact range-checked credential body bytes already
 /// authenticated by the caller. `body` supplies witnesses only: no body value
 /// becomes a coefficient, table, selector or host acceptance decision.
+#[cfg(test)]
 pub(crate) fn constrain(c: &mut Cells, body: &[u8; BODY_BYTES]) {
     let valid = validity(c, body);
     c.eq(own(valid, 1), constant(vec![Fp::ONE]));

@@ -4,7 +4,6 @@ use crate::{
     generator_claim as gc,
     ipa::{Claim, F, Gens},
 };
-use group::{Curve, Group};
 use iroha_pasta::{Ep, Eq, PastaAffine, PastaCurve};
 
 /// The domain of the primary matrix fold mask's stream.

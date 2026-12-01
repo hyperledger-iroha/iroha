@@ -5,12 +5,12 @@
 //! itself. Validators verify all of it natively before any payout. The ledger carries a suffix
 //! in three stages appended to the bound `KagemushaWalletLedgerActionV1`:
 //!
-//! - Begin: the [`KagemushaWalletSuffixHeaderV1`] and [`KagemushaWalletSuffixAnchorV1`] frames;
-//! - Append: one [`KagemushaWalletSuffixChunkV1`] of complete [`KagemushaWalletSuffixStepV1`]
+//! - Begin: the [`KagemushaWalletSuffixHeaderV1`](crate::kagemusha::kagemusha_wallet_suffix_unload_v1::KagemushaWalletSuffixHeaderV1) and [`KagemushaWalletSuffixAnchorV1`](crate::kagemusha::kagemusha_wallet_suffix_unload_v1::KagemushaWalletSuffixAnchorV1) frames;
+//! - Append: one [`KagemushaWalletSuffixChunkV1`](crate::kagemusha::kagemusha_wallet_suffix_unload_v1::KagemushaWalletSuffixChunkV1) of complete [`KagemushaWalletSuffixStepV1`](crate::kagemusha::kagemusha_wallet_suffix_unload_v1::KagemushaWalletSuffixStepV1)
 //!   frames. Appends are independent of each other and may execute in any order;
-//! - Finalize: the [`KagemushaWalletSuffixUnloadV1`] frame with the hardware receipt τ, whose
+//! - Finalize: the [`KagemushaWalletSuffixUnloadV1`](crate::kagemusha::kagemusha_wallet_suffix_unload_v1::KagemushaWalletSuffixUnloadV1) frame with the hardware receipt τ, whose
 //!   `proof_digest` is the header's authority digest
-//!   ([`kagemusha_wallet_suffix_authority_digest_v1`]).
+//!   ([`kagemusha_wallet_suffix_authority_digest_v1`](crate::kagemusha::kagemusha_wallet_suffix_unload_v1::kagemusha_wallet_suffix_authority_digest_v1)).
 //!
 //! The header commits to the exact digest of every chunk, so a stage can only be the chunk the
 //! wallet selected. Each chunk names the lineage-adjusted public fields before its first step

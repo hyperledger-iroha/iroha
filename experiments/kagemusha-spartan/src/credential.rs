@@ -17,8 +17,12 @@ use crate::{
     full::Wiring,
     nonnative::{self, KeyLimbSource, KeyTable},
     p256::{self, Point},
+    uniform::{constant, link, own, plus},
+};
+#[cfg(test)]
+use crate::{
     r1cs::{Instance, Witness},
-    uniform::{Array, UniformCircuit, constant, link, own, plus, scaled},
+    uniform::{Array, UniformCircuit, scaled},
 };
 
 pub const BODY_BYTES: usize = 532;
@@ -30,8 +34,11 @@ const PROVIDER: usize = 259;
 const ISSUER_CERTIFICATE: usize = 500;
 const SIGNATURE: usize = BODY_BYTES;
 const MESSAGE: usize = BODY_BYTES + 64;
+#[cfg(test)]
 pub const KEY_IO: usize = 256;
+#[cfg(test)]
 pub const TABLE_IO: usize = KEY_IO + 65;
+#[cfg(test)]
 pub const DIGEST_IO: usize = TABLE_IO + 64;
 const ISSUER_TABLE: u32 = 9;
 const PROVIDER_BYTES: [u8; 32] = [
@@ -138,6 +145,7 @@ fn curve_input(
     }
 }
 
+#[cfg(test)]
 pub struct Built {
     pub circuit: UniformCircuit<Fp>,
     pub instance: Instance<Fp>,
@@ -152,8 +160,11 @@ pub(crate) struct Prepared {
     pub gfam: usize,
     pub local: usize,
     pub digest_cell: usize,
+    #[cfg(test)]
     pub certificate_local: usize,
+    #[cfg(test)]
     pub certificate_digest: usize,
+    #[cfg(test)]
     pub issuer_table: usize,
 }
 
@@ -163,8 +174,6 @@ pub(crate) struct Contents {
     pub local: usize,
     pub digest_cell: usize,
     pub certificate_cell: usize,
-    pub message: Fp,
-    pub signature: [BigUint; 2],
     pub signature_limbs: [[usize; 3]; 2],
     pub valid_cell: usize,
 }
@@ -324,8 +333,6 @@ pub(crate) fn append_contents_total(
         local,
         digest_cell: dcell,
         certificate_cell: certcell,
-        message: m,
-        signature: [r, s],
         signature_limbs: [rlimbs, slimbs],
         valid_cell,
     }
@@ -363,7 +370,9 @@ pub(crate) fn prepare(
     }
     let prepared = certificate::prepare(context, cert)?;
     let gfam = prepared.gfam;
+    #[cfg(test)]
     let certificate_local = prepared.local;
+    #[cfg(test)]
     let certificate_digest = prepared.digest_cell;
     let source = KeyLimbSource {
         array: prepared.local,
@@ -423,12 +432,16 @@ pub(crate) fn prepare(
         gfam,
         local,
         digest_cell: dcell,
+        #[cfg(test)]
         certificate_local,
+        #[cfg(test)]
         certificate_digest,
+        #[cfg(test)]
         issuer_table,
     })
 }
 
+#[cfg(test)]
 pub fn build(
     context: &RootContext,
     cert: &Certificate,

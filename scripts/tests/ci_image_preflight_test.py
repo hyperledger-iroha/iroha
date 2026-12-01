@@ -16,7 +16,7 @@ COUNTS = {
     "nightly_sumeragi.yml": 10,
     "nightly_sumeragi_soak.yml": 2,
     "openapi.yml": 1,
-    "pr.yml": 10,
+    "pr.yml": 11,
     "pr_python_static.yml": 1,
     "publish.yml": 1,
     "publish_custom.yml": 1,
@@ -180,3 +180,30 @@ def test_candidate_builder_uses_the_unprivileged_runner_identity(
         assert output.read_text() == f"uid={uid}\ngid={gid}\n"
     else:
         assert not output.exists()
+
+
+def test_mochi_gui_rejects_changed_arch_package_before_extraction(tmp_path: Path) -> None:
+    """An archive mismatch must fail before either extraction or Cargo setup."""
+    affected = jobs((WORKFLOWS / "pr.yml").read_text())["rust_affected"]
+    assert "if: matrix.lane == 'services'" in affected
+    assert "run: bash ci/install_arch_fontconfig.sh" in affected
+    commands = {
+        "pacman": f"printf '%s\\n' 'fontconfig fontconfig.pkg.tar.zst {'0' * 64}'",
+        "curl": 'while [[ "$1" != --output ]]; do shift; done\nprintf changed > "$2"',
+        "tar": f'touch "{tmp_path / "extracted"}"',
+    }
+    for name, body in commands.items():
+        tool = tmp_path / name
+        tool.write_text(f"#!/usr/bin/env bash\nset -eu\n{body}\n")
+        tool.chmod(0o755)
+    output = tmp_path / "github-env"
+    result = subprocess.run(
+        ["bash", "ci/install_arch_fontconfig.sh"], cwd=ROOT,
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
+             "RUNNER_TEMP": str(tmp_path), "GITHUB_ENV": str(output)},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode != 0
+    assert "FAILED" in result.stdout
+    assert not (tmp_path / "extracted").exists()
+    assert not output.exists()

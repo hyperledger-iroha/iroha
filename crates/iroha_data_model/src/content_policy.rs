@@ -1,7 +1,7 @@
 //! Committed content-bundle limits of a chain.
 //!
-//! [`ContentPolicyV1`] is the typed payload of the custom parameter
-//! [`ContentPolicyV1::PARAMETER_ID_STR`]. It carries the limits and defaults
+//! [`ContentPolicyV1`](crate::content_policy::ContentPolicyV1) is the typed payload of the custom parameter
+//! [`ContentPolicyV1::PARAMETER_ID_STR`](crate::content_policy::ContentPolicyV1::PARAMETER_ID_STR). It carries the limits and defaults
 //! `PublishContentBundle` applies to an archive: the bundle, file-count, path
 //! and retention caps, the ingestion chunk size, the cache defaults and the
 //! default stripe layout.
@@ -9,7 +9,7 @@
 //! Recognizing the parameter is behaviour a release adds after the frozen
 //! baseline of the live-upgrade foundation, so a root recognizes it only after
 //! a governed change set activates the Parameter definition the release
-//! publishes for it; activation writes [`ContentPolicyV1::protocol_default`].
+//! publishes for it; activation writes [`ContentPolicyV1::protocol_default`](crate::content_policy::ContentPolicyV1::protocol_default).
 //! From then on an authorized `SetParameter` changes it, with effect from the
 //! block after the one that commits it. A root that does not recognize it
 //! stores the identifier like any other custom parameter and applies the

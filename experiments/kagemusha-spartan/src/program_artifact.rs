@@ -38,6 +38,7 @@ struct PublicProgram {
 /// round degrees, the matrix fold's `deg q` and the soundness bounds all use
 /// exactly those degrees, so a declaration is checked, never trusted. Formal
 /// degrees (max under addition, sum under multiplication) bound the real ones.
+#[cfg(test)]
 fn check_tape_degrees(
     ops: &[Op],
     inputs: usize,
@@ -309,6 +310,7 @@ fn unpack_fixed_fields<F: Scalar>(bytes: &[u8], count: usize) -> Result<FixedVal
 }
 impl<F: Scalar> UniformCircuit<F> {
     /// Maximum ordinary fixed rows this canonical tape can expand at its column count.
+    #[cfg(test)]
     pub(crate) fn max_exported_fixed_rows(&self) -> usize {
         (MAX_PROGRAM_BYTES / 32) / self.shape.cols()
     }

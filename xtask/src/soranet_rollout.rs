@@ -444,7 +444,7 @@ fn sanitize_label(input: &str) -> String {
 }
 fn compact_timestamp_format() -> &'static [FormatItem<'static>] {
     static FORMAT: std::sync::LazyLock<Vec<FormatItem<'static>>> = std::sync::LazyLock::new(|| {
-        time::format_description::parse("[year][month][day]T[hour][minute][second]Z")
+        time::format_description::parse_borrowed::<1>("[year][month][day]T[hour][minute][second]Z")
             .expect("valid timestamp format")
     });
     &FORMAT
@@ -473,6 +473,13 @@ mod tests {
     use super::*;
     use iroha_crypto::{PublicKey, Signature};
     use tempfile::tempdir;
+    #[test]
+    fn compact_timestamp_has_fixed_width_utc_fields() {
+        let formatted = OffsetDateTime::UNIX_EPOCH
+            .format(compact_timestamp_format())
+            .unwrap();
+        assert_eq!(formatted, "19700101T000000Z");
+    }
     #[test]
     fn capture_rollout_writes_checked_signature_metadata() {
         let temp = tempdir().expect("tempdir");

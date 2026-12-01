@@ -7,7 +7,7 @@ use crate::{
 };
 use iroha_data_model_derive::model;
 use iroha_model_base::name::Name;
-use std::{collections::BTreeMap, format, string::String, vec::Vec};
+use std::{collections::BTreeMap, string::String, vec::Vec};
 #[model]
 mod model {
     use super::*;

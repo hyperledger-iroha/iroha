@@ -46,7 +46,7 @@ pub(super) const PROFILE: KagemushaWalletKeyProfileV1 =
 
 /// Relative filenames of the two canonical completion copies for host-simulator fault injection.
 #[must_use]
-#[cfg(feature = "kagemusha-simulator")]
+#[cfg(all(not(test), feature = "kagemusha-simulator"))]
 pub fn completion_copy_paths(
     slot: &KagemushaWalletSlotIdV1,
     operation: &[u8; 32],

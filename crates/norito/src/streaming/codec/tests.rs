@@ -963,20 +963,9 @@ fn packed_neighbor_counts_match_every_block_edge() {
 
 #[test]
 fn context_prefixes_match_full_width_hash() {
-    let mut slots = Vec::new();
-    let mut recorder = BundleStreamRecorder::new(
-        &mut slots,
-        3,
-        FrameDimensions::new(8, 8),
-        16,
-        default_bundle_tables(),
-        BundleAcceleration::None,
-        0,
-        None,
-    );
     for quantizer_bucket in 0..4 {
-        recorder.quantizer_bucket = quantizer_bucket;
         for frame in [FrameType::Intra, FrameType::Predicted] {
+            let state = usize::from(quantizer_bucket) * 2 + usize::from(frame.as_byte());
             for kind in [
                 BundleType::SignificanceOnly,
                 BundleType::SignAndMagnitude,
@@ -1004,11 +993,10 @@ fn context_prefixes_match_full_width_hash() {
                                     h.wrapping_mul(16777619) ^ u32::from(v)
                                 });
                                 assert_eq!(
-                                    recorder
-                                        .compute_context(
-                                            kind, tile, order, neighbors, coeff, previous, frame
-                                        )
-                                        .0,
+                                    ac_context(
+                                        state, kind, tile, order, neighbors, coeff, previous
+                                    )
+                                    .0,
                                     hash as u16
                                 );
                             }

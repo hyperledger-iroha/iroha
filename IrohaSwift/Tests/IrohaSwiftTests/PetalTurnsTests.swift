@@ -168,7 +168,10 @@ final class PetalTurnsTests: XCTestCase {
             let c = PetalLayout.cellCenter(cell)
             let expected = (0..<PetalLayout.fieldCells).filter { other in
                 let o = PetalLayout.cellCenter(other)
-                return other != cell && (o.x - c.x) * (o.x - c.x) + (o.y - c.y) * (o.y - c.y) <= 361
+                let dx = o.x - c.x
+                let dy = o.y - c.y
+                let distanceSquared = dx * dx + dy * dy
+                return other != cell && distanceSquared <= 361
             }
             XCTAssertEqual(listed, expected, "cell \(cell)")
         }

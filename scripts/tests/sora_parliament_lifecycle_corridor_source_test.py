@@ -544,7 +544,9 @@ SORANET_POW_REQUIRED_OVERRIDE = (
     '["network","soranet_handshake","pow","required"]'
 )
 PARLIAMENT_CRYPTO_WORKFLOW_MARKERS = (
+    'workspaces: ". -> ${{ env.CARGO_TARGET_DIR }}"',
     "SORA_PARLIAMENT_CRYPTO_EVIDENCE_DIR: target/sora-parliament-crypto-evidence-",
+    'readonly evidence_dir="$PWD/$SORA_PARLIAMENT_CRYPTO_EVIDENCE_DIR"',
     "pytest==9.0.3",
     "scripts/tests/check_sora_parliament_crypto_bench_test.py",
     "IROHA_PARLIAMENT_CRYPTO_ALLOCATION_EVIDENCE_V1",
@@ -608,7 +610,7 @@ def validate_workflow(source: str) -> None:
     require(job is not None, "PR workflow does not schedule the Parliament corridor")
     body = job.group("body")
     for marker in (
-        "runs-on: [self-hosted, Linux, iroha2]",
+        "runs-on: ubuntu-24.04",
         "CARGO_TARGET_DIR: target/sora-parliament-lifecycle",
         "python3 -I -S scripts/tests/sora_parliament_lifecycle_corridor_source_test.py",
         "bash ci/check_sora_parliament_lifecycle.sh",

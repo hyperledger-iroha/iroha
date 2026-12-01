@@ -76,19 +76,17 @@ pub fn try_indexed_coordinates_v1(
         backend,
         || StagedDigest384IndexedV1::new(predicate, start, count),
         &mut |staged, output| {
-            let result = match backend {
-                Digest384GpuBackendV1::Metal => {
-                    #[cfg(target_os = "macos")]
-                    {
-                        crate::metal::digest384_indexed_coordinates_v1(staged, output)
-                            .map_err(|error| error.to_string())
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        Err("Metal is unavailable on this platform".to_owned())
-                    }
+            let result = match (backend, staged, output) {
+                #[cfg(target_os = "macos")]
+                (Digest384GpuBackendV1::Metal, staged, output) => {
+                    crate::metal::digest384_indexed_coordinates_v1(staged, output)
+                        .map_err(|error| error.to_string())
                 }
-                Digest384GpuBackendV1::Cuda => {
+                #[cfg(not(target_os = "macos"))]
+                (Digest384GpuBackendV1::Metal, _, _) => {
+                    Err("Metal is unavailable on this platform".to_owned())
+                }
+                (Digest384GpuBackendV1::Cuda, _, _) => {
                     Err("indexed coordinate execution is unavailable on CUDA".to_owned())
                 }
             };
@@ -172,6 +170,18 @@ impl Digest384ReadinessV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_staging_preserves_the_canonical_predicate_and_nonce_range() {
+        let fields: &[&[u8]] = &[b"indexed staging", &[], &[0xff; 9]];
+        let frame = GoldilocksDigest384FrameV1::new(kat_domain_v1(0), fields).unwrap();
+        let predicate = frame.indexed_predicate_v1();
+        let mut expected = vec![0; predicate.staged_word_count_v1().unwrap()];
+        assert!(predicate.write_staged_words_v1(&mut expected));
+        let staged = StagedDigest384IndexedV1::new(&predicate, u64::MAX - 2, 3).unwrap();
+        assert_eq!(staged.words.as_slice(), expected);
+        assert_eq!((staged.start, staged.count), (u64::MAX - 2, 3));
+    }
 
     #[test]
     #[ignore = "requires real Metal indexed execution; never substitutes CPU output"]

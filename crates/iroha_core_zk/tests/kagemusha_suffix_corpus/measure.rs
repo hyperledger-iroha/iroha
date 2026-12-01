@@ -7,6 +7,7 @@ use super::*;
 
 const MEASURED: usize = 50;
 
+#[cfg(target_vendor = "apple")]
 #[repr(C)]
 struct RusageInfoV4 {
     uuid: [u8; 16],

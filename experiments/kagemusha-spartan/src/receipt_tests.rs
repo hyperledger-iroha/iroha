@@ -8,7 +8,6 @@ use crate::{
         self,
         tests::{Built, expose, finish, holds, predecessor, proof},
     },
-    r1cs::Circuit,
 };
 use iroha_pasta::Eq as Vesta;
 

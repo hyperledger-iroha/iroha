@@ -134,6 +134,7 @@ pub fn common_requirements(requirements: &[Requirements]) -> Layout {
 /// Keep optional fixed-row padding inside the canonical exporter's expanded
 /// field limit. A wallet's omitted row is outside that field count. Constant
 /// blocks retain their alignment and every genuine fixed row must fit.
+#[cfg(test)]
 pub fn common_export_layout(
     requirements: &[Requirements],
     max_ordinary_fixed_rows: usize,

@@ -104,7 +104,9 @@ fn signed_digits(d: &GlvDecomposition, width: u32) -> (Vec<i8>, Vec<i8>) {
     let recode = |value, negative| {
         let mut digits = wnaf_u128(value, width);
         if negative {
-            digits.iter_mut().for_each(|digit| *digit = -*digit);
+            for digit in &mut digits {
+                *digit = -*digit;
+            }
         }
         digits
     };
@@ -618,7 +620,7 @@ mod tests {
                     let mut y: Vec<_> = pa.iter().map(PastaAffine::y).collect();
                     let mut slope = [C::Base::ZERO; 3];
                     let mut sum_x = [C::Base::ZERO; 3];
-                    let mut s = Scratch {
+                    let mut scratch = Scratch {
                         den: vec![C::Base::ZERO; 3],
                         prefix: vec![C::Base::ZERO; 3],
                     };
@@ -631,7 +633,7 @@ mod tests {
                         &qx,
                         &qy,
                         negative,
-                        &mut s,
+                        &mut scratch,
                         (&mut slope, &mut sum_x),
                     );
                     assert_eq!(

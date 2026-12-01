@@ -3,7 +3,6 @@
 //! transmitted public queries. No transcript, sibling, signature or private custody input is an oracle.
 use crate::{carrier, deferral, fs::Scalar, full, generator_claim, ipa, spartan};
 use ff::{Field, PrimeField};
-use group::{Curve, Group};
 use iroha_pasta::{
     PastaCurve,
     msm::{MemoryBudget, msm_public},

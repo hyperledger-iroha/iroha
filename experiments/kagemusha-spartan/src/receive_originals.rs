@@ -195,7 +195,7 @@ pub fn append_request(
         carry = sum >> 8;
     }
     checks.push(not(&mut c, prior.unwrap()));
-    let signature = std::array::from_fn(|i| {
+    let signature: [usize; 4] = std::array::from_fn(|i| {
         let start = request::BODY_BYTES + [16, 0, 48, 32][i];
         let indices: Vec<_> = (start..start + 16).rev().collect();
         let value = fp(&BigUint::from_bytes_be(
@@ -254,6 +254,7 @@ pub fn append_request(
         request: RequestCells {
             local,
             words,
+            #[cfg(test)]
             signature,
             message: message_state[1],
             digest: digest_state[1],
@@ -322,12 +323,14 @@ pub fn append_statement(w: &mut Wiring<Fp>, family: usize, values: &[Fp; 26]) ->
 /// full-carrier predicates are additional mandatory inputs to complete Receive.
 pub struct IncomingObjects {
     valid: Source,
+    #[cfg(test)]
     quoted_continuity: Source,
 }
 impl IncomingObjects {
     pub fn valid(&self) -> Source {
         self.valid
     }
+    #[cfg(test)]
     pub fn quoted_continuity(&self) -> Source {
         self.quoted_continuity
     }
@@ -521,6 +524,7 @@ pub fn append_objects(
             cell: valid,
             instance: 0,
         },
+        #[cfg(test)]
         quoted_continuity: continuity,
     }
 }

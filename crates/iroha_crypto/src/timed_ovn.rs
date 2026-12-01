@@ -744,25 +744,21 @@ impl TimedOvnSessionV1 {
     pub fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(SESSION_DIGEST_DOMAIN_V1);
-        hasher.update(self.canonical_bytes());
+        self.hash_canonical_bytes(&mut hasher);
         hasher.finalize().into()
     }
 
-    fn canonical_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(
-            SESSION_DOMAIN_V1.len() + 2 + 32 * 7 + THRESHOLD_BLS_PUBLIC_KEY_BYTES,
-        );
-        bytes.extend_from_slice(SESSION_DOMAIN_V1);
-        bytes.extend_from_slice(&TIMED_OVN_PROTOCOL_VERSION_V1.to_be_bytes());
-        bytes.extend_from_slice(&self.network_id);
-        bytes.extend_from_slice(&self.proposal_content_id);
-        bytes.extend_from_slice(&self.governance_attempt_id);
-        bytes.extend_from_slice(&self.body_instance_id);
-        bytes.extend_from_slice(&self.ballot_attempt_id);
-        bytes.extend_from_slice(&self.parameter_hash);
-        bytes.extend_from_slice(self.tle_master_public_key.session_id());
-        bytes.extend_from_slice(self.tle_master_public_key.as_bytes());
-        bytes
+    fn hash_canonical_bytes(&self, hasher: &mut Sha256) {
+        hasher.update(SESSION_DOMAIN_V1);
+        hasher.update(TIMED_OVN_PROTOCOL_VERSION_V1.to_be_bytes());
+        hasher.update(self.network_id);
+        hasher.update(self.proposal_content_id);
+        hasher.update(self.governance_attempt_id);
+        hasher.update(self.body_instance_id);
+        hasher.update(self.ballot_attempt_id);
+        hasher.update(self.parameter_hash);
+        hasher.update(self.tle_master_public_key.session_id());
+        hasher.update(self.tle_master_public_key.as_bytes());
     }
 
     fn validate_release_identity(
@@ -2317,7 +2313,7 @@ fn pop_challenge(
     let mut hasher = Sha256::new();
     hasher.update(POP_CHALLENGE_DOMAIN_V1);
     hasher.update(TIMED_OVN_PROTOCOL_VERSION_V1.to_be_bytes());
-    hasher.update(session.canonical_bytes());
+    session.hash_canonical_bytes(&mut hasher);
     hasher.update(participant_hash);
     hasher.update([option_tag]);
     hasher.update(public_key);
@@ -2344,7 +2340,7 @@ fn ballot_challenge(
     let mut hasher = Sha256::new();
     hasher.update(BALLOT_CHALLENGE_DOMAIN_V1);
     hasher.update(TIMED_OVN_PROTOCOL_VERSION_V1.to_be_bytes());
-    hasher.update(session.canonical_bytes());
+    session.hash_canonical_bytes(&mut hasher);
     hasher.update(roster_root);
     hasher.update(survivor_root);
     hasher.update(identity_digest);
@@ -2705,7 +2701,7 @@ fn roster_root<Provenance>(
     let mut hasher = Sha256::new();
     hasher.update(ROSTER_ROOT_DOMAIN_V1);
     hasher.update(TIMED_OVN_PROTOCOL_VERSION_V1.to_be_bytes());
-    hasher.update(session.canonical_bytes());
+    session.hash_canonical_bytes(&mut hasher);
     let registration_count =
         u32::try_from(registrations.len()).expect("timed-OVN v1 roster bound fits u32");
     hasher.update(registration_count.to_be_bytes());
@@ -2723,7 +2719,7 @@ fn survivor_root<Provenance>(
     let mut hasher = Sha256::new();
     hasher.update(SURVIVOR_ROOT_DOMAIN_V1);
     hasher.update(TIMED_OVN_PROTOCOL_VERSION_V1.to_be_bytes());
-    hasher.update(session.canonical_bytes());
+    session.hash_canonical_bytes(&mut hasher);
     hasher.update(roster_root);
     let registration_count =
         u32::try_from(registrations.len()).expect("timed-OVN v1 roster bound fits u32");
@@ -2908,6 +2904,30 @@ mod tests {
 
     fn binding(byte: u8) -> [u8; 32] {
         [byte; 32]
+    }
+
+    #[test]
+    fn session_digest_matches_canonical_transcript() {
+        let fixture = fixture(10);
+        let session = fixture.roster.session();
+        let transcript = [
+            SESSION_DIGEST_DOMAIN_V1,
+            SESSION_DOMAIN_V1,
+            &TIMED_OVN_PROTOCOL_VERSION_V1.to_be_bytes(),
+            &binding(10),
+            &binding(13),
+            &binding(14),
+            &binding(15),
+            &binding(16),
+            &timed_ovn_parameter_hash_v1(),
+            session.tle_master_public_key().session_id(),
+            session.tle_master_public_key().as_bytes(),
+        ]
+        .concat();
+        assert_eq!(
+            session.digest(),
+            <[u8; 32]>::from(Sha256::digest(transcript))
+        );
     }
 
     struct Fixture {

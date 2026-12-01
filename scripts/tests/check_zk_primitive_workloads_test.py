@@ -335,7 +335,13 @@ class ScanChecks(TreeFixture):
             for primitive in self.spec["digest_primitives"]
             if primitive["kind"] == "watch"
         }
-        self.assertFalse(any(watch[name]["in_use"] for name in ("sinsemilla", "merlin", "kmac")))
+        self.assertFalse(any(watch[name]["in_use"] for name in ("sinsemilla", "kmac")))
+        # The Ed25519 singleton batch uses Merlin transcript framing over STROBE.
+        self.assertTrue(watch["merlin"]["in_use"])
+        self.assertEqual(watch["merlin"]["owners"], [{
+            "path": "crates/iroha_crypto/src/signature/ed25519.rs",
+            "symbol": "fn singleton_weight(",
+        }])
         # Vendored BoringSSL carries RIPEMD-160; no Iroha source may own it.
         self.assertTrue(all(owner["path"].startswith("vendor/") for owner in watch["ripemd"]["owners"]))
 

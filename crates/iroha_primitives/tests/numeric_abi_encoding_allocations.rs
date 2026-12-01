@@ -370,6 +370,14 @@ fn numeric_body_and_length_queries_allocate_no_temporary_storage() {
     assert_hook_positive_control();
 }
 
+struct TestInterruption;
+
+fn interrupt() -> ! {
+    // Run the real unwind without invoking libtest's allocating panic hook
+    // inside an allocator-refusal or deallocation measurement.
+    std::panic::resume_unwind(Box::new(TestInterruption))
+}
+
 fn with_refused_size<T>(bytes: usize, operation: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
@@ -528,13 +536,11 @@ fn one_pass_quantity_allocates_only_final_digits_and_preserves_allocator_refusal
         );
         assert_eq!((late.as_ptr(), late.len()), original);
     }
-    let unwind =
-        std::panic::catch_unwind(|| with_refused_size(7, || panic!("refusal guard unwind")));
-    assert!(unwind.is_err());
+    let unwind = std::panic::catch_unwind(|| with_refused_size(7, interrupt));
+    assert!(unwind.unwrap_err().is::<TestInterruption>());
     assert!(REFUSED_SIZE.with(Cell::get).is_none());
-    let unwind =
-        std::panic::catch_unwind(|| with_deallocations(7, || panic!("deallocation guard unwind")));
-    assert!(unwind.is_err());
+    let unwind = std::panic::catch_unwind(|| with_deallocations(7, interrupt));
+    assert!(unwind.unwrap_err().is::<TestInterruption>());
     assert!(DEALLOCATIONS.with(|cell| cell.get().0).is_none());
     assert_hook_positive_control();
 }
@@ -590,10 +596,10 @@ fn one_pass_quantity_drop_deallocates_before_original_release_wake() {
     let (unwind, freed) = with_deallocations(layout.size(), || {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _owner = owner;
-            panic!("one-pass Quantity owner interrupted")
+            interrupt()
         }))
     });
-    assert!(unwind.is_err());
+    assert!(unwind.unwrap_err().is::<TestInterruption>());
     assert_eq!(freed, 1);
     assert_eq!(
         registration.poll_wait(&wait, &mut Context::from_waker(&waker)),

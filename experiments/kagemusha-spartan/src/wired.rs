@@ -361,8 +361,6 @@ pub struct ScalarWired {
     /// Scalar-side inputs bound to a source (challenges and full values).
     pub inputs: usize,
     pub expected: Vec<(&'static str, usize, usize, usize, Fp)>,
-    pub q_pad: usize,
-    pub slot_instances: usize,
 }
 
 /// The scalar side of one unlinked proof with its inputs
@@ -523,8 +521,6 @@ pub fn scalar_wired(
             shared: values.len(),
             inputs: 0,
             expected,
-            q_pad,
-            slot_instances: n_s,
         };
     }
     // Endo values: raw = sum 2^(10 j) chunk_j, value = constant + sum_j
@@ -724,8 +720,6 @@ pub fn scalar_wired(
         shared: values.len(),
         inputs,
         expected,
-        q_pad,
-        slot_instances: n_s,
     }
 }
 

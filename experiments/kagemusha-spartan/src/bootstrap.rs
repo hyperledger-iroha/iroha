@@ -8,7 +8,7 @@ use crate::{
     full::{self, WalletKey, Wiring},
     nonnative::{self, KeyTable},
     p256,
-    uniform::{Array, Lin, constant, link, own, plus, scaled},
+    uniform::{Array, Lin, constant, link, own, plus},
 };
 use ff::{Field, PrimeField};
 use iroha_pasta::{Fp, poseidon};
@@ -44,23 +44,14 @@ pub struct Inputs {
 pub struct Prepared {
     pub wiring: Wiring<Fp>,
     pub gfam: usize,
+    #[cfg(test)]
     pub local: usize,
-    pub credential_local: usize,
-    pub state_cell: usize,
-    pub statement_cell: usize,
-    pub receipt_cell: usize,
-    pub receipt_comb: usize,
 }
 
 /// Native validation before selecting and signing a Bootstrap. It contains no
 /// authenticated own receipt; root/issuer/credential checks remain mandatory.
 pub struct UnsignedPrepared {
     pub wiring: Wiring<Fp>,
-    pub gfam: usize,
-    pub local: usize,
-    pub state_cell: usize,
-    pub statement_cell: usize,
-    pub receipt_body: [u8; RECEIPT_BYTES],
 }
 fn hash(domain: &[u8; 8], values: &[Fp]) -> Fp {
     poseidon::hash_with_domain(u64::from_le_bytes(*domain), values)
@@ -188,11 +179,6 @@ pub fn prepare_unsigned(
     let prepared = prepare_mode(context, &unsigned, false)?;
     Ok(UnsignedPrepared {
         wiring: prepared.wiring,
-        gfam: prepared.gfam,
-        local: prepared.local,
-        state_cell: prepared.state_cell,
-        statement_cell: prepared.statement_cell,
-        receipt_body: input.receipt.body,
     })
 }
 
@@ -452,7 +438,7 @@ fn prepare_mode(
             &mut rng,
         );
     }
-    let comb = if authenticate_own {
+    if authenticate_own {
         let (_, comb) = certificate::add_signature(
             &mut w,
             gfam,
@@ -466,7 +452,6 @@ fn prepare_mode(
             },
         );
         w.wallet = Some((comb + nonnative::A_WTABLE, full::TABLE_IO));
-        comb
     } else {
         let row = w.push(crate::uniform::Array {
             name: "unsigned Bootstrap certified wallet table",
@@ -481,10 +466,7 @@ fn prepare_mode(
         });
         w.tables.push((row, nonnative::WALLET_TABLE));
         w.wallet = Some((row, full::TABLE_IO));
-        // This private intermediate is consumed only by prepare_unsigned,
-        // which deliberately has no authenticated comb/receipt field.
-        usize::MAX
-    };
+    }
     let table_values: Vec<_> = cred.body[195..259].chunks_exact(16).map(word).collect();
     let table_sources: Vec<_> = (0..4).map(|i| credbytes(195 + 16 * i, 16)).collect();
     public(
@@ -557,12 +539,8 @@ fn prepare_mode(
     Ok(Prepared {
         wiring: w,
         gfam,
+        #[cfg(test)]
         local,
-        credential_local: cl,
-        state_cell: state_cells[1],
-        statement_cell: statement_cells[1],
-        receipt_cell: rdstate[1],
-        receipt_comb: comb,
     })
 }
 

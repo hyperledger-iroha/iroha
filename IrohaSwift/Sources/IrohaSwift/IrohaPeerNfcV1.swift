@@ -488,20 +488,21 @@ public struct IrohaPeerNfcStatusV1: Equatable, Sendable {
                 && acknowledgementWireHash == zeroHash
                 && !flags.contains(.durableAcknowledgement)
         case .acknowledgementReady, .complete:
-            isValid = paymentProfile != nil
+            let hasCompletePayment = paymentProfile != nil
                 && paymentProfile != .reject
                 && paymentLength > IrohaPeerWireMessageV1.headerBytes
                 && paymentLength <= IrohaPeerNfcV1.maximumMessageBytes
                 && receivedPaymentBytes == paymentLength
                 && paymentWireHash.count == IrohaPeerNfcV1.hashBytes
                 && paymentWireHash != zeroHash
-                && acknowledgementProfile != nil
+            let hasDurableAcknowledgement = acknowledgementProfile != nil
                 && acknowledgementProfile != .reject
                 && acknowledgementLength > IrohaPeerWireMessageV1.headerBytes
                 && acknowledgementLength <= IrohaPeerNfcV1.maximumMessageBytes
                 && acknowledgementWireHash.count == IrohaPeerNfcV1.hashBytes
                 && acknowledgementWireHash != zeroHash
                 && flags.contains(.durableAcknowledgement)
+            isValid = hasCompletePayment && hasDurableAcknowledgement
         }
         guard isValid else { throw IrohaPeerNfcErrorV1.invalidLength }
         self.phase = phase

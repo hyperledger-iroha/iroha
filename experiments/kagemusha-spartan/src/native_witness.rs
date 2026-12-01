@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     indexed_map::{InsertWitness, Leaf, Path, SearchWitness},
     receive_lineage::{PriorCredentialOpening, ReceiveMapWitness},
-    send_controls::{Charge, QuotaWitness, Segment, Window, WindowSlot},
+    send_controls::{QuotaWitness, Window},
 };
 use ff::{Field, PrimeField};
 use iroha_data_model::kagemusha::{
