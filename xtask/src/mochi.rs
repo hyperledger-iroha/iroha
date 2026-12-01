@@ -2505,8 +2505,7 @@ mod tests {
         let root = tempdir().unwrap();
         let output = root.path().canonicalize().unwrap();
         let error = create_archive(&output, "missing", &output.join("missing"))
-            .err()
-            .expect("missing input must fail publication");
+            .expect_err("missing input must fail publication");
         assert!(
             error.to_string().contains("tar archive creation exited"),
             "{error}"
