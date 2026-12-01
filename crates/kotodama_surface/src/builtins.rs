@@ -1681,12 +1681,21 @@ impl Builtin {
     }
     /// Resolve a source-visible builtin by its canonical spelling.
     pub fn from_source_name(name: &str) -> Option<Self> {
-        Self::all().find(|builtin| {
-            matches!(
-                builtin.surface(),
-                BuiltinSurface::Function | BuiltinSurface::FunctionOrMethod
-            ) && builtin.source_name() == name
-        })
+        static SOURCE_NAMES: std::sync::LazyLock<
+            std::collections::BTreeMap<&'static str, Builtin>,
+        > = std::sync::LazyLock::new(|| {
+            let mut names = std::collections::BTreeMap::new();
+            for builtin in Builtin::all() {
+                if matches!(
+                    builtin.surface(),
+                    BuiltinSurface::Function | BuiltinSurface::FunctionOrMethod
+                ) {
+                    names.entry(builtin.source_name()).or_insert(builtin);
+                }
+            }
+            names
+        });
+        SOURCE_NAMES.get(name).copied()
     }
     /// Return how V1 source may call this builtin.
     pub const fn surface(self) -> BuiltinSurface {
@@ -3180,6 +3189,25 @@ mod tests {
     };
     use std::collections::HashSet;
 
+    #[test]
+    fn indexed_source_names_retain_exact_spelling_and_visibility() {
+        let expected = |name: &str| {
+            Builtin::all().find(|builtin| {
+                matches!(
+                    builtin.surface(),
+                    BuiltinSurface::Function | BuiltinSurface::FunctionOrMethod
+                ) && builtin.source_name() == name
+            })
+        };
+        for builtin in Builtin::all() {
+            for name in [builtin.source_name(), builtin.name()] {
+                assert_eq!(Builtin::from_source_name(name), expected(name), "{name}");
+            }
+        }
+        for unknown in ["", " NotABuiltin", "ledger::credentials::present_x509::"] {
+            assert_eq!(Builtin::from_source_name(unknown), None);
+        }
+    }
     #[test]
     fn pointer_iteration_preserves_order_and_discriminants() {
         let expected = [
