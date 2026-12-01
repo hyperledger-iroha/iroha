@@ -12,6 +12,10 @@ const TEXT_ADMISSION_ACCOUNT = "admissionAccount";
 const TEXT_CLASSED_RACE_CLASS_V1 = "ClassedRaceClassV1";
 const TEXT_CLASSED_RACE_TRACK_V1 = "ClassedRaceTrackV1";
 
+const WORKER_VARIANTS = Object.freeze({
+  GameComputationV1: ["street", "stock_race"],
+  GameRecordModeV1: ["selection", "archived_settled"],
+});
 const RACE_MAX_STARK_BYTES_V1 = 3_250_000;
 function exactObject(value, names, context) {
   if (!value || typeof value !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) throw new TypeError(`${context} must be a plain object`);
@@ -73,6 +77,14 @@ export function createNoritoGameEngine(h, {
         if (encoded.length > (type === TEXT_ADMISSION_ACCOUNT ? GAME_ADMISSION_MAX_ACCOUNT_ENCODED_BYTES_V1 : GAME_ADMISSION_MAX_NFT_ENCODED_BYTES_V1)) throw new TypeError(`${context} exceeds native encoded identifier bound`);
         if (decode(base, encoded, context) !== value) throw new TypeError(`${context} requires a canonical identifier`);
         return encoded;
+      }
+      case "gameContext": return h.encodeStructValue([[encode("hash", value, context)]]);
+      case "workerU64": return encode("u64", value, context);
+      case "GameComputationV1": case "GameRecordModeV1": {
+        exactObject(value, ["kind", "value"], context);
+        const tag = WORKER_VARIANTS[type].indexOf(value.kind);
+        if (tag < 0 || value.value !== null) throw new TypeError(`${context} requires a known unit variant`);
+        return h.encodeU32Value(tag, context);
       }
       case "hash": return h.encodeEscrowIdValue(value, context);
       case "asset": return h.encodeAssetDefinitionIdValue(value, context);
@@ -158,6 +170,13 @@ export function createNoritoGameEngine(h, {
       case TEXT_ADMISSION_ACCOUNT: case "admissionNft": {
         const value = decode(type === TEXT_ADMISSION_ACCOUNT ? "account" : "nft", payload, context);
         encode(type, value, context); return value;
+      }
+      case "gameContext": return decode("hash", h.decodeStructFields(payload, context, ["0"])["0"], context);
+      case "workerU64": return h.decodeU64Value(payload, context);
+      case "GameComputationV1": case "GameRecordModeV1": {
+        const kind = WORKER_VARIANTS[type][h.decodeU32Value(payload, context)];
+        if (kind === undefined) throw new TypeError(`${context} has an unknown unit variant`);
+        return { kind, value: null };
       }
       case "hash": return h.decodeEscrowIdValue(payload, context);
       case "asset": return h.decodeAssetDefinitionIdValue(payload, context);
