@@ -1,0 +1,161 @@
+name: Verify child governance and raw status
+on:
+  push:
+    branches: [codex/ci-5688-child-status-diagnostic]
+    paths: [.github/workflows/child_and_status_diagnostic.yml]
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  IROHA_CLI_DIR: "/__w/${{ github.event.repository.name }}/${{ github.event.repository.name }}/test"
+  TEST_NETWORK_TMP_DIR: /tmp
+  NEXTEST_PROFILE: ci
+
+jobs:
+  ci_image:
+    uses: hyperledger-iroha/iroha/.github/workflows/ci_image_preflight.yml@60c694df9779f8bea41074717c33cdb28214ac85
+    permissions:
+      contents: read
+
+  rust_network:
+    name: Four-validator child runtime activation and restart
+    needs: ci_image
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: integration
+            packages: integration_tests
+            package_count: 1
+    env:
+      IROHA_TEST_REQUIRE_NETWORK: "1"
+      # These packages own real networks; parallel harness tests exhaust the
+      # bounded network-permit queue before queued scenarios can start.
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the candidate commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = de7e6d35f9d40c3c1e5aa84117a94dfd28073947
+          echo 'a149327bca8c718781ca23785ddec103ecf75b4e3ecfe2e27b40ee69d4ea973d  integration_tests/tests/child_runtime_admin.rs' | sha256sum --check
+          echo 'be92dd85c6d3a8b83e4c7e9bc7df4b1c8e263a2b610315cec483a97c4a1d1f22  integration_tests/tests/misc.rs' | sha256sum --check
+          git diff --quiet HEAD
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: rust-network-1.99.1-${{ matrix.lane }}
+      - name: Check and unpack the original PR binary artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/network-bins.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --url https://api.github.com/repos/hyperledger-iroha/iroha/actions/artifacts/15511377013/zip \
+            --output "$archive"
+          echo "d3e1828b5372405f7f79adb676dcf37a90e97fbbd3503bd6b6842e8f247c39f5  $archive" | sha256sum --check
+          python3 -I -S -m zipfile -e "$archive" bins
+          rm "$archive"
+          echo 'Using original run 46646541782 binary artifact 15511377013 (PR head 60c694df9779f8bea41074717c33cdb28214ac85).'
+      - name: Prepare the network binaries and private test directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          binaries="$GITHUB_WORKSPACE/bins"
+          chmod +x "$binaries"/*
+          revision=$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+          test "$revision" = "$GITHUB_SHA"
+          service_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+          test -n "$service_home"
+          network_root=$(mktemp -d "$service_home/iroha-net.XXXXXXXX")
+          mkdir -m 700 "$network_root/beacon"
+          {
+            printf 'VERGEN_GIT_SHA=%s\n' "$revision"
+            printf 'TEST_NETWORK_TMP_DIR=%s\n' "$network_root"
+            printf 'TAIRA_TESTNET_BEACON_FIXTURE_DIR=%s/beacon\n' "$network_root"
+            printf 'TMPDIR=%s\n' "$network_root"
+            printf 'TEST_NETWORK_BIN_IROHAD=%s/iroha3d\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_TAIRA=%s/iroha3d_taira\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER=%s/iroha_test_runtime_provider_broker\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHA=%s/iroha\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES=%s/iroha3d_private_settlement_routes\n' "$binaries"
+            printf 'KAGAMI_BIN=%s/kagami\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_SORAFS_CLI=%s/sorafs_cli\n' "$binaries"
+          } >> "$GITHUB_ENV"
+      - name: Exercise misc_status_endpoints_smoke
+        if: ${{ !cancelled() }}
+        shell: bash
+        timeout-minutes: 100
+        env:
+          CASE: misc::misc_status_endpoints_smoke
+        run: |
+          set -euo pipefail
+          umask 077
+          log="$RUNNER_TEMP/${CASE##*::}.log"
+          rc=0
+          cargo test --locked -p integration_tests --test core_api "$CASE" -- --exact --nocapture --test-threads=1 > "$log" 2>&1 || rc=$?
+          python3 - "$log" "$rc" "$CASE" <<'PYTHON'
+          import pathlib,re,sys
+          rc=int(sys.argv[2])
+          case=sys.argv[3]
+          text=re.sub(r"\x1b\[[0-9;]*[A-Za-z]","",pathlib.Path(sys.argv[1]).read_text(errors="replace"))
+          seen=bool(re.search(r"^test "+re.escape(case)+r" \.\.\.",text,re.M))
+          passed=bool(re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;",text,re.M))
+          print("Exact test",case,"observed",seen,"passed",passed)
+          for location in re.findall(r"panicked at ([\w./-]+\.rs:\d+:\d+)",text):
+              print("Panic source",location)
+          codes=re.findall(r'Norito status returned HTTP ([1-5]\d{2})[^\n]{0,48}?with reject code (None|Some\("[a-z0-9_]{1,60}"\))',text)
+          for status,code in codes: print("Norito status HTTP",status,"reject code",code)
+          for known in ["restricted-read predecessor composition is not compiled","missing child","action names another root","nonce is not the next consumable nonce","failed to deserialize","failed to decode","status snapshot","Invalid signature","timed out","assertion failed"]:
+              count=text.lower().count(known.lower())
+              if count: print("Observed diagnostic",repr(known),"count",count)
+          if rc or not seen or not passed: raise SystemExit(rc or 1)
+          PYTHON
+      - name: Exercise four_validators_authorize_support_activate_and_restart_child_runtime
+        if: ${{ !cancelled() }}
+        shell: bash
+        timeout-minutes: 100
+        env:
+          CASE: child_runtime_admin::four_validators_authorize_support_activate_and_restart_child_runtime
+        run: |
+          set -euo pipefail
+          umask 077
+          log="$RUNNER_TEMP/${CASE##*::}.log"
+          rc=0
+          cargo test --locked -p integration_tests --test core_api "$CASE" -- --exact --nocapture --test-threads=1 > "$log" 2>&1 || rc=$?
+          python3 - "$log" "$rc" "$CASE" <<'PYTHON'
+          import pathlib,re,sys
+          rc=int(sys.argv[2])
+          case=sys.argv[3]
+          text=re.sub(r"\x1b\[[0-9;]*[A-Za-z]","",pathlib.Path(sys.argv[1]).read_text(errors="replace"))
+          seen=bool(re.search(r"^test "+re.escape(case)+r" \.\.\.",text,re.M))
+          passed=bool(re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;",text,re.M))
+          print("Exact test",case,"observed",seen,"passed",passed)
+          for location in re.findall(r"panicked at ([\w./-]+\.rs:\d+:\d+)",text):
+              print("Panic source",location)
+          codes=re.findall(r'Norito status returned HTTP ([1-5]\d{2})[^\n]{0,48}?with reject code (None|Some\("[a-z0-9_]{1,60}"\))',text)
+          for status,code in codes: print("Norito status HTTP",status,"reject code",code)
+          for known in ["restricted-read predecessor composition is not compiled","missing child","action names another root","nonce is not the next consumable nonce","failed to deserialize","failed to decode","status snapshot","Invalid signature","timed out","assertion failed"]:
+              count=text.lower().count(known.lower())
+              if count: print("Observed diagnostic",repr(known),"count",count)
+          if rc or not seen or not passed: raise SystemExit(rc or 1)
+          PYTHON
