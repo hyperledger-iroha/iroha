@@ -890,9 +890,7 @@ pub mod endorsement {
     }
 }
 pub mod peer {
-    //! Peer-related query definitions.
-    //!
-    //! Queries related to [`crate::peer`].
+    //! Queries for trusted peers identified by [`iroha_model_base::peer::PeerId`].
     use derive_more::Display;
     use std::{string::String, vec::Vec};
     queries! {

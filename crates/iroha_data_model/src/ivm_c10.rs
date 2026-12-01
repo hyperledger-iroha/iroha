@@ -7,18 +7,18 @@
 //! the admission, fault and numeric contracts, so it reports through the new definitions here,
 //! each under its own nominal schema identity, and the frozen types stay byte-identical.
 //!
-//! The families reproduce the C10 contract exactly: the tags of [`IvmFaultKindC10V1`] and
-//! [`NumericFaultC10V1`] are those C10's ABI descriptor binds (`compute_c10_abi_hash`), and
-//! [`IvmAdmissionErrorC10V1`] carries C10's header rules (a `max_cycles` trace bound only for
+//! The families reproduce the C10 contract exactly: the tags of [`IvmFaultKindC10V1`](crate::ivm_c10::IvmFaultKindC10V1) and
+//! [`NumericFaultC10V1`](crate::ivm_c10::NumericFaultC10V1) are those C10's ABI descriptor binds (`compute_c10_abi_hash`), and
+//! [`IvmAdmissionErrorC10V1`](crate::ivm_c10::IvmAdmissionErrorC10V1) carries C10's header rules (a `max_cycles` trace bound only for
 //! ZK artifacts). Unchanged leaves (`PointerAbiFaultV1`, the fault site, the admission detail
 //! records, the instruction, query and contract rejections) are shared with the baseline.
 //!
-//! The rejection parents ([`ValidationFailC10V1`], [`TransactionRejectionReasonC10V1`],
-//! [`TransactionStatusC10V1`]) are new definitions for the same reason: each embeds a changed
+//! The rejection parents ([`ValidationFailC10V1`](crate::ivm_c10::ValidationFailC10V1), [`TransactionRejectionReasonC10V1`](crate::ivm_c10::TransactionRejectionReasonC10V1),
+//! [`TransactionStatusC10V1`](crate::ivm_c10::TransactionStatusC10V1)) are new definitions for the same reason: each embeds a changed
 //! member. So is every public parent that reaches a transaction status (owner decision
-//! 2026-11-17): the pipeline events and event filters ([`events`]), the contract manifest and its
-//! trigger descriptors ([`manifest`]), the trigger and its action ([`trigger`]), the certified
-//! transaction result and the two registration payloads ([`result`]). Each keeps the baseline
+//! 2026-11-17): the pipeline events and event filters ([`events`](crate::ivm_c10::events)), the contract manifest and its
+//! trigger descriptors ([`manifest`](crate::ivm_c10::manifest)), the trigger and its action ([`trigger`](crate::ivm_c10::trigger)), the certified
+//! transaction result and the two registration payloads ([`result`](crate::ivm_c10::result)). Each keeps the baseline
 //! parent's members, order and tags, with the C10 member in place of the changed one.
 //! The governed addition owns both registration wire IDs. Its execution service selects this
 //! result family for certified network and trigger outputs, and its storage definitions bind

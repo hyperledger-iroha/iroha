@@ -109,29 +109,18 @@ mod tests {
             .expect("create private test file")
     }
     fn secure_test_tempdir() -> TempDir {
-        private_test_tempdir_in(std::env::current_dir().expect("current test directory"))
+        crate::tests::private_test_tempdir_in(
+            std::env::current_dir().expect("current test directory"),
+        )
     }
     /// A directory for a Unix socket endpoint. A socket path must fit `sockaddr_un` (104
     /// bytes on macOS), which a deep checkout's current directory can exceed, so the endpoint
     /// lives under the canonical system temporary directory instead.
     #[cfg(unix)]
     fn socket_test_tempdir() -> TempDir {
-        private_test_tempdir_in(
+        crate::tests::private_test_tempdir_in(
             std::fs::canonicalize(std::env::temp_dir()).expect("canonical temporary directory"),
         )
-    }
-    fn private_test_tempdir_in(base: std::path::PathBuf) -> TempDir {
-        let directory = tempfile::Builder::new()
-            .prefix("soranet-relay-test-")
-            .tempdir_in(base)
-            .expect("create private test directory");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-                .expect("protect test directory");
-        }
-        directory
     }
     fn test_settlement_store(directory: &TempDir) -> Arc<VpnSettlementStore> {
         let spool_dir = std::fs::canonicalize(directory.path()).expect("canonical spool directory");

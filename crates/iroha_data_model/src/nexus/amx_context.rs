@@ -233,7 +233,7 @@ pub mod tag {
     /// Retired tail of a network whose signed genesis predates genesis-authored policy.
     ///
     /// Its nodes projected the configured monetary staking terms and the local fee terms where
-    /// [`super::TAIL`] has only the validator bound and the root fee policy.
+    /// [`TAIL`] has only the validator bound and the root fee policy.
     pub mod pre_policy {
         use super::*;
 

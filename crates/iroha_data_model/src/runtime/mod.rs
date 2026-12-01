@@ -1,10 +1,10 @@
 //! Live runtime upgrades (`specs/live_runtime_upgrades.md`).
 //!
-//! [`definition`] holds the immutable definitions and the root selections built from them;
-//! [`lifecycle`] holds change sets, validator support attestations, emergency containment,
-//! adoption anchors and the stable rejections of the mechanism; [`obligation`] holds the
+//! [`definition`](crate::runtime::definition) holds the immutable definitions and the root selections built from them;
+//! [`lifecycle`](crate::runtime::lifecycle) holds change sets, validator support attestations, emergency containment,
+//! adoption anchors and the stable rejections of the mechanism; [`obligation`](crate::runtime::obligation) holds the
 //! obligations registered through the kernel, their completion capabilities and migration
-//! cursors; [`checkpoint`] holds the startup floor and the policy records a selection carries.
+//! cursors; [`checkpoint`](crate::runtime::checkpoint) holds the startup floor and the policy records a selection carries.
 pub mod adoption;
 pub mod carrier;
 pub mod checkpoint;

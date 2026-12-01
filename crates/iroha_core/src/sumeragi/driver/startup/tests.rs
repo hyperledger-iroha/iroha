@@ -567,13 +567,17 @@ fn pending_startup_awaits_activation_and_transfers_original_joiner() {
                 .as_ref()
                 .map(|joiner| joiner.thread.thread().id())
                 == original.as_ref().ok().copied();
-            let membership = running.threads.len() == 4
-                && running
-                    .threads
-                    .iter()
-                    .all(|worker| pending.owns_worker(worker.thread().id()))
-                && !pending.owns_worker(std::thread::current().id());
+            let worker_ids: Vec<_> = running
+                .threads
+                .iter()
+                .map(|worker| worker.thread().id())
+                .collect();
+            // The loop reports readiness before its siblings necessarily run their entry code.
+            // Joining every worker guarantees each has published its original identity.
             running.shutdown();
+            let membership = worker_ids.len() == 4
+                && worker_ids.into_iter().all(|id| pending.owns_worker(id))
+                && !pending.owns_worker(std::thread::current().id());
             (true, same, membership)
         }
         _ => (false, false, false),

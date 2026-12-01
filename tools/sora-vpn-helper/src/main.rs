@@ -6197,25 +6197,15 @@ impl LinuxTunDevice {
                     .to_owned(),
             ));
         }
-        // SAFETY: `stat` is writable storage for the metadata of the owned descriptor.
-        let mut stat = unsafe { std::mem::zeroed::<nix::libc::stat>() };
-        if unsafe { nix::libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let tun_metadata = fs::metadata("/dev/net/tun")?;
-        if stat.st_mode & nix::libc::S_IFMT != nix::libc::S_IFCHR
-            || !tun_metadata.file_type().is_char_device()
-            || stat.st_rdev != tun_metadata.rdev()
-            || stat.st_dev != tun_metadata.dev()
-            || stat.st_ino != tun_metadata.ino()
-        {
+        let file = fs::File::from(fd);
+        if !same_linux_character_device(&file.metadata()?, &fs::metadata("/dev/net/tun")?) {
             return Err(ControllerError::State(
                 "received descriptor is not the expected /dev/net/tun character device".to_owned(),
             ));
         }
         let mut request = unsafe { std::mem::zeroed::<nix::libc::ifreq>() };
         // SAFETY: `TUNGETIFF` writes one initialized ifreq for this live TUN descriptor.
-        if unsafe { nix::libc::ioctl(fd.as_raw_fd(), LINUX_TUNGETIFF as _, &mut request) } < 0 {
+        if unsafe { nix::libc::ioctl(file.as_raw_fd(), LINUX_TUNGETIFF as _, &mut request) } < 0 {
             return Err(io::Error::last_os_error().into());
         }
         // SAFETY: the kernel NUL-terminates the fixed-size interface-name field.
@@ -6237,7 +6227,7 @@ impl LinuxTunDevice {
                 "received interface {kernel_name} MTU {kernel_mtu} does not match signed MTU {expected_mtu}"
             )));
         }
-        Self::from_owned_file(fd.into(), kernel_name).map_err(ControllerError::Io)
+        Self::from_owned_file(file, kernel_name).map_err(ControllerError::Io)
     }
     #[cfg(any(target_os = "linux", test))]
     fn name(&self) -> &str {
@@ -6269,6 +6259,14 @@ impl LinuxTunDevice {
             }
         }
     }
+}
+#[cfg(target_os = "linux")]
+fn same_linux_character_device(received: &fs::Metadata, expected: &fs::Metadata) -> bool {
+    received.file_type().is_char_device()
+        && expected.file_type().is_char_device()
+        && received.rdev() == expected.rdev()
+        && received.dev() == expected.dev()
+        && received.ino() == expected.ino()
 }
 #[cfg(target_os = "linux")]
 fn linux_interface_mtu(interface_name: &str) -> Result<u16, ControllerError> {
@@ -12048,7 +12046,27 @@ mod tests {
             Ok(_) => panic!("only the exact /dev/net/tun device is accepted"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("/dev/net/tun"));
+        match fs::metadata("/dev/net/tun") {
+            Ok(_) => assert!(matches!(error, ControllerError::State(ref message)
+                if message == "received descriptor is not the expected /dev/net/tun character device")),
+            Err(missing) => {
+                assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+                assert!(matches!(error, ControllerError::Io(ref source)
+                    if source.raw_os_error() == missing.raw_os_error()));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn character_device_identity_requires_the_same_device_node() {
+        let received = fs::File::open("/dev/null").unwrap().metadata().unwrap();
+        let same = fs::metadata("/dev/null").unwrap();
+        let different = fs::metadata("/dev/zero").unwrap();
+        let regular = fs::metadata(env::current_exe().unwrap()).unwrap();
+        assert!(same_linux_character_device(&received, &same));
+        assert!(!same_linux_character_device(&received, &different));
+        assert!(!same_linux_character_device(&regular, &regular));
     }
 
     #[derive(Default)]
