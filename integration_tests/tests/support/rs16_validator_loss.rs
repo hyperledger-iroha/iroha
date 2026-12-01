@@ -158,7 +158,8 @@ fn run_with_voter_loss(n: usize) -> Result<()> {
         Ok(())
     })();
     rt.block_on(network.shutdown());
-    result.and(rs16_hold::clean_exits(&network, &rt, &mut exits, &runs))
+    let exits_result = rs16_hold::clean_exits(&network, &rt, &mut exits, &runs);
+    result.and(exits_result)
 }
 
 #[test]
