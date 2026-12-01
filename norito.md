@@ -707,8 +707,8 @@ An enum with no hook may retain its returned actual value privately through
 complete frame verification. Complete graph funding and prepared enum workspace
 integration remain explicit caller obligations.
 The shared positional and Option prefix kernels bound and borrow each declared
-payload without charging its byte length as an allocation. Element-framed
-`[u8; N]` decoding likewise checks borrowed element prefixes while filling fixed
+payload without charging its byte length as an allocation. For Compact and Fixed
+`[u8; N]` payloads, one pass checks canonical prefixes and copies bytes into fixed
 stack storage without a heap charge. Generic fixed arrays always use their
 encoder's element-framed layout; explicit raw fields and nominal raw-byte types
 retain their fixed-width decoders. Input length never selects an array layout.
