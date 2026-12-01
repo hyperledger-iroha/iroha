@@ -849,12 +849,18 @@ fn verify_certified_join() {
     .expect("the actual newly anchored cuts retain their original receipt carriers");
 
     std::fs::write(directory.path().join("handler.rs"), b"substituted").unwrap();
-    assert!(matches!(
+    let refusal =
         verify_source_candidate(&sources, &new_parent_cut, &new_child_cuts, &mut |_, _| {
             panic!("changed source refuses before receipt acquisition")
-        }),
-        Err(CandidateError::Sources(
-            source_ownership::Error::PreimageChanged(_)
-        ))
-    ));
+        })
+        .err()
+        .expect("the changed source must invalidate the complete join");
+    assert!(
+        matches!(
+            &refusal,
+            CandidateError::Sources(source_ownership::Error::Io { path, source })
+                if path == "handler.rs" && source.kind() == std::io::ErrorKind::Other
+        ),
+        "expected the retained file's custody refusal, got {refusal:?}"
+    );
 }
