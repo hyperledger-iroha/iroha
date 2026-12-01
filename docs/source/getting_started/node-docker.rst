@@ -124,12 +124,53 @@ Let's start Iroha node in Docker container with the following command:
 
 .. note:: The ``hyperledger/iroha:1.6.0`` image is the last official
   upstream Iroha 1 build. Do **not** use the ``:latest`` tag — it is a
-  stale 2022 image. This fork does not publish its own runtime Docker
-  image; for a fork build use the release packages (deb/rpm/AppImage) or
-  build from source (see :ref:`build-guide`). The fork's CI does publish
-  a **builder** image at
-  ``ghcr.io/baziorek/iroha1-cpp:iroha1-main`` for compiling Iroha inside
-  Docker — see :ref:`build-guide`.
+  stale 2022 image.
+
+.. _fork-docker-image:
+
+Fork image on GHCR
+^^^^^^^^^^^^^^^^^^
+
+This fork also publishes its own runtime image on GitHub Container
+Registry: ``ghcr.io/baziorek/iroha1-cpp``
+(`packages page <https://github.com/users/baziorek/packages/container/package/iroha1-cpp>`_).
+It is built from the same ``docker/release`` Dockerfile as the release
+packages and is a drop-in replacement for ``hyperledger/iroha`` — the
+same ``/opt/iroha_data`` mount, ``KEY`` environment variable and
+entrypoint contract apply.
+
+Available tags:
+
+* ``latest`` / ``main`` — most recent build of the ``iroha1-main`` branch
+* release tags such as ``1.6.1-rc1`` — built together with the GitHub
+  release assets
+
+To use it, swap the image reference in the command above and pass
+``IROHA_POSTGRES_HOST`` so the entrypoint waits for Postgres:
+
+.. code-block:: shell
+
+  docker run --name iroha \
+  -d \
+  -p 50051:50051 \
+  -v $(pwd)/iroha1-cpp/example:/opt/iroha_data \
+  -v blockstore:/tmp/block_store \
+  --network=iroha-network \
+  -e KEY='node0' \
+  -e IROHA_POSTGRES_HOST=some-postgres \
+  ghcr.io/baziorek/iroha1-cpp:latest
+
+.. note:: The fork's CI also publishes a **builder** image,
+  ``ghcr.io/baziorek/iroha1-cpp-builder``, which contains the full
+  toolchain for compiling Iroha inside Docker — see :ref:`build-guide`.
+  It is intended for builds, not for running a node.
+
+.. note:: To spin up a multi-node fork network for testing, the
+  community tool `iroha-swarm <https://github.com/kuvaldini/iroha-swarm>`_
+  (see :ref:`deploy-guide`) generates the docker-compose files, keys and
+  genesis block. Point it at the fork image via the ``IROHA_IMAGE``
+  environment variable, e.g.
+  ``IROHA_IMAGE=ghcr.io/baziorek/iroha1-cpp:latest``.
 
 .. note:: If you are using Iroha with RocksDB, please add ``--entrypoint irohad`` to these parameters, to skip the PostgreSQL container check.
 .. note:: To use `metrics <../maintenance/metrics.html>`_ with Docker please also set up the port ``-p7001:7001`` and edit the ``config.docker`` file with ``0.0.0.0:7001``.

@@ -92,6 +92,7 @@ namespace {
   std::string kLocalHost = "127.0.0.1";
   constexpr size_t kDefaultToriiPort = 11501;
   constexpr size_t kDefaultInternalPort = 50541;
+  constexpr size_t kDefaultHealthcheckPort = 50508;
 
   std::string format_address(std::string ip,
                              integration_framework::PortGuard::PortType port) {
@@ -337,6 +338,12 @@ IntegrationTestFramework::IntegrationTestFramework(
   }
   config_.torii_port = torii_port_;
   config_.internal_port = port_guard_->getPort(kDefaultInternalPort);
+  // reserve a unique healthcheck port so multiple instances can coexist
+  // in one process; first instance keeps the default 50508. The port
+  // number stays reserved in PortGuard, but the probe socket is released
+  // immediately so the HTTP server can bind it later during init().
+  config_.healthcheck_port = port_guard_->getPort(kDefaultHealthcheckPort);
+  port_guard_->unbind(*config_.healthcheck_port);
   if (torii_tls_key_path) {
     torii_tls_port_ = port_guard_->getPort(kDefaultToriiPort);
     config_.torii_tls_params = iroha::torii::TlsParams{

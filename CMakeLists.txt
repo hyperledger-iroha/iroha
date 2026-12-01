@@ -31,7 +31,13 @@ SET(CMAKE_POSITION_INDEPENDENT_CODE TRUE)
 if (NOT MSVC)
   SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -fdiagnostics-color=always")
   SET(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -Wno-error=deprecated-declarations")
-  SET(CMAKE_CXX_FLAGS_DEBUG   "${CMAKE_CXX_FLAGS_DEBUG} -g -Wextra -Wno-unused-parameter -Wno-deprecated-declarations -O0")
+  ## Debug info level for Debug builds; CI passes -g1 to keep runner
+  ## disk/linker memory in check, local dev keeps full -g.
+  SET(IROHA_DEBUG_INFO_FLAGS "-g" CACHE STRING "Debug info flags for Debug builds")
+  ## strip CMake's default -g so IROHA_DEBUG_INFO_FLAGS is authoritative
+  string(REGEX REPLACE "(^|[[:space:]])-g([[:space:]]|$)" "\\1\\2"
+         CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+  SET(CMAKE_CXX_FLAGS_DEBUG   "${CMAKE_CXX_FLAGS_DEBUG} ${IROHA_DEBUG_INFO_FLAGS} -Wextra -Wno-unused-parameter -Wno-deprecated-declarations -O0")
 else()
   add_compile_options(/bigobj)
 endif()

@@ -336,27 +336,28 @@ Irohad::RunResult Irohad::initHttpServer() {
                 writer.Key("memory_consumption");
                 setOptUInt64(writer,
                              status.status.memory_consumption.has_value(),
-                             *status.status.memory_consumption);
+                             status.status.memory_consumption.value_or(0));
 
+                const auto &last_round = status.status.last_round;
                 writer.Key("last_block_round");
                 setOptUInt64(writer,
-                             status.status.last_round.has_value(),
-                             status.status.last_round->block_round);
+                             last_round.has_value(),
+                             last_round ? last_round->block_round : 0);
 
                 writer.Key("last_reject_round");
                 setOptUInt64(writer,
-                             status.status.last_round.has_value(),
-                             status.status.last_round->reject_round);
+                             last_round.has_value(),
+                             last_round ? last_round->reject_round : 0);
 
                 writer.Key("is_syncing");
                 setOptBool(writer,
                            status.status.is_syncing.has_value(),
-                           *status.status.is_syncing);
+                           status.status.is_syncing.value_or(false));
 
                 writer.Key("status");
                 setOptBool(writer,
                            status.status.is_healthy.has_value(),
-                           *status.status.is_healthy);
+                           status.status.is_healthy.value_or(false));
 
                 writer.EndObject();
               }

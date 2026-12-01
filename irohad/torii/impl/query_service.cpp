@@ -43,6 +43,7 @@ void QueryService::Find(iroha::protocol::Query const &request,
 
   if (cache_.findItem(hash)) {
     // Query was already processed
+    response.set_query_hash(hash.hex());
     response.mutable_error_response()->set_reason(
         iroha::protocol::ErrorResponse::STATELESS_INVALID);
     return;

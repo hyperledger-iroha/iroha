@@ -80,7 +80,7 @@ case ${VCPKG_BOOTSTRAP:-usual} in
             bootstrap(){ $vcpkg_path/bootstrap-vcpkg.bat -disableMetrics ; }
             ;;
          *)
-            bootstrap(){ $vcpkg_path/bootstrap-vcpkg.sh -disableMetrics -useSystemBinaries ; }
+            bootstrap(){ $vcpkg_path/bootstrap-vcpkg.sh -disableMetrics ; }
             ;;
       esac
       ;;

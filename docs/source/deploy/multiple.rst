@@ -23,5 +23,8 @@ Automated
   longer exist (e.g. ``:latest``). The peer count is passed as a named
   option, e.g. ``./iroha-swarm.sh --peers_count=2 --localhost`` — a bare
   positional argument is rejected (hyperledger-iroha/iroha#3348).
+  To run the community fork's image instead of the upstream one, set
+  ``IROHA_IMAGE=ghcr.io/baziorek/iroha1-cpp:latest`` — see
+  :ref:`fork-docker-image`.
 
 Here is also `a guide <https://github.com/hyperledger/iroha-deploy/blob/master/ansible/roles/iroha-docker/README.md>`__ (archived repository) that might be outdated but could provide some helpful information.

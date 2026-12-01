@@ -1222,6 +1222,13 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
     shared_model::interface::types::CommandIndexType,
     bool do_validation,
     shared_model::interface::RolePermissionSet const &creator_permissions) {
+  if (do_validation) {
+    // when we decide to allow settings updates, we just add permissions
+    return makeError<void>(
+        command_error::kNoPermissions,
+        "Currently SetSettingValue is only allowed in genesis block.");
+  }
+
   auto const &key = command.key();
   auto const &value = command.value();
 

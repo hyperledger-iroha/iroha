@@ -84,19 +84,23 @@ For example, ``iroha:1.6.0`` is the last Iroha 1 build. Do **not** use the ``lat
 Community-fork images on GHCR
 """""""""""""""""""""""""""""
 
-The ``baziorek/iroha1-cpp`` fork's CI additionally publishes images to
-**GitHub Container Registry** under ``ghcr.io/baziorek/iroha1-cpp``.
-Currently only the **builder** image is published (the runtime
-``docker/release`` image jobs are disabled in the workflow), with tags
-matching branch names — e.g. ``iroha1-main`` — and release tags:
+The ``baziorek/iroha1-cpp`` fork's CI publishes images to
+**GitHub Container Registry**:
+
+- ``ghcr.io/baziorek/iroha1-cpp`` — the **runtime** image (same
+  ``docker/release`` Dockerfile as the release packages; a drop-in
+  replacement for ``hyperledger/iroha``). See
+  :ref:`fork-docker-image` for usage.
+- ``ghcr.io/baziorek/iroha1-cpp-builder`` — the **builder** image with
+  the full toolchain, used exactly like ``hyperledger/iroha-builder``
+  below but built from the current fork sources.
+
+Tags match branch names and release tags (e.g. ``main``, ``1.6.1-rc1``;
+the runtime image also has ``latest``):
 
 .. code-block:: shell
 
-  docker pull ghcr.io/baziorek/iroha1-cpp:iroha1-main
-
-Use it exactly like ``hyperledger/iroha-builder`` below, but note it is
-built from the current fork sources, so its toolchain matches what the
-repository needs today.
+  docker pull ghcr.io/baziorek/iroha1-cpp-builder:main
 
 
 Iroha Builder

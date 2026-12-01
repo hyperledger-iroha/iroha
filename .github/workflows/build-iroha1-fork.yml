@@ -448,9 +448,17 @@ jobs:
         # Executed in    3,17 secs    fish           external
         #    usr time    2,05 secs  128,00 micros    2,05 secs
         #    sys time    0,70 secs  575,00 micros    0,70 secs
+      - name: Free disk space after vcpkg build
+        ## The cached vcpkg-build dir also carries buildtrees/, packages/
+        ## and downloads/ (~20G) which are not needed to compile against
+        ## installed/. Removing them keeps the runner disk below 100%
+        ## during the (disk-hungry) Debug build+link of all test bins.
+        run: |
+          rm -rf vcpkg-build/buildtrees vcpkg-build/packages vcpkg-build/downloads
+          df -h
       - name: CMake configure
         ## Takes 13s on regular GitHub runner
-        run: cmake -B build -DCMAKE_TOOLCHAIN_FILE=$PWD/vcpkg-build/scripts/buildsystems/vcpkg.cmake -DCMAKE_BUILD_TYPE=${{ env.BuildType }} -GNinja $CMAKE_USE -DTESTING=$(      test "$skip_testing" = skip_testing && echo OFF || echo ON ) -DBENCHMARKING=$( test "$skip_testing" = skip_testing && echo OFF || echo ON ) -DPACKAGE_DEB=ON
+        run: cmake -B build -DCMAKE_TOOLCHAIN_FILE=$PWD/vcpkg-build/scripts/buildsystems/vcpkg.cmake -DCMAKE_BUILD_TYPE=${{ env.BuildType }} -GNinja $CMAKE_USE -DTESTING=$(      test "$skip_testing" = skip_testing && echo OFF || echo ON ) -DBENCHMARKING=$( if test "$skip_testing" = skip_testing || test "$BuildType" = Debug; then echo OFF; else echo ON; fi ) -DIROHA_DEBUG_INFO_FLAGS=$( if test "$BuildType" = Debug; then echo -g1; else echo -g; fi ) -DPACKAGE_DEB=ON
         #-DCMAKE_VERBOSE_MAKEFILE=ON  ## Note: use for debug
       - name: Add swap space
         ## Debug build of the whole project with tests can OOM-kill the
@@ -460,8 +468,8 @@ jobs:
           ## container jobs may lack privileges for swapon - treat as
           ## best-effort and never fail the build because of it
           if ! swapon --show 2>/dev/null | grep -q .; then
-            fallocate -l 8G /swapfile 2>/dev/null \
-              || dd if=/dev/zero of=/swapfile bs=1M count=8192 status=none
+            fallocate -l 2G /swapfile 2>/dev/null \
+              || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
             chmod 600 /swapfile
             mkswap /swapfile && swapon /swapfile \
               || echo "::warning::swap setup failed (container likely unprivileged)"
@@ -759,9 +767,17 @@ jobs:
         # Executed in    3,17 secs    fish           external
         #    usr time    2,05 secs  128,00 micros    2,05 secs
         #    sys time    0,70 secs  575,00 micros    0,70 secs
+      - name: Free disk space after vcpkg build
+        ## The cached vcpkg-build dir also carries buildtrees/, packages/
+        ## and downloads/ (~20G) which are not needed to compile against
+        ## installed/. Removing them keeps the runner disk below 100%
+        ## during the (disk-hungry) Debug build+link of all test bins.
+        run: |
+          rm -rf vcpkg-build/buildtrees vcpkg-build/packages vcpkg-build/downloads
+          df -h
       - name: CMake configure
         ## Takes 13s on regular GitHub runner
-        run: cmake -B build -DCMAKE_TOOLCHAIN_FILE=$PWD/vcpkg-build/scripts/buildsystems/vcpkg.cmake -DCMAKE_BUILD_TYPE=${{ env.BuildType }} -GNinja $CMAKE_USE -DTESTING=$(      test "$skip_testing" = skip_testing && echo OFF || echo ON ) -DBENCHMARKING=$( test "$skip_testing" = skip_testing && echo OFF || echo ON ) -DPACKAGE_DEB=ON
+        run: cmake -B build -DCMAKE_TOOLCHAIN_FILE=$PWD/vcpkg-build/scripts/buildsystems/vcpkg.cmake -DCMAKE_BUILD_TYPE=${{ env.BuildType }} -GNinja $CMAKE_USE -DTESTING=$(      test "$skip_testing" = skip_testing && echo OFF || echo ON ) -DBENCHMARKING=$( if test "$skip_testing" = skip_testing || test "$BuildType" = Debug; then echo OFF; else echo ON; fi ) -DIROHA_DEBUG_INFO_FLAGS=$( if test "$BuildType" = Debug; then echo -g1; else echo -g; fi ) -DPACKAGE_DEB=ON
         #-DCMAKE_VERBOSE_MAKEFILE=ON  ## Note: use for debug
       - name: Add swap space
         ## Debug build of the whole project with tests can OOM-kill the
@@ -771,8 +787,8 @@ jobs:
           ## container jobs may lack privileges for swapon - treat as
           ## best-effort and never fail the build because of it
           if ! swapon --show 2>/dev/null | grep -q .; then
-            fallocate -l 8G /swapfile 2>/dev/null \
-              || dd if=/dev/zero of=/swapfile bs=1M count=8192 status=none
+            fallocate -l 2G /swapfile 2>/dev/null \
+              || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
             chmod 600 /swapfile
             mkswap /swapfile && swapon /swapfile \
               || echo "::warning::swap setup failed (container likely unprivileged)"
