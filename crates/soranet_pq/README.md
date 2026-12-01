@@ -357,6 +357,24 @@ The bound assumes one verification at a time and both rows of a pair
 becoming available together. Reducing the cost of a call or decoding its
 output can still reduce verification time at the bound.
 
+### Six-round groups for the two-state Arm permutation
+
+The experimental macOS Arm SHA3 path specializes the two-state kernel for
+all 24 Keccak-f rounds. In the retained M3 Max binary, three vector copies
+occur per round. Each source register is overwritten before its next read,
+so the destination can take its physical register. The resulting
+logical-to-physical register map per round has cycles `(3 15)(2 19 24)`.
+Their lengths are two and three. The original layout therefore returns
+after six rounds, and four groups use all 24 constants in order.
+
+The retained loop executes 74 instructions per round. The proposed loop
+executes 404 per six rounds, including constant loads and loop control.
+This removes 160 executed instructions from the 24-round loop and adds
+1,320 bytes to its static instruction footprint on AArch64. The counts
+exclude both kernels’ setup and return paths. Verification latency, linked
+image size and native correctness still require the separate M3 comparison
+with the 32-coefficient decoder control.
+
 ### Reading the challenge sampler in SHAKE256 blocks
 
 The FIPS 204 `SampleInBall` implementation reads one 136-byte SHAKE256 rate

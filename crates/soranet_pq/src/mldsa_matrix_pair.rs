@@ -73,9 +73,28 @@ fn read_rate(state: &State1600, out: &mut [i32]) -> usize {
 /// Permute each full backend group and any remaining independent state.
 #[inline]
 fn permute_pair<B: Backend>(states: &mut [State1600; 2]) {
+    #[cfg(all(target_os = "macos", target_endian = "little"))]
+    if std::arch::is_aarch64_feature_detected!("sha3") {
+        // SAFETY: the runtime feature check covers the assembly, and states
+        // is exclusively borrowed and holds two contiguous 25-word states.
+        #[allow(unsafe_code)]
+        unsafe {
+            iroha_mldsa_keccak_f1600x2_six(states.as_mut_ptr());
+        }
+        return;
+    }
     let (pairs, tail) = ParState1600::<B>::slice_as_chunks_mut(states);
     pairs.iter_mut().for_each(B::get_par_f1600());
     tail.iter_mut().for_each(B::get_f1600());
+}
+
+#[cfg(all(target_os = "macos", target_endian = "little"))]
+core::arch::global_asm!(include_str!("mldsa_keccak6.s"), options(raw));
+
+#[cfg(all(target_os = "macos", target_endian = "little"))]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn iroha_mldsa_keccak_f1600x2_six(states: *mut State1600);
 }
 
 struct RowPair<'a> {
@@ -351,6 +370,34 @@ pub(in super::super) fn commitment<const K: usize, const L: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "macos", target_endian = "little"))]
+    #[test]
+    fn six_round_groups_match_independent_full_permutations() {
+        if !std::arch::is_aarch64_feature_detected!("sha3") {
+            return;
+        }
+        let mut actual: [State1600; 2] = core::array::from_fn(|lane| {
+            core::array::from_fn(|word| {
+                let index = (25 * lane + word) as u64;
+                index.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ index.rotate_right(17)
+            })
+        });
+        let mut expected = actual;
+        for _ in 0..7 {
+            Keccak::new().with_f1600(|permute| {
+                for state in &mut expected {
+                    permute(state);
+                }
+            });
+            // SAFETY: the feature was checked above and actual holds two states.
+            #[allow(unsafe_code)]
+            unsafe {
+                iroha_mldsa_keccak_f1600x2_six(actual.as_mut_ptr());
+            }
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn two_block_message_matches_shake256_at_block_boundaries() {
