@@ -380,10 +380,17 @@ test('OpenAPI CI replays complete bundles from independent clean sources', async
   );
   assert.match(gate, /allowedSignersFile,/);
   assert.match(gate, /"\$\{ALLOWED_SIGNERS_PATH\}"/);
-  assert.match(
-    gate,
-    /cp -R "\$\{REPLAY_BASELINE\}\/\." "\$\{output_dir\}\/"/,
+  const baselineCopy = gate.slice(
+    gate.indexOf('copy_replay_baseline() {'),
+    gate.indexOf('build_unsigned_replay_bundle() {'),
   );
+  const copy = baselineCopy.indexOf('cp -R "${REPLAY_BASELINE}/." "${output_dir}/"');
+  const check = baselineCopy.indexOf('find "${output_dir}" -type l -print -quit');
+  const condition = baselineCopy.indexOf('if [[ -n "${linked_path}" ]]');
+  const refusal = baselineCopy.indexOf('return 1', condition);
+  const makeWritable = baselineCopy.indexOf('-exec chmod u+rwX');
+  assert.ok(copy >= 0 && copy < check && check < condition);
+  assert.ok(condition < refusal && refusal < makeWritable);
   assert.match(
     gate,
     /--output-root "\$\{generated_dir\}"[\s\S]*?--unsigned-manifest/,
