@@ -3,9 +3,9 @@ use super::*;
 use crate::runtime::catalog::additions::MULTISIG_REGISTRATION;
 use iroha_data_model::{
     account::AccountAddress,
-    metadata::Metadata,
     sns::{NameControllerV1, NameRecordV1},
 };
+use iroha_model_base::metadata::Metadata;
 
 /// A State whose root executes the frozen baseline, or the successor when `derived` holds.
 fn registration_state(derived: bool) -> State {
