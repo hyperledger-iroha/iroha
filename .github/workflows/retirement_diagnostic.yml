@@ -1,0 +1,101 @@
+name: Verify joined retirement and native proof readback
+
+on:
+  push:
+    branches: [codex/ci-5688-retirement-diagnostic]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NEXTEST_PROFILE: ci
+  TEST_NETWORK_TMP_DIR: /tmp
+  CANDIDATE: 7848ece1389126b2377d8724986f1a15403af19b
+  CANDIDATE_TREE: 23ea2a5ecf1d3327082c40be14465d36f570a198
+
+jobs:
+  ci_image:
+    uses: ./.github/workflows/ci_image_preflight.yml
+
+  retirement:
+    name: Run four Core tests and the deploy readback test
+    needs: ci_image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      IROHA_CLI_DIR: ${{ github.workspace }}/test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7848ece1389126b2377d8724986f1a15403af19b
+          persist-credentials: false
+
+      - name: Verify the source commit and tree
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
+          git diff --quiet HEAD --
+          git log -1 --format='Testing %H tree %T'
+
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
+
+      - name: Prepare the checked test command
+        id: runner
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/retirement-results"
+          cat > "$RUNNER_TEMP/retirement-test" <<'BASH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          name=$1
+          expected=$2
+          shift 2
+          log="$RUNNER_TEMP/retirement-results/$name.log"
+          docker exec --env CARGO_BUILD_WARNINGS=deny \
+            --env CI --env GITHUB_ACTIONS --env GITHUB_WORKSPACE \
+            --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS \
+            iroha-core-tests cargo test --locked "$@" 2>&1 | tee "$log"
+          grep -Eq "^test result: ok\\. $expected passed; 0 failed; 0 ignored;" "$log"
+          BASH
+          chmod +x "$RUNNER_TEMP/retirement-test"
+
+      - name: Run all three replay retirement cases together
+        run: |
+          "$RUNNER_TEMP/retirement-test" replay 3 \
+            --no-fail-fast --features iroha_core/dev-tools -p iroha_core --lib -- \
+            --exact --nocapture --color never \
+            sumeragi::executor::replay::tests::historical_replay_retires_original_pools_and_reader_notices_after_state_fences \
+            sumeragi::executor::replay::tests::historical_replay_archive_failure_retries_exact_owner_then_retires_after_state_fences \
+            sumeragi::executor::replay::tests::historical_replay_post_visibility_unwind_retires_originals_after_state_fences
+
+      - name: Run the full certified parent and child retirement join
+        if: ${{ !cancelled() && steps.runner.outcome == 'success' }}
+        run: |
+          "$RUNNER_TEMP/retirement-test" joined 1 \
+            --no-fail-fast --features iroha_core/dev-tools -p iroha_core --lib -- \
+            --exact --nocapture --color never \
+            runtime::retirement::source_candidate::tests::certified::original_parent_and_registered_child_receipts_join_every_reviewed_native_alias
+
+      - name: Run the native account proof readback
+        if: ${{ !cancelled() && steps.runner.outcome == 'success' }}
+        run: |
+          "$RUNNER_TEMP/retirement-test" deploy 1 -p iroha_deploy --lib \
+            cold_origin_joins_genuine_native_account_proof_before_any_provider_data_request \
+            -- --nocapture --color never
+
+      - name: Retain test output from the candidate
+        if: ${{ !cancelled() && steps.runner.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: retirement-and-readback-7848ece1
+          path: ${{ runner.temp }}/retirement-results/*.log
+          if-no-files-found: error
