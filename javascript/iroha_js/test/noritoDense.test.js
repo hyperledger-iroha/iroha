@@ -201,6 +201,21 @@ test("ConstVec bytes and nested EventFilterBox frames inherit the exact layout",
   }
 });
 
+for (const [lengthEncoding, flags] of [["compact", codec.COMPACT_LEN_FLAG], ["fixed", 0]]) {
+  test(`ConstVec checks its ${lengthEncoding} byte fields before allocating elements`, (t) => {
+    codec.withNoritoWireLayout("current", () => {
+      const value = Buffer.of(0x1a, 0x2b, 0x3c);
+      const wire = codec.encodeConstVecU8Value(value);
+      assert.deepEqual(codec.decodeConstVecU8Value(wire, context), value);
+
+      wire.writeBigUInt64LE(BigInt(value.length + 1));
+      const reserve = t.mock.method(Buffer, "allocUnsafe");
+      assert.throws(() => codec.decodeConstVecU8Value(wire, context), /count exceeds its encoded byte geometry/);
+      assert.equal(reserve.mock.callCount(), 0);
+    }, flags);
+  });
+}
+
 test("current-only typed frame owners reject dense before payload interpretation", () => {
   const denseFrame = (schemaHash) => codec.frameNoritoPayload(Buffer.of(0), schemaHash, 0, 0, "dense");
   const blockProof = denseFrame(codec.schemaHashForTypeName("iroha_data_model::block::proofs::BlockProofs"));
