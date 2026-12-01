@@ -19,21 +19,22 @@ use sorafs_car::{
         chunk_fetch_specs_from_embedded_array, expected_payload_digest_from_json,
     },
     payload_verifier::verify_payload_reader,
-    streaming_input::{NativePayloadReader, PreparedCarInput},
+    streaming_input::{NativePayloadReader, PreparedCarInput, SourcePayloadReader},
 };
 use std::io::{Seek, SeekFrom};
 
 const SCHEMA: &str = "sorafs.prepared_deployment.v1";
 const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Seekable payload of one publication; neither source is held in memory.
 pub(super) enum DeployPayload {
-    Memory(Cursor<Vec<u8>>),
+    Source(Box<SourcePayloadReader>),
     Prepared(Box<NativePayloadReader>),
 }
 impl Read for DeployPayload {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Memory(reader) => reader.read(bytes),
+            Self::Source(reader) => reader.read(bytes),
             Self::Prepared(reader) => reader.read(bytes),
         }
     }
@@ -41,7 +42,7 @@ impl Read for DeployPayload {
 impl Seek for DeployPayload {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         match self {
-            Self::Memory(reader) => reader.seek(position),
+            Self::Source(reader) => reader.seek(position),
             Self::Prepared(reader) => reader.seek(position),
         }
     }

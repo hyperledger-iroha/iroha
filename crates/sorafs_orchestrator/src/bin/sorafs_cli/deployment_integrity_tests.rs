@@ -86,6 +86,21 @@ fn car_pack_directory_emits_exact_archive_plan_and_summary() {
     }
 }
 
+/// Read a source that matches the manifest, as `storage prepare` admits it.
+pub(super) fn load_prepared_storage_payload(
+    input: &Path,
+    manifest: &ManifestV1,
+) -> Result<(Vec<u8>, Option<Vec<StorageFileEntryOwned>>, &'static str), String> {
+    let mut source = source_payload::open_for_manifest(input, manifest)?;
+    let mut payload = Vec::new();
+    source
+        .payload
+        .read_to_end(&mut payload)
+        .map_err(|error| error.to_string())?;
+    let files = source_payload::storage_files(&source);
+    Ok((payload, files, source_payload::kind(&source)))
+}
+
 fn site_fixture(root: &Path) -> (PathBuf, CarBuildPlan, Vec<u8>, ManifestV1) {
     let site = root.join("site");
     fs::create_dir_all(site.join("assets")).expect("create site");
@@ -176,7 +191,7 @@ fn preparation_rejects_each_changed_manifest_commitment() {
     wrong.chunking.target_size += 1;
     variants.push(wrong);
     let mut wrong = manifest.clone();
-    wrong.content_length = PREPARED_STORAGE_MAX_PAYLOAD_BYTES + 1;
+    wrong.content_length = sorafs_car::streaming_input::MAX_STREAMING_INPUT_BYTES + 1;
     variants.push(wrong);
     for (index, wrong) in variants.iter().enumerate() {
         assert!(
@@ -249,15 +264,30 @@ fn gateway_expectations_cover_every_asset_above_thirty_two_files() {
     }
     let (plan, payload) = CarBuildPlan::from_directory(&site).expect("large file inventory");
     let manifest = manifest(&plan, &payload);
-    let (payload, files, _) =
-        load_prepared_storage_payload(&site, &manifest).expect("exact inventory");
-    let checks =
-        build_gateway_expectations(files.as_deref(), &payload).expect("gateway expectations");
+    let source = source_payload::open_for_manifest(&site, &manifest).expect("exact inventory");
+    let checks = source_payload::gateway_expectations(&source);
     assert_eq!(
         checks.len(),
         43,
         "all 42 files plus index navigation must be checked"
     );
+    let index = fs::read(site.join("index.html")).expect("index");
+    assert_eq!(checks[0].path, None);
+    assert_eq!(checks[0].bytes, index.len() as u64);
+    assert_eq!(
+        checks[0].blake3_hex,
+        hex_encode(blake3_hash(&index).as_bytes())
+    );
+    for (check, file) in checks[1..].iter().zip(&plan.files) {
+        let path = file
+            .path
+            .iter()
+            .fold(site.clone(), |path, part| path.join(part));
+        let bytes = fs::read(path).expect("asset");
+        assert_eq!(check.path.as_ref(), Some(&file.path));
+        assert_eq!(check.bytes, bytes.len() as u64);
+        assert_eq!(check.blake3_hex, hex_encode(blake3_hash(&bytes).as_bytes()));
+    }
 }
 
 fn response(headers: &str, body: Vec<u8>) -> (reqwest::blocking::Response, thread::JoinHandle<()>) {
@@ -318,27 +348,25 @@ fn publish_metadata_response_is_bounded_with_or_without_content_length() {
     server.join().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
-fn gateway_expectations_use_verified_payload_without_rereading_changed_source_files() {
+fn gateway_expectations_keep_planned_digests_and_changed_sources_are_refused() {
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path().canonicalize().expect("canonical root");
     let (site, _, _, manifest) = site_fixture(&root);
-    let (payload, files, _) =
-        load_prepared_storage_payload(&site, &manifest).expect("exact prepared payload");
-    let before =
-        build_gateway_expectations(files.as_deref(), &payload).expect("original expectations");
+    let mut source =
+        source_payload::open_for_manifest(&site, &manifest).expect("exact prepared payload");
+    let before = source_payload::gateway_expectations(&source);
     fs::write(site.join("index.html"), "changed after verification").expect("source changed");
-    let after =
-        build_gateway_expectations(files.as_deref(), &payload).expect("retained expectations");
+    let after = source_payload::gateway_expectations(&source);
     assert_eq!(before.len(), after.len());
     for (left, right) in before.iter().zip(after.iter()) {
         assert_eq!(left.path, right.path);
         assert_eq!(left.bytes, right.bytes);
         assert_eq!(left.blake3_hex, right.blake3_hex);
     }
-    let mut invalid = files.expect("directory files");
-    invalid.reverse();
-    assert!(build_gateway_expectations(Some(&invalid), &payload).is_err());
+    assert!(source_payload::verify(&manifest, &mut source).is_err());
+    assert!(source_payload::write_payload(&mut source, &root.join("payload.bin")).is_err());
 }
 
 #[test]

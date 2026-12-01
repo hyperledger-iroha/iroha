@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 
 import {
   AccountAddress,
+  AccountAddressError,
   ValidationError,
   ValidationErrorCode,
+  ensureCanonicalAccountId,
   normalizeAccountId,
   buildRegisterDomainInstruction,
 } from "../src/index.js";
@@ -82,6 +84,26 @@ test("normalizeAccountId accepts a canonical I105 literal", () => {
     Buffer.from(parsed.canonicalBytes()),
     Buffer.from(address.canonicalBytes()),
   );
+});
+
+test("account normalization rejects shape-valid I105 text with an altered checksum", () => {
+  const address = AccountAddress.fromAccount({ publicKey: SAMPLE_KEY });
+  // One network for each named I105 sentinel: sora, test and dev.
+  for (const chainDiscriminant of [753, 369, 0]) {
+    const canonical = address.toI105(chainDiscriminant);
+    const altered = `${canonical.slice(0, -1)}${canonical.endsWith("1") ? "2" : "1"}`;
+    assert.throws(() => AccountAddress.parseEncoded(altered), AccountAddressError);
+    for (const normalize of [normalizeAccountId, ensureCanonicalAccountId]) {
+      assert.equal(normalize(canonical, "accountId"), canonical);
+      assert.throws(
+        () => normalize(altered, "accountId"),
+        (error) =>
+          error instanceof ValidationError &&
+          error.code === ValidationErrorCode.INVALID_ACCOUNT_ID &&
+          error.path === "accountId",
+      );
+    }
+  }
 });
 
 test("normalizeAccountId canonicalizes i105 literal without suffix", () => {

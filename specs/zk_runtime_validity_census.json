@@ -4497,7 +4497,6 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery.rs", "time_budget", "deadline", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery.rs", "wall_clock", "instant", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/execution.rs", "time_budget", "deadline", 1],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/keeper.rs", "time_budget", "deadline", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/coalition.rs", "time_budget", "deadline", 9],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "time_budget", "deadline", 30],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "wall_clock", "instant", 1],
@@ -6093,7 +6092,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery.rs", "unavailable", "unsupported", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/execution.rs", "unavailable", "unavailable", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/execution.rs", "unavailable", "unsupported", 1],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/keeper.rs", "unavailable", "unavailable", 4],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/keeper.rs", "unavailable", "unavailable", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/restoration.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/generations.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/governance_clock.rs", "unavailable", "unavailable", 8],
@@ -6113,7 +6112,7 @@
     ["crates/iroha_core/src/sumeragi/evidence_history/funded_attribution/restore.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_data_model/src/sccp/events.rs", "unavailable", "unavailable", 5],
     ["crates/iroha_data_model/src/sccp/inbound.rs", "unavailable", "unavailable", 1],
-    ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unavailable", 5],
+    ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unavailable", 6],
     ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unsupported", 1],
     ["crates/irohad/src/sccp_keeper.rs", "unavailable", "unavailable", 3]
    ],
@@ -7481,7 +7480,7 @@
  },
  "summary": {
   "entries": 245,
-  "sites": 1580,
+  "sites": 1579,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 126, "open": 37, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 147, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 29, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 8, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }

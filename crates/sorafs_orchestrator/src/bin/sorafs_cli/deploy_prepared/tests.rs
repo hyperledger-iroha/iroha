@@ -455,13 +455,17 @@ fn verified_payload_rejects_replacement_of_its_retained_source() {
 }
 
 #[test]
-fn ordinary_memory_payload_preserves_read_and_seek_behavior() {
-    let mut payload = DeployPayload::Memory(Cursor::new(vec![1, 2, 3]));
-    payload.seek(SeekFrom::Start(1)).expect("memory seek");
+fn unprepared_source_payload_supports_read_and_seek() {
+    let directory = tempfile::tempdir().expect("source directory");
+    let path = directory.path().join("payload.bin");
+    fs::write(&path, [1, 2, 3]).expect("write source");
+    let source = source_payload::open(&path, ChunkProfile::DEFAULT).expect("plan source");
+    let mut payload = DeployPayload::Source(Box::new(source.payload));
+    payload.seek(SeekFrom::Start(1)).expect("source seek");
     let mut bytes = [0_u8; 2];
-    payload.read_exact(&mut bytes).expect("memory read");
+    payload.read_exact(&mut bytes).expect("source read");
     assert_eq!(bytes, [2, 3]);
-    payload.rewind().expect("memory rewind");
-    payload.read_exact(&mut bytes).expect("memory prefix");
+    payload.rewind().expect("source rewind");
+    payload.read_exact(&mut bytes).expect("source prefix");
     assert_eq!(bytes, [1, 2]);
 }

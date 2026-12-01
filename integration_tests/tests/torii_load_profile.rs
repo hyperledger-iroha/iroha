@@ -1,7 +1,7 @@
 //! Ignored Torii HTTP hot-path load profile for focused performance validation.
 use eyre::{WrapErr, ensure, eyre};
 use futures_util::StreamExt as _;
-use integration_tests::sandbox;
+use integration_tests::{sandbox, sync::run_on_dedicated_thread};
 use iroha::{
     blocking::Client,
     data_model::events::{
@@ -16,7 +16,7 @@ use iroha_data_model::{
     transaction::{SignedTransaction, TransactionBuilder},
 };
 use iroha_test_network::NetworkBuilder;
-use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
+use iroha_test_samples::ALICE_ID;
 use std::{
     env,
     time::{Duration, Instant},
@@ -37,23 +37,59 @@ fn env_usize(name: &str, default: usize) -> usize {
 fn bounded_concurrency(sample_count: usize, requested: usize) -> usize {
     requested.max(1).min(sample_count.max(1))
 }
-fn build_log_transaction(network_id: NetworkId, prefix: &str, index: usize) -> SignedTransaction {
-    TransactionBuilder::new(
+async fn build_log_transaction(
+    client: &Client,
+    network_id: NetworkId,
+    prefix: &str,
+    index: usize,
+) -> eyre::Result<SignedTransaction> {
+    let account = client.account_client();
+    ensure!(
+        *client.client().network_id() == network_id && account.authority() == &*ALICE_ID,
+        "load-profile signer differs from the selected network or Alice authority"
+    );
+    // Keep this profile's TTL and nonce selection; quote the exact payload before
+    // signing so that fee quoting stays outside every submission measurement.
+    let mut payload = TransactionBuilder::new(
         network_id,
         ALICE_ID.clone(),
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )
     .with_instructions([Log::new(Level::INFO, format!("{prefix}-{index:04}"))])
-    .sign(ALICE_KEYPAIR.private_key())
+    .into_payload()?;
+    let quote = account
+        .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })
+        .await?;
+    ensure!(
+        payload
+            .fee_payment
+            .has_same_payer_and_gas_bound(&quote.intent),
+        "load-profile fee quote changed the selected payer or gas bound"
+    );
+    payload.fee_payment = quote.intent;
+    Ok(account.sign_transaction(payload)?)
+}
+async fn build_log_transactions(
+    clients: &[Client],
+    network_id: NetworkId,
+    prefix: &str,
+    samples: usize,
+) -> eyre::Result<Vec<(Client, SignedTransaction)>> {
+    let mut prepared = Vec::with_capacity(samples);
+    for index in 0..samples {
+        let client = clients[index % clients.len()].clone();
+        let transaction = build_log_transaction(&client, network_id, prefix, index).await?;
+        prepared.push((client, transaction));
+    }
+    Ok(prepared)
 }
 async fn warmup_queries(clients: &[Client], warmup_samples: usize) -> eyre::Result<()> {
     for index in 0..warmup_samples {
         let client = clients[index % clients.len()].clone();
-        let params =
-            tokio::task::spawn_blocking(move || client.client().query_single(FindParameters))
-                .await
-                .wrap_err("query warmup worker panicked")?
-                .wrap_err("query warmup worker failed")?;
+        let params = run_on_dedicated_thread(move || client.client().query_single(FindParameters))
+            .await
+            .wrap_err("query warmup worker panicked")?
+            .wrap_err("query warmup worker failed")?;
         std::hint::black_box(params);
     }
     Ok(())
@@ -72,17 +108,18 @@ async fn run_query_profile(
         let mut handles = Vec::with_capacity(batch);
         for offset in 0..batch {
             let client = clients[(next + offset) % clients.len()].clone();
-            handles.push(tokio::task::spawn_blocking(move || {
+            handles.push(tokio::spawn(run_on_dedicated_thread(move || {
                 let start = Instant::now();
                 let params = client.client().query_single(FindParameters)?;
                 std::hint::black_box(params);
                 Ok::<Duration, eyre::Report>(start.elapsed())
-            }));
+            })));
         }
         for handle in handles {
             durations.push(
                 handle
                     .await
+                    .wrap_err("query task panicked")?
                     .wrap_err("query worker panicked")?
                     .wrap_err("query worker failed")?,
             );
@@ -98,8 +135,10 @@ async fn warmup_transactions(
 ) -> eyre::Result<()> {
     for index in 0..warmup_samples {
         let client = clients[index % clients.len()].clone();
-        let tx = build_log_transaction(network_id, "torii-http-load-profile-warmup", index);
-        let hash = tokio::task::spawn_blocking(move || client.submit_transaction(&tx))
+        let tx =
+            build_log_transaction(&client, network_id, "torii-http-load-profile-warmup", index)
+                .await?;
+        let hash = run_on_dedicated_thread(move || client.submit_transaction(&tx))
             .await
             .wrap_err("transaction warmup worker panicked")?
             .wrap_err("transaction warmup worker failed")?;
@@ -115,26 +154,32 @@ async fn run_transaction_submit_profile(
 ) -> eyre::Result<(Vec<Duration>, Duration)> {
     let concurrency = bounded_concurrency(samples, concurrency);
     let mut durations = Vec::with_capacity(samples);
+    let mut prepared = build_log_transactions(
+        clients,
+        network_id,
+        "torii-http-load-profile-submit",
+        samples,
+    )
+    .await?
+    .into_iter();
     let wall_start = Instant::now();
     let mut next = 0usize;
     while next < samples {
         let batch = concurrency.min(samples - next);
         let mut handles = Vec::with_capacity(batch);
-        for offset in 0..batch {
-            let client = clients[(next + offset) % clients.len()].clone();
-            let tx =
-                build_log_transaction(network_id, "torii-http-load-profile-submit", next + offset);
-            handles.push(tokio::task::spawn_blocking(move || {
+        for (client, tx) in prepared.by_ref().take(batch) {
+            handles.push(tokio::spawn(run_on_dedicated_thread(move || {
                 let start = Instant::now();
                 let hash = client.submit_transaction(&tx)?;
                 std::hint::black_box(hash);
                 Ok::<Duration, eyre::Report>(start.elapsed())
-            }));
+            })));
         }
         for handle in handles {
             durations.push(
                 handle
                     .await
+                    .wrap_err("transaction task panicked")?
                     .wrap_err("transaction worker panicked")?
                     .wrap_err("transaction worker failed")?,
             );
@@ -145,11 +190,9 @@ async fn run_transaction_submit_profile(
 }
 async fn measure_submit_to_commit(
     client: Client,
-    network_id: NetworkId,
-    index: usize,
+    transaction: SignedTransaction,
     event_timeout: Duration,
 ) -> eyre::Result<Duration> {
-    let transaction = build_log_transaction(network_id, "torii-http-load-profile-commit", index);
     let hash = transaction.hash();
     let mut events = tokio::time::timeout(
         event_timeout,
@@ -165,7 +208,7 @@ async fn measure_submit_to_commit(
     let submit_client = client.clone();
     let start = Instant::now();
     let submitted_hash =
-        tokio::task::spawn_blocking(move || submit_client.submit_transaction(&transaction))
+        run_on_dedicated_thread(move || submit_client.submit_transaction(&transaction))
             .await
             .wrap_err("commit transaction submit worker panicked")?
             .wrap_err("commit transaction submit worker failed")?;
@@ -202,17 +245,23 @@ async fn run_transaction_commit_profile(
 ) -> eyre::Result<(Vec<Duration>, Duration)> {
     let concurrency = bounded_concurrency(samples, concurrency);
     let mut durations = Vec::with_capacity(samples);
+    let mut prepared = build_log_transactions(
+        clients,
+        network_id,
+        "torii-http-load-profile-commit",
+        samples,
+    )
+    .await?
+    .into_iter();
     let wall_start = Instant::now();
     let mut next = 0usize;
     while next < samples {
         let batch = concurrency.min(samples - next);
         let mut handles = Vec::with_capacity(batch);
-        for offset in 0..batch {
-            let client = clients[(next + offset) % clients.len()].clone();
+        for (client, transaction) in prepared.by_ref().take(batch) {
             handles.push(tokio::spawn(measure_submit_to_commit(
                 client,
-                network_id,
-                next + offset,
+                transaction,
                 event_timeout,
             )));
         }

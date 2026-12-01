@@ -189,6 +189,36 @@ fn ironwood_transaction_intent_binds_dedicated_wire_and_refuses_mixed_or_changed
 
 #[test]
 fn selected_wire_budget_measures_actual_independent_envelope_frames() {
+    assert_eq!(
+        core::mem::align_of::<
+            PrivacySelectedFrame<PrivacyProofEnvelopeV1, PrivacyExact12EnvelopeRef<'_>>,
+        >(),
+        core::mem::align_of::<PrivacyProofEnvelopeV1>()
+    );
+    assert_eq!(
+        core::mem::align_of::<
+            PrivacySelectedFrame<PrivacyIronwoodProofEnvelopeV1, PrivacyIronwoodEnvelopeRef<'_>>,
+        >(),
+        core::mem::align_of::<PrivacyIronwoodProofEnvelopeV1>()
+    );
+    assert_eq!(
+        core::mem::align_of::<
+            PrivacySelectedFrame<
+                PrivacyStatementV1,
+                PrivacyWireBorrow<'_, PrivacyRuntimeStatementV1>,
+            >,
+        >(),
+        core::mem::align_of::<PrivacyStatementV1>()
+    );
+    assert_eq!(
+        core::mem::align_of::<
+            PrivacySelectedFrame<
+                PrivacyIronwoodActionsStatementV1,
+                PrivacyWireBorrow<'_, OrchardHalo2ActionsStatementV1>,
+            >,
+        >(),
+        core::mem::align_of::<PrivacyIronwoodActionsStatementV1>()
+    );
     for protocol in PrivacyRuntimeProtocolIdV1::SUPPORTED_PROTOCOLS {
         let runtime = envelope(statement_for(protocol));
         let bytes = runtime.canonical_wire_bytes_v1().unwrap();
@@ -227,6 +257,55 @@ fn selected_wire_budget_measures_actual_independent_envelope_frames() {
             assert_eq!(bytes, norito::encode_canonical(&frozen).unwrap());
         }
     }
+}
+
+#[test]
+fn selected_wire_frame_retains_concrete_alignment_and_canonical_padding() {
+    #[repr(align(64))]
+    #[derive(
+        Debug, PartialEq, norito::SerializePayload, norito::DeserializePayload, norito::NoritoSchema,
+    )]
+    #[norito_schema(name = "privacy.selected_frame.alignment_control")]
+    struct AlignedWire(u8);
+
+    let concrete = AlignedWire(37);
+    let selected = selected_privacy_frame::<AlignedWire, _>(PrivacyWireBorrow(&concrete));
+    assert_eq!(core::mem::align_of_val(&selected), 64);
+    assert!(core::mem::align_of_val(&selected.payload) < 64);
+    let bytes = norito::encode_canonical(&selected).unwrap();
+    assert_eq!(bytes, norito::encode_canonical(&concrete).unwrap());
+    assert_eq!(norito::canonical_frame_len(&selected).unwrap(), bytes.len());
+    assert!(
+        bytes[norito::core::Header::SIZE..64]
+            .iter()
+            .all(|byte| *byte == 0)
+    );
+    assert_eq!(
+        norito::decode_canonical::<AlignedWire>(&bytes).unwrap(),
+        concrete
+    );
+}
+
+#[test]
+fn selected_wire_frame_refuses_payload_alignment_above_concrete_wire() {
+    #[repr(align(128))]
+    struct OveralignedPayload(u8);
+    impl norito::SerializePayload for OveralignedPayload {
+        fn serialize(&self, encoder: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+            norito::SerializePayload::serialize(&self.0, encoder)
+        }
+    }
+
+    let selected = selected_privacy_frame::<u8, _>(OveralignedPayload(37));
+    assert!(core::mem::align_of_val(&selected) > core::mem::align_of::<u8>());
+    assert!(matches!(
+        norito::encode_canonical(&selected),
+        Err(norito::Error::LengthMismatch)
+    ));
+    assert!(matches!(
+        norito::canonical_frame_len(&selected),
+        Err(norito::Error::LengthMismatch)
+    ));
 }
 
 #[test]

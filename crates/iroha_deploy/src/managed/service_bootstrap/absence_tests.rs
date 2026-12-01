@@ -69,6 +69,7 @@ impl Fixture {
             } else {
                 CheckpointImportScope::for_original(&self.authority)
             },
+            diagnostics: None,
         }
         .reserve()
     }
@@ -90,6 +91,7 @@ impl Fixture {
             } else {
                 CheckpointImportScope::for_original(&self.authority)
             },
+            diagnostics: None,
         }
         .custody(&self.original.policies.providers[0], 1)
     }

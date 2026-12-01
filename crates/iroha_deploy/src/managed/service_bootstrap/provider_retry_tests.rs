@@ -68,6 +68,7 @@ impl Fixture {
             mode: Mode::Advance,
             authorization: Some(&self.authorization),
             checkpoint_import_scope: None,
+            diagnostics: None,
         }
     }
 
