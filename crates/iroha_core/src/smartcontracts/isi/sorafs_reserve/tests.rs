@@ -403,6 +403,69 @@ fn domain_retirement_rejects_active_sorafs_reserve_backing_atomically() {
 }
 
 #[test]
+fn duplicate_registration_preserves_funded_reserve_terms_balances_and_journal() {
+    let operations = account(&keypair(0x51));
+    let provider = account(&keypair(0x52));
+    let custody = account(&keypair(0x53));
+    let treasury = account(&keypair(0x54));
+    let mut state = state_fixture(&operations, &provider, &custody, &treasury);
+    let configured = policy(1, None, custody.clone(), treasury, &operations);
+    let digest = configured.digest().expect("reserve policy digest");
+    let funded = xor_micro(20_000_000);
+    let original = terms(provider.clone());
+    transact(&mut state, 1, NOW, |transaction| {
+        SetSorafsReservePolicy::new(configured).execute(&operations, transaction)?;
+        RegisterSorafsReserveAccount::new(original.clone(), digest)
+            .execute(&operations, transaction)?;
+        RequestSorafsReserveMovement::new(
+            [0x53; 32],
+            PROVIDER_ID,
+            ReserveMovementKindV1::TopUp,
+            funded.clone(),
+            1,
+            digest,
+        )
+        .execute(&provider, transaction)?;
+        DecideSorafsReserveMovement::new([0x53; 32], 2, digest, true, "fund reserve".to_owned())
+            .execute(&operations, transaction)
+    })
+    .expect("fund the original registration");
+    assert_eq!(reserve_asset_balance(&state, &custody), funded);
+
+    let snapshot = |state: &State| {
+        let view = state.view();
+        let ledger = view
+            .world()
+            .smart_contract_state()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        (
+            ledger,
+            reserve_asset_balance(state, &provider),
+            reserve_asset_balance(state, &custody),
+        )
+    };
+    let before = snapshot(&state);
+    transact(&mut state, 2, NOW + 1, |transaction| {
+        for capacity_gib in [original.capacity_gib, original.capacity_gib + 1] {
+            let mut duplicate = original.clone();
+            duplicate.capacity_gib = capacity_gib;
+            let registration = RegisterSorafsReserveAccount::new(duplicate, digest);
+            let error = registration
+                .clone()
+                .execute(&operations, transaction)
+                .expect_err("even the operations authority cannot register twice");
+            assert!(error.to_string().contains("already registered"), "{error}");
+            assert!(registration.execute(&provider, transaction).is_err());
+        }
+        Ok(())
+    })
+    .expect("commit the surrounding overlay after both refusals");
+    assert_eq!(snapshot(&state), before);
+}
+
+#[test]
 fn reserve_custody_rejects_user_debits_but_allows_exact_approved_withdrawal() {
     let governance = account(&keypair(0x51));
     let provider = account(&keypair(0x52));
