@@ -213,7 +213,7 @@ impl SccpDeploymentV1 {
             (Self::Evm(deployment), SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet) => {
                 deployment.address != [0; 20]
             }
-            (Self::Ton(deployment), SccpNetworkV1::TonMainnet) => {
+            (Self::Ton(deployment), SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet) => {
                 deployment.master_account != [0; 32]
             }
             _ => false,
@@ -289,11 +289,12 @@ mod tests {
         }
     }
 
-    const NETWORKS: [SccpNetworkV1; 4] = [
+    const NETWORKS: [SccpNetworkV1; 5] = [
         SccpNetworkV1::SoraTaira,
         SccpNetworkV1::EthereumMainnet,
         SccpNetworkV1::BscMainnet,
         SccpNetworkV1::TonMainnet,
+        SccpNetworkV1::TonTestnet,
     ];
 
     fn code(seed: u8) -> SccpTonCodeRefV1 {
@@ -339,8 +340,8 @@ mod tests {
     #[test]
     fn fits_network_matrix() {
         let cases = [
-            (evm([0x22; 20]), [false, true, true, false]),
-            (ton([0x33; 32]), [false, false, false, true]),
+            (evm([0x22; 20]), [false, true, true, false, false]),
+            (ton([0x33; 32]), [false, false, false, true, true]),
         ];
         for (deployment, fits) in cases {
             for (network, expected) in NETWORKS.into_iter().zip(fits) {

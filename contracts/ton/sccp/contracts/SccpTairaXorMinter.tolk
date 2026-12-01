@@ -13,6 +13,11 @@
 // Replay flags live in `SccpConsumedBucket` children (512 nonces each), which
 // the minter activates once per index (§5.3.4 step 2).
 //
+// One code serves `ton-mainnet` and `ton-testnet`. A deployment binds the
+// `GLOBALID` of its chain in `MinterConfig.globalId`; every entry point
+// requires the chain to report that id (`WrongChain`), and the lane, payload
+// domain and route id are those of the bound profile (`sccp-profile.tolk`).
+//
 // Every asynchronous step reserves bounded prepaid custody before dispatch.
 // Authenticated receipt deletion completes it; permissionless `sccp_retry`
 // recovers lost responses or known failed deliveries. Events use bounce on action
@@ -28,6 +33,7 @@ import "sccp-errors"
 import "sccp-fees"
 import "sccp-finality"
 import "sccp-messages"
+import "sccp-profile"
 import "sccp-recovery"
 import "sccp-storage"
 import "sccp-verify"
@@ -458,7 +464,8 @@ fun handleRecoveryAck(sender: address, incoming: coins, msg: SccpRecoveryAck) {
 /// Checks, in this order (§5.1.2 "Check order and errors", §5.3.4 finalize
 /// step 1); the first failure is the exit code:
 ///
-/// 1. `initialized` (`NotInitialized`) and `GLOBALID` (`WrongChain`);
+/// 1. `initialized` (`NotInitialized`) and `GLOBALID` equal to the bound
+///    `globalId` (`WrongChain`);
 /// 2. the proof cell and the payload with its recipient (`BadSnake`,
 ///    `BadPayload`, `BadRecipient`), before `X`, because the required value
 ///    depends on the payload nonce;
@@ -493,13 +500,19 @@ fun handleConsumeRequest(
 ) {
     var st = lazy MinterStorage.load();
     assert (st.initialized) throw SccpErrors.NotInitialized;
-    assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
-    val isMint = kind == SCCP_CONSUME_KIND_MINT;
     val config = st.config.load();
+    assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
+    val profile: SccpTonProfile = { globalId: config.globalId };
+    val isMint = kind == SCCP_CONSUME_KIND_MINT;
     val proof = sccpOpenMessageProof(message);
     val minter = contract.getAddress();
     val minterHash = minter.accountId();
-    val payload = sccpParseInboundPayload(proof.payload, config.routeRevision, minterHash);
+    val payload = sccpParseInboundPayload(
+        profile,
+        proof.payload,
+        config.routeRevision,
+        minterHash,
+    );
     val idx = payload.nonce >> SCCP_BUCKET_SHIFT;
     val deployed = st.deployedBuckets;
     val deployCount = bucketDeployCount(idx, deployed);
@@ -534,7 +547,7 @@ fun handleConsumeRequest(
     } else {
         assert (nowMs > payload.deadlineMs) throw SccpErrors.DeadlineNotReached;
     }
-    val messageId = sccpInboundMessageId(config.tairaNetworkId, payload.payloadHash);
+    val messageId = sccpInboundMessageId(profile, config.tairaNetworkId, payload.payloadHash);
     sccpVerifyLeaf(
         sccpTransferLeaf(messageId, minterHash),
         proof.leafIndex,
@@ -613,14 +626,15 @@ fun handleConsumeRequest(
 ///
 /// Checks, in this order; the first failure is the exit code:
 ///
-/// 1. `initialized` (`NotInitialized`) and `GLOBALID` (`WrongChain`);
+/// 1. `initialized` (`NotInitialized`) and `GLOBALID` equal to the bound
+///    `globalId` (`WrongChain`);
 /// 2. the proof cell (`BadSnake`);
 /// 3. the entry value (`NotEnoughValue`), before any signature work;
 /// 4. `X` and `Live` (`obtainX`);
 /// 5. the block reference (`BadSnake`, `BadProof`);
 /// 6. the leaf path of the §3.4 control leaf, computed from the minter's own
-///    network id, account id and revision and the supplied fields (`BadSnake`,
-///    `BadProof`);
+///    profile, network id, account id and revision and the supplied fields
+///    (`BadSnake`, `BadProof`);
 /// 7. the §3.4 constraints (`BadControl`);
 /// 8. `control_nonce` above the stored one (`StaleControl`). Gaps are
 ///    allowed: only the newest control needs to be applied.
@@ -638,14 +652,14 @@ fun handleApplyControl(
 ) {
     var st = lazy MinterStorage.load();
     assert (st.initialized) throw SccpErrors.NotInitialized;
-    assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
+    val config = st.config.load();
+    assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
     val proof = sccpOpenControlProof(control);
     val required = sccpApplyControlRequiredValue();
     // §5.3.5: the value is checked before any signature is verified.
     sccpCheckEntryValue(valueCoins, required);
 
     val nowMs = sccpNowMs();
-    val config = st.config.load();
     val obtained = obtainX(
         source,
         isInline,
@@ -659,6 +673,7 @@ fun handleApplyControl(
     val (sccpRoot, messageCount) = sccpCheckBlockRef(proof.block, obtained.x);
     sccpVerifyLeaf(
         sccpControlLeaf(
+            { globalId: config.globalId },
             config.tairaNetworkId,
             contract.getAddress().accountId(),
             config.routeRevision,
@@ -713,7 +728,8 @@ fun handleApplyControl(
 ///
 /// Checks, in this order; the first failure is the exit code:
 ///
-/// 1. `initialized` (`NotInitialized`) and `GLOBALID` (`WrongChain`);
+/// 1. `initialized` (`NotInitialized`) and `GLOBALID` equal to the bound
+///    `globalId` (`WrongChain`);
 /// 2. the entry value (`NotEnoughValue`), before any signature work;
 /// 3. `Live` (`Equivocated` when latched, `CommitteeNotAccepted` when
 ///    expired);
@@ -744,7 +760,8 @@ fun handleCheckpoint(
 ) {
     var st = lazy MinterStorage.load();
     assert (st.initialized) throw SccpErrors.NotInitialized;
-    assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
+    val config = st.config.load();
+    assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
     val required = sccpCheckpointRequiredValue();
     // §5.3.5: the value is checked before any signature is verified.
     sccpCheckEntryValue(valueCoins, required);
@@ -752,7 +769,6 @@ fun handleCheckpoint(
     val nowMs = sccpNowMs();
     var committee = st.committee.load();
     sccpRequireLive(st.equivocated, committee.untilMs, nowMs);
-    val config = st.config.load();
     var cps = Checkpoints.load(st.checkpoints);
     val verified = sccpVerifyCertificate(
         cert,
@@ -931,7 +947,8 @@ fun onInternalMessage(in: InMessage) {
             // §5.1.8: the range is checked before `Frozen`.
             var st = lazy MinterStorage.load();
             assert (st.initialized) throw SccpErrors.NotInitialized;
-            assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
+            val config = st.config.load();
+            assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
             val first = msg.firstNonce;
             val count = msg.count;
             assert ((count >= 1) & (count <= SCCP_MAX_VOID_FROZEN_RANGE)) throw SccpErrors.BadRange;
@@ -980,7 +997,7 @@ fun onInternalMessage(in: InMessage) {
             dispatchRecovery(
                 firstId,
                 recovery.operations.mustGet(firstId).load(),
-                st.config.load(),
+                config,
                 msg.queryId,
                 msg.response,
             );
@@ -989,7 +1006,8 @@ fun onInternalMessage(in: InMessage) {
         SccpDeployBuckets => {
             var st = MinterStorage.load();
             assert (st.initialized) throw SccpErrors.NotInitialized;
-            assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
+            val config = st.config.load();
+            assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
             val count = msg.count;
             assert (
                 (count >= 1) & (count <= SCCP_MAX_DEPLOY_BUCKETS_PER_CALL)
@@ -1019,7 +1037,7 @@ fun onInternalMessage(in: InMessage) {
             dispatchRecovery(
                 firstId,
                 recovery.operations.mustGet(firstId).load(),
-                st.config.load(),
+                config,
                 msg.queryId,
                 msg.response,
             );
@@ -1028,7 +1046,8 @@ fun onInternalMessage(in: InMessage) {
         SccpRetry => {
             var st = MinterStorage.load();
             assert (st.initialized) throw SccpErrors.NotInitialized;
-            assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
+            val config = st.config.load();
+            assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
             val required = sccpRetryRequiredValue();
             sccpCheckEntryValue(in.valueCoins, required);
             var recovery = st.recovery.load();
@@ -1036,7 +1055,6 @@ fun onInternalMessage(in: InMessage) {
             assert (found.isFound) throw SccpErrors.NothingToRetry;
             var operation = found.loadValue().load();
             assert (operation.phase != SCCP_RECOVERY_QUEUED) throw SccpErrors.BadRecovery;
-            val config = st.config.load();
             sccpReserveMinterFloor(in.valueCoins, required);
             if (operation.phase == SCCP_RECOVERY_FAILED) {
                 operation.retry();
@@ -1065,8 +1083,9 @@ fun onInternalMessage(in: InMessage) {
         BurnNotificationForMinter => {
             var st = lazy MinterStorage.load();
             assert (st.initialized) throw SccpErrors.NotInitialized;
-            assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
             val config = st.config.load();
+            assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
+            val profile: SccpTonProfile = { globalId: config.globalId };
             val owner = msg.burnInitiator;
             assert (
                 in.senderAddress ==
@@ -1083,6 +1102,7 @@ fun onInternalMessage(in: InMessage) {
             val nonce = st.outboundNonce;
             val nextNonce = sccpNextOutboundNonce(nonce);
             val payload = sccpBuildOutboundPayload(
+                profile,
                 nonce,
                 config.routeRevision,
                 amount,
@@ -1090,7 +1110,11 @@ fun onInternalMessage(in: InMessage) {
                 recipientChunks,
                 recipientLen,
             );
-            val messageId = sccpOutboundMessageId(config.tairaNetworkId, payload.payloadHash);
+            val messageId = sccpOutboundMessageId(
+                profile,
+                config.tairaNetworkId,
+                payload.payloadHash,
+            );
             st.totalSupply -= amount;
             st.outboundNonce = nextNonce;
             st.opCount = sccpBumpedOpCount(st.opCount);
@@ -1114,10 +1138,13 @@ fun onInternalMessage(in: InMessage) {
         SccpInit => {
             // §5.3.1: completes the deployment, once and for anyone. Taira
             // recomputes the minter address from the canonical initial data
-            // (§4.14.3 P3); these checks hold the deployed data to it.
+            // (§4.14.3 P3); these checks hold the deployed data to it. The
+            // data binds the TON network: this chain must be the one named
+            // by `config.globalId`.
             var st = MinterStorage.load();
             assert (!st.initialized) throw SccpErrors.AlreadyInitialized;
-            assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
+            val config = st.config.load();
+            assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
             // Canonical initial data: no latch, zero counters and supplies,
             // no pause, no bucket, no checkpoint and no retry.
             assert (
@@ -1131,13 +1158,15 @@ fun onInternalMessage(in: InMessage) {
                 Checkpoints.isCanonicalEmpty(st.checkpoints) &
                 (st.recovery.hash() == RecoveryBook.empty().toCell().hash())
             ) throw SccpErrors.BadConfig;
-            // A deployable configuration and pin (§5.1.1). The cap is below
-            // 2^96, as `RegisterRoute` requires: supply never leaves the TON
-            // amount range (§3.2).
-            val config = st.config.load();
+            // A deployable configuration and pin (§5.1.1). The bound global
+            // id names one of the two TON profiles, so no profile lookup
+            // after this point meets an unknown id. The cap is below 2^96,
+            // as `RegisterRoute` requires: supply never leaves the TON amount
+            // range (§3.2).
             val pin = config.initial.load();
             assert (
-                (config.tairaNetworkId != 0) & (config.consensusInstance != 0) &
+                sccpIsTonProfileId(config.globalId) & (config.tairaNetworkId != 0) &
+                (config.consensusInstance != 0) &
                 (config.routeRevision != 0) &
                 (config.maxSupply != 0) &
                 (config.maxSupply < SCCP_TON_AMOUNT_LIMIT) &

@@ -1,6 +1,6 @@
 //! SCCP v1 route registry state (`specs/sccp.md` §2.3, §4.14.1, §4.14.2).
 //!
-//! Each external network has one route (`taira_eth_xor`, `taira_bsc_xor`, `taira_ton_xor`) with
+//! Each external network has one route with
 //! one escrow account and a map of revisions. Each revision binds one destination deployment and
 //! carries its own liability, nonces and activation state.
 
@@ -19,8 +19,11 @@ use std::collections::BTreeMap;
 pub const SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1: &str = "taira_eth_xor";
 /// Route id of Taira XOR on BSC.
 pub const SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1: &str = "taira_bsc_xor";
-/// Route id of Taira XOR on TON.
+/// Route id of Taira XOR on TON mainnet.
 pub const SCCP_ROUTE_ID_TAIRA_TON_XOR_V1: &str = "taira_ton_xor";
+
+/// Route id of Taira XOR on TON testnet.
+pub const SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1: &str = "taira_ton_testnet_xor";
 
 /// Return the route id of `network`, or `None` for `sora-taira`.
 #[must_use]
@@ -30,14 +33,16 @@ pub const fn route_id_for(network: SccpNetworkV1) -> Option<&'static str> {
         SccpNetworkV1::EthereumMainnet => Some(SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1),
         SccpNetworkV1::BscMainnet => Some(SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1),
         SccpNetworkV1::TonMainnet => Some(SCCP_ROUTE_ID_TAIRA_TON_XOR_V1),
+        SccpNetworkV1::TonTestnet => Some(SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1),
     }
 }
 
-/// The three external networks with a route, in registry order (§2.3, §4.14.1).
-pub const SCCP_ROUTE_NETWORKS_V1: [SccpNetworkV1; 3] = [
+/// The external networks with a route, in registry order (§2.3, §4.14.1).
+pub const SCCP_ROUTE_NETWORKS_V1: [SccpNetworkV1; 4] = [
     SccpNetworkV1::EthereumMainnet,
     SccpNetworkV1::BscMainnet,
     SccpNetworkV1::TonMainnet,
+    SccpNetworkV1::TonTestnet,
 ];
 
 /// Activation state of one route revision (§4.14.2).
@@ -361,6 +366,10 @@ mod tests {
             route_id_for(SccpNetworkV1::TonMainnet),
             Some("taira_ton_xor")
         );
+        assert_eq!(
+            route_id_for(SccpNetworkV1::TonTestnet),
+            Some("taira_ton_testnet_xor")
+        );
         assert!(
             SCCP_ROUTE_NETWORKS_V1
                 .iter()
@@ -376,11 +385,17 @@ mod tests {
                 SccpNetworkV1::EthereumMainnet,
                 SccpNetworkV1::BscMainnet,
                 SccpNetworkV1::TonMainnet,
+                SccpNetworkV1::TonTestnet,
             ]
         );
         assert_eq!(
             SCCP_ROUTE_NETWORKS_V1.map(|network| route_id_for(network).expect("route")),
-            ["taira_eth_xor", "taira_bsc_xor", "taira_ton_xor"]
+            [
+                "taira_eth_xor",
+                "taira_bsc_xor",
+                "taira_ton_xor",
+                "taira_ton_testnet_xor"
+            ]
         );
     }
 

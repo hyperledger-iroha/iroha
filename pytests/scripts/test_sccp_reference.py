@@ -130,9 +130,12 @@ from sccp_reference.payload import (  # noqa: E402
     ETHEREUM,
     TAIRA,
     TON,
+    TON_TESTNET,
     decode_payload,
     identity_word,
+    lane_bytes,
     message_id,
+    network_bytes,
     outbound_payload,
     payload_hash,
 )
@@ -392,19 +395,42 @@ def test_rust_bls_consensus_fixture_agrees():
 def test_identity_words():
     assert identity_word(ETHEREUM, rep(0x11)) == bytes(31) + b"\x01"
     assert identity_word(TON, rep(0x11)).hex() == "ff" * 31 + "11"
+    # ton-testnet: two's-complement int256(−3), under its own tag and domain
+    assert identity_word(TON_TESTNET, rep(0x11)).hex() == "ff" * 31 + "fd"
+    assert (TON_TESTNET.tag, TON_TESTNET.domain, TON_TESTNET.route_id) == (0x45, 6, "taira_ton_testnet_xor")
+    assert BY_DOMAIN[6] is TON_TESTNET and BY_DOMAIN[4] is TON and 3 not in BY_DOMAIN and 5 not in BY_DOMAIN
     assert identity_word(TAIRA, rep(0x11)) == rep(0x11)
 
 
 def test_payloads_and_message_ids_match_rust_payload_fixture():
     data = json.loads((FIXTURES / "payload_v1.json").read_text())
     network_id = unhex(data["taira_network_id"])
-    assert len(data["networks"]) == 4 and len(data["directions"]) == 6
+    assert len(data["networks"]) == 5 and len(data["directions"]) == 8
+    for network in data["networks"]:
+        profile = BY_DOMAIN[network["domain"]]
+        assert (profile.name, profile.tag, profile.route_id, profile.account_codec) == (
+            network["profile"], network["tag"], network["route_id"], network["account_codec"]
+        )
+        assert identity_word(profile, network_id) == unhex(network["identity_word"])
+        assert network_bytes(profile, network_id) == unhex(network["network_bytes"])
+    labels = set()
     for direction in data["directions"]:
         payload = unhex(direction["payload"])
         decoded = decode_payload(payload)
         assert payload_hash(payload) == unhex(direction["payload_hash"])
         source, dest = BY_DOMAIN[decoded.source_domain], BY_DOMAIN[decoded.dest_domain]
+        assert direction["label"] == f"{source.name}->{dest.name}"
+        assert lane_bytes(source, dest, network_id) == unhex(direction["lane_bytes"])
         assert message_id(source, dest, network_id, payload) == unhex(direction["message_id"])
+        labels.add(direction["label"])
+    # both TON profiles in both directions; a payload of one is not a payload of the other's route
+    assert {"sora-taira->ton-testnet", "ton-testnet->sora-taira", "sora-taira->ton-mainnet"} <= labels
+    by_label = {row["label"]: row for row in data["directions"]}
+    for label, other_domain in (("sora-taira->ton-mainnet", 6), ("sora-taira->ton-testnet", 4)):
+        crossed = bytearray(unhex(by_label[label]["payload"]))
+        crossed[6:10] = other_domain.to_bytes(4, "big")  # the other TON profile's domain under this route id
+        with pytest.raises(SccpError):
+            decode_payload(bytes(crossed))
     # Every payload the Rust codec refuses is refused here too, the retired domain 5 and codec 5 included.
     rejected = {row["label"]: row for row in data["rejected_payloads"]}
     assert {
@@ -2484,7 +2510,10 @@ def test_ethereum_hex_and_ton_prefix_model():
 def test_governance_subject_sets_frames_and_heads():
     """Pin complete proposal and automatic-subject coverage, not only file presence."""
     doc = json.loads((FIXTURES / "governance_v1.json").read_text())
-    assert len(doc["subject_encodings"]) == 19
+    assert len(doc["subject_encodings"]) == 25
+    assert {row["subject"]["kind"] for row in doc["subject_encodings"]
+            if row["subject"].get("network") == "ton-testnet"} == {
+        "route", "route_control", "light_client", "forgery_hold", "fast_hold", "fast_pause_control"}
     rows = {row["label"]: row for row in doc["rows"]}
     assert len(rows) == len(doc["rows"]) == 10
     pause = rows["fixed_route_head"]["expected"]
