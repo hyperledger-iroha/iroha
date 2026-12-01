@@ -2148,7 +2148,9 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             inventory,
-            ["check", "build", "test", "fmt", "doc", "explain", "lsp"]
+            [
+                "check", "verify", "build", "test", "fmt", "doc", "explain", "lsp"
+            ]
         );
         for retired in ["compile", "lint", "koto_compile", "koto_lint", "koto_test"] {
             let error = parse_cli(&[retired, "x.ko"]).expect_err("retired command");
@@ -2215,7 +2217,9 @@ mod tests {
     }
     #[test]
     fn every_subcommand_has_help_and_the_binary_reports_its_version() {
-        for command in ["check", "build", "test", "fmt", "doc", "explain", "lsp"] {
+        for command in [
+            "check", "verify", "build", "test", "fmt", "doc", "explain", "lsp",
+        ] {
             for flag in ["--help", "-h"] {
                 let error = parse_cli(&[command, flag]).expect_err("help is reported through clap");
                 assert_eq!(

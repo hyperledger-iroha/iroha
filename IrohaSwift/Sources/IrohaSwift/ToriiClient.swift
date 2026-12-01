@@ -2858,6 +2858,8 @@ enum ToriiIdentifierReceiptVerifier {
                 prefixedAlgorithm = .secp256k1
             case "ml-dsa", "mldsa", "mldsa65", "ml-dsa-65", "ml_dsa_65", "ml_dsa-65":
                 prefixedAlgorithm = .mlDsa
+            case "ml-dsa-87":
+                prefixedAlgorithm = .mlDsa87
             case "bls_normal", "bls-normal", "blsnormal":
                 prefixedAlgorithm = .blsNormal
             case "bls_small", "bls-small", "blssmall":
@@ -2913,6 +2915,8 @@ enum ToriiIdentifierReceiptVerifier {
             algorithm = .blsSmall
         case 0xee:
             algorithm = .mlDsa
+        case 0x1212:
+            algorithm = .mlDsa87
         case 0x1200:
             algorithm = .gost2012_256A
         case 0x1201:
@@ -3008,17 +3012,15 @@ enum ToriiIdentifierReceiptVerifier {
                 return verified
             }
             throw ToriiClientError.invalidPayload("SM2 receipt verification is unavailable.")
-        case .mlDsa:
-            // The protocol discriminant is fixed to ML-DSA-65 even though the
-            // general-purpose bridge also exposes suites 44 and 87.
-            let suite = MlDsaSuite.mlDsa65
+        case .mlDsa, .mlDsa87:
+            let suite: MlDsaSuite = algorithm == .mlDsa87 ? .mlDsa87 : .mlDsa65
             let params = suite.parameters()
             guard publicKey.count == params.publicKeyLength,
                   signature.count == params.signatureLength else {
                 return false
             }
             if let verified = NoritoNativeBridge.shared.verifyDetached(
-                algorithm: .mlDsa,
+                algorithm: algorithm,
                 publicKey: publicKey,
                 message: message,
                 signature: signature

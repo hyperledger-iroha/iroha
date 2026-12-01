@@ -215,8 +215,8 @@ def delegated (w : World State) (a : AccountId) (p : Perm) (rule : Rule) (req : 
     if resolution then return root else holder root
   | .aliasSpace id resolution =>
     let wider ← if resolution then holds w a ⟨"CanDelegateAccountAliasResolution", p.scope⟩ else pure false
-    let root ← if wider then pure true else do
-      return (← LifecycleNamespace.owner w.fam.special.directory id) == some a
+    let root ← if wider then pure true else
+      pure ((← LifecycleNamespace.owner w.fam.special.directory id) == some a)
     if resolution then return root else holder root
   | .gateway id =>
     let canManage := w.ledger.account a && w.authz.holds a (unitToken "CanManageSorafsStreamTokenGateway")
@@ -261,8 +261,8 @@ def delegated (w : World State) (a : AccountId) (p : Perm) (rule : Rule) (req : 
         return ← w.fam.names.canEnroll w.fam.special.directory w.ledger w.authz a target
     return false
   | .assetNamespace domain id =>
-    let root ← if domain then owner (w.fam.domainOwner id) a else do
-      return (← LifecycleNamespace.owner w.fam.special.directory id) == some a
+    let root ← if domain then owner (w.fam.domainOwner id) a else
+      pure ((← LifecycleNamespace.owner w.fam.special.directory id) == some a)
     holder root
   | .assetAlias name space =>
     let s := w.fam

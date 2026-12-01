@@ -33,7 +33,7 @@ def eligibleHeight (s : State) (lane ready : Nat) : Except Err Nat := do
       f.selectionEpoch == c.index && f.target == futureEpoch)
   let nlast ← match next, future with
     | some n, _ => pure n.last
-    | none, some f => do check (f.first > 0); return f.first-1
+    | none, some f => do check (f.first > 0); pure (f.first-1)
     | none, none => bounded (c.last+len)
   let flast ← match future with
     | some f => do check (nlast+1 == f.first); pure f.last

@@ -67,6 +67,11 @@ impl Client {
                 }
                 return Ok(None);
             }
+            if response.status() != StatusCode::OK && response.body().len() <= RESPONSE_MAX {
+                return Err(
+                    crate::error::http_error("sorafs.provider.attestation", response).into(),
+                );
+            }
             let body = Self::bounded_norito_response_body(
                 &response,
                 StatusCode::OK,

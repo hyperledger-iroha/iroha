@@ -365,6 +365,7 @@ test("crypto algorithm labels cover every known Rust signing algorithm", () => {
     "bls_normal",
     "bls_small",
     "ml-dsa",
+    "ml-dsa-87",
     "gost3410-2012-256-paramset-a",
     "gost3410-2012-256-paramset-b",
     "gost3410-2012-256-paramset-c",

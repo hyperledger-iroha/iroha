@@ -16,6 +16,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, Sender},
     },
 };
 const VALIDATED_AT_MS: u64 = 1_800_000_000_000;
@@ -114,8 +115,16 @@ struct ReputationProbe {
     wrong_binding: AtomicUsize,
     fail_next: AtomicUsize,
     trace: Mutex<Option<Arc<Mutex<Vec<&'static str>>>>>,
+    pause_delivery: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 impl ReputationProbe {
+    fn pause_one_delivery(&self) -> (Receiver<()>, Sender<()>) {
+        let (entered, at_delivery) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        *self.pause_delivery.lock().unwrap() = Some((entered, wait));
+        (at_delivery, resume)
+    }
+
     fn fail_once(&self) {
         self.fail_next.store(1, Ordering::Release);
     }
@@ -134,6 +143,13 @@ impl StreamTokenReputationDeliveryV1 for ReputationProbe {
         record: &StreamTokenGatewayAdmissionRecordV1,
         deadline: Instant,
     ) -> Result<(), StreamTokenGatewayAdmissionErrorV1> {
+        let pause = self.pause_delivery.lock().unwrap().take();
+        if let Some((entered, resume)) = pause {
+            entered.send(()).expect("foreground reached delivery");
+            resume
+                .recv_timeout(Duration::from_secs(10))
+                .expect("release foreground");
+        }
         if self
             .fail_next
             .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
@@ -347,6 +363,7 @@ impl StreamTokenGatewayAdmissionProviderV1 for DurableProvider {
         &self,
         max_items: u32,
         deadline: Instant,
+        foreground_digest: &dyn Fn() -> Option<[u8; 32]>,
     ) -> Result<StreamTokenGatewayReconciliationReadV1, StreamTokenGatewayAdmissionErrorV1> {
         self.note_call("background", deadline)?;
         if self.state.lock().unwrap().qualification_unavailable {
@@ -357,6 +374,15 @@ impl StreamTokenGatewayAdmissionProviderV1 for DurableProvider {
             && readback.high_water_sequence == readback.acknowledged_through_sequence
         {
             Ok(StreamTokenGatewayReconciliationReadV1::Idle)
+        } else if let Some(expected) = foreground_digest()
+            && stream_token_gateway_pending_readback_digest_v1(
+                self.configured_qualification(),
+                max_items,
+                &readback,
+            ) == Ok(expected)
+        {
+            self.note_call("foreground_digest", deadline)?;
+            Ok(StreamTokenGatewayReconciliationReadV1::ForegroundInProgress)
         } else {
             Ok(StreamTokenGatewayReconciliationReadV1::Checked(readback))
         }
@@ -1068,4 +1094,148 @@ fn background_idle_and_recovery_keep_binding_errors_and_one_deadline() {
         capture.reconcile_background().unwrap(),
         StreamTokenReconciliationOutcomeV1::Idle
     );
+}
+
+#[test]
+fn checked_background_defers_the_only_local_admission_and_recovers_its_callback_failure() {
+    let provider = Arc::new(DurableProvider::new());
+    let reputation = Arc::new(ReputationProbe::default());
+    let capture = capture(provider.clone(), reputation.clone(), 8);
+    let local = request(
+        "same-physical-request",
+        VALIDATED_AT_MS,
+        VALIDATED_AT_MS / 1000 + 600,
+        2,
+    );
+    let (entered, resume) = reputation.pause_one_delivery();
+    std::thread::scope(|scope| {
+        let foreground = scope.spawn(|| capture.admit(&local, test_deadline()));
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            capture.reconcile_background().unwrap(),
+            StreamTokenReconciliationOutcomeV1::ForegroundInProgress
+        );
+        assert_eq!(provider.acknowledged_through(), 0);
+        assert!(reputation.calls().is_empty());
+        assert_eq!(
+            provider
+                .state
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|(call, _)| *call == "foreground_digest")
+                .count(),
+            1
+        );
+        assert!(capture.foreground_pending_digest().is_some());
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 256);
+        assert!(
+            norito::core::with_decode_limits_scope(limits, || capture.foreground_pending_digest())
+                .is_none()
+        );
+
+        let record = provider.state.lock().unwrap().records[0];
+        provider.script_pending([Some(StreamTokenGatewayAdmissionReadbackV1 {
+            acknowledged_through_sequence: 1,
+            high_water_sequence: 1,
+            records: vec![record],
+        })]);
+        assert_eq!(
+            capture.reconcile_background(),
+            Err(StreamTokenGatewayAdmissionErrorV1::SubstitutedOutcome)
+        );
+        reputation.fail_once();
+        resume.send(()).unwrap();
+        assert_eq!(
+            foreground.join().unwrap(),
+            Err(StreamTokenGatewayAdmissionErrorV1::ReputationCallback)
+        );
+    });
+    assert!(capture.foreground_pending_digest().is_none());
+    assert_eq!(
+        capture.reconcile_background().unwrap(),
+        StreamTokenReconciliationOutcomeV1::Reconciled(1)
+    );
+    assert_eq!(provider.acknowledged_through(), 1);
+    assert_eq!(reputation.calls().len(), 1);
+}
+
+#[test]
+fn checked_background_drains_a_later_row_beyond_the_foreground_one_record_page() {
+    let provider = Arc::new(DurableProvider::new());
+    let reputation = Arc::new(ReputationProbe::default());
+    let capture = capture(provider.clone(), reputation.clone(), 1);
+    let local = request("local", VALIDATED_AT_MS, VALIDATED_AT_MS / 1000 + 600, 2);
+    let mut external = request(
+        "external",
+        VALIDATED_AT_MS + 1,
+        VALIDATED_AT_MS / 1000 + 600,
+        2,
+    );
+    external.serving_attempt_id[0] ^= 1;
+    let (entered, resume) = reputation.pause_one_delivery();
+    std::thread::scope(|scope| {
+        let foreground = scope.spawn(|| capture.admit(&local, test_deadline()));
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let later = provider.admit(&external, test_deadline()).unwrap().record;
+        for expected in 1..=2 {
+            assert_eq!(
+                capture.reconcile_background().unwrap(),
+                StreamTokenReconciliationOutcomeV1::Reconciled(1)
+            );
+            assert_eq!(provider.acknowledged_through(), expected);
+        }
+        assert_eq!(reputation.calls()[1].0, later);
+        assert!(
+            provider
+                .state
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .all(|(call, _)| *call != "foreground_digest")
+        );
+        resume.send(()).unwrap();
+        assert_eq!(
+            foreground.join().unwrap().unwrap().serving_attempt_id,
+            local.serving_attempt_id
+        );
+    });
+}
+
+#[test]
+fn background_never_defers_a_different_request_or_an_expired_foreground() {
+    let provider = Arc::new(DurableProvider::new());
+    let reputation = Arc::new(ReputationProbe::default());
+    let capture = capture(provider.clone(), reputation, 1);
+    let local = request(
+        "first-context",
+        VALIDATED_AT_MS,
+        VALIDATED_AT_MS / 1000 + 600,
+        2,
+    );
+    let other = request(
+        "second-context",
+        VALIDATED_AT_MS,
+        VALIDATED_AT_MS / 1000 + 600,
+        2,
+    );
+    assert_eq!(local.serving_attempt_id, other.serving_attempt_id);
+    let owner = capture.track_foreground(&local, test_deadline()).unwrap();
+    provider.admit(&other, test_deadline()).unwrap();
+    assert_eq!(
+        capture.reconcile_background().unwrap(),
+        StreamTokenReconciliationOutcomeV1::Reconciled(1)
+    );
+    drop(owner);
+    let expired = capture.track_foreground(&local, Instant::now()).unwrap();
+    expired.pending_digest.set([0x7b; 32]).unwrap();
+    assert!(capture.foreground_pending_digest().is_none());
+    provider.admit(&local, test_deadline()).unwrap();
+    assert_eq!(
+        capture.reconcile_background().unwrap(),
+        StreamTokenReconciliationOutcomeV1::Reconciled(1)
+    );
+    assert_eq!(provider.acknowledged_through(), 2);
 }

@@ -22,8 +22,8 @@ def codec : Codec := {fillCodec with binding := fun _ => some [1], directHash :=
 
 def economics : Economics := ⟨bondAsset, receiver, 0, bondAsset, receiver, 0, 0, 0, bondAsset, 2, 1, 1⟩
 
-def report : History := ⟨"px", 3, 1, 1, .success ⟨4, 0⟩ [⟨p1, 8, ⟨4, 0⟩, false⟩], 10, []⟩
-def reports : String → Option (List History) := fun k => if k = "px" then some [report] else none
+def disputeReport : History := ⟨"px", 3, 1, 1, .success ⟨4, 0⟩ [⟨p1, 8, ⟨4, 0⟩, false⟩], 10, []⟩
+def reports : String → Option (List History) := fun k => if k = "px" then some [disputeReport] else none
 
 def moneyLedger : Ledger where
   spec _ := some ⟨none⟩

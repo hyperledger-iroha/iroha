@@ -68,9 +68,30 @@ impl RegistrySigningClientV1 {
         let client = AsyncClient::builder(selected)
             .build()
             .map_err(|_| invalid())?;
-        client
-            .with_request_deadline(deadline)
-            .get_sorafs_provider_attestation(key)
-            .map_err(|_| pending())
+        let client = client.with_request_deadline(deadline);
+        // A provider can be finishing the immutable handoff while the publisher reads
+        // its inventory. Retry only HTTP 503 on this exact read, under the original
+        // selection, cumulative decoder and deadline. Each SDK call signs a fresh request.
+        let mut result = client.get_sorafs_provider_attestation(key);
+        for backoff_ms in [250, 500, 1000] {
+            let Some(http) = result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<iroha::Error>())
+            else {
+                break;
+            };
+            if http.http_status() != Some(503) {
+                break;
+            }
+            let wait =
+                Duration::from_millis(backoff_ms).max(http.retry_after().unwrap_or_default());
+            if wait >= deadline.saturating_duration_since(Instant::now()) {
+                break;
+            }
+            thread::sleep(wait);
+            result = client.get_sorafs_provider_attestation(key);
+        }
+        result.map_err(|_| pending())
     }
 }

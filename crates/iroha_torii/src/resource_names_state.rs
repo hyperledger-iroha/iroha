@@ -93,7 +93,7 @@ fn attestation_refusal_reason(error: &AttestationBuildError) -> &'static str {
     }
 }
 
-fn snapshot_refusal_reason(error: &WorldStateSnapshotError) -> &'static str {
+pub(crate) fn snapshot_refusal_reason(error: &WorldStateSnapshotError) -> &'static str {
     match error {
         WorldStateSnapshotError::Encoding(_) => "encoding",
         WorldStateSnapshotError::View(_) => "view",

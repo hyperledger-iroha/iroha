@@ -29,8 +29,10 @@ pub(crate) fn signature_for_public_key_algorithm(
     let signature = match algorithm {
         Algorithm::Ed25519 => iroha_crypto::ed25519_parse_signature(signature.payload())
             .map_err(|_| iroha_crypto::Error::BadSignature)?,
-        Algorithm::MlDsa => iroha_crypto::mldsa65_parse_signature(signature.payload())
-            .map_err(|_| iroha_crypto::Error::BadSignature)?,
+        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => {
+            iroha_crypto::mldsa_parse_signature(suite, signature.payload())
+                .map_err(|_| iroha_crypto::Error::BadSignature)?
+        }
         _ => Signature::try_from_bytes(signature.payload())
             .map_err(|_| iroha_crypto::Error::BadSignature)?,
     };

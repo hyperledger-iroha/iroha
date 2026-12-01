@@ -3943,11 +3943,7 @@ fn copy_env_to_loop_phi(ctx: &mut LowerCtx, env: &HashMap<String, Temp>) {
         copy_env_to_phi(ctx, env, &phi);
     }
 }
-fn copy_env_to_phi(
-    ctx: &mut LowerCtx,
-    env: &HashMap<String, Temp>,
-    phi: &HashMap<String, Temp>,
-) {
+fn copy_env_to_phi(ctx: &mut LowerCtx, env: &HashMap<String, Temp>, phi: &HashMap<String, Temp>) {
     let mut copies: Vec<(Temp, Temp)> = Vec::new();
     let mut entries = phi.iter().collect::<Vec<_>>();
     entries.sort_by_key(|(left, _)| *left);

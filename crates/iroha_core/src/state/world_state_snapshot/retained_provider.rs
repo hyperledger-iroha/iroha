@@ -87,6 +87,7 @@ pub(super) fn custody_rows<'a>(
 /// The source view and allocation charges live until all proof work and rechecks finish.
 pub struct NativeProviderSnapshotV1<'a> {
     snapshot: CapturedSnapshot,
+    reconstructed_root: Hash,
     view: StateView<'a>,
     state: &'a State,
     provider: ProviderId,
@@ -118,12 +119,14 @@ impl State {
         if provider.as_bytes() == &[0; 32] || height < 2 {
             return Err("invalid native provider capture selector".into());
         }
-        let (view, snapshot) = self.capture_original_snapshot(Some(height), None, budget)?;
+        let (view, snapshot, reconstructed_root) =
+            self.capture_original_snapshot(Some(height), None, budget)?;
         if !global(view.world()) {
             return Err("native provider capture requires the Global root".into());
         }
         Ok(NativeProviderSnapshotV1 {
             snapshot,
+            reconstructed_root,
             view,
             state: self,
             provider,
@@ -140,9 +143,7 @@ impl<'a> NativeProviderSnapshotV1<'a> {
 
     fn bind(&self, tip: &CommittedBlock) -> Result<(), WorldStateSnapshotError> {
         require_cut(&self.view, tip)?;
-        if tip.commitment().execution.world_state_root
-            != self.snapshot.snapshot.root().map_err(|e| e.to_string())?
-        {
+        if tip.commitment().execution.world_state_root != self.reconstructed_root {
             return Err("retained provider World differs from certified root".into());
         }
         Ok(())
@@ -176,7 +177,7 @@ impl<'a> NativeProviderSnapshotV1<'a> {
         drop(current);
         // A new decision may carry independent writes. Read a complete current pre-tail
         // publication under the same request pool, then compare the actual selected originals.
-        let (view, current) = self
+        let (view, current, _) = self
             .state
             .capture_original_snapshot(None, None, self.budget)?;
         if view.native_world_snapshot_height_v1()? <= origin_height
@@ -269,5 +270,83 @@ impl<'a> NativeProviderSnapshotV1<'a> {
         let result = consume(&self.snapshot.snapshot, rows.0, rows.1)?;
         self.recheck(tip, Rows::Custody(rows), None)?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::smartcontracts::isi::sorafs_provider_admission::test_fixture::ProviderAdmissionTestFixtureV1;
+    use iroha_allocation::{AllocationRefusal, ChargedBufferError};
+
+    #[test]
+    fn retained_provider_root_is_bound_to_the_independent_tip_before_either_consumer_runs() {
+        let mut fixture = ProviderAdmissionTestFixtureV1::new();
+        fixture.admit();
+        let chain = fixture.chain();
+        let tip = chain.committed(chain.height());
+        let budget = AllocationBudget::new(64 * 1024 * 1024);
+        let mut captured = chain
+            .state()
+            .capture_native_provider_snapshot_v1(tip.height(), fixture.provider(), &budget)
+            .unwrap();
+        assert_eq!(
+            captured.snapshot.snapshot.root().unwrap(),
+            captured.reconstructed_root
+        );
+        captured.bind(&tip).unwrap();
+
+        // Falsify only the retained digest. The independent certificate, acquired view and
+        // complete source rows still agree, so a refusal must come from the digest binding.
+        captured.reconstructed_root = Hash::new(b"foreign provider reconstruction");
+        for result in [
+            captured.with_admission::<()>(&tip, u64::MAX, |_| {
+                panic!("foreign admission root reached the encoder")
+            }),
+            captured.with_custody::<()>(&tip, |_, _, _| {
+                panic!("foreign custody root reached the encoder")
+            }),
+        ] {
+            assert!(
+                matches!(result, Err(WorldStateSnapshotError::Invalid(reason)) if reason == "retained provider World differs from certified root")
+            );
+        }
+        drop(captured);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn retained_provider_capture_still_funds_each_original_from_the_same_finite_pool() {
+        let mut fixture = ProviderAdmissionTestFixtureV1::new();
+        fixture.admit();
+        let chain = fixture.chain();
+        let state = chain.state();
+        let provider = fixture.provider();
+        let tip = chain.committed(chain.height());
+        let budget = AllocationBudget::new(64 * 1024 * 1024);
+        let retained = state
+            .capture_native_provider_snapshot_v1(tip.height(), provider, &budget)
+            .unwrap();
+        let first_charge = budget.reserved_bytes();
+        assert!(first_charge > 0);
+        let occupied = budget
+            .try_reserve_bytes(budget.limit_bytes() - first_charge)
+            .unwrap();
+        assert!(matches!(
+            state.capture_native_provider_snapshot_v1(tip.height(), provider, &budget),
+            Err(WorldStateSnapshotError::Buffer(
+                ChargedBufferError::Admission(AllocationRefusal::Capacity { .. })
+            ))
+        ));
+        drop(occupied);
+        assert_eq!(budget.reserved_bytes(), first_charge);
+        let next = state
+            .capture_native_provider_snapshot_v1(tip.height(), provider, &budget)
+            .unwrap();
+        assert!(budget.reserved_bytes() > first_charge);
+        retained.bind(&tip).unwrap();
+        next.bind(&tip).unwrap();
+        drop((retained, next));
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 }

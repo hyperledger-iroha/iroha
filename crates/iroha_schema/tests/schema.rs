@@ -1,4 +1,8 @@
 //! Aggregated integration tests for `iroha_schema`.
+#![expect(
+    non_ascii_idents,
+    reason = "the named-field test verifies that schema metadata preserves Unicode identifiers"
+)]
 
 /// Evaluate at compile time whether a type implements a trait.
 ///

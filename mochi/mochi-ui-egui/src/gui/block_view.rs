@@ -78,21 +78,56 @@ enum Payload {
     Output(usize),
 }
 
-/// Payloads computed when first shown or copied; large blocks cost nothing until then.
+impl Payload {
+    fn encode(self, block: &SignedBlock) -> Option<String> {
+        match self {
+            Self::Block => block_detail::block_json(block),
+            Self::Wire => block_detail::block_wire_hex(block),
+            Self::Input(index) => block_detail::input_json(block, index),
+            Self::Output(index) => block_detail::output_json(block, index),
+        }
+    }
+}
+
+/// The displayed prefix and, when clipped, the original payload length in bytes.
+struct PayloadPreview {
+    text: Box<str>,
+    clipped_from: Option<usize>,
+}
+
+impl PayloadPreview {
+    fn new(text: String) -> Self {
+        match clip(&text, SHOWN_PAYLOAD_CHARS) {
+            Cow::Borrowed(_) => Self {
+                text: text.into_boxed_str(),
+                clipped_from: None,
+            },
+            Cow::Owned(prefix) => Self {
+                text: prefix.into_boxed_str(),
+                clipped_from: Some(text.len()),
+            },
+        }
+    }
+}
+
+/// Retain only the text that can be displayed. The open block owns the source for exports.
 #[derive(Default)]
-struct Payloads(HashMap<Payload, Option<String>>);
+struct Payloads(HashMap<Payload, Option<PayloadPreview>>);
 
 impl Payloads {
-    fn get(&mut self, block: &SignedBlock, payload: Payload) -> Option<&str> {
+    fn preview(&mut self, block: &SignedBlock, payload: Payload) -> Option<&PayloadPreview> {
         self.0
             .entry(payload)
-            .or_insert_with(|| match payload {
-                Payload::Block => block_detail::block_json(block),
-                Payload::Wire => block_detail::block_wire_hex(block),
-                Payload::Input(index) => block_detail::input_json(block, index),
-                Payload::Output(index) => block_detail::output_json(block, index),
-            })
-            .as_deref()
+            .or_insert_with(|| payload.encode(block).map(PayloadPreview::new))
+            .as_ref()
+    }
+
+    fn for_copy(&self, block: &SignedBlock, payload: Payload) -> Option<String> {
+        match self.0.get(&payload) {
+            Some(None) => None,
+            Some(Some(preview)) if preview.clipped_from.is_none() => Some(preview.text.to_string()),
+            _ => payload.encode(block),
+        }
     }
 }
 
@@ -938,14 +973,14 @@ fn mono_value(ui: &mut Ui, palette: &Palette, value: &str, what: &str) {
 
 fn copy_payload(
     ui: &mut Ui,
-    payloads: &mut Payloads,
+    payloads: &Payloads,
     block: &SignedBlock,
     payload: Payload,
     label: &str,
 ) {
     if ui.small_button(label).clicked() {
         let what = label.trim_start_matches("Copy ");
-        match payloads.get(block, payload) {
+        match payloads.for_copy(block, payload) {
             Some(text) => widgets::copy_to_clipboard(ui.ctx(), text, what),
             None => widgets::notify(ui.ctx(), format!("No {what} for this payload")),
         }
@@ -965,18 +1000,16 @@ fn payload_viewer(
     egui::CollapsingHeader::new(RichText::new(title).color(palette.muted))
         .id_salt(salt)
         .show(ui, |ui| {
-            let Some(text) = payloads.get(block, payload) else {
+            let Some(preview) = payloads.preview(block, payload) else {
                 widgets::hint(ui, "This payload has no JSON form.");
                 return;
             };
-            let shown = clip(text, SHOWN_PAYLOAD_CHARS);
-            if let Cow::Owned(_) = shown {
+            if let Some(total_bytes) = preview.clipped_from {
                 widgets::hint(
                     ui,
                     &format!(
-                        "Showing the first {} KiB of {} KiB; copying takes all of it.",
-                        SHOWN_PAYLOAD_CHARS / 1024,
-                        text.len() / 1024
+                        "Showing the first {SHOWN_PAYLOAD_CHARS} characters of a {} KiB payload. Copy includes the full payload.",
+                        total_bytes / 1024
                     ),
                 );
             }
@@ -991,8 +1024,10 @@ fn payload_viewer(
                         .max_height(360.0)
                         .show(ui, |ui| {
                             ui.add(
-                                egui::Label::new(RichText::new(shown).monospace().size(12.0))
-                                    .wrap(),
+                                egui::Label::new(
+                                    RichText::new(preview.text.as_ref()).monospace().size(12.0),
+                                )
+                                .wrap(),
                             );
                         });
                 });
@@ -1001,6 +1036,9 @@ fn payload_viewer(
 
 /// The first `limit` characters of `text`, ending with an ellipsis when cut.
 fn clip(text: &str, limit: usize) -> Cow<'_, str> {
+    if text.len() <= limit {
+        return text.into();
+    }
     match text.char_indices().nth(limit) {
         Some((end, _)) => format!("{}…", &text[..end]).into(),
         None => text.into(),
@@ -1202,11 +1240,64 @@ mod tests {
         assert_eq!(lifetime(1_500), "1500 ms");
         let block = applied();
         let mut payloads = Payloads::default();
-        let json = payloads
-            .get(&block, Payload::Block)
-            .expect("block JSON")
-            .to_owned();
-        assert_eq!(payloads.get(&block, Payload::Block), Some(json.as_str()));
-        assert_eq!(payloads.get(&block, Payload::Input(3)), None);
+        let json = block_detail::block_json(&block).expect("block JSON");
+        let preview = payloads.preview(&block, Payload::Block).expect("preview");
+        assert_eq!(preview.text.as_ref(), json);
+        assert_eq!(preview.clipped_from, None);
+        assert_eq!(payloads.for_copy(&block, Payload::Block), Some(json));
+        assert!(payloads.preview(&block, Payload::Input(3)).is_none());
+        assert_eq!(payloads.for_copy(&block, Payload::Input(3)), None);
+    }
+
+    #[test]
+    fn clipped_previews_retain_only_displayed_characters_and_copy_full_payloads() {
+        // Keep the rejection below the sample block's 64 KiB execution-output budget.
+        // The complete block JSON includes its encoded result and exceeds the preview limit.
+        let block = sample_block(
+            Err(TransactionRejectionReason::LimitCheck(
+                TransactionLimitError {
+                    reason: "r".repeat(56 * 1024),
+                },
+            )),
+            Vec::new(),
+        );
+        let detail = BlockDetail::from_block(&block, 0);
+        let full_json = block_detail::block_json(&block).expect("block JSON");
+        let full_wire = block_detail::block_wire_hex(&block).expect("block wire");
+        let mut payloads = Payloads::default();
+        let context = egui::Context::default();
+        let mut commands = Vec::new();
+        let mut draw = |ui: &mut Ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                canonical_payloads(ui, widgets::palette(ui), &block, &detail, &mut payloads);
+            });
+            ui.ctx()
+                .output_mut(|out| commands.append(&mut out.commands));
+        };
+        click_label(&context, "Block JSON", &mut draw);
+        click_label(&context, "Copy block JSON", &mut draw);
+        click_label(&context, "Copy SignedBlockWire hex", &mut draw);
+        let preview = payloads.0[&Payload::Block].as_ref().expect("shown preview");
+        assert_eq!(preview.clipped_from, Some(full_json.len()));
+        assert_eq!(preview.text.as_ref(), clip(&full_json, SHOWN_PAYLOAD_CHARS));
+        assert_eq!(
+            commands,
+            [
+                egui::OutputCommand::CopyText(full_json),
+                egui::OutputCommand::CopyText(full_wire),
+            ]
+        );
+        assert!(!payloads.0.contains_key(&Payload::Wire));
+    }
+
+    #[test]
+    fn payload_preview_clips_at_a_unicode_scalar_boundary() {
+        let boundary = "髙".repeat(SHOWN_PAYLOAD_CHARS);
+        let exact = PayloadPreview::new(boundary.clone());
+        assert_eq!(exact.clipped_from, None);
+        assert_eq!(&*exact.text, boundary);
+        let over = PayloadPreview::new(format!("{boundary}🙂"));
+        assert_eq!(over.clipped_from, Some(boundary.len() + 4));
+        assert_eq!(&*over.text, format!("{boundary}…"));
     }
 }

@@ -50,7 +50,9 @@ source build, PATH discovery or project-local secret export is involved.
   commit certificate, every transaction with its instructions, metadata, fee
   intent and applied or rejected result, trigger runs, and the complete block as
   copyable Norito JSON and `SignedBlockWire` hex. Previous and Next walk the
-  chain. Decoded bodies of the newest streamed blocks stay in memory up to
+  chain. An expanded JSON payload retains up to 65,536 Unicode characters and
+  adds an ellipsis when clipped. Copy regenerates the complete payload from the
+  open block. Decoded bodies of the newest streamed blocks stay in memory up to
   32 MiB; any other block is read again from the observed validator's canonical
   block stream.
 - **Endpoints** lists Torii, health, status, metrics, OpenAPI and MCP URLs for each

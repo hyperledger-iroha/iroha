@@ -630,10 +630,7 @@ fn parse_checker(value: Value, path: &str) -> Parsed<Checker> {
             "not_run" => CheckerStatus::NotRun,
             "failed" => CheckerStatus::Failed,
             _ => {
-                return Err(field(
-                    status,
-                    "`checked`, `partial`, `not_run` or `failed`",
-                ));
+                return Err(field(status, "`checked`, `partial`, `not_run` or `failed`"));
             }
         },
     })
@@ -1383,8 +1380,8 @@ mod tests {
         assert!(checker("translation-validation").covers_bytecode());
         assert_eq!(CheckerStatus::NotRun.label(), "not run");
         assert_eq!(CheckerStatus::Partial.label(), "partial");
-        let partial = json::from_str(
-            r#"{"name":"ivm-bytecode","version":"1","status":"partial","functions":{"validated":2,"total":3}}"#,
+        let partial: Value = json::from_slice(
+            br#"{"name":"ivm-bytecode","version":"1","status":"partial","functions":{"validated":2,"total":3}}"#,
         )
         .expect("checker JSON");
         let partial = parse_checker(partial, "checkers[0]").expect("a partial checker");

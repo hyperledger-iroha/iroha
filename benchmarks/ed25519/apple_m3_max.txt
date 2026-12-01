@@ -1,5 +1,48 @@
 Ed25519 performance measurements on Apple M3 Max
 
+Native signing and signed-comb verification
+
+Baseline 61456b13b2b7f2c6412ff7153b561e1706751e89
+Candidate c7c1b6d1649214ac834d98bc0642e59cf2969e45
+
+Default node-crypto features on aarch64-apple-darwin, rustc 1.99.1.
+Both builds used --release --locked and
+--config 'profile.release.package.iroha_crypto.codegen-units=32'.
+One thread alternated the two revisions in ABBA/BAAB blocks on identical
+32-byte messages. After discarding one warm-up block, each revision had 48
+samples. Times are median thread CPU microseconds. The last column gives the
+median within-pair change. The repeated-key case uses 256 fresh signatures
+per key and includes the eight successful checks that trigger table setup.
+
+Operation                                        Before     After     Paired change
+Sign                                              10.41      5.42     -47.5%
+Verify fresh messages from a repeated key         27.00     13.20     -50.6%
+Verify with a fresh borrowed public key           40.82     35.17     -12.7%
+16 fresh tuples, all valid                       406.01    414.78      +1.0%
+64 fresh tuples, all valid                      1560.87   1577.33      +0.8%
+16 fresh tuples, one wrong message               405.14    408.35      +0.0%
+64 fresh tuples, one wrong message              1561.05   1569.75      +0.2%
+256 tuples, 255 cached and one wrong message      30.61     30.76      +0.4%
+
+The stripped client that generates a key, signs, and verifies went from
+1,391,776 to 1,326,912 bytes (64,864 bytes smaller). Passing the
+algorithm through black_box to keep runtime selection went from 1,627,920 to
+1,563,152 bytes (64,768 bytes smaller). Both clients called
+KeyPair::try_from_seed, Signature::try_new and Signature::verify and were
+linked with rustc -Copt-level=3 -Cstrip=symbols. These sizes apply to the
+two client executables. Suite selection lets the linker discard unused
+ML-DSA arithmetic from these clients.
+
+For a repeatedly used public key, the two signed combs share 32 doubling
+rounds. Runtime point tables occupy 20 KiB for the base point per process
+and 20 KiB per verifier thread that warms a key on this target, plus small
+headers and accumulator points. The native signer retains an expanded key
+and shares it across clones. Public keys, signing seeds and signatures on
+the wire occupy 32, 32 and 64 bytes respectively.
+
+Run cargo bench --locked -p iroha_crypto --bench ed25519_hotpaths for the
+repository workloads.
+
 Compressed-point subgroup validation
 
 Baseline 8c8830c3e0048a1313d75bc9c92e6196953d7b02

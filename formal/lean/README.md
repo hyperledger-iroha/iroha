@@ -45,7 +45,10 @@ the Rust compiler is correct. Report results in those words.
    `ledger (.account …)`, `ledger (.define …)` and `ledger (.retire …)`. A helper that charges a
    fee, settles a maintenance charge, funds an escrow or pays a reward is a `move` in the model.
    Numeric quantities are `Nat` counts of `10^-28` units.
-6. **No shortcuts.** No `sorry`, `axiom`, `native_decide`, `unsafe`, `partial` definitions inside
+6. **`return` leaves the whole definition.** Inside `let x ← match … with`, `let x ← if … then` or a
+   nested `do` of those, `return e` ends the surrounding `do` block with `e`; it does not bind `x`. End
+   such a branch with `pure e`. (A `return` inside `fun … => do` only leaves the function.)
+7. **No shortcuts.** No `sorry`, `axiom`, `native_decide`, `unsafe`, `partial` definitions inside
    statements, or theorems that restate a definition under a stronger name.
 
 ## What every instruction must prove

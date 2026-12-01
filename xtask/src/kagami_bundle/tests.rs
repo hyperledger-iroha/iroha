@@ -5,6 +5,69 @@ use iroha_deploy::bootstrap::InstalledNetworkProfiles;
 use std::io::Write as _;
 
 #[test]
+fn nested_runtime_build_discards_invoking_package_and_preserves_caller_settings() {
+    const CASE: &str = "kagami_bundle::tests::nested_runtime_build_discards_invoking_package_and_preserves_caller_settings";
+    const ROLE: &str = "IROHA_TEST_NESTED_RUNTIME_BUILD_ROLE";
+    const PACKAGE: &[&str] = &[
+        "CARGO_MANIFEST_DIR",
+        "CARGO_MANIFEST_PATH",
+        "CARGO_PKG_NAME",
+        "CARGO_PKG_VERSION",
+        "CARGO_PKG_VERSION_PRE",
+        "CARGO_PKG_AUTHORS",
+        "CARGO_PKG_README",
+    ];
+    const SETTINGS: &[(&str, &str)] = &[
+        ("CARGO_TARGET_DIR", "private-target"),
+        ("CARGO_BUILD_TARGET", "fixture-target"),
+        ("CARGO_BUILD_JOBS", "2"),
+        ("CARGO_MAKEFLAGS", "-j2"),
+        ("CARGO_ENCODED_RUSTFLAGS", "-Copt-level=1"),
+        ("RUSTC_WRAPPER", "private-wrapper"),
+        ("CARGO_PROFILE_RELEASE_LTO", "thin"),
+        ("CARGO_PKG_USER_SETTING", "custom"),
+    ];
+    let role = env::var(ROLE).ok();
+    if role.as_deref() == Some("runtime") {
+        for &key in PACKAGE {
+            assert!(env::var_os(key).is_none(), "inherited {key}");
+        }
+        for &(key, value) in SETTINGS {
+            assert_eq!(env::var_os(key), Some(value.into()), "lost {key}");
+        }
+        return;
+    }
+
+    let mut command = Command::new(env::current_exe().unwrap());
+    let args = vec![OsString::from("--exact"), OsString::from(CASE)];
+    let output = if role.as_deref() == Some("invoker") {
+        for &key in PACKAGE {
+            assert_eq!(env::var_os(key), Some("xtask-fixture".into()));
+        }
+        command.env(ROLE, "runtime");
+        spawn_native_build(&mut command, &env::current_dir().unwrap(), args)
+            .unwrap()
+            .wait_with_output()
+            .unwrap()
+    } else {
+        // Seed the invoker process. The actual build child must remove inherited metadata
+        // without changing the process-wide environment of this parallel test harness.
+        command
+            .args(args)
+            .env(ROLE, "invoker")
+            .envs(PACKAGE.iter().map(|&key| (key, "xtask-fixture")))
+            .envs(SETTINGS.iter().copied())
+            .output()
+            .unwrap()
+    };
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && report.contains("1 passed"),
+        "{report}"
+    );
+}
+
+#[test]
 fn locked_build_selects_native_client_worker_and_daemon_without_gui_or_feature_changes() {
     for profile in ["debug", "release"] {
         let args = build_args(profile);

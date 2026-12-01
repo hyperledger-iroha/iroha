@@ -905,6 +905,7 @@ impl StreamTokenGatewayAdmissionProviderV1 for ForbiddenInjectedProvider {
         &self,
         _: u32,
         _: Instant,
+        _: &dyn Fn() -> Option<[u8; 32]>,
     ) -> Result<StreamTokenGatewayReconciliationReadV1, Error> {
         panic!("startup must not inspect injected background work")
     }
@@ -1343,7 +1344,7 @@ fn native_background_idle_does_not_sign_and_revocation_is_not_idle() {
     let owners = Arc::strong_count(fixture.chain.state());
     for _ in 0..2 {
         assert!(matches!(
-            runtime.pending_for_background(4, Instant::now() + Duration::from_secs(60)),
+            runtime.pending_for_background(4, Instant::now() + Duration::from_secs(60), &|| None),
             Ok(StreamTokenGatewayReconciliationReadV1::Idle)
         ));
     }
@@ -1353,10 +1354,14 @@ fn native_background_idle_does_not_sign_and_revocation_is_not_idle() {
     assert_eq!(Arc::strong_count(fixture.chain.state()), owners);
     assert!(
         runtime
-            .pending_for_background(0, Instant::now() + Duration::from_secs(60))
+            .pending_for_background(0, Instant::now() + Duration::from_secs(60), &|| None)
             .is_err()
     );
-    assert!(runtime.pending_for_background(4, Instant::now()).is_err());
+    assert!(
+        runtime
+            .pending_for_background(4, Instant::now(), &|| None)
+            .is_err()
+    );
 
     let revoke = Revoke::account_permission(
         Permission::from(CanCheckSorafsStreamTokenGateway {
@@ -1371,12 +1376,82 @@ fn native_background_idle_does_not_sign_and_revocation_is_not_idle() {
     assert_eq!(fixture.chain.commit_at(now, vec![signed]), [true]);
     assert!(
         runtime
-            .pending_for_background(4, Instant::now() + Duration::from_secs(60))
+            .pending_for_background(4, Instant::now() + Duration::from_secs(60), &|| None)
             .is_err(),
         "a genuinely revoked observer must fail fresh preparation despite an empty outbox"
     );
     assert_eq!(runtime.transactions.sign_calls.load(Ordering::Relaxed), 0);
     assert_eq!(queue.queued_len(), 0);
+}
+
+#[test]
+fn native_background_skips_only_the_exact_live_foreground_pending_commitment() {
+    use iroha_data_model::sorafs::stream_token_gateway::native::stream_token_gateway_pending_readback_digest_v1;
+
+    let fixture = Fixture::new();
+    let (_dir, config) = credentials();
+    let queue = queue();
+    let runtime = fixture.runtime(&config, queue.clone());
+    let driver = NativeDriver::start(fixture, queue);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let original = request();
+    let record = runtime.admit(&original, deadline).unwrap().record;
+    let sequence = record.outcome.binding.gateway_sequence;
+    let singleton = Readback {
+        acknowledged_through_sequence: sequence.checked_sub(1).unwrap(),
+        high_water_sequence: sequence,
+        records: vec![record],
+    };
+    let digest =
+        stream_token_gateway_pending_readback_digest_v1(runtime.qualification, 1, &singleton)
+            .unwrap();
+    let signs = || runtime.transactions.sign_calls.load(Ordering::Relaxed);
+    let before = signs();
+    assert!(matches!(
+        runtime.pending_for_background(1, deadline, &|| Some(digest)),
+        Ok(StreamTokenGatewayReconciliationReadV1::ForegroundInProgress)
+    ));
+    assert_eq!(signs(), before);
+    assert!(
+        runtime
+            .pending_for_background(1, Instant::now(), &|| panic!("expired preparation"))
+            .is_err()
+    );
+    assert_eq!(signs(), before);
+
+    assert_eq!(runtime.pending(1, deadline).unwrap(), singleton);
+    assert_eq!(signs(), before + 1, "ordinary reconciliation still signs");
+    let checked = runtime
+        .pending_for_background(2, deadline, &|| Some(digest))
+        .unwrap();
+    assert!(
+        matches!(checked, StreamTokenGatewayReconciliationReadV1::Checked(page) if page == singleton)
+    );
+    assert_eq!(signs(), before + 2, "a different page bound still signs");
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 256);
+    let checked = norito::core::with_decode_limits_scope(limits, || {
+        runtime.pending_for_background(1, deadline, &|| panic!("metered readers must sign"))
+    })
+    .unwrap();
+    assert!(
+        matches!(checked, StreamTokenGatewayReconciliationReadV1::Checked(page) if page == singleton)
+    );
+    assert_eq!(signs(), before + 3);
+
+    let mut second = request();
+    second.serving_attempt_id[0] ^= 1;
+    let later = runtime.admit(&second, deadline).unwrap().record;
+    let before = signs();
+    let checked = runtime
+        .pending_for_background(1, deadline, &|| Some(digest))
+        .unwrap();
+    assert!(
+        matches!(checked, StreamTokenGatewayReconciliationReadV1::Checked(page)
+        if page.records == singleton.records && page.high_water_sequence == later.outcome.binding.gateway_sequence
+            && page.high_water_sequence > sequence)
+    );
+    assert_eq!(signs(), before + 1, "a hidden second row must be recovered");
+    driver.finish();
 }
 
 #[test]
@@ -1386,7 +1461,7 @@ fn native_background_recovers_external_pending_and_keeps_startup_checks_signed()
     let queue = queue();
     let runtime = Arc::new(fixture.runtime(&config, queue.clone()));
     assert!(matches!(
-        runtime.pending_for_background(4, Instant::now() + Duration::from_secs(60)),
+        runtime.pending_for_background(4, Instant::now() + Duration::from_secs(60), &|| None),
         Ok(StreamTokenGatewayReconciliationReadV1::Idle)
     ));
     assert_eq!(runtime.transactions.sign_calls.load(Ordering::Relaxed), 0);

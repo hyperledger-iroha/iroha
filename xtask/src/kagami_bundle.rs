@@ -17,7 +17,7 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 use walkdir::WalkDir;
@@ -61,6 +61,41 @@ fn build_args(profile: &str) -> Vec<OsString> {
     args
 }
 
+/// Spawn a nested runtime build with Cargo's original target, compiler and jobserver settings.
+pub(crate) fn spawn_native_build(
+    command: &mut Command,
+    source_root: &Path,
+    args: Vec<OsString>,
+) -> io::Result<Child> {
+    // `cargo run` exports the invoking package's manifest and metadata to xtask. If
+    // inherited by Cargo itself, these can invalidate build-script environment fingerprints.
+    for key in [
+        "CARGO_MANIFEST_DIR",
+        "CARGO_MANIFEST_PATH",
+        "CARGO_PKG_AUTHORS",
+        "CARGO_PKG_DESCRIPTION",
+        "CARGO_PKG_HOMEPAGE",
+        "CARGO_PKG_LICENSE",
+        "CARGO_PKG_LICENSE_FILE",
+        "CARGO_PKG_NAME",
+        "CARGO_PKG_README",
+        "CARGO_PKG_REPOSITORY",
+        "CARGO_PKG_RUST_VERSION",
+        "CARGO_PKG_VERSION",
+        "CARGO_PKG_VERSION_MAJOR",
+        "CARGO_PKG_VERSION_MINOR",
+        "CARGO_PKG_VERSION_PATCH",
+        "CARGO_PKG_VERSION_PRE",
+    ] {
+        command.env_remove(key);
+    }
+    command
+        .args(args)
+        .current_dir(source_root)
+        .stdout(Stdio::piped())
+        .spawn()
+}
+
 /// Build the client, worker and daemon from this checkout in one locked native invocation, then publish once.
 /// The inventory establishes local integrity, not authenticated release provenance.
 pub(crate) fn bundle(
@@ -94,11 +129,8 @@ fn bundle_at(
     }
     let profiles = network_profiles::select(source_root, profile, profiles)?;
     // Reuse Cargo's active target and native jobserver; the daemon keeps its standard features.
-    let mut child = Command::new("cargo")
-        .args(build_args(profile))
-        .current_dir(source_root)
-        .stdout(Stdio::piped())
-        .spawn()?;
+    let mut child =
+        spawn_native_build(&mut Command::new("cargo"), source_root, build_args(profile))?;
     let stream = child
         .stdout
         .take()

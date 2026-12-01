@@ -747,8 +747,10 @@ fn expired_missing_or_request_only_prefix_requires_a_live_epoch_and_preserves_it
     let _resources = crate::managed::native_test_guard();
     for request_only in [false, true] {
         let mut fixture = Fixture::build(true);
+        // Allow the real request to be persisted before exercising natural expiry.
+        let signing_window = Duration::from_secs(15);
         fixture.terms = Terms::new(
-            now_ms().unwrap() + 500,
+            now_ms().unwrap() + u64::try_from(signing_window.as_millis()).unwrap(),
             &fixture.terms.options(fixture.deadline),
         )
         .unwrap();
@@ -765,7 +767,7 @@ fn expired_missing_or_request_only_prefix_requires_a_live_epoch_and_preserves_it
         .unwrap();
         let request_bytes = request_only
             .then(|| std::fs::read(first.wallet_path().join("preparation.json")).unwrap());
-        let bound = Instant::now() + Duration::from_secs(3);
+        let bound = Instant::now() + signing_window + Duration::from_secs(2);
         while now_ms().unwrap() < first.terms().signing_deadline_unix_ms {
             assert!(Instant::now() < bound);
             std::thread::sleep(Duration::from_millis(10));

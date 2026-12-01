@@ -174,6 +174,20 @@ impl NativeFixture {
                 .expect("renewal fixture retains original HTTP sockets"),
         )
     }
+    pub(in crate::managed) fn proof_peers(
+        &self,
+        prepared: &PreparedLocalnet,
+        responses: super::ProofResponses,
+    ) -> super::UnavailablePeers {
+        super::UnavailablePeers::with_owned_responses(
+            prepared,
+            self.http_listeners
+                .as_ref()
+                .expect("original native proof HTTP sockets"),
+            responses,
+        )
+    }
+
     // End canonical configuration/state preparation before genesis executes. The returned
     // owner retains every chain input and the original directory custody across that execution.
     #[inline(never)]

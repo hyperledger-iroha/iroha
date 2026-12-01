@@ -77,6 +77,7 @@ def test_missing_wrong_and_incomplete_entries_are_reported():
         entry("d", kinds=("characterization", "effects")),
         entry("e", axioms=("sorryAx",)),
     ]
+    entries[2]["facts"][0]["circular"] = True
     registered = {name: name for name in "abcdef"}
     text = "\n".join(isi_catalog.coverage_problems(entries, registered, {"b": ["X", "Y"]}))
     assert "a: no effect class" in text
@@ -86,6 +87,7 @@ def test_missing_wrong_and_incomplete_entries_are_reported():
     assert "d: no authority theorem" in text
     assert "d: no success witness" in text
     assert "e: M.characterization uses sorryAx" in text
+    assert "b/X: M.characterization is stated in terms of its own model" in text
     assert "f: not in the catalog" in text
 
 

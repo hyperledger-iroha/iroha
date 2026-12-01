@@ -200,6 +200,10 @@ class AccountAddressTest {
 
         val address = AccountAddress.fromAccount(key, "ml-dsa")
         assertEquals(0x02, address.singleKeyPayload()?.curveId)
+        val crossSuite = assertFailsWith<AccountAddressException> {
+            AccountAddress.fromAccount(key, "ml-dsa-87")
+        }
+        assertEquals(AccountAddressErrorCode.INVALID_PUBLIC_KEY, crossSuite.code)
 
         for (algorithm in listOf(
             "mldsa", "ml_dsa", "mldsa65", "MLDSA65", "ml-dsa-65", "ML-DSA-65",
@@ -209,7 +213,6 @@ class AccountAddressTest {
             "ml_dsa_44",
             "ml_dsa-44",
             "mldsa87",
-            "ml-dsa-87",
             "ml_dsa_87",
             "ml_dsa-87",
             "ml-dsa-\uFF16\uFF15",

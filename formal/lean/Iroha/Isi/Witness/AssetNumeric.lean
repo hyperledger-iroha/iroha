@@ -6,17 +6,17 @@ import Iroha.Isi.Witness.AssetNumBase
 namespace Iroha.Isi.Witness.Asset
 open Iroha Iroha.Isi.Asset Iroha.Isi.Asset.Numeric
 
-def units5 : Nat := 5 * 10 ^ 28
+def numericUnits5 : Nat := 5 * 10 ^ 28
 def aliceKey : AssetKey := ⟨alice, def1, .global⟩
 def bobKey : AssetKey := ⟨bob, def1, .global⟩
 
-theorem transfer_succeeds : (Transfer.exec alice aliceKey bob units5).succeeds numWorld = true := by
+theorem transfer_succeeds : (Transfer.exec alice aliceKey bob numericUnits5).succeeds numWorld = true := by
   decide +kernel
 
-theorem mint_succeeds : (Mint.exec alice bobKey units5).succeeds numWorld = true := by
+theorem mint_succeeds : (Mint.exec alice bobKey numericUnits5).succeeds numWorld = true := by
   decide +kernel
 
-theorem burn_succeeds : (Burn.exec alice aliceKey units5).succeeds numWorld = true := by
+theorem burn_succeeds : (Burn.exec alice aliceKey numericUnits5).succeeds numWorld = true := by
   decide +kernel
 
 witness "iroha.transfer" / "Asset" := transfer_succeeds

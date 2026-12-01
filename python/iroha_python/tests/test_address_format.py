@@ -663,6 +663,17 @@ def test_mldsa_account_address_uses_extended_protocol_key_encoding() -> None:
         assert AccountAddress.from_i105(literal, 0).canonical_bytes() == canonical
 
 
+def test_mldsa87_account_address_roundtrip_and_suite_separation() -> None:
+    key = bytes([0xA5]) * 2_592
+    address = AccountAddress.from_account(public_key=key, algorithm="ml-dsa-87")
+    canonical = address.canonical_bytes()
+    assert canonical == bytes.fromhex("0202100A20") + key
+    assert AccountAddress.from_i105(address.to_i105(0), 0).canonical_bytes() == canonical
+    for bad_key in (bytes(2_592), key[:1_952]):
+        with pytest.raises(AccountAddressError, match="2592-byte ML-DSA-87"):
+            AccountAddress.from_account(public_key=bad_key, algorithm="ml-dsa-87")
+
+
 def test_account_address_rejects_reserved_headers_and_class_mismatches() -> None:
     compact_single = AccountAddress.from_account(
         public_key=bytes.fromhex(

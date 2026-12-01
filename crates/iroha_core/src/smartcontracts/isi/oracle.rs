@@ -111,8 +111,8 @@ fn verify_typed_signature_for_signer<T: norito::codec::Encode>(
         Ok(Algorithm::Ed25519) => {
             ed25519_parse_signature(signature.payload())?;
         }
-        Ok(Algorithm::MlDsa) => {
-            iroha_crypto::mldsa65_parse_signature(signature.payload())?;
+        Ok(suite @ (Algorithm::MlDsa | Algorithm::MlDsa87)) => {
+            iroha_crypto::mldsa_parse_signature(suite, signature.payload())?;
         }
         _ => {}
     }

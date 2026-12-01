@@ -244,7 +244,8 @@ impl GeneratedProvider {
         let account_read = RegisteredAccountReadV1 {
             https_host: host(provider),
             https_port: port.local_addr()?.port(),
-            ttl_secs: 60,
+            // Paid issuance and the first gateway read share the same signed lifetime.
+            ttl_secs: iroha_config::parameters::defaults::sorafs::storage::tokens::DEFAULT_TTL_SECS,
             max_streams: 1,
             rate_limit_bytes: 16 * 1024 * 1024,
             requests_per_minute: 60,

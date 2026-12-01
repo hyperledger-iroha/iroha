@@ -55,4 +55,18 @@ theorem register_account_succeeds :
     (AccountCreation.exec alice carolPayload).succeeds creationWorld = true := by
   decide +kernel
 
+def accountRegistered (v : World AccountCreation.State) : Bool :=
+  let b := v.fam.dir.bindings
+  v.ledger.account carol && (v.fam.details carol).isSome && v.fam.opaqueUaid 55 == some 1000 &&
+    b.owner carolLabel == some carol && b.primaryLabel carol == some carolLabel &&
+    b.byOwner carol == [carolLabel] && (b.history carolLabel).any (·.active == carol) &&
+    b.uaidSpaces 1000 == [(dsp, [carol])] && v.fam.dir.uaidAccounts 1000 == some carol &&
+    (v.fam.dir.policies.lookup dsp).any (fun e => e.root == 500 && e.lane == 4)
+
+theorem register_account_effect :
+    (match (AccountCreation.exec alice carolPayload).run creationWorld with
+      | .ok ((), v) => accountRegistered v | .error _ => false) = true := by decide +kernel
+
+witness "iroha.register" / "Account" := register_account_succeeds
+
 end Iroha.Isi.Witness.Registry

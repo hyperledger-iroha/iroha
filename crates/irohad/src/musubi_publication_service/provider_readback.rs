@@ -120,7 +120,7 @@ impl<S: AuthenticatedReadbackSourceV1> ReadbackCoreV1<S> {
         let plan = self
             .source
             .storage_plan(manifest, request.provider, &request.commitment)
-            .map_err(backend_error)?;
+            .map_err(|error| backend_error("plan", error))?;
         self.readback_with_plan(request, &plan)
     }
     fn readback_with_plan(
@@ -227,7 +227,7 @@ impl MusubiProviderReadbackBackendV1 for MusubiPublicationAuthenticatedProviderR
             .core
             .source
             .resolve_provider_gateway_origin(request.provider)
-            .map_err(backend_error)?;
+            .map_err(|error| backend_error("provider_origin", error))?;
         Self::verify_advert(&self.adverts, request.provider, &origin)
     }
     fn readback_provider(
@@ -245,7 +245,7 @@ impl MusubiProviderReadbackBackendV1 for MusubiPublicationAuthenticatedProviderR
                 request.provider,
                 &request.commitment,
                 |origin| Self::verify_advert(&self.adverts, request.provider, origin),
-                backend_error,
+                |error| backend_error("plan", error),
             )?;
             self.core.readback_with_plan(request, &plan)?
         };
@@ -332,21 +332,28 @@ fn read_complete_car<S: AuthenticatedReadbackSourceV1>(
             plan,
             request.operation_id,
         )
-        .map_err(backend_error)?;
+        .map_err(|error| backend_error("open_car", error))?;
     if reader.read_exact(&mut car).is_err() {
         drop(reader);
         // A closed stream without a classified transport result may be a network interruption.
         // It cannot become a permanent provider-content verdict from partial bytes alone.
         return Err(source.take_stream_failure().map_or_else(
-            || MusubiPublicationServiceBackendErrorV1::Retryable,
-            backend_error,
+            || {
+                iroha_logger::warn!(
+                    stage = "read_car",
+                    reason = "stream_incomplete",
+                    "Musubi authenticated provider readback failed"
+                );
+                MusubiPublicationServiceBackendErrorV1::Retryable
+            },
+            |error| backend_error("read_car", error),
         ));
     }
     let mut tail = [0u8; 1];
     let extra = reader.read(&mut tail);
     drop(reader);
     if let Some(error) = source.take_stream_failure() {
-        return Err(backend_error(error));
+        return Err(backend_error("read_car", error));
     }
     match extra {
         Ok(0) => Ok(car),
@@ -382,10 +389,19 @@ fn verify_complete_readback(
     Ok(response)
 }
 
-fn backend_error(error: MusubiArchiveRuntimeErrorV1) -> MusubiPublicationServiceBackendErrorV1 {
+fn backend_error(
+    stage: &'static str,
+    error: MusubiArchiveRuntimeErrorV1,
+) -> MusubiPublicationServiceBackendErrorV1 {
     if error.is_account_token_pending() {
         return MusubiPublicationServiceBackendErrorV1::ReadbackPending;
     }
+    iroha_logger::warn!(
+        stage,
+        reason = error.code(),
+        request_timed_out = error.request_timed_out(),
+        "Musubi authenticated provider readback failed"
+    );
     match error.class() {
         MusubiArchiveRuntimeFailureClassV1::Retryable
         | MusubiArchiveRuntimeFailureClassV1::Unavailable => {

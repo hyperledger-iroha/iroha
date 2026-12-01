@@ -276,7 +276,6 @@
     "\"direct builtin {} has no syscall in the canonical registry\"",
     "\"durable map value should decode\"",
     "\"durable state value is not encodable\"",
-    "\"entry env must contain variable\"",
     "\"entrypoint `{entrypoint_name}` has an invalid return schema\"",
     "\"entrypoint `{entrypoint_name}` returns {words} flattened words, exceeding the ABI v1 public table limit of {}\"",
     "\"entrypoint exceeds the ABI v1 limit of {} source parameters and {} flattened words\"",
@@ -489,6 +488,7 @@
     "lower_bytes_equality_uses_pointer_eq",
     "lower_get_unwrap_or_on_state_map_reads_without_writing",
     "lower_get_or_insert_writes_the_default_only_on_absence",
+    "a_labelled_default_is_as_lazy_as_a_positional_one",
     "transfer_without_dataspace_passes_a_null_scope_word",
     "signature_scheme_values_pass_their_host_scheme_code",
     "scalar_state_map_get_reuses_presence_blob",
@@ -597,6 +597,7 @@
     "lower_bytes_equality_uses_pointer_eq",
     "lower_get_unwrap_or_on_state_map_reads_without_writing",
     "lower_get_or_insert_writes_the_default_only_on_absence",
+    "a_labelled_default_is_as_lazy_as_a_positional_one",
     "transfer_without_dataspace_passes_a_null_scope_word",
     "signature_scheme_values_pass_their_host_scheme_code",
     "scalar_state_map_get_reuses_presence_blob",
@@ -1046,7 +1047,7 @@
     },
     {
       "name": "lower_map_fallback",
-      "sha256": "2119749bdda50d7f29358f67b1dd7bc20edd507985151fb175f42addc63cb969",
+      "sha256": "7abe88ca1b5b273e9f30c1bce93a4ad38678c0ec981a54ccc17c95074d324a06",
       "calls": 1
     },
     {
@@ -1562,12 +1563,12 @@
       "emit_copy(ctx,slot,temp)"
     ],
     [
-      "copy_env_to_loop_phi",
+      "copy_env_to_phi",
       "emit_copy",
       "emit_copy(ctx,captured,*src)"
     ],
     [
-      "copy_env_to_loop_phi",
+      "copy_env_to_phi",
       "emit_copy",
       "emit_copy(ctx,dest,src)"
     ],
@@ -1950,7 +1951,7 @@
   "map_fallback_routes": [],
   "take2_routing_sha256": "b1650954f4a7561a74585cf95f8896cbf504b7a828e957ddb4caaf2cc2d06c11",
   "source": {
-    "bytes": 428012,
-    "sha256": "d0f5aefb5f3387c1a004e1a1e6855a58cf0bdd3811efbd627d27be0b11d7b696"
+    "bytes": 436343,
+    "sha256": "8f718d361fcdbb55321a211e39ba89a23432c92785da9b9439acb54caff0de4c"
   }
 }

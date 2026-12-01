@@ -6038,9 +6038,8 @@ where
 #[iroha_futures::telemetry_future]
 pub(crate) async fn handle_v1_bridge_finality_attestation(
     state: Arc<CoreState>,
-    (status, identity, build_fingerprint): (
-        iroha_data_model::sumeragi::SumeragiStatus,
-        iroha_core::sumeragi::node::NodeIdentity,
+    (driver, build_fingerprint): (
+        Option<iroha_core::sumeragi::node::NodeHandle>,
         iroha_crypto::Hash,
     ),
     height: Option<u64>,
@@ -6048,15 +6047,43 @@ pub(crate) async fn handle_v1_bridge_finality_attestation(
     signer: KeyPair,
     format: crate::utils::ResponseFormat,
     admission: crate::QueryAdmissionPermit,
-) -> Result<(
-    Response,
-    Option<iroha_core::sumeragi::finality::AttestationRelease>,
-)> {
+) -> Result<crate::bridge_attestation::Observation> {
+    use crate::bridge_attestation::Observation;
+    use iroha_core::sumeragi::node::NodeHandle;
+
     run_admitted_blocking(
         admission,
         "bridge finality attestation worker failed",
         move || {
+            // A queued proof can outlive its original tip or its consensus driver.
+            // Acquire the immutable view before sampling status: publication can
+            // also delay view acquisition after the worker starts.
             let view = state.view();
+            let restart_required = driver.as_ref().is_some_and(NodeHandle::restart_required);
+            let status = driver.as_ref().and_then(NodeHandle::status_dto);
+            if let Some(reason) =
+                crate::bridge_attestation::startup_failure(restart_required, status.as_ref())
+            {
+                let failure_height = height.unwrap_or_else(|| {
+                    status
+                        .as_ref()
+                        .map_or(1, |status| status.committed_height.max(1))
+                });
+                return Ok(Observation::StartupFailure(
+                    crate::bridge_attestation::failure_response(
+                        reason,
+                        challenge,
+                        failure_height,
+                        None,
+                        format,
+                    ),
+                ));
+            }
+            let status = status.expect("startup classification requires an initialized status");
+            let identity = driver
+                .as_ref()
+                .expect("initialized current driver")
+                .identity();
             let height =
                 height.unwrap_or_else(|| u64::try_from(view.height()).unwrap_or(u64::MAX).max(1));
             let status_height = status.committed_height;
@@ -6066,7 +6093,7 @@ pub(crate) async fn handle_v1_bridge_finality_attestation(
                 match iroha_core::sumeragi::finality::build_attestation_with_release(
                     &view,
                     status,
-                    &identity,
+                    identity,
                     build_fingerprint,
                     height,
                     challenge,
@@ -6074,7 +6101,7 @@ pub(crate) async fn handle_v1_bridge_finality_attestation(
                 ) {
                     Ok(signed) => signed,
                     Err(err) => {
-                        return Ok((
+                        return Ok(Observation::Prepared(
                             bridge_finality_attestation_error_response(
                                 err,
                                 height,
@@ -6088,13 +6115,13 @@ pub(crate) async fn handle_v1_bridge_finality_attestation(
                         ));
                     }
                 };
-            if matches!(format, crate::utils::ResponseFormat::Norito) {
-                return Ok((
-                    crate::NoritoBody(attestation).into_response(),
-                    Some(release),
-                ));
-            }
-            Ok((pretty_json_response(&attestation)?, Some(release)))
+            let response = match format {
+                crate::utils::ResponseFormat::Norito => {
+                    crate::NoritoBody(attestation).into_response()
+                }
+                crate::utils::ResponseFormat::Json => pretty_json_response(&attestation)?,
+            };
+            Ok(Observation::Prepared(response, Some(release)))
         },
     )
     .await

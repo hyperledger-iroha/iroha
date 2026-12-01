@@ -122,8 +122,8 @@ def dropAccountLabels (d : Domain) (s : State) (a : AccountId) : Except Err Stat
       | none => pure s
       | some j => do
         if (← resolved s j) == some d then
-          return {s with accounts := put s.accounts a (some {row with label := none})}
-        return s
+          pure {s with accounts := put s.accounts a (some {row with label := none})}
+        else pure s
   labels.foldlM eraseLabel initial
 
 def finish (d : Domain) (savedSubjects : List AccountId) (s : State) : Except Err State := do

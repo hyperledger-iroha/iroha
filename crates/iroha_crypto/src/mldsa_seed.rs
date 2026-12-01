@@ -1,38 +1,47 @@
-//! Safe ML-DSA-65 key derivation adapters.
+//! FIPS 204 key derivation adapters.
 //!
 //! All key generation and secret-key validation goes through `soranet_pq`.
 //! This module deliberately does not bind `PQClean`'s private polynomial ABI:
 //! only canonical FIPS 204 byte encodings cross the crate boundary.
-/// ML-DSA-65 key derivation and public-key recovery.
-pub mod mldsa65 {
-    use crate::{Algorithm, Error, PrivateKey, PublicKey};
+/// ML-DSA key derivation and public-key recovery.
+pub(crate) mod derivation {
+    use crate::{Error, MlDsaParameters, PrivateKey, PublicKey};
     use hkdf::Hkdf;
     #[cfg(feature = "rand")]
     use rand::rngs::SysRng;
     #[cfg(feature = "rand")]
     use rand_core::TryCryptoRng;
     use sha2::Sha512;
+    #[cfg(test)]
+    use soranet_pq::MlDsaSuite;
     use soranet_pq::{
-        MlDsaKeyPair, MlDsaSuite, generate_mldsa_keypair_from_fips_seed,
-        mldsa_public_key_from_secret_key,
+        MlDsaKeyPair, generate_mldsa_keypair_from_fips_seed, mldsa_public_key_from_secret_key,
     };
     use zeroize::Zeroizing;
     const FIPS_SEED_BYTES: usize = 32;
     const HKDF_SALT: &[u8] = b"iroha:ml-dsa:keygen:v1";
     const HKDF_INFO: &[u8] = b"iroha:ml-dsa:fips204:keypair";
-    /// Derive a canonical ML-DSA-65 keypair from non-empty, arbitrary-length secret seed material.
-    pub fn keypair_from_seed(seed: &[u8]) -> Result<(PublicKey, PrivateKey), Error> {
+    /// Derive a canonical ML-DSA keypair from non-empty, arbitrary-length secret seed material.
+    pub(crate) fn keypair_from_seed(
+        parameters: MlDsaParameters,
+        seed: &[u8],
+    ) -> Result<(PublicKey, PrivateKey), Error> {
         validate_seed_material_not_all_zero(seed)?;
-        let seed_material = derive_seed_material(seed)?;
-        keypair_from_fips_seed(&seed_material)
+        let seed_material = derive_seed_material(parameters, seed)?;
+        keypair_from_fips_seed(parameters, &seed_material)
     }
-    /// Generate a canonical ML-DSA-65 keypair using the operating-system RNG.
+    /// Generate a canonical ML-DSA keypair using the operating-system RNG.
     #[cfg(feature = "rand")]
-    pub fn random_keypair() -> Result<(PublicKey, PrivateKey), Error> {
-        random_keypair_from_rng(&mut SysRng)
+    pub(crate) fn random_keypair(
+        parameters: MlDsaParameters,
+    ) -> Result<(PublicKey, PrivateKey), Error> {
+        random_keypair_from_rng(parameters, &mut SysRng)
     }
     #[cfg(feature = "rand")]
-    fn random_keypair_from_rng<R>(rng: &mut R) -> Result<(PublicKey, PrivateKey), Error>
+    fn random_keypair_from_rng<R>(
+        parameters: MlDsaParameters,
+        rng: &mut R,
+    ) -> Result<(PublicKey, PrivateKey), Error>
     where
         R: TryCryptoRng,
     {
@@ -40,19 +49,29 @@ pub mod mldsa65 {
         rng.try_fill_bytes(seed_material.as_mut())
             .map_err(|err| Error::KeyGen(format!("ML-DSA OS RNG failed: {err}")))?;
         validate_seed_material_not_all_zero(seed_material.as_slice())?;
-        keypair_from_fips_seed(&seed_material)
+        keypair_from_fips_seed(parameters, &seed_material)
     }
-    /// Reconstruct and validate the public key committed by a canonical ML-DSA-65 secret key.
-    pub fn public_key_from_secret(secret_key: &[u8]) -> Result<PublicKey, Error> {
-        let public_key = mldsa_public_key_from_secret_key(MlDsaSuite::MlDsa65, secret_key)
+    /// Reconstruct and validate the public key committed by a canonical ML-DSA secret key.
+    pub(crate) fn public_key_from_secret(
+        parameters: MlDsaParameters,
+        secret_key: &[u8],
+    ) -> Result<PublicKey, Error> {
+        let public_key = mldsa_public_key_from_secret_key(parameters.backend(), secret_key)
             .map_err(|err| Error::KeyGen(err.to_string()))?;
-        PublicKey::from_bytes(Algorithm::MlDsa, &public_key)
+        PublicKey::from_bytes(parameters.algorithm(), &public_key)
             .map_err(|err| Error::KeyGen(err.to_string()))
     }
-    fn derive_seed_material(seed: &[u8]) -> Result<Zeroizing<[u8; FIPS_SEED_BYTES]>, Error> {
+    fn derive_seed_material(
+        parameters: MlDsaParameters,
+        seed: &[u8],
+    ) -> Result<Zeroizing<[u8; FIPS_SEED_BYTES]>, Error> {
         let kdf = Hkdf::<Sha512>::new(Some(HKDF_SALT), seed);
         let mut out = Zeroizing::new([0u8; FIPS_SEED_BYTES]);
-        kdf.expand(HKDF_INFO, out.as_mut())
+        let info: &[u8] = match parameters {
+            MlDsaParameters::Dsa65 => HKDF_INFO,
+            MlDsaParameters::Dsa87 => b"iroha:ml-dsa-87:fips204:keypair",
+        };
+        kdf.expand(info, out.as_mut())
             .map_err(|_| Error::KeyGen(String::from("ML-DSA HKDF seed expansion failed")))?;
         Ok(out)
     }
@@ -70,16 +89,20 @@ pub mod mldsa65 {
         Ok(())
     }
     fn keypair_from_fips_seed(
+        parameters: MlDsaParameters,
         seed_material: &[u8; FIPS_SEED_BYTES],
     ) -> Result<(PublicKey, PrivateKey), Error> {
-        let keypair = generate_mldsa_keypair_from_fips_seed(MlDsaSuite::MlDsa65, seed_material)
+        let keypair = generate_mldsa_keypair_from_fips_seed(parameters.backend(), seed_material)
             .map_err(|err| Error::KeyGen(err.to_string()))?;
-        convert_keypair(&keypair)
+        convert_keypair(parameters, &keypair)
     }
-    fn convert_keypair(keypair: &MlDsaKeyPair) -> Result<(PublicKey, PrivateKey), Error> {
-        let public_key = PublicKey::from_bytes(Algorithm::MlDsa, keypair.public_key())
+    fn convert_keypair(
+        parameters: MlDsaParameters,
+        keypair: &MlDsaKeyPair,
+    ) -> Result<(PublicKey, PrivateKey), Error> {
+        let public_key = PublicKey::from_bytes(parameters.algorithm(), keypair.public_key())
             .map_err(|err| Error::KeyGen(err.to_string()))?;
-        let private_key = PrivateKey::from_bytes(Algorithm::MlDsa, keypair.secret_key())
+        let private_key = PrivateKey::from_bytes(parameters.algorithm(), keypair.secret_key())
             .map_err(|err| Error::KeyGen(err.to_string()))?;
         Ok((public_key, private_key))
     }
@@ -219,8 +242,32 @@ pub mod mldsa65 {
             context: &[u8],
             message: &[u8],
             signature: &[u8],
-        ) -> Result<(), soranet_pq::MlDsaError> {
-            soranet_pq::verify_mldsa(suite, public_key, context, message, signature)
+        ) -> Result<(), ml_dsa::Error> {
+            fn verify<P: ml_dsa::MlDsaParams>(
+                public_key: &[u8],
+                context: &[u8],
+                message: &[u8],
+                signature: &[u8],
+            ) -> Result<(), ml_dsa::Error> {
+                let encoded = ml_dsa::EncodedVerifyingKey::<P>::try_from(public_key)
+                    .map_err(|_| ml_dsa::Error::new())?;
+                let signature = ml_dsa::Signature::<P>::try_from(signature)?;
+                ml_dsa::VerifyingKey::<P>::decode(&encoded)
+                    .verify_with_context(message, context, &signature)
+                    .then_some(())
+                    .ok_or_else(ml_dsa::Error::new)
+            }
+            match suite {
+                MlDsaSuite::MlDsa44 => {
+                    verify::<ml_dsa::MlDsa44>(public_key, context, message, signature)
+                }
+                MlDsaSuite::MlDsa65 => {
+                    verify::<ml_dsa::MlDsa65>(public_key, context, message, signature)
+                }
+                MlDsaSuite::MlDsa87 => {
+                    verify::<ml_dsa::MlDsa87>(public_key, context, message, signature)
+                }
+            }
         }
         fn rustcrypto_sign(
             suite: MlDsaSuite,
@@ -445,19 +492,22 @@ pub mod mldsa65 {
         #[test]
         fn seeded_public_key_recovers_from_secret_key() {
             let (public, private) =
-                keypair_from_seed(b"iroha:ml-dsa-seed:recover").expect("seeded keypair");
+                keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa-seed:recover")
+                    .expect("seeded keypair");
             let secret = private.to_bytes().1;
-            let recovered = public_key_from_secret(&secret).expect("recover public key");
+            let recovered = public_key_from_secret(MlDsaParameters::Dsa65, &secret)
+                .expect("recover public key");
             assert_eq!(public, recovered);
         }
         #[test]
         fn seeded_keypair_is_deterministic_and_seed_separated() {
-            let first =
-                keypair_from_seed(b"iroha:ml-dsa-seed:first").expect("first seeded keypair");
+            let first = keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa-seed:first")
+                .expect("first seeded keypair");
             let first_replay =
-                keypair_from_seed(b"iroha:ml-dsa-seed:first").expect("replayed seeded keypair");
-            let second =
-                keypair_from_seed(b"iroha:ml-dsa-seed:second").expect("second seeded keypair");
+                keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa-seed:first")
+                    .expect("replayed seeded keypair");
+            let second = keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa-seed:second")
+                .expect("second seeded keypair");
             assert_eq!(first, first_replay);
             assert_ne!(first.0, second.0);
             assert_ne!(first.1, second.1);
@@ -465,17 +515,18 @@ pub mod mldsa65 {
         #[test]
         fn seeded_adapter_matches_canonical_fips_backend() {
             let seed = b"iroha:ml-dsa-seed:canonical-backend";
-            let derived = derive_seed_material(seed).expect("derive FIPS key seed");
+            let derived =
+                derive_seed_material(MlDsaParameters::Dsa65, seed).expect("derive FIPS key seed");
             let expected = generate_mldsa_keypair_from_fips_seed(MlDsaSuite::MlDsa65, &derived)
                 .expect("canonical backend keypair");
-            let actual = keypair_from_seed(seed).expect("adapter keypair");
+            let actual = keypair_from_seed(MlDsaParameters::Dsa65, seed).expect("adapter keypair");
             assert_eq!(actual.0.to_bytes().1, expected.public_key());
             let actual_secret = actual.1.to_bytes().1;
             assert_eq!(actual_secret.as_slice(), expected.secret_key());
         }
         #[test]
         fn seeded_keypair_rejects_all_zero_seed_material() {
-            match keypair_from_seed(&[0u8; 32]) {
+            match keypair_from_seed(MlDsaParameters::Dsa65, &[0u8; 32]) {
                 Err(Error::KeyGen(message)) => assert!(message.contains("all zero")),
                 Err(err) => panic!("expected all-zero seed KeyGen error, got {err:?}"),
                 Ok(_) => panic!("all-zero ML-DSA seed material must fail"),
@@ -483,7 +534,7 @@ pub mod mldsa65 {
         }
         #[test]
         fn seeded_keypair_rejects_empty_seed_material() {
-            match keypair_from_seed(&[]) {
+            match keypair_from_seed(MlDsaParameters::Dsa65, &[]) {
                 Err(Error::KeyGen(message)) => assert!(message.contains("empty")),
                 Err(err) => panic!("expected empty seed KeyGen error, got {err:?}"),
                 Ok(_) => panic!("empty ML-DSA seed material must fail"),
@@ -491,8 +542,10 @@ pub mod mldsa65 {
         }
         #[test]
         fn seeded_keypair_accepts_short_nonzero_seed_material() {
-            let first = keypair_from_seed(&[1]).expect("non-empty seed material");
-            let second = keypair_from_seed(&[1]).expect("non-empty seed material");
+            let first =
+                keypair_from_seed(MlDsaParameters::Dsa65, &[1]).expect("non-empty seed material");
+            let second =
+                keypair_from_seed(MlDsaParameters::Dsa65, &[1]).expect("non-empty seed material");
             assert_eq!(first.0, second.0);
             assert_eq!(first.1.to_bytes(), second.1.to_bytes());
         }
@@ -500,7 +553,7 @@ pub mod mldsa65 {
         #[test]
         fn random_keypair_from_rng_reports_rng_failure() {
             let mut rng = FailingTryRng;
-            match random_keypair_from_rng(&mut rng) {
+            match random_keypair_from_rng(MlDsaParameters::Dsa65, &mut rng) {
                 Err(Error::KeyGen(message)) => assert!(message.contains("failing ML-DSA RNG")),
                 Err(err) => panic!("expected RNG KeyGen error, got {err:?}"),
                 Ok(_) => panic!("ML-DSA RNG failure must fail key generation"),
@@ -510,7 +563,7 @@ pub mod mldsa65 {
         #[test]
         fn random_keypair_from_rng_rejects_all_zero_seed_material() {
             let mut rng = FixedTryRng { byte: 0 };
-            match random_keypair_from_rng(&mut rng) {
+            match random_keypair_from_rng(MlDsaParameters::Dsa65, &mut rng) {
                 Err(Error::KeyGen(message)) => assert!(message.contains("all zero")),
                 Err(err) => panic!("expected all-zero seed KeyGen error, got {err:?}"),
                 Ok(_) => panic!("all-zero ML-DSA random seed material must fail"),
@@ -520,50 +573,55 @@ pub mod mldsa65 {
         #[test]
         fn random_keypair_from_rng_accepts_nonzero_seed_material() {
             let mut rng = FixedTryRng { byte: 0x42 };
-            let (public, private) =
-                random_keypair_from_rng(&mut rng).expect("nonzero ML-DSA random seed material");
+            let (public, private) = random_keypair_from_rng(MlDsaParameters::Dsa65, &mut rng)
+                .expect("nonzero ML-DSA random seed material");
             let secret = private.to_bytes().1;
-            let recovered = public_key_from_secret(&secret).expect("recover public key");
+            let recovered = public_key_from_secret(MlDsaParameters::Dsa65, &secret)
+                .expect("recover public key");
             assert_eq!(public, recovered);
         }
         #[test]
         fn public_key_from_secret_rejects_tampered_secret_components() {
             let (_, private) =
-                keypair_from_seed(b"iroha:ml-dsa-seed:tamper").expect("seeded keypair");
+                keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa-seed:tamper")
+                    .expect("seeded keypair");
             let mut secret_bytes = private.to_bytes().1;
             let last = secret_bytes
                 .last_mut()
                 .expect("ML-DSA secret key has at least one byte");
             *last ^= 0x01;
             let secret = secret_bytes;
-            let err = public_key_from_secret(&secret).expect_err("tampered secret is inconsistent");
+            let err = public_key_from_secret(MlDsaParameters::Dsa65, &secret)
+                .expect_err("tampered secret is inconsistent");
             assert!(matches!(err, Error::KeyGen(message) if message.contains("inconsistent")));
         }
         #[test]
         fn public_key_from_secret_rejects_all_zero_secret_material() {
             let secret_bytes = vec![0u8; MlDsaSuite::MlDsa65.secret_key_len()];
             let secret = secret_bytes;
-            let err = public_key_from_secret(&secret)
+            let err = public_key_from_secret(MlDsaParameters::Dsa65, &secret)
                 .expect_err("all-zero ML-DSA secret material must fail");
             assert!(matches!(err, Error::KeyGen(message) if message.contains("all zero")));
         }
         #[test]
         fn public_key_from_secret_rejects_tampered_public_hash() {
             let (_, private) =
-                keypair_from_seed(b"iroha:ml-dsa-seed:tamper-tr").expect("seeded keypair");
+                keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa-seed:tamper-tr")
+                    .expect("seeded keypair");
             let mut secret_bytes = private.to_bytes().1;
             let tr_offset = 2 * FIPS_SEED_BYTES;
             secret_bytes[tr_offset] ^= 0x01;
             let secret = secret_bytes;
-            let err = public_key_from_secret(&secret).expect_err("tampered tr is inconsistent");
+            let err = public_key_from_secret(MlDsaParameters::Dsa65, &secret)
+                .expect_err("tampered tr is inconsistent");
             assert!(matches!(err, Error::KeyGen(message) if message.contains("tr does not match")));
         }
         #[test]
         fn seed_material_changes_with_seed_input() {
-            let first =
-                derive_seed_material(b"iroha:ml-dsa-seed:first").expect("derive first seed");
-            let second =
-                derive_seed_material(b"iroha:ml-dsa-seed:second").expect("derive second seed");
+            let first = derive_seed_material(MlDsaParameters::Dsa65, b"iroha:ml-dsa-seed:first")
+                .expect("derive first seed");
+            let second = derive_seed_material(MlDsaParameters::Dsa65, b"iroha:ml-dsa-seed:second")
+                .expect("derive second seed");
             assert_ne!(first.as_ref(), second.as_ref());
         }
     }

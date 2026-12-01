@@ -144,13 +144,15 @@ fn populate_deep_history(fixture: &mut Fixture, complete_before: Instant) -> Com
         // End the preceding invocation only after using its exact original expiry; the next
         // invocation retains one graph throughout reserve, finish and consuming reparse.
         drop(retained.take());
+        // Advance the fixture chain before timing the native startup. A real startup
+        // observes the certified block produced by the network.
+        refresh_old_anchor(fixture);
         assert!(Instant::now() < complete_before);
         assert!(now_ms().unwrap() < original_policy.active_until_unix_ms);
         // Each separate startup has its own finite I/O budget. No retained body, epoch or
         // wallet Terms are changed, and the originally configured policy remains the cap.
         fixture.set_deadline((Instant::now() + BODY_TURN).min(complete_before));
         assert!(Fees::from_options(&fixture.options()).unwrap() == original_fees);
-        refresh_old_anchor(fixture);
         // Observe the deepest startup and successor's original errors before fixed mapping.
         // Keep the guard through finish/unwind; successful output follows all timed work.
         let body_diagnostic = (ordinal == 64)

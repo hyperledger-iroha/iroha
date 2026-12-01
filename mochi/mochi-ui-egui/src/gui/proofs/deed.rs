@@ -685,7 +685,7 @@ fn transcript(
             for checker in &volume.report().checkers {
                 let color = match checker.status {
                     CheckerStatus::Checked => palette.matcha,
-                    CheckerStatus::Partial => palette.kin,
+                    CheckerStatus::Partial => palette.kinako,
                     CheckerStatus::NotRun => palette.muted,
                     CheckerStatus::Failed => palette.aka,
                 };

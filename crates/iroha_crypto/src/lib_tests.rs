@@ -93,10 +93,14 @@ mod tests {
     #[cfg(feature = "pqc")]
     fn seeded_ml_dsa_secret(seed: &[u8]) -> (PublicKey, MlDsaSecretKey) {
         let (public, private) =
-            mldsa_seed::mldsa65::keypair_from_seed(seed).expect("seeded ML-DSA keypair");
+            mldsa_seed::derivation::keypair_from_seed(MlDsaParameters::Dsa65, seed)
+                .expect("seeded ML-DSA keypair");
         let raw_secret = <[u8; 4032]>::try_from(private.to_bytes().1.as_slice())
             .expect("valid ML-DSA secret bytes");
-        (public, MlDsaSecretKey::new(&raw_secret))
+        (
+            public,
+            MlDsaSecretKey::from_bytes(MlDsaParameters::Dsa65, &raw_secret).unwrap(),
+        )
     }
     fn checked_seed_keypair(seed: &[u8], algorithm: Algorithm) -> KeyPair {
         KeyPair::try_from_seed(seed.to_vec(), algorithm).expect("generate checked seeded keypair")
@@ -863,12 +867,13 @@ mod tests {
     #[test]
     #[cfg(feature = "pqc")]
     fn ml_dsa_secret_key_clone_shares_inner_arc() {
-        use crate::mldsa_seed::mldsa65 as seeded;
+        use crate::mldsa_seed::derivation as seeded;
         let (public, private) =
-            seeded::keypair_from_seed(b"iroha:ml-dsa:strong-count").expect("seeded ML-DSA keypair");
+            seeded::keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa:strong-count")
+                .expect("seeded ML-DSA keypair");
         let raw_secret = <[u8; 4032]>::try_from(private.to_bytes().1.as_slice())
             .expect("valid ML-DSA secret bytes");
-        let key = MlDsaSecretKey::new(&raw_secret);
+        let key = MlDsaSecretKey::from_bytes(MlDsaParameters::Dsa65, &raw_secret).unwrap();
         assert_eq!(key.strong_count(), 1, "initial strong count must be 1");
         let cloned = key.clone();
         assert_eq!(key.strong_count(), 2, "cloning increments strong count");
@@ -887,9 +892,11 @@ mod tests {
     #[test]
     #[cfg(feature = "pqc")]
     fn ml_dsa_secret_key_zeroizer_overwrites_the_full_backend_payload() {
-        let (_, private) =
-            mldsa_seed::mldsa65::keypair_from_seed(b"iroha:ml-dsa:volatile-secret-zeroization")
-                .expect("seeded ML-DSA keypair");
+        let (_, private) = mldsa_seed::derivation::keypair_from_seed(
+            MlDsaParameters::Dsa65,
+            b"iroha:ml-dsa:volatile-secret-zeroization",
+        )
+        .expect("seeded ML-DSA keypair");
         let mut raw_secret = <[u8; 4032]>::try_from(private.to_bytes().1.as_slice())
             .expect("valid ML-DSA secret bytes");
         assert!(raw_secret.as_slice().iter().any(|byte| *byte != 0));
@@ -940,9 +947,10 @@ mod tests {
     #[test]
     #[cfg(feature = "pqc")]
     fn ml_dsa_private_key_from_bytes_signs_after_local_scrub() {
-        use crate::mldsa_seed::mldsa65 as seeded;
-        let (public, private) = seeded::keypair_from_seed(b"iroha:ml-dsa:from-bytes-scrub")
-            .expect("seeded ML-DSA keypair");
+        use crate::mldsa_seed::derivation as seeded;
+        let (public, private) =
+            seeded::keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa:from-bytes-scrub")
+                .expect("seeded ML-DSA keypair");
         let private_bytes = Zeroizing::new(private.to_bytes().1);
         let parsed = PrivateKey::from_bytes(Algorithm::MlDsa, private_bytes.as_slice())
             .expect("parse ML-DSA private key");
@@ -967,9 +975,10 @@ mod tests {
     #[test]
     #[cfg(feature = "pqc")]
     fn ml_dsa_private_key_parse_uses_strict_secret_validator_for_component_drift() {
-        use crate::mldsa_seed::mldsa65 as seeded;
-        let (_, private) = seeded::keypair_from_seed(b"iroha:ml-dsa:strict-secret-parse")
-            .expect("seeded ML-DSA keypair");
+        use crate::mldsa_seed::derivation as seeded;
+        let (_, private) =
+            seeded::keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa:strict-secret-parse")
+                .expect("seeded ML-DSA keypair");
         let mut private_bytes = private.to_bytes().1;
         let last = private_bytes
             .last_mut()
@@ -1606,7 +1615,8 @@ mod tests {
             norito::core::frame_bare_with_header_flags::<PublicKeyCompact>(&payload, flags)
                 .expect("frame compact");
         let archived = norito::from_bytes::<PublicKeyCompact>(&framed).expect("archive");
-        let err = archived.try_deserialize()
+        let err = archived
+            .try_deserialize()
             .expect_err("invalid compact payload");
         assert!(matches!(
             &err,
@@ -1791,8 +1801,7 @@ mod tests {
         let framed = norito::core::frame_bare_with_header_flags::<PublicKey>(&payload, flags)
             .expect("frame");
         let archived = norito::from_bytes::<PublicKey>(&framed).expect("archive");
-        let err = archived.try_deserialize()
-            .expect_err("invalid key");
+        let err = archived.try_deserialize().expect_err("invalid key");
         assert!(matches!(
             &err,
             norito::core::Error::InvalidValue {

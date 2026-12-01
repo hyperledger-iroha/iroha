@@ -3,17 +3,17 @@ import Iroha.Isi.Account.ContractOwnership
 
 /-! Success witnesses of the direct contract ownership offer, acceptance and cancellation. The
 instance at address 100 is bound to subject account 7, owned by alice, active with code hash 9
-at revision 1. Alice offers it to bob, bob accepts a pending offer, and alice cancels a pending
+at revision 1. Alice offers it to contractBob, contractBob accepts a pending offer, and alice cancels a pending
 offer. -/
 
 namespace Iroha.Isi.Witness.Account
 open Iroha Iroha.Isi.Account.Contract
 
-def bob : AccountId := ⟨2⟩
+def contractBob : AccountId := ⟨2⟩
 def subject7 : AccountId := ⟨7⟩
 
 def contractLedger : Ledger :=
-  {ledger1 with account := fun a => a = alice || a = bob || a = subject7}
+  {ledger1 with account := fun a => a = alice || a = contractBob || a = subject7}
 
 def lifecycle0 : Lifecycle :=
   ⟨1, .direct alice, .account alice, none, false, some 9, some 9, 1, none⟩
@@ -25,14 +25,14 @@ def contractState (l : Lifecycle) : Iroha.Isi.Account.Contract.State :=
 def contractWorld (l : Lifecycle) : World Iroha.Isi.Account.Contract.State :=
   ⟨contractLedger, emptyAuthz, contractState l⟩
 
-def lifecyclePending : Lifecycle := {lifecycle0 with pending := some (.account bob)}
+def lifecyclePending : Lifecycle := {lifecycle0 with pending := some (.account contractBob)}
 
 theorem offer_ownership_succeeds :
-    (Offer.exec alice 100 1 (.account bob)).succeeds (contractWorld lifecycle0) = true := by
+    (Offer.exec alice 100 1 (.account contractBob)).succeeds (contractWorld lifecycle0) = true := by
   decide +kernel
 
 theorem accept_ownership_succeeds :
-    (Accept.exec bob 100 1).succeeds (contractWorld lifecyclePending) = true := by decide +kernel
+    (Accept.exec contractBob 100 1).succeeds (contractWorld lifecyclePending) = true := by decide +kernel
 
 theorem cancel_ownership_succeeds :
     (Cancel.exec alice 100 1).succeeds (contractWorld lifecyclePending) = true := by decide +kernel

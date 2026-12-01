@@ -4,7 +4,7 @@
 //! the canonical JSON and wire frame stay available for copying. The projection re-validates
 //! nothing: signatures, finality and execution belong to the stream and to Core.
 
-use crate::torii::ToriiError;
+use crate::{encode_lower_hex, torii::ToriiError};
 use futures::StreamExt as _;
 use iroha::client::AccountClient;
 use iroha_data_model::{
@@ -27,7 +27,6 @@ use iroha_data_model::{
 };
 use norito::json;
 use std::{
-    fmt::Write as _,
     num::{NonZeroU32, NonZeroU64},
     panic::{AssertUnwindSafe, catch_unwind},
     time::Duration,
@@ -296,7 +295,7 @@ impl BlockDetail {
             .signatures()
             .map(|signature| BlockSignatureRow {
                 validator: signature.index(),
-                signature: lower_hex(signature.signature().payload()),
+                signature: encode_lower_hex(signature.signature().payload()),
             })
             .collect();
         let transactions = block
@@ -369,7 +368,7 @@ impl BlockDetail {
                 .into_iter()
                 .map(|(label, bytes)| BlockField {
                     label,
-                    value: (!bytes.is_empty()).then(|| lower_hex(bytes)),
+                    value: (!bytes.is_empty()).then(|| encode_lower_hex(bytes)),
                 })
                 .collect()
             }),
@@ -441,7 +440,7 @@ fn transaction_row(
             })
             .unwrap_or_default(),
         fee_payment: signed.and_then(|tx| compact(tx.fee_payment_intent())),
-        signature: signed.map(|tx| lower_hex(tx.signature().0.payload())),
+        signature: signed.map(|tx| encode_lower_hex(tx.signature().0.payload())),
         multisig_signatures: signed
             .and_then(SignedTransaction::multisig_signatures)
             .map_or(0, |bundle| bundle.signatures.len()),
@@ -551,15 +550,6 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     parts.join(": ")
 }
 
-fn lower_hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
-            let _ = write!(out, "{byte:02x}");
-            out
-        })
-}
-
 // Serializers of untrusted blocks are guarded like the state explorer's.
 fn compact<T: json::JsonSerialize + ?Sized>(value: &T) -> Option<String> {
     catch_unwind(AssertUnwindSafe(|| json::to_json(value)))
@@ -594,7 +584,7 @@ pub fn output_json(block: &SignedBlock, index: usize) -> Option<String> {
 /// The canonical `SignedBlockWire` frame as lowercase hex.
 #[must_use]
 pub fn block_wire_hex(block: &SignedBlock) -> Option<String> {
-    block.encode_wire().ok().map(|wire| lower_hex(&wire))
+    block.encode_wire().ok().map(|wire| encode_lower_hex(&wire))
 }
 
 /// `YYYY-MM-DD HH:MM:SS UTC` for a Unix time in milliseconds.
@@ -809,7 +799,7 @@ mod tests {
         assert_eq!(signature.validator, 0);
         assert_eq!(
             signature.signature,
-            lower_hex(block.signatures().next().unwrap().signature().payload())
+            encode_lower_hex(block.signatures().next().unwrap().signature().payload())
         );
         assert!(
             signature
@@ -835,7 +825,7 @@ mod tests {
         assert_eq!(row.executable, "1 instruction");
         assert_eq!(
             row.signature,
-            Some(lower_hex(transaction.signature().0.payload()))
+            Some(encode_lower_hex(transaction.signature().0.payload()))
         );
         assert_eq!(row.output_index, Some(0));
         assert_eq!(
@@ -1003,7 +993,7 @@ mod tests {
         assert_eq!(output_json(&block, 1), None);
         assert_eq!(
             block_wire_hex(&block),
-            Some(lower_hex(&block.encode_wire().unwrap()))
+            Some(encode_lower_hex(&block.encode_wire().unwrap()))
         );
     }
 

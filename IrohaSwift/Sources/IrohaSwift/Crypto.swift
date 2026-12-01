@@ -13,6 +13,7 @@ public enum SigningAlgorithm: UInt8, CaseIterable, Sendable {
     case gost2012_512A = 8
     case gost2012_512B = 9
     case sm2 = 10
+    case mlDsa87 = 11
 
     public var noritoDiscriminant: UInt8 { rawValue }
 
@@ -41,6 +42,8 @@ public enum SigningAlgorithm: UInt8, CaseIterable, Sendable {
             return "bls_small"
         case .mlDsa:
             return "ml-dsa"
+        case .mlDsa87:
+            return "ml-dsa-87"
         case .gost2012_256A:
             return "gost3410-2012-256-paramset-a"
         case .gost2012_256B:
@@ -578,13 +581,16 @@ public struct SigningKey {
                                     metadata: metadata)
     }
 
-    /// Wrap an ML-DSA-65 keypair for Iroha protocol signing.
+    /// Wrap an ML-DSA-65 or ML-DSA-87 keypair for Iroha protocol signing.
     public static func mldsa(_ keypair: MlDsaKeypair,
                              metadata: SigningMetadata = SigningMetadata()) throws -> SigningKey {
-        guard keypair.suite == .mlDsa65 else {
-            throw MlDsaError.unsupportedProtocolSuite
+        let algorithm: SigningAlgorithm
+        switch keypair.suite {
+        case .mlDsa65: algorithm = .mlDsa
+        case .mlDsa87: algorithm = .mlDsa87
+        case .mlDsa44: throw MlDsaError.unsupportedProtocolSuite
         }
-        let signingKey = try nativeSigningKey(algorithm: .mlDsa,
+        let signingKey = try nativeSigningKey(algorithm: algorithm,
                                               privateKey: keypair.secretKey,
                                               metadata: metadata)
         guard try signingKey.publicKey() == keypair.publicKey else {
@@ -709,6 +715,8 @@ private enum MultihashPrivateKey {
             return .blsSmall
         case 0x130b:
             return .mlDsa
+        case 0x1319:
+            return .mlDsa87
         case 0x130c:
             return .gost2012_256A
         case 0x130d:
@@ -1049,7 +1057,7 @@ public enum MlDsaError: Error, LocalizedError, Sendable {
         case .invalidSignatureLength:
             return "ML-DSA signatures must match the suite's signature length."
         case .unsupportedProtocolSuite:
-            return "Iroha protocol signing requires ML-DSA-65."
+            return "Iroha protocol signing requires ML-DSA-65 or ML-DSA-87."
         case .inconsistentKeypair:
             return "The ML-DSA public key does not match the supplied secret key."
         case .generateFailed:

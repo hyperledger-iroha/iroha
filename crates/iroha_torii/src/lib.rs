@@ -6847,6 +6847,10 @@ async fn record_http_metrics(
             route_template = route_metadata.path_template(),
             error_code,
             status_busy_cause,
+            finality_reason = response
+                .extensions()
+                .get::<iroha_torii_shared::bridge_attestation::FinalityAttestationFailureReason>()
+                .map(|reason| reason.as_str()),
             status = status.as_u16(),
             duration_ms = duration.as_secs_f64() * 1000.0,
             "Torii HTTP response failed"
@@ -26353,48 +26357,13 @@ async fn handler_bridge_finality_attestation_inner(
     );
     rate_limit_requests_with_cost(&app, &key, FINALITY_HEAVY_QUERY_RATE_COST).await?;
     let query_permit = acquire_query_admission(app.as_ref(), true).await?;
-    let restart_required = app
-        .sumeragi
-        .as_ref()
-        .is_some_and(iroha_core::sumeragi::node::NodeHandle::restart_required);
-    let status = app
-        .sumeragi
-        .as_ref()
-        .and_then(iroha_core::sumeragi::node::NodeHandle::status_dto);
-    if let Some(reason) = bridge_attestation::startup_failure(restart_required, status.as_ref()) {
-        // Failure records require a positive selector; `latest` echoes the
-        // status tip, or genesis before anything has committed.
-        let failure_height = height.unwrap_or_else(|| {
-            status
-                .as_ref()
-                .map_or(1, |status| status.committed_height.max(1))
-        });
-        return Ok(bridge_attestation::failure_response(
-            reason,
-            challenge,
-            failure_height,
-            None,
-            format,
-        ));
-    }
-    let status = status.expect("startup classification requires an initialized status");
-    let identity = app
-        .sumeragi
-        .as_ref()
-        .expect("initialized current driver")
-        .identity()
-        .clone();
     let build_fingerprint = iroha_crypto::Hash::new_from_chunks(&[
         app.build_status.version.as_bytes(),
         app.build_status.git_commit_sha.as_bytes(),
     ]);
-    #[cfg(feature = "telemetry")]
-    if api_token_principal.is_some() {
-        crate::telemetry::report_torii_api_hit(&app.telemetry, "v1/bridge/finality/attestation");
-    }
-    let (response, release) = routing::handle_v1_bridge_finality_attestation(
+    let prepared = routing::handle_v1_bridge_finality_attestation(
         app.state.clone(),
-        (status, identity, build_fingerprint),
+        (app.sumeragi.clone(), build_fingerprint),
         height,
         challenge,
         app.torii_proxy_bridge_signer.clone(),
@@ -26402,7 +26371,14 @@ async fn handler_bridge_finality_attestation_inner(
         query_permit,
     )
     .await?;
-    let mut response = response.into_response();
+    let (mut response, release) = match prepared {
+        bridge_attestation::Observation::StartupFailure(response) => return Ok(response),
+        bridge_attestation::Observation::Prepared(response, release) => (response, release),
+    };
+    #[cfg(feature = "telemetry")]
+    if api_token_principal.is_some() {
+        crate::telemetry::report_torii_api_hit(&app.telemetry, "v1/bridge/finality/attestation");
+    }
     protect_bridge_finality_attestation_response(&mut response);
     let mut response = proof_response_with_exact_egress(
         app.as_ref(),

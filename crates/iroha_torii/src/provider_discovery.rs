@@ -99,6 +99,25 @@ pub async fn handler(
         .min(MAX_PROVIDER_DISCOVERY_BYTES_V1);
     let cache = app.sorafs_cache.clone().ok_or_else(unavailable)?;
     let state = app.state.clone();
+    // Preserve the generic wire error. Selected heights and fixed stage names identify
+    // tip races in local diagnostics without exposing provider or custody originals.
+    let snapshot_refused = move |stage: &'static str, error| {
+        let reason = crate::resource_names_state::snapshot_refusal_reason(&error);
+        let observed_height = match &error {
+            iroha_core::state::WorldStateSnapshotError::CutChanged {
+                observed_height, ..
+            } => Some(*observed_height),
+            _ => None,
+        };
+        iroha_logger::warn!(
+            height,
+            ?observed_height,
+            stage,
+            reason,
+            "native provider discovery snapshot refused"
+        );
+        unavailable()
+    };
     let response =
         routing::run_admitted_blocking(admission, "provider discovery worker failed", move || {
             let now = wall_seconds()?;
@@ -111,7 +130,7 @@ pub async fn handler(
                     snapshot_deadline,
                     || state.capture_native_provider_snapshot_v1(height, provider, &budget),
                 )
-                .map_err(|_| unavailable())?;
+                .map_err(|error| snapshot_refused("capture", error))?;
                 Some(cut)
             };
             let (admitted, tip) = {
@@ -181,7 +200,7 @@ pub async fn handler(
                         snapshot_deadline,
                         || cut.with_admission(&tip, expiry, &encode),
                     )
-                    .map_err(|_| unavailable())?;
+                    .map_err(|error| snapshot_refused("admission", error))?;
                     // Reopen the actual registry after proof work. Each record's fingerprint
                     // covers the complete signed advert originally admitted into this cache.
                     let guard = cache.blocking_read();

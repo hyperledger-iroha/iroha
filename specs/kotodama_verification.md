@@ -292,7 +292,7 @@ Mochi renders both.
   "checkers": [ { "name": "kotodama-kernel", "version": "1", "status": "checked" },
                 { "name": "ivm-bytecode", "version": "1", "status": "partial",
                   "functions": { "validated": 2, "total": 3 } },
-                { "name": "lean", "version": "4.30.0", "status": "not_run" } ],
+                { "name": "lean", "version": "4.30.0", "status": "checked" } ],
   "totals": { "proved": 12, "refuted": 0, "unknown": 0, "unsupported": 0 },
   "units": [
     { "name": "deposit", "kind": "kotoage",
@@ -310,7 +310,7 @@ Mochi renders both.
 `kind` is its family, an obligation is one theorem, `title` is its statement and `certificate` is
 replaced by `axioms`. `status` is one of `proved`, `refuted`, `unknown`, `unsupported`.
 
-`ivm-bytecode` is the Level 3 checker. Its status is `not_run` without `--bytecode`, `checked` when
+`lean` is listed when `--lean` ran, with the version the project pins. `ivm-bytecode` is the Level 3 checker. Its status is `not_run` without `--bytecode`, `checked` when
 the bytecode of every public function was proved to implement its source and `partial` otherwise;
 `functions` counts the proved ones. Each compared function is a unit of kind `bytecode` with
 obligations of kind `bytecode`, in addition to the unit of its specification. A function that is not

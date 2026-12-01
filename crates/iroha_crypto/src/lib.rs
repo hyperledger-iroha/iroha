@@ -209,6 +209,7 @@ pub use sm::{Sm2PrivateKey, Sm2PublicKey, Sm2Signature, Sm3Digest, Sm4Key};
 #[cfg(feature = "bls")]
 use w3f_bls::SerializableToBytes;
 // Zeroize trait is only required under configurations that use it.
+use self::signature::mldsa::Parameters as MlDsaParameters;
 pub use self::signature::secp256k1::EcdsaSecp256k1Sha256;
 pub use self::signature::*;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -256,7 +257,7 @@ fn reset_public_key_validation_call_count() {
 fn public_key_validation_call_count() -> usize {
     PUBLIC_KEY_VALIDATION_CALLS.with(core::cell::Cell::get)
 }
-// ML-DSA-65 wire widths are stable protocol constants. Keep them available
+// FIPS 204 wire widths are stable protocol constants. Keep them available
 // when the optional native PQC backend is disabled so
 // parsers preserve the same framing and algorithm discriminant.
 /// Encoded FIPS 204 ML-DSA-65 public key length.
@@ -265,6 +266,12 @@ pub const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1_952;
 pub const ML_DSA_65_SIGNATURE_BYTES: usize = 3_309;
 /// Encoded FIPS 204 ML-DSA-65 expanded secret key length.
 pub const ML_DSA_65_SECRET_KEY_BYTES: usize = 4_032;
+/// Length of an encoded FIPS 204 ML-DSA-87 public key.
+pub const ML_DSA_87_PUBLIC_KEY_BYTES: usize = 2_592;
+/// Length of a detached FIPS 204 ML-DSA-87 signature.
+pub const ML_DSA_87_SIGNATURE_BYTES: usize = 4_627;
+/// Length of an expanded FIPS 204 ML-DSA-87 private key.
+pub const ML_DSA_87_SECRET_KEY_BYTES: usize = 4_896;
 /// Protocol-wide ceiling for the raw payload of any canonical public key.
 ///
 /// This excludes the one-byte algorithm tag stored by [`PublicKey`]. The
@@ -308,6 +315,7 @@ fn public_key_structural_envelope_reason(
                 .ok_or("invalid secp256k1 public key envelope")
         }
         Algorithm::MlDsa => exact_len(ML_DSA_65_PUBLIC_KEY_BYTES),
+        Algorithm::MlDsa87 => exact_len(ML_DSA_87_PUBLIC_KEY_BYTES),
         Algorithm::BlsNormal => exact_len(48),
         Algorithm::BlsSmall => exact_len(96),
         Algorithm::Gost3410_2012_256ParamSetA
@@ -403,13 +411,17 @@ impl KeyPair {
     /// when the canonical algorithm has no compiled key-generation implementation.
     pub fn try_random_with_algorithm(algorithm: Algorithm) -> Result<Self, Error> {
         match algorithm {
-            Algorithm::Ed25519 => ed25519::Ed25519Sha512::random_keypair().map(Into::into),
+            Algorithm::Ed25519 => {
+                ed25519::Ed25519Sha512::random_keypair().map(Self::from_ed25519_keys)
+            }
             Algorithm::Secp256k1 => {
                 secp256k1::EcdsaSecp256k1Sha256::try_keypair(KeyGenOption::Random).map(Into::into)
             }
             #[cfg(feature = "pqc")]
-            Algorithm::MlDsa => mldsa_seed::mldsa65::random_keypair()
-                .and_then(|(public_key, private_key)| KeyPair::new(public_key, private_key)),
+            Algorithm::MlDsa | Algorithm::MlDsa87 => mldsa_seed::derivation::random_keypair(
+                MlDsaParameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm"),
+            )
+            .and_then(|(public_key, private_key)| KeyPair::new(public_key, private_key)),
             #[cfg(feature = "gost")]
             Algorithm::Gost3410_2012_256ParamSetA
             | Algorithm::Gost3410_2012_256ParamSetB
@@ -442,7 +454,7 @@ impl KeyPair {
                 Self::from_private_key(private_key)
             }
             #[cfg(not(feature = "pqc"))]
-            Algorithm::MlDsa => Err(Error::UnsupportedImplementation(
+            Algorithm::MlDsa | Algorithm::MlDsa87 => Err(Error::UnsupportedImplementation(
                 UnsupportedImplementation {
                     algorithm,
                     operation: CryptoOperation::GenerateKeyPair,
@@ -496,8 +508,8 @@ impl KeyPair {
     ///
     /// Ed25519 uses the seed directly when 32 bytes are provided; other lengths are
     /// hashed with SHA-256 to obtain a canonical 32-byte seed.
-    /// ML-DSA-65 derives its FIPS 204 key-generation seed through a
-    /// domain-separated HKDF-SHA-512 expansion.
+    /// ML-DSA-65 and ML-DSA-87 use suite-specific HKDF-SHA-512 labels to
+    /// derive their 32-byte FIPS 204 key-generation seeds.
     ///
     /// Deterministic derivation does not add entropy. Production callers must
     /// supply secret seed material with at least 256 bits of entropy. Prefer
@@ -519,7 +531,7 @@ impl KeyPair {
     }
 
     fn from_ed25519_seed(seed: Vec<u8>) -> Result<Self, Error> {
-        ed25519::Ed25519Sha512::keypair_from_seed(seed).map(Into::into)
+        ed25519::Ed25519Sha512::keypair_from_seed(seed).map(Self::from_ed25519_keys)
     }
 
     // Keep the full dispatcher in the library. A caller selecting Ed25519 can
@@ -533,9 +545,12 @@ impl KeyPair {
                     .map(Into::into)
             }
             #[cfg(feature = "pqc")]
-            Algorithm::MlDsa => {
+            Algorithm::MlDsa | Algorithm::MlDsa87 => {
+                let parameters =
+                    MlDsaParameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm");
                 let seed = Zeroizing::new(seed);
-                let (public, private) = mldsa_seed::mldsa65::keypair_from_seed(seed.as_slice())?;
+                let (public, private) =
+                    mldsa_seed::derivation::keypair_from_seed(parameters, seed.as_slice())?;
                 KeyPair::new(public, private)
             }
             #[cfg(feature = "gost")]
@@ -572,7 +587,7 @@ impl KeyPair {
                 Self::from_private_key(private_key)
             }
             #[cfg(not(feature = "pqc"))]
-            Algorithm::MlDsa => {
+            Algorithm::MlDsa | Algorithm::MlDsa87 => {
                 let _secret_seed = Zeroizing::new(seed);
                 Err(Error::UnsupportedImplementation(
                     UnsupportedImplementation {
@@ -621,8 +636,8 @@ impl KeyPair {
     ///
     /// Ed25519 uses the seed directly when 32 bytes are provided; other lengths are
     /// hashed with SHA-256 to obtain a canonical 32-byte seed.
-    /// ML-DSA-65 derives its FIPS 204 key-generation seed through a
-    /// domain-separated HKDF-SHA-512 expansion.
+    /// ML-DSA-65 and ML-DSA-87 use suite-specific HKDF-SHA-512 labels to
+    /// derive their 32-byte FIPS 204 key-generation seeds.
     ///
     /// Deterministic derivation does not add entropy. Production callers must
     /// supply secret seed material with at least 256 bits of entropy.
@@ -643,6 +658,8 @@ impl KeyPair {
     /// Returns [`Error::Parse`] if the public key payload is malformed, or
     /// [`Error::KeyGen`] if public and private keys don't make a pair.
     pub fn new(public_key: PublicKey, private_key: PrivateKey) -> Result<Self, Error> {
+        #[cfg(feature = "pqc")]
+        use crate::secrecy::ExposeSecret as _;
         let algorithm = private_key.algorithm();
         let (public_algorithm, public_payload) = public_key.try_to_bytes()?;
         let public_full = parse_public_key_material(public_algorithm, public_payload)?;
@@ -677,15 +694,10 @@ impl KeyPair {
                 .map_err(|err| Error::KeyGen(err.to_string()))?;
         }
         #[cfg(feature = "pqc")]
-        if algorithm == Algorithm::MlDsa {
-            use crate::secrecy::ExposeSecret;
-            let secret_bytes = match private_key.0.expose_secret() {
-                PrivateKeyInner::MlDsa(bytes) => bytes,
-                _ => unreachable!("Algorithm is ML-DSA"),
-            };
-            let derived_public =
-                mldsa_seed::mldsa65::public_key_from_secret(secret_bytes.as_secret())
-                    .map_err(|err| Error::KeyGen(err.to_string()))?;
+        if let PrivateKeyInner::MlDsa(secret_bytes) = private_key.0.expose_secret() {
+            let derived_public = secret_bytes
+                .public_key()
+                .map_err(|err| Error::KeyGen(err.to_string()))?;
             let (_, derived_payload) = derived_public.try_to_bytes()?;
             if derived_payload != public_payload {
                 return Err(Error::KeyGen(String::from("Key pair mismatch")));
@@ -754,8 +766,17 @@ impl From<PrivateKey> for KeyPair {
         )
     }
 }
-impl From<(ed25519::PublicKey, ed25519::PrivateKey)> for KeyPair {
-    fn from((public_key, private_key): (ed25519::PublicKey, ed25519::PrivateKey)) -> Self {
+impl From<(ed25519_dalek::VerifyingKey, ed25519_dalek::SigningKey)> for KeyPair {
+    fn from(
+        (public_key, private_key): (ed25519_dalek::VerifyingKey, ed25519_dalek::SigningKey),
+    ) -> Self {
+        Self::from_ed25519_keys((public_key, private_key.into()))
+    }
+}
+impl KeyPair {
+    fn from_ed25519_keys(
+        (public_key, private_key): (ed25519::PublicKey, ed25519::PrivateKey),
+    ) -> Self {
         Self {
             public_key: PublicKey(PublicKeyCompact::new(
                 Algorithm::Ed25519,
@@ -810,7 +831,7 @@ impl From<(bls::BlsSmallPublicKey, bls::BlsSmallPrivateKey)> for KeyPair {
     )
 )]
 enum PublicKeyMaterial<'a> {
-    MlDsa(&'a [u8]),
+    MlDsa(MlDsaParameters, &'a [u8]),
     #[cfg(feature = "gost")]
     Gost {
         algorithm: Algorithm,
@@ -823,7 +844,9 @@ enum PublicKeyMaterial<'a> {
 impl PublicKeyMaterial<'_> {
     fn into_public_key(self) -> PublicKey {
         match self {
-            Self::MlDsa(bytes) => PublicKey(PublicKeyCompact::new(Algorithm::MlDsa, bytes)),
+            Self::MlDsa(parameters, bytes) => {
+                PublicKey(PublicKeyCompact::new(parameters.algorithm(), bytes))
+            }
             #[cfg(feature = "gost")]
             Self::Gost { algorithm, bytes } => PublicKey(PublicKeyCompact::new(algorithm, bytes)),
             #[cfg(feature = "sm")]
@@ -863,10 +886,12 @@ fn parse_public_key_material(
         Algorithm::Secp256k1 => {
             secp256k1::EcdsaSecp256k1Sha256::parse_public_key(payload).map(PublicKeyFull::Secp256k1)
         }
-        Algorithm::MlDsa => {
-            signature::mldsa::validate_public_key(payload)
+        Algorithm::MlDsa | Algorithm::MlDsa87 => {
+            let parameters =
+                MlDsaParameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm");
+            signature::mldsa::validate_public_key(parameters, payload)
                 .map_err(signature::mldsa::KeyRejection::into_parse_error)?;
-            return Ok(PublicKeyMaterial::MlDsa(payload));
+            return Ok(PublicKeyMaterial::MlDsa(parameters, payload));
         }
         #[cfg(feature = "gost")]
         Algorithm::Gost3410_2012_256ParamSetA
@@ -1038,6 +1063,33 @@ pub fn ed25519_parse_signature(payload: &[u8]) -> Result<Signature, Error> {
 /// payload is empty or all zero.
 pub fn mldsa65_parse_signature(payload: &[u8]) -> Result<Signature, Error> {
     mldsa65_validate_signature_encoding(payload).map_err(SignatureEncodingError::into_error)?;
+    retain_mldsa_signature(payload)
+}
+
+/// Retain a raw ML-DSA-87 signature after checking its fixed wire envelope.
+///
+/// # Errors
+/// Returns a parse error for an empty or all-zero payload or a retention refusal,
+/// and a bad-signature error for a payload of the wrong length.
+pub fn mldsa87_parse_signature(payload: &[u8]) -> Result<Signature, Error> {
+    mldsa87_validate_signature_encoding(payload).map_err(SignatureEncodingError::into_error)?;
+    retain_mldsa_signature(payload)
+}
+
+/// Parse a detached ML-DSA signature under the algorithm named by its signer.
+/// The caller must still verify the signature against the key and signed message.
+///
+/// # Errors
+/// Returns an error for a different algorithm or an invalid signature envelope.
+pub fn mldsa_parse_signature(algorithm: Algorithm, payload: &[u8]) -> Result<Signature, Error> {
+    match algorithm {
+        Algorithm::MlDsa => mldsa65_parse_signature(payload),
+        Algorithm::MlDsa87 => mldsa87_parse_signature(payload),
+        _ => Err(Error::BadSignature),
+    }
+}
+
+fn retain_mldsa_signature(payload: &[u8]) -> Result<Signature, Error> {
     // TODO: retain the original admission refusal after migrating every owned-parser caller.
     Signature::try_from_bytes_for_admission(payload)
         .map_err(|_| Error::Parse(ParseError::Invalid("invalid ML-DSA signature".to_owned())))
@@ -1276,15 +1328,17 @@ pub fn pqc_verify_batch_deterministic(
         return Err(Error::BadSignature);
     }
     for ((message, signature), public_key) in messages.iter().zip(signatures).zip(public_keys) {
-        signature::mldsa::verify(public_key, signature, message).map_err(|error| match error {
-            #[cfg(not(feature = "pqc"))]
-            signature::mldsa::Rejection::UnsupportedImplementation(original) => {
-                Error::UnsupportedImplementation(original)
-            }
-            signature::mldsa::Rejection::Key(_) => Error::BadSignature,
-            #[cfg(any(feature = "pqc", test))]
-            signature::mldsa::Rejection::Signature => Error::BadSignature,
-        })?;
+        signature::mldsa::verify(MlDsaParameters::Dsa65, public_key, signature, message).map_err(
+            |error| match error {
+                #[cfg(not(feature = "pqc"))]
+                signature::mldsa::Rejection::UnsupportedImplementation(original) => {
+                    Error::UnsupportedImplementation(original)
+                }
+                signature::mldsa::Rejection::Key(_) => Error::BadSignature,
+                #[cfg(any(feature = "pqc", test))]
+                signature::mldsa::Rejection::Signature => Error::BadSignature,
+            },
+        )?;
     }
     Ok(())
 }
@@ -2078,7 +2132,7 @@ impl PublicKey {
             ),
             #[cfg(feature = "pqc")]
             PrivateKeyInner::MlDsa(secret) => {
-                return mldsa_seed::mldsa65::public_key_from_secret(secret.as_secret());
+                return secret.public_key();
             }
             #[cfg(feature = "gost")]
             PrivateKeyInner::Gost { algorithm, secret } => {
@@ -2474,35 +2528,56 @@ impl From<PrivateKey> for PublicKey {
 }
 #[derive(Clone)]
 #[cfg(feature = "pqc")]
-struct MlDsaSecretKey {
-    inner: Arc<MlDsaSecretKeyInner>,
+enum MlDsaSecretKey {
+    Dsa65(Arc<MlDsaSecretKeyInner<ML_DSA_65_SECRET_KEY_BYTES>>),
+    Dsa87(Arc<MlDsaSecretKeyInner<ML_DSA_87_SECRET_KEY_BYTES>>),
 }
 #[cfg(feature = "pqc")]
-struct MlDsaSecretKeyInner {
-    secret: [u8; 4032],
+struct MlDsaSecretKeyInner<const N: usize> {
+    secret: [u8; N],
+}
+#[cfg(feature = "pqc")]
+impl<const N: usize> MlDsaSecretKeyInner<N> {
+    fn from_slice(bytes: &[u8]) -> Result<Arc<Self>, ParseError> {
+        let array: &[u8; N] = bytes
+            .try_into()
+            .map_err(|_| ParseError::Invalid("invalid ML-DSA secret key length".to_owned()))?;
+        // Allocate the final owner before copying any expanded signing material.
+        let mut owner = Arc::new(Self { secret: [0; N] });
+        Arc::get_mut(&mut owner)
+            .expect("fresh secret allocation")
+            .secret
+            .copy_from_slice(array);
+        Ok(owner)
+    }
 }
 #[cfg(feature = "pqc")]
 impl MlDsaSecretKey {
-    fn new(inner: &[u8; 4032]) -> Self {
-        Self {
-            inner: Arc::new(MlDsaSecretKeyInner { secret: *inner }),
+    fn from_bytes(parameters: MlDsaParameters, bytes: &[u8]) -> Result<Self, ParseError> {
+        soranet_pq::validate_mldsa_secret_key(parameters.backend(), bytes)
+            .map_err(|err| ParseError::Invalid(err.to_string()))?;
+        match parameters {
+            MlDsaParameters::Dsa65 => MlDsaSecretKeyInner::from_slice(bytes).map(Self::Dsa65),
+            MlDsaParameters::Dsa87 => MlDsaSecretKeyInner::from_slice(bytes).map(Self::Dsa87),
         }
     }
-    fn from_bytes(bytes: &[u8]) -> Result<Self, ParseError> {
-        soranet_pq::validate_mldsa_secret_key(soranet_pq::MlDsaSuite::MlDsa65, bytes)
-            .map_err(|err| ParseError::Invalid(err.to_string()))?;
-        let mut inner: [u8; 4032] = bytes
-            .try_into()
-            .map_err(|_| ParseError::Invalid("invalid ML-DSA secret key length".to_owned()))?;
-        let secret = Self::new(&inner);
-        zeroize_mldsa_secret_key(&mut inner);
-        Ok(secret)
+    fn parameters(&self) -> MlDsaParameters {
+        match self {
+            Self::Dsa65(_) => MlDsaParameters::Dsa65,
+            Self::Dsa87(_) => MlDsaParameters::Dsa87,
+        }
     }
-    fn as_secret(&self) -> &[u8; 4032] {
-        &self.inner.secret
+    fn as_secret(&self) -> &[u8] {
+        match self {
+            Self::Dsa65(key) => &key.secret,
+            Self::Dsa87(key) => &key.secret,
+        }
+    }
+    fn public_key(&self) -> Result<PublicKey, Error> {
+        mldsa_seed::derivation::public_key_from_secret(self.parameters(), self.as_secret())
     }
     fn to_vec(&self) -> Vec<u8> {
-        self.inner.secret.as_slice().to_vec()
+        self.as_secret().to_vec()
     }
     fn try_sign(&self, payload: &[u8]) -> Result<Vec<u8>, Error> {
         self.try_sign_with_context(&[], payload)
@@ -2525,11 +2600,11 @@ impl MlDsaSecretKey {
         payload: &[u8],
         rng: &mut R,
     ) -> Result<Vec<u8>, Error> {
-        mldsa_seed::mldsa65::public_key_from_secret(self.as_secret())
+        self.public_key()
             .map_err(|err| Error::Signing(err.to_string()))?;
         soranet_pq::sign_mldsa_from_rng(
-            soranet_pq::MlDsaSuite::MlDsa65,
-            self.as_secret().as_slice(),
+            self.parameters().backend(),
+            self.as_secret(),
             context,
             payload,
             rng,
@@ -2543,11 +2618,11 @@ impl MlDsaSecretKey {
         payload: &[u8],
         rng: &mut soranet_pq::HedgedChaCha20Rng,
     ) -> Result<Vec<u8>, Error> {
-        mldsa_seed::mldsa65::public_key_from_secret(self.as_secret())
+        self.public_key()
             .map_err(|err| Error::Signing(err.to_string()))?;
         soranet_pq::sign_mldsa(
-            soranet_pq::MlDsaSuite::MlDsa65,
-            self.as_secret().as_slice(),
+            self.parameters().backend(),
+            self.as_secret(),
             context,
             payload,
             rng,
@@ -2557,13 +2632,19 @@ impl MlDsaSecretKey {
     }
     #[cfg(test)]
     fn strong_count(&self) -> usize {
-        Arc::strong_count(&self.inner)
+        match self {
+            Self::Dsa65(key) => Arc::strong_count(key),
+            Self::Dsa87(key) => Arc::strong_count(key),
+        }
     }
 }
 #[cfg(feature = "pqc")]
 impl PartialEq for MlDsaSecretKey {
     fn eq(&self, other: &Self) -> bool {
-        self.inner.secret.as_slice() == other.inner.secret.as_slice()
+        bool::from(subtle::ConstantTimeEq::ct_eq(
+            self.as_secret(),
+            other.as_secret(),
+        ))
     }
 }
 #[cfg(feature = "pqc")]
@@ -2571,11 +2652,11 @@ impl Eq for MlDsaSecretKey {}
 #[cfg(feature = "pqc")]
 impl ZeroizeOnDrop for MlDsaSecretKey {}
 #[cfg(feature = "pqc")]
-fn zeroize_mldsa_secret_key(secret: &mut [u8; 4032]) {
+fn zeroize_mldsa_secret_key(secret: &mut [u8]) {
     zeroize::Zeroize::zeroize(secret);
 }
 #[cfg(feature = "pqc")]
-impl Drop for MlDsaSecretKeyInner {
+impl<const N: usize> Drop for MlDsaSecretKeyInner<N> {
     fn drop(&mut self) {
         zeroize_mldsa_secret_key(&mut self.secret);
     }
@@ -2664,8 +2745,13 @@ impl PrivateKey {
             Algorithm::Secp256k1 => secp256k1::EcdsaSecp256k1Sha256::parse_private_key(payload)
                 .map(PrivateKeyInner::Secp256k1),
             #[cfg(feature = "pqc")]
-            Algorithm::MlDsa => MlDsaSecretKey::from_bytes(payload).and_then(|secret| {
-                mldsa_seed::mldsa65::public_key_from_secret(secret.as_secret())
+            Algorithm::MlDsa | Algorithm::MlDsa87 => MlDsaSecretKey::from_bytes(
+                MlDsaParameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm"),
+                payload,
+            )
+            .and_then(|secret| {
+                secret
+                    .public_key()
                     .map_err(|err| ParseError::Invalid(err.to_string()))?;
                 Ok(PrivateKeyInner::MlDsa(secret))
             }),
@@ -2689,7 +2775,7 @@ impl PrivateKey {
                 bls::BlsSmall::parse_private_key(payload).map(PrivateKeyInner::BlsSmall)
             }
             #[cfg(not(feature = "pqc"))]
-            Algorithm::MlDsa => Err(ParseError::UnsupportedImplementation(
+            Algorithm::MlDsa | Algorithm::MlDsa87 => Err(ParseError::UnsupportedImplementation(
                 UnsupportedImplementation {
                     algorithm,
                     operation: CryptoOperation::ParsePrivateKey,
@@ -2743,7 +2829,7 @@ impl PrivateKey {
             PrivateKeyInner::Ed25519(_) => Algorithm::Ed25519,
             PrivateKeyInner::Secp256k1(_) => Algorithm::Secp256k1,
             #[cfg(feature = "pqc")]
-            PrivateKeyInner::MlDsa(_) => Algorithm::MlDsa,
+            PrivateKeyInner::MlDsa(key) => key.parameters().algorithm(),
             #[cfg(feature = "gost")]
             PrivateKeyInner::Gost { algorithm, .. } => *algorithm,
             #[cfg(feature = "sm")]
@@ -2882,8 +2968,7 @@ impl ZeroizeOnDrop for PrivateKeyInner {}
 impl Drop for PrivateKeyInner {
     fn drop(&mut self) {
         fn assert_will_zeroize_on_drop(_value: &mut impl ZeroizeOnDrop) {
-            // checks that `zeroize` feature of `ed25519-dalek` crate is enabled
-            // actual zeroize will be in `impl Drop` for nested key
+            // Each backend owns the zeroization of its private key material.
         }
         match self {
             PrivateKeyInner::Ed25519(key) => {

@@ -187,6 +187,33 @@ impl Client {
         block: &iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock,
         now_unix_ms: u64,
     ) -> Result<iroha_data_model::sorafs::provider_admission::discovery::account_read::VerifiedAccountReadProviderV1>{
+        self.get_account_read_provider_discovery_with_custody_originals(
+            provider,
+            native_schema,
+            block,
+            now_unix_ms,
+        )
+        .map(|(discovery, _)| discovery)
+    }
+
+    /// Authenticate the bounded account-read discovery and retain its original custody projection.
+    /// The returned World, owner and native record are moved from the same physical response.
+    /// An independent custody consumer must verify this projection against its own selected
+    /// owner, full signer binding, qualified schema and certified decision.
+    /// # Errors
+    /// A transport, response bound, admission, custody, scope or deadline check refused.
+    pub fn get_account_read_provider_discovery_with_custody_originals(
+        &self,
+        provider: iroha_data_model::sorafs::capacity::ProviderId,
+        native_schema: impl iroha_data_model::sumeragi_finality::WorldStateSchemaPolicyV1,
+        block: &iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock,
+        now_unix_ms: u64,
+    ) -> Result<(
+        iroha_data_model::sorafs::provider_admission::discovery::account_read::VerifiedAccountReadProviderV1,
+        iroha_data_model::sorafs::stream_token_custody::proof::StreamTokenCustodyProofV1,
+    )>{
+        use iroha_data_model::sorafs::stream_token_custody::proof::StreamTokenCustodyProofV1;
+
         let proof = self.read_provider_discovery_frame(provider, block)?;
         let verified = proof.verify_account_read(
             self.chain.as_ref(),
@@ -197,7 +224,14 @@ impl Client {
             now_unix_ms,
         )?;
         self.ensure_activation_evidence_deadline()?;
-        Ok(verified)
+        Ok((
+            verified,
+            StreamTokenCustodyProofV1 {
+                world: proof.world,
+                owner: proof.owner,
+                current: proof.stream_token,
+            },
+        ))
     }
 
     /// Read current native `StreamToken` control for an independently selected signer binding.
@@ -442,7 +476,7 @@ impl Client {
         if response.status() != StatusCode::OK {
             let failure = Self::decode_finality_attestation_failure(
                 &response,
-                1,
+                Some(1),
                 challenge,
                 expected_node,
                 self.network_id,
@@ -537,16 +571,15 @@ impl Client {
             ActivationEvidenceReadAuth::Public,
         )?;
         if response.status() != StatusCode::OK {
-            let Some(height) = height else {
+            if height.is_none() && norito::core::decode_limits_active() {
                 return Err(eyre!(
                     "durable-tip attestation unavailable (HTTP {})",
                     response.status()
                 ));
-            };
-
+            }
             let failure = Self::decode_finality_attestation_failure(
                 &response,
-                height.get(),
+                height.map(NonZeroU64::get),
                 challenge,
                 expected_node,
                 self.network_id,
@@ -554,7 +587,7 @@ impl Client {
             if let Some(progress) = failure.tip_mismatch {
                 return Err(BridgeFinalityAttestationTipMismatch::from_response(
                     progress,
-                    height,
+                    NonZeroU64::new(failure.height).ok_or_else(|| eyre!("zero failure height"))?,
                     challenge,
                     expected_node,
                     self.network_id,

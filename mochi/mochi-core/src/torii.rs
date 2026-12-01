@@ -3,7 +3,10 @@
 //! The client focuses on generating canonical endpoints and providing async
 //! helpers for common HTTP interactions. Ledger streams use the account-bound
 //! Rust SDK; Mochi owns only summaries, fanout and local reconnect policy.
-use crate::compose::{InstructionPermission, SigningAuthority};
+use crate::{
+    compose::{InstructionPermission, SigningAuthority},
+    encode_lower_hex,
+};
 use futures::{StreamExt, future::join_all};
 use iroha::client::AccountClient;
 use iroha_crypto::{HashOf, KeyPair};
@@ -894,15 +897,6 @@ const SMOKE_EXACT_RESUBMIT_DELAY: Duration = Duration::from_millis(250);
 const SMOKE_EXACT_RESUBMIT_INTERVAL: Duration = Duration::from_secs(1);
 const TRANSACTION_DISPATCH_OUTCOME_UNKNOWN_REJECT_CODE: &str =
     "transaction_dispatch_outcome_unknown";
-fn encode_lower_hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        encoded.push(DIGITS[usize::from(*byte >> 4)] as char);
-        encoded.push(DIGITS[usize::from(*byte & 0x0f)] as char);
-    }
-    encoded
-}
 fn unix_time_now() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -412,19 +412,18 @@ fn page(kind: StateQueryKind, entries: Vec<mochi_core::StateEntry>) -> StatePage
 
 /// Presentation data for the running-network views, shaped like genuine observations and
 /// built on the real generation's identities. It is never submitted or claimed as ledger state.
-fn fixture_observations(desktop: &mut Desktop, network: &ManagedNetwork) {
+fn fixture_observations(desktop: &mut Desktop, network: &ManagedNetwork, xor: &str) {
     let discriminant = network.address_discriminant();
     let _guard = iroha_data_model::account::address::ChainDiscriminantGuard::enter(discriminant);
     let developer = network.prepared().context.account_id.clone();
-    let definition = |seed: u8| {
-        let mut bytes = [seed; 16];
+    let matcha = {
+        let mut bytes = [42; 16];
         bytes[6] = (bytes[6] & 0x0f) | 0x40;
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
         iroha_data_model::asset::id::AssetDefinitionId::from_uuid_bytes(bytes)
             .unwrap()
             .to_string()
     };
-    let (xor, matcha) = (definition(7), definition(42));
     let friends = (0..3)
         .map(|_| mochi_core::GeneratedAccount::generate().account_literal(discriminant))
         .collect::<Vec<_>>();
@@ -454,13 +453,13 @@ fn fixture_observations(desktop: &mut Desktop, network: &ManagedNetwork) {
         )
     };
     let holdings = vec![
-        holding(&xor, &developer, "999750"),
+        holding(xor, &developer, "999750"),
         holding(&matcha, &developer, "5000"),
-        holding(&xor, &friends[0], "250"),
-        holding(&xor, &friends[1], "75.5"),
+        holding(xor, &friends[0], "250"),
+        holding(xor, &friends[1], "75.5"),
         holding(&matcha, &friends[1], "12"),
     ];
-    let definitions = [(&xor, "XOR"), (&matcha, "MATCHA")]
+    let definitions = [(xor, "XOR"), (matcha.as_str(), "MATCHA")]
         .into_iter()
         .map(|(id, name)| {
             let json = format!("{{\"id\": \"{id}\", \"name\": \"{name}\"}}");
@@ -578,6 +577,12 @@ fn design_previews_with_a_real_generation() {
     light.capture(&mut desktop, &out.join("01-welcome.ppm"));
 
     // The genuine Quickstart: dispatch, working state and its exact outcome.
+    let mut cleanup = LiveWalkthroughCleanup {
+        temporary: Some(temporary),
+        workspace: workspace.clone(),
+        network: None,
+        stopped: false,
+    };
     desktop.quickstart();
     assert!(desktop.busy, "Quickstart dispatched");
     light.capture(&mut desktop, &out.join("02-quickstart-working.ppm"));
@@ -587,9 +592,24 @@ fn design_previews_with_a_real_generation() {
         "localnet creation finished"
     );
     light.capture(&mut desktop, &out.join("03-quickstart-outcome.ppm"));
+    assert!(desktop.error.is_none(), "Quickstart: {:?}", desktop.error);
+    assert!(desktop.ready(), "Quickstart selects the Ready localnet");
     let network = workspace.network(Some("local")).unwrap();
-    let _stop = StopOnDrop(Some((workspace.clone(), network.clone())));
-    let failure = desktop.error.take();
+    cleanup.network = Some(network.clone());
+    assert!(
+        wait_until(&mut desktop, Duration::from_secs(60), |desktop| {
+            desktop.ledger.is_some() || desktop.ledger_error.is_some()
+        }),
+        "ledger read finished"
+    );
+    assert!(desktop.ledger_error.is_none(), "{:?}", desktop.ledger_error);
+    let ledger = desktop.ledger.as_ref().unwrap();
+    let funding = ledger
+        .holdings_of(&network.prepared().context.account_id)
+        .iter()
+        .find(|holding| ledger.asset_label(&holding.definition) == "XOR")
+        .expect("the generated developer account holds XOR")
+        .clone();
 
     // Running-network views on the real generation, with staged phases and fixture
     // observations. Automatic observation and streams are paused so nothing replaces them.
@@ -615,7 +635,7 @@ fn design_previews_with_a_real_generation() {
     stage(&mut desktop, ManagedPhase::Starting, None);
     light.capture(&mut desktop, &out.join("04-home-starting.ppm"));
     stage(&mut desktop, ManagedPhase::Ready, None);
-    fixture_observations(&mut desktop, &network);
+    fixture_observations(&mut desktop, &network, &funding.definition);
     light.capture(&mut desktop, &out.join("05-home.ppm"));
     // Validator 4 is still two blocks short of the height an earlier read saw.
     desktop.block_tips.observed[3] = fixture_tip(12);
@@ -623,12 +643,8 @@ fn design_previews_with_a_real_generation() {
     desktop.block_tips.observed[3] = fixture_tip(14);
     desktop.view = View::Accounts;
     light.capture(&mut desktop, &out.join("06-accounts.ppm"));
-    let developer = network.prepared().context.account_id.clone();
-    let funding = desktop.ledger.as_ref().unwrap().holdings_of(&developer)[0]
-        .asset
-        .to_owned();
     desktop.quick.kind = accounts::QuickKind::NewAccount;
-    desktop.quick.asset = funding;
+    desktop.quick.asset = funding.asset;
     desktop.quick.fund = "250".into();
     desktop.quick.generated = Some(mochi_core::GeneratedAccount::generate());
     desktop.review_quick_action();
@@ -685,8 +701,12 @@ fn design_previews_with_a_real_generation() {
     desktop.view = View::Home;
     stage(&mut desktop, ManagedPhase::Stopped, None);
     light.capture(&mut desktop, &out.join("18-home-stopped.ppm"));
-    stage(&mut desktop, ManagedPhase::Failed, failure);
+    stage(&mut desktop, ManagedPhase::Failed, None);
     light.capture(&mut desktop, &out.join("19-home-failed.ppm"));
+    cleanup
+        .stop()
+        .expect("stop the captured preview generation");
+    drop(cleanup.temporary.take());
 }
 
 /// The Proofs view in every state, both themes and two widths. Reports are fixtures: they assert

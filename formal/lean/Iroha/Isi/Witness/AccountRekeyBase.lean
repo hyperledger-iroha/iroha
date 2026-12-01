@@ -149,4 +149,40 @@ def ledgerOf (more : List AccountId) (holder : AccountId) : Ledger where
   supply d := if d = ⟨10⟩ then 50 else 0
   account a := [alice, bob].contains a || more.contains a
 
+def key (a : AccountId) : AssetKey := ⟨a, ⟨10⟩, .global⟩
+
+def noAuthz : Authz := ⟨fun _ => [], fun _ => [], fun _ => none⟩
+
+/-! ### A registered multisig account
+
+Its identity is derived from its specification; it holds the 50 units, a native record with matching
+metadata copies, a posting for each signatory, and the multisig and signatory roles. -/
+
+def specOf (signers : List AccountId) (quorum : UInt16) : Native.Spec :=
+  ⟨signers.map fun a => (a, 1), quorum, 3600⟩
+
+def idOf (s : Native.Spec) : AccountId :=
+  account (.multisig s.quorum (s.signatories.map fun m => (m.1.id, m.2.toUInt16)))
+
+def signersOf (s : Native.Spec) : List AccountId := s.signatories.map Prod.fst
+
+def msAuthz (s : Native.Spec) : Authz where
+  direct _ := []
+  roles a :=
+    if (signersOf s).contains a then [roleName none (idOf s), roleName none a]
+    else if a = idOf s then roleName none (idOf s) :: (signersOf s).map (roleName none) else []
+  rolePerms r :=
+    if r = roleName none (idOf s) || (signersOf s).any (fun a => r = roleName none a) then some []
+    else none
+
+def msState (s : Native.Spec) : Whole.State :=
+  {base with
+    assetKeys := [key (idOf s)]
+    data := fun a => if a = idOf s then some ⟨[("k", "v")], []⟩ else none
+    native := ⟨fun a => if a = idOf s then some (some ⟨idOf s, none, s⟩) else none,
+      fun a => if a = idOf s then some (some s) else none,
+      fun a => if a = idOf s then some (some none) else none⟩
+    memberships := fun a => if (signersOf s).contains a then some (some [idOf s]) else none
+    dir := {base.dir with accounts := (ledgerOf [idOf s] (idOf s)).account}}
+
 end Iroha.Isi.Witness.AccountRekey

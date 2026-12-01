@@ -10,7 +10,7 @@ open Iroha Iroha.Isi.Asset
 
 def batchWorld : World Batch.State := ⟨ledger0, emptyAuthz, ⟨num0, fun _ => []⟩⟩
 
-def leg1 : Batch.Entry := ⟨"leg-1", def1, alice, bob, units5⟩
+def leg1 : Batch.Entry := ⟨"leg-1", def1, alice, bob, numericUnits5⟩
 def leg2 : Batch.Entry := ⟨"leg-2", def1, alice, bob, 2 * 10 ^ 28⟩
 
 theorem atomic_batch_succeeds : (Batch.Atomic.exec alice [leg1, leg2]).succeeds batchWorld = true := by

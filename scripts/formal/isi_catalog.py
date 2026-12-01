@@ -9,8 +9,9 @@ sources, and the exporter of the catalog report that Mochi shows. It fails when:
   an identifier that is not registered, or a boxed instruction misses one of its variants;
 * an entry has no exact characterization (or refusal) or no effect class, an entry that can succeed
   has no authority theorem or no success witness (so its characterization could be vacuous), a
-  theorem rests on an axiom other than Lean's own `propext`, `Quot.sound` and `Classical.choice`, or a source file of
-  the project contains `sorry`, `axiom`, `native_decide` or `unsafe`;
+  characterization is stated in terms of its own model, a theorem rests on an axiom other than
+  Lean's own `propext`, `Quot.sound` and `Classical.choice`, or a source file of the project contains
+  `sorry`, `axiom`, `native_decide` or `unsafe`;
 * a Rust anchor does not resolve to exactly one item, or the item's source differs from the digest
   pinned in `formal/lean/anchors.json` (the model must be re-reviewed, then `--refresh`);
 * a production write to the numeric balance tables or definition totals appears outside the pinned
@@ -344,6 +345,8 @@ def coverage_problems(entries: list[dict], registered: dict[str, str], variants:
             extra = sorted(set(fact["axioms"]) - ALLOWED_AXIOMS)
             if extra:
                 problems.append(f"{label}: {fact['theorem']} uses {', '.join(extra)}")
+            if fact.get("circular"):
+                problems.append(f"{label}: {fact['theorem']} is stated in terms of its own model")
     for wire in sorted(set(registered) - set(by_wire)):
         problems.append(f"{wire}: not in the catalog")
     for wire in sorted(set(by_wire) - set(registered)):

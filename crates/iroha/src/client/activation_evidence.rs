@@ -80,7 +80,7 @@ impl Client {
     /// Decode the sole bounded failure schema with exact HTTP and request bindings.
     fn decode_finality_attestation_failure(
         response: &Response<Vec<u8>>,
-        height: u64,
+        height: Option<u64>,
         challenge: [u8; 32],
         expected_node: &iroha_model_base::peer::PeerId,
         network_id: NetworkId,
@@ -131,8 +131,20 @@ impl Client {
         if !details.is_empty() {
             return Err(eyre!("finality failure carries conflicting error details"));
         }
+        // The latest route selects the immutable view itself. Only a disagreement
+        // with the separately sampled driver can represent progress for this selector.
         if failure.reason.http_status_code() != status.as_u16()
-            || !failure.matches(height, challenge, expected_node, network_id)
+            || !failure.matches(
+                height.unwrap_or(failure.height),
+                challenge,
+                expected_node,
+                network_id,
+            )
+            || (height.is_none()
+                && failure
+                    .tip_mismatch
+                    .as_ref()
+                    .is_some_and(|progress| progress.requested_height != progress.applied_height))
         {
             return Err(eyre!(
                 "finality failure differs from exact request/status bindings"

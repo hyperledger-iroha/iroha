@@ -42,25 +42,25 @@ def controlledWorld (r : Escrow.Row) : World Locks.Native.State := ⟨custodyLed
 /-- The controller opens a lock funded by account 1, with the id derived from its key. -/
 def openArgs : OpenArgs := ⟨0x49434c31 * 2 ^ 224 + 1, ⟨0⟩, buyer, 1, some ctrl, some 50, []⟩
 
-theorem open_succeeds :
+theorem controlled_open_succeeds :
     (ControlledOpen.exec ctrl openArgs ⟨seller, terms, [1]⟩).succeeds
       ⟨sellerLedger, grant, {stateOf lock with contract}⟩ = true := by
   decide +kernel
-witness "iroha.asset.lock.controlled.open.v1" := open_succeeds
+witness "iroha.asset.lock.controlled.open.v1" := controlled_open_succeeds
 
-theorem drawdown_succeeds :
+theorem controlled_drawdown_succeeds :
     (ControlledDrawdown.exec ctrl 7 none 1 1).succeeds (controlledWorld controlledRow) = true := by
   decide +kernel
-witness "iroha.asset.lock.controlled.drawdown.v1" := drawdown_succeeds
+witness "iroha.asset.lock.controlled.drawdown.v1" := controlled_drawdown_succeeds
 
-theorem cancel_succeeds :
+theorem controlled_cancel_succeeds :
     (ControlledCancel.exec ctrl 7 none 1).succeeds (controlledWorld controlledRow) = true := by
   decide +kernel
-witness "iroha.asset.lock.controlled.cancel.v1" := cancel_succeeds
+witness "iroha.asset.lock.controlled.cancel.v1" := controlled_cancel_succeeds
 
-theorem expire_succeeds :
+theorem controlled_expire_succeeds :
     (ControlledExpire.exec ctrl 7 none).succeeds (controlledWorld controlledRow) = true := by
   decide +kernel
-witness "iroha.asset.lock.controlled.expire.v1" := expire_succeeds
+witness "iroha.asset.lock.controlled.expire.v1" := controlled_expire_succeeds
 
 end Iroha.Isi.Witness.Lock

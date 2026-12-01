@@ -1476,12 +1476,10 @@ produce the same semantic result as the scalar path or fall back:
   portable CRC64-XZ fallback; any mismatch marks the helper unavailable and the
   call is recomputed on CPU.
 - CPU SIMD CRC64 candidates are selected only after startup parity checks against
-  the portable fallback. On CPUs with PCLMULQDQ or PMULL, the kernel processes
-  full 128-byte blocks in eight parallel lanes. It folds the remaining 16-byte
-  words and an optional 8-byte word over GF(2) before Barrett reduction. At most
-  seven trailing bytes need table lookups. Targets whose SIMD kernel fails the
-  check use the portable slicing-by-16 tables instead.
-  The portable tail processes eight bytes together when available.
+  the portable fallback. Targets whose SIMD kernel fails the check use the
+  portable slicing-by-16 tables instead. PMULL and PCLMULQDQ fold complete
+  16-byte blocks at any input alignment, with eight independent accumulators
+  per 128-byte group. The portable tail processes eight bytes together when available.
 - GPU zstd compression is validated by requiring sampled GPU output to be a
   single zstd frame, decoding it on CPU, and comparing the uncompressed bytes to
   the original payload. GPU helpers may emit different valid single-frame zstd
@@ -1800,6 +1798,14 @@ dictionary size and also support explicitly forcing either layout. Their
 adaptive encoder can use a dictionary when the repeated names exceed the
 32-bit offset range, or AoS when neither column representation fits.
 The descriptor records the chosen column layout.
+
+For Rust three-column `(u64, &str, bool)` rows, the dictionary descriptor requires
+fixed-width IDs. Let `S` be the bytes saved by eligible delta IDs, including
+the alignment before the name offsets. The plain blob has no trailing padding
+before the flag bitset. A dictionary wins exactly when
+`4 * (d + 1) + 4 * ceil(U/4) < B - S`. Ties use offsets. A repeated name
+blob that exceeds the u32 offset range can still use a representable dictionary.
+Tagged adaptive encoding falls back to AoS if neither representation fits.
 
 For enum `Code(u32)` values, the Rust adaptive encoder counts the ZigZag
 varint bytes between consecutive codes, including codes separated by `Name`

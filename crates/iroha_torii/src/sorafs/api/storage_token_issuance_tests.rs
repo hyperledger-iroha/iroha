@@ -1,5 +1,26 @@
 // Token issuance regressions.
 
+#[test]
+fn signer_unavailability_labels_only_the_shared_gateway_refusals() {
+    use StreamTokenIssuerError as Error;
+    for (error, reason) in [
+        (Error::RuntimeSignerUnavailable, "runtime_unavailable"),
+        (Error::SignerEvidenceInvalid, "evidence_invalid"),
+        (Error::SignerStateChanged, "state_changed"),
+        (Error::SignerFinalityUnavailable, "finality_unavailable"),
+        (Error::SignerClockRollback, "clock_rollback"),
+    ] {
+        assert_eq!(signer_unavailability_reason(&error), Some(reason));
+    }
+    for error in [
+        Error::RuntimeSignerRefused,
+        Error::BeforeProviderTipAdvanced,
+        Error::IssuanceQuotaStateUnavailable,
+    ] {
+        assert_eq!(signer_unavailability_reason(&error), None);
+    }
+}
+
 #[tokio::test]
 async fn storage_token_issues_signed_response() {
     let context = token_test_context();

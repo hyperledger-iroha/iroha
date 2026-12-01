@@ -116,7 +116,7 @@ def compareTarget (s : State) (i : Input) (id : DataSpaceId) : Check (Option Nat
     | some old => do
       let row ← need (a.bindings old) .policy
       check (row.name == i.name)
-      return if Activation.expired a.dir.now row then none else some old
+      pure (if Activation.expired a.dir.now row then none else some old)
   check (live == i.previous) .malformed
   check (live != some i.addr)
   if let some old := live then

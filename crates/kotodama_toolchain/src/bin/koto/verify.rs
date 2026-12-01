@@ -92,9 +92,12 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
     if let Some(directory) = &emit_lean {
         write_lean(directory, &report)?;
     }
+    let mut lean_version = None;
     if let Some(project) = &lean {
+        let version = lean_version_of(project)?;
         let status = check_with_lean(project, &report)?;
-        note_checker(&mut document, "lean", status);
+        note_checker(&mut document, "lean", &version, status);
+        lean_version = Some(version);
         if status != "checked" {
             return Err(KotoError::Failed(format!(
                 "Lean rejected a certificate of `{}`",
@@ -108,7 +111,12 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
         write(path, &format!("{rendered}\n"))?;
     }
     match format {
-        VerifyFormat::Human => print!("{}", table(&report, &display_path(&source))),
+        VerifyFormat::Human => {
+            print!("{}", table(&report, &display_path(&source)));
+            if let Some(version) = lean_version {
+                println!("  Lean {version} accepted every certificate");
+            }
+        }
         VerifyFormat::Json => println!("{rendered}"),
     }
     if report.is_proved() {
@@ -180,6 +188,18 @@ fn write_lean(directory: &Path, report: &VerificationReport) -> Result<(), KotoE
     Ok(())
 }
 
+/// The Lean version that the project pins.
+fn lean_version_of(project: &Path) -> Result<String, KotoError> {
+    let path = project.join("lean-toolchain");
+    let pinned = std::fs::read_to_string(&path)
+        .map_err(|error| KotoError::Io(format!("cannot read `{}`: {error}", path.display())))?;
+    let pinned = pinned.trim();
+    Ok(pinned
+        .rsplit_once(":v")
+        .map_or(pinned, |(_, version)| version)
+        .to_owned())
+}
+
 /// Check every exported certificate with the project's pinned Lean.
 fn check_with_lean(project: &Path, report: &VerificationReport) -> Result<&'static str, KotoError> {
     let lake = |arguments: &[&std::ffi::OsStr]| {
@@ -226,12 +246,12 @@ fn tempfile_directory() -> Result<PathBuf, KotoError> {
 }
 
 /// Add an independent checker's result to the document.
-fn note_checker(document: &mut Value, name: &str, status: &str) {
+fn note_checker(document: &mut Value, name: &str, version: &str, status: &str) {
     if let Value::Object(fields) = document
         && let Some(Value::Array(checkers)) = fields.get_mut("checkers")
     {
         checkers.push(Value::Object(
-            [("name", name), ("status", status)]
+            [("name", name), ("version", version), ("status", status)]
                 .into_iter()
                 .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())))
                 .collect(),
@@ -344,6 +364,24 @@ mod tests {
         let text = json::to_json(&value).expect("serializes");
         assert!(text.contains("\"source\":\"gate.ko\""), "{text}");
         assert!(text.contains("\"source_hash\":\"abc\""), "{text}");
+    }
+
+    #[test]
+    fn an_independent_checker_is_listed_with_its_version() {
+        let project = tempfile_directory().expect("a private directory");
+        std::fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.30.0\n")
+            .expect("a toolchain pin");
+        let version = lean_version_of(&project).expect("a pinned version");
+        std::fs::remove_dir_all(&project).expect("remove the directory");
+        assert_eq!(version, "4.30.0");
+        assert!(lean_version_of(&project).is_err());
+        let mut value = document(&report(SOURCE), "gate.ko", "abc");
+        note_checker(&mut value, "lean", &version, "checked");
+        let text = json::to_json(&value).expect("serializes");
+        assert!(
+            text.contains("{\"name\":\"lean\",\"status\":\"checked\",\"version\":\"4.30.0\"}"),
+            "{text}"
+        );
     }
 
     #[test]

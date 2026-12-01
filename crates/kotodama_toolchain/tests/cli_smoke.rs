@@ -257,7 +257,9 @@ fn koto(cwd: &std::path::Path, args: &[&str]) -> std::process::Output {
 #[test]
 fn every_subcommand_answers_help_and_the_binary_reports_its_version() {
     let cwd = out_dir();
-    for command in ["check", "build", "test", "fmt", "doc", "explain", "lsp"] {
+    for command in [
+        "check", "verify", "build", "test", "fmt", "doc", "explain", "lsp",
+    ] {
         for flag in ["--help", "-h"] {
             let output = koto(&cwd, &[command, flag]);
             assert!(output.status.success(), "{command} {flag}");

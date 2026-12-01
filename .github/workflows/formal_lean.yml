@@ -10,7 +10,8 @@ on:
       - "pytests/scripts/isi_catalog_test.py"
       - "crates/kotodama_verify/**"
       - "crates/iroha_core/src/**"
-      - "crates/iroha_data_model/src/isi/**"
+      - "crates/iroha_data_model/src/**"
+      - "crates/iroha_executor_data_model/src/**"
       - ".github/workflows/formal_lean.yml"
   workflow_dispatch:
 
