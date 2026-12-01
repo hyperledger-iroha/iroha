@@ -133,6 +133,7 @@ SOURCE_FILES = (
     "contracts/sccp-fees.tolk",
     "contracts/sccp-finality.tolk",
     "contracts/sccp-messages.tolk",
+    "contracts/sccp-profile.tolk",
     "contracts/sccp-recovery.tolk",
     "contracts/sccp-recovery-wire.tolk",
     "contracts/sccp-storage.tolk",
@@ -571,6 +572,9 @@ def load_compiled_code(name: str, project: Path = PROJECT) -> Cell:
 TAG_COMMITTEE = b"SCCP/COMMITTEE/V1"
 KEY_BYTES = 48
 KEYS_PER_CHUNK = 2
+# `GLOBALID` of the two TON profiles (specs/sccp.md §2.1); a minter binds one
+# of them as the first field of its `minter_config` (§5.3.1).
+TON_GLOBAL_IDS = {"ton-mainnet": -239, "ton-testnet": -3}
 MIN_COMMITTEE_SIZE = 4
 MAX_COMMITTEE_SIZE = 31
 
@@ -622,6 +626,7 @@ def key_chunks(keys: Sequence[bytes]) -> Cell:
 
 
 def minter_initial_data(
+    global_id: int,
     network_id: int,
     consensus_instance: int,
     route_revision: int,
@@ -635,12 +640,17 @@ def minter_initial_data(
 ) -> Dict[str, Cell]:
     """Canonical initial minter data of §5.3.1 for a deployment pinned to a generation.
 
+    `global_id` is the TON `GLOBALID` the deployment is bound to, the first
+    field of `minter_config`: −239 (`ton-mainnet`) or −3 (`ton-testnet`).
+
     Returns the named cells: `root` (`minter_data`), `config`, `initial_pin`,
     `committee`, `checkpoints`, `recovery` and `keys` (the first `KeyChunk`). The pinned
     root is the committee root of `keys`, so the stored committee is bound to
     the pin by construction.
     """
 
+    if global_id not in TON_GLOBAL_IDS.values():
+        raise TonBuilderError("the bound TON global id is -239 (ton-mainnet) or -3 (ton-testnet)")
     if generation < 1 or start_height < 1:
         raise TonBuilderError("the pinned generation and start height are at least 1")
     if not 0 < max_supply < 1 << 96:
@@ -651,8 +661,8 @@ def minter_initial_data(
         .uint(until_ms, 64).end()
     )
     config = (
-        Builder().uint(network_id, 256).uint(consensus_instance, 256).uint(route_revision, 32)
-        .coins(max_supply).ref(pin).ref(wallet_code).ref(bucket_code).end()
+        Builder().int(global_id, 32).uint(network_id, 256).uint(consensus_instance, 256)
+        .uint(route_revision, 32).coins(max_supply).ref(pin).ref(wallet_code).ref(bucket_code).end()
     )
     keys_cell = key_chunks(keys)
     # root, until_ms, start, high = start − 1, generation, n, keys
@@ -713,6 +723,7 @@ COMMIT_PREIMAGE_HEAD_BYTES = 101
 VECTOR_BAD_INDEX_EXIT = 65000
 
 TON_NETWORK = "ton-mainnet"
+TON_TESTNET_NETWORK = "ton-testnet"
 EVENT_BUILDERS = {
     "SccpCertificate",
     "SccpCheckpointed",
@@ -992,15 +1003,18 @@ def _render_committees(finality: Any, stateinit: Any) -> str:
         )
         out.append(f"const VEC_COMMITTEE_{_upper(name)}_ROOT = {_word(committee['root'])}\n\n")
     out.append("/// Canonical KeyChunk list hashes from `ton_stateinit_v1.json`.\n")
+    key_cells: Dict[str, str] = {}
     for vector in stateinit["vectors"]:
         name = vector["committee"]
         committee = finality["committees"][name]
         if vector["keys"] != [key[2:] for key in committee["keys"]]:
             raise TonBuilderError(f"StateInit vector {name} has other committee keys")
-        out.append(
-            f"const VEC_KEYS_{_upper(name)}_CELL_HASH = "
-            f"{_word('0x' + vector['initial_data']['keys'][0]['hash'])}\n"
-        )
+        key_cell = vector["initial_data"]["keys"][0]["hash"]
+        # the vectors of one committee (one per TON profile) share its KeyChunk list
+        if key_cells.setdefault(name, key_cell) != key_cell:
+            raise TonBuilderError(f"StateInit vectors of committee {name} disagree on its KeyChunk list")
+    for name, key_cell in key_cells.items():
+        out.append(f"const VEC_KEYS_{_upper(name)}_CELL_HASH = {_word('0x' + key_cell)}\n")
     return "".join(out) + "\n"
 
 
@@ -1199,10 +1213,10 @@ def _render_upstream_hash_to_g2(bls: Any) -> str:
     )
 
 
-def _render_control_leaves(control: Any, minter_word: str) -> str:
+def _control_leaf_rows(control: Any, minter_word: str, network: str) -> List[Tuple[str, str]]:
     rows = []
     for row in control["controls"]:
-        if row["target"] != TON_NETWORK:
+        if row["target"] != network:
             continue
         if row["destination_word"] != minter_word:
             raise TonBuilderError("a TON control leaf commits to another destination word")
@@ -1226,57 +1240,104 @@ def _render_control_leaves(control: Any, minter_word: str) -> str:
         )
         rows.append((comment, _struct(fields)))
     if not rows:
-        raise TonBuilderError("control_v1.json holds no TON control leaf")
+        raise TonBuilderError(f"control_v1.json holds no {network} control leaf")
+    return rows
+
+
+def _render_control_leaves(control: Any, minter_word: str) -> str:
+    mainnet = _control_leaf_rows(control, minter_word, TON_NETWORK)
+    testnet = _control_leaf_rows(control, minter_word, TON_TESTNET_NETWORK)
     return (
-        "/// A §3.4 control leaf of the TON lane (`controls` of `control_v1.json`\n"
-        "/// with target ton-mainnet, destination word `VEC_MINTER_ACCOUNT_ID`): its\n"
-        "/// fields, the two `HASHEXT` builders of the 199-byte preimage (125 and 74\n"
-        "/// bytes) and the leaf.\n"
+        "/// A §3.4 control leaf of a TON lane (`controls` of `control_v1.json`\n"
+        "/// with target ton-mainnet or ton-testnet, destination word\n"
+        "/// `VEC_MINTER_ACCOUNT_ID`): its fields, the two `HASHEXT` builders of the\n"
+        "/// 199-byte preimage (125 and 74 bytes) and the leaf.\n"
         "struct VecControlLeaf {\n    routeRevision: int\n    controlNonce: int\n    track: int\n"
         "    parliamentPaused: bool\n    fastPauseUntilMs: int\n    certificateId: int\n"
         "    effectHash: int\n    b1: slice\n    b2: slice\n    leaf: int\n}\n\n"
-        f"const VEC_CONTROL_LEAF_COUNT = {len(rows)}\n\n"
-        + _lookup("vecControlLeaf", "VecControlLeaf", rows, "Row `index` of the TON control leaves.")
+        f"const VEC_CONTROL_LEAF_COUNT = {len(mainnet)}\n\n"
+        + _lookup(
+            "vecControlLeaf", "VecControlLeaf", mainnet,
+            "Row `index` of the control leaves of the ton-mainnet lane.",
+        )
+        + f"const VEC_TESTNET_CONTROL_LEAF_COUNT = {len(testnet)}\n\n"
+        + _lookup(
+            "vecTestnetControlLeaf", "VecControlLeaf", testnet,
+            "Row `index` of the control leaves of the ton-testnet lane.",
+        )
     )
 
 
-def _render_payloads(payloads: Any) -> str:
+def _render_lane_payloads(payloads: Any, network: str, fun_prefix: str, const_prefix: str) -> str:
+    """The two §3.2 directions of one TON profile: `vec{fun_prefix}…` and `VEC_{const_prefix}…`."""
+
     rows = {row["label"]: row for row in payloads["directions"]}
-    inbound = rows[f"sora-taira->{TON_NETWORK}"]
-    outbound = rows[f"{TON_NETWORK}->sora-taira"]
+    inbound = rows[f"sora-taira->{network}"]
+    outbound = rows[f"{network}->sora-taira"]
     account = lambda value: "0x" + _hex_body(value)[8:]  # noqa: E731
     for value in (inbound["recipient"], outbound["sender"]):
         if len(_hex_body(value)) != 72 or _hex_body(value)[:8] != "00000000":
             raise TonBuilderError("a TON account of payload_v1.json is not a workchain-0 account36")
     return "".join(
         [
-            "// The §3.2 payloads of the TON lane (`directions` of `payload_v1.json`).\n\n",
+            f"// The §3.2 payloads of the {network} lane (`directions` of `payload_v1.json`).\n\n",
             _array_fun(
-                "vecInboundPayloadPieces", "slice", _pieces(inbound["payload"]),
-                "The Taira→TON payload in 127-byte pieces.",
+                f"vec{fun_prefix}InboundPayloadPieces", "slice", _pieces(inbound["payload"]),
+                f"The Taira→TON payload of {network} in 127-byte pieces.",
             ),
-            f"const VEC_INBOUND_NONCE = {_word(inbound['nonce'])}\n",
-            f"const VEC_INBOUND_REVISION = {_word(inbound['route_revision'])}\n",
-            f"const VEC_INBOUND_DEADLINE_MS = {_word(inbound['deadline_ms'])}\n",
-            f"const VEC_INBOUND_AMOUNT = {_word(inbound['amount'])}\n",
-            f"const VEC_INBOUND_RECIPIENT = {_word(account(inbound['recipient']))}\n",
-            f"const VEC_INBOUND_PAYLOAD_HASH = {_word(inbound['payload_hash'])}\n",
-            f"const VEC_INBOUND_MESSAGE_ID = {_word(inbound['message_id'])}\n\n",
+            f"const VEC_{const_prefix}INBOUND_NONCE = {_word(inbound['nonce'])}\n",
+            f"const VEC_{const_prefix}INBOUND_REVISION = {_word(inbound['route_revision'])}\n",
+            f"const VEC_{const_prefix}INBOUND_DEADLINE_MS = {_word(inbound['deadline_ms'])}\n",
+            f"const VEC_{const_prefix}INBOUND_AMOUNT = {_word(inbound['amount'])}\n",
+            f"const VEC_{const_prefix}INBOUND_RECIPIENT = {_word(account(inbound['recipient']))}\n",
+            f"const VEC_{const_prefix}INBOUND_PAYLOAD_HASH = {_word(inbound['payload_hash'])}\n",
+            f"const VEC_{const_prefix}INBOUND_MESSAGE_ID = {_word(inbound['message_id'])}\n\n",
             _array_fun(
-                "vecOutboundPayloadPieces", "slice", _pieces(outbound["payload"]),
-                "The TON→Taira payload of a burn in 127-byte pieces.",
+                f"vec{fun_prefix}OutboundPayloadPieces", "slice", _pieces(outbound["payload"]),
+                f"The TON→Taira payload of a {network} burn in 127-byte pieces.",
             ),
             _array_fun(
-                "vecOutboundRecipientPieces", "slice", _pieces(outbound["recipient"]),
+                f"vec{fun_prefix}OutboundRecipientPieces", "slice", _pieces(outbound["recipient"]),
                 "The `taira_account` recipient bytes of that burn.",
             ),
-            f"const VEC_OUTBOUND_NONCE = {_word(outbound['nonce'])}\n",
-            f"const VEC_OUTBOUND_REVISION = {_word(outbound['route_revision'])}\n",
-            f"const VEC_OUTBOUND_AMOUNT = {_word(outbound['amount'])}\n",
-            f"const VEC_OUTBOUND_SENDER = {_word(account(outbound['sender']))}\n",
-            f"const VEC_OUTBOUND_PAYLOAD_HASH = {_word(outbound['payload_hash'])}\n",
-            f"const VEC_OUTBOUND_MESSAGE_ID = {_word(outbound['message_id'])}\n\n",
+            f"const VEC_{const_prefix}OUTBOUND_NONCE = {_word(outbound['nonce'])}\n",
+            f"const VEC_{const_prefix}OUTBOUND_REVISION = {_word(outbound['route_revision'])}\n",
+            f"const VEC_{const_prefix}OUTBOUND_AMOUNT = {_word(outbound['amount'])}\n",
+            f"const VEC_{const_prefix}OUTBOUND_SENDER = {_word(account(outbound['sender']))}\n",
+            f"const VEC_{const_prefix}OUTBOUND_PAYLOAD_HASH = {_word(outbound['payload_hash'])}\n",
+            f"const VEC_{const_prefix}OUTBOUND_MESSAGE_ID = {_word(outbound['message_id'])}\n\n",
         ]
+    )
+
+
+def _render_profiles(payloads: Any) -> str:
+    """The `networks` rows of the two TON profiles (§2.1, §2.3) as the payload fixture states them."""
+
+    rows = {row["profile"]: row for row in payloads["networks"]}
+    out = ["// The TON profiles (`networks` of `payload_v1.json`): tag, SCCP domain,\n"
+           "// identity word and route id (ASCII as a big-endian integer, with its length).\n\n"]
+    for network, prefix in ((TON_NETWORK, "MAINNET"), (TON_TESTNET_NETWORK, "TESTNET")):
+        row = rows[network]
+        route = row["route_id"].encode("ascii")
+        if row["account_codec"] != 7 or _hex_body(row["network_bytes"]) != (
+            f"{row['tag']:02x}" + _hex_body(row["identity_word"])
+        ):
+            raise TonBuilderError(f"the {network} row of payload_v1.json is not a TON profile")
+        if int(row["identity_word"], 16) != (1 << 256) + TON_GLOBAL_IDS[network]:
+            raise TonBuilderError(f"the identity word of {network} is not int256 of its global id")
+        out.append(f"const VEC_TON_{prefix}_TAG = {_word(row['tag'])}\n")
+        out.append(f"const VEC_TON_{prefix}_DOMAIN = {_word(row['domain'])}\n")
+        out.append(f"const VEC_TON_{prefix}_IDENTITY_WORD = {_word(row['identity_word'])}\n")
+        out.append(f"const VEC_TON_{prefix}_ROUTE_ID = {_word('0x' + route.hex())}\n")
+        out.append(f"const VEC_TON_{prefix}_ROUTE_ID_LEN = {len(route)}\n\n")
+    return "".join(out)
+
+
+def _render_payloads(payloads: Any) -> str:
+    return (
+        _render_profiles(payloads)
+        + _render_lane_payloads(payloads, TON_NETWORK, "", "")
+        + _render_lane_payloads(payloads, TON_TESTNET_NETWORK, "Testnet", "TESTNET_")
     )
 
 
@@ -1374,7 +1435,9 @@ def fixture_coverage_counts() -> Dict[str, int]:
     history = load_fixture("history_v1.json")
     native = load_fixture("native_transfer_event_v1.json")
     return {
-        "payload_directions": sum(TON_NETWORK in row["label"] for row in payload["directions"]),
+        "payload_directions": sum(
+            network in row["label"] for row in payload["directions"] for network in TON_GLOBAL_IDS
+        ),
         "payload_rejections": len(payload["rejected_payloads"]),
         "tree_roots": len(tree["trees"]),
         "tree_paths": sum(len(row["paths"]) for row in tree["trees"]),
@@ -1382,7 +1445,7 @@ def fixture_coverage_counts() -> Dict[str, int]:
         "history_roots": len(history["sizes"]),
         "history_paths": sum(len(row["paths"]) for row in history["sizes"]),
         "history_leaves": len(history["leaves"]),
-        "native_transfers": sum(row["source_profile"] == TON_NETWORK for row in native["transfers"]),
+        "native_transfers": sum(row["source_profile"] in TON_GLOBAL_IDS for row in native["transfers"]),
         "bls_verifications": len(bls_verification_rows()),
         "fast_pause_controls": sum(row["network"] == TON_NETWORK for row in load_fixture("fast_pause_v1.json")["controls"]),
         "forgery_evidence": len(load_fixture("forgery_evidence_v1.json")["rows"]),
@@ -1625,21 +1688,23 @@ def _render_native_transfers(native: Any) -> str:
 
     rows = []
     for row in native["transfers"]:
-        if row["source_profile"] != TON_NETWORK:
+        profile = row["source_profile"]
+        if profile not in TON_GLOBAL_IDS:
             continue
         encoded = bytes.fromhex(_hex_body(row["ext_out_body"]))
         parse_boc(encoded)
         sender = bytes.fromhex(_hex_body(row["sender"]["bytes"]))
         if len(sender) != 36 or sender[:4] != b"\0" * 4:
             raise TonBuilderError("native TON event has another sender format")
-        rows.append((f"native transfer nonce {row['nonce']}", _struct([
+        rows.append((f"{profile} native transfer nonce {row['nonce']}", _struct([
+            ("globalId", str(TON_GLOBAL_IDS[profile])), ("minter", _word(row["minter"])),
             ("networkId", _word(native["taira_network_id"])),
             ("revision", str(row["route_revision"])), ("nonce", str(row["nonce"])),
             ("owner", _word("0x" + sender[4:].hex())), ("amount", _word(row["amount"])),
             ("recipient", _array("slice", _pieces(row["recipient"]["bytes"]), "            ")),
             ("body", f'parseCellFromHex("{encoded.hex()}")'),
         ])))
-    return ("struct VecNativeTransfer {\n    networkId: int\n    revision: int\n    nonce: int\n    owner: int\n    amount: int\n    recipient: array<slice>\n    body: cell\n}\n\n"
+    return ("struct VecNativeTransfer {\n    globalId: int\n    minter: int\n    networkId: int\n    revision: int\n    nonce: int\n    owner: int\n    amount: int\n    recipient: array<slice>\n    body: cell\n}\n\n"
             + _lookup("vecNativeTransfer", "VecNativeTransfer", rows, "Every TON native event with the independently encoded exact ext-out body."))
 
 

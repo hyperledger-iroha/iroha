@@ -56,9 +56,10 @@ const DAY_MS: u64 = 86_400_000;
 const ETH: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
 const BSC: SccpNetworkV1 = SccpNetworkV1::BscMainnet;
 const TON: SccpNetworkV1 = SccpNetworkV1::TonMainnet;
+const TON_TEST: SccpNetworkV1 = SccpNetworkV1::TonTestnet;
 const TAIRA: SccpNetworkV1 = SccpNetworkV1::SoraTaira;
-const EXTERNAL: [SccpNetworkV1; 3] = [ETH, BSC, TON];
-const NETWORKS: [SccpNetworkV1; 4] = [TAIRA, ETH, BSC, TON];
+const EXTERNAL: [SccpNetworkV1; 4] = [ETH, BSC, TON, TON_TEST];
+const NETWORKS: [SccpNetworkV1; 5] = [TAIRA, ETH, BSC, TON, TON_TEST];
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures
@@ -396,7 +397,7 @@ fn constants_match_the_spec() {
     assert_eq!(SCCP_MIN_HEARTBEAT_MS_V1, 3_600_000);
     assert_eq!(SCCP_PIN_MARGIN_MS_V1, 86_400_000);
     assert_eq!(SCCP_FAST_PAUSE_PANEL_SEATS_V1, [5, 7, 9]);
-    assert_eq!(SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1, 5);
+    assert_eq!(SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1, 6);
     assert_eq!(SCCP_MESSAGES_MAX_PER_BLOCK_V1, 512);
     assert_eq!(SCCP_GOVERNANCE_MAX_ACTIONS_V1, 16);
     assert_eq!(SCCP_GOVERNANCE_MEMO_MAX_BYTES_V1, 256);
@@ -939,10 +940,10 @@ fn retired_tron_network_and_deployment_family_do_not_decode() {
 #[test]
 fn deployments_fit_exactly_their_networks() {
     let cases = [
-        (evm([0x22; 20]), [false, true, true, false]),
-        (ton([0x33; 32]), [false, false, false, true]),
-        (evm([0; 20]), [false; 4]),
-        (ton([0; 32]), [false; 4]),
+        (evm([0x22; 20]), [false, true, true, false, false]),
+        (ton([0x33; 32]), [false, false, false, true, true]),
+        (evm([0; 20]), [false; 5]),
+        (ton([0; 32]), [false; 5]),
     ];
     for (deployment, fits) in cases {
         for (network, expected) in NETWORKS.into_iter().zip(fits) {
@@ -1443,6 +1444,7 @@ fn light_client_defaults_follow_the_per_chain_table() {
         (ETH, 14 * DAY_MS, 8_192),
         (BSC, 5 * DAY_MS, 8_192),
         (TON, 0, 0),
+        (TON_TEST, 0, 0),
     ];
     for (network, ws_bound_ms, stride) in expected {
         let params = lc_params(network);
@@ -1852,11 +1854,13 @@ fn register_route_cap_bounds() {
 fn register_route_deployment_must_fit_its_network() {
     for (network, deployment) in [
         (TON, evm([0x22; 20])),
+        (TON_TEST, evm([0x22; 20])),
         (ETH, ton([0x33; 32])),
         (BSC, ton([0x33; 32])),
         (ETH, evm([0; 20])),
         (BSC, evm([0; 20])),
         (TON, ton([0; 32])),
+        (TON_TEST, ton([0; 32])),
     ] {
         assert_eq!(
             validate(vec![register(network, deployment)]),
