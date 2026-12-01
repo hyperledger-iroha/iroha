@@ -112,13 +112,30 @@ metadata projection; metadata rejection exercises it. Measurements include
 blocking-worker dispatch, scanning, response encoding and body consumption.
 These are two current-source workloads, not a historical before/after baseline.
 
+The `torii_verifying_key_list` group calls the verifying-key list handler on
+2,048 records split across two backends, with an 8 KiB key per record. Both
+cases request 16 IDs in descending order at offset 64. The single-backend
+case exercises an ordered range scan. The all-backends case ranks borrowed
+records. Timings include response construction and exclude fixture setup.
+
+For a page ending at rank `k = offset + limit`, a full heap's worst retained
+key gives an exact cutoff. A later equal key loses the insertion-order
+tiebreak. With distinct keys in random order, the i-th row has probability
+`k/i` of improving a full heap, so the expected number of replacements over
+`n >= k` rows is `k * (H_n - H_k)`, where `H_n` is the n-th harmonic number.
+When every new row improves the cutoff, all `n - k` replacements are necessary
+for this heap algorithm. Input order therefore matters when comparing runs.
+Related work explores sampled thresholds for exact top-k and dynamic thresholds
+for database scans. [Prof-K (2026)](https://arxiv.org/abs/2608.12573)
+and [ClickHouse's Top-N experiments](https://clickhouse.com/blog/clickhouse-top-n-queries-granule-level-data-skipping).
+
 ## Running
 
 Build benches:
 
 ```
 cargo build -p iroha_core --benches --features bench,iroha-core-tests
-cargo check -p iroha_torii --bench torii_hot_paths --features app_api
+cargo check -p iroha_torii --bench torii_hot_paths --features app_api,bench,test-fixtures
 ```
 
 Run specific benches:
@@ -131,12 +148,15 @@ cargo bench -p iroha_core --features bench,iroha-core-tests --bench queries
 cargo bench -p iroha_core --bench queries_client
 
 # Torii signed/app handler-path benches
-cargo bench -p iroha_torii --bench torii_hot_paths --features app_api
+cargo bench -p iroha_torii --bench torii_hot_paths --features app_api,bench,test-fixtures
+
+# Verifying-key registry pages
+cargo bench -p iroha_torii --bench torii_hot_paths --features app_api,bench,test-fixtures -- torii_verifying_key_list
 
 cargo bench -p iroha_torii --bench collection_metadata --features app_api,bench
 
 # Torii socket transport profiles only
-cargo bench -p iroha_torii --bench torii_hot_paths --features app_api torii_query_http_socket_sustained
+cargo bench -p iroha_torii --bench torii_hot_paths --features app_api,bench,test-fixtures -- torii_query_http_socket_sustained
 ```
 
 Note: Criterion manages output under `target/criterion`. For stable comparisons,
