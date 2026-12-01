@@ -1331,60 +1331,51 @@ impl<'a> NcbU64BytesBoolView<'a> {
     }
 }
 
+/// Encode three-column byte rows with plain or delta-coded IDs.
+///
+/// # Panics
+/// Panics if the row count, blob offsets or body exceed the wire or address limit.
 pub fn encode_ncb_u64_bytes_bool(rows: &[(u64, &[u8], bool)]) -> Vec<u8> {
-    let n = rows.len();
-    let use_delta = should_use_id_delta_bytes(rows);
-    let mut acc = 0u32;
-    let mut offs = Vec::with_capacity(n + 1);
-    offs.push(0);
-    let mut blob = Vec::new();
-    for &(_, b, _) in rows {
-        acc = acc.wrapping_add(b.len() as u32);
-        offs.push(acc);
-        blob.extend_from_slice(b);
-    }
-    let bit_bytes = n.div_ceil(8);
-    let estimated = 4
-        + 1
-        + n.saturating_mul(8 + 5)
-        + offs.len().saturating_mul(4)
-        + blob.len()
-        + bit_bytes
-        + 32;
-    let mut sink = ByteSink::with_headroom(estimated, 0);
-    sink.write_u32_le(n as u32);
-    sink.write_u8(if use_delta {
+    try_encode_ncb_u64_bytes_bool(rows)
+        .expect("NCB row count, byte offsets or body length exceed the wire or address limit")
+}
+
+fn try_encode_ncb_u64_bytes_bool(rows: &[(u64, &[u8], bool)]) -> Option<Vec<u8>> {
+    let count = u32::try_from(rows.len()).ok()?;
+    let blob_len = rows.iter().try_fold(0u32, |sum, row| {
+        sum.checked_add(u32::try_from(row.1.len()).ok()?)
+    })?;
+    let h = crate::core::heuristics::get();
+    let allow_delta = h.combo_enable_id_delta
+        && rows.len() >= h.combo_id_delta_min_rows
+        && (rows.len() > h.combo_no_delta_small_n_if_empty
+            || rows.iter().all(|row| !row.1.is_empty()));
+    let delta_bytes = if allow_delta {
+        smaller_delta_column_len(rows.iter().map(|row| i128::from(row.0)), 8)
+    } else {
+        None
+    };
+    let n = u64::from(count);
+    let id_bytes = delta_bytes.map_or(8 * n, |len| len as u64);
+    // IDs start at byte 8. Only the following offset table needs padding.
+    let body_len =
+        8 + id_bytes.next_multiple_of(4) + 4 * (n + 1) + u64::from(blob_len) + n.div_ceil(8);
+    let capacity = isize::try_from(body_len).ok()? as usize;
+    let mut sink = ByteSink::with_headroom(capacity, 0);
+    sink.write_u32_le(count);
+    sink.write_u8(if delta_bytes.is_some() {
         DESC_U64_DELTA_BYTES_BOOL
     } else {
         DESC_U64_BYTES_BOOL
     });
     let row_columns = IdFlagRows::Bytes(rows);
-    write_id_column(&mut sink, row_columns, use_delta);
+    write_id_column(&mut sink, row_columns, delta_bytes.is_some());
     sink.align_to(4);
-    for v in &offs {
-        sink.write_u32_le(*v);
-    }
-    sink.write_bytes(&blob);
+    write_offset_blobs(&mut sink, rows.iter().map(|row| row.1));
     write_flag_column(&mut sink, row_columns);
-    sink.into_inner()
-}
-
-fn should_use_id_delta_bytes(rows: &[(u64, &[u8], bool)]) -> bool {
-    let h = crate::core::heuristics::get();
-    if !h.combo_enable_id_delta || rows.len() < h.combo_id_delta_min_rows {
-        return false;
-    }
-    if rows.len() <= h.combo_no_delta_small_n_if_empty && rows.iter().any(|(_, b, _)| b.is_empty())
-    {
-        return false;
-    }
-    let mut delta_size = DeltaSizeTracker::new(i128::from(rows[0].0), rows.len(), 8);
-    for &(id, _, _) in &rows[1..] {
-        if !delta_size.push(i128::from(id)) {
-            return false;
-        }
-    }
-    true
+    let body = sink.into_inner();
+    debug_assert_eq!(body.len(), capacity);
+    Some(body)
 }
 
 pub fn view_ncb_u64_bytes_bool(bytes: &[u8]) -> Result<NcbU64BytesBoolView<'_>, Error> {
@@ -1430,23 +1421,18 @@ pub fn view_ncb_u64_bytes_bool(bytes: &[u8]) -> Result<NcbU64BytesBoolView<'_>, 
 }
 
 pub fn encode_rows_u64_bytes_bool_adaptive(rows: &[(u64, &[u8], bool)]) -> Vec<u8> {
-    let small_n = small_smart_n();
-    if rows.len() <= small_n {
-        let timer = probe_start();
-        let ncb = encode_ncb_u64_bytes_bool(rows);
+    let timer = (rows.len() <= small_smart_n()).then(probe_start);
+    let Some(ncb) = try_encode_ncb_u64_bytes_bool(rows) else {
+        return finish_selection(ADAPTIVE_TAG_AOS, aos::encode_rows_u64_bytes_bool(rows));
+    };
+    if let Some(timer) = timer {
         let ncb_ns = probe_elapsed(timer);
-
         let timer = probe_start();
         let aos = aos::encode_rows_u64_bytes_bool(rows);
         let aos_ns = probe_elapsed(timer);
         return finish_two_pass("u64_bytes_bool", aos, ncb, aos_ns, ncb_ns);
     }
-    let (tag, payload) = if should_use_columnar(rows.len()) {
-        (ADAPTIVE_TAG_NCB, encode_ncb_u64_bytes_bool(rows))
-    } else {
-        (ADAPTIVE_TAG_AOS, aos::encode_rows_u64_bytes_bool(rows))
-    };
-    finish_selection(tag, payload)
+    finish_selection(ADAPTIVE_TAG_NCB, ncb)
 }
 
 pub fn decode_rows_u64_bytes_bool_adaptive(
@@ -3066,6 +3052,8 @@ mod tests {
     fn byte_columns_reject_overflowing_offsets_before_copying_payloads() {
         // The slices share storage, so their combined wire size can exceed u32.
         let field = vec![0u8; 1 << 16];
+        let bytes_only = vec![(0, field.as_slice(), false); 1 << 16];
+        assert!(try_encode_ncb_u64_bytes_bool(&bytes_only).is_none());
         let rows = vec![(0, field.as_slice(), 0, false); 1 << 16];
         let h = crate::core::heuristics::get();
         assert!(BytesU32Columns::plan(&rows, h).is_none());

@@ -1807,6 +1807,10 @@ before the flag bitset. A dictionary wins exactly when
 blob that exceeds the u32 offset range can still use a representable dictionary.
 Tagged adaptive encoding falls back to AoS if neither representation fits.
 
+For three-column `(u64, &[u8], bool)` rows, the Rust NCB encoder sizes the
+body and writes offsets and borrowed fields directly into its output. The
+adaptive encoder uses AoS if the NCB row count or byte offsets exceed `u32`.
+
 For enum `Code(u32)` values, the Rust adaptive encoder counts the ZigZag
 varint bytes between consecutive codes, including codes separated by `Name`
 rows. The first code occupies four bytes in either layout. For `c >= 2`
