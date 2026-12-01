@@ -10,6 +10,7 @@
 //! packet sizes, foreign query ids, mismatched answers, refused handshakes)
 //! drives failover. Nothing here touches the network.
 
+use iroha_data_model::bridge::SccpNetworkV1;
 use std::{
     collections::BTreeMap,
     fs,
@@ -530,7 +531,11 @@ fn policy(rounds: u32) -> FailoverPolicy {
 }
 
 fn client(servers: &[&MockLiteServer], config: LiteClientConfig, rounds: u32) -> LiteClient {
-    let set = LiteServerSet::new(servers.iter().map(|server| server.server())).expect("servers");
+    let set = LiteServerSet::new(
+        SccpNetworkV1::TonMainnet,
+        servers.iter().map(|server| server.server()),
+    )
+    .expect("servers");
     LiteClient::new(set, config, policy(rounds)).with_sleeper(Arc::new(RecordingSleeper::default()))
 }
 
@@ -735,6 +740,24 @@ fn assert_replayed(
     }));
     assert_eq!(server.stats.connections.load(Ordering::SeqCst), 1);
     assert!(client.is_connected());
+}
+
+#[test]
+fn testnet_client_refuses_the_recorded_mainnet_zerostate() {
+    let recording = Arc::new(Recording::load());
+    let server = replay_server(&recording, "foreign zerostate");
+    let peers = LiteServerSet::new(SccpNetworkV1::TonTestnet, [server.server()]).unwrap();
+    let client = LiteClient::new(peers, config(Duration::from_secs(10)), policy(1));
+    let error = client
+        .get_masterchain_info()
+        .expect_err("mainnet zerostate");
+    assert!(
+        error
+            .last_failure()
+            .to_string()
+            .contains("foreign zerostate"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1115,9 +1138,12 @@ fn keeper_lists_start_at_seeded_liteservers() {
     }
     for (index, seed) in seeds.into_iter().enumerate() {
         let seed = seed.expect("every index is some seed's start");
-        let set = LiteServerSet::new(servers.iter().map(MockLiteServer::server))
-            .expect("servers")
-            .with_seeded_start(seed);
+        let set = LiteServerSet::new(
+            SccpNetworkV1::TonMainnet,
+            servers.iter().map(MockLiteServer::server),
+        )
+        .expect("servers")
+        .with_seeded_start(seed);
         let client = LiteClient::new(set, config(Duration::from_secs(10)), policy(1));
         client.get_time().expect("seeded liteserver");
         assert_eq!(servers[index].stats.queries().len(), 1, "seed {seed}");
@@ -1213,8 +1239,11 @@ fn refused_handshakes_fail_over() {
     // A server that reads the handshake and closes.
     let closing = MockLiteServer::start_with(signing_key("closing"), recording.handler(), true);
     let healthy = replay_server(&recording, "healthy after refusals");
-    let servers =
-        LiteServerSet::new([wrong_key, closing.server(), healthy.server()]).expect("servers");
+    let servers = LiteServerSet::new(
+        SccpNetworkV1::TonMainnet,
+        [wrong_key, closing.server(), healthy.server()],
+    )
+    .expect("servers");
     let client = LiteClient::new(servers, config(Duration::from_secs(5)), policy(1));
     client.get_masterchain_info().expect("third liteserver");
     assert_eq!(client.servers().preferred(), 2);
@@ -1232,7 +1261,7 @@ fn refused_handshakes_fail_over() {
 
     // Alone, a refused handshake is a connect-stage failure.
     let alone = LiteClient::new(
-        LiteServerSet::parse(&[&closing.entry()]).expect("servers"),
+        LiteServerSet::parse(SccpNetworkV1::TonMainnet, &[&closing.entry()]).expect("servers"),
         config(Duration::from_secs(5)),
         policy(1),
     );
@@ -1366,7 +1395,7 @@ fn server_pings_during_a_query_are_answered() {
 fn configured_lists_reach_the_mock() {
     let recording = Arc::new(Recording::load());
     let server = replay_server(&recording, "configured");
-    let set = LiteServerSet::parse(&[&server.entry()]).expect("entry");
+    let set = LiteServerSet::parse(SccpNetworkV1::TonMainnet, &[&server.entry()]).expect("entry");
     assert_eq!(set.servers()[0].address(), server.address);
     assert_eq!(set.servers()[0].key_id(), &adnl::key_id(&server.public_key));
     let client = LiteClient::new(set, config(Duration::from_secs(5)), policy(1));

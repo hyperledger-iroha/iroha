@@ -1553,6 +1553,7 @@ mod tests {
             ethereum: &LATER_ETHEREUM[..count],
             bsc: BSC_MAINNET_VERSIONS,
             ton: TON_MAINNET_VERSIONS,
+            ton_testnet: iroha_sccp::light_client::profile::TON_TESTNET_VERSIONS,
         }
     }
 

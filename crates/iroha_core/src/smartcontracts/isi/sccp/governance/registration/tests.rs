@@ -282,12 +282,14 @@ fn native_forgery_publication_requires_a_strictly_newer_pin() {
 }
 
 fn ton_action(
+    network: SccpNetworkV1,
     record: &SccpCommitteeGenerationV1,
     identity: &OriginalIdentity,
 ) -> SccpRegisterRouteActionV1 {
     let pin = sample_pin(record);
     let [minter_code, wallet_code, bucket_code] = locked_code_refs();
     let init = TonMinterInitV1 {
+        network,
         taira_network_id: identity.network,
         consensus_instance: identity.instance,
         route_revision: 1,
@@ -298,7 +300,7 @@ fn ton_action(
         bucket_code,
     };
     SccpRegisterRouteActionV1 {
-        network: SccpNetworkV1::TonMainnet,
+        network,
         revision: 1,
         initial_committee: pin,
         max_wrapped_supply: 100,
@@ -320,8 +322,20 @@ fn ton_address_binds_original_identity_pin_revision_cap_and_all_code_references(
         instance: [2; 32],
         parent_height: 3,
     };
-    let original = ton_action(&record, &identity);
-    assert!(deployment(&original, &retained_generation_fixture(&record), &identity).is_ok());
+    let original = ton_action(SccpNetworkV1::TonMainnet, &record, &identity);
+    let retained = retained_generation_fixture(&record);
+    assert!(deployment(&original, &retained, &identity).is_ok());
+    let testnet = ton_action(SccpNetworkV1::TonTestnet, &record, &identity);
+    assert!(deployment(&testnet, &retained, &identity).is_ok());
+    assert_ne!(
+        original.deployment.destination_word(),
+        testnet.deployment.destination_word()
+    );
+    let wrong_network = SccpRegisterRouteActionV1 {
+        network: testnet.network,
+        ..original
+    };
+    assert!(deployment(&wrong_network, &retained, &identity).is_err());
     for variant in 0..11 {
         let mut changed = original;
         let mut changed_identity = OriginalIdentity { ..identity };
@@ -367,7 +381,7 @@ fn ton_deployment_refuses_substituted_code_at_its_matching_state_init_address() 
         instance: [2; 32],
         parent_height: 3,
     };
-    let original = ton_action(&record, &identity);
+    let original = ton_action(SccpNetworkV1::TonMainnet, &record, &identity);
     assert!(deployment(&original, &retained, &identity).is_ok());
     for variant in 0..9 {
         let mut changed = original;
@@ -395,6 +409,7 @@ fn ton_deployment_refuses_substituted_code_at_its_matching_state_init_address() 
             code.depth += 1;
         }
         let init = TonMinterInitV1 {
+            network: changed.network,
             taira_network_id: identity.network,
             consensus_instance: identity.instance,
             route_revision: changed.revision,
@@ -554,7 +569,7 @@ fn validated_deployments_do_not_open_missing_launch_authority() {
     install(&mut stx, std::slice::from_ref(&record));
     let identity = original_identity(&stx).unwrap();
     for action in [
-        ton_action(&record, &identity),
+        ton_action(SccpNetworkV1::TonMainnet, &record, &identity),
         evm_action(&record, &identity, SccpNetworkV1::EthereumMainnet),
         evm_action(&record, &identity, SccpNetworkV1::BscMainnet),
     ] {

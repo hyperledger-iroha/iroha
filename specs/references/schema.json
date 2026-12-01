@@ -30927,6 +30927,10 @@
       {
         "discriminant": 68,
         "tag": "ton_mainnet"
+      },
+      {
+        "discriminant": 69,
+        "tag": "ton_testnet"
       }
     ]
   },

@@ -91,7 +91,8 @@ pub(super) fn resolve_profiles(
     let catalog = SccpLcProfileCatalogV1::compiled();
     eyre::ensure!(
         rows.len() == SCCP_LC_PROFILE_NETWORKS_V1.len(),
-        "capabilities must name exactly three light-client profiles"
+        "capabilities must name all {} light-client profiles",
+        SCCP_LC_PROFILE_NETWORKS_V1.len()
     );
     let mut active = catalog.genesis();
     for network in SCCP_LC_PROFILE_NETWORKS_V1 {
@@ -203,9 +204,9 @@ fn backfill<C: RunContext>(context: &mut C, args: &BackfillArgs) -> Result<()> {
 }
 
 fn read_actions(path: &std::path::Path) -> Result<Vec<SccpGovernanceActionV1>> {
-    // At most the three source bootstraps. JSON encodes every byte as at most four characters.
+    // One bootstrap per external profile. JSON encodes every byte as at most four characters.
     let max = SCCP_LC_BOOTSTRAP_MAX_BYTES_V1
-        .saturating_mul(12)
+        .saturating_mul(4 * SCCP_LC_PROFILE_NETWORKS_V1.len())
         .saturating_add(16_384);
     let mut bytes = Vec::new();
     File::open(path)?
@@ -217,8 +218,9 @@ fn read_actions(path: &std::path::Path) -> Result<Vec<SccpGovernanceActionV1>> {
     );
     let actions: Vec<SccpGovernanceActionV1> = norito::json::from_slice(&bytes)?;
     eyre::ensure!(
-        !actions.is_empty() && actions.len() <= 3,
-        "review between one and three initialization actions"
+        !actions.is_empty() && actions.len() <= SCCP_LC_PROFILE_NETWORKS_V1.len(),
+        "review between one and {} initialization actions",
+        SCCP_LC_PROFILE_NETWORKS_V1.len()
     );
     Ok(actions)
 }
