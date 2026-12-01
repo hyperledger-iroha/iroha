@@ -1050,14 +1050,32 @@ mod tests {
             damaged,
             "a lost-custody refusal writes nothing"
         );
-        // The source root reads only its own retained objects.
+        // An exact removal retry must also authenticate the retained successor.
         let (expected, checkpoint) = selected(&mut provider, &slot, parameters, wallet);
-        let source_again =
+        let retry = stage_transfer_maps(&mut provider, &slot, expected, checkpoint, |maps| {
+            maps.remove(Role::Pending, full, word(9))
+        });
+        assert!(matches!(
+            retry,
+            Err(ProviderError::UnavailableCustodyData {
+                object: "future custody archive object"
+            })
+        ));
+
+        // The original leaf and its opening are still readable under the source root.
+        let (expected, checkpoint) = selected(&mut provider, &slot, parameters, wallet);
+        let (leaf, opening) =
             stage_transfer_maps(&mut provider, &slot, expected, checkpoint, |maps| {
-                maps.remove(Role::Pending, full, word(9))
+                maps.member_or_low(Role::Pending, full, word(9))
             })
             .unwrap();
-        assert_eq!(source_again, removed);
+        assert_eq!(leaf, removed.leaf);
+        assert_eq!(opening.leaf_root(&leaf).unwrap(), full);
+        assert_eq!(
+            selected(&mut provider, &slot, parameters, wallet).0,
+            expected
+        );
+        assert_eq!(snapshot(&root), damaged);
     }
 
     /// Exact copy of a retained custody tree into an owner-only scratch root.
