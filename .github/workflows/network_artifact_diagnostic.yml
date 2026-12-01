@@ -41,15 +41,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: b741d0d987d7ce353372f087355ad385d722c353
+          ref: 024ad1ffecc32ebad9cde775d152fee5b6500559
           persist-credentials: false
       - name: Verify the candidate commit and tree
         shell: bash
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          test "$(git rev-parse HEAD)" = b741d0d987d7ce353372f087355ad385d722c353
-          test "$(git rev-parse 'HEAD^{tree}')" = 7f08010b582cfffcd0fb6c84f1aa28e2be8776bd
+          test "$(git rev-parse HEAD)" = 024ad1ffecc32ebad9cde775d152fee5b6500559
+          test "$(git rev-parse 'HEAD^{tree}')" = dacc585074e7104a6deefba545422f3443472f1d
           git diff --quiet HEAD
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
         with:
@@ -81,7 +81,7 @@ jobs:
           binaries="$GITHUB_WORKSPACE/bins"
           chmod +x "$binaries"/*
           revision=$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse HEAD)
-          test "$revision" = b741d0d987d7ce353372f087355ad385d722c353
+          test "$revision" = 024ad1ffecc32ebad9cde775d152fee5b6500559
           service_home=$(getent passwd "$(id -u)" | cut -d: -f6)
           test -n "$service_home"
           network_root=$(mktemp -d "$service_home/iroha-net.XXXXXXXX")

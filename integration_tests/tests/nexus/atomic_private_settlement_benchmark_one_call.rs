@@ -536,11 +536,13 @@ fn observe_leg(
             .with_request_deadline(deadline)
             .private_settlement_committee_proof_v1(digest, key)?;
         ensure!(
+            proof.committee_authority == view.authority && proof.audit_policy == view.policy,
+            "committee proof authority or audit policy differs from the audited material"
+        );
+        ensure!(
             proof.manifest == view.manifest
                 && proof.statement == view.statement
                 && proof.delta == view.delta
-                && proof.committee_authority == view.authority
-                && proof.audit_policy == view.policy
                 && proof.availability == *cert
                 && proof.audit_capsule_digest == view.audit_capsule.digest()?
                 && proof.audit_approvals.contains(&approval)
