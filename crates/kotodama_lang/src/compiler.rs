@@ -4095,24 +4095,10 @@ impl Compiler {
             let func_base = *func_start_offsets.get(&func.name).unwrap();
             let initial_nominal_abort_sites = nominal_abort_sites.len();
             // Every retained function has one table ABI and an authenticated callable root.
-            let is_entry = false;
-            let saves_return_address = !is_entry && regalloc::has_internal_calls(func);
+            let saves_return_address = regalloc::has_internal_calls(func);
             let alloc = regalloc::allocate_with_splitting(func);
             let local_sources = local_emission::Plan::new(func, &alloc)?;
-            let mut saved_regs: Vec<u8> = if is_entry {
-                Vec::new()
-            } else {
-                alloc
-                    .used_registers()
-                    .into_iter()
-                    .map(|register| register as u8)
-                    .collect()
-            };
-            saved_regs.retain(|register| {
-                !regalloc::CALLER_CLOBBERED_REGS.contains(&usize::from(*register))
-            });
-            saved_regs.sort_unstable();
-            saved_regs.dedup();
+            let saved_regs = alloc.saved_registers();
             let state_value_table_words = func
                 .blocks
                 .iter()

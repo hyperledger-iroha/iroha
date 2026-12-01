@@ -2,7 +2,7 @@
 use super::ir::{BasicBlock, Function, Instr, Label, Temp, Terminator};
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
 };
 mod dead_operands;
 #[cfg(test)]
@@ -55,6 +55,7 @@ pub(crate) struct SplitReload {
 #[derive(Debug, PartialEq)]
 pub(crate) struct AllocationPlan {
     home: Allocation,
+    used_register_mask: u32,
     segments: HashMap<Temp, Vec<SplitSegment>>,
     reloads: BTreeMap<usize, Vec<SplitReload>>,
 }
@@ -83,9 +84,30 @@ impl AllocationPlan {
     pub(crate) fn reloads_at(&self, position: usize) -> &[SplitReload] {
         self.reloads.get(&position).map_or(&[], Vec::as_slice)
     }
-    /// Return every physical register used by a home or split interval.
+    /// Whether a final home or split segment uses this physical IVM register.
+    pub(crate) fn uses_register(&self, register: u8) -> bool {
+        self.used_register_mask & (1 << register) != 0
+    }
+    /// Enumerate the callee-save frame slots in ascending register order.
+    pub(crate) fn saved_registers(&self) -> Vec<u8> {
+        let mut mask = self.used_register_mask & !CALLER_MASK;
+        let mut saved = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            saved.push(mask.trailing_zeros() as u8);
+            mask &= mask - 1;
+        }
+        saved
+    }
+
+    /// Reconstruct the register set independently for structural test controls.
+    #[cfg(test)]
     pub(crate) fn used_registers(&self) -> Vec<usize> {
-        let mut registers = self.home.regs.values().copied().collect::<BTreeSet<_>>();
+        let mut registers = self
+            .home
+            .regs
+            .values()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
         for segments in self.segments.values() {
             registers.extend(segments.iter().map(|segment| segment.register));
         }
@@ -322,10 +344,16 @@ pub fn allocate(func: &Function) -> Allocation {
 pub(crate) fn allocate_with_splitting(func: &Function) -> AllocationPlan {
     let (intervals, clobbers) = collect_allocation_inputs(func);
     let home = allocate_intervals(func, &intervals, &clobbers);
-    let split_segments = build_split_segments(func, &intervals, &home, &clobbers);
+    let mut used_register_mask = home
+        .regs
+        .values()
+        .fold(0_u32, |mask, &reg| mask | (1 << reg));
+    let split_segments =
+        build_split_segments(func, &intervals, &home, used_register_mask, &clobbers);
     let mut segments: HashMap<Temp, Vec<SplitSegment>> = HashMap::new();
     let mut reloads: BTreeMap<usize, Vec<SplitReload>> = BTreeMap::new();
     for segment in split_segments {
+        used_register_mask |= 1 << segment.register;
         segments.entry(segment.temp).or_default().push(segment);
         reloads.entry(segment.start).or_default().push(SplitReload {
             temp: segment.temp,
@@ -350,6 +378,7 @@ pub(crate) fn allocate_with_splitting(func: &Function) -> AllocationPlan {
     }
     AllocationPlan {
         home,
+        used_register_mask,
         segments,
         reloads,
     }
@@ -815,6 +844,7 @@ fn build_split_segments(
     func: &Function,
     intervals: &[Interval],
     home: &Allocation,
+    home_register_mask: u32,
     clobbers: &ArgumentRegisterClobbers,
 ) -> Vec<SplitSegment> {
     if home.stack.is_empty() {
@@ -824,7 +854,6 @@ fn build_split_segments(
     if candidates.is_empty() {
         return Vec::new();
     }
-    let home_registers = home.regs.values().copied().collect::<BTreeSet<_>>();
     // Reusing a preserved register that already has a home interval avoids
     // adding prologue/epilogue traffic merely to save reloads. Caller-saved
     // holes are always available to clobber-local segments.
@@ -832,7 +861,7 @@ fn build_split_segments(
         .iter()
         .rev()
         .copied()
-        .filter(|register| home_registers.contains(register))
+        .filter(|register| home_register_mask & (1 << register) != 0)
         .collect::<Vec<_>>();
     let mut occupied: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
     for interval in intervals {
@@ -2812,6 +2841,19 @@ mod tests {
         assert_eq!(plan.frame_size, baseline.frame_size);
         assert_eq!(plan.reloads_at(first_use_position).len(), 1);
         assert_eq!(plan.saved_reload_count(), 3);
+        let used = plan.used_registers();
+        for register in 0_u8..32 {
+            assert_eq!(
+                plan.uses_register(register),
+                used.contains(&usize::from(register))
+            );
+        }
+        let saved: Vec<u8> = used
+            .into_iter()
+            .filter(|register| !CALLER_CLOBBERED_REGS.contains(register))
+            .map(|register| register as u8)
+            .collect();
+        assert_eq!(plan.saved_registers(), saved);
         assert_eq!(
             plan.register_for_use(reused, first_use_position),
             plan.register_for_use(reused, first_use_position + 1)
@@ -3015,7 +3057,7 @@ mod tests {
             end: 4,
         }];
         let (_, clobbers) = collect_allocation_inputs(&function);
-        let mut segments = build_split_segments(&function, &intervals, &home, &clobbers);
+        let mut segments = build_split_segments(&function, &intervals, &home, 0, &clobbers);
         segments.sort_unstable_by_key(|segment| segment.start);
         assert_eq!(segments.len(), 2, "{segments:#?}");
         assert_eq!((segments[0].start, segments[0].end), (0, 2));

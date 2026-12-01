@@ -114,7 +114,7 @@ impl Plan {
         } else if prefix_ready && prefix >= 2 {
             plan.parameter_prefix_words = prefix;
         }
-        if plan.parameter_prefix_words > 0 && allocation.used_registers().contains(&27) {
+        if plan.parameter_prefix_words > 0 && allocation.uses_register(27) {
             return Err("entry parameter base aliases allocated r27".to_owned());
         }
         let mut counts = BTreeMap::<usize, (usize, usize)>::new();
