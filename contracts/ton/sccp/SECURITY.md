@@ -9,11 +9,23 @@ or settlement readiness.
 ## Authority and finality
 
 The minter has no owner, admin, upgrade path or authority setter. Its canonical
-initial data binds the Taira NetworkId, consensus instance, route revision,
-supply cap, initial native committee pin and wallet/bucket code. Initialization
-checks the TON network, the complete canonical initial state, a supply cap below
-`2^96` (the bound `RegisterRoute` applies), sorted native BLS keys, committee
-geometry/root and validity horizon.
+initial data binds the TON network (`global_id`), the Taira NetworkId, consensus
+instance, route revision, supply cap, initial native committee pin and
+wallet/bucket code. Initialization checks the TON network, the complete
+canonical initial state, a supply cap below `2^96` (the bound `RegisterRoute`
+applies), sorted native BLS keys, committee geometry/root and validity horizon.
+
+One minter code serves `ton-mainnet` and `ton-testnet`. `minter_config.global_id`
+is the `GLOBALID` the deployment is bound to (−239 or −3; `sccp_init` refuses
+any other value with `BadConfig`), and every entry point that changes bridge
+state first requires the chain to report exactly that id (`WrongChain`). The
+bound id selects the profile of `contracts/sccp-profile.tolk`, a closed
+two-row table compiled into the code: the lane tag, the SCCP payload domain and
+the route id; the identity word is the two's-complement `int256` of the id. A
+payload, message id or control leaf of one TON network therefore proves nothing
+on a minter of the other. Taira recomputes the minter address from the
+canonical initial data, so the bound network is part of the registered
+address: the same pin and code give different addresses on the two networks.
 
 Every new certificate authenticates the complete 221-byte finality header `X`
 and the original result-body digest through the native Commit preimage. The

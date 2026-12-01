@@ -16,8 +16,8 @@ Sumeragi bridge finality (`specs/bridge_finality.md`) beyond the
 certified-result layout of `specs/sumeragi.md` §4.1.1 and the consensus
 signature suite of `specs/sumeragi.md` §1 item 6.
 
-SCCP moves Taira XOR between the Taira Iroha network and three external
-mainnets. The first release admits exactly these profiles:
+SCCP moves Taira XOR between the Taira Iroha network and four external
+networks. The first release admits exactly these profiles:
 
 | Profile | Tag | SCCP domain | Native identity |
 |---|---|---|---|
@@ -25,10 +25,11 @@ mainnets. The first release admits exactly these profiles:
 | `ethereum-mainnet` | `0x41` | 1 | EVM chain id 1 |
 | `bsc-mainnet` | `0x42` | 2 | EVM chain id 56 |
 | `ton-mainnet` | `0x44` | 4 | TON global id −239 |
+| `ton-testnet` | `0x45` | 6 | TON global id −3 |
 
 Tag `0x43` and SCCP domain 5, which belonged to the removed TRON profile, are
-unassigned, and every decoder rejects them. There are no testnet profiles, no
-alias profiles and no compatibility layouts.
+unassigned, and every decoder rejects them. Domain 3 also remains unassigned.
+The five profiles above are the complete wire inventory.
 
 ## 0. Conventions
 
@@ -171,7 +172,7 @@ enacts, and the fast pause panel for pauses only.
 | Trust model | Exit delay plus slashing: liability windows, a liability clock, a destination-progress gate, forgery evidence and per-revision holds (§4.8–§4.10) | Validators exit freely, but their stake is released only after no destination can still trust them |
 | Certified time | A liveness-only executor guard withholds Prepare votes on blocks timed ahead of the local clock, and on stale blocks that apply due work; certified re-proposals are exempt. No validity rule reads a clock (§4.3; `specs/sumeragi.md` §4.5) | Bounds Byzantine-chosen block times, which anchor deadlines, without a local-clock verdict |
 | Idle chains | No empty blocks. A permissionless, fee-exempt, due-gated `Keepalive` produces exactly the blocks that heartbeats and governance work need (§4.7) | Iroha produces no block without a transaction |
-| Fees and permissions | Keepalives, forgery evidence, keeper light-client advances and recipient self-claims are fee-exempt only when eligible. Eligible advances and self-claims are exempt on success and charged the ordinary fee on failure; a keepalive that applies no due work or forgery evidence that fails at execution makes its block `Invalid` (K2, R-EX), so those two never fail inside a valid block. Eligibility is one predicate per kind over the committed parent state, the authority and the payload, shared by admission, fee quoting, the per-block quotas and execution, plus pre-verification and deduplication (§4.19). A transaction of an exempt shape that is not eligible pays the ordinary fee and is never refused for its shape. The only SCCP permission token is `CanProposeSccpRouteGovernance`, which only allows proposing and is granted and revoked only in genesis | A fee-exempt root is safe only when admission rejects invalid and duplicate eligible payloads before the queue; relayers, third-party settles and paid advances must stay admissible |
+| Fees and permissions | Keepalives, forgery evidence, keeper light-client advances and recipient self-claims are fee-exempt only when eligible. Eligible advances and self-claims are exempt on success and charged the ordinary fee on failure; a keepalive that applies no due work or forgery evidence that fails at execution makes its block `Invalid` (K2, R-EX), so those two never fail inside a valid block. Eligibility is one predicate per kind over the committed parent state, the authority and the payload, shared by admission, fee quoting, the per-block quotas and execution, plus pre-verification and deduplication (§4.19). A transaction of an exempt shape that is not eligible pays the ordinary fee and is never refused for its shape. The only SCCP permission token is `CanProposeSccpRouteGovernance`, which only allows proposing and is granted and revoked only in genesis. A test network's genesis MAY instead fix one operator through the `sccp_test_network_operator` custom chain parameter. Core enacts that account’s proposals at once (§4.14.8) | A fee-exempt root is safe only when admission rejects invalid and duplicate eligible payloads before the queue; relayers, third-party settles and paid advances must stay admissible |
 | Storage and pruning | Messages, control messages, inbound records, consumed sets, history leaves, per-block commitments and SCCP governance revisions are permanent. Generation records and anchor chunk roots are pruned once no longer liable (§4.11). Light-client checkpoints keep one permanent entry per stride (§4.13.1) | Old messages stay provable through the history root under any newer certificate; old burns stay provable through retained checkpoints |
 | Long-range attacks, weak subjectivity | Trust deadlines anchored at certified generation starts (14 d default, 30 d immutable maximum), heartbeat renewal, and exit delay plus slashing. A destination that is not rotated in time freezes, and its in-flight value is refunded through voids (§5.1.2, §9.9) | Validators exit freely, so departed keys are bounded by time and made accountable by stake; voids make a freeze lossless |
 | Old messages | Append-only **history accumulator** over SCCP-bearing blocks; every `X` carries its root, so any later certificate proves any older message (§3.5) | Destinations need only a current certificate |
@@ -224,6 +225,7 @@ Each profile has a 1-byte tag and a 32-byte identity word:
 | `ethereum-mainnet` | `0x41` | `word(1)` |
 | `bsc-mainnet` | `0x42` | `word(56)` |
 | `ton-mainnet` | `0x44` | two's-complement `int256(−239)`, i.e. `0xFF…FF11` |
+| `ton-testnet` | `0x45` | two's-complement `int256(−3)`, i.e. `0xFF…FFFD` |
 
 `network_bytes(p) = tag(p) ‖ identity_word(p)` (33 bytes).
 
@@ -251,7 +253,8 @@ One route per external profile, identified by `route_id` text:
 |---|---|---|---|
 | ETH | `taira_eth_xor` | ERC-20 bridge contract | 9 |
 | BSC | `taira_bsc_xor` | BEP-20 bridge contract | 9 |
-| TON | `taira_ton_xor` | Jetton master (bridge) | 9 |
+| `ton-mainnet` | `taira_ton_xor` | Jetton master (bridge) | 9 |
+| `ton-testnet` | `taira_ton_testnet_xor` | Jetton master (bridge) | 9 |
 
 Taira XOR has scale 9 (existing Taira genesis asset definition, Global policy),
 so every amount in this spec is in Taira units (§0). A route has numbered
@@ -301,7 +304,7 @@ Rules (decoders MUST enforce all of them and MUST reject trailing bytes):
 - Each variable field has the length range of its codec (§3.1). Total payload ≤
   4 096 bytes.
 - `source_domain ≠ dest_domain`, exactly one of them is 0, and the other is 1,
-  2 or 4.
+  2, 4 or 6.
 - `deadline_ms ≠ 0` iff `source_domain = 0`. A destination mints only while
   `now_ms ≤ deadline_ms` and voids only after it (§5.1.5, §5.1.8).
 - `amount ≠ 0`; `amount < 2^96` when either endpoint is TON.
@@ -737,12 +740,11 @@ ABI does; the same implementation reproduces the unchanged
 
 ### 4.1 On-chain parameters and activation
 
-SCCP consensus parameters are one Taira-internal value `SccpParametersV1`. It
-lives in dedicated world state (`sccp_parameters`), not in the generic
-`Parameter` set. It is written only by the genesis-only instruction
-`InitializeSccpV1` and by the Parliament-enacted action `SetParameters`
-(§4.14.3), so no executor upgrade, no `SetParameter` path and no validator can
-alter it.
+The fifteen SCCP consensus parameters form one Taira-internal value,
+`SccpParametersV1`, in dedicated world state (`sccp_parameters`).
+`InitializeSccpV1` installs it in genesis. The SCCP governance action
+`SetParameters` replaces the table (§4.14.3). The optional test-network
+operator occupies its own generic chain-parameter slot (§4.14.8).
 
 ```
 InitializeSccpV1 {
@@ -757,12 +759,11 @@ genesis block, and only under NPoS consensus parameters whose committees satisfy
 never from a supplied finality header. It
 checks every rule of the table below, the epoch-duration guard (§4.2) and the
 staking floor L1 against the genesis-pinned staking policy (§4.8), so a genesis
-that fails any of them is invalid. It stores the parameters, creates the three
+that fails any of them is invalid. It stores the parameters, creates the four
 route escrow accounts (§4.15) and an empty registry. The same genesis execution's
 post-execution finalizer installs committee generation 1 (§4.2 G1) from the
 reconciled authenticated height inputs before sealing the result; no later block
-or supplied certificate can initialize it. It creates **no route**: routes are registered only by the Parliament after
-the launch gate opens (§10.2). SCCP exists on a network iff `sccp_parameters`
+or supplied certificate can initialize it. It creates **no route**. The Parliament registers routes after the launch gate opens (§10.2). A test network can authorize immediate registration under §4.14.8. SCCP exists on a network iff `sccp_parameters`
 is present; no compiled chain id gates it.
 
 | Field | Default (Taira genesis value) | Rule |
@@ -775,7 +776,7 @@ is present; no compiled chain id gates it.
 | `outbound_ttl_ms` | 604 800 000 (7 d) | 1 d..=90 d; `deadline_ms = creation_time_ms(record block) + outbound_ttl_ms` |
 | `min_outbound_amount` | 10^9 (1 XOR) | Floor per outbound message; bounds permanent dust records. `1 ≤ min_outbound_amount ≤ 10^15` (1 000 000 XOR) |
 | `inbound_self_claim_fee` | 10^7 (0.01 XOR) | Deducted from the proceeds of a fee-exempt self-claim (§4.12.4). `inbound_self_claim_fee ≤ 10^10` (10 XOR) |
-| `max_exempt_transactions_per_block` | 32 | `8..=1 024`, and at least the sum of the fixed per-class quotas of §4.19 plus 1 (those quotas sum to 5, so every allowed value leaves room for self-claims) |
+| `max_exempt_transactions_per_block` | 32 | `8..=1 024`, and at least the sum of the fixed per-class quotas of §4.19 plus 1 (those quotas sum to 6, so every allowed value leaves room for self-claims) |
 | `fast_pause_panel_seats` | 9 | `∈ {5, 7, 9}`; quorum `parliament_quorum_seats_v1`: 4, 5 and 6. The draw also takes up to `k` reserve members (§4.14.7) |
 | `fast_pause_panel_term_ms` | 604 800 000 (7 d) | `≥ SCCP_MIN_EPOCH_MS`. A value equal to the epoch duration draws at every epoch boundary. The 7 d default awaits owner confirmation (§13 item 1) |
 | `fast_pause_seat_accept_window_ms` | 43 200 000 (12 h) | `600 000 ..= fast_pause_panel_term_ms / 2` |
@@ -790,12 +791,11 @@ gives 14 d + 7 d = 21 d, which the SCCP staking profile meets (§4.8 L1).
 Windows are in milliseconds of Taira block time, not in blocks, because Iroha
 produces no empty blocks and block counts have no wall-clock bound.
 
-- **Who changes the parameters.** After genesis only the Parliament's SCCP
-  action `SetParameters` writes `SccpParametersV1`, and that action is refused
-  while the launch gate is closed (§10.2): until the Parliament's binding
-  ballot exists, the genesis values hold and there is no interim governance.
-  Core rejects every generic `SetParameter` that targets SCCP state, whatever
-  the executor.
+- **Who changes the parameters.** After genesis only the SCCP governance
+  action `SetParameters` can replace the table. A production network requires
+  Parliament enactment (§4.14.3). On a test network, the genesis-selected
+  operator can enact this same action under §4.14.8. Both paths validate
+  the complete table and leave the operator slot untouched.
 - **Parliament coupling.** `parliament_sccp_attempt_latency_ms()` is provided
   by the Parliament pipeline (§10.1; ballot spec §11): the latency of one
   full-track SCCP attempt, including a single sortition-retry generation,
@@ -2141,7 +2141,8 @@ compiled chain profile (`iroha_sccp::light_client::profile`), never to
 the `v`-th compiled profile, a release only ever appends a version, and the
 profile hash of a version is the keccak of its canonical policy bytes (every
 profile field and the verifier's fixed bounds). Version 1 is active from
-genesis. A later version (a new fork, or a later `supported_until`) becomes
+genesis on each external network, including TON testnet. Parliament initializes the
+testnet client from a fresh masterchain key block with `InitializeLightClient`. A later version (a new fork, or a later `supported_until`) becomes
 active only through a Parliament-enacted `ActivateLightClientProfile { network,
 version, profile_hash }` (§4.14.3), which records
 `sccp_light_client_profiles[(network, version)]` with `activation_height =
@@ -2211,6 +2212,27 @@ evidence record, must announce the newest set, so every transition is learned
 in order. The bootstrap carries the trusted checkpoint and the checkpoint one
 epoch earlier, whose set size and turn length fix the new set's first covered
 height. Proofs name sets from `GET /v1/sccp/light-clients/{network}/sets`.
+
+**TON profiles.** The masterchain and shard headers must carry the selected
+profile's signed global id. Each TON profile commits its global id, zerostate
+root and file hashes, verifier bounds, 3,600,000 ms freshness margin and
+inclusive support horizon (1,814,313,600,000 ms). The same code verifies both
+profiles. TON testnet pins the masterchain zerostate at seqno 0,
+workchain −1, shard `0x8000000000000000`, with root hash
+`823f81f306ff02694f935cf5021548e3ce2b86b529812af6a12148879e95a128` and file hash
+`67e20ac184b9e039a62667acc3f9c00f90f359a76738233379efa47604980ce8`. These hashes and the eight compiled
+testnet ADNL peers come from the [TON testnet global configuration](https://ton.org/testnet-global.config.json)
+(SHA-256 `540a566cda823076a229146930be10f1a7284802caf43fd4ae995d99ee053b03`).
+The resulting testnet v1 policy hash is
+`24b3c78fcdf409c2870e4e32aa8400472ba2196075437390e29f33accec16d18`.
+The source proof, bootstrap, advance, stored consensus set and equivocation
+frames identify the exact TON network. Their Norito JSON variant is `ton` for
+mainnet and `ton_testnet` for testnet. A frame must match the enclosing
+instruction or stored client as well as the authenticated block’s global id.
+The liteserver client checks the zerostate in `getMasterchainInfo`. Parliament
+selects a fresh key block for bootstrap and authenticates its validator state
+under the same rules as TON mainnet. The global configuration's rotating
+`init_block` is not an SCCP governance checkpoint.
 
 **TON details.** A stored epoch is keyed by its key block's seqno and holds
 config 34 (with the config-28 shuffle flag) and config 15 `stake_held_for`,
@@ -2371,7 +2393,8 @@ verify the deployment before the vote (§4.14.4).
   ethereum_execution = []         # empty = the compiled default list
   ethereum_beacon = []            # empty = the compiled default list
   bsc = []                        # empty = the compiled default list
-  ton_liteservers = []            # empty = the compiled default liteserver list
+  ton_liteservers = []            # TON mainnet ADNL peers
+  ton_testnet_liteservers = []    # TON testnet ADNL peers
 
   # optional, repeatable: a secret header for one endpoint, read from an owner-only file
   # [[sccp.light_client_keeper.secret_headers]]
@@ -2760,7 +2783,7 @@ time `T`):
   - **P3 (TON).** `master_account` equals the address Taira computes from
     `StateInit{code: minter_code, data: canonical_initial_data}`, with the
     canonical initial data built per §5.3.1 from the generation's keys, the
-    pin, the live `NetworkId`, `I`, the revision, the cap and the wallet and
+    pin, the selected TON global id, the live `NetworkId`, `I`, the revision, the cap and the wallet and
     bucket code refs, using `iroha_sccp::v1::ton_cell` (`minter_account_id`
     over `state_init`, code cells as `CellRef::opaque`; only code hashes and
     depths are needed). All three code references MUST equal
@@ -3061,9 +3084,9 @@ citizens' invitation responses, endorsements and ballots itself. Disposable
 devnets MAY build irohad with the `test-network-parliament-signers` feature for
 the beacon signers; public Taira never does.
 
-**Bring-up.** Once the launch gate is open (§10.2), first install the three
-source light clients (§4.18): one proposal may initialize ETH and BSC, while
-a separate proposal initializes TON. After each initialization is authenticated
+**Bring-up.** Once the launch gate is open (§10.2), first install the source
+light clients for the selected routes (§4.18): one proposal may initialize ETH and BSC, while
+each TON profile is initialized separately. After each initialization is authenticated
 at the operator's selected cut, deploy and prove the destination under that light
 client (§7.4). Subsequent proposals register and activate those proven
 deployments: ETH and BSC may share a proposal, while TON may proceed separately.
@@ -3466,11 +3489,55 @@ its expiry only consumes its nonce.
   incident, which favours an always-online attacker more than seat acceptance
   does; and draws at every 1 h epoch by default.
 
+#### 4.14.8 Test-network operator enactment
+
+A test network whose citizens cannot yet run a binding ballot can still bring
+SCCP up end to end. Its Global genesis MAY select one operator in the
+structured chain parameters. The custom parameter ID is
+`sccp_test_network_operator`. Its payload is a JSON string containing the
+canonical I105 address of the domainless account. Production genesis MUST
+omit this parameter. The ordinary genesis normalizer emits the existing
+`SetParameter(Parameter::Custom(...))` instruction from the structured
+snapshot. The Taira seating CLI authors it with
+`iroha taira seat-parliament --sccp-operator-public-key`.
+
+Core accepts this assignment once during authenticated Global genesis.
+Later assignments, including a repeat of the same account, are refused.
+Executor data-model changes cannot install, replace or remove the slot.
+The SCCP `SetParameters` action retains its fifteen-field table. Clients can
+read the operator from `GET /v1/parameters` in the `custom` map.
+
+The operator acts through the ordinary `ProposeSccpRouteGovernance` (`iroha
+sccp governance propose --actions <file>`). When its authority equals the
+stored `sccp_test_network_operator`, Core takes these steps:
+
+1. runs the static validation and attempt preflight of a Parliament proposal
+   (§4.14.3 steps 1 and 2): same `NetworkId`, current `base_revisions`, unused
+   destination words;
+2. enacts it at once through the same effect as a certificate (§4.14.3 step 4):
+   the same per-action preconditions, conservation guard, subject revision
+   increments and `GovernanceEnacted` event. The opaque control cause is
+   `certificate_id = SHA-256("iroha/sccp/operator-enactment/v1" ‖
+   Norito(authority) ‖ be64(height) ‖ proposal_id)` and `effect_hash =
+   proposal_id`, so control leaves stay nonzero and distinct per enactment;
+   `s0` is `(height, u32::MAX, block time)`, after every earlier position of the
+   block, so an operator lift clears every fast pause enacted before it;
+3. records no Parliament proposal and starts no attempt. A replay of the same
+   proposal is stale (its base revisions moved) and fails.
+
+Every other authority keeps the unchanged path, including
+`ParliamentBallotUnavailable`. Only the operator’s `RegisterRoute` skips the launch gate (§10.2). A Parliament
+certificate must satisfy it. Everything a destination verifies is
+unchanged: controls, finality certificates and message proofs carry exactly
+the same authority. The operator replaces the Parliament's judgement, not
+Taira consensus, so wallets on such a network MUST state that its SCCP routes
+are operator-governed.
+
 ### 4.15 Escrow and liability invariants
 
 - **One escrow per route.** It is `sccp_route_escrow_account_id_v1(network_id,
   route_id, "xor")`, derived without the revision and non-signable.
-  `InitializeSccpV1` creates it in genesis for all three routes, so it cannot
+  `InitializeSccpV1` creates it in genesis for all four routes, so it cannot
   be front-run. Core rejects every ordinary `Register<Account>` and
   `Unregister<Account>` of an escrow id, whatever the executor.
 - **Core custody guards.** `ensure_not_sccp_escrow_source` and
@@ -3673,8 +3740,9 @@ changed. Deleted: `SubjectCreated`, `AttestationSigned`, `BlockAttested`,
   token metadata and the wallet UI ("Taira test XOR; redeemable only on Taira
   network `<NetworkId>`").
 - **Genesis and the reset configuration MUST seed** `InitializeSccpV1`
-  (creating generation 1 and the three escrows, and no route) and everything
-  the Parliament needs (§4.14.5):
+  (creating generation 1 and the four escrows, and no route) and everything
+  the Parliament needs (§4.14.5). A test network MAY also set the separate
+  custom chain parameter `sccp_test_network_operator` (§4.14.8):
   - in genesis: each citizen's account, bond, fee float and `RegisterCitizen`,
     and optionally a `CanProposeSccpRouteGovernance` grant for the reset
     operator's proposing account (§4.19); no `CanManageParliament` is needed
@@ -3713,7 +3781,7 @@ changed. Deleted: `SubjectCreated`, `AttestationSigned`, `BlockAttested`,
 | `ReportSccpLightClientEquivocationV1` | any | ordinary |
 | `AcceptSccpPausePanelSeatV1`, `EndorseSccpFastPauseV1` | a drawn panel member or seat holder (§4.14.7) | ordinary |
 | `ProveSccpForgedMintV1` | any (§4.10) | ordinary |
-| `ProposeSccpRouteGovernance` | a citizen bonded at ≥ `gov.citizenship_bond_amount`, or a holder of `CanProposeSccpRouteGovernance` | ordinary |
+| `ProposeSccpRouteGovernance` | a citizen bonded at ≥ `gov.citizenship_bond_amount`, or a holder of `CanProposeSccpRouteGovernance`; on a test network, the genesis-fixed `sccp_test_network_operator`, whose proposal is enacted at once (§4.14.8) | ordinary |
 | `CreateParliamentGovernanceAttemptV1` and manager-only lifecycle transitions, for SCCP proposals | any; core-derived content only (§4.14.5 item 3) | ordinary |
 | Other Parliament lifecycle transitions and ballots | per the Parliament pipeline and the ballot spec | per the Parliament pipeline (anonymous ballots are signerless and fee-exempt) |
 
@@ -3764,14 +3832,15 @@ allows proposing. Its grant and revoke rule is `OnlyGenesis`
 reset operator's proposing account), and after genesis nobody can grant or
 revoke it. No manager role grants or revokes it. A holder can only put
 proposals before the Parliament and pay their fees; bonded citizens can always
-propose. The default executor gets allow-visitors for the SCCP instructions;
+propose. A test network's operator is not a permission: it is the genesis-fixed
+`sccp_test_network_operator` parameter (§4.1, §4.14.8). The default executor gets allow-visitors for the SCCP instructions;
 core enforces every SCCP rule. Implicit account registrations (a recipient at
 settlement, refund or stranded release, §4.12.3) have the effect and
 validation-fee DS classification of `Register<Account>`.
 
 ## 5. Destination contracts
 
-### 5.1 Common semantics (all three chains)
+### 5.1 Common semantics (all destination profiles)
 
 #### 5.1.1 State
 
@@ -4103,7 +4172,7 @@ about 8k gas per full-path certificate on EVM.
 **`submitCheckpoints(certs[1..16])`** (TON: one `sccp_checkpoint` per message)
 is permissionless, works while paused and does not count toward `opCount`. Like
 every entry point, it first checks chain identity (EVM `block.chainid` of the
-profile; TON `GLOBALID = −239`). It then checks `TooManyCertificates` (more
+profile; TON `GLOBALID` equal to the configured profile’s global id). It then checks `TooManyCertificates` (more
 than 16 certificates), an empty batch (`NothingToDo`) and `Live`, in this
 order, and processes the certificates in order (§5.1.2 updates). A latch, or a
 rotation that leaves the destination not `Live`, persists and stops processing.
@@ -4140,7 +4209,7 @@ control.
 
 **`finalizeFromTaira(cert, proof)` / `finalizeFromCheckpoint(ref, proof)`:**
 
-1. Chain identity: EVM `block.chainid` of the profile; TON `GLOBALID = −239`.
+1. Chain identity: EVM `block.chainid` of the profile; TON `GLOBALID` equal to the configured profile’s global id.
 2. Obtain `X`: inline, `VerifyCertificate` as CUR (which records the checkpoint
    and raises `high`); otherwise the checkpoint use check (§5.1.3).
 3. Require `Live` and no effective pause (`MintingIsPaused`, §5.1.6).
@@ -4520,7 +4589,7 @@ minter_data#_ initialized:Bool equivocated:Bool total_supply:Coins pending_suppl
   op_count:uint64 control_nonce:uint64 parliament_paused:Bool fast_pause_until_ms:uint64 deployed_buckets:uint64
   config:^MinterConfig committee:^CommitteeState checkpoints:^Checkpoints
   recovery:^RecoveryBook = MinterData;                                                     // ≤ 571 data bits, 4 refs
-minter_config#_ taira_network_id:bits256 consensus_instance:bits256 route_revision:uint32 max_supply:Coins
+minter_config#_ global_id:int32 taira_network_id:bits256 consensus_instance:bits256 route_revision:uint32 max_supply:Coins
   initial:^InitialPin wallet_code:^Cell bucket_code:^Cell = MinterConfig;
 initial_pin#_ generation:uint64 root:bits256 start:uint64 until_ms:uint64 = InitialPin;
 committee_state#_ root:bits256 until_ms:uint64 start:uint64 high:uint64 generation:uint64 n:uint8 keys:^KeyChunk = CommitteeState;
@@ -4548,15 +4617,17 @@ key_chunk#_ keys:(k × bits384) next:(Maybe ^KeyChunk) = KeyChunk;              
 **Canonical initial data** for a deployment pinned to Taira generation `G`:
 `initialized = false`, `equivocated = false`, every counter and supply zero,
 `parliament_paused = false`, `fast_pause_until_ms = 0`, `deployed_buckets = 0`,
-`checkpoints.count = 0` and the exact empty `RecoveryBook`; `config` holds the live
+`checkpoints.count = 0` and the exact empty `RecoveryBook`; `config` holds the signed TON global id, the live
 `NetworkId`, `I`, the revision, the cap, the pin and the wallet and bucket
 code; `committee` holds the pin with the generation's keys and `high = start −
 1`. Taira recomputes the minter address from exactly this data at
 `RegisterRoute` (§4.14.3 P3), so the stored committee is bound to the pin by
-construction.
+construction. The minter derives the §2.1 identity word by sign-extending the
+immutable global id and selects the matching tag, domain and route id. With
+identical code and pin, changing only this id changes the StateInit address.
 
 **`sccp_init`** (permissionless, once) completes deployment. It requires
-`initialized = false`, `GLOBALID = −239`, a valid `n` with keys strictly
+`initialized = false`, `GLOBALID = config.global_id` (−239 or −3), a valid `n` with keys strictly
 ascending (`SDLEXCMP`), the keccak committee root of the stored keys equal to
 `committee.root = initial.root`, the remaining committee fields equal to
 `initial`, and `now_ms < until_ms ≤ now_ms + MAX_VALIDITY_MS +
@@ -4735,7 +4806,7 @@ and bounces the inbound message, so no step completes without its event.
 
 **Finalize (Taira→TON).**
 
-1. **Admission.** Require initialization and TON mainnet. Parse the payload,
+1. **Admission.** Require initialization and the configured TON global id. Parse the payload,
    recipient and amount (`amount < 2^96`); determine the bounded deployment
    count and require an active bucket or a new contiguous activation batch.
    Admit capacity for every activation plus the consume before verification or
@@ -4858,8 +4929,8 @@ balance.
 keys read from storage, after the entry value check of §5.3.5. A key-changing
 rotation hashes `next_keys` against `X.next_committee_root` and replaces the
 `KeyChunk` chain; a heartbeat keeps it. The control leaf uses
-`lane_bytes(sora-taira, ton-mainnet)` with the stored `taira_network_id`
-(target tag `0x44`, identity word `int256(−239)`), `destination_word` = the
+`lane_bytes(sora-taira, target)` with the stored `taira_network_id`
+and the tag and signed identity word selected by `config.global_id` (§2.1), `destination_word` = the
 minter account id, and the own `route_revision`, hashed in the two builders of
 §3.4. An applied control sets `parliament_paused`, `fast_pause_until_ms` and
 `control_nonce`, increments `op_count` and emits `sccp_control_applied`. Excess
@@ -4885,6 +4956,16 @@ value returns to `response`.
   caller's value, but never from the part the step needs. Storage the caller
   did not pay for stays a deficit for the next caller. Anyone may add to the
   floor with `top_up`.
+- **Deployment value.** The deploying client funds the floor before the minter
+  exists: it reads `ConfigParam 18` at the TON masterchain block it deploys
+  against, opened against that block's header and state, and selects the
+  `StoragePrices` entry with the greatest `utime_since` not after the block
+  time, exactly as `GETSTORAGEFEE` does. It attaches `MINTER_FLOOR` at that
+  entry's basechain bit and cell prices, plus 25% and 0.1 TON of
+  initialization headroom, and prints the value and its inputs before sending.
+  Missing, undecodable or not-yet-active prices stop the deployment; there is
+  no compiled price. Later price rises are paid by the first funded entry as
+  above.
 - **Burns and replies.** Burns, recovery ACKs and bounces reserve the
   minter's prior balance rather than charging its floor deficit, so the minter
   keeps none of their value. Every unused nanoton of an ACK returns to the
@@ -5061,11 +5142,11 @@ genuinely signed checkpoints overtake it, for committees of 4, 7 and 31.
 Zero through two overtakes finalize once; three or four return
 `UnknownCheckpoint` without changing minter state or allocating child custody.
 One funded inline retry then finalizes once. The measured minter gas is
-50,126–50,411 for the retained reference, 18,749 for eviction refusal, and
-127,221 / 134,325 / 191,301 for inline recovery at `n = 4 / 7 / 31`.
+50,907–51,192 for the retained reference, 19,430 for eviction refusal, and
+128,002 / 135,106 / 192,082 for inline recovery at `n = 4 / 7 / 31`.
 After the original generation retires, its inline certificate is refused
-(20,974 gas); a current-generation signed history proof recovers the message
-(200,023 gas at `n = 31`). Duplicate recovery cannot mint again. Each row
+(21,655 gas); a current-generation signed history proof recovers the message
+(200,804 gas at `n = 31`). Duplicate recovery cannot mint again. Each row
 records the full trace's gas, transaction fees and returned value; durable
 contract reserves are not transaction fees. These deterministic orderings
 measure the two/three-overtake boundary and recovery cost. They establish no
@@ -5163,8 +5244,8 @@ SccpFastPauseViewV1 { panel: Option<SccpPausePanelV1>,
 
 The fast-pause view retains the original draw and records even when Parliament
 eligibility is unavailable. In that case `seats` is null and
-`eligibility_available` is false. It returns at most six rounds, three pause
-records and three suspension deadlines; expired records remain distinguishable
+`eligibility_available` is false. It returns at most eight rounds, four pause
+records and four suspension deadlines; expired records remain distinguishable
 by their deadlines. Anchor witnesses reconstruct a closed chunk from the
 original Kura certificate custody and check its retained root. Both routes use
 the admitted request allocation budget and deadline through encoding, reject
@@ -5345,8 +5426,8 @@ deadline.
      minted message cannot be voided, so a mistyped recipient loses the value;
    - a TON recipient in user-friendly form (48 base64 or base64url characters
      of `flags ‖ workchain ‖ account id ‖ CRC-16/XMODEM`) fails its checksum,
-     is marked testnet-only, has flags other than bounceable `0x11` or
-     non-bounceable `0x51`, or names a workchain other than 0. The raw form
+     sets the testnet-only bit (`0x80`) on mainnet, has base flags other than
+     bounceable `0x11` or non-bounceable `0x51`, or names a workchain other than 0. The raw form
      `0:<64 hex>` has no checksum and stays accepted;
    - the selected World cut (`--at-height`, `--world-snapshot`) is neither the
      certified Taira tip nor within four blocks of it. The wallet authenticates
@@ -5545,7 +5626,9 @@ the control step of step 5.
   authenticated source-chain authority.
 - **Deployment.** `iroha sccp deploy --network <profile>` deploys from locked
   artifacts with the deployer's key: EVM only through `SCCP_EVM_DEPLOYER`
-  (§5.2.1), TON with its canonical initial data followed by `sccp_init`. It
+  (§5.2.1), TON with its canonical initial data followed by `sccp_init`, funded
+  at the selected TON network's current storage prices (§5.3.5 deployment
+  value). It
   pins a retained generation that satisfies P2 at the expected enactment time,
   read from the operator's own node or cross-checked across the configured
   peers, proves deployment finality under the already authenticated source light
@@ -5748,7 +5831,7 @@ trust in every direction is that operator. The protocol is correct for any `n �
 trust, but each needs someone to act:
 
 - after each Taira reset, and once the launch gate is open, someone redeploys
-  three mainnet contracts, a citizen makes the bring-up proposals (§4.14.5),
+  the contracts of the selected external profiles, a citizen makes the bring-up proposals (§4.14.5),
   and the Parliament enacts them;
 - the Parliament must stay seated: citizens respond within the windows and cast
   their ballots, and validators run the beacon signers;
@@ -6133,7 +6216,7 @@ Item (3) is settled: draws use the epoch-boundary pulse once per term, with a
   accounting of quarantined revisions (§4.10) is qualified with the original
   Parliament shared-pass producer, positions and carried remaining work budget.
 
-While `parliament_binding_ballot_available()` is false:
+For Parliament governance, while `parliament_binding_ballot_available()` is false:
 
 - `ProposeSccpRouteGovernance` is refused for every SCCP action with
   `ParliamentBallotUnavailable`. There is no interim governance, and the SCCP
@@ -6145,6 +6228,11 @@ While `parliament_binding_ballot_available()` is false:
   finality headers, keepalives, anchors, the liability clock, forgery evidence
   and panel draws. Endorsements are refused anyway while no route exists
   (§4.14.7 precondition 1).
+
+A test network whose genesis set `sccp_test_network_operator` (§4.14.8) is the one
+exception: the operator's `ProposeSccpRouteGovernance` is enacted at once,
+and only its `RegisterRoute` skips the launch gate. Production genesis omits
+the operator parameter.
 
 ### 10.3 Trust statement
 
@@ -6232,7 +6320,7 @@ cargo test -p iroha_sccp --test v1_reference_finality \
 
 | Fixture | Content |
 |---|---|
-| `payload_v1.json` | payloads for all 6 directions (with `deadline_ms`), payload hashes, message ids, amount-scale conversions, rejected encodings (including the retired TRON domain and codec 5) |
+| `payload_v1.json` | payloads for all 8 directions (with `deadline_ms`), payload hashes, message ids, amount-scale conversions, rejected encodings (including the retired TRON domain and codec 5) |
 | `commitment_tree_v1.json` | transfer and control leaves, mixed trees, roots and every path for counts 1..=17 and 512, including promoted nodes; a transfer/control/node confusion negative |
 | `control_v1.json` | the §3.4 control-leaf vectors for every target network, both tracks and both pause values; constraint negatives (`track` 0 or 3, `parliament_paused` 2, `track = 2` with expiry 0, a zero id or a zero effect) and the recording-rule refusals under their reference labels (§3.4; `parliament_paused` 2 cannot reach a contract through its typed interface, so no contract harness replays that row); the `SccpControlApplied` topic; `applyControl` scenarios (§5.1.6) in the row shape of `committee_transitions_v1.json`, including the `MAX_FAST_PAUSE_MS` clamp and a fast-pause expiry ending in 001 ms probed at the whole seconds on both sides |
 | `history_v1.json` | history leaves, roots and paths for sizes 1..=40; peak-bagging equivalence |
@@ -6243,7 +6331,7 @@ cargo test -p iroha_sccp --test v1_reference_finality \
 | `fast_pause_v1.json` | panel draws, seat replacement, endorsement rounds, certification, enactment, renewal, lift, suspension and lapse rows (below) |
 | `forgery_evidence_v1.json`, `liability_v1.json` | the §4.8–§4.9 rows (below) |
 | `evm_calldata_v1.json` | golden calldata of every §5.2.2 entry point, every selector and event topic, the view returns, `SccpTransferToTaira`, `SccpVoided` and `SccpCertificate` logs, the P4 CREATE2 address of a sample pin, and `calldata_conformance`: the shared table of `transferToTaira` and `voidFrozen` encodings (canonical, trailing byte and word, truncation, a dirty high bit in every integer field, every dynamic offset moved past an inserted word, nonzero padding of every `bytes`, recipient length and amount bounds, `voidFrozen` counts 0/1/256/257 and the `2^64` end) with the Rust decoder's and the contract's verdicts, which accept exactly the same entries |
-| `ton_boc_v1.json`, `ton_stateinit_v1.json` | BoCs of every §5.3.3 op, including `sccp_checkpoint` with and without `next_keys` and `sccp_retry`; snake-cell negatives; canonical minter initial data with an empty `retries` and the minter address for a fixed pin, `NetworkId`, `I`, revision, cap and code refs |
+| `ton_boc_v1.json`, `ton_stateinit_v1.json` | BoCs of every §5.3.3 op, including `sccp_checkpoint` with and without `next_keys` and `sccp_retry`; snake-cell negatives; canonical minter initial data with an empty `RecoveryBook`; the same code, Taira pin, `NetworkId`, `I`, revision and cap produce different mainnet and testnet addresses |
 | `native_transfer_event_v1.json` | inbound transfer and void vectors per source with the normalized event: `SccpTransferToTaira`/`SccpVoided` logs (ETH, BSC) and the `sccp_transfer_to_taira` external-out body (TON); the Rust light clients verify the ETH, BSC and TON vectors |
 | `rpc/{eth,bsc,ton}/` | captured public-RPC responses for real mainnet blocks, driving the proof builders and verifiers: finality, ancestry and inclusion. The recorded TON liteserver answers (`rpc/ton/transport`) also replay through the TON light client: a key-block bootstrap, the config-28 shuffle against real headers' subset hashes, Simplex signatures of a block and of a key-block hop, and header, shard and transaction proofs that prune `state_update` |
 | `bls_consensus_v1.json` | `Sign`, `Verify`, `FastAggregateVerify` and `AggregateVerify` under `DST_SIG` over SHA-256 digests; all 98 imported Ethereum `bls12-381-tests` v0.1.2 rows from the pinned, byte-preserved `fixtures/sccp/ethereum-bls12-381-tests/v0.1.2/` corpus (13 G1/15 G2 deserialization, 10 sign, 29 verify, 6 aggregate, 12 fast aggregate, 5 aggregate verify, 4 batch verify and 4 hash-to-G2); upstream expectations reproduced before generation, with a checked per-file SHA-256 manifest; the hash-to-G2 rows retain their RFC QUUX domain and text inputs; each allowlist row positive, plus off-by-one lengths and wrong kinds; negatives: the identity key, non-canonical and non-subgroup points. Written by the Python reference; the `iroha_crypto` consensus tests reproduce it row by row, using the consensus API where it exposes the operation and recording stricter admission outcomes |
@@ -6317,12 +6405,11 @@ finalization, a control and a void, a certificate that does not verify is
 `CommitteeNotAccepted`, and neither stores a checkpoint; and the deployment
 bound on the pinned `untilMs` around both ends (`init_bounds`).
 
-**Flavour and profile.** A TON row runs on `ton-mainnet`: Taira's leaves use
+**Flavour and profile.** The TON committee transition rows run on `ton-mainnet`: Taira's leaves use
 `lane_bytes(sora-taira, ton-mainnet)`, recipients are 36-byte accounts of
 workchain 0, the destination word is a placeholder minter account id
 (`0x35…35`), and every step names the TON message of §5.3.2. An EVM row runs
-on `ethereum-mainnet`. Both models refuse any other pair of flavour and
-profile, because a contract computes its lane and its destination word from
+on `ethereum-mainnet`. The payload and control matrices also exercise `ton-testnet`. Each model checks the deployment family against its profile because a contract computes its lane and its destination word from
 its own chain and address. The refusals of the TON rows do not depend on the
 minter address; the applied controls of `ton_checkpoint_use_after_rotation`
 and `ton_same_height_block_ref_with_history` do. The Acton harness installs
@@ -6732,7 +6819,7 @@ still missing is named separately from external authority and audit gates.
 | Torii read routes and Rust SDK (§6) | Implemented native finality, committee, message/control/history, anchor, hold, fast-pause, reconciliation and coalition-floor views with request admission and retained custody. Evidence projection borrows validated records into fallible bounded response encoding; tests cover malformed shapes and restrictive input decode limits without panics. |
 | Wallet and CLI flows (§7) | Implemented durable signed submissions, authenticated native/EVM/TON terminal proofs, retained source-trust preimages, bounded confirmation and locked-step recovery/deployment. Tests cover recovery and concurrent journal selection. Live monetary flows require external ballot-authorized routes and deployment evidence. |
 | EVM contract (§5.1–§5.2) | Implemented native EIP-2537 CommitQC verification, committee handoff/checkpoints, exact calldata, consumed bitmap, supply cap and CREATE2 deployment. Prague/Osaka fixtures and native-certificate replay tools exist. External gates: EIP-2537 glue audit, Ethereum/BSC mainnet deployments and value canaries. |
-| TON contracts (§5.3) | Implemented minter, wallet and consumed buckets with bounded 512-entry recovery, authenticated acknowledgements and finalized-event behavior. Acton tests cover recovery, gas and the 790,000-bit/2,380-cell minter bound; Rust/Python/Tolk fixtures cover messages and StateInit. External gates: Tolk-binding audit, TON mainnet deployment and value canaries. |
+| TON contracts (§5.3) | Implemented minter, wallet and consumed buckets with bounded 512-entry recovery, authenticated acknowledgements and finalized-event behavior. Acton tests cover recovery, gas and the 790,000-bit/2,380-cell minter bound; Rust/Python/Tolk fixtures cover messages and StateInit. External gates: Tolk-binding audit and deployment and value canaries on TON testnet and mainnet. |
 | Consensus signing API and `DST_SIG` (§3.8) | Implemented IETF POP-suite signing only for allowlisted Sumeragi votes and RS16 statements, with cross-suite, malformed-input and allowlist tests. Other contexts retain their own signing transcripts. External gate: consensus-transcript audit. |
 | Finality header, certified result `R` and every reader (§3.6, §4.6) | Implemented native production and verification of the 221-byte `X` bound into `R`, with exact `q = n - f` CommitQC verification and original genesis/scope custody. Core/private-scope/publication tests and native replay tools cover the boundary; the maximal 31-seat body has a golden test (§13 item 5). External gate: X-producer audit. |
 | `iroha_sccp::v1` reference and cross-language fixtures (§8, §11) | Implemented reference models, generators, drift checks and applicable Rust/Python/Solidity/Tolk consumers, including governance, fast-pause, forgery and liability fixtures, all tree/history paths and native ETH/BSC/TON event replay. The 98 pinned upstream Ethereum BLS v0.1.2 rows are imported byte-for-byte, independently reproduced in Python and replayed through applicable Rust, EVM and TON operations with explicit destination outcomes and skip ledgers. |
@@ -6745,7 +6832,7 @@ still missing is named separately from external authority and audit gates.
 | Control leaf and fast-pause track (§3.4, §4.14.6–§4.14.7) | Implemented pause-only consumers for funded panels, acceptance/replacement, endorsements, certification, suspension, capacity/nonce checks, enactment, expiry and selective lift. Tests and shared fixtures bind certificate id/effect/s0 and the original pulse. External gates: qualified Parliament eligibility/draw, casting-open authority and shared-pass positions for the complete lifecycle. |
 | Liability clock, L5, evidence and L1 checks (§4.8–§4.9) | Implemented parent-time clamping, generation parameter bounds, keeper L5 progress, forgery floors and release guards, with shared liability fixtures and component tests. External gates: liability audit and ballot-authorized monetary deployment/value qualification. |
 | Per-revision holds, quarantine and reconciliation (§4.10) | Implemented permanent causes, monotone floors, proof-window accounting and bounded due settlement, with forged-mint, reservation and refused-credit tests. External gates: qualified Parliament enactment/shared-pass authority and reconciliation audit. |
-| Launch gates (§10.2) | Implemented fail-closed stubs: both `parliament_binding_ballot_available()` and `sccp_reconciliation_available()` return `false`. Tests refuse proposal/registration without authority. No interim governance or genesis-seeded route exists. Opening requires the external qualified post-quantum ballot and authenticated shared pass. |
+| Launch gates (§10.2) | Implemented fail-closed stubs: both `parliament_binding_ballot_available()` and `sccp_reconciliation_available()` return `false`. Tests refuse proposal/registration without authority. Production genesis omits the §4.14.8 operator, and genesis creates no routes. Opening the Parliament gates requires the external qualified post-quantum ballot and authenticated shared pass. |
 | SCCP-owned governance specification | Implemented contract in this specification and `specs/governance_pipeline.md`: SCCP consumes certificate id, effect hash and source-bound casting-open s0, with no Parliament key or certificate cryptography in SCCP. Full authentic shared-pass integration and qualification remain external. |
 | First-release retirement | Implemented removal of TRON, EIP-712 attestations, attestor rosters, bridge-key files/signature sets and obsolete readers. Live OpenAPI, inventory and test descriptions name native finality. Remaining rejection/removal references, native validator schedules and ordinary EVM signing/recovery serve distinct current purposes. |
 | Parliament post-quantum ballot | External launch dependency. Proof components do not supply the qualified binding ballot, authoritative eligibility/draw/due positions, casting-open anchor or finite attempt-latency contract. Both SCCP launch gates stay false until those authorities are integrated and qualified. |
@@ -6808,7 +6895,7 @@ gate early. External release work comprises ballot qualification and independent
 review, EIP-2537 glue, Tolk binding,
 consensus-transcript, X-producer/clock-guard, liability and reconciliation audits;
 provider retention and availability, verified parameters for each future profile
-fork, and Ethereum/BSC/TON mainnet deployments and value canaries. The developer
+fork, a Taira–TON testnet round trip, and Ethereum/BSC/TON mainnet deployments and value canaries. The developer
 mainnet tests retain exact bootstrap/advance verifier inputs and clocks for all
 three networks and replay them offline. Ordinary EVM transaction inclusion is
 checked separately from SCCP event binding; positive monetary evidence still
@@ -6948,7 +7035,7 @@ version, since no backward compatibility is required).
 | D4 | **Zero-touch validator setup**, amended by D8: no bridge key exists; the node generates only its keeper key, and the keeper is on by default with compiled default public RPC lists. The beacon credential must become node-generated the same way; until then the guarantee covers SCCP only | §4.13.4, §4.14.5, §9.1 |
 | D5 | **Approved:** fee exemption for eligible keepalives, forgery evidence, keeper advances and recipient self-claims (advances and self-claims exempt on success and charged on failure; a failing keepalive or forgery evidence makes its block `Invalid`, as amended by D16 and D11); implicit recipient registration; the crates `iroha_sccp_rpc` and `iroha_sccp_wallet` (reqwest + rustls, TON ADNL crypto); default public RPC lists in `iroha_config` | §4.12, §4.19, §8 |
 | D6 | **Deferred:** finalizer tips; a later payload version bump is acceptable | §12 |
-| D7 | **Networks:** mainnet profiles only, no testnets; amended by D10 to three external networks | preamble, §2 |
+| D7 | **Networks:** Ethereum mainnet, BSC mainnet, TON mainnet and TON testnet | preamble, §2 |
 
 **Decisions of 2026-10-04 and 2026-10-05.**
 
@@ -6961,7 +7048,7 @@ version, since no backward compatibility is required).
 | D12 | **Parliament with no key and no custodian** (2026-10-05). Binding juries use anonymous on-chain ballots (one-time hash credentials, a frozen roster Merkle root, a public vote plus nullifier plus post-quantum ZK membership proof; counts public) per `specs/parliament_private_ballot_design.md`. SCCP consumes only the 32-byte certificate id and `effect_preimage_hash` (and the ballot's `s0` anchor for the lift rule); enactment is a deterministic block-start step. Trust wording: "destinations need no Parliament key" | §4.14.3, §4.14.5, §10 |
 | D13 | **Fast pause track** (pause-only track chosen 2026-10-04; standing panel 2026-10-05). Pause-only; a standing panel and a disjoint backup drawn per epoch outside the attempt reducer, with no new consensus-mandatory pulse slot; public account-signed endorsements; automatic failover to the backup; automatic lapse; separate Parliament-pause and fast-pause state. Applied with either panel deciding (which makes failover unconditional), seat acceptance with a reserve, renewal before lapse, and the per-epoch draw as the parameter value `fast_pause_panel_term_ms` = the epoch duration, with a 7 d default awaiting owner confirmation (§13 item 1) | §4.14.7 |
 | D14 | **Light-client profile versions are activated by Parliament enactment** (2026-10-05; already implemented) | §4.13.2 |
-| D15 | **SCCP launch waits for the Parliament** (2026-10-05): no route is registered until the post-quantum Parliament ballot exists; no interim governance; no genesis-seeded routes | §4.1, §10.2 |
+| D15 | **Production SCCP launch waits for the Parliament** (2026-10-05). Production requires the post-quantum ballot. Genesis creates no routes. The test-network exception is specified in §4.14.8 | §4.1, §10.2 |
 | D16 | **Idle chains create no empty blocks** (2026-10-05): a permissionless, due-gated keepalive produces the blocks heartbeats and governance work need | §4.7 |
 | D17 | **Cross-workstream agreement** (2026-10-04). SCCP owns the enactment proof (control leaf), the fast pause pipeline and the `governance_due` predicate with the block-start clock that the keepalive uses; the Parliament workstream owns the ballot; the standing panel is drawn outside the attempt reducer and registers no Parliament pulse demand; a missing pulse leaves the previous panel seated; the lift rule keys on the binding ballot's `s0`; the hold lifetime covers the full track with retries; re-pause has no cooldown. Applied with the hold rule amended on 2026-10-05: the ballot has no ballot retries, so the hold covers one full-track attempt (`parliament_sccp_attempt_latency_ms()`, ballot spec §11), and renewal before the lapse covers longer outages | §4.1, §4.7, §4.14.6, §4.14.7, §10.1 |
 | D18 | **Cross-workstream agreement** (2026-10-05). The certificate interface is unchanged by the ballot decision; citizenship bonds are independent of validator staking (SCCP's exit delay and slashing live in the staking module); the Prepare-vote clock guard is specified normatively in `specs/sumeragi.md`, `max_clock_drift_ms` is a committed chain parameter capped at 60 000 ms, and the residual early firing of deadlines is stated explicitly. Applied with the residual corrected from the agreed `max_clock_drift_ms` to `2·max_clock_drift_ms` relative to an individual honest clock, which the Parliament workstream confirmed on 2026-10-05 (§10.1 item 5; ballot spec §3.4) | §4.1, §4.3, §4.14.5; `specs/sumeragi.md` §4.5 |

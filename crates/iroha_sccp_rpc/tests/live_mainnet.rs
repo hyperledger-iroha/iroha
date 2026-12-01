@@ -461,10 +461,20 @@ fn bsc_bootstrap_and_advance_verify() {
 #[test]
 #[ignore = "reads public TON mainnet liteservers"]
 fn ton_bootstrap_and_advance_verify() {
+    verify_ton_bootstrap_and_advance(SccpNetworkV1::TonMainnet);
+}
+
+#[test]
+#[ignore = "reads public TON testnet liteservers"]
+fn ton_testnet_bootstrap_and_advance_verify() {
+    verify_ton_bootstrap_and_advance(SccpNetworkV1::TonTestnet);
+}
+
+fn verify_ton_bootstrap_and_advance(network: SccpNetworkV1) {
     let builder = TonBuilder::new(
-        iroha_sccp::light_client::profile::SccpChainProfilesV1::latest().ton,
+        *SccpChainProfilesV1::latest().ton_for(network).unwrap(),
         LiteClient::new(
-            LiteServerSet::compiled_defaults(),
+            LiteServerSet::compiled_defaults(network).unwrap(),
             LiteClientConfig::default(),
             FailoverPolicy::default(),
         ),
@@ -472,13 +482,12 @@ fn ton_bootstrap_and_advance_verify() {
     let newest = builder.newest_key_block().expect("newest key block");
     // Replay the hop into the newest key block at a Taira time just after it, while the earlier
     // epoch was still fresh, so the hop verifier runs on real signatures and config proofs.
-    let params =
-        SccpLightClientParamsV1::defaults_for(SccpNetworkV1::TonMainnet).expect("defaults");
+    let params = SccpLightClientParamsV1::defaults_for(network).expect("defaults");
     let newest_bootstrap = builder.bootstrap_at(newest).expect("newest bootstrap");
     let freshness_taira_now_ms = now_ms();
     let newest_time = light_client::verify_bootstrap_with_profiles(
         SccpChainProfilesV1::latest(),
-        SccpNetworkV1::TonMainnet,
+        network,
         &params,
         &newest_bootstrap,
         freshness_taira_now_ms,
@@ -492,7 +501,7 @@ fn ton_bootstrap_and_advance_verify() {
         .previous_key_block(newest)
         .expect("previous key block");
     let (replay, mut captured) = bootstrap_then_advance(
-        SccpNetworkV1::TonMainnet,
+        network,
         &builder.bootstrap_at(previous).expect("earlier bootstrap"),
         Some(u64::from(newest)),
         || newest_time + 60_000,

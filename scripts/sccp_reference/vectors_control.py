@@ -15,7 +15,7 @@ from .common import (
 from .destination import ControlProof, Deployment
 from .keccak import event_topic, keccak256
 from .merkle import control_leaf, control_leaf_preimage, control_leaf_ton_builders, tree_path
-from .payload import BSC, ETHEREUM, TAIRA, TON, lane_bytes
+from .payload import BSC, ETHEREUM, TAIRA, TON, TON_GLOBAL_IDS, TON_TESTNET, lane_bytes
 from .scenario import CertificatePool, Scenario
 from .taira import Committee, TairaSim
 
@@ -43,6 +43,8 @@ DESTINATION_WORDS = {
     ETHEREUM.name: bytes(12) + rep(0x22, 20),
     BSC.name: bytes(12) + rep(0x24, 20),
     TON.name: rep(0x35),
+    # The same placeholder minter account id: a harness replays both TON profiles at one pinned address.
+    TON_TESTNET.name: rep(0x35),
 }
 
 
@@ -85,7 +87,7 @@ def spec_examples() -> list[dict]:
 def matrix() -> list[dict]:
     rows = []
     until = T0 + 10 * DAY
-    for target in (ETHEREUM, BSC, TON):
+    for target in (ETHEREUM, BSC, TON, TON_TESTNET):
         for revision, nonce in ((1, 1), (7, (1 << 32) + 5)):
             for track, pp, fp in ((1, 1, 0), (1, 0, 0), (1, 1, until), (1, 0, until), (2, 0, until), (2, 1, until)):
                 tag = bytes([target.tag, revision & 0xFF, track, pp]) + nonce.to_bytes(8, "big")
@@ -154,7 +156,7 @@ class _Env:
 
     def deployment(self) -> Deployment:
         return Deployment(
-            flavor="ton" if self.target is TON else "evm",
+            flavor="ton" if self.target in TON_GLOBAL_IDS else "evm",
             taira_network_id=NETWORK_ID,
             consensus_instance=INSTANCE,
             network=self.target,
@@ -179,7 +181,7 @@ class _Env:
 def destination_effects(target=ETHEREUM) -> tuple[list[dict], dict, dict]:
     env = _Env(target)
     sim = env.sim
-    recipient = bytes(4) + rep(0x44) if target is TON else rep(0x44, 20)
+    recipient = bytes(4) + rep(0x44) if target in TON_GLOBAL_IDS else rep(0x44, 20)
     c = env.ids
     # Blocks (heights and times strictly increasing).
     sim.block(1010, T0 + 1 * MINUTE, [sim.control(1, 1, 1, 0, *c(1))])
@@ -205,7 +207,7 @@ def destination_effects(target=ETHEREUM) -> tuple[list[dict], dict, dict]:
     bsc = TairaSim(NETWORK_ID, INSTANCE, BSC, DESTINATION_WORDS[target.name])
     other_net = TairaSim(rep(0x12), INSTANCE, target, DESTINATION_WORDS[target.name])
     other_rev = TairaSim(NETWORK_ID, INSTANCE, target, DESTINATION_WORDS[target.name], route_revision=2)
-    other_dest = TairaSim(NETWORK_ID, INSTANCE, target, rep(0x36) if target is TON else bytes(12) + rep(0x23, 20))
+    other_dest = TairaSim(NETWORK_ID, INSTANCE, target, rep(0x36) if target in TON_GLOBAL_IDS else bytes(12) + rep(0x23, 20))
     sim.block(
         1090,
         T0 + 9 * MINUTE,
@@ -228,7 +230,7 @@ def destination_effects(target=ETHEREUM) -> tuple[list[dict], dict, dict]:
     scenarios = []
 
     def scenario(name, description):
-        sc = Scenario(("ton_control_" + name) if target is TON else name, description, env.deployment(), env.pool)
+        sc = Scenario(("ton_control_" + name) if target in TON_GLOBAL_IDS else name, description, env.deployment(), env.pool)
         scenarios.append(sc)
         return sc
 

@@ -12,8 +12,11 @@ use crate::{
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
 use iroha_data_model::{
+    account::AccountId,
     block::BlockHeader,
     events::{EventBox, data::DataEvent},
+    isi::SetParameter,
+    parameter::{CustomParameter, Parameter, sccp_operator},
     sccp::{
         deployment::SccpEvmDeploymentV1, events::SccpRevisionActivationChangedV1,
         generation::SccpGenerationMemberV1, params::SccpParametersV1,
@@ -22,6 +25,7 @@ use iroha_data_model::{
 };
 use iroha_model_base::topology::LaneId;
 use iroha_sccp::v1::evm_abi::ConstructorArgsV1;
+use mv::storage::StorageReadOnly as _;
 use std::num::NonZeroU64;
 
 const NETWORK: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
@@ -29,8 +33,19 @@ const CERTIFICATE_ID: [u8; 32] = [0x43; 32];
 const EFFECT_HASH: [u8; 32] = [0x45; 32];
 
 fn chain_and_header() -> (CertifiedTestChain, BlockHeader) {
-    let chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000))
-        .expect("genuine committed Global parent");
+    chain_and_header_with_operator(None)
+}
+
+fn chain_and_header_with_operator(
+    operator: Option<&AccountId>,
+) -> (CertifiedTestChain, BlockHeader) {
+    let mut config = TestChainConfig::new(World::new(), 1_000);
+    if let Some(operator) = operator {
+        config.genesis_parameters.push(Parameter::Custom(
+            sccp_operator::custom_parameter(operator).unwrap(),
+        ));
+    }
+    let chain = CertifiedTestChain::start(config).expect("genuine committed Global parent");
     let parent = chain.state().view().native_execution_tip().unwrap();
     let header = BlockHeader::new(
         NonZeroU64::new(parent.height() + 1).unwrap(),
@@ -394,4 +409,204 @@ fn registration_requires_both_launch_gates_even_after_native_preconditions() {
         );
         assert!(stx.world.take_external_events().is_empty());
     }
+}
+
+fn propose(
+    proposal: &SccpGovernanceProposalV1,
+    authority: &AccountId,
+    stx: &mut StateTransaction<'_, '_>,
+) -> Result<(), Error> {
+    use crate::smartcontracts::Execute as _;
+    iroha_data_model::isi::governance::ProposeSccpRouteGovernance {
+        proposal: proposal.clone(),
+    }
+    .execute(authority, stx)
+}
+
+#[test]
+fn only_the_genesis_operator_bypasses_the_parliament() {
+    use iroha_executor_data_model::permission::sccp::CanProposeSccpRouteGovernance;
+    let (chain, header) = chain_and_header_with_operator(Some(&authority(9)));
+    let mut block = chain.state().block(header);
+    let mut stx = block.transaction_for_callback_testing();
+    let register = initialize(&mut stx, chain.instance().0);
+    let proposal = proposal(&stx, &register);
+    let before = store::routes::get(&*stx.world, &NETWORK).unwrap().clone();
+    stx.world.take_external_events();
+    // A proposer who is not the operator keeps today's path and its ballot gate.
+    let proposer = authority(8);
+    stx.world
+        .add_account_permission(&proposer, CanProposeSccpRouteGovernance.into());
+    let error = propose(&proposal, &proposer, &mut stx).expect_err("the Parliament is unavailable");
+    assert!(
+        error.to_string().contains("ParliamentBallotUnavailable"),
+        "{error}"
+    );
+    assert_eq!(store::routes::get(&*stx.world, &NETWORK), Some(&before));
+    assert!(store::destination_words::is_empty(&*stx.world));
+    assert_eq!(
+        store::governance_revision(&*stx.world, &SccpGovernanceSubjectV1::Route(NETWORK)),
+        0
+    );
+    assert!(stx.world.take_external_events().is_empty());
+    assert!(is_test_network_operator(&stx, &authority(9)).unwrap());
+    assert!(!is_test_network_operator(&stx, &proposer).unwrap());
+}
+
+#[test]
+fn the_operator_registers_a_route_while_the_launch_gates_stay_closed() {
+    assert!(!super::super::parliament_iface::parliament_binding_ballot_available());
+    assert!(!sccp_reconciliation_available());
+    let (chain, header) = chain_and_header_with_operator(Some(&authority(9)));
+    let mut block = chain.state().block(header);
+    let operator = authority(9);
+    let (register, proposal) = {
+        let mut stx = block.transaction_for_callback_testing();
+        let register = initialize(&mut stx, chain.instance().0);
+        let proposal = proposal(&stx, &register);
+        stx.apply();
+        (register, proposal)
+    };
+    block.world.take_external_events();
+    {
+        let mut stx = block.transaction_for_callback_testing();
+        propose(&proposal, &operator, &mut stx)
+            .expect("the operator installs the route without the Parliament launch gate");
+        assert!(
+            stx.world
+                .governance_proposals
+                .get(&proposal_fingerprint(&proposal))
+                .is_none(),
+            "no Parliament proposal is recorded"
+        );
+        stx.apply();
+    }
+    let route = store::routes::get(&block.world, &NETWORK).unwrap();
+    assert_eq!(
+        route.revisions.get(&register.revision),
+        Some(&SccpRouteRevisionV1::staged(
+            register.revision,
+            register.deployment,
+            register.initial_committee,
+            register.max_wrapped_supply,
+            header.height().get(),
+        ))
+    );
+    assert_eq!(
+        store::destination_words::get(&block.world, &register.deployment.destination_word()),
+        Some(&(NETWORK, register.revision))
+    );
+    assert_eq!(
+        store::governance_revision(&block.world, &SccpGovernanceSubjectV1::Route(NETWORK)),
+        1
+    );
+    let events = sccp_events(block.world.take_external_events());
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SccpEvent::GovernanceEnacted(_))),
+        "{events:?}"
+    );
+    // The enacted proposal's base revision is now stale, so it can never be replayed.
+    let mut stx = block.transaction_for_callback_testing();
+    let error = propose(&proposal, &operator, &mut stx).expect_err("a replayed proposal is stale");
+    assert!(error.to_string().contains("stale proposal"), "{error}");
+}
+
+#[test]
+fn parliament_enactment_still_requires_the_launch_gates_after_an_operator_exists() {
+    let (chain, header) = chain_and_header_with_operator(Some(&authority(9)));
+    let mut block = chain.state().block(header);
+    let mut stx = block.transaction_for_callback_testing();
+    let register = initialize(&mut stx, chain.instance().0);
+    let proposal = proposal(&stx, &register);
+    let result = enact(
+        &mut stx,
+        CERTIFICATE_ID,
+        EFFECT_HASH,
+        casting_open(),
+        &proposal,
+    );
+    assert!(
+        result
+            .expect_err("a Parliament certificate cannot borrow the operator exemption")
+            .to_string()
+            .contains("launch/reconciliation authority")
+    );
+    assert!(store::destination_words::is_empty(&*stx.world));
+}
+
+#[test]
+fn set_parameter_cannot_add_replace_repeat_or_clear_the_operator_after_genesis() {
+    use crate::smartcontracts::Execute as _;
+    use iroha_primitives::json::Json;
+
+    let operator = authority(9);
+    let original = sccp_operator::custom_parameter(&operator).unwrap();
+    let other = sccp_operator::custom_parameter(&authority(8)).unwrap();
+    let null = CustomParameter::new(
+        sccp_operator::parameter_id().clone(),
+        "null".parse::<Json>().unwrap(),
+    );
+    for selected in [None, Some(&operator)] {
+        let (chain, header) = chain_and_header_with_operator(selected);
+        let mut block = chain.state().block(header);
+        let mut stx = block.transaction_for_callback_testing();
+        assert!(
+            !is_test_network_operator(&stx, &operator).unwrap(),
+            "SCCP has not been initialized"
+        );
+        store::parameters::set(&mut stx, Some(SccpParametersV1::taira_default()));
+        for candidate in [&original, &other, &null] {
+            let error = SetParameter::new(Parameter::Custom(candidate.clone()))
+                .execute(&operator, &mut stx)
+                .expect_err("every post-genesis write to the slot must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("only be set once in authenticated Global genesis"),
+                "{error}"
+            );
+            assert_eq!(
+                stx.world
+                    .parameters
+                    .get()
+                    .custom()
+                    .get(sccp_operator::parameter_id()),
+                selected.map(|_| &original)
+            );
+            assert_eq!(
+                is_test_network_operator(&stx, &operator).unwrap(),
+                selected.is_some()
+            );
+        }
+    }
+}
+
+#[test]
+fn genesis_header_without_authenticated_source_cannot_seat_the_operator() {
+    use crate::smartcontracts::Execute as _;
+    use crate::smartcontracts::isi::sccp::test_support::{blank_state, header};
+
+    let state = blank_state();
+    let mut block = state.block(header(1));
+    let mut stx = block.transaction();
+    let operator = authority(9);
+    let parameter = sccp_operator::custom_parameter(&operator).unwrap();
+    let error = SetParameter::new(Parameter::Custom(parameter))
+        .execute(&operator, &mut stx)
+        .expect_err("a height-one overlay has no signed genesis authority");
+    assert!(
+        error
+            .to_string()
+            .contains("only be set once in authenticated Global genesis"),
+        "{error}"
+    );
+    assert!(
+        !stx.world
+            .parameters
+            .get()
+            .custom()
+            .contains_key(sccp_operator::parameter_id())
+    );
 }

@@ -348,6 +348,7 @@ pub(super) fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()
                 &revision.initial_committee,
             )?;
             let init = iroha_sccp::v1::ton_cell::TonMinterInitV1 {
+                network,
                 taira_network_id: original.network,
                 consensus_instance: original.instance,
                 route_revision: revision.revision,

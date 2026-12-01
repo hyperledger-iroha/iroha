@@ -150,6 +150,7 @@ get fun `test exact quotes taken before time advances still pass at the floor`()
         instance: env.instance,
         generation: env.generation + 1,
         committee: next,
+        profile: env.profile,
     };
 
     // deploy buckets

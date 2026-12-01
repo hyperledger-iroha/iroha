@@ -46,7 +46,7 @@ pub struct StatusArgs {
 /// Authenticated proof bundle and immutable route identity.
 #[derive(Debug, clap::Args)]
 pub struct ProveMintArgs {
-    /// Destination network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`).
+    /// Destination network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).
     #[arg(long)]
     network: String,
     /// Quarantined destination revision with an open reconciliation window.

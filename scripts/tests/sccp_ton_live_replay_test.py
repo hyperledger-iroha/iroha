@@ -258,12 +258,18 @@ def test_negative_encodings_only_change_designated_unsigned_input(ordinary: dict
     assert cert.header[:109].hex() not in foreign
 
 
-def test_output_cannot_replace_prior_receipts(tmp_path: Path) -> None:
+def test_output_cannot_replace_prior_receipts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(replay, "ROOT", tmp_path)
+    source, acton = tmp_path / "missing.json", tmp_path / "acton"
+    target = tmp_path / "target"
     with pytest.raises(ValueError, match="repository target"):
-        # ROOT stays outside target regardless of the pytest TMPDIR location.
-        replay.replay(tmp_path / "missing.json", ROOT, tmp_path / "acton")
+        replay.replay(source, tmp_path, acton)
     with pytest.raises(ValueError, match="new output"):
-        replay.replay(tmp_path / "missing.json", ROOT / "target", tmp_path / "acton")
+        replay.replay(source, target, acton)
+    prior = target / "prior-run"
+    prior.mkdir(parents=True)
+    with pytest.raises(ValueError, match="new output"):
+        replay.replay(source, prior, acton)
 
 
 @pytest.fixture

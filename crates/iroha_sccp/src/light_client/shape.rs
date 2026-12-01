@@ -185,6 +185,7 @@ pub(super) fn keeper_network(bytes: &[u8]) -> Option<SccpNetworkV1> {
         0 => (&ETHEREUM, SccpNetworkV1::EthereumMainnet),
         1 => (&BSC, SccpNetworkV1::BscMainnet),
         2 => (&TON, SccpNetworkV1::TonMainnet),
+        4 => (&TON, SccpNetworkV1::TonTestnet),
         // Backfill can never be an exempt keeper advance, whether or not its body is valid.
         _ => return None,
     };
