@@ -4578,6 +4578,7 @@
         "explicit_numeric_conversions_preserve_failure_and_rounding_policy",
         "named_struct_fields_retain_source_evaluation_order",
         "struct_literals_reject_unknown_missing_and_positional_fields",
+        "validated_call_plan_borrows_source_order_and_retains_reordered_evaluation",
         "named_user_call_arguments_are_reordered_to_parameter_order",
         "named_user_calls_reject_unknown_and_missing_arguments",
         "named_argument_plans_reject_optional_holes_without_compacting_abi_slots",
@@ -4796,7 +4797,7 @@
         "user_lowering_names_do_not_bypass_effect_analysis",
         "lazy_error_helpers_do_not_definitely_initialize_state"
       ],
-      "test_names_sha256": "621b834330c60fa9a26aa8bf2ca8eb90fbd4072c77de705b1ba1d7668999a0ef"
+      "test_names_sha256": "de1d9e5250bc0cbe245af8cc5c0fecde2aebb59b88f3b1dd7b2915afffa176f7"
     },
     {
       "external_fixtures": [],
@@ -4924,5 +4925,5 @@
       "test_names_sha256": "45aadbb785e1fa38b52ee622f803ba9335775376f26b5a3970042c2981779eae"
     }
   ],
-  "test_inventory_sha256": "4099efc8782d7277f26df30c424b0176cc4b0787ef792fe88289c02534208f1d"
+  "test_inventory_sha256": "8e2cdc9dfaa65fb4b18dfd8cfea1dae5d0b2e31b4146e9cfde8e5829bdc8f909"
 }

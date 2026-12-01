@@ -143,7 +143,7 @@ pub struct ResolvedTypeUse {
     pub target: ResolvedTypeTarget,
 }
 /// Target selected for one source call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResolvedCallTarget {
     /// User-defined function declaration.
     Function(SymbolId),
@@ -1206,6 +1206,49 @@ mod tests {
             .hajimari_name_source()
             .expect("hajimari name source");
         assert_eq!(source.slice(lifecycle.range), Some("始まり"));
+    }
+    #[test]
+    fn call_binding_counts_distinguish_duplicates_from_other_targets_and_sources() {
+        let (source, program) = resolved_local_program();
+        let call = &program.calls[0];
+        let native = program
+            .arena
+            .nodes()
+            .find(|node| {
+                node.source == Some(call.source)
+                    && node.target == Some(ResolvedTarget::Call(call.target))
+            })
+            .unwrap();
+        let mut other_target = native.clone();
+        other_target.target = Some(ResolvedTarget::Call(ResolvedCallTarget::Method));
+        let mut other_source = native.clone();
+        other_source.source.as_mut().unwrap().source = SourceId(999);
+        for (nodes, valid) in [
+            (
+                vec![native.clone(), other_target.clone(), other_source.clone()],
+                true,
+            ),
+            (vec![native.clone(), native.clone()], false),
+            (vec![other_target, other_source], false),
+        ] {
+            let mut arena = program.arena.as_ref().clone();
+            arena.nodes = nodes;
+            let mut diagnostics = Vec::new();
+            validate_call_bindings(
+                std::slice::from_ref(call),
+                &arena,
+                &source,
+                &mut diagnostics,
+            );
+            assert_eq!(diagnostics.len(), usize::from(!valid));
+            if let Some(diagnostic) = diagnostics.first() {
+                assert_eq!(diagnostic.code, "K2099");
+                assert_eq!(
+                    diagnostic.primary_span.as_ref().unwrap().byte_range,
+                    Some(call.name_source.range)
+                );
+            }
+        }
     }
     fn resolved_local_program() -> (SourceFile, ResolvedProgram) {
         let text = include_str!("../fixtures/koto_v1/resolved/008.ko");
@@ -2547,6 +2590,36 @@ fn resolve_with_imports_and_externals(
         },
     )
 }
+fn validate_call_bindings(
+    calls: &[ResolvedCall],
+    arena: &ResolvedArena,
+    source: &SourceFile,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if calls.is_empty() {
+        return;
+    }
+    let mut call_counts = std::collections::HashMap::with_capacity(calls.len());
+    for node in arena.nodes() {
+        if let (Some(range), Some(ResolvedTarget::Call(target))) = (node.source, node.target) {
+            *call_counts.entry((range, target)).or_insert(0_usize) += 1;
+        }
+    }
+    for call in calls {
+        if call_counts.get(&(call.source, call.target)) != Some(&1) {
+            diagnostics.push(Diagnostic::error(
+                "K2099",
+                DiagnosticPhase::Resolve,
+                format!(
+                    "resolved call `{}` did not bind exactly once into native HIR",
+                    call.name
+                ),
+                Some(SourceSpan::from_range(source, call.name_source.range)),
+            ));
+        }
+    }
+}
+
 fn resolve_with_imports_and_externals_inner(
     ast: SpannedProgram,
     source: &SourceFile,
@@ -2919,23 +2992,7 @@ fn resolve_with_imports_and_externals_inner(
     .lower_program(program);
     arena.symbols = symbols.clone();
     diagnostics.extend(lower_diagnostics);
-    for call in &calls {
-        let matching = arena.nodes().filter(|node| {
-            node.source == Some(call.source)
-                && node.target == Some(ResolvedTarget::Call(call.target))
-        });
-        if matching.count() != 1 {
-            diagnostics.push(Diagnostic::error(
-                "K2099",
-                DiagnosticPhase::Resolve,
-                format!(
-                    "resolved call `{}` did not bind exactly once into native HIR",
-                    call.name
-                ),
-                Some(SourceSpan::from_range(source, call.name_source.range)),
-            ));
-        }
-    }
+    validate_call_bindings(&calls, &arena, source, &mut diagnostics);
     if diagnostics.is_empty() {
         Ok(ResolvedProgram {
             program,
