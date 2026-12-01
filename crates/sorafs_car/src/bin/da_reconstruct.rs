@@ -28,7 +28,7 @@ struct Args {
     /// Directory containing chunk_{index:05}.bin files produced by the chunk store.
     #[arg(long = "chunks-dir", value_name = "DIR")]
     chunks_dir: PathBuf,
-    /// Output path for the reconstructed payload (defaults to <chunks-dir>/payload.bin).
+    /// Output path for the reconstructed payload. Defaults to payload.bin in the chunks directory.
     #[arg(long = "output", value_name = "PATH")]
     output: Option<PathBuf>,
     /// Optional JSON summary output path.

@@ -50,7 +50,8 @@ def run_byte_controls(original: dict) -> int:
     fixture_root = original["fixture_root"]
     write_wheel = original["write_wheel"]
     with_record = original["with_record"]
-    valid_entries = original["valid_entries"]
+    native_entries = original["native_entries"]
+    native_suffix = original["native_suffix"]
     sdk_entries = original["sdk_entries"]
     streamed_wheel_path = original["streamed_wheel_path"]
     seal = original["seal"]
@@ -62,7 +63,7 @@ def run_byte_controls(original: dict) -> int:
     sdk_dist = original["sdk_dist"]
     byte_path_parity_checks = 0
 
-    def assert_byte_path_parity(path, *, owner=None, suffixes=(".abi3.so",)):
+    def assert_byte_path_parity(path, *, owner=None, suffixes=(native_suffix,)):
         """Exercise the same original fixture through both canonical entries."""
         nonlocal byte_path_parity_checks
         owner = verifier.NATIVE_OWNER if owner is None else owner
@@ -109,13 +110,13 @@ def run_byte_controls(original: dict) -> int:
     # inventing a path, seal, install owner or process-qualification result. Reuse
     # the original archive/RECORD helpers and run both entries on every new control.
 
-    byte_fixture = write_wheel(fixture_root / "byte-owner-native.whl", valid_entries())
+    byte_fixture = write_wheel(fixture_root / "byte-owner-native.whl", native_entries())
     byte_raw = byte_fixture.read_bytes()
     byte_sdk_fixture = write_wheel(fixture_root / "byte-owner-sdk.whl", sdk_entries)
     assert_byte_path_parity(byte_fixture)
     assert_byte_path_parity(byte_sdk_fixture, owner=verifier.SDK_OWNER)
     assert_byte_path_parity(streamed_wheel_path)
-    content = verifier.parse_wheel_bytes(byte_raw, extension_suffixes=(".abi3.so",))
+    content = verifier.parse_wheel_bytes(byte_raw, extension_suffixes=(native_suffix,))
     try:
         content.metadata_version = "substituted"
     except FrozenInstanceError:
@@ -137,7 +138,7 @@ def run_byte_controls(original: dict) -> int:
         verifier.importlib.util.module_from_spec = forbidden_byte_parser_io
         Path.open = forbidden_byte_parser_io
         os.open = forbidden_byte_parser_io
-        if verifier.parse_wheel_bytes(byte_raw, extension_suffixes=(".abi3.so",)) != content:
+        if verifier.parse_wheel_bytes(byte_raw, extension_suffixes=(native_suffix,)) != content:
             raise AssertionError("immutable captured content changed")
     finally:
         verifier._read_stable_regular_file = original_file_reader
@@ -159,7 +160,7 @@ def run_byte_controls(original: dict) -> int:
         return original_parser(payload, **kwargs)
     try:
         verifier.parse_wheel_bytes = observed_parser
-        verifier.preflight_wheel(byte_fixture, seal(byte_fixture), extension_suffixes=(".abi3.so",))
+        verifier.preflight_wheel(byte_fixture, seal(byte_fixture), extension_suffixes=(native_suffix,))
         if parser_calls != [byte_raw]:
             raise AssertionError("file entry must delegate once with the actual captured bytes")
         parser_calls.clear()
@@ -184,7 +185,7 @@ def run_byte_controls(original: dict) -> int:
     # RECORD mutations remain structurally valid ZIPs so each reaches the named
     # coverage/hash assertion rather than failing an unrelated archive check.
     record_name = "iroha_native-0.0.0.dist-info/RECORD"
-    record_payload = next(payload for info, payload in valid_entries() if info.filename == record_name)
+    record_payload = next(payload for info, payload in native_entries() if info.filename == record_name)
     record_lines = record_payload.splitlines(keepends=True)
     for label, replacement, fragment in (
         ("missing-row", b"".join(record_lines[1:]), "cover every installed file"),
@@ -194,7 +195,7 @@ def run_byte_controls(original: dict) -> int:
         ("self-hash", record_payload.replace(f"{record_name},,\n".encode(), f"{record_name},{record_hash(b'')},0\n".encode()), "own hash and size"),
         ("foreign-row", record_payload + b"foreign.py,,\n", "unexpected member row"),
     ):
-        entries = [(info, replacement if info.filename == record_name else payload) for info, payload in valid_entries()]
+        entries = [(info, replacement if info.filename == record_name else payload) for info, payload in native_entries()]
         candidate = write_wheel(fixture_root / f"byte-record-{label}.whl", entries)
         expect_failure(fragment, lambda: assert_byte_path_parity(candidate))
 
@@ -204,15 +205,16 @@ def run_byte_controls(original: dict) -> int:
     expect_failure("fixed native or SDK", lambda: assert_byte_path_parity(byte_fixture, owner=foreign_owner))
     for suffixes in ((), ("",), (".dylib",), ("../evil.so",), ("\\evil.pyd",)):
         expect_failure("invalid extension suffixes", lambda: assert_byte_path_parity(byte_fixture, suffixes=suffixes))
-    expect_failure("current-platform native module", lambda: assert_byte_path_parity(byte_fixture, suffixes=(".pyd",)))
+    foreign_suffix = ".abi3.so" if native_suffix == ".pyd" else ".pyd"
+    expect_failure("current-platform native module", lambda: assert_byte_path_parity(byte_fixture, suffixes=(foreign_suffix,)))
 
     for name, fragment in (
-        ("iroha_native/_crypto.pyd", "non-current native module"),
+        (f"iroha_native/_crypto{foreign_suffix}", "non-current native module"),
         ("iroha_native/_crypto.py", "reserved native Python source path"),
-        ("iroha_native/nested/_crypto.abi3.so", "non-current native module"),
+        (f"iroha_native/nested/_crypto{native_suffix}", "non-current native module"),
         ("iroha_native/duplicated.PYD", "non-current native module"),
     ):
-        candidate = write_wheel(fixture_root / "byte-foreign-extension.whl", with_record(valid_entries()[:-1] + [member(name)]))
+        candidate = write_wheel(fixture_root / "byte-foreign-extension.whl", with_record(native_entries()[:-1] + [member(name)]))
         expect_failure(fragment, lambda: assert_byte_path_parity(candidate))
 
     # SDK ownership checks reach the same sole parser too; regenerate RECORD
@@ -231,7 +233,7 @@ def run_byte_controls(original: dict) -> int:
 
     # Explicit package-root directories have only one PurePosixPath component.
     # They must parse normally while reserved direct child directories still refuse.
-    for owner, entries, dist in ((verifier.NATIVE_OWNER, valid_entries(), "iroha_native-0.0.0.dist-info"),
+    for owner, entries, dist in ((verifier.NATIVE_OWNER, native_entries(), "iroha_native-0.0.0.dist-info"),
                                   (verifier.SDK_OWNER, sdk_entries, sdk_dist)):
         originals = [entry for entry in entries if not entry[0].filename.endswith("/RECORD")]
         directory = member(owner.package + "/", b"", stat.S_IFDIR | 0o755)

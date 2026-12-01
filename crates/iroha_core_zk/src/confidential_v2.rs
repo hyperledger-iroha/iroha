@@ -4,6 +4,36 @@
 //! [`crate::confidential::ConfidentialProver`], which owns secret inputs and
 //! selects the canonical relation and key. Circuit-specific proof builders are
 //! restricted to this ZK module so callers cannot bypass that workflow.
+//!
+//! Transfer proof builders remain private for both tree and caller-supplied paths.
+//!
+//! ```compile_fail,E0603
+//! use iroha_core_zk::confidential_v2::build_confidential_transfer_proof_v2;
+//! ```
+//!
+//! ```compile_fail,E0603
+//! use iroha_core_zk::confidential_v2::build_confidential_transfer_proof_v2_with_paths;
+//! ```
+//!
+//! Full-unshield proof builders use the same visibility for both path sources.
+//!
+//! ```compile_fail,E0603
+//! use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v2;
+//! ```
+//!
+//! ```compile_fail,E0603
+//! use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v2_with_paths;
+//! ```
+//!
+//! The V3 unshield builders also require the public prover workflow.
+//!
+//! ```compile_fail,E0603
+//! use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v3;
+//! ```
+//!
+//! ```compile_fail,E0603
+//! use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v3_with_paths;
+//! ```
 
 use blake3::Hasher as Blake3Hasher;
 use ff::{Field as _, PrimeField as _};
@@ -2430,11 +2460,6 @@ pub(super) struct ConfidentialProofContext<'a> {
 /// Build a confidential transfer proof, deriving input paths from the tree.
 ///
 /// Wallet callers use [`super::confidential::ConfidentialProver`].
-/// This circuit-specific entrypoint is internal:
-///
-/// ```compile_fail,E0603
-/// use iroha_core_zk::confidential_v2::build_confidential_transfer_proof_v2;
-/// ```
 pub(super) fn build_confidential_transfer_proof_v2(
     context: ConfidentialProofContext<'_>,
     tree_commitments: &[[u8; 32]],
@@ -2544,11 +2569,6 @@ fn normalize_confidential_transfer_paths_v3(
 /// An absent second input is padded internally and needs no caller-supplied path.
 ///
 /// Wallet callers use [`super::confidential::ConfidentialProver`].
-/// This circuit-specific entrypoint is internal:
-///
-/// ```compile_fail,E0603
-/// use iroha_core_zk::confidential_v2::build_confidential_transfer_proof_v2_with_paths;
-/// ```
 pub(super) fn build_confidential_transfer_proof_v2_with_paths(
     context: ConfidentialProofContext<'_>,
     input_paths: &[ConfidentialMerklePathV2],
@@ -2718,11 +2738,6 @@ fn build_confidential_unshield_proof_v2_resolved_paths(
 /// Build a full confidential unshield proof from an in-memory tree.
 ///
 /// Wallet callers use [`super::confidential::ConfidentialProver`].
-/// This circuit-specific entrypoint is internal:
-///
-/// ```compile_fail,E0603
-/// use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v2;
-/// ```
 pub(super) fn build_confidential_unshield_proof_v2(
     context: ConfidentialProofContext<'_>,
     tree_commitments: &[[u8; 32]],
@@ -2830,11 +2845,6 @@ fn normalize_confidential_unshield_full_paths_v3(
 /// invented and no change-preserving circuit is selected.
 ///
 /// Wallet callers use [`super::confidential::ConfidentialProver`].
-/// This circuit-specific entrypoint is internal:
-///
-/// ```compile_fail,E0603
-/// use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v2_with_paths;
-/// ```
 pub(super) fn build_confidential_unshield_proof_v2_with_paths(
     context: ConfidentialProofContext<'_>,
     input_paths: &[ConfidentialMerklePathV2],
@@ -3093,11 +3103,6 @@ fn build_confidential_unshield_proof_v3_resolved_paths(
 /// Build a terminal-full or change-preserving V3 unshield proof, deriving input paths.
 ///
 /// Wallet callers use [`super::confidential::ConfidentialProver`].
-/// This circuit-specific entrypoint is internal:
-///
-/// ```compile_fail,E0603
-/// use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v3;
-/// ```
 pub(super) fn build_confidential_unshield_proof_v3(
     context: ConfidentialProofContext<'_>,
     tree_commitments: &[[u8; 32]],
@@ -3212,11 +3217,6 @@ fn normalize_confidential_unshield_change_paths_v4(
 /// An absent second input is padded internally and needs no caller-supplied path.
 ///
 /// Wallet callers use [`super::confidential::ConfidentialProver`].
-/// This circuit-specific entrypoint is internal:
-///
-/// ```compile_fail,E0603
-/// use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v3_with_paths;
-/// ```
 pub(super) fn build_confidential_unshield_proof_v3_with_paths(
     context: ConfidentialProofContext<'_>,
     input_paths: &[ConfidentialMerklePathV2],

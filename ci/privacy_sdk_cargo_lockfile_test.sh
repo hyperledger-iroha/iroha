@@ -2368,6 +2368,7 @@ VERIFIER_FIXTURE_ROOT="${TEST_ROOT}/wheel-verifier"
   "${SOURCE_ROOT}/ci/verify_privacy_python_wheel.py" \
   "${VERIFIER_FIXTURE_ROOT}" <<'PY'
 import base64
+from functools import partial
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -2400,7 +2401,10 @@ package_root = site_root / "iroha_native"
 package_root.mkdir(parents=True)
 package_path = package_root / "__init__.py"
 package_sibling_path = package_root / "sibling.py"
-native_path = package_root / "_crypto.abi3.so"
+# The installed loader fixture must be discoverable by this interpreter.
+native_suffix = ".pyd" if ".pyd" in importlib.machinery.EXTENSION_SUFFIXES else ".abi3.so"
+native_member = f"iroha_native/_crypto{native_suffix}"
+native_path = site_root / native_member
 dist_info_root = site_root / "iroha_native-0.0.0.dist-info"
 owner_loader_bytes = (
     b"def load_crypto_extension():\n"
@@ -2493,11 +2497,12 @@ def valid_entries(
     *,
     package_payload=package_bytes,
     sibling_payload=sibling_bytes,
+    native_member="iroha_native/_crypto.abi3.so",
 ):
     return with_record([
         member("iroha_native/__init__.py", package_payload),
         member("iroha_native/sibling.py", sibling_payload),
-        member("iroha_native/_crypto.abi3.so", native_bytes),
+        member(native_member, native_bytes),
         member(
             "iroha_native-0.0.0.dist-info/METADATA",
             b"Metadata-Version: 2.3\nName: iroha-native\nVersion: 0.0.0\n",
@@ -2508,6 +2513,9 @@ def valid_entries(
             b"Tag: cp312-abi3-any\n",
         ),
     ])
+
+
+native_entries = partial(valid_entries, native_member=native_member)
 
 
 def write_installed_record():
@@ -2559,10 +2567,18 @@ def install_dist_info(wheel):
 
 
 def seal(path):
-    metadata = os.stat(path, follow_symlinks=False)
-    return verifier.FileSeal.from_stat(
-        hashlib.sha256(path.read_bytes()).hexdigest(), metadata
-    ).render()
+    # The independent shell producer seals the open file. On Windows Python
+    # can report creation time as pathname ctime and change time on the handle.
+    with path.open("rb") as source:
+        before = os.fstat(source.fileno())
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+        after = os.fstat(source.fileno())
+        named = os.stat(path, follow_symlinks=False)
+        assert stat.S_ISREG(before.st_mode) and before.st_nlink == after.st_nlink == 1
+        assert os.path.samestat(before, after) and os.path.samestat(after, named)
+        expected = verifier.FileSeal.from_stat(digest, before)
+        assert expected == verifier.FileSeal.from_stat(digest, after)
+    return expected.render()
 
 
 def expect_failure(fragment, callback):
@@ -2643,20 +2659,20 @@ def preflight(path):
     return verifier.preflight_wheel(
         path,
         seal(path),
-        extension_suffixes=(".abi3.so",),
+        extension_suffixes=(native_suffix,),
     )
 
 
-wheel_path = write_wheel(fixture_root / "fresh.whl", valid_entries())
+wheel_path = write_wheel(fixture_root / "fresh.whl", native_entries())
 wheel = preflight(wheel_path)
 install_dist_info(wheel)
 if wheel.package_member != "iroha_native/__init__.py":
     raise AssertionError("wheel preflight selected the wrong package initializer")
-if wheel.native_member != "iroha_native/_crypto.abi3.so":
+if wheel.native_member != native_member:
     raise AssertionError("wheel preflight selected the wrong native extension")
 streamed_wheel_path = write_streamed_wheel(
     fixture_root / "streamed-data-descriptors.whl",
-    valid_entries(),
+    native_entries(),
 )
 preflight(streamed_wheel_path)
 layout = verifier.derive_installed_layout(
@@ -2749,7 +2765,7 @@ try:
                 f"{native_path}:\n"
                 "\t@rpath/Python3.framework/Versions/3.9/Python3\n"
             ),
-            extension_suffixes=(".abi3.so",),
+            extension_suffixes=(native_suffix,),
         ),
     )
 finally:
@@ -2794,7 +2810,7 @@ finder = verifier._AuthenticatedNativePackageFinder(package_root, inert_native_s
 shadow_native = package_root / ("_crypto" + importlib.machinery.EXTENSION_SUFFIXES[0])
 unknown_native = package_root / ("uninspected" + importlib.machinery.EXTENSION_SUFFIXES[0])
 if shadow_native == native_path:
-    shadow_native = package_root / "_crypto.pyd"
+    shadow_native = package_root / ("_crypto.abi3.so" if native_suffix == ".pyd" else "_crypto.pyd")
 try:
     shadow_native.write_bytes(b"uninspected shadow extension")
     unknown_native.write_bytes(b"uninspected sibling extension")
@@ -3075,7 +3091,7 @@ mutating_package_bytes = (
 mutating_package_bytes += owner_loader_bytes
 mutating_wheel_path = write_wheel(
     fixture_root / "mutating-sibling.whl",
-    valid_entries(package_payload=mutating_package_bytes),
+    native_entries(package_payload=mutating_package_bytes),
 )
 mutating_wheel = preflight(mutating_wheel_path)
 package_path.write_bytes(mutating_package_bytes)
@@ -3130,7 +3146,7 @@ expect_failure(
     lambda: verifier.preflight_wheel(
         wheel_path,
         "0" * 64 + wheel.seal.render()[64:],
-        extension_suffixes=(".abi3.so",),
+        extension_suffixes=(native_suffix,),
     ),
 )
 sealed_before_mutation = wheel.seal
@@ -3150,15 +3166,15 @@ expect_failure(
     lambda: verifier.preflight_wheel(
         wheel_path,
         seal(wheel_path),
-        extension_suffixes=(".abi3.so",),
+        extension_suffixes=(native_suffix,),
     ),
 )
-wheel_path = write_wheel(wheel_path, valid_entries())
+wheel_path = write_wheel(wheel_path, native_entries())
 wheel = preflight(wheel_path)
 install_dist_info(wheel)
 hidden_gap_path = write_wheel(
     fixture_root / "hidden-local-gap.whl",
-    valid_entries(),
+    native_entries(),
 )
 hidden_gap_payload = bytearray(hidden_gap_path.read_bytes())
 eocd = struct.Struct("<4s4H2LH")
@@ -3197,30 +3213,30 @@ path_cases = (
 for label, unsafe_name, fragment in path_cases:
     candidate = write_wheel(
         fixture_root / f"{label}.whl",
-        valid_entries() + [member(unsafe_name)],
+        native_entries() + [member(unsafe_name)],
     )
     expect_failure(fragment, lambda candidate=candidate: preflight(candidate))
 
 duplicate = write_wheel(
     fixture_root / "duplicate.whl",
-    valid_entries() + [member("iroha_native/__init__.py", package_bytes)],
+    native_entries() + [member("iroha_native/__init__.py", package_bytes)],
 )
 expect_failure("not unique", lambda: preflight(duplicate))
 case_alias = write_wheel(
     fixture_root / "case-alias.whl",
-    valid_entries()
+    native_entries()
     + [member("iroha_native/Name.py"), member("iroha_native/name.py")],
 )
 expect_failure("not unique", lambda: preflight(case_alias))
 symlink_member = write_wheel(
     fixture_root / "symlink.whl",
-    valid_entries()
+    native_entries()
     + [member("iroha_native/link.py", b"target", stat.S_IFLNK | 0o777)],
 )
 expect_failure("special-file mode", lambda: preflight(symlink_member))
 fifo_member = write_wheel(
     fixture_root / "fifo.whl",
-    valid_entries()
+    native_entries()
     + [member("iroha_native/fifo", b"", stat.S_IFIFO | 0o600)],
 )
 expect_failure("special-file mode", lambda: preflight(fifo_member))
@@ -3228,7 +3244,7 @@ missing_initializer = write_wheel(
     fixture_root / "missing-init.whl",
     [
         entry
-        for entry in valid_entries()
+        for entry in native_entries()
         if entry[0].filename != "iroha_native/__init__.py"
     ],
 )
@@ -3238,23 +3254,23 @@ wrong_platform = write_wheel(
     [
         (
             member("iroha_native/_crypto.cpython-39-darwin.so", native_bytes)
-            if entry[0].filename == "iroha_native/_crypto.abi3.so"
+            if entry[0].filename == native_member
             else entry
         )
-        for entry in valid_entries()
+        for entry in native_entries()
     ],
 )
 expect_failure("current-platform native module", lambda: preflight(wrong_platform))
 for label, extra_name in (
-    ("loose", "_crypto.abi3.so"),
-    ("nested", "iroha_native/sub/_crypto.abi3.so"),
+    ("loose", native_path.name),
+    ("nested", f"iroha_native/sub/{native_path.name}"),
     ("stale", "iroha_native/_crypto.cpython-39-darwin.so"),
     ("foreign", "iroha_native/helper.so"),
     ("foreign-case", "iroha_native/helper.SO"),
 ):
     candidate = write_wheel(
         fixture_root / f"{label}-native.whl",
-        valid_entries() + [member(extra_name, native_bytes)],
+        native_entries() + [member(extra_name, native_bytes)],
     )
     expect_failure(
         "loose, nested, or non-current native module",
@@ -3266,7 +3282,7 @@ for label, extra_name in (
 ):
     candidate = write_wheel(
         fixture_root / f"{label}.whl",
-        valid_entries() + [member(extra_name, b"untrusted extra\n")],
+        native_entries() + [member(extra_name, b"untrusted extra\n")],
     )
     expect_failure(
         "scripts, data roots, or other packages",
@@ -3463,13 +3479,13 @@ for bad_requirement in (b"iroha-native>=0.0.0", b"iroha-native==0.0.0; extra == 
     bad_entries = [(info, payload.replace(b"iroha-native==0.0.0", bad_requirement)) for info, payload in sdk_entries if not info.filename.endswith("/RECORD")]
     bad_path = write_wheel(fixture_root / "wrong-native-dependency.whl", with_record(bad_entries, f"{sdk_dist}/RECORD"))
     expect_failure("exactly its matching native owner", lambda: verifier.preflight_wheel(bad_path, seal(bad_path), owner=verifier.SDK_OWNER))
-for owner, entries, dist in ((verifier.NATIVE_OWNER, valid_entries(), "iroha_native-0.0.0.dist-info"), (verifier.SDK_OWNER, sdk_entries, sdk_dist)):
+for owner, entries, dist in ((verifier.NATIVE_OWNER, native_entries(), "iroha_native-0.0.0.dist-info"), (verifier.SDK_OWNER, sdk_entries, sdk_dist)):
     for reserved in ("_crypto.py", "_crypto/__init__.py", "_native.py", "_native/__init__.py"):
         mutated = with_record([entry for entry in entries if not entry[0].filename.endswith("/RECORD")] + [member(f"{owner.package}/{reserved}", b"# rejected forwarder\n")], f"{dist}/RECORD")
         candidate = write_wheel(fixture_root / "reserved-native-path.whl", mutated)
         expect_failure("reserved native Python source path", lambda: verifier.preflight_wheel(candidate, seal(candidate), owner=owner))
 for dependency in ("iroha-python", "iroha-torii-client", "arbitrary-dependency"):
-    entries = [(info, payload + f"Requires-Dist: {dependency}\n".encode() if info.filename.endswith("/METADATA") else payload) for info, payload in valid_entries() if not info.filename.endswith("/RECORD")]
+    entries = [(info, payload + f"Requires-Dist: {dependency}\n".encode() if info.filename.endswith("/METADATA") else payload) for info, payload in native_entries() if not info.filename.endswith("/RECORD")]
     candidate = write_wheel(fixture_root / "cyclic-native-owner.whl", with_record(entries))
     expect_failure("native owner must not declare", lambda: preflight(candidate))
 print("two-wheel bounded archive, installed-origin, loader, missing-owner and tamper checks passed")

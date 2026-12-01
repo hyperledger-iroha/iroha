@@ -7,7 +7,10 @@ other ignored files are deliberately excluded. The tracked workspace
 ``Cargo.lock`` remains an explicit mandatory build input. Unresolved index
 entries are rejected because they do not identify one reproducible source
 tree. For every enumerated file or symlink entry, the checkout manifest records
-all permission bits, not only Git's executable bit. The separate source-seal
+all observed permission bits. On Windows, mutable observations hold original
+NTFS files and directories while hashing. Clean release and native artifact
+identities use stage-zero modes and authenticate the tracked bytes against Git.
+The separate source-seal
 check verifies directory modes and rejects source symlinks that escape the
 sealed root or enter the writable output. HEAD/tree remains the canonical Git
 content-and-executable-mode identity.
@@ -183,13 +186,12 @@ def _root_excluded_policy_directories(root: Path) -> tuple[list[str], str | None
     unchanged source inventory. Bind root-policy bytes across this optimization.
     """
 
-    if not _descriptor_source_manifest_supported():
-        # Without a descriptor-bound root policy, use complete discovery and
-        # retain the ordinary effective-policy and source-inventory checks.
-        return [], None
     if ".gitignore" not in _git_paths(root, "ls-files", "--cached", "--", ".gitignore"):
         return [], None
     policy_before = _root_ignore_policy_snapshot(root)
+    if not _descriptor_source_manifest_supported():
+        # Discover every policy without applying the POSIX pruning optimization.
+        return [], policy_before
     with os.scandir(root) as entries:
         directories = sorted(
             (os.fsencode(entry.name + "/") for entry in entries
@@ -235,12 +237,14 @@ def _git_source_paths(root: Path) -> list[str]:
         ":(glob)**/.gitignore",
         *excluded_policy_directories,
     )
-    if (root_policy_before is not None
-            and _root_ignore_policy_snapshot(root) != root_policy_before):
-        raise DirtyReleaseSourceError("root ignore policy changed during policy discovery")
     untracked_ignore_policy = _effective_untracked_ignore_policy(
         root, untracked_ignore_policy
     )
+    if (
+        root_policy_before is not None
+        and _root_ignore_policy_snapshot(root) != root_policy_before
+    ):
+        raise DirtyReleaseSourceError("root ignore policy changed during policy discovery")
     if untracked_ignore_policy:
         raise DirtyReleaseSourceError(
             "workspace has untracked ignore policy: "
@@ -383,6 +387,11 @@ def _git_blob_hasher(algorithm: str, size: int) -> "hashlib._Hash":
 def _raw_tracked_worktree_changes(root: Path) -> list[str]:
     """Compare tracked bytes to stage zero without executing Git filters."""
 
+    if _windows_host_semantics():
+        # Raw Git blobs and stage-zero modes are the Windows checkout authority.
+        # The portable reader raises on the first changed member.
+        _portable_clean_index_manifest_snapshot(root, _git_index_entries(root))
+        return []
     algorithm = _git_stdout(root, "rev-parse", "--show-object-format")
     expected_oid_length = 40 if algorithm == "sha1" else 64 if algorithm == "sha256" else 0
     if not expected_oid_length:
@@ -918,6 +927,8 @@ def _open_root_directory(path: Path, label: str) -> tuple[int, os.stat_result]:
     before = path.lstat()
     if not stat.S_ISDIR(before.st_mode) or stat.S_ISLNK(before.st_mode):
         raise SourceSealError(f"{label} must be a real directory")
+    if os.name == "nt":
+        raise SourceSealError(f"{label} requires POSIX descriptor-relative directory operations")
     flags = os.O_RDONLY
     if hasattr(os, "O_DIRECTORY"):
         flags |= os.O_DIRECTORY
@@ -1937,7 +1948,58 @@ def _manifest_snapshot_for_paths(
     )
 
 
+def _source_custody_module():
+    path = Path(__file__).with_name("workspace_source_keeper.py")
+    spec = importlib.util.spec_from_file_location("_iroha_workspace_source_keeper", path)
+    if spec is None or spec.loader is None:
+        raise SourceSealError("original workspace source keeper is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _retained_path_manifest(root: Path, paths: Iterable[str]) -> str:
+    """Observe actual checkout metadata and bytes through original file handles."""
+    members = sorted(set(paths), key=os.fsencode)
+    for relative in members:
+        _validate_source_path_bytes(os.fsencode(relative))
+    custody = _source_custody_module()
+    digest = hashlib.sha256(_DOMAIN)
+    with custody.SourceKeeper(root, maximum_members=_MAX_PATH_COUNT) as keeper:
+        keeper.capture(members)
+        for relative in members:
+            path = root / relative
+            _frame(digest, os.fsencode(relative))
+            if not keeper.contains(path):
+                digest.update(b"D")
+                continue
+            # The keeper binds this name, every ancestor and the original metadata
+            # until after the aggregate is complete. Record the host's observed
+            # permission bits just as the descriptor-relative POSIX walk does.
+            metadata = path.lstat()
+            digest.update(struct.pack(">I", stat.S_IMODE(metadata.st_mode)))
+            if stat.S_ISLNK(metadata.st_mode):
+                digest.update(b"L")
+                _frame(digest, os.fsencode(keeper.readlink(path)))
+            elif stat.S_ISDIR(metadata.st_mode):
+                digest.update(b"G")
+            else:
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > _MAX_SOURCE_FILE_BYTES:
+                    raise SourceSealError(f"workspace source must be a bounded regular file: {relative}")
+                digest.update(b"F")
+                digest.update(struct.pack(">Q", metadata.st_size))
+                with keeper.reader(path) as source:
+                    while chunk := source.read(_COPY_CHUNK_BYTES):
+                        digest.update(chunk)
+        keeper.revalidate()
+    return digest.hexdigest()
+
+
 def _manifest_for_paths(root: Path, paths: Iterable[str]) -> str:
+    if os.name == "nt":
+        # Only observe mutable inputs here. Installing a detached source seal
+        # still requires the POSIX descriptor-relative create/extract owners.
+        return _retained_path_manifest(root, paths)
     return _manifest_snapshot_for_paths(root, paths)[0]
 
 
@@ -2028,6 +2090,8 @@ def _require_same_portable_source_parents(
 def _portable_clean_index_manifest_snapshot(
     root: Path,
     entries: Iterable[tuple[bytes, str, str]],
+    *,
+    release_lock: "hashlib._Hash | None" = None,
 ) -> str:
     """Hash one clean stage-zero index through portable pathname operations.
 
@@ -2057,10 +2121,18 @@ def _portable_clean_index_manifest_snapshot(
     if not stat.S_ISDIR(root_before.st_mode) or stat.S_ISLNK(root_before.st_mode):
         raise SourceSealError("workspace root must be a real directory")
 
-    for member, expected_mode, expected_object_id in sorted(entries):
+    # Release identity also binds the mandatory lockfile when an ignore rule
+    # keeps it out of the index. This exception belongs only to the release
+    # owner. Native artifact manifests always require every member to be staged.
+    members: list[tuple[bytes, str, str | None]] = list(entries)
+    lock_member = os.fsencode(_WORKSPACE_LOCKFILE)
+    if release_lock is not None and all(member != lock_member for member, _, _ in members):
+        members.append((lock_member, "100644", None))
+    for member, expected_mode, expected_object_id in sorted(members):
         _validate_source_path_bytes(member)
         relative = os.fsdecode(member)
-        if (
+        observe_lock = release_lock is not None and member == lock_member
+        if expected_object_id is not None and (
             len(expected_object_id) != expected_oid_length
             or any(
                 character not in "0123456789abcdef"
@@ -2071,10 +2143,16 @@ def _portable_clean_index_manifest_snapshot(
         _frame(hasher, member)
         path, parents = _portable_source_member_path(root, member)
 
+        if observe_lock and expected_mode not in {"100644", "100755"}:
+            raise DirtyReleaseSourceError(f"release requires a regular workspace {_WORKSPACE_LOCKFILE}")
         if expected_mode in {"100644", "100755"}:
             try:
                 metadata = path.lstat()
             except OSError as error:
+                if observe_lock:
+                    raise DirtyReleaseSourceError(
+                        f"release requires a regular workspace {_WORKSPACE_LOCKFILE}"
+                    ) from error
                 raise DirtyReleaseSourceError(
                     f"portable clean source has tracked changes: {relative}"
                 ) from error
@@ -2087,6 +2165,10 @@ def _portable_clean_index_manifest_snapshot(
                     != (expected_mode == "100755")
                 )
             ):
+                if observe_lock:
+                    raise DirtyReleaseSourceError(
+                        f"release requires a regular workspace {_WORKSPACE_LOCKFILE}"
+                    )
                 raise DirtyReleaseSourceError(
                     f"portable clean source has tracked changes: {relative}"
                 )
@@ -2108,7 +2190,10 @@ def _portable_clean_index_manifest_snapshot(
                 while chunk := source.read(_COPY_CHUNK_BYTES):
                     hasher.update(chunk)
                     object_digest.update(chunk)
-            if object_digest.hexdigest() != expected_object_id:
+                    if observe_lock:
+                        assert release_lock is not None
+                        release_lock.update(chunk)
+            if expected_object_id is not None and object_digest.hexdigest() != expected_object_id:
                 raise DirtyReleaseSourceError(
                     f"portable clean source has tracked changes: {relative}"
                 )
@@ -2356,15 +2441,7 @@ def retained_workspace_source(root: Path, expected_manifest: str, *, custody_mod
     expected_manifest = _validate_sha256(expected_manifest, "expected workspace manifest")
     if _RETAINED_SOURCE.get() is not None:
         raise SourceSealError("nested workspace source owners are not supported")
-    if custody_module is None:
-        path = Path(__file__).with_name("workspace_source_keeper.py")
-        spec = importlib.util.spec_from_file_location("_iroha_workspace_source_keeper", path)
-        if spec is None or spec.loader is None:
-            raise SourceSealError("original workspace source keeper is unavailable")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    else:
-        module = custody_module
+    module = _source_custody_module() if custody_module is None else custody_module
     with module.SourceKeeper(root, maximum_members=_MAX_PATH_COUNT, native_module=native_module) as keeper:
         paths = _git_source_paths(root)
         for relative in paths:
@@ -2386,9 +2463,18 @@ def retained_workspace_source(root: Path, expected_manifest: str, *, custody_mod
 def _release_workspace_snapshot(root: Path) -> tuple[str, str]:
     """Bind the checkout manifest and tracked Cargo.lock from the same stream."""
 
+    paths = _git_source_paths(root)
+    if _windows_host_semantics():
+        entries = _git_index_entries(root)
+        expected = {member for member, _, _ in entries} | {os.fsencode(_WORKSPACE_LOCKFILE)}
+        if {os.fsencode(path) for path in paths} != expected:
+            raise DirtyReleaseSourceError("release source paths changed during identity capture")
+        lock_digest = hashlib.sha256()
+        manifest = _portable_clean_index_manifest_snapshot(root, entries, release_lock=lock_digest)
+        return manifest, lock_digest.hexdigest()
     manifest, lock_sha256 = _manifest_snapshot_for_paths(
         root,
-        _git_source_paths(root),
+        paths,
         observed_regular_path=_WORKSPACE_LOCKFILE,
     )
     if lock_sha256 is None:

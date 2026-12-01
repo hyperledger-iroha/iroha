@@ -1785,7 +1785,6 @@ fn write_control_and_require_exact(path: &Path, value: &str, label: &str) -> eyr
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::io::{Read as _, Write as _};
     use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
     use super::*;
@@ -2017,8 +2016,9 @@ mod tests {
             assert!(parse_inrou_internal_launcher_v1(overlap).is_err());
 
             let mut override_uid = exact.clone();
+            let after_gid = gid_index + 1;
             override_uid.splice(
-                gid_index + 1..gid_index + 1,
+                after_gid..after_gid,
                 [
                     OsString::from("--reuid"),
                     OsString::from((70_000 + other).to_string()),

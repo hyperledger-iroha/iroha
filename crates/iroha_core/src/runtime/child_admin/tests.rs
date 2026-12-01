@@ -665,7 +665,7 @@ fn actual_child_draft_retains_root_identity_and_refuses_missing_or_foreign_autho
     let mut block = state.block(header());
     let mut tx = block.transaction();
     bind_scope(&mut tx);
-    let module = super::super::catalog::additions::ACCOUNT_SIGNING_KEYS.module;
+    let module = super::super::catalog::parameters::MODULE;
     let expected = tx
         .world
         .runtime_child_admin_state

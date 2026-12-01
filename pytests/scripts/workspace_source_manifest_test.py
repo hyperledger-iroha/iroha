@@ -17,6 +17,9 @@ import pytest
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT_DIR / "scripts" / "compute_workspace_source_manifest.py"
+POSIX_SEAL = pytest.mark.skipif(os.name == "nt", reason="detached source installation requires POSIX dir_fd")
+POSIX_DIR_FD = pytest.mark.skipif(os.name == "nt", reason="exercises races at POSIX directory descriptors")
+
 
 
 def load_module():
@@ -37,6 +40,8 @@ def init_release_repo(path: Path, *, object_format: str = "sha1") -> None:
     if init.returncode != 0 and object_format == "sha256":
         pytest.skip("installed Git does not support SHA-256 repositories")
     init.check_returncode()
+    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=path, check=True)
+    subprocess.run(["git", "config", "core.symlinks", "true"], cwd=path, check=True)
     subprocess.run(
         ["git", "config", "user.email", "release-test@example.invalid"],
         cwd=path,
@@ -45,15 +50,15 @@ def init_release_repo(path: Path, *, object_format: str = "sha1") -> None:
     subprocess.run(
         ["git", "config", "user.name", "Release Test"], cwd=path, check=True
     )
-    (path / ".gitignore").write_text("Cargo.lock\ntarget/\n", encoding="utf-8")
-    (path / "tracked.txt").write_text("source\n", encoding="utf-8")
+    (path / ".gitignore").write_bytes(b"Cargo.lock\ntarget/\n")
+    (path / "tracked.txt").write_bytes(b"source\n")
     subprocess.run(
         ["git", "add", ".gitignore", "tracked.txt"], cwd=path, check=True
     )
     subprocess.run(
         ["git", "commit", "-qm", "fixture"], cwd=path, check=True
     )
-    (path / "Cargo.lock").write_text("version = 3\n", encoding="utf-8")
+    (path / "Cargo.lock").write_bytes(b"version = 3\n")
 
 
 def _sha256(path: Path) -> str:
@@ -78,6 +83,29 @@ def _git_mutable_state(index: Path, objects: Path) -> tuple[object, ...]:
         if path.is_file() and not path.is_symlink()
     }
     return index_state, object_state
+
+
+def _fixture_manifest(records: list[tuple[bytes, bytes, int, bytes]]) -> str:
+    digest = hashlib.sha256(b"iroha-workspace-source-manifest-v2\0")
+    for name, kind, mode, payload in sorted(records):
+        digest.update(struct.pack(">Q", len(name)) + name)
+        if kind == b"D":
+            digest.update(kind)
+            continue
+        digest.update(struct.pack(">I", mode) + kind)
+        if kind in {b"F", b"L"}:
+            digest.update(struct.pack(">Q", len(payload)) + payload)
+    return digest.hexdigest()
+
+
+def _wire_seal_fixture(tmp_path: Path):
+    module = load_module()
+    path_list = tmp_path / "source-paths.bin"
+    module.write_source_path_list(path_list, ["member"])
+    records = [(b"member", b"F", 0o644, b"sealed input")]
+    archive = tmp_path / "source.seal"
+    archive.write_bytes(_seal_bytes(module, records))
+    return module, path_list, _fixture_manifest(records), archive, _sha256(archive)
 
 
 def _seal_bytes(module, records: list[tuple[bytes, bytes, int, bytes]]) -> bytes:
@@ -174,13 +202,24 @@ def test_source_path_list_rejects_replacement_after_read(
         if path == path_list:
             observations += 1
             if observations == 2:
-                path_list.rename(retained)
-                replacement.rename(path_list)
+                if os.name == "nt":
+                    with pytest.raises(PermissionError) as error:
+                        path_list.rename(retained)
+                    assert error.value.winerror == 32  # ERROR_SHARING_VIOLATION
+                    assert not retained.exists()
+                else:
+                    path_list.rename(retained)
+                    replacement.rename(path_list)
         return real_lstat(path)
 
     monkeypatch.setattr(Path, "lstat", replace_before_path_recheck)
-    with pytest.raises(module.SourcePathListError, match="replaced while it was read"):
-        module.read_source_path_list(path_list)
+    if os.name == "nt":
+        assert module.read_source_path_list(path_list) == ["a.txt"]
+        assert observations == 2
+        assert module.read_source_path_list(replacement) == ["b.txt"]
+    else:
+        with pytest.raises(module.SourcePathListError, match="replaced while it was read"):
+            module.read_source_path_list(path_list)
 
 
 def test_manifest_distinguishes_deleted_and_symlink_entries(tmp_path: Path) -> None:
@@ -199,16 +238,23 @@ def test_manifest_distinguishes_deleted_and_symlink_entries(tmp_path: Path) -> N
     assert second != module._manifest_for_paths(tmp_path, ["link", "missing"])
 
 
-def test_manifest_tracks_executable_mode(tmp_path: Path) -> None:
+def test_manifest_tracks_file_permissions(tmp_path: Path) -> None:
     module = load_module()
     script = tmp_path / "gate.sh"
     script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     script.chmod(0o644)
     regular = module._manifest_for_paths(tmp_path, ["gate.sh"])
-    script.chmod(0o755)
-    executable = module._manifest_for_paths(tmp_path, ["gate.sh"])
-    assert regular != executable
-    assert os.access(script, os.X_OK)
+    if os.name == "nt":
+        try:
+            script.chmod(stat.S_IREAD)
+            assert regular != module._manifest_for_paths(tmp_path, ["gate.sh"])
+        finally:
+            script.chmod(stat.S_IWRITE)
+    else:
+        script.chmod(0o755)
+        executable = module._manifest_for_paths(tmp_path, ["gate.sh"])
+        assert regular != executable
+        assert os.access(script, os.X_OK)
 
 
 def test_windows_reader_normalizes_only_cross_api_ctime_and_execute_bits(
@@ -318,7 +364,7 @@ def test_native_artifact_manifest_normalizes_windows_checkout_materialization(
         link.chmod(0o777, follow_symlinks=False)
     tree = tmp_path / "tree"
     tree.mkdir()
-    (tree / "payload").write_text("nested source\n", encoding="utf-8")
+    (tree / "payload").write_bytes(b"nested source\n")
     subprocess.run(
         [
             "git",
@@ -332,6 +378,7 @@ def test_native_artifact_manifest_normalizes_windows_checkout_materialization(
         cwd=tmp_path,
         check=True,
     )
+    subprocess.run(["git", "update-index", "--chmod=+x", "runner.sh"], cwd=tmp_path, check=True)
     gitlink_oid = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=tmp_path,
@@ -365,7 +412,14 @@ def test_native_artifact_manifest_normalizes_windows_checkout_materialization(
         check=True,
     )
 
-    strict = module.workspace_source_manifest(tmp_path)
+    records = [(name.encode(), b"F", 0o644, (tmp_path / name).read_bytes())
+               for name in (".gitignore", "tracked.txt", "Cargo.lock", "tree/payload")]
+    records.extend([(b"runner.sh", b"F", 0o755, runner.read_bytes()),
+                    (b"source-link", b"L", 0o777, b"tracked.txt"),
+                    (b"nested", b"G", 0o755, b"")])
+    strict = _fixture_manifest(records)
+    if os.name != "nt":
+        assert module.workspace_source_manifest(tmp_path) == strict
     subprocess.run(
         ["git", "config", "core.filemode", "false"],
         cwd=tmp_path,
@@ -417,7 +471,7 @@ def test_native_artifact_manifest_normalizes_windows_checkout_materialization(
     (tmp_path / "tracked.txt").write_text("dirty\n", encoding="utf-8")
     with pytest.raises(module.DirtyReleaseSourceError, match="tracked changes"):
         module.native_artifact_workspace_source_manifest(tmp_path)
-    (tmp_path / "tracked.txt").write_text("source\n", encoding="utf-8")
+    (tmp_path / "tracked.txt").write_bytes(b"source\n")
     injected = tmp_path / "nested" / "injected"
     injected.write_text("unsealed\n", encoding="utf-8")
     with pytest.raises(module.DirtyReleaseSourceError, match="gitlink must be one empty"):
@@ -476,6 +530,67 @@ def test_native_artifact_manifest_cli_uses_host_portable_entrypoint(
     assert capsys.readouterr().out == f"{digest}\n"
 
 
+def test_retained_observation_hashes_original_regular_link_absent_and_directory(
+    tmp_path: Path,
+) -> None:
+    module = load_module()
+    (tmp_path / "regular").write_bytes(b"source bytes")
+    (tmp_path / "link").symlink_to("regular")
+    (tmp_path / "empty").mkdir()
+    paths = ["link", "regular", "empty", "deleted"]
+    records = [(b"deleted", b"D", 0, b"")]
+    for name, kind, payload in (("regular", b"F", b"source bytes"),
+                                ("link", b"L", b"regular"), ("empty", b"G", b"")):
+        mode = stat.S_IMODE((tmp_path / name).lstat().st_mode)
+        records.append((os.fsencode(name), kind, mode, payload))
+    assert module._retained_path_manifest(tmp_path, paths) == _fixture_manifest(records)
+    assert module._manifest_for_paths(tmp_path, paths) == _fixture_manifest(records)
+
+
+def test_portable_release_and_native_artifact_bind_same_tracked_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    init_release_repo(tmp_path)
+    monkeypatch.setattr(module, "_windows_host_semantics", lambda: True)
+    monkeypatch.setattr(module, "_descriptor_source_manifest_supported", lambda: False)
+    records = [(name.encode(), b"F", 0o644, (tmp_path / name).read_bytes())
+               for name in (".gitignore", "tracked.txt", "Cargo.lock")]
+    expected = _fixture_manifest(records)
+    before = module.release_source_identity(tmp_path)
+    assert before["workspace_source_manifest_sha256"] == expected
+    assert before["cargo_lock_sha256"] == _sha256(tmp_path / "Cargo.lock")
+    with pytest.raises(module.DirtyReleaseSourceError, match="stage-zero index"):
+        module.native_artifact_workspace_source_manifest(tmp_path)
+    subprocess.run(["git", "add", "-f", "Cargo.lock"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "track lock"], cwd=tmp_path, check=True)
+    committed = module.release_source_identity(tmp_path)
+    assert committed["head_tree"] != before["head_tree"]
+    assert committed["workspace_source_manifest_sha256"] == expected
+    assert module.native_artifact_workspace_source_manifest(tmp_path) == expected
+    (tmp_path / "Cargo.lock").write_bytes(b"changed lock")
+    with pytest.raises(module.DirtyReleaseSourceError, match=r"tracked changes: Cargo[.]lock"):
+        module.release_source_identity(tmp_path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows source-seal refusal")
+def test_windows_refuses_posix_source_seal_before_output(tmp_path: Path) -> None:
+    module, paths, manifest, archive, archive_sha = _wire_seal_fixture(tmp_path)
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "member").write_bytes(b"sealed input")
+    output = tmp_path / "second.seal"
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    with pytest.raises(module.SourceSealError, match="POSIX descriptor-relative"):
+        module.create_source_seal(source, paths, output, manifest)
+    assert not output.exists()
+    with pytest.raises(module.SourceSealError, match="POSIX descriptor-relative"):
+        module.extract_source_seal(archive, paths, destination, manifest, archive_sha, _sha256(paths))
+    assert list(destination.iterdir()) == []
+
+
+@POSIX_SEAL
 def test_source_seal_is_deterministic_and_round_trips_exact_closure(
     tmp_path: Path,
 ) -> None:
@@ -525,6 +640,7 @@ def test_source_seal_is_deterministic_and_round_trips_exact_closure(
     )
 
 
+@POSIX_DIR_FD
 def test_source_seal_rejects_parent_replacement_during_payload_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -559,6 +675,7 @@ def test_source_seal_rejects_parent_replacement_during_payload_read(
     assert not archive.exists()
 
 
+@POSIX_DIR_FD
 def test_source_seal_rejects_root_replacement_during_payload_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -592,6 +709,7 @@ def test_source_seal_rejects_root_replacement_during_payload_read(
     assert not archive.exists()
 
 
+@POSIX_DIR_FD
 def test_source_seal_rejects_deleted_member_appearing_during_seal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -658,7 +776,7 @@ def test_source_seal_rejects_out_of_root_symlinks_on_create_and_extract(
     path_list = tmp_path / "paths.bin"
     module.write_source_path_list(path_list, ["link"])
     manifest = module.workspace_source_manifest_from_path_list(source, path_list)
-    with pytest.raises(module.SourceSealError, match="out-of-root symlink"):
+    with pytest.raises(module.SourceSealError, match="POSIX descriptor-relative" if os.name == "nt" else "out-of-root symlink"):
         module.create_source_seal(
             source, path_list, tmp_path / "unsafe.seal", manifest
         )
@@ -700,7 +818,7 @@ def test_source_seal_rejects_chained_symlink_escape_before_extract(
     manifest = module.workspace_source_manifest_from_path_list(source, path_list)
 
     archive = tmp_path / "unsafe.seal"
-    with pytest.raises(module.SourceSealError, match="chained out-of-root symlink"):
+    with pytest.raises(module.SourceSealError, match="POSIX descriptor-relative" if os.name == "nt" else "chained out-of-root symlink"):
         module.create_source_seal(source, path_list, archive, manifest)
     assert not archive.exists()
 
@@ -743,6 +861,7 @@ def test_source_seal_rejects_non_posix_symlink_targets(
         module._validate_symlink_target(b"link", target)
 
 
+@POSIX_SEAL
 def test_in_root_dangling_symlink_cannot_smuggle_unsealed_target(
     tmp_path: Path,
 ) -> None:
@@ -861,6 +980,7 @@ def test_source_seal_rejects_hard_link_device_fifo_and_socket_member_kinds(
     assert list(destination.iterdir()) == []
 
 
+@POSIX_SEAL
 def test_source_seal_rejects_hard_link_fifo_and_socket_sources(
     tmp_path: Path,
 ) -> None:
@@ -920,14 +1040,7 @@ def test_source_seal_rejects_hard_link_fifo_and_socket_sources(
 def test_source_seal_rejects_mutated_archive_and_path_list(
     tmp_path: Path,
 ) -> None:
-    (
-        module,
-        _,
-        path_list,
-        manifest,
-        archive,
-        archive_sha,
-    ) = _source_seal_fixture(tmp_path)
+    module, path_list, manifest, archive, archive_sha = _wire_seal_fixture(tmp_path)
     original_path_list_sha = _sha256(path_list)
 
     mutated_archive = tmp_path / "mutated.seal"
@@ -1023,14 +1136,7 @@ def test_source_seal_rejects_missing_member_trailing_bytes_and_size_overflow(
 def test_source_seal_rejects_archive_and_member_count_overflow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (
-        module,
-        _,
-        path_list,
-        manifest,
-        archive,
-        archive_sha,
-    ) = _source_seal_fixture(tmp_path)
+    module, path_list, manifest, archive, archive_sha = _wire_seal_fixture(tmp_path)
     destination = tmp_path / "destination"
     destination.mkdir()
     monkeypatch.setattr(
@@ -1112,20 +1218,13 @@ def test_source_seal_validates_every_member_before_writing_destination(
 def test_source_seal_rejects_nonempty_symlink_and_hardlinked_inputs(
     tmp_path: Path,
 ) -> None:
-    (
-        module,
-        _,
-        path_list,
-        manifest,
-        archive,
-        archive_sha,
-    ) = _source_seal_fixture(tmp_path)
+    module, path_list, manifest, archive, archive_sha = _wire_seal_fixture(tmp_path)
     path_list_sha = _sha256(path_list)
 
     nonempty = tmp_path / "nonempty"
     nonempty.mkdir()
     (nonempty / "injected").write_bytes(b"extra")
-    with pytest.raises(module.SourceSealError, match="destination must be empty"):
+    with pytest.raises(module.SourceSealError, match="POSIX descriptor-relative" if os.name == "nt" else "destination must be empty"):
         module.extract_source_seal(
             archive,
             path_list,
@@ -1164,6 +1263,7 @@ def test_source_seal_rejects_nonempty_symlink_and_hardlinked_inputs(
         )
 
 
+@POSIX_SEAL
 def test_extracted_closure_audit_rejects_extra_members(tmp_path: Path) -> None:
     (
         module,
@@ -1210,6 +1310,7 @@ def test_extracted_closure_audit_rejects_extra_members(tmp_path: Path) -> None:
         extractor.close()
 
 
+@POSIX_SEAL
 def test_exact_detached_manifest_and_minimal_context_reject_extras(
     tmp_path: Path,
 ) -> None:
@@ -1424,9 +1525,13 @@ def test_release_identity_binds_clean_head_tree_manifest_and_lock(
     assert _git_mutable_state(index, objects) == git_state
     assert all(not path.exists() for path in trace_paths)
     assert identity["head_tree"] == identity["index_tree"]
-    assert identity["workspace_source_manifest_sha256"] == module.workspace_source_manifest(
-        tmp_path
-    )
+    if os.name == "nt":
+        records = [(name.encode(), b"F", 0o644, (tmp_path / name).read_bytes())
+                   for name in (".gitignore", "tracked.txt", "Cargo.lock")]
+        assert identity["workspace_source_manifest_sha256"] == _fixture_manifest(records)
+    else:
+        assert identity["workspace_source_manifest_sha256"] == module.workspace_source_manifest(tmp_path)
+    assert identity["cargo_lock_sha256"] == _sha256(tmp_path / "Cargo.lock")
     assert len(identity["head_commit"]) == object_id_length
     assert len(identity["head_tree"]) == object_id_length
     assert len(identity["cargo_lock_sha256"]) == 64
@@ -1452,7 +1557,8 @@ def test_release_identity_streams_lock_once_per_snapshot(
 
     def count_lock_open(path, flags, *args, **kwargs):
         nonlocal lock_opens
-        if path == b"Cargo.lock" and kwargs.get("dir_fd") is not None:
+        if ((path == b"Cargo.lock" and kwargs.get("dir_fd") is not None)
+                or path == tmp_path / "Cargo.lock"):
             lock_opens += 1
         return real_open(path, flags, *args, **kwargs)
 
@@ -1483,6 +1589,7 @@ def test_release_identity_rejects_staged_source_without_git_mutation(
     assert staged.read_bytes() == worktree_state
 
 
+@POSIX_DIR_FD
 def test_workspace_manifest_rejects_regular_file_replaced_before_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1513,6 +1620,7 @@ def test_workspace_manifest_rejects_regular_file_replaced_before_open(
     assert outside.read_text(encoding="utf-8") == "fn outside() {}\n"
 
 
+@POSIX_DIR_FD
 def test_workspace_manifest_rejects_parent_directory_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1905,7 +2013,7 @@ def test_ignore_policy_discovery_without_descriptors_keeps_source_and_policy_gua
     subprocess.run(["git", "add", "-f", "target/tracked.rs"], cwd=root, check=True)
     (root / "target/.gitignore").write_text("*\n", encoding="utf-8")
 
-    assert module._root_excluded_policy_directories(root) == ([], None)
+    assert module._root_excluded_policy_directories(root) == ([], module._root_ignore_policy_snapshot(root))
     assert module._git_source_paths(root) == [".gitignore", "Cargo.lock", "target/tracked.rs"]
 
     (root / "visible").mkdir()
@@ -1915,7 +2023,10 @@ def test_ignore_policy_discovery_without_descriptors_keeps_source_and_policy_gua
         module._git_source_paths(root)
 
 
-@pytest.mark.parametrize("directory", ["target", "cache space", "cache[1]", "cache:é"])
+@pytest.mark.parametrize("directory", [
+    "target", "cache space", "cache[1]", "cacheé",
+    pytest.param("cache:é", marks=pytest.mark.skipif(os.name == "nt", reason="colon is reserved by NTFS")),
+])
 def test_ignore_policy_discovery_prunes_only_literal_root_exclusions(
     ignore_policy_repo: Path, monkeypatch, directory: str
 ) -> None:
@@ -1934,7 +2045,10 @@ def test_ignore_policy_discovery_prunes_only_literal_root_exclusions(
     monkeypatch.setattr(module, "_git_paths", observe)
     assert module._git_source_paths(root) == [".gitignore", "Cargo.lock"]
     discovery = next(args for args in calls if "--others" in args)
-    assert ":(top,exclude,literal)" + directory in discovery
+    if module._descriptor_source_manifest_supported():
+        assert ":(top,exclude,literal)" + directory in discovery
+    else:
+        assert not any(argument.startswith(":(top,exclude") for argument in discovery)
 
 
 def test_ignore_policy_discovery_rejects_root_policy_change_before_filtering(
