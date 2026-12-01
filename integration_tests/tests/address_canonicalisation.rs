@@ -25,6 +25,7 @@ use iroha_data_model::prelude::RepoInstructionBox;
 use iroha_executor_data_model::permission::account::{
     AccountAliasPermissionScope, CanManageAccountAlias,
 };
+use iroha_executor_data_model::permission::settlement::CanExecuteSettlement;
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
@@ -206,10 +207,7 @@ fn extract_holder_account_ids(value: &norito::json::Value) -> Vec<String> {
         })
         .unwrap_or_default()
 }
-async fn find_asset_definition_with_holders(
-    http: &Client,
-    base: &reqwest::Url,
-) -> Result<Option<String>> {
+async fn find_asset_definition_with_holders(http: &Client, base: &reqwest::Url) -> Result<String> {
     let definitions_url = base
         .join("/v1/assets/definitions?limit=64")
         .expect("join asset definitions url");
@@ -242,7 +240,6 @@ async fn find_asset_definition_with_holders(
                 .collect()
         })
         .unwrap_or_default();
-    let mut first_successful_definition: Option<String> = None;
     for definition_id in definition_ids {
         let mut holders_url = base.clone();
         {
@@ -250,7 +247,7 @@ async fn find_asset_definition_with_holders(
                 .path_segments_mut()
                 .expect("torii_url must allow path segments");
             path.clear();
-            path.push("v2");
+            path.push("v1");
             path.push("assets");
             path.push(definition_id.as_str());
             path.push("holders");
@@ -261,26 +258,21 @@ async fn find_asset_definition_with_holders(
             .header("Accept", "application/json")
             .send()
             .await?;
-        if holders_resp.status() == reqwest::StatusCode::NOT_FOUND {
-            continue;
-        }
-        if !holders_resp.status().is_success() {
-            continue;
-        }
-        if first_successful_definition.is_none() {
-            first_successful_definition = Some(definition_id.clone());
-        }
+        let status = holders_resp.status();
         let holders_body = holders_resp.text().await?;
+        eyre::ensure!(
+            status.is_success(),
+            "failed to list holders for {definition_id}: {status} body={holders_body}"
+        );
         let holders_json: norito::json::Value = norito::json::from_str(&holders_body)?;
         let holder_ids = extract_holder_account_ids(&holders_json);
         if !holder_ids.is_empty() {
-            return Ok(Some(definition_id));
+            return Ok(definition_id);
         }
     }
-    if let Some(definition_id) = first_successful_definition {
-        return Ok(Some(definition_id));
-    }
-    Ok(None)
+    Err(eyre!(
+        "test genesis must expose an asset definition with holders"
+    ))
 }
 fn extract_explorer_authorities(value: &norito::json::Value) -> Vec<String> {
     value
@@ -852,19 +844,15 @@ async fn asset_holders_get_supports_i105_response() -> Result<()> {
     };
     network.ensure_blocks(1).await?;
     let http = http_client();
-    let Some(definition_literal) =
-        find_asset_definition_with_holders(&http, network.client().client().endpoint()).await?
-    else {
-        eprintln!("Skipping asset holder GET I105 coverage: holders endpoint unavailable.");
-        return Ok(());
-    };
+    let definition_literal =
+        find_asset_definition_with_holders(&http, network.client().client().endpoint()).await?;
     let mut url = network.client().client().endpoint().clone();
     {
         let mut path = url
             .path_segments_mut()
             .expect("torii_url must allow path segments");
         path.clear();
-        path.push("v2");
+        path.push("v1");
         path.push("assets");
         path.push(definition_literal.as_str());
         path.push("holders");
@@ -911,19 +899,15 @@ async fn asset_holders_query_rejects_dotted_i105_filter_literals() -> Result<()>
         .to_string();
     let body = format!(r#"{{"filter":{{"op":"eq","args":["account_id","{literal}"]}},"limit":4}}"#);
     let http = http_client();
-    let Some(definition_literal) =
-        find_asset_definition_with_holders(&http, network.client().client().endpoint()).await?
-    else {
-        eprintln!("Skipping asset holder query I105 coverage: holders endpoint unavailable.");
-        return Ok(());
-    };
+    let definition_literal =
+        find_asset_definition_with_holders(&http, network.client().client().endpoint()).await?;
     let mut url = network.client().client().endpoint().clone();
     {
         let mut path = url
             .path_segments_mut()
             .expect("torii_url must allow path segments");
         path.clear();
-        path.push("v2");
+        path.push("v1");
         path.push("assets");
         path.push(definition_literal.as_str());
         path.push("holders");
@@ -1816,10 +1800,37 @@ async fn repo_agreements_emit_i105_literals() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    // Issue the repo agreement after genesis to avoid initial-executor restrictions. Some
-    // environments may not ship repo instructions; skip gracefully if the binary rejects them.
+    // Bob's consent binds both of his debits to this exact settlement and each intended movement.
+    let cash_consent = Permission::from(CanExecuteSettlement {
+        debited_asset: AssetId::new(cash_def_id, BOB_ID.clone()),
+        settlement_id: repo_instruction.settlement_id(),
+        intent_hash: repo_instruction.initiation_intent_hash(),
+    });
+    let collateral_consent = Permission::from(CanExecuteSettlement {
+        debited_asset: AssetId::new(collateral_def_id, BOB_ID.clone()),
+        settlement_id: repo_instruction.settlement_id(),
+        intent_hash: repo_instruction.maturity_intent_hash(),
+    });
     let repo_instruction_box: InstructionBox = RepoInstructionBox::from(repo_instruction).into();
     let client = network.client();
+    integration_tests::sync::run_on_dedicated_thread({
+        let client = client.clone();
+        move || -> Result<()> {
+            let bob_client = integration_tests::sync::rebind_blocking_client(&client, |builder| {
+                builder.account = BOB_ID.clone();
+                builder.key_pair = BOB_KEYPAIR.clone();
+            });
+            bob_client.submit_all(
+                [
+                    Grant::account_permission(cash_consent, ALICE_ID.clone()),
+                    Grant::account_permission(collateral_consent, ALICE_ID.clone()),
+                ],
+                iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )?;
+            Ok(())
+        }
+    })
+    .await??;
     let account = client.account_client();
     let mut payload = account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
         [repo_instruction_box],
@@ -1837,11 +1848,8 @@ async fn repo_agreements_emit_i105_literals() -> Result<()> {
     );
     payload.fee_payment = quote.intent;
     let transaction = account.sign_transaction(payload)?;
-    if let Err(err) = account.submit_transaction_and_wait(&transaction).await {
-        eprintln!("Skipping repo i105 literal coverage: {err}");
-        return Ok(());
-    }
-    network.ensure_blocks(2).await?;
+    account.submit_transaction_and_wait(&transaction).await?;
+    network.ensure_blocks(3).await?;
     let http = http_client();
     let base = client.client().endpoint().clone();
     let i105_alice = ALICE_ID.to_string();
@@ -1865,14 +1873,8 @@ async fn repo_agreements_emit_i105_literals() -> Result<()> {
         resp.status()
     );
     let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let entry = if let Some(entry) = find_repo_entry(&parsed, agreement_literal.as_str()) {
-        entry
-    } else {
-        eprintln!(
-            "Skipping repo i105 literal coverage: repo agreement not observed after submission."
-        );
-        return Ok(());
-    };
+    let entry = find_repo_entry(&parsed, agreement_literal.as_str())
+        .expect("repo listing must include the applied fixture agreement");
     let initiator = entry
         .get("initiator")
         .and_then(norito::json::Value::as_str)
@@ -1926,8 +1928,43 @@ async fn repo_agreements_emit_i105_literals() -> Result<()> {
     let query_url = base.join("/v1/repo/agreements/query")?;
     let query_body =
         format!(r#"{{"filter":{{"op":"eq","args":["id","{agreement_literal}"]}},"limit":4}}"#);
+    let unsigned = http
+        .post(query_url.clone())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(query_body.clone())
+        .send()
+        .await?;
+    assert_eq!(
+        unsigned.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "repo agreement queries require a canonical account signature"
+    );
+    let timestamp_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let nonce = format!("address-canonicalisation-repo-query-{timestamp_ms}");
+    let query_uri: iroha_torii::Uri = query_url.path().parse()?;
+    let message = iroha_torii::canonical_network_request_signature_message(
+        client.client().network_id(),
+        &iroha_torii::Method::POST,
+        &query_uri,
+        query_body.as_bytes(),
+        timestamp_ms,
+        &nonce,
+    )?;
+    let signature =
+        iroha_crypto::Signature::try_new(client.client().key_pair().private_key(), &message)?;
     let resp = http
         .post(query_url)
+        .header(
+            iroha_torii::HEADER_ACCOUNT,
+            client.account_client().authority().to_canonical_hex()?,
+        )
+        .header(
+            iroha_torii::HEADER_SIGNATURE,
+            iroha_torii::signature_header_value(&signature)?,
+        )
+        .header(iroha_torii::HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
+        .header(iroha_torii::HEADER_NONCE, nonce)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
         .body(query_body)
