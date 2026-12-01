@@ -17952,10 +17952,7 @@ fn is_known_global_asset_balance_query(
     request: &impl SignedQueryScopeInput,
     target: &AccountId,
 ) -> bool {
-    use iroha_data_model::{
-        asset::{AssetBalancePolicy, AssetBalanceScope},
-        query::{QueryRequest, SingularQueryBox},
-    };
+    use iroha_data_model::query::{QueryRequest, SingularQueryBox};
     let QueryRequest::Singular(SingularQueryBox::FindAssetById(query)) =
         request.request_with_authority().request()
     else {
@@ -19155,43 +19152,6 @@ fn dataspace_id_for_alias_segment(
 #[cfg(feature = "app_api")]
 fn torii_state_view_ledger_time_ms(state_view: &iroha_core::state::StateView<'_>) -> u64 {
     state_view.query_ledger_time_ms()
-}
-#[cfg(feature = "app_api")]
-fn asset_definition_home_dataspace_id(
-    app: &AppState,
-    definition_id: &AssetDefinitionId,
-) -> Result<Option<DataSpaceId>, Error> {
-    let (dataspace_alias, is_global) = {
-        let state_view = app.state.view();
-        let world = state_view.world();
-        if let Some(dataspace) = routing::asset_definition_dataspace_for_read(world, definition_id)?
-        {
-            return Ok(Some(dataspace));
-        }
-        if let Some(domain) = world.asset_definition_domains().get(definition_id) {
-            (Some(domain.dataspace().as_ref().to_owned()), false)
-        } else {
-            let Ok(definition) = world.asset_definition(definition_id) else {
-                return Ok(None);
-            };
-            (
-                definition
-                    .alias()
-                    .as_ref()
-                    .map(|alias| alias.dataspace_segment().to_owned()),
-                definition.balance_scope_policy() == AssetBalancePolicy::Global,
-            )
-        }
-    };
-    dataspace_alias
-        .as_deref()
-        .map(|alias| dataspace_id_for_alias_segment(app, alias))
-        .transpose()
-        .map(|resolved| {
-            resolved
-                .flatten()
-                .or_else(|| is_global.then_some(DataSpaceId::UNIVERSAL))
-        })
 }
 #[cfg(feature = "app_api")]
 fn contract_alias_dataspace_id(

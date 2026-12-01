@@ -304,6 +304,278 @@ mod account_asset_visibility {
         }
     }
 
+    #[tokio::test]
+    async fn routed_portfolio_keeps_global_balances_of_every_definition_home() {
+        let holder = checked_torii_test_account_id(0xe4, "routed portfolio holder");
+        let uaid = UniversalAccountId::from_hash(Hash::new(b"torii::routed-portfolio-homes"));
+        let domain = DomainId::try_new("treasury", "secondary").expect("public domain");
+        let definition = |name: &str| {
+            AssetDefinitionId::derive_from_components(domain.clone(), name.parse().unwrap())
+        };
+        let universal_home = definition("universal_home");
+        let secondary_home = definition("secondary_home");
+        let world = World::with_assets(
+            [Domain::new(domain.clone()).build(&holder)],
+            [Account::new(holder.clone())
+                .with_uaid(Some(uaid))
+                .build(&holder)],
+            [
+                AssetDefinition::numeric(
+                    universal_home.clone(),
+                    "Universal home",
+                    AssetBalancePolicy::Global,
+                    None,
+                )
+                .build(&holder),
+                AssetDefinition::numeric(
+                    secondary_home.clone(),
+                    "Secondary home",
+                    AssetBalancePolicy::Global,
+                    Some(domain),
+                )
+                .build(&holder),
+            ],
+            [
+                Asset::new(
+                    AssetId::new(universal_home.clone(), holder.clone()),
+                    Quantity::from(10_u32),
+                ),
+                Asset::new(
+                    AssetId::new(secondary_home.clone(), holder.clone()),
+                    Quantity::from(30_u32),
+                ),
+            ],
+            [],
+        );
+        let app = native_ingress_app_with_world_and_nexus_for_test(
+            world,
+            multiple_dataspace_nexus_for_test(),
+        );
+        let routes = torii_visible_account_read_routes(app.as_ref(), None);
+        assert_eq!(
+            routes.len(),
+            2,
+            "the portfolio fans out to both public routes"
+        );
+        assert!(
+            routes
+                .iter()
+                .all(|route| should_execute_route_locally(app.as_ref(), *route))
+        );
+
+        // Every route returns the same authorized portfolio, so neither the route nor the
+        // definition's home may remove a balance from the merged response.
+        let response =
+            execute_torii_visible_fanout_portfolio_read(&app, None, uaid.to_string(), None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body =
+            decode_torii_json(response, "routed portfolio body", "routed portfolio json").await;
+        assert_eq!(body["totals"]["accounts"].as_u64(), Some(1));
+        assert_eq!(body["totals"]["positions"].as_u64(), Some(2));
+        let mut quantities = BTreeMap::new();
+        for dataspace in body["dataspaces"].as_array().expect("dataspace rows") {
+            for account in dataspace["accounts"].as_array().expect("account rows") {
+                for asset in account["assets"].as_array().expect("asset rows") {
+                    quantities.insert(
+                        asset["asset_definition_id"]
+                            .as_str()
+                            .expect("asset definition")
+                            .to_owned(),
+                        asset["quantity"].as_str().expect("quantity").to_owned(),
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            quantities,
+            BTreeMap::from([
+                (universal_home.to_string(), "10".to_owned()),
+                (secondary_home.to_string(), "30".to_owned()),
+            ])
+        );
+    }
+
+    /// The routed portfolio's account and position totals with every position, keyed by its
+    /// data space row and asset. A position listed twice fails the read.
+    async fn routed_portfolio(
+        app: &SharedAppState,
+        caller: Option<&AccountId>,
+        uaid: UniversalAccountId,
+    ) -> (u64, u64, BTreeMap<(u64, String), String>) {
+        let response =
+            execute_torii_visible_fanout_portfolio_read(app, caller, uaid.to_string(), None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            torii_response_header(&response, "x-iroha-routed-by"),
+            Some("local")
+        );
+        let body =
+            decode_torii_json(response, "routed portfolio body", "routed portfolio json").await;
+        let mut positions = BTreeMap::new();
+        for dataspace in body["dataspaces"].as_array().expect("dataspace rows") {
+            let dataspace_id = dataspace["dataspace_id"].as_u64().expect("dataspace id");
+            for account in dataspace["accounts"].as_array().expect("account rows") {
+                for asset in account["assets"].as_array().expect("asset rows") {
+                    let asset_id = asset["asset_id"].as_str().expect("asset id").to_owned();
+                    let quantity = asset["quantity"].as_str().expect("quantity").to_owned();
+                    assert!(
+                        positions
+                            .insert((dataspace_id, asset_id), quantity)
+                            .is_none(),
+                        "a position appears once"
+                    );
+                }
+            }
+        }
+        (
+            body["totals"]["accounts"].as_u64().expect("account total"),
+            body["totals"]["positions"]
+                .as_u64()
+                .expect("position total"),
+            positions,
+        )
+    }
+
+    /// A portfolio holder with one Global balance and one scoped bucket per home, and the
+    /// positions the routed portfolio lists for them.
+    fn portfolio_world(
+        uaid: UniversalAccountId,
+        holder: &AccountId,
+        reader: &AccountId,
+        homes: &[(&DomainId, DataSpaceId)],
+    ) -> (World, BTreeMap<(u64, String), String>) {
+        let definition = |domain: &DomainId, name: &str| {
+            AssetDefinitionId::derive_from_components(domain.clone(), name.parse().unwrap())
+        };
+        let mut definitions = Vec::new();
+        let mut assets = Vec::new();
+        let mut positions = BTreeMap::new();
+        for (index, (domain, dataspace)) in homes.iter().enumerate() {
+            let quantity = u32::try_from(index).expect("small fixture") + 1;
+            let global = definition(domain, "global_balance");
+            let scoped = definition(domain, "scoped_balance");
+            for (id, name, policy) in [
+                (&global, "Global balance", AssetBalancePolicy::Global),
+                (
+                    &scoped,
+                    "Scoped balance",
+                    AssetBalancePolicy::DataspaceRestricted,
+                ),
+            ] {
+                definitions.push(
+                    AssetDefinition::numeric(id.clone(), name, policy, Some((*domain).clone()))
+                        .build(holder),
+                );
+            }
+            for (row, asset_id) in [
+                (DataSpaceId::UNIVERSAL, AssetId::new(global, holder.clone())),
+                (
+                    *dataspace,
+                    AssetId::with_scope(
+                        scoped,
+                        holder.clone(),
+                        AssetBalanceScope::Dataspace(*dataspace),
+                    ),
+                ),
+            ] {
+                positions.insert((row.as_u64(), asset_id.to_string()), quantity.to_string());
+                assets.push(Asset::new(asset_id, Quantity::from(quantity)));
+            }
+        }
+        let world = World::with_assets(
+            homes
+                .iter()
+                .map(|(domain, _)| Domain::new((*domain).clone()).build(holder)),
+            [
+                Account::new(holder.clone())
+                    .with_uaid(Some(uaid))
+                    .build(holder),
+                Account::new(reader.clone()).build(reader),
+            ],
+            definitions,
+            assets,
+            [],
+        );
+        (world, positions)
+    }
+
+    #[tokio::test]
+    async fn routed_portfolio_answers_once_and_ignores_unsigned_public_upstreams() {
+        let holder = checked_torii_test_account_id(0xe5, "routed portfolio upstream holder");
+        let reader = checked_torii_test_account_id(0xe6, "routed portfolio upstream reader");
+        let uaid = UniversalAccountId::from_hash(Hash::new(b"torii::routed-portfolio-upstream"));
+        let domain = DomainId::try_new("treasury", "secondary").expect("public domain");
+        let (world, positions) =
+            portfolio_world(uaid, &holder, &reader, &[(&domain, DataSpaceId::new(1))]);
+        let mut app = native_ingress_app_with_world_and_nexus_for_test(
+            world,
+            multiple_dataspace_nexus_for_test(),
+        );
+        assert_eq!(
+            torii_visible_account_read_routes(app.as_ref(), Some(&reader)).len(),
+            2
+        );
+        // The portfolio's account is one account however many data spaces hold its balances.
+        let expected = (1, 2, positions);
+        assert_eq!(
+            routed_portfolio(&app, Some(&reader), uaid).await,
+            expected.clone()
+        );
+        // An upstream answers without the caller's credentials, so it cannot replace a route
+        // this node serves itself.
+        Arc::get_mut(&mut app)
+            .expect("unique app state")
+            .public_dataspace_upstreams = Arc::new(BTreeMap::from([(
+            DataSpaceId::UNIVERSAL,
+            "http://127.0.0.1:9".to_owned(),
+        )]));
+        assert_eq!(routed_portfolio(&app, Some(&reader), uaid).await, expected);
+    }
+
+    #[tokio::test]
+    async fn routed_portfolio_shows_private_homes_only_under_a_current_grant() {
+        let holder = checked_torii_test_account_id(0xe7, "routed portfolio private holder");
+        let reader = checked_torii_test_account_id(0xe8, "routed portfolio private reader");
+        let uaid = UniversalAccountId::from_hash(Hash::new(b"torii::routed-portfolio-private"));
+        let public = DomainId::try_new("treasury", "governance").expect("public domain");
+        let private = DomainId::try_new("vault", "restricted").expect("private domain");
+        let (world, positions) = portfolio_world(
+            uaid,
+            &holder,
+            &reader,
+            &[
+                (&public, DataSpaceId::new(1)),
+                (&private, DataSpaceId::new(10)),
+            ],
+        );
+        let app = native_ingress_app_with_world_and_nexus_for_test(
+            world,
+            private_ingress_nexus_for_test(),
+        );
+        let public_positions = positions
+            .iter()
+            .filter(|(_, quantity)| quantity.as_str() == "1")
+            .map(|(key, quantity)| (key.clone(), quantity.clone()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(public_positions.len(), 2);
+        let hidden = (1, 2, public_positions);
+        for caller in [None, Some(&reader)] {
+            assert_eq!(routed_portfolio(&app, caller, uaid).await, hidden.clone());
+        }
+        let grant: Permission = CanReadRestrictedDataspace {
+            dataspace: DataSpaceId::new(10),
+        }
+        .into();
+        grant_account_permission_for_test(&app, &reader, grant.clone());
+        assert_eq!(
+            routed_portfolio(&app, Some(&reader), uaid).await,
+            (1, 4, positions)
+        );
+        assert_eq!(routed_portfolio(&app, None, uaid).await, hidden.clone());
+        revoke_account_permission_for_test(&app, &reader, &grant);
+        assert_eq!(routed_portfolio(&app, Some(&reader), uaid).await, hidden);
+    }
+
     #[test]
     fn exact_account_visibility_keeps_balance_routes_separate_from_definition_grants() {
         let fixture = Fixture::new();

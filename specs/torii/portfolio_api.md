@@ -112,6 +112,11 @@ GET /v1/accounts/{uaid}/portfolio
   `400 Bad Request` with `QueryExecutionFail::InvalidSingularParameters`.
 - This endpoint is gated by the standard Torii access controls and inherits the
   same CIDR/API-token policies as other account surfaces.
+- One selected route answers with every position the caller may currently see,
+  so each balance appears once and the definition's home never removes a
+  visible `global` balance. Selection avoids public data space upstreams, which
+  answer without the caller's credentials, and prefers a route this node serves.
+  Without a visible route the read fails with `route_unavailable`.
 - The Space Directory is authoritative for UAID bindings. Keep the registry in
   sync when capability manifests activate/revoke so portfolio responses stay
   accurate across dataspaces. From NX‑16 onward the node updates bindings
