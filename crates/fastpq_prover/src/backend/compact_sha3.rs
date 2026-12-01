@@ -190,7 +190,7 @@ impl norito::NoritoSchema for Frame<'_> {
     }
 }
 
-/// Bounded clearing private frame and its exact SHA3 prefix state.
+/// Bounded clearing private frame borrowing its immutable absorbed prefix.
 #[cfg_attr(
     not(any(test, feature = "fastpq-gpu", feature = "simd")),
     expect(
@@ -198,15 +198,15 @@ impl norito::NoritoSchema for Frame<'_> {
         reason = "CPU builds charge the exact reusable prepared owner but hash directly"
     )
 )]
-pub(super) struct PreparedHashFrame {
-    prefix: Sha3_256V1,
+pub(super) struct PreparedHashFrame<'a> {
+    prefix: &'a Sha3_256V1,
     encoded: SecretPolynomial<u8>,
 }
 #[cfg(any(test, feature = "fastpq-gpu", feature = "simd"))]
-impl PreparedHashFrame {
+impl PreparedHashFrame<'_> {
     /// Borrow the canonical continuation; no new body or context encoding.
     pub(super) fn job(&self) -> crate::keccak_batch::Job<'_> {
-        crate::keccak_batch::Job::new(&self.prefix, &self.encoded)
+        crate::keccak_batch::Job::new(self.prefix, &self.encoded)
     }
     /// Independent scalar reference retained only by native parity tests.
     #[cfg(test)]
@@ -308,7 +308,10 @@ impl Context {
     }
     /// Own the exact bounded private body before any reusable hash batch executes.
     #[cfg(any(test, feature = "fastpq-gpu", feature = "simd"))]
-    pub(super) fn prepare_hash_frame(&self, frame: &Frame<'_>) -> crate::Result<PreparedHashFrame> {
+    pub(super) fn prepare_hash_frame(
+        &self,
+        frame: &Frame<'_>,
+    ) -> crate::Result<PreparedHashFrame<'_>> {
         let length = norito::canonical_frame_len(frame)?;
         if length > MAX_PREPARED_HASH_FRAME_BYTES {
             return Err(crate::Error::InvalidTraceShape {
@@ -320,7 +323,7 @@ impl Context {
                 details: e.to_string(),
             })?;
         Ok(PreparedHashFrame {
-            prefix: self.prefix.hash.clone(),
+            prefix: &self.prefix.hash,
             encoded,
         })
     }

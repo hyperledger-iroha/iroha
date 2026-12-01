@@ -947,16 +947,15 @@ fn encode_bounded(proof: &DeepProof, maximum: usize) -> Result<Vec<u8>> {
     }
     Ok(output)
 }
-/// Keep the established quotient-phase pool reserve and each row/coefficient
-/// live-staging envelope. SHA3 row/coefficient forecasts do not include root
-/// tables: those public tables can persist from an earlier exact-root FFT in
-/// the same process. Charge both full caches outside every phase maximum: the
-/// device's stage tables and the CPU transform's root-power tables.
+/// The idle Metal pool, public device stage tables and CPU root-power cache
+/// may persist while any phase runs. Charge them alongside the largest
+/// live phase, which includes its own active allocations and staging.
 fn active_phase_payload(quotient: usize, rows: usize, coefficients: usize) -> Result<usize> {
     add(
-        add(quotient, crate::gpu_memory::METAL_POOL_MAX_CACHED_BYTES)?
-            .max(rows)
-            .max(coefficients),
+        add(
+            quotient.max(rows).max(coefficients),
+            crate::gpu_memory::METAL_POOL_MAX_CACHED_BYTES,
+        )?,
         add(
             crate::gpu_memory::METAL_TWIDDLE_PAYLOAD_ALLOWANCE,
             crate::cyclotomic::ROOT_TABLE_CACHE_MAX_BYTES,

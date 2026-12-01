@@ -346,9 +346,12 @@ There is no implicit CPU fallback for required-device failures. A commitment
 hashes one stripe of leaves, and that stripe's parents on each lower tree
 level, as one ordered run each. CPU execution splits a run into fixed-size
 sequential jobs (256 leaves or 1,024 parents) that pack and hash their own
-inputs, two at a time through the paired kernel where it is built in;
-required-device execution stages the same run in batches of at most 1,024.
-Neither depends on the worker count, and every digest lands at its run offset. The shared plan charges canonical bodies, frames,
+inputs, two at a time through the paired kernel where it is built in.
+Required Metal execution stages up to 8,192 continuations from one stripe and
+tree level per command. Prepared frames borrow the attempt's immutable SHA3
+prefix until the staging copy completes. Each command owns a zeroizing,
+page-backed allocation with aligned regions for input, output and scratch.
+Both traversals preserve digest order across worker counts. The shared plan charges canonical bodies, frames,
 ordered parallel job results, executor buffers and one stripe of leaf digests
 before allocation. CPU transforms read their stage roots from cached tables of
 public root powers; the plan charges that cache's 4 MiB bound once per attempt.

@@ -61,9 +61,10 @@ Whole artifacts and cumulative decoding have additional bounds.
 Defaults remain 524,288 bytes per child, 2 GiB charged construction payload per
 segment and 2^42 structural work units. A fixed-seed CPU run reproduced the
 tracked q77 proof under those limits.
-The structural plan includes the complete 64 MiB retained Metal pool during the CPU quotient
-phase as well as digest dispatches. These are structural charges, not process
-RSS reservations or latency promises.
+The structural plan charges the complete 64 MiB retained Metal pool alongside
+the largest active phase, including the CPU quotient and Metal commitments.
+The [native proof comparison](../docs/validation/fastpq/q77-metal-proving.md)
+reports observed memory and latency separately.
 The same limits include retained internal Merkle nodes, coverage, pending
 owners and opening scratch. Same-attempt caches bind immutable context and the
 original roots; selected leaves are recomputed and every opening must

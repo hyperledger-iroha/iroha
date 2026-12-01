@@ -124,6 +124,8 @@ A separate verifier process accepted the retained proof and rejected the five
 changed statements. Construction including self-verification took 44.526 s
 on CPU and 363.804 s with Metal required in these single runs. Metal handled
 the bulk digest operations. The CPU handled the polynomial arithmetic.
+The subsequent [Metal profiling and proof comparison](q77-metal-proving.md)
+measured the effect of revising the SHA3 kernel, staging and dispatch width.
 
 ## Reproduction
 

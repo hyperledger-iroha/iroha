@@ -84,8 +84,18 @@ impl<'a> CoefficientCommitmentPlan<'a> {
             queries,
             limits,
         )?;
-        let hashing =
-            super::deep_leaf_batch::payload_bytes(binding, oracle, mul(fields, F::BYTES)?.max(96))?;
+        let tree_rows = if terminal {
+            1
+        } else {
+            rows / arity / replay.stripes()
+        };
+        let hashing = super::deep_leaf_batch::payload_bytes(
+            binding,
+            oracle,
+            mul(fields, F::BYTES)?.max(96),
+            tree_rows,
+            limits.digest_execution,
+        )?;
         let payload_bytes = add(
             replay.payload_bytes,
             add(
@@ -96,11 +106,6 @@ impl<'a> CoefficientCommitmentPlan<'a> {
         limit(payload_bytes, limits.max_payload_bytes)?;
         let leaf_hashes = tree.leaf_hashes;
         let parent_hashes = tree.parent_hashes;
-        let tree_rows = if terminal {
-            1
-        } else {
-            rows / arity / replay.stripes()
-        };
         Ok(Self {
             digest_execution: limits.digest_execution,
             replay,

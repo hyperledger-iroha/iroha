@@ -417,7 +417,13 @@ impl<'a> RowCommitmentPlan<'a> {
             ));
         }
         let tree = StripedMerklePlan::new(replay.lde_rows(), replay.stripes(), queries, limits)?;
-        let payload_bytes = row_payload(replay, binding, queries.len(), tree.payload_bytes)?;
+        let payload_bytes = row_payload(
+            replay,
+            binding,
+            queries.len(),
+            tree.payload_bytes,
+            limits.digest_execution,
+        )?;
         limit(
             "max_deep_row_commitment_payload_bytes",
             payload_bytes,
@@ -489,9 +495,16 @@ fn row_payload(
     binding: &super::deep_binding::Context,
     queries: usize,
     tree_bytes: usize,
+    execution: crate::DigestExecutionV1,
 ) -> Result<usize> {
     use super::{compact_public_columns::COMMITTED_COLUMN_COUNT as WIDTH, deep_binding::Oracle};
-    let batch = super::deep_leaf_batch::payload_bytes(binding, Oracle::Row, (WIDTH * 8).max(96))?;
+    let batch = super::deep_leaf_batch::payload_bytes(
+        binding,
+        Oracle::Row,
+        (WIDTH * 8).max(96),
+        replay.lde_rows() / replay.stripes(),
+        execution,
+    )?;
     // Current scalar row, selected guarded rows + final row DTOs,
     // and one transient Vec consumed by RowValues::new during final conversion.
     let rows = add(

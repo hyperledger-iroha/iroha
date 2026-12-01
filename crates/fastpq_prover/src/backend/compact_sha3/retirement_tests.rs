@@ -272,6 +272,7 @@ fn prepared_body_borrows_exact_owner_and_never_exposes_a_consumable_prefix() {
         let prepared = context.prepare_hash_frame(&frame).unwrap();
         let expected = norito::encode_canonical(&frame).unwrap();
         assert_eq!(&*prepared.encoded, expected);
+        assert!(std::ptr::eq(prepared.job().prefix(), &context.prefix.hash));
         assert_eq!(prepared.job().body().len(), expected.len());
         assert!(std::ptr::eq(
             prepared.job().body(),

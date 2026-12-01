@@ -281,7 +281,7 @@ fn public_self_check_allowance_dominates_the_complete_bounded_verifier() {
 }
 
 #[test]
-fn retained_device_pool_remains_charged_during_the_larger_cpu_quotient_phase() {
+fn retained_device_pool_and_tables_remain_charged_during_every_peak_phase() {
     let pool = crate::gpu_memory::METAL_POOL_MAX_CACHED_BYTES;
     // Device stage tables and the CPU transform's root-power tables.
     let twiddles = crate::gpu_memory::METAL_TWIDDLE_PAYLOAD_ALLOWANCE
@@ -290,17 +290,18 @@ fn retained_device_pool_remains_charged_during_the_larger_cpu_quotient_phase() {
         active_phase_payload(2 * pool, pool + 8, pool + 16).unwrap(),
         3 * pool + twiddles
     );
-    // A larger row/coefficient phase keeps its envelope; persistent public
-    // root tables remain charged once outside the maximum in every case.
+    // A full idle pool can coexist with live allocations of other capacities.
     assert_eq!(
         active_phase_payload(8, 3 * pool, 2 * pool).unwrap(),
-        3 * pool + twiddles
+        4 * pool + twiddles
     );
     assert_eq!(
         active_phase_payload(8, 2 * pool, 3 * pool).unwrap(),
-        3 * pool + twiddles
+        4 * pool + twiddles
     );
     assert!(active_phase_payload(usize::MAX, 0, 0).is_err());
+    assert!(active_phase_payload(0, usize::MAX, 0).is_err());
+    assert!(active_phase_payload(0, 0, usize::MAX).is_err());
 }
 
 #[test]

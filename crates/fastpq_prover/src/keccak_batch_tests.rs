@@ -78,14 +78,33 @@ fn bounded_jobs_reject_malformed_shapes_before_touching_output() {
     assert!(hash_cpu_in_order(&[job, job], &mut output).is_err());
     assert!(hash_cpu_in_order(&[Job::new(&prefix, &[0; 8193])], &mut output).is_err());
     assert_eq!(output, [[0xA7; 32]; 1]);
-    let jobs = vec![job; MAX_JOBS];
-    let mut output = vec![[0; 32]; MAX_JOBS];
+    let jobs = vec![job; CPU_MAX_JOBS];
+    let mut output = vec![[0; 32]; CPU_MAX_JOBS];
     hash_cpu(&jobs, &mut output).unwrap();
     assert!(output.iter().all(|v| *v == job.scalar().into_bytes()));
+    let wide = vec![job; MAX_JOBS + 1];
+    assert_eq!(validate(&wide[..MAX_JOBS], MAX_JOBS).unwrap(), MAX_JOBS * 4);
+    assert!(validate(&wide, wide.len()).is_err());
+    let mut untouched = vec![[0xA7; 32]; CPU_MAX_JOBS + 1];
+    assert!(hash_cpu(&wide[..CPU_MAX_JOBS + 1], &mut untouched).is_err());
+    assert!(untouched.iter().all(|digest| *digest == [0xA7; 32]));
     assert!(device_payload_bytes(0, 0).is_err());
-    assert!(device_payload_bytes(1025, 0).is_err());
+    assert!(device_payload_bytes(MAX_JOBS + 1, 0).is_err());
     assert!(device_payload_bytes(1, 8193).is_err());
     assert!(device_payload_bytes(1024, 1024 * 8192).unwrap() < 10 * 1024 * 1024);
+}
+#[test]
+fn metal_payload_charges_exactly_one_keccak_state_per_job() {
+    assert_eq!(METAL_STATE_WORDS * u64::BITS as usize, 1600);
+    // At this width each u64 per job fills exactly one page, so rounding does
+    // not mask a wrong word count in the scratch, prefix, slice or output region.
+    let page = crate::gpu_memory::METAL_PAGE_BYTES;
+    let jobs = page / size_of::<u64>();
+    let regions = 26 + 2 + 1 + 4 + 25;
+    assert_eq!(
+        device_payload_bytes(jobs, page).unwrap(),
+        regions * page + 24 * 1024
+    );
 }
 #[test]
 fn work_counts_rate_crossing_and_final_padding_without_double_charging_prefix() {
