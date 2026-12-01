@@ -1,3 +1,4 @@
+import { explorerAccountQrPath, normalizeExplorerAccountQr } from "./explorerAccountQr.js";
 import { requireMultisigId, requireMultisigNonce } from "./multisigIdentifiers.js";
 import { requireNetworkPrefix } from "./networkPrefix.js";
 import { rejectError, rejectRange, rejectType } from "./validationThrow.js";
@@ -665,6 +666,19 @@ function normalizeQuantityRecord(value, context, fields, { optional = false } = 
     }
   }
   return normalized;
+}
+
+function normalizeExplorerAsset(payload, context) {
+  const record = requirePlainObject(payload, context);
+  if (Object.keys(record).length !== 4) {
+    rejectType(`${context} has missing or unsupported fields`);
+  }
+  for (const name of ["id", "definition_id", "account_id"]) {
+    if (requireNonEmptyString(record[name], `${context}.${name}`) !== record[name]) {
+      rejectType(`${context}.${name} must be an exact string`);
+    }
+  }
+  return { ...record, value: requireCanonicalQuantity(record.value, `${context}.value`) };
 }
 
 function normalizeExplorerAssetDefinitionRecord(value, context) {
@@ -1772,7 +1786,7 @@ export class ToriiBrowserClient {
       this.#queryCollection(path, query, requestOptions),
       {
         explorerAssetDefinitions: (row) => normalizeExplorerAssetDefinitionRecord(row, "explorer asset definition row"),
-        explorerAssets: (row) => normalizeQuantityRecord(row, "explorer asset row", ["value"]),
+        explorerAssets: (row) => normalizeExplorerAsset(row, "explorer asset row"),
         explorerRwas: (row) => normalizeQuantityRecord(row, "explorer rwa row", ["quantity", "held_quantity"]),
         assetMovement: (row) => decodeAssetMovementRow(row, "asset movement row"),
       },
@@ -2587,6 +2601,15 @@ export class ToriiBrowserClient {
   }
 
 
+  /** Fetch the share-ready QR for an exact account ID, admitted by Torii. */
+  getExplorerAccountQr(accountId, options = {}) {
+    const opts = signalOnlyOptions(options, "getExplorerAccountQr options");
+    return this._json("GET", explorerAccountQrPath(accountId), {
+      dataspaceVisible: true,
+      signal: signalFrom(opts),
+    }).then((payload) => normalizeExplorerAccountQr(payload, accountId, this.#networkPrefix));
+  }
+
   getExplorerDomain(domainId, options = {}) {
     const opts = requireObject(options, "getExplorerDomain options");
     return this._json("GET", `${TEXT_V1_EXPLORER}domains/${encodeURIComponent(requireNonEmptyString(domainId, "domainId"))}`, {
@@ -2597,12 +2620,12 @@ export class ToriiBrowserClient {
 
 
   getExplorerAsset(assetId, options = {}) {
-    const opts = requireObject(options, "getExplorerAsset options");
+    const opts = signalOnlyOptions(options, "getExplorerAsset options");
     return this._json("GET", `${TEXT_V1_EXPLORER}assets/${encodeURIComponent(requireNonEmptyString(assetId, "assetId"))}`, {
       dataspaceVisible: true,
       signal: signalFrom(opts),
     }).then((payload) =>
-      normalizeQuantityRecord(payload, "explorer asset response", [FIELD_QUANTITY]),
+      normalizeExplorerAsset(payload, "explorer asset response"),
     );
   }
 

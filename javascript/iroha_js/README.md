@@ -5255,7 +5255,10 @@ Browser keystores can configure one immutable read identity. Explorer
 list/detail/latest/snapshot/metrics calls and contract activity/event replay or
 streams then sign the exact final pathname and wire query. Without
 `canonicalRequestAuth`, dataspace reads stay anonymous and public-only, while
-the global-reader metrics route is expected to reject the request. The public
+the global-reader metrics route is expected to reject the request. Both clients
+expose `getExplorerAccountQr(accountId)` for a canonical I105 account ID. Torii resolves the QR from account state. Browser asset detail
+and unprojected `explorerAssets.list()` rows carry `id`, `definition_id`,
+`account_id`, and the canonical decimal string `value`. The public
 Explorer health call is never signed by this context. Incomplete contexts,
 caller-precomputed canonical headers, and redirects are rejected.
 Browser I105 authentication uses `inspectAccountIdentity(accountId)` on an
