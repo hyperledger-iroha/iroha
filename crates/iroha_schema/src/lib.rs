@@ -191,6 +191,38 @@ pub enum Metadata {
     /// A bitmap: integer where bits have a specific meaning
     Bitmap(BitmapMeta),
 }
+impl Metadata {
+    /// Build named metadata from a derive's ordered field names and identities.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn named_fields(fields: &[(&str, core::any::TypeId)]) -> Self {
+        Self::Struct(NamedFieldsMeta {
+            declarations: fields
+                .iter()
+                .map(|&(name, ty)| Declaration {
+                    name: name.to_owned(),
+                    ty,
+                })
+                .collect(),
+        })
+    }
+
+    /// Build enum metadata from the derive's tags, wire discriminants and optional payloads.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn enum_variants(variants: &[(&str, u32, Option<core::any::TypeId>)]) -> Self {
+        Self::Enum(EnumMeta {
+            variants: variants
+                .iter()
+                .map(|&(tag, discriminant, ty)| EnumVariant {
+                    tag: tag.to_owned(),
+                    discriminant,
+                    ty,
+                })
+                .collect(),
+        })
+    }
+}
 /// Array metadata
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ArrayMeta {
