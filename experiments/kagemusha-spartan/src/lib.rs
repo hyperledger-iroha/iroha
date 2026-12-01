@@ -10,6 +10,7 @@ mod bootstrap_layout;
 mod carrier;
 mod census;
 mod certificate;
+#[cfg(test)]
 mod chain_fixture;
 mod control;
 mod credential;
@@ -40,6 +41,7 @@ mod proof_bytes;
 mod r1cs;
 mod receipt;
 mod receive;
+#[cfg(any(test, feature = "device-fixture"))]
 mod receive_fixture;
 mod receive_lineage;
 mod receive_originals;
@@ -1209,13 +1211,6 @@ fn print_op_fixed_points(
         let bl = bstep.lookups();
         let step = census::StepCost {
             rows: bstep.rows() + bl,
-            full: bstep
-                .widths
-                .iter()
-                .filter(|(w, _)| **w > 16)
-                .map(|(_, n)| n)
-                .sum::<usize>()
-                + bl,
             narrow: bstep
                 .widths
                 .iter()
@@ -1664,7 +1659,7 @@ fn run_verifier() {
 /// then the binding's R chains over that verification's shared values with
 /// rho from the next linked pair, both equal to the R both transcripts absorbed.
 fn run_binding() {
-    use ff::{Field, PrimeField};
+    use ff::PrimeField;
     use spartan::Link;
     use verifier::{
         Fq, MUTATE, PairSpec, instance, prove_pair, rlc_chain_native, rlc_value, synthesize_proof,
@@ -1959,8 +1954,8 @@ fn run_uniform_ladders() {
         "Mac"
     };
     let mut rng = SpikeRng::new(b"uniform-ladders");
-    let mut point = |rng: &mut SpikeRng| <Pallas as group::Group>::generator() * rng.scalar::<Fq>();
-    let mut bits = |rng: &mut SpikeRng, n: usize| -> Vec<bool> {
+    let point = |rng: &mut SpikeRng| <Pallas as group::Group>::generator() * rng.scalar::<Fq>();
+    let bits = |rng: &mut SpikeRng, n: usize| -> Vec<bool> {
         (0..n).map(|_| rng.below::<Fb>(1) == Fb::ONE).collect()
     };
     let clock = Instant::now();
@@ -4650,7 +4645,7 @@ fn run_uniform_perm() {
 }
 
 fn run_real_receive() {
-    use ff::{Field, PrimeField};
+    use ff::PrimeField;
     use operation::{receive_relation, rlc_chain_cs, to_assembly};
     use spartan::Link;
     use verifier::{

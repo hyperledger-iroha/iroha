@@ -1,6 +1,9 @@
 //! Explicit bounded hardware execution of the canonical six-lane digest frame.
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+#[cfg(any(test, target_os = "macos", not(fastpq_cuda_unavailable)))]
+use std::sync::OnceLock;
 
+#[cfg(any(test, target_os = "macos", not(fastpq_cuda_unavailable)))]
 use fastpq_isi::poseidon_digest384::{
     GOLDILOCKS_DIGEST384_ROUNDS_V1, goldilocks_digest384_lane_initial_state_v1,
     goldilocks_digest384_lane_round_constants_v1,
@@ -272,8 +275,10 @@ impl StagedDigest384V1 {
     }
 }
 
+#[cfg(any(test, target_os = "macos", not(fastpq_cuda_unavailable)))]
 pub const DIGEST384_GPU_PARAMETER_WORDS_V1: usize = 6 * 3 + 6 * 65 * 3 + 9;
 
+#[cfg(any(test, target_os = "macos", not(fastpq_cuda_unavailable)))]
 pub fn digest384_gpu_parameters_v1() -> &'static [u64; DIGEST384_GPU_PARAMETER_WORDS_V1] {
     static PARAMETERS: OnceLock<[u64; DIGEST384_GPU_PARAMETER_WORDS_V1]> = OnceLock::new();
     PARAMETERS.get_or_init(|| {

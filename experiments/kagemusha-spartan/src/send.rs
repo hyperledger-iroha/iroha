@@ -58,20 +58,8 @@ pub type CompleteSend = SendOperation<AuthenticatedReceipt>;
 pub type PreparedSend = SendOperation<receipt::PreparedBody>;
 
 impl<R> SendOperation<R> {
-    pub fn before(&self) -> &StateCells {
-        &self.before
-    }
-    pub fn after(&self) -> &StateCells {
-        &self.after
-    }
-    pub fn request(&self) -> &RequestCells {
-        &self.request
-    }
     pub fn statement(&self) -> &StatementCells {
         &self.statement
-    }
-    pub fn credential(&self) -> &CurrentCredential {
-        &self.credential
     }
     pub fn receipt(&self) -> &R {
         &self.receipt
@@ -84,9 +72,6 @@ impl<R> SendOperation<R> {
     }
     pub fn context(&self) -> [Source; context::FIELDS] {
         self.context
-    }
-    pub fn table(&self) -> [Source; 4] {
-        self.table
     }
     fn with_receipt<T>(self, receipt: T) -> SendOperation<T> {
         SendOperation {
@@ -103,6 +88,7 @@ impl<R> SendOperation<R> {
     }
 }
 impl PreparedSend {
+    #[cfg(test)]
     pub fn body(&self) -> &receipt::PreparedBody {
         &self.receipt
     }

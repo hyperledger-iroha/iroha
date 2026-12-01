@@ -79,6 +79,7 @@ impl<C: PastaCurve> Proof<C> {
     }
 
     /// Canonical decoding of exactly `shape.proof_bytes()` bytes.
+    #[cfg(test)]
     pub fn from_bytes(shape: &Shape, bytes: &[u8]) -> Option<Self> {
         Self::from_bytes_rows(shape, shape.rows(), 0, bytes)
     }
@@ -1194,6 +1195,7 @@ pub fn commit_public<C: PastaCurve>(gens: &Gens<C>, values: &[F<C>]) -> Aff<C> {
 }
 
 /// One row's unblinded commitment, as the key's and the wallet rows' are.
+#[cfg(test)]
 pub fn row_commitment<C: PastaCurve>(shape: &Shape, gens: &Gens<C>, row: &[F<C>]) -> Aff<C> {
     let active = shape.active_cols();
     iroha_pasta::msm::msm_public::<C>(&row[..active], &gens.g[..active], MemoryBudget::DEFAULT)
@@ -1204,6 +1206,7 @@ pub fn row_commitment<C: PastaCurve>(shape: &Shape, gens: &Gens<C>, row: &[F<C>]
 /// Verification with precomputed fixed-row commitments, including the
 /// wallet prefix. The wallet prefix must agree with this instance's io;
 /// cached commitments from another wallet are rejected.
+#[cfg(test)]
 pub fn verify_circuit_with<C: PastaCurve>(
     shape: &Shape,
     gens: &Gens<C>,
@@ -1456,6 +1459,7 @@ pub struct LinkedPhase1<'a, C: PastaCurve> {
 /// stream is advanced by as before. The returned value proves once, over the
 /// same arguments and the stream as it stood on entry, without committing the
 /// first-phase rows again.
+#[cfg(test)]
 pub fn prepare_linked_phase1_retained<'a, C: PastaCurve>(
     shape: &Shape,
     gens: &'a Gens<C>,
@@ -1519,6 +1523,7 @@ impl<C: PastaCurve> LinkedPhase1<'_, C> {
     /// for byte [`prove_linked_built`]'s over the prepared arguments, the
     /// replayed stream and `Link::First { rho, r }`, with the first-phase
     /// rows committed once. Returns the proof, the squeezed d and R.
+    #[cfg(test)]
     pub fn prove_first(self, rho: [u8; 32], r: [u8; 32]) -> (Proof<C>, [u8; 32], [u8; 32]) {
         let fixed = fixed_for(&self.shape, self.gens, self.circuit, &self.inst.io);
         self.prove_first_with_fixed(rho, r, &fixed)
@@ -2201,6 +2206,7 @@ pub fn verify_with_claims<C: PastaCurve>(
 /// build never wrote, which the prover never reads. The proof is the same as
 /// [`prove_linked_circuit`]'s of that witness.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn prove_linked_built<C: PastaCurve>(
     shape: &Shape,
     gens: &Gens<C>,

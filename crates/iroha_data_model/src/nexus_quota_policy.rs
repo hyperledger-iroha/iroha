@@ -1,7 +1,7 @@
 //! Committed uploaded-model and DA ingest quotas of a chain.
 //!
-//! [`NexusQuotaPolicyV1`] is the typed payload of the custom parameter
-//! [`NexusQuotaPolicyV1::PARAMETER_ID_STR`]. It carries the size and chunk
+//! [`NexusQuotaPolicyV1`](crate::nexus_quota_policy::NexusQuotaPolicyV1) is the typed payload of the custom parameter
+//! [`NexusQuotaPolicyV1::PARAMETER_ID_STR`](crate::nexus_quota_policy::NexusQuotaPolicyV1::PARAMETER_ID_STR). It carries the size and chunk
 //! ceilings `RegisterSoracloudUploadedModelBundle` applies to one uploaded-model
 //! bundle and the count and byte ceilings the DA ingest quota applies to one
 //! account in one quota window.
@@ -9,7 +9,7 @@
 //! Recognizing the parameter is behaviour a release adds after the frozen
 //! baseline of the live-upgrade foundation, so a root recognizes it only after
 //! a governed change set activates the Parameter definition the release
-//! publishes for it; activation writes [`NexusQuotaPolicyV1::protocol_default`].
+//! publishes for it; activation writes [`NexusQuotaPolicyV1::protocol_default`](crate::nexus_quota_policy::NexusQuotaPolicyV1::protocol_default).
 //! From then on an authorized `SetParameter` changes it, with effect from the
 //! block after the one that commits it. A root that does not recognize it
 //! stores the identifier like any other custom parameter and applies the

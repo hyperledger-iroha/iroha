@@ -7,7 +7,7 @@
 //! The helpers detect the available SIMD features (SSE, AVX2, AVX-512 or NEON)
 //! at runtime and operate on a lane count derived from that width. When no SIMD
 //! support is available a scalar fallback produces byte-identical results.
-#[cfg(any(test, all(target_os = "macos", feature = "metal")))]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 use crate::sha256_ref::sha256_compress_scalar_ref;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal_buffers;
@@ -1617,10 +1617,6 @@ pub(crate) fn metal_sha256_leaves(
     any(target_os = "macos", test)
 ))]
 pub(crate) fn metal_sha256_pairs_reduce(_digests: &[[u8; 32]]) -> Option<[u8; 32]> {
-    None
-}
-#[cfg(all(test, not(all(target_os = "macos", feature = "metal"))))]
-pub(crate) fn metal_merkle_root(_digests: &[[u8; 32]]) -> Option<[u8; 32]> {
     None
 }
 #[cfg(all(target_os = "macos", feature = "metal"))]

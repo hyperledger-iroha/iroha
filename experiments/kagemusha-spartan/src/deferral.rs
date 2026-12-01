@@ -135,6 +135,7 @@ pub fn kind_corner(installed: usize, kind: usize) -> Result<[u64; 3], SelectorEr
 /// The installed kind that public selector words `[c0, c1, c2]` name (the
 /// native counterpart of an any-kind slot). A word of a coordinate the
 /// polynomial lacks must be zero, like an unused ordinary input.
+#[cfg(test)]
 pub fn corner_kind<F: PrimeField>(installed: usize, words: [F; 3]) -> Result<usize, SelectorError> {
     if !(2..=MAX_KINDS).contains(&installed) {
         return Err(SelectorError::Profile);
@@ -181,6 +182,7 @@ pub struct Claim<F> {
 }
 
 impl<F: PrimeField> MatPoly<F> {
+    #[cfg(test)]
     pub fn new<const K: usize>(kinds: [Kind<F>; K]) -> Self {
         Self::with_min(kinds, 0, 0)
     }
@@ -225,6 +227,7 @@ impl<F: PrimeField> MatPoly<F> {
     }
     /// The selector coordinates, c0 first: the ones an any-kind slot reads
     /// from its verified proof's public kind words.
+    #[cfg(test)]
     pub fn selector_coords(&self) -> Vec<usize> {
         std::iter::once(0)
             .chain(self.c1_at())
@@ -375,6 +378,7 @@ impl<F: PrimeField> MatPoly<F> {
         abc
     }
     /// `eval` at many points: each kind's matrices over all of them at once.
+    #[cfg(test)]
     pub fn eval_many(&self, points: &[Vec<F>]) -> Vec<F> {
         let mut total = vec![F::ZERO; points.len()];
         for k in 0..self.kinds.len() {
@@ -500,6 +504,7 @@ fn signed<F: PrimeField>(c: i64) -> F {
 
 /// The cubic through the four claims' points at `t` (the fold curve without
 /// its mask).
+#[cfg(test)]
 pub fn curve<F: PrimeField>(claims: &[Claim<F>; 4], t: F) -> Vec<F> {
     curve_with(&lagrange4::<F>(), claims, t)
 }
@@ -894,6 +899,7 @@ pub fn fold_arrays<F: Scalar>(
 
 /// Ties claim `node`'s constant coordinates (`Some`) to their values: one row
 /// over the coordinates array, `fixed_j (P_node - value_j) = 0`.
+#[cfg(test)]
 pub fn fix_coords<F: Scalar>(
     w: &mut Wiring<F>,
     fold: &FoldArrays,
@@ -1091,7 +1097,6 @@ mod tests {
     use crate::r1cs::{Circuit, Instance, Shape, Witness};
     use crate::uniform::UniformCircuit;
     use ff::Field;
-    use ff::PrimeField as _;
     use iroha_pasta::{Eq as Vesta, Fp};
 
     fn toy_poly() -> MatPoly<Fp> {

@@ -85,6 +85,7 @@ pub struct SearchCells {
     pub local: usize,
     pub root: usize,
     pub key: usize,
+    #[cfg(test)]
     pub value: usize,
     pub present: usize,
 }
@@ -373,6 +374,7 @@ pub fn append_search<const D: usize>(
         local,
         root,
         key,
+        #[cfg(test)]
         value: low[1],
         present,
     }

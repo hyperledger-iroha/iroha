@@ -24,6 +24,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use ff::{Field, PrimeField, WithSmallOrderMulGroup};
+#[cfg(test)]
 use group::{Curve, Group};
 use iroha_pasta::poseidon::{FULL_ROUNDS, PARTIAL_ROUNDS, PoseidonField, RATE, WIDTH};
 use iroha_pasta::{PastaAffine, PastaCurve};
@@ -712,7 +713,6 @@ pub struct Trace<C: PastaCurve> {
     pub zeta: F<C>,
     pub folded: Vec<C>,
     pub us: Vec<F<C>>,
-    pub c: F<C>,
     pub b_final: F<C>,
     pub coefficient: F<C>,
     pub r_col: Vec<F<C>>,
@@ -1104,7 +1104,6 @@ fn trace_with<C: PastaCurve>(
         zeta,
         folded: trail,
         us,
-        c,
         b_final,
         coefficient: opening.coefficient,
         r_col: opening.r_col,
@@ -1122,7 +1121,6 @@ pub struct SideCount {
     pub counts: BTreeMap<&'static str, usize>,
     pub total: usize,
     pub bits: usize,
-    pub vars: usize,
     pub permutations: usize,
     pub squeezes: usize,
     pub lookup_squeezes: usize,
@@ -1155,7 +1153,6 @@ fn finish<S: PrimeField<Repr = [u8; 32]> + Send + 'static>(cs: &mut Cs<S>) -> Si
         counts: cs.counts.clone(),
         total: cs.total(),
         bits: cs.bits,
-        vars: cs.vars,
         free_cells,
         ..Default::default()
     }
@@ -2294,6 +2291,7 @@ pub fn rlc_chain_native(rho: &[u8; 32], mu: Fq, values: &[u128]) -> (SideCount, 
 }
 
 /// A short (delta, eps) with delta rho + eps = 0 (mod q): 2D Gauss reduction.
+#[cfg(test)]
 pub fn short_relation(rho: &[u8; 32]) -> (num_bigint::BigInt, num_bigint::BigInt) {
     use num_bigint::{BigInt, BigUint};
     use num_integer::Integer;

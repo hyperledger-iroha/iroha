@@ -295,8 +295,17 @@ fn build_state_for_typed_core_query_pages() -> (State, AccountId, [u64; 5]) {
             .expect("typed query benchmark NFT id");
         nfts.push(Nft::new(nft_id, Metadata::default()).build(&authority));
     }
+    let mut world = World::with_assets(domains, accounts, asset_definitions, assets, nfts);
+    // The five full pages exercise the ledger-wide reader, including accounts
+    // independent of the fixture authority.
+    world.account_permissions_mut_for_testing().insert(
+        authority.clone(),
+        [iroha_executor_data_model::permission::query::CanReadAllLedgerData.into()]
+            .into_iter()
+            .collect(),
+    );
     let state = State::new(
-        World::with_assets(domains, accounts, asset_definitions, assets, nfts),
+        world,
         kura,
         query_handle.clone(),
         #[cfg(feature = "telemetry")]

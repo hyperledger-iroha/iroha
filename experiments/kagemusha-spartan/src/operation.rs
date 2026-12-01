@@ -180,9 +180,6 @@ impl OpCs {
             rec.lookup_scope.push(crate::blocks::current());
         }
     }
-    pub fn vals(&self) -> &[Fp] {
-        &self.vals
-    }
     fn alloc(&mut self, v: Fp, bits: u16) -> V {
         self.vals.push(v);
         self.widths.push(bits);
@@ -261,9 +258,6 @@ impl OpCs {
     }
     fn fixed_lookup(&mut self) {
         self.fixed_lookups += 1;
-    }
-    pub fn range_lookups(&self) -> usize {
-        self.full_chunks + 2 * self.partial_chunks
     }
 }
 
@@ -2248,9 +2242,6 @@ impl Cost {
             + self.wallet_lookups
             + self.copy_lookups
     }
-    pub fn witness(&self) -> usize {
-        self.widths.values().sum()
-    }
     /// Rows before the lookup argument.
     pub fn rows(&self) -> usize {
         self.product_rows + self.linear_rows + self.counted_rows
@@ -2312,7 +2303,6 @@ pub struct Components {
     pub signed_fixed: Cost,
     pub sha_only: Cost,
     pub ecdsa_only: Cost,
-    pub mul_check: Cost,
 }
 
 impl Cost {
@@ -2354,28 +2344,18 @@ pub fn components(chunk: usize) -> Components {
         };
     });
     let ecdsa_only = signed_var.minus_rows(&sha_only);
-    let mul_check = measure(&|cs| {
-        let p = p256::p();
-        let a = nn_alloc(cs, &p256::scalar_below("a", &p), 256);
-        let b = nn_alloc(cs, &p256::scalar_below("b", &p), 256);
-        let prod = BigInt::from(p256::modp(&(a.value() * b.value()), &p));
-        let r = nn_alloc(cs, &prod.to_biguint().unwrap(), 256);
-        mul_check(cs, &[(1, &a, &b)], &nn_lin(&[(-1, &r)]), Some(&p));
-    });
     Components {
         chunk,
         signed_var,
         signed_fixed,
         sha_only,
         ecdsa_only,
-        mul_check,
     }
 }
 
 /// Lever 1 components: own-key and root signatures over comb tables of `m`
 /// bases (per-wallet tables for the own key, constants for G and the root).
 pub struct CombComponents {
-    pub m: usize,
     pub signed_own: Cost,
     pub signed_root: Cost,
     pub ecdsa_own_only: Cost,
@@ -2391,7 +2371,6 @@ pub fn comb_components(comp: &Components, m: usize) -> CombComponents {
     let signed_root = measure(SigKey::FixedComb(m), "root");
     let ecdsa_own_only = signed_own.minus_rows(&comp.sha_only);
     CombComponents {
-        m,
         signed_own,
         signed_root,
         ecdsa_own_only,

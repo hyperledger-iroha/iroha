@@ -121,6 +121,7 @@ pub struct RequestCells {
     pub local: usize,
     pub words: [usize; 24],
     /// Unsigned [r_lo, r_hi, s_lo, s_hi], each exactly 128 bits.
+    #[cfg(test)]
     pub signature: [usize; 4],
     pub message: usize,
     pub digest: usize,
@@ -360,6 +361,7 @@ pub fn append_completed(
     RequestCells {
         local,
         words,
+        #[cfg(test)]
         signature,
         message: message_state[1],
         digest: digest_state[1],

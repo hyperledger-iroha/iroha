@@ -21,7 +21,7 @@ use norito::{
 };
 #[cfg(any(test, feature = "transparent_api"))]
 use std::collections::{BTreeMap, BTreeSet};
-use std::{convert::TryInto, fmt, format, string::String, time::Duration, vec::Vec};
+use std::{convert::TryInto, fmt, string::String, time::Duration, vec::Vec};
 pub mod proofs;
 /// Finality-verified historical retail activation; not a current-state proof.
 pub mod retail_activation_proof;

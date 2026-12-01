@@ -1426,3 +1426,63 @@ def test_default_base_prefers_the_configured_branch_then_falls_back(tmp_path: Pa
     assert rust_ci.default_base(tmp_path) == "origin/main"
     git("update-ref", "refs/remotes/origin/next", "HEAD")
     assert rust_ci.default_base(tmp_path) == "origin/next"
+
+
+def test_execution_swap_jobs_preserve_packages_and_supported_features() -> None:
+    """Execution keeps one binary-free owner per package and the complete feature plan."""
+    packages = rust_ci.load_lane_manifest().lanes["execution"]
+    result = rust_ci.Classification(
+        changed_paths=(), changed_packages=packages, impacted_packages=packages,
+        lane_packages={"execution": packages}, full=True, reasons=(),
+    )
+    document = result.as_dict()
+    rows = document["swap_matrix"]["include"]
+    assert {row["lane"] for row in rows} == {
+        "execution", "execution-model", "execution-vm", "execution-kagemusha",
+    }
+    assert document["standard_matrix"] == document["binary_matrix"] == {"include": []}
+    assert document["has_swap_rust"] and not document["has_standard_rust"]
+    assert document["binary_free_matrix"] == document["matrix"]
+    assert document["matrix"]["include"][0]["packages"].split(",") == list(packages)
+    assert [row["lane"] for row in rows if row["compile_unit_budget"]] == ["execution-model"]
+
+    inventory = rust_ci.workspace_check_features()
+    original = rust_ci.commands_for_checks(packages, rust_ci.CHECK_NAMES, features_by_package=inventory)
+    commands = []
+    for row in rows:
+        members = row["packages"].split(",")
+        assert row["package_count"] == len(members)
+        commands.append(rust_ci.commands_for_checks(members, rust_ci.CHECK_NAMES, features_by_package=inventory))
+    for initial, *pieces in zip(original, *commands, strict=True):
+        def arguments(cmd, flag):
+            return [value for key, value in zip(cmd, cmd[1:]) if key == flag]
+        for piece in pieces:
+            assert piece[:3] == initial[:3]
+        assert sorted(p for cmd in pieces for p in arguments(cmd, "-p")) == sorted(packages)
+        assert sorted(f for cmd in pieces for group in arguments(cmd, "--features") for f in group.split(",")) == sorted(
+            f for group in arguments(initial, "--features") for f in group.split(",")
+        )
+
+
+@pytest.mark.parametrize("binary_packages", [(), ("iroha_core",), ("ivm",), ("ivm", "iroha_core")])
+def test_swap_routing_preserves_network_ownership_and_focused_guard(binary_packages) -> None:
+    """Split on binary need first, then select exact Core and execution package names."""
+    lanes = {"execution": ("ivm", "new_execution_package"), "node": ("iroha_core", "iroha_core_other")}
+    packages = tuple(package for members in lanes.values() for package in members)
+    result = rust_ci.Classification(
+        changed_paths=(), changed_packages=packages, impacted_packages=packages,
+        lane_packages=lanes, full=False, reasons=(),
+        package_binaries={package: ("iroha3d",) for package in binary_packages},
+    ).as_dict()
+    swap = result["swap_matrix"]["include"]
+    standard = result["standard_matrix"]["include"]
+    network = result["binary_matrix"]["include"]
+    def members(rows):
+        return [p for row in rows for p in row["packages"].split(",")]
+    assert sorted(members(swap) + members(standard) + members(network)) == sorted(packages)
+    assert sorted(members(network)) == sorted(binary_packages)
+    assert ("iroha_core" in members(swap)) == ("iroha_core" not in binary_packages)
+    assert ("iroha_core_other" in members(standard)) == ("iroha_core" in binary_packages)
+    assert next(row for row in swap if "new_execution_package" in row["packages"])["lane"] == "execution"
+    budgets = [row for row in swap if row["compile_unit_budget"]]
+    assert len(budgets) == 1 and budgets[0]["lane"].startswith("execution")

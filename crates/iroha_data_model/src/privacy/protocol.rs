@@ -3555,7 +3555,7 @@ pub enum PrivacyCompiledProfileCatalogRowValidationErrorV1 {
 }
 /// Canonical local compiled-profile catalog for the closed first-release registry.
 ///
-/// `protocols` contains exactly [`PrivacyProtocolIdV1::EXACT12_PROTOCOLS`] in Norito
+/// `protocols` contains exactly [`crate::privacy::PrivacyRuntimeProtocolIdV1::EXACT12_PROTOCOLS`] in Norito
 /// discriminant order. This catalog is local build metadata, not committed
 /// governance state and not evidence that a protocol is live on any network.
 #[derive(
@@ -3777,7 +3777,7 @@ pub enum PrivacyCapabilityRowValidationErrorV1 {
 }
 /// Authoritative committed privacy capability snapshot.
 ///
-/// `protocols` must contain exactly [`PrivacyProtocolIdV1::EXACT12_PROTOCOLS`] in Norito
+/// `protocols` must contain exactly [`crate::privacy::PrivacyRuntimeProtocolIdV1::EXACT12_PROTOCOLS`] in Norito
 /// discriminant order. The ordering rule makes missing, duplicate, and
 /// reordered rows fail closed without accepting aliases.
 #[derive(
@@ -3886,7 +3886,7 @@ pub enum PrivacyCompiledProfileCatalogArchiveValidationStatusV1 {
     /// The archive exceeds the fixed byte ceiling.
     ArchiveTooLarge = 3,
     /// Norito rejected an enclosing allowance or a field, allocation, or nesting budget.
-    /// Exceeding the fixed twelve-row catalog is instead [`Self::InvalidManifest`].
+    /// Exceeding the fixed twelve-row catalog is instead [`Self::InvalidCatalog`].
     DecodeResourceLimit = 4,
     /// The archive schema is not exactly [`PrivacyCompiledProfileCatalogV1`].
     SchemaMismatch = 5,
@@ -3912,7 +3912,7 @@ impl PrivacyCompiledProfileCatalogArchiveValidationStatusV1 {
 /// Validate one untrusted canonical typed local compiled-profile catalog.
 ///
 /// This validator enforces fixed byte, sequence, cumulative-element, allocation, field, and nesting
-/// ceilings before validating the exact twelve rows in [`PrivacyProtocolIdV1::EXACT12_PROTOCOLS`] order. It
+/// ceilings before validating the exact twelve rows in [`crate::privacy::PrivacyRuntimeProtocolIdV1::EXACT12_PROTOCOLS`] order. It
 /// establishes only that the bytes are a well-formed catalog; callers comparing against the current
 /// binary must additionally require exact equality with that binary's catalog.
 #[must_use]
@@ -4018,7 +4018,7 @@ impl PrivacyCapabilityArchiveValidationStatusV1 {
 /// cumulative-element, allocation, and nesting budgets. The canonical decoder enforces the exact
 /// [`PrivacyExact12CapabilityManifestV1`] schema and byte-for-byte canonical re-encoding. Finally
 /// [`PrivacyExact12CapabilityManifestV1::validate`] enforces the exact twelve rows in
-/// [`PrivacyProtocolIdV1::EXACT12_PROTOCOLS`] order and all operation, profile, readiness, policy,
+/// [`crate::privacy::PrivacyRuntimeProtocolIdV1::EXACT12_PROTOCOLS`] order and all operation, profile, readiness, policy,
 /// network and self-digest bindings. Every other schema is rejected. Local compiled-profile
 /// equality and selected-protocol admission are checked separately by the caller.
 #[must_use]

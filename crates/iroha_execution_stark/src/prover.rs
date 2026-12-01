@@ -39,13 +39,48 @@ struct Phases {
     enabled: bool,
     start: std::time::Instant,
     last: std::time::Instant,
-    last_cpu: f64,
+    last_cpu: Option<f64>,
 }
 
+#[cfg(unix)]
 #[allow(clippy::cast_precision_loss)] // diagnostics only; seconds and nanoseconds are small
-fn process_cpu_seconds() -> f64 {
+fn process_cpu_seconds() -> Option<f64> {
     let t = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
-    (t.tv_nsec as f64).mul_add(1e-9, t.tv_sec as f64)
+    Some((t.tv_nsec as f64).mul_add(1e-9, t.tv_sec as f64))
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "read the current process CPU counters from Win32"
+)]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "CPU seconds are rounded for display"
+)]
+fn process_cpu_seconds() -> Option<f64> {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+
+    let (mut created, mut exited, mut kernel, mut user) = Default::default();
+    // SAFETY: GetCurrentProcess returns a borrowed pseudo-handle. Each output
+    // points to distinct, initialized FILETIME storage for the entire call.
+    if unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &raw mut created,
+            &raw mut exited,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Some((ticks(kernel) as f64 + ticks(user) as f64) * 1e-7)
 }
 
 impl Phases {
@@ -55,7 +90,7 @@ impl Phases {
             enabled,
             start: now,
             last: now,
-            last_cpu: if enabled { process_cpu_seconds() } else { 0.0 },
+            last_cpu: if enabled { process_cpu_seconds() } else { None },
         }
     }
 
@@ -63,10 +98,13 @@ impl Phases {
         if self.enabled {
             let now = std::time::Instant::now();
             let cpu = process_cpu_seconds();
+            let elapsed_cpu = cpu.zip(self.last_cpu).map_or_else(
+                || "unavailable".to_owned(),
+                |(end, start)| format!("{:>7.3} s", end - start),
+            );
             eprintln!(
-                "  {phase:<28} wall {:>7.3} s  cpu {:>7.3} s   (total wall {:>7.3} s)",
+                "  {phase:<28} wall {:>7.3} s  cpu {elapsed_cpu}   (total wall {:>7.3} s)",
                 (now - self.last).as_secs_f64(),
-                cpu - self.last_cpu,
                 (now - self.start).as_secs_f64()
             );
             self.last = now;
@@ -931,6 +969,30 @@ pub(crate) fn check_main_trace(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn process_cpu_clock_advances_with_work() {
+    use std::time::{Duration, Instant};
+
+    assert!(Phases::new(false).last_cpu.is_none());
+    let start = Phases::new(true).last_cpu.expect("process CPU clock");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        for i in 0..50_000_u64 {
+            std::hint::black_box(i.wrapping_mul(31));
+        }
+        let current = process_cpu_seconds().expect("process CPU clock");
+        assert!(current >= start);
+        if current > start {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "process CPU clock did not advance"
+        );
+    }
 }
 
 #[cfg(test)]

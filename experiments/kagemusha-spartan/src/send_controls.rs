@@ -91,6 +91,7 @@ pub struct ControlCells {
     pub gross: usize,
     pub new_floor: usize,
     pub new_usage_root: usize,
+    #[cfg(test)]
     pub taken: [usize; 4],
 }
 
@@ -539,6 +540,7 @@ pub fn append_send_controls(
         gross: outputs.2,
         new_floor: outputs.0,
         new_usage_root: outputs.3,
+        #[cfg(test)]
         taken,
     }
 }

@@ -7,6 +7,9 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
+import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -555,6 +558,49 @@ class KotodamaPerfGateTests(unittest.TestCase):
                 (query_source,), (mutated,)
             )
 
+    def test_dirty_reset_keeps_template_destruction_outside_the_timed_body(self) -> None:
+        name = "kotodama_runtime_phase_dirty_reset"
+        text = PERF.IVM_BENCHMARK_SOURCE.read_text(encoding="utf-8")
+        invocation = PERF._criterion_invocation(text, f'c.bench_function("{name}",', "test", name)
+        body = PERF._criterion_timed_closure(invocation, "test", name)
+        canonical = PERF._canonicalize_comparable_timed_body(name, body, "candidate")
+        self.assertEqual(hashlib.sha256(canonical.encode()).hexdigest(), PERF.BASELINE_TIMED_BODY_SHA256[name])
+        self.assertTrue(canonical.startswith("|mut dirty|"))
+        for mutation in (
+            body.replace("; template }", "; }"),
+            body.replace("&template", "&other_template"),
+            body.replace("dirty.register(10)", "dirty.register(9)"),
+        ):
+            self.assertNotEqual(mutation, body)
+            self.assertNotEqual(PERF._canonicalize_comparable_timed_body(name, mutation, "candidate"), canonical)
+
+    def test_raw_query_mapping_preserves_the_original_request_and_entity(self) -> None:
+        source = PERF.BENCHMARK_SOURCES[2]
+        text = source.read_text(encoding="utf-8")
+        checked = (
+            'QueryRequest::Start(\n                QueryWithParams::new(&boxed, params.clone())\n'
+            '                    .expect("benchmark query type has a canonical mapping"),\n            )'
+        )
+        self.assertEqual(text.count(checked), 1)
+        original = text.replace(checked, "QueryRequest::Start(QueryWithParams::new(&boxed, params.clone()))")
+        original = original.replace("request_for!(AssetDefinition, FindAssetDefinitions)",
+                                    "request_for!(AssetDefinition, FindAssetsDefinitions)")
+        path = self.root / "original_queries.rs"
+        path.write_text(original, encoding="utf-8")
+        PERF.validate_typed_query_raw_entity_contract((path,), (source,))
+        malformed = self.root / "altered_queries.rs"
+        for mutation in (
+            text.replace(checked, checked.replace("params.clone()", "other.clone()")),
+            text.replace("request_for!(AssetDefinition, FindAssetDefinitions)", "request_for!(AssetDefinition, FindAssets)"),
+        ):
+            malformed.write_text(mutation, encoding="utf-8")
+            with self.assertRaisesRegex(PERF.GateError, "raw-entity baseline drift"):
+                PERF.validate_typed_query_raw_entity_contract((path,), (malformed,))
+
+    def test_candidate_lock_pin_matches_the_checkout(self) -> None:
+        self.assertEqual(hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
+                         PERF.CANDIDATE_CARGO_LOCK_SHA256)
+
     def test_core_runtime_explicit_max_heap_preserves_baseline_identity(
         self,
     ) -> None:
@@ -983,6 +1029,159 @@ class KotodamaPerfGateTests(unittest.TestCase):
         ):
             PERF.validate_candidate_provenance(candidate, revision)
 
+    def test_baseline_version_derive_semicolon_warning_is_scoped(self) -> None:
+        self.check_baseline_proc_macro_warning("iroha_version_derive")
+
+    def test_baseline_telemetry_derive_semicolon_warning_is_scoped(self) -> None:
+        self.check_baseline_proc_macro_warning("iroha_telemetry_derive")
+
+    def check_baseline_proc_macro_warning(self, crate_name: str) -> None:
+        wrapper = ROOT / "scripts/kotodama_baseline_rustc.py"
+        compiler_args = runpy.run_path(str(wrapper))["compiler_args"]
+        package = self.root / "crates" / crate_name
+        source = package / "src/lib.rs"
+        source.parent.mkdir(parents=True)
+        source.write_text(
+            'fn _probe(x: bool) -> u32 { match x { true => 1, false => dep::bail!(), } }'
+        )
+        manifest = package / "Cargo.toml"
+        manifest.write_text('[lib]\nproc-macro = true\n')
+        git = ["git", "-C", str(self.root)]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "add", "crates"], check=True)
+        subprocess.run(
+            [*git, "-c", "user.name=Kotodama test", "-c", "user.email=kotodama@example.invalid",
+             "commit", "-qm", "proc-macro fixture"], check=True,
+        )
+        revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        rustc = subprocess.check_output(
+            ["rustup", "which", "--toolchain", "1.99.1", "rustc"], text=True
+        ).strip()
+        dep = self.root / "dep.rs"
+        dep.write_text('#[macro_export] macro_rules! bail { () => { return 42; }; }')
+        dep_lib = self.root / "libdep.rlib"
+        subprocess.run([rustc, "--crate-type", "rlib", str(dep), "-o", str(dep_lib)], check=True)
+        args = [
+            "--crate-name", crate_name, "--crate-type", "proc-macro",
+            "--extern", f"dep={dep_lib}", "-Dfuture-incompatible", "--emit", "metadata",
+            "--out-dir", str(self.root), str(source),
+        ]
+        strict = subprocess.run([rustc, *args], capture_output=True, text=True)
+        self.assertNotEqual(strict.returncode, 0)
+        self.assertIn("error: trailing semicolon", strict.stderr)
+        warning = "-Wsemicolon-in-expressions-from-non-local-macros"
+        with (
+            mock.patch.dict(os.environ, KOTODAMA_BASELINE_ROOT=str(self.root),
+                            CARGO_MANIFEST_DIR=str(package)),
+            mock.patch.object(PERF, "BASELINE_SHA", revision),
+        ):
+            normalized = compiler_args(rustc, args)
+            self.assertEqual(normalized, [*args, warning])
+            result = subprocess.run([rustc, *normalized], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("warning: trailing semicolon", result.stderr)
+            for original, replacement in (
+                (crate_name, "another_crate"),
+                ("proc-macro", "rlib"),
+                (str(source), str(self.root / "candidate/src/lib.rs")),
+            ):
+                changed = [replacement if arg == original else arg for arg in args]
+                self.assertEqual(compiler_args(rustc, changed), changed)
+            with mock.patch.dict(os.environ, CARGO_MANIFEST_DIR=str(self.root / "candidate")):
+                self.assertEqual(compiler_args(rustc, args), args)
+            with mock.patch.object(PERF, "BASELINE_SHA", "f" * 40):
+                with self.assertRaisesRegex(SystemExit, "revision mismatch"):
+                    compiler_args(rustc, args)
+            with mock.patch("subprocess.check_output", return_value="rustc 1.100.0"):
+                with self.assertRaisesRegex(SystemExit, "compiler mismatch"):
+                    compiler_args(rustc, args)
+            for path in (source, manifest):
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                with self.assertRaisesRegex(PERF.GateError, "source drift"):
+                    compiler_args(rustc, args)
+                path.write_bytes(original)
+
+    def test_baseline_import_visibility_warning_requires_original_model_modules(self) -> None:
+        compiler_args = runpy.run_path(str(ROOT / "scripts/kotodama_baseline_rustc.py"))["compiler_args"]
+        package = self.root / "crates/iroha_data_model"
+        source = package / "src/lib.rs"
+        source.parent.mkdir(parents=True)
+        source.write_text("pub mod domain;\npub mod prelude { pub use crate::domain::prelude::*; }\n")
+        module = source.with_name("domain.rs")
+        module.write_text(
+            "pub use self::model::*;\nuse crate::prelude::*;\n"
+            "mod model { pub struct Domain; }\npub mod prelude { pub use super::Domain; }\n"
+        )
+        (package / "Cargo.toml").write_text('[package]\nname = "iroha_data_model"\n')
+        git = ["git", "-C", str(self.root)]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "add", "crates"], check=True)
+        subprocess.run(
+            [*git, "-c", "user.name=Kotodama test", "-c", "user.email=kotodama@example.invalid",
+             "commit", "-qm", "model fixture"], check=True,
+        )
+        revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        rustc = subprocess.check_output(
+            ["rustup", "which", "--toolchain", "1.99.1", "rustc"], text=True
+        ).strip()
+        args = [
+            "--crate-name", "iroha_data_model", "--crate-type", "lib", "--edition", "2024",
+            "-Dfuture-incompatible", "--emit", "metadata", "--out-dir", str(self.root), str(source),
+        ]
+        strict = subprocess.run([rustc, *args], capture_output=True, text=True)
+        self.assertNotEqual(strict.returncode, 0)
+        self.assertIn("error: ambiguous import visibility", strict.stderr)
+        with (
+            mock.patch.dict(os.environ, KOTODAMA_BASELINE_ROOT=str(self.root),
+                            CARGO_MANIFEST_DIR=str(package)),
+            mock.patch.object(PERF, "BASELINE_SHA", revision),
+        ):
+            normalized = compiler_args(rustc, args)
+            self.assertEqual(normalized, [*args, "-Wambiguous-import-visibilities"])
+            result = subprocess.run([rustc, *normalized], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("warning: ambiguous import visibility", result.stderr)
+            test_binary = ["bin" if arg == "lib" else arg for arg in args]
+            self.assertEqual(compiler_args(rustc, test_binary), test_binary)
+            with mock.patch.dict(os.environ, CARGO_MANIFEST_DIR=str(self.root / "candidate")):
+                self.assertEqual(compiler_args(rustc, args), args)
+            module.write_text(module.read_text() + "\n")
+            with self.assertRaisesRegex(PERF.GateError, "source drift"):
+                compiler_args(rustc, args)
+
+    def test_cargo_executes_both_revisions_under_workflow_target_layout(self) -> None:
+        """An older candidate source must never inherit the fresh base executable."""
+        workflow = (ROOT / ".github/workflows/kotodama_perf.yml").read_text()
+        job = workflow.split("  representative-regression:\n", 1)[1]
+        job_env = job.split("    steps:", 1)[0]
+        target = re.compile(r"^ +CARGO_TARGET_DIR: \$\{\{ github\.workspace \}\}/([^\s]+)$", re.M)
+        default_target = target.search(job_env)
+        self.assertIsNotNone(default_target)
+        for revision in ("candidate", "baseline"):
+            source = self.root / revision / "src/main.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text(f'fn main() {{ println!("{revision}"); }}\n')
+            (source.parent.parent / "Cargo.toml").write_text(
+                '[package]\nname = "paired_fixture"\nversion = "0.1.0"\nedition = "2021"\n'
+            )
+            # Both checkouts precede compilation. Identical crate metadata
+            # and older inputs let Cargo incorrectly hit a shared build unit.
+            os.utime(source, (1_700_000_000, 1_700_000_000))
+
+        for revision, step_name in (("baseline", "Measure base revision"),
+                                     ("candidate", "Measure candidate revision")):
+            step = job.split(f"      - name: {step_name}\n", 1)[1].split("      - name:", 1)[0]
+            target_dir = self.root / (target.search(step) or default_target).group(1)
+            result = subprocess.run(
+                ["cargo", "run", "--quiet", "--offline", "--target-dir", str(target_dir)],
+                cwd=self.root / revision,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.stdout.strip(), revision)
+
     def test_release_workflow_runs_the_complete_artifact_gate(self) -> None:
         workflow = (
             ROOT / ".github" / "workflows" / "kotodama_perf.yml"
@@ -990,6 +1189,15 @@ class KotodamaPerfGateTests(unittest.TestCase):
         representative_job = workflow.split(
             "  representative-regression:\n", 1
         )[1]
+        self.assertIn("      CRITERION_HOME: ${{ github.workspace }}/target-kotodama-perf/criterion", representative_job)
+        self.assertIn("      CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-perf\n", representative_job)
+        self.assertIn("            baseline -> ../target-kotodama-baseline", representative_job)
+        self.assertIn('          cache-workspace-crates: "false"', representative_job)
+        self.assertIn("    runs-on: ubuntu-24.04", representative_job)
+        self.assertNotIn("self-hosted", representative_job)
+        self.assertIn("candidate/ci/provision_hosted_build_swap.py", representative_job)
+        self.assertIn('install -m 700 -- "$original" "$tool_dir/$tool"', representative_job)
+        self.assertIn('cmp -- "$original" "$tool_dir/$tool"', representative_job)
         self.assertIn('      CARGO_BUILD_JOBS: "1"', representative_job)
         self.assertIn('      RUSTUP_TOOLCHAIN: "1.99.1"', representative_job)
 
@@ -1110,6 +1318,18 @@ class KotodamaPerfGateTests(unittest.TestCase):
         )
 
         candidate_marker = "      - name: Measure candidate revision\n"
+        self.assertIn("          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-baseline", base_step)
+        self.assertEqual(workflow.count("RUSTC_WRAPPER:"), 1)
+        self.assertIn(
+            "RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py",
+            base_step,
+        )
+        self.assertIn("KOTODAMA_BASELINE_ROOT: ${{ github.workspace }}/baseline", base_step)
+        self.assertIn('      - "scripts/kotodama_baseline_rustc.py"', workflow)
+        for (crate, _), warning in runpy.run_path(
+            str(ROOT / "scripts/kotodama_baseline_rustc.py")
+        )["WARNINGS"].items():
+            self.assertIn(f'"{crate}": "{warning}"', workflow)
         self.assertEqual(workflow.count(candidate_marker), 1)
         self.assertLess(
             workflow.index(lock_marker), workflow.index(candidate_marker)
@@ -1196,10 +1416,10 @@ class KotodamaPerfGateTests(unittest.TestCase):
         self.assertIn("scripts/regenerate_kotodama_goldens.py", release_gate)
         self.assertIn("--check", release_gate)
         self.assertIn(
-            "--koto ../target-kotodama-perf/debug/koto", release_gate
+            '--koto "$KOTODAMA_RELEASE_TOOLS/koto"', release_gate
         )
         self.assertIn(
-            "--admission-tool ../target-kotodama-perf/debug/ivm_artifact_admit", release_gate
+            '--admission-tool "$KOTODAMA_RELEASE_TOOLS/ivm_artifact_admit"', release_gate
         )
         self.assertNotIn("--skip-runtime-manifest-check", release_gate)
         self.assertNotIn("--skip-contract-tests", release_gate)
@@ -1223,7 +1443,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         )
         self.assertIn("python3 scripts/check_kotodama_docs.py", build_step)
         self.assertIn(
-            "--koto ../target-kotodama-perf/debug/koto", build_step
+            '--koto "$KOTODAMA_RELEASE_TOOLS/koto"', build_step
         )
         self.assertIn("bash scripts/check_no_legacy_codec.sh", workflow)
         self.assertIn("npm test --prefix javascript/iroha_js", workflow)

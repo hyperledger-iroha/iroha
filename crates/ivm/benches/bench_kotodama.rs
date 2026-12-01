@@ -172,6 +172,8 @@ fn bench_kotodama(c: &mut Criterion) {
     assert_eq!(int_result_i64(&vm), 11);
     vm.reset_from_runtime_template(&template)
         .expect("preflight dirty warm runtime benchmark geometry");
+    // Return the template to Criterion for disposal after timing, matching the
+    // original benchmark where the template outlived the reset and VM drop.
     c.bench_function("kotodama_runtime_phase_dirty_reset", |b| {
         b.iter_batched(
             || {
@@ -196,6 +198,7 @@ fn bench_kotodama(c: &mut Criterion) {
                     .reset_from_runtime_template(&template)
                     .expect("dirty-reset benchmark geometry must match");
                 std::hint::black_box(dirty.register(10));
+                template
             },
             BatchSize::SmallInput,
         )

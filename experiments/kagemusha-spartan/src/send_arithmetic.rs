@@ -40,8 +40,8 @@ pub struct SendArithmetic {
     pub local: usize,
     pub gross: usize,
     pub adjusted_burn: usize,
+    #[cfg(test)]
     pub remaining_spendable: usize,
-    pub send_chain: usize,
 }
 
 fn range128(c: &mut Cells, cell: usize, value: Fp) {
@@ -182,8 +182,8 @@ pub fn append_send_arithmetic(
         local,
         gross,
         adjusted_burn: burn,
+        #[cfg(test)]
         remaining_spendable: remaining,
-        send_chain: outputs[1],
     }
 }
 

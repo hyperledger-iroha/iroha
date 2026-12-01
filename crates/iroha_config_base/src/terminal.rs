@@ -133,6 +133,16 @@ mod tests {
         move |name| map.get(name).cloned()
     }
 
+    fn env_without_ansi_term(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+        // A Windows console defaults to ANSI when TERM is unset. Its Cygwin
+        // console lets these tests isolate the other sources of color support.
+        let mut pairs = pairs.to_vec();
+        if cfg!(windows) {
+            pairs.push(("TERM", "cygwin"));
+        }
+        env_of(&pairs)
+    }
+
     #[test]
     fn forced_colors_win_over_everything() {
         for value in ["true", "", "1", "3", "not-a-number"] {
@@ -190,8 +200,18 @@ mod tests {
             true,
             env_of(&[("TERM_PROGRAM", "Apple_Terminal")])
         ));
-        assert!(supports_color_with(true, env_of(&[("CLICOLOR", "1")])));
-        assert!(!supports_color_with(true, env_of(&[("CLICOLOR", "0")])));
+        assert!(supports_color_with(
+            true,
+            env_without_ansi_term(&[("CLICOLOR", "1")])
+        ));
+        assert!(!supports_color_with(
+            true,
+            env_without_ansi_term(&[("CLICOLOR", "0")])
+        ));
+        assert!(supports_color_with(
+            true,
+            env_of(&[("TERM", "xterm"), ("CLICOLOR", "0")])
+        ));
         assert_eq!(supports_color_with(true, env_of(&[])), cfg!(windows));
     }
 
@@ -218,10 +238,7 @@ mod tests {
 
     #[test]
     fn ci_enables_colors_only_on_terminals() {
-        let var = || env_of(&[("CI", "true"), ("TERM_PROGRAM", "other")]);
-        if cfg!(windows) {
-            return;
-        }
+        let var = || env_without_ansi_term(&[("CI", "true"), ("TERM_PROGRAM", "other")]);
         assert!(supports_color_with(true, var()));
         assert!(!supports_color_with(false, var()));
     }

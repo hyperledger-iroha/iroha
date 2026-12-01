@@ -1757,7 +1757,7 @@ pub fn set_no_follow_flag(options: &mut std::fs::OpenOptions) {
 #[doc(hidden)]
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn platform_no_follow_flag() -> i32 {
-    rustix::fs::OFlags::NOFOLLOW.bits() as i32
+    rustix::fs::OFlags::NOFOLLOW.bits().cast_signed()
 }
 #[cfg(all(
     unix,

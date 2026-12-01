@@ -5,6 +5,7 @@ use super::*;
 impl<F: Scalar> UniformCircuit<F> {
     /// Counts of matrix instructions, field constants and fixed-row fields.
     /// Computing these counts compiles the exact public matrix program.
+    #[cfg(test)]
     pub fn public_program_counts(&self) -> (usize, usize, usize) {
         let plan = self.plan();
         (
@@ -16,6 +17,7 @@ impl<F: Scalar> UniformCircuit<F> {
 
     /// Locate exact public program differences while diagnosing convergence.
     /// These components are public verifier data, never retained witnesses.
+    #[cfg(test)]
     pub fn public_program_differences(&self, other: &Self) -> String {
         let a = self.plan();
         let b = other.plan();
@@ -64,6 +66,7 @@ impl<F: Scalar> UniformCircuit<F> {
     /// Consume a completed compiler/prover and retain only its public verifier.
     /// No wire-size limit applies to temporary in-memory research templates;
     /// installed final programs must still pass the strict artifact codec.
+    #[cfg(test)]
     pub fn into_verifier_program(mut self) -> Self
     where
         F: zeroize::Zeroize,

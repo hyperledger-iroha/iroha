@@ -1,10 +1,11 @@
 //! Total credit-digest membership for folded ArchiveSent evidence.
 //! A malformed route can yield a false verdict for an exact original.
 use super::*;
+use crate::{credential_policy, indexed_map, receive_lineage};
+#[cfg(test)]
 use crate::{
-    credential_policy, indexed_map,
     native::{Error, Result, VerifiedCreditStatus, VerifiedSentDelivery},
-    payment_wire, receive_lineage,
+    payment_wire,
 };
 
 #[derive(Clone)]

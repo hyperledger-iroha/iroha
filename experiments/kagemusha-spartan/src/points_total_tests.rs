@@ -5,7 +5,6 @@ use crate::{
     r1cs::{Circuit, Instance, Witness},
     uniform::UniformCircuit,
 };
-use group::Curve;
 use iroha_pasta::{Ep as Pallas, Eq as Vesta, Fp, Fq};
 fn holds<F: Scalar + PoseidonField>(
     (c, i, w): &(UniformCircuit<F>, Instance<F>, Witness<F>),

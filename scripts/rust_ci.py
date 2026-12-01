@@ -45,6 +45,14 @@ sys.modules[_DOCS_SPEC.name] = KOTODAMA_DOCS
 _DOCS_SPEC.loader.exec_module(KOTODAMA_DOCS)
 DEFAULT_MANIFEST = ROOT / "ci" / "rust_lanes.toml"
 CHECK_NAMES = ("clippy", "build", "test", "doc")
+# Keep execution ownership intact while fitting its four checks into hosted jobs.
+EXECUTION_JOB_GROUPS = {
+    "execution-model": {"iroha_data_model", "iroha_data_model_derive",
+                        "iroha_executor_data_model", "iroha_executor_data_model_derive"},
+    "execution-vm": {"ivm", "ivm_abi", "ivm_artifact_admission", "kotodama_lang",
+                     "kotodama_surface", "kotodama_toolchain"},
+    "execution-kagemusha": {"iroha_kagemusha_proof"},
+}
 
 
 @dataclass(frozen=True)
@@ -122,6 +130,33 @@ class LaneManifest:
         }
 
 
+def _binary_free_jobs(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Route execution and Core to host-provisioned swap after binary routing."""
+    standard, swap = [], []
+    for row in rows:
+        packages = row["packages"].split(",")
+        if row["lane"] != "execution":
+            if "iroha_core" in packages:
+                swap.append({**row, "compile_unit_budget": False})
+            else:
+                standard.append(row)
+            continue
+        groups: dict[str, list[str]] = {}
+        for package in packages:
+            job = next((name for name, members in EXECUTION_JOB_GROUPS.items()
+                        if package in members), "execution")
+            groups.setdefault(job, []).append(package)
+        # Every selection of execution historically measured the data-model graph.
+        # If that owner is absent, one of the selected jobs still enforces the guard.
+        budget_job = "execution-model" if "execution-model" in groups else next(iter(groups))
+        for job, members in groups.items():
+            swap.append({
+                "lane": job, "packages": ",".join(members), "package_count": len(members),
+                "compile_unit_budget": job == budget_job,
+            })
+    return standard, swap
+
+
 @dataclass(frozen=True)
 class Classification:
     """Affected packages, lanes, and the evidence used to select them."""
@@ -169,6 +204,7 @@ class Classification:
                         "packages": ",".join(selected),
                         "package_count": len(selected),
                     })
+        standard, swap = _binary_free_jobs(matrices["binary_free"])
         return {
             "version": 2,
             "has_rust": self.has_rust,
@@ -186,6 +222,10 @@ class Classification:
             "matrix": {"include": include},
             "binary_free_matrix": {"include": matrices["binary_free"]},
             "binary_matrix": {"include": matrices["binary"]},
+            "standard_matrix": {"include": standard},
+            "swap_matrix": {"include": swap},
+            "has_standard_rust": bool(standard),
+            "has_swap_rust": bool(swap),
             "has_binary_free_rust": bool(matrices["binary_free"]),
             "has_binary_rust": bool(matrices["binary"]),
             "has_binaries": bool(self.binaries),
@@ -1048,9 +1088,9 @@ def _write_github_output(path: Path, result: Classification) -> None:
             f"matrix={json.dumps(document['matrix'], separators=(',', ':'))}\n"
             f"package_count={len(result.impacted_packages)}\n"
         )
-        for key in ("has_binary_free_rust", "has_binary_rust", "has_binaries"):
+        for key in ("has_binary_free_rust", "has_standard_rust", "has_swap_rust", "has_binary_rust", "has_binaries"):
             handle.write(f"{key}={str(document[key]).lower()}\n")
-        for key in ("binary_free_matrix", "binary_matrix"):
+        for key in ("binary_free_matrix", "standard_matrix", "swap_matrix", "binary_matrix"):
             handle.write(f"{key}={json.dumps(document[key], separators=(',', ':'))}\n")
         handle.write(f"binaries={','.join(result.binaries)}\n")
         for name, selected in result.consumers.items():

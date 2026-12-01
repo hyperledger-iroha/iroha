@@ -185,7 +185,10 @@ mod tests {
         }
         let mut rng = ChaCha20Rng::seed_from_u64(3945);
         for _ in 0..4096 {
-            let mut component = || ((rng.next_u64() & ((1 << 34) - 1)) as i64) - (1i64 << 33);
+            let mut component = || {
+                i64::try_from(rng.next_u64() & ((1 << 34) - 1)).expect("34-bit component fits i64")
+                    - (1i64 << 33)
+            };
             check(0, component(), component());
         }
     }

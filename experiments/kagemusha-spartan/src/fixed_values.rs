@@ -10,6 +10,7 @@ pub(super) struct LiteralSpan {
 }
 
 pub(super) enum FixedValues<F> {
+    #[cfg(test)]
     Dense(Vec<F>),
     Runs {
         len: usize,
@@ -21,6 +22,7 @@ pub(super) enum FixedValues<F> {
 impl<F: Scalar> FixedValues<F> {
     pub fn len(&self) -> usize {
         match self {
+            #[cfg(test)]
             Self::Dense(values) => values.len(),
             Self::Runs { len, .. } => *len,
         }
@@ -28,6 +30,7 @@ impl<F: Scalar> FixedValues<F> {
 
     pub fn heap_bytes(&self) -> u128 {
         match self {
+            #[cfg(test)]
             Self::Dense(values) => (values.capacity() as u128) * std::mem::size_of::<F>() as u128,
             Self::Runs {
                 spans, literals, ..
@@ -38,6 +41,7 @@ impl<F: Scalar> FixedValues<F> {
         }
     }
 
+    #[cfg(test)]
     pub fn compact(self) -> Self {
         let Self::Dense(values) = self else {
             return self;
@@ -71,6 +75,7 @@ impl<F: Scalar> FixedValues<F> {
     /// Preserve the existing Circuit API's exact expanded, row-major values.
     pub fn expanded(&self) -> Vec<F> {
         match self {
+            #[cfg(test)]
             Self::Dense(values) => values.clone(),
             Self::Runs {
                 len,
@@ -87,6 +92,7 @@ impl<F: Scalar> FixedValues<F> {
         }
     }
 
+    #[cfg(test)]
     pub fn iter(&self) -> FixedIter<'_, F> {
         FixedIter {
             values: self,
@@ -95,11 +101,13 @@ impl<F: Scalar> FixedValues<F> {
         }
     }
 
+    #[cfg(test)]
     pub fn value(&self, at: usize) -> Option<F> {
         if at >= self.len() {
             return None;
         }
         match self {
+            #[cfg(test)]
             Self::Dense(values) => Some(values[at]),
             Self::Runs {
                 spans, literals, ..
@@ -121,6 +129,7 @@ impl<F: Scalar> FixedValues<F> {
     pub fn nonzero_prefix(&self, range: std::ops::Range<usize>) -> Vec<F> {
         assert!(range.start <= range.end && range.end <= self.len());
         match self {
+            #[cfg(test)]
             Self::Dense(values) => {
                 let row = &values[range];
                 let end = row.iter().rposition(|value| *value != F::ZERO);
@@ -154,6 +163,7 @@ impl<F: Scalar> FixedValues<F> {
         mut visit: impl FnMut(usize, Option<&[F]>) -> Result<(), E>,
     ) -> Result<(), E> {
         match self {
+            #[cfg(test)]
             Self::Dense(values) => {
                 let mut at = 0;
                 while at < values.len() {
@@ -215,11 +225,13 @@ impl<F: Scalar> FixedValues<F> {
     }
 }
 
+#[cfg(test)]
 pub(super) struct FixedIter<'a, F> {
     values: &'a FixedValues<F>,
     at: usize,
     span: usize,
 }
+#[cfg(test)]
 impl<F: Scalar> Iterator for FixedIter<'_, F> {
     type Item = F;
     fn next(&mut self) -> Option<F> {
@@ -251,6 +263,7 @@ impl<F: Scalar> Iterator for FixedIter<'_, F> {
         (left, Some(left))
     }
 }
+#[cfg(test)]
 impl<F: Scalar> ExactSizeIterator for FixedIter<'_, F> {}
 
 #[cfg(test)]

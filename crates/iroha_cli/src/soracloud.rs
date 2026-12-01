@@ -8539,7 +8539,7 @@ pub fn stage_taira_inrou_canary_deployment(
         }
         #[cfg(windows)]
         let source_metadata = &source_guards;
-        let source_sizes = source_metadata.iter().map(std::fs::Metadata::len);
+        let source_sizes = source_metadata.iter().map(|source| source.len());
         taira_stage_guest_total_bytes(source_sizes.clone())?;
         let rootfs_source_bytes = logical_member_paths
             .iter()
@@ -9121,8 +9121,11 @@ fn require_taira_validator_config_directory_identity(
 #[cfg(unix)]
 #[expect(
     clippy::useless_conversion,
-    clippy::unnecessary_fallible_conversions,
     reason = "Unix stat integer widths and signedness differ across the supported platforms."
+)]
+#[allow(
+    clippy::unnecessary_fallible_conversions,
+    reason = "Unix stat widening conversions occur on some supported platforms but not Linux x86_64; keep checked conversions on every platform."
 )]
 fn taira_file_identity_from_stat(stat: &rustix::fs::Stat) -> Result<TairaFileIdentity> {
     Ok(TairaFileIdentity {

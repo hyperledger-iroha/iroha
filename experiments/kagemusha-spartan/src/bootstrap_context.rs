@@ -18,6 +18,7 @@ pub const CONTEXT_IO: usize = 16;
 pub const FIELDS: usize = 13;
 pub const SCHEME: usize = 0;
 pub const RELATION: usize = 2;
+#[cfg(test)]
 pub const ASSET: usize = 4;
 pub const WALLET: usize = 6;
 pub const CREDENTIAL: usize = 8;
@@ -159,6 +160,7 @@ pub fn inherit(
 /// and credit root at IO slots 32 through 37. Bootstrap supplies its constrained
 /// initial-state values. Synthetic Send/Receive relations must not use this to
 /// assert unimplemented monetary state transitions or copy dynamic state.
+#[cfg(test)]
 pub fn expose_lineage(
     w: &mut Wiring<Fp>,
     family: usize,

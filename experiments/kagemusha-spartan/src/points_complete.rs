@@ -12,7 +12,8 @@ use crate::{
     uniform::{Array, Lin, constant, link, own, plus, scaled},
 };
 use ff::{Field, PrimeField};
-use group::{Curve, Group};
+#[cfg(test)]
+use group::Group;
 use iroha_pasta::{PastaAffine, PastaCurve};
 pub fn coords<C: PastaCurve>(p: &C) -> (C::Base, C::Base) {
     Option::from(p.to_affine().coordinates()).unwrap_or((C::Base::ZERO, C::Base::ZERO))
@@ -529,7 +530,6 @@ pub fn endoscale<C: PastaCurve>(
     let flag = init.a.values.len() - 1;
     let mut step = B::new("complete endo steps", family, rho, slots, 10);
     let mut prev = vec![vec![F::<C>::ZERO; slots * n]; 3];
-    let mut scalars = vec![];
     let mut results = vec![];
     for p in 0..slots {
         let (point, bits) = inputs
@@ -566,7 +566,6 @@ pub fn endoscale<C: PastaCurve>(
             step.a.values[9][p * n + r] = t;
             if r + 1 == steps && p < inputs.len() {
                 results.push(coords(&group));
-                scalars.push(t);
             }
         }
     }
@@ -627,11 +626,7 @@ pub fn endoscale<C: PastaCurve>(
     for array in &mut arrays {
         zero_absent(array, inputs.len());
     }
-    Ladder {
-        arrays,
-        results,
-        scalars,
-    }
+    Ladder { arrays, results }
 }
 
 /// Same external offsets and scalar ports as ladders::mixed_mul; every step
@@ -670,7 +665,6 @@ pub fn mixed_mul<C: PastaCurve>(
     let mut step = B::new("complete multiplication steps", family, rho, slots, 8);
     let mut previous_values = vec![vec![F::<C>::ZERO; slots * n]; 3];
     let mut raw_results = vec![];
-    let mut scalars = vec![];
     for p in 0..slots {
         let point = bases.get(p).copied().unwrap_or(C::identity());
         let (cx, y) = (base[0][p], base[1][p]);
@@ -696,7 +690,6 @@ pub fn mixed_mul<C: PastaCurve>(
             step.a.values[7][p * n + r] = t;
             if r + 1 == bits && p < inputs.len() {
                 raw_results.push(coords(&group));
-                scalars.push(t);
             }
         }
     }
@@ -845,11 +838,7 @@ pub fn mixed_mul<C: PastaCurve>(
     for array in &mut arrays {
         zero_absent(array, inputs.len());
     }
-    Ladder {
-        arrays,
-        results,
-        scalars,
-    }
+    Ladder { arrays, results }
 }
 
 #[cfg(test)]

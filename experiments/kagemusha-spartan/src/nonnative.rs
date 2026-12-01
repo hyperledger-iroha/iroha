@@ -1019,8 +1019,8 @@ pub struct Comb {
     pub arrays: Vec<Array<Fp>>,
     pub tables: Vec<(usize, u32)>,
     /// `P = u1 G + u2 Q` per signature.
+    #[cfg(test)]
     pub results: Vec<Point>,
-    pub offset: Point,
     pub check_counts: (usize, usize, usize),
     pub shapes: (CheckShape, CheckShape),
 }
@@ -1029,16 +1029,16 @@ pub const OFFSET_SEED: u64 = 0x0bad_cafe;
 
 /// Array offsets from `first`.
 pub const A_VALUE: usize = 0;
-pub const A_SEL: usize = 1;
-pub const A_CHK1: usize = 2;
-pub const A_CHK4: usize = 3;
-pub const A_DIGITS: usize = 4;
-pub const A_ADD: usize = 5;
-pub const A_RANGE: usize = 6;
-pub const A_TABLE: usize = 7;
-pub const A_SELG: usize = 8;
+pub const A_SEL: usize = A_VALUE + 1;
+pub const A_CHK1: usize = A_SEL + 1;
+pub const A_CHK4: usize = A_CHK1 + 1;
+pub const A_DIGITS: usize = A_CHK4 + 1;
+pub const A_ADD: usize = A_DIGITS + 1;
+pub const A_RANGE: usize = A_ADD + 1;
+pub const A_TABLE: usize = A_RANGE + 1;
+pub const A_SELG: usize = A_TABLE + 1;
 /// The family's public-key table; the default comb uses the wallet row.
-pub const A_WTABLE: usize = 9;
+pub const A_WTABLE: usize = A_SELG + 1;
 
 /// The wallet table's cells per row: the row (`256 t + index`), then x's and
 /// y's limbs.
@@ -1174,6 +1174,7 @@ pub fn comb_with_key_table(
     let mut chk4 = vec![vec![Fp::from(0u64); slots << rho_4]; s4.cells];
     let mut digits = vec![vec![Fp::from(0u64); slots << rho_d]; 16 + 3];
     let mut add = vec![vec![Fp::from(0u64); slots << rho_a]; 3];
+    #[cfg(test)]
     let mut results = Vec::new();
     let lim = |x: &BigUint| -> [BigInt; 3] { limbs(x).map(BigInt::from) };
     let all_ones = limbs(&(pow2(256) - 1u32));
@@ -1383,6 +1384,7 @@ pub fn comb_with_key_table(
             add[2][rr] = Fp::from((ix == 3 && flag) as u64);
             assert_eq!(&al[2] + &bl[2] + &k2, cl[2], "top limb without carry");
         }
+        #[cfg(test)]
         results.push(pt);
     }
     // Check instances: (r, spec, step) for the steps' checks, then the extra
@@ -1757,8 +1759,8 @@ pub fn comb_with_key_table(
             (at(A_TABLE), POINT_TABLE),
             (at(A_WTABLE), key_table_id),
         ],
+        #[cfg(test)]
         results,
-        offset,
         check_counts: (one_specs.len(), four_specs.len(), extra_specs.len()),
         shapes: (s1, s4),
     }
@@ -1797,9 +1799,9 @@ pub fn fq_modulus() -> BigUint {
 
 /// Array offsets from `first`.
 pub const B_VALUE: usize = 0;
-pub const B_CHECK: usize = 1;
-pub const B_RANGE: usize = 2;
-pub const B_SHARED: usize = 3;
+pub const B_CHECK: usize = B_VALUE + 1;
+pub const B_RANGE: usize = B_CHECK + 1;
+pub const B_SHARED: usize = B_RANGE + 1;
 
 /// Limb widths of the accumulators and rho (values below 2^255).
 const FQ_LIMBS: [usize; 3] = [L, L, 255 - 2 * L];
@@ -1808,6 +1810,7 @@ pub struct Binding {
     pub arrays: Vec<Array<Fp>>,
     pub tables: Vec<(usize, u32)>,
     /// R = acc_n.
+    #[cfg(test)]
     pub result: BigUint,
     pub shape: CheckShape,
 }
@@ -2000,6 +2003,7 @@ pub fn binding_chain(
     Binding {
         arrays,
         tables: vec![(first + B_RANGE, RANGE_TABLE)],
+        #[cfg(test)]
         result: accs[n].clone(),
         shape,
     }
@@ -2501,16 +2505,16 @@ pub const KEY_POINTS_TABLE: u32 = 6;
 
 /// Array offsets of the key-table derivation from `first`.
 pub const KT_DVAL: usize = 0;
-pub const KT_D1: usize = 1;
-pub const KT_D2: usize = 2;
-pub const KT_POINTS: usize = 3;
-pub const KT_IVAL: usize = 4;
-pub const KT_I1: usize = 5;
-pub const KT_I4: usize = 6;
-pub const KT_GSEL: usize = 7;
-pub const KT_GVAL: usize = 8;
-pub const KT_G1: usize = 9;
-pub const KT_G4: usize = 10;
+pub const KT_D1: usize = KT_DVAL + 1;
+pub const KT_D2: usize = KT_D1 + 1;
+pub const KT_POINTS: usize = KT_D2 + 1;
+pub const KT_IVAL: usize = KT_POINTS + 1;
+pub const KT_I1: usize = KT_IVAL + 1;
+pub const KT_I4: usize = KT_I1 + 1;
+pub const KT_GSEL: usize = KT_I4 + 1;
+pub const KT_GVAL: usize = KT_GSEL + 1;
+pub const KT_G1: usize = KT_GVAL + 1;
+pub const KT_G4: usize = KT_G1 + 1;
 
 /// The doubling chain `P_(s + 1) = 2 P_s` from `P_0 = Q`: the bases
 /// `B_k = 2^(16 k) Q = P_(16 k)` and their doubles `2 B_k = P_(16 k + 1)`
@@ -2522,11 +2526,14 @@ pub struct KeyTables {
     pub arrays: Vec<Array<Fp>>,
     pub tables: Vec<(usize, u32)>,
     /// The derived tables: `operation::comb_tables(Q, 16)`.
+    #[cfg(test)]
     pub entries: Vec<Vec<Point>>,
     /// Per table `j`, the Gray step whose sum is entry `h` (the Gray
     /// values' instance `(slot << 9) | (j << 8) | step[h]`).
+    #[cfg(test)]
     pub step_of: Vec<Vec<usize>>,
     /// Doublings, additions, then the one-, two- and four-product checks.
+    #[cfg(test)]
     pub counts: [usize; 5],
 }
 
@@ -2930,6 +2937,7 @@ pub fn key_tables(first: usize, fam: usize, q: &Point) -> KeyTables {
     let mut gray: Vec<Vec<Add>> = Vec::new();
     let mut gray_row: Vec<Vec<usize>> = Vec::new();
     let mut entries: Vec<Vec<Point>> = Vec::new();
+    #[cfg(test)]
     let mut step_of: Vec<Vec<usize>> = Vec::new();
     for j in 0..2 {
         let mut cur = key_point(8 * j);
@@ -2941,6 +2949,7 @@ pub fn key_tables(first: usize, fam: usize, q: &Point) -> KeyTables {
         }
         let (mut gv, mut rows) = (Vec::new(), Vec::new());
         let mut table: Vec<Option<Point>> = vec![None; 256];
+        #[cfg(test)]
         let mut steps = vec![0usize; 256];
         let (mut h, mut prev_gray) = (255usize, 0usize);
         for t in 0..256usize {
@@ -2957,7 +2966,10 @@ pub fn key_tables(first: usize, fam: usize, q: &Point) -> KeyTables {
             cur = x.out.clone();
             assert!(table[h].is_none(), "each entry once");
             table[h] = Some(cur.clone());
-            steps[h] = t;
+            #[cfg(test)]
+            {
+                steps[h] = t;
+            }
             gv.push(x);
             rows.push(row);
         }
@@ -2965,6 +2977,7 @@ pub fn key_tables(first: usize, fam: usize, q: &Point) -> KeyTables {
         gray.push(gv);
         gray_row.push(rows);
         entries.push(table.into_iter().map(|e| e.expect("every entry")).collect());
+        #[cfg(test)]
         step_of.push(steps);
     }
     assert_eq!(
@@ -3211,7 +3224,7 @@ pub fn key_tables(first: usize, fam: usize, q: &Point) -> KeyTables {
         }
         (KEY_POINTS_TABLE, t)
     };
-    let arrays = vec![
+    let arrays: [_; KT_G4 + 1] = [
         kt_value_array("key-table chain value", fam, &dvals),
         kt_check_array("key-table chain check 1", fam, &s1, &d1, &value_of),
         kt_check_array("key-table chain check 2", fam, &s2, &d2, &value_of),
@@ -3244,7 +3257,9 @@ pub fn key_tables(first: usize, fam: usize, q: &Point) -> KeyTables {
         kt_check_array("key-table walk check 1", fam, &s1, &g1, &value_of),
         kt_check_array("key-table walk check 4", fam, &s4, &g4, &value_of),
     ];
+    #[cfg(test)]
     let count = |v: &[Option<KCheck>]| v.iter().flatten().count();
+    #[cfg(test)]
     let counts = [
         KT_DOUBLINGS,
         2 * (6 + 256),
@@ -3253,10 +3268,13 @@ pub fn key_tables(first: usize, fam: usize, q: &Point) -> KeyTables {
         count(&i4) + count(&g4),
     ];
     KeyTables {
-        arrays,
+        arrays: Vec::from(arrays),
         tables: vec![(at(KT_POINTS), KEY_POINTS_TABLE)],
+        #[cfg(test)]
         entries,
+        #[cfg(test)]
         step_of,
+        #[cfg(test)]
         counts,
     }
 }

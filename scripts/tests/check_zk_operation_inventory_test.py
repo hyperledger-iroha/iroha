@@ -14,6 +14,8 @@ import copy
 import importlib.util
 import io
 import re
+import subprocess
+import tempfile
 from collections import Counter
 import sys
 import unittest
@@ -966,6 +968,30 @@ class GuaranteeSelection(Base):
                           f"{path} includes Rust source bytes 1 times and is not classed")
         gated = text + '\n#[cfg(test)]\nmod source_tests {\n    const SOURCE: &str = include_str!("registry.rs");\n}\n'
         self.assert_clean(run("check_guarantee_selection", self.small, {path: gated}))
+
+    def test_race_profile_sources_keep_their_git_bytes_on_windows_checkouts(self) -> None:
+        owner = C.ROOT / "crates/iroha_core_privacy/src/execution_proofs/proof.rs"
+        body = owner.read_text().split("const RACE_PROFILE_SOURCES_V1:", 1)[1].split("];", 1)[0]
+        paths = [
+            (owner.parent / literal).resolve().relative_to(C.ROOT).as_posix()
+            for literal in re.findall(r'include_bytes!\("([^"]+)"\)', body)
+        ]
+        self.assertIn("crates/iroha_execution_stark/src/prover.rs", paths)
+        with tempfile.TemporaryDirectory() as temp:
+            checked_out = Path(temp)
+            subprocess.run(
+                ["git", "-c", "core.autocrlf=true", "checkout-index",
+                 "--prefix=" + checked_out.as_posix() + "/", "--", *paths],
+                cwd=C.ROOT, check=True,
+            )
+            actual = subprocess.check_output(
+                ["git", "hash-object", "--no-filters", "--", *(checked_out / p for p in paths)],
+                cwd=C.ROOT, text=True,
+            ).splitlines()
+        expected = subprocess.check_output(
+            ["git", "rev-parse", *(":" + path for path in paths)], cwd=C.ROOT, text=True,
+        ).splitlines()
+        self.assertEqual(dict(zip(paths, actual, strict=True)), dict(zip(paths, expected, strict=True)))
 
     def test_removed_or_recounted_inclusion_fails(self) -> None:
         path = "crates/iroha_core_privacy/src/execution_proofs/kernel_export.rs"

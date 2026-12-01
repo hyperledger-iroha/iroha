@@ -354,6 +354,7 @@ enum Row<'a, F> {
 
 impl<'a, F: Field> Rows<'a, F> {
     /// `w` in rows of `cols` (a power of two) entries, every one read.
+    #[cfg(test)]
     pub fn new(w: &'a [F], cols: usize) -> Self {
         let rows = w.len() / cols.max(1);
         Self::with_fill(w, cols, &vec![crate::r1cs::RowFill::Values; rows])
@@ -1370,6 +1371,7 @@ pub unsafe trait Generate<F> {
 /// The first inner round: its values, its challenges, `M(r_x, .)` folded by
 /// them and the round's support (which the caller's fold of `z` reuses).
 pub struct FirstInner<F> {
+    #[cfg(test)]
     pub values: Vec<F>,
     pub r: Vec<F>,
     pub m: Vec<F>,
@@ -1391,6 +1393,7 @@ pub fn first_inner_split<F: Field, Z: Table<F> + ?Sized>(
     let r = challenge(&values);
     let m = crate::prof::time("i.fold", || m.into_folded(&r, support.as_ref()));
     FirstInner {
+        #[cfg(test)]
         values,
         r,
         m,
@@ -1440,6 +1443,7 @@ pub fn first_inner_streamed<F: Field, Z: Table<F> + ?Sized, G: Generate<F>>(
     }
     FirstInner {
         m: folding.finish(&tail),
+        #[cfg(test)]
         values,
         r,
         support,

@@ -546,7 +546,17 @@ fn managed_localnet_prepares_a_standard_generation_the_engine_accepts() {
 
 #[test]
 fn storage_workers_share_host_capacity_across_the_local_committee() {
-    for (cpus, expected) in [(1, 1), (3, 1), (7, 1), (8, 2), (16, 4), (32, 8), (64, 8)] {
+    for (cpus, expected) in [
+        (0, 1),
+        (1, 1),
+        (3, 1),
+        (7, 1),
+        (8, 2),
+        (16, 4),
+        (32, 8),
+        (64, 8),
+        (usize::MAX, 8),
+    ] {
         assert_eq!(config::storage_workers_per_peer(cpus), expected);
     }
 }

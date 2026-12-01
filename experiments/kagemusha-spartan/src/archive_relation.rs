@@ -241,6 +241,7 @@ pub(in crate::native::engine) struct Case {
     pub(in crate::native::engine) tag: Fp,
     pub(in crate::native::engine) credit: Fp,
     pub(in crate::native::engine) descriptor: [Fp; 7],
+    #[cfg(test)]
     pub(in crate::native::engine) results: [Fp; 4],
     pub(in crate::native::engine) core_path: InsertWitness<32>,
     pub(in crate::native::engine) adjusted_path: InsertWitness<32>,
@@ -354,24 +355,43 @@ pub(in crate::native::engine) const ORIGINALS_IO: usize = 192;
 const _: () = assert!(ORIGINALS_IO >= crate::generator_claim::IO_START + 32);
 /// Offsets inside the originals block: tag, credit, descriptor (7), transcript binding (2),
 /// quoted credential digest, Payment digest, exact receipt digest, form bit, subject.
+#[cfg(test)]
 pub(in crate::native::engine) const FORM: usize = 14;
+#[cfg(test)]
 pub(in crate::native::engine) const SUBJECT: usize = 15;
 /// The packed open and completed Request words.
 pub(in crate::native::engine) const OPEN: usize = 16;
 pub(in crate::native::engine) const COMPLETED: usize = 32;
 /// The receiver statement, raw pair and primary profile digests.
 pub(in crate::native::engine) const EXACT: usize = 48;
+#[cfg(test)]
 pub(in crate::native::engine) const STATEMENT_DIGEST: usize = EXACT;
+#[cfg(test)]
 pub(in crate::native::engine) const PAIR_DIGEST: usize = EXACT + 1;
 pub(in crate::native::engine) const PROFILE_DIGEST: usize = EXACT + 2;
 /// The remaining exact Request and Payment diagnostics still exceed the wallet profile.
 pub(in crate::native::engine) const P_IO: usize = 256;
 const _: () = assert!(ORIGINALS_IO + PROFILE_DIGEST < P_IO);
+#[cfg(test)]
 pub(in crate::native::engine) const S_IO: usize = 64;
 
 #[derive(Clone, Copy)]
 pub(in crate::native::engine) enum Projection<'a> {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "component circuits expose the unprojected diagnostic statement"
+        )
+    )]
     Diagnostics,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "component circuits compare wallet and completed projections"
+        )
+    )]
     Wallet,
     Completed {
         credential: &'a crate::credential::Credential,

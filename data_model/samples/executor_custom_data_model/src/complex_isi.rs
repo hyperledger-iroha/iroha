@@ -16,7 +16,7 @@ mod isi {
         derive::{JsonDeserialize, JsonSerialize},
         json,
     };
-    use std::{borrow::ToOwned, boxed::Box, format, string::String, vec::Vec};
+    use std::{borrow::ToOwned, boxed::Box, string::String, vec::Vec};
     #[derive(Debug, IntoSchema)]
     pub enum CustomInstructionExpr {
         Core(CoreExpr),

@@ -31,6 +31,7 @@ use crate::{
 
 pub const PEER_PROFILE: u16 = 0x8001;
 pub const PEER_SCHEMA: u16 = 3;
+#[cfg(test)]
 pub const QR_BUDGET: usize = 12_000;
 pub const HEADER_BYTES: usize = 84;
 const MAX_BYTES: usize = 12_182;
@@ -92,6 +93,7 @@ pub(crate) fn genuine_sizes(pair: usize) -> Result<Sizes, String> {
     Ok(Sizes {
         peer: peer.len(),
         envelope: envelope.len(),
+        #[cfg(test)]
         companion: companion.len(),
         pair,
     })
@@ -177,6 +179,7 @@ pub struct Originals {
     pub credit_root: Fp,
 }
 
+#[cfg(test)]
 pub struct Decoded {
     pub originals: Originals,
     pub projection: ProjectedInputs,
@@ -196,6 +199,7 @@ pub struct Candidate {
     pub projection: ProjectedInputs,
     pub pair_bytes: Vec<u8>,
     pub digests: payment::Digests,
+    #[cfg(test)]
     pub size: Sizes,
 }
 
@@ -203,6 +207,7 @@ pub struct Candidate {
 pub struct Sizes {
     pub peer: usize,
     pub envelope: usize,
+    #[cfg(test)]
     pub companion: usize,
     pub pair: usize,
 }
@@ -652,6 +657,7 @@ pub fn encode(
     peer_encode(&encode_norito(&envelope)?, &encode_norito(&companion)?)
 }
 
+#[cfg(test)]
 pub fn decode(profile: &Profile<'_>, bytes: &[u8]) -> Result<Decoded, String> {
     let Candidate {
         originals,
@@ -717,9 +723,11 @@ pub fn decode_candidate(profile: &Profile<'_>, bytes: &[u8]) -> Result<Candidate
         &pair_bytes,
     )
     .map_err(str::to_string)?;
+    #[cfg(test)]
     let size = Sizes {
         peer: bytes.len(),
         envelope: ebytes.len(),
+        #[cfg(test)]
         companion: cbytes.len(),
         pair: envelope.pair.len(),
     };
@@ -728,6 +736,7 @@ pub fn decode_candidate(profile: &Profile<'_>, bytes: &[u8]) -> Result<Candidate
         projection,
         pair_bytes,
         digests,
+        #[cfg(test)]
         size,
     })
 }

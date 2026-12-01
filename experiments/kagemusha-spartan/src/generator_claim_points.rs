@@ -4,6 +4,7 @@ use crate::generator_claim::{Fold, SOURCE_COUNT, Trace as FoldTrace};
 
 pub struct GeneratorPoints {
     sources: Vec<usize>,
+    #[cfg(test)]
     output: usize,
 }
 /// Iff comparison of an exact corrected claim with its authenticated original.
@@ -20,12 +21,7 @@ impl GeneratorEquality {
     }
 }
 impl GeneratorPoints {
-    pub fn sources(&self, built: &PointsIdx) -> Vec<[(usize, usize, usize); 2]> {
-        self.sources
-            .iter()
-            .map(|i| [(built.points, 0, *i), (built.points, 1, *i)])
-            .collect()
-    }
+    #[cfg(test)]
     pub fn output(&self, built: &PointsIdx) -> [(usize, usize, usize); 2] {
         [
             (built.points, 0, self.output),
@@ -52,6 +48,7 @@ where
     /// Compare a corrected source with an inherited point authenticated by the
     /// preceding proof's late-IO coordinate limbs. These shared indices must be
     /// linked to that proof's exact IO cells by the enclosing circuit.
+    #[cfg(test)]
     pub fn generator_source_equals_inherited(
         &mut self,
         fold: &GeneratorPoints,
@@ -273,6 +270,7 @@ where
         self.equal.push((left, right));
         GeneratorPoints {
             sources,
+            #[cfg(test)]
             output: output_i,
         }
     }

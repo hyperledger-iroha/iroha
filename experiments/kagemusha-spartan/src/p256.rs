@@ -2,7 +2,7 @@
 //! operation census: witness values for the in-circuit ECDSA and SHA-256
 //! gadgets, checked against these native computations.
 
-use num_bigint::{BigInt, BigUint, Sign};
+use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
 use num_traits::{One, Zero};
 use std::sync::LazyLock;
@@ -167,11 +167,6 @@ pub fn mul(base: &Point, k: &BigUint) -> Option<Point> {
         }
     }
     acc
-}
-
-pub fn mul_signed(base: &Point, k: &BigInt) -> Option<Point> {
-    let m = mul(base, &k.magnitude().clone())?;
-    Some(if k.sign() == Sign::Minus { neg(&m) } else { m })
 }
 
 pub fn add_any(a: Option<Point>, c: Option<Point>) -> Option<Point> {

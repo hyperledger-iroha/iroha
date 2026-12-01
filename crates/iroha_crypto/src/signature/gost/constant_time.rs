@@ -349,11 +349,11 @@ impl<const LIMBS: usize> JacobianPoint<LIMBS> {
         let yy = self.y.square();
         let yyyy = yy.square();
         let zz = self.z.square();
-        let s = self.x.mul(&yy);
+        let scaled_x = self.x.mul(&yy);
         let slope = self.x.sub(&zz).mul(&self.x.add(&zz));
-        let m = slope.add(&slope.half());
-        let x = m.square().sub(&s.double());
-        let y = m.mul(&s.sub(&x)).sub(&yyyy);
+        let scaled_slope = slope.add(&slope.half());
+        let x = scaled_slope.square().sub(&scaled_x.double());
+        let y = scaled_slope.mul(&scaled_x.sub(&x)).sub(&yyyy);
         let z = self.y.mul(&self.z);
         Self { x, y, z }
     }
@@ -1143,8 +1143,8 @@ mod tests {
         let mut rng = rng_from_seed(b"gost-512-products".to_vec());
         for curve in [&CURVE_512_A, &CURVE_512_B] {
             let params = curve.field_params();
-            let q = uint_to_biguint(curve.subgroup_order().as_ref());
-            let p = uint_to_biguint(params.modulus().as_ref());
+            let subgroup_order = uint_to_biguint(curve.subgroup_order().as_ref());
+            let field_modulus = uint_to_biguint(params.modulus().as_ref());
             for _ in 0..64 {
                 let mut lhs = [0_u8; U512::BYTES];
                 let mut rhs = [0_u8; U512::BYTES];
@@ -1156,17 +1156,23 @@ mod tests {
                 let b = FieldElement::from_uint(y, params);
                 let lhs = BigUint::from_bytes_le(&lhs);
                 let rhs = BigUint::from_bytes_le(&rhs);
-                assert_eq!(uint_to_biguint(&a.mul(&b).as_uint()), (&lhs * &rhs) % &p);
-                assert_eq!(uint_to_biguint(&a.square().as_uint()), (&lhs * &lhs) % &p);
+                assert_eq!(
+                    uint_to_biguint(&a.mul(&b).as_uint()),
+                    (&lhs * &rhs) % &field_modulus
+                );
+                assert_eq!(
+                    uint_to_biguint(&a.square().as_uint()),
+                    (&lhs * &lhs) % &field_modulus
+                );
                 let order = curve.subgroup_order();
                 let modulus = order.as_nz_ref();
                 assert_eq!(
                     uint_to_biguint(&x.mul_mod_vartime(&y, modulus)),
-                    (&lhs * &rhs) % &q
+                    (&lhs * &rhs) % &subgroup_order
                 );
                 assert_eq!(
                     uint_to_biguint(&x.mul_mod_vartime(&x, modulus)),
-                    (&lhs * &lhs) % &q
+                    (&lhs * &lhs) % &subgroup_order
                 );
             }
         }

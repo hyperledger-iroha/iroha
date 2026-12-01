@@ -24,6 +24,7 @@ pub struct StateCells {
     pub local: usize,
     pub core: [usize; CORE_FIELDS],
     pub rest: [usize; REST_FIELDS],
+    #[cfg(test)]
     pub rest_digest: usize,
     pub commitment: usize,
 }
@@ -183,6 +184,7 @@ pub fn append_state(
         local,
         core: ci,
         rest: ri,
+        #[cfg(test)]
         rest_digest: rest_state[1],
         commitment: head_state[1],
     }

@@ -535,7 +535,6 @@ mod tests {
         use crate::ipa::{Aff, F, Gens};
         use crate::r1cs::Circuit;
         use crate::uniform::UniformCircuit;
-        use group::Curve;
         use iroha_pasta::PastaCurve;
         use iroha_pasta::msm::{MemoryBudget, msm_public};
 

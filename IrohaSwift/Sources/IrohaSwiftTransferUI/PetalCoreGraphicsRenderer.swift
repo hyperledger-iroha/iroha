@@ -144,8 +144,12 @@ public enum PetalCoreGraphicsRenderer {
         let qa = r * r / (a * a) - r * r / (b * b)
         let qb = 2 * d * r / (a * a)
         let qc = d * d / (a * a) + r * r / (b * b) - 1
-        let root = (qb * qb - 4 * qa * qc).squareRoot()
-        let cosine = [(-qb + root) / (2 * qa), (-qb - root) / (2 * qa)].first { abs($0) <= 1 } ?? -1
+        let discriminant: Double = qb * qb - 4 * qa * qc
+        let root = discriminant.squareRoot()
+        let denominator = 2 * qa
+        let upperRoot = (-qb + root) / denominator
+        let lowerRoot = (-qb - root) / denominator
+        let cosine = [upperRoot, lowerRoot].first { abs($0) <= 1 } ?? -1
         let phi = acos(cosine)
         // the ellipse parameter of the upper crossing
         let t = atan2(r * sin(phi) / b, (d + r * cosine) / a)

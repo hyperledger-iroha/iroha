@@ -18,7 +18,7 @@ use iroha_model_base::{error::ParseError, name::Name};
 use iroha_primitives::numeric::{NumericSpec, Quantity};
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
-use std::{format, str::FromStr, string::String, vec::Vec};
+use std::{str::FromStr, string::String, vec::Vec};
 /// Identifier of a single canonical RWA lot.
 #[derive(
     Debug,

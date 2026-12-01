@@ -413,7 +413,9 @@ mod native {
         map_cuda(code)
     }
     pub(super) fn digest384_hash_frames_v1(
-        staged: &crate::digest384_gpu::StagedDigest384V1,
+        words: &[u64],
+        descriptors: &[u64],
+        frame_count: usize,
         output: &mut [u64],
     ) -> Result<()> {
         let parameters = crate::digest384_gpu::digest384_gpu_parameters_v1();
@@ -423,10 +425,10 @@ mod native {
         // before this synchronous call returns.
         let code = unsafe {
             fastpq_digest384_hash_frames_v1_cuda(
-                staged.words.as_ptr(),
-                staged.words.len(),
-                staged.descriptors.as_ptr(),
-                staged.frame_count,
+                words.as_ptr(),
+                words.len(),
+                descriptors.as_ptr(),
+                frame_count,
                 parameters.as_ptr(),
                 parameters.len(),
                 output.as_mut_ptr(),
@@ -552,7 +554,9 @@ mod native {
     }
     #[cfg(feature = "fastpq-gpu")]
     pub(super) fn digest384_hash_frames_v1(
-        _staged: &crate::digest384_gpu::StagedDigest384V1,
+        _words: &[u64],
+        _descriptors: &[u64],
+        _frame_count: usize,
         _output: &mut [u64],
     ) -> Result<()> {
         Err(CudaBackendError::Unavailable)
@@ -578,7 +582,12 @@ pub(crate) fn digest384_hash_frames_v1(
             "six-lane CUDA output shape mismatch",
         ));
     }
-    native::digest384_hash_frames_v1(staged, output)
+    native::digest384_hash_frames_v1(
+        &staged.words,
+        &staged.descriptors,
+        staged.frame_count,
+        output,
+    )
 }
 #[cfg(any(test, feature = "fastpq-gpu"))]
 pub(crate) fn backend_quarantined() -> bool {

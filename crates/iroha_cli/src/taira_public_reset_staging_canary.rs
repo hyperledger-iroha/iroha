@@ -684,8 +684,8 @@ impl CoreWriteTransport for NativeStageTransport {
         {
             return Err(eyre!("read-only or expired stage cannot prepare/submit"));
         }
-        let mut retained = read_stage_prepared(&self.journal, &self.identity, kind)?;
-        if operation == "prepare" {
+        let existing = read_stage_prepared(&self.journal, &self.identity, kind)?;
+        let retained = if operation == "prepare" {
             let bytes = candidate.ok_or_else(|| eyre!("stage prepare omits its envelope"))?;
             let (actual_digest, actual_hash, operation) = host::validate_core_prepared_envelope(
                 &self.identity,
@@ -715,8 +715,12 @@ impl CoreWriteTransport for NativeStageTransport {
             };
             self.journal
                 .publish(&format!("{kind}.prepared.json"), &json_line(&record)?)?;
-            retained = read_stage_prepared(&self.journal, &self.identity, kind)?;
-        }
+            let published = read_stage_prepared(&self.journal, &self.identity, kind)?;
+            drop(existing);
+            published
+        } else {
+            existing
+        };
         let Some((record, mut prepared)) = retained else {
             if operation != "fetch" {
                 return Err(eyre!(

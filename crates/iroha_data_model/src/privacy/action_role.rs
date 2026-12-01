@@ -25,7 +25,7 @@ use super::{
 
 /// Closed action role selected by one privacy proof envelope.
 ///
-/// The order is the canonical protocol order of [`PrivacyProtocolIdV1::SUPPORTED_PROTOCOLS`],
+/// The order is the canonical protocol order of [`crate::privacy::PrivacyRuntimeProtocolIdV1::SUPPORTED_PROTOCOLS`],
 /// with the two ZK-AMS actions in their statement-variant order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PrivacyActionRoleV1 {

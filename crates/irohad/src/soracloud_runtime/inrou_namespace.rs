@@ -614,9 +614,11 @@ fn prepare_startup_probe_binding(
         .ok_or_else(|| eyre::eyre!("Inrou startup probe runtime placeholder lacks an identity"))?;
     let host_path = runtime_host_path(runtime_root, &sandbox_path)?;
     let mut options = fs::OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32);
+    options.read(true).custom_flags(
+        (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC)
+            .bits()
+            .cast_signed(),
+    );
     let host_file = options
         .open(&host_path)
         .wrap_err("open the fixed Inrou startup-probe descriptor binding")?;
@@ -1568,7 +1570,9 @@ fn attest_runtime_manifest_entry_full(
             }
             let mut options = fs::OpenOptions::new();
             options.read(true).custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32,
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC)
+                    .bits()
+                    .cast_signed(),
             );
             let file = options.open(path)?;
             let opened = file.metadata()?;
@@ -1631,9 +1635,11 @@ fn authenticate_runtime_manifest_file(
     entry: &InrouRuntimeManifestEntry,
 ) -> eyre::Result<()> {
     let mut options = fs::OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32);
+    options.read(true).custom_flags(
+        (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC)
+            .bits()
+            .cast_signed(),
+    );
     let file = options
         .open(path)
         .wrap_err_with(|| format!("open authenticated Inrou runtime file {}", path.display()))?;

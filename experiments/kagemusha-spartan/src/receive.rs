@@ -61,43 +61,31 @@ pub type CompleteReceive = ReceiveRelation<crate::receipt::AuthenticatedReceipt>
 /// Every monetary, incoming, map and exact unsigned receipt-body constraint,
 /// before the canonical provider obtains the actual hardware signature.
 pub type PreparedReceive = ReceiveRelation<crate::receipt::PreparedBody>;
-impl PreparedReceive {
-    pub fn body(&self) -> &crate::receipt::PreparedBody {
-        &self.receipt
-    }
-}
+impl PreparedReceive {}
 
 impl<R> ReceiveRelation<R> {
-    pub fn before(&self) -> &StateCells {
-        &self.before
-    }
-    pub fn after(&self) -> &StateCells {
-        &self.after
-    }
-    pub fn request(&self) -> &crate::receive_originals::OriginalRequest {
-        &self.request
-    }
     pub fn statement(&self) -> &StatementCells {
         &self.statement
-    }
-    pub fn credential(&self) -> &crate::operation_auth::CurrentCredential {
-        &self.credential
     }
     pub fn receipt(&self) -> &R {
         &self.receipt
     }
+    #[cfg(test)]
     pub fn payment(&self) -> &crate::payment::BoundPayment {
         &self.payment
     }
     pub fn valid(&self) -> Source {
         self.effects.valid
     }
+    #[cfg(test)]
     pub fn objects_valid(&self) -> Source {
         self.objects.valid()
     }
+    #[cfg(test)]
     pub fn signature_valid(&self) -> Source {
         self.signature.valid()
     }
+    #[cfg(test)]
     pub fn nonmembership(&self) -> Source {
         self.effects.nonmembership
     }
@@ -109,9 +97,6 @@ impl<R> ReceiveRelation<R> {
     }
     pub fn context(&self) -> [Source; crate::bootstrap_context::FIELDS] {
         self.context
-    }
-    pub fn table(&self) -> [Source; 4] {
-        self.table
     }
 }
 
@@ -291,7 +276,9 @@ pub fn append_preparation(
 pub const CHAIN_DOMAIN: u64 = u64::from_le_bytes(*b"kgwrchn1");
 
 pub struct ReceiveArithmetic {
+    #[cfg(test)]
     pub local: usize,
+    #[cfg(test)]
     pub receive_chain: usize,
 }
 
@@ -408,7 +395,9 @@ pub fn append_arithmetic(
         &mut SpikeRng::new(b"exact Receive chain"),
     );
     ReceiveArithmetic {
+        #[cfg(test)]
         local,
+        #[cfg(test)]
         receive_chain: output[1],
     }
 }

@@ -5,7 +5,9 @@
 //! scalars. The primary hashes the entire fixed-layout pair, including final
 //! Schnorr responses. No transcript digest substitutes for those bytes.
 
-use ff::{Field, PrimeField};
+use ff::Field;
+#[cfg(test)]
+use ff::PrimeField;
 use iroha_pasta::Fp;
 use num_bigint::BigUint;
 
@@ -341,6 +343,7 @@ pub struct ScalarEncoding {
 
 pub struct PointEncoding {
     pub canonical: VerifierCell,
+    #[cfg(test)]
     pub coordinates: [VerifierCell; 2],
 }
 
@@ -676,6 +679,7 @@ pub fn total_point<S: Scalar>(
     w.push(parity.a);
     PointEncoding {
         canonical: vc(canonical),
+        #[cfg(test)]
         coordinates: [x.value, vc(output_y)],
     }
 }

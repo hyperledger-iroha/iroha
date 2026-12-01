@@ -59,9 +59,8 @@ jobs:
     if: needs.rust_changes.outputs.has_binaries == 'true'
     needs: [rust_changes, ci_image]
     runs-on: ubuntu-latest
-    container:
-      image: ${{ needs.ci_image.outputs.image }}
-    timeout-minutes: 30
+    # Build the shipping and private-settlement stacks in separate release directories.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
@@ -71,21 +70,23 @@ jobs:
         with:
           cache: "false"
           toolchain: 1.99.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      - uses: ./.github/actions/start-core-test-container
         with:
-          python-version: "3.11"
+          image: ${{ needs.ci_image.outputs.image }}
       - name: Build selected release binaries
         env:
           REQUIRED_BINARIES: ${{ needs.rust_changes.outputs.binaries }}
         run: |
-          python3 scripts/rust_ci.py build-binaries \
+          docker exec --env CARGO_BUILD_WARNINGS=deny iroha-core-tests \
+            python3 scripts/rust_ci.py build-binaries \
             --binaries "$REQUIRED_BINARIES" \
-            --output-dir target/release/pre_build
+            --output-dir prebuilt-binaries
       - name: Upload binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: bins
-          path: target/release/pre_build
+          path: prebuilt-binaries
+          if-no-files-found: error
           retention-days: 1
 
   consistency:
@@ -157,8 +158,9 @@ jobs:
     needs: ci_image
     name: Sumeragi core, simulator and node lanes
     runs-on: ubuntu-latest
-    container:
-      image: ${{ needs.ci_image.outputs.image }}
+    defaults:
+      run:
+        shell: bash ci/run_core_test_step.sh {0}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -169,6 +171,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-on-failure: "true"
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
       - name: Core, simulator, specification traceability and quorums (default seeds)
         run: env -u SUMERAGI_SIM_SEED -u SUMERAGI_SIM_SEED_BASE -u SUMERAGI_SIM_SEEDS cargo test --locked -p iroha_sumeragi --features sim
       - name: Node driver, lanes and four-validator node tests
@@ -181,14 +186,18 @@ jobs:
     needs: ci_image
     name: ZK phase-tree measurement on a FASTPQ workload
     runs-on: ubuntu-latest
-    container:
-      image: ${{ needs.ci_image.outputs.image }}
+    defaults:
+      run:
+        shell: bash ci/run_core_test_step.sh {0}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-on-failure: "true"
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
       - name: FASTPQ prove and verify under the shared phase and resource recorder
         run: cargo test --locked -p iroha_core_privacy --features fastpq-replay-measurement --test fastpq_phase_tree_measurement
       # The State commitment candidates of task G.2 are development-only: their
@@ -209,8 +218,9 @@ jobs:
     needs: ci_image
     name: Maximum-proof transport bounds (X.2)
     runs-on: ubuntu-latest
-    container:
-      image: ${{ needs.ci_image.outputs.image }}
+    defaults:
+      run:
+        shell: bash ci/run_core_test_step.sh {0}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -221,6 +231,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-on-failure: "true"
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
       - name: Complete canonical envelopes and exact/one-over contract bounds
         run: cargo test --locked -p iroha_data_model --features privacy-exact12-conformance --test resource_contract_v1
       - name: Committed policy coherence, chain frame and sync bounds, complete maximum frames
@@ -270,7 +283,7 @@ jobs:
         runner:
           - ubuntu-latest
           - ubuntu-24.04-arm
-          - macos-14
+          - macos-latest
           - windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -282,6 +295,7 @@ jobs:
           cache-on-failure: "true"
           shared-key: numeric-v1-${{ matrix.runner }}
       - name: Verify canonical numeric fixtures and consensus behavior
+        shell: bash
         run: |
           cargo test --locked -p ivm --test ivm_group_06 numeric_
           cargo test --locked -p ivm --test ivm_group_01 abi_hash_versions::
@@ -320,6 +334,10 @@ jobs:
       has_binary_free_rust: ${{ steps.classify.outputs.has_binary_free_rust }}
       has_binary_rust: ${{ steps.classify.outputs.has_binary_rust }}
       binary_free_matrix: ${{ steps.classify.outputs.binary_free_matrix }}
+      has_standard_rust: ${{ steps.classify.outputs.has_standard_rust }}
+      has_swap_rust: ${{ steps.classify.outputs.has_swap_rust }}
+      standard_matrix: ${{ steps.classify.outputs.standard_matrix }}
+      swap_matrix: ${{ steps.classify.outputs.swap_matrix }}
       binary_matrix: ${{ steps.classify.outputs.binary_matrix }}
       has_binaries: ${{ steps.classify.outputs.has_binaries }}
       binaries: ${{ steps.classify.outputs.binaries }}
@@ -345,7 +363,86 @@ jobs:
         run: |
           python3 -I -S scripts/check_build_efficiency_provenance.py
           python3 scripts/rust_ci.py validate
-          python3 -m pytest -q pytests/scripts/rust_ci_test.py
+          python3 -m pytest -q pytests/scripts/rust_ci_test.py scripts/tests/hosted_build_swap_test.py
+      - name: Classify the PR reverse-dependency closure
+        id: classify
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FULL_REQUESTED: ${{ contains(github.event.pull_request.labels.*.name, 'ci/full') }}
+        run: |
+          mkdir -p target/ci
+          scope_args=(--base "$BASE_SHA")
+          if test "$FULL_REQUESTED" = true; then
+            scope_args=(--all)
+          fi
+          python3 scripts/rust_ci.py classify \
+            "${scope_args[@]}" \
+            --json-out target/ci/rust-classification.json \
+            --github-output "$GITHUB_OUTPUT" \
+            > target/ci/rust-classification.log
+      - name: Upload Rust classification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rust-classification
+          path: |
+            target/ci/rust-classification.json
+            target/ci/rust-classification.log
+          if-no-files-found: error
+
+  rust_source_guards:
+    name: Validate repository source guards
+    runs-on: ubuntu-24.04
+    # The full guard suite exceeded 100 minutes locally; it runs alongside compilation.
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.11"
+      - name: Install pinned router-test dependency
+        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3
+      - name: Verify build-efficiency provenance before resolving dependencies
+        run: python3 -I -S scripts/check_build_efficiency_provenance.py
+      - name: Provision the normal Linux observer prerequisites
+        run: |
+          set -euo pipefail
+          # The observer opens per-process userspace events; it does not need
+          # system-wide or kernel profiling. Executable-memfd policy is unchanged.
+          sudo sysctl -w kernel.perf_event_paranoid=2
+          test "$(sysctl -n kernel.perf_event_paranoid)" = 2
+          cargo_bin="$(rustup which cargo)"
+          rustc_bin="$(rustup which rustc)"
+          native_target="$("$rustc_bin" -vV | sed -n 's/^host: //p')"
+          RUSTC="$rustc_bin" "$cargo_bin" fetch --locked --target "$native_target"
+      - name: Run the complete harness through the normal native publisher
+        run: |
+          set -euo pipefail
+          # Both the CI invoker and public loader retain the complete source census.
+          ulimit -n 65536
+          python3 -I -S -B ci/run_linux_resource_harness.py \
+            --source-root "$(pwd -P)" \
+            --source-commit "$GITHUB_SHA" \
+            --cargo-bin "$(rustup which cargo)" \
+            --rustc-bin "$(rustup which rustc)" \
+            --cargo-home "$(cd "$HOME/.cargo" && pwd -P)" \
+            --run-root "$RUNNER_TEMP/iroha-linux-resource-harness"
+      - name: Retain Linux harness publication evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-resource-harness-publication
+          path: ${{ runner.temp }}/iroha-linux-resource-harness/evidence
+          if-no-files-found: error
+      - name: Verify repository source contracts and inventories
+        run: |
           python3 -m pytest -q \
             pytests/scripts/check_cargo_feature_hygiene_test.py \
             scripts/tests/panic_recovery_boundaries_test.py \
@@ -384,7 +481,7 @@ jobs:
             scripts/tests/check_zk_economic_invariants_test.py \
             scripts/tests/check_zk_primitive_workloads_test.py \
             scripts/tests/check_state_commitment_candidates_test.py \
-            scripts/tests/zk_resource_harness_test.py \
+            scripts/tests/linux_resource_harness_ci_test.py \
             pytests/scripts/iso_xsd_fixture_verify_test.py \
             pytests/scripts/iso_xsd_profile_catalog_include_test.py
           python3 scripts/check_cargo_feature_hygiene.py
@@ -429,43 +526,18 @@ jobs:
           python3 -I -S scripts/check_fhe_ownership_map.py
           python3 -I -S scripts/fhe_bgv_cost_model.py
           python3 -I -S crates/iroha_fhe/tests/vectors/bgv_reference.py --check
-      - name: Classify the PR reverse-dependency closure
-        id: classify
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          FULL_REQUESTED: ${{ contains(github.event.pull_request.labels.*.name, 'ci/full') }}
-        run: |
-          mkdir -p target/ci
-          scope_args=(--base "$BASE_SHA")
-          if test "$FULL_REQUESTED" = true; then
-            scope_args=(--all)
-          fi
-          python3 scripts/rust_ci.py classify \
-            "${scope_args[@]}" \
-            --json-out target/ci/rust-classification.json \
-            --github-output "$GITHUB_OUTPUT" \
-            > target/ci/rust-classification.log
-      - name: Upload Rust classification evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: rust-classification
-          path: |
-            target/ci/rust-classification.json
-            target/ci/rust-classification.log
-          if-no-files-found: error
 
   rust_affected:
     name: Rust ${{ matrix.lane }} (${{ matrix.package_count }} packages)
-    if: needs.rust_changes.outputs.has_binary_free_rust == 'true'
+    if: needs.rust_changes.outputs.has_standard_rust == 'true'
     needs: [rust_changes, ci_image]
-    runs-on: [self-hosted, Linux, iroha2]
+    runs-on: ubuntu-24.04
     container:
       image: ${{ needs.ci_image.outputs.image }}
     timeout-minutes: 240
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.rust_changes.outputs.binary_free_matrix) }}
+      matrix: ${{ fromJSON(needs.rust_changes.outputs.standard_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -478,9 +550,56 @@ jobs:
         with:
           cache-on-failure: "true"
           shared-key: rust-lane-1.99.1-${{ matrix.lane }}
+      - name: Install CMake for the bundled libopus build
+        if: matrix.lane == 'foundation'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=cmake-3.31.12-linux-x86_64.tar.gz
+          curl --fail --location --silent --show-error --retry 3 --output "$archive" \
+            "https://github.com/Kitware/CMake/releases/download/v3.31.12/$archive"
+          echo "0dc2e9a6860f06bf10bd8fadc03e35d9eeb4df46e33763a7e480e987758f385c  $archive" | sha256sum --check
+          tar -xzf "$archive"
+          printf '%s\n' "$RUNNER_TEMP/${archive%.tar.gz}/bin" >> "$GITHUB_PATH"
+      - name: Install native font libraries for the Mochi GUI checks
+        if: matrix.lane == 'services'
+        shell: bash
+        run: bash ci/install_arch_fontconfig.sh
+      - name: Run locked affected checks
+        run: >
+          python3 scripts/rust_ci.py run
+          --packages "${{ matrix.packages }}"
+          --checks clippy,build,test,doc
+
+  rust_affected_swap:
+    name: Rust ${{ matrix.lane }} (${{ matrix.package_count }} packages)
+    if: needs.rust_changes.outputs.has_swap_rust == 'true'
+    needs: [rust_changes, ci_image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.rust_changes.outputs.swap_matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: rust-lane-1.99.1-${{ matrix.lane }}
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
       - name: Enforce data-model compile-unit budget
-        if: matrix.lane == 'execution'
+        if: matrix.compile_unit_budget
         run: >-
+          docker exec --env CARGO_BUILD_WARNINGS=deny iroha-core-tests
           python3 scripts/check_compile_unit_budget.py
           --locked
           --lib
@@ -492,14 +611,20 @@ jobs:
           --budget-min-growth 3
           --json-out target/ci/iroha-data-model-compile-units.json
       - name: Upload data-model compile-unit evidence
-        if: always() && matrix.lane == 'execution'
+        if: always() && matrix.compile_unit_budget
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: compile-units-${{ matrix.lane }}
           path: target/ci/iroha-data-model-compile-units.json
           if-no-files-found: error
       - name: Run locked affected checks
-        run: >
+        env:
+          IROHA_CLI_DIR: ${{ github.workspace }}/test
+        run: >-
+          docker exec --env CARGO_BUILD_WARNINGS=deny
+          --env CI --env GITHUB_ACTIONS --env GITHUB_WORKSPACE
+          --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS
+          iroha-core-tests
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"
           --checks clippy,build,test,doc
@@ -508,7 +633,7 @@ jobs:
     name: Rust network ${{ matrix.lane }} (${{ matrix.package_count }} packages)
     if: needs.rust_changes.outputs.has_binary_rust == 'true'
     needs: [rust_changes, pre_build, ci_image]
-    runs-on: [self-hosted, Linux, iroha2]
+    runs-on: ubuntu-24.04
     container:
       image: ${{ needs.ci_image.outputs.image }}
     timeout-minutes: 240
@@ -561,14 +686,18 @@ jobs:
   rust_required:
     name: Required affected Rust validation
     if: always()
-    needs: [rust_changes, rust_affected, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]
+    needs: [rust_changes, rust_source_guards, rust_affected, rust_affected_swap, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate dynamic Rust lane results
         env:
+          SOURCE_GUARDS_RESULT: ${{ needs.rust_source_guards.result }}
           CLASSIFIER_RESULT: ${{ needs.rust_changes.result }}
-          BINARY_FREE_RESULT: ${{ needs.rust_affected.result }}
           BINARY_FREE_SELECTED: ${{ needs.rust_changes.outputs.has_binary_free_rust }}
+          STANDARD_RESULT: ${{ needs.rust_affected.result }}
+          STANDARD_SELECTED: ${{ needs.rust_changes.outputs.has_standard_rust }}
+          SWAP_RESULT: ${{ needs.rust_affected_swap.result }}
+          SWAP_SELECTED: ${{ needs.rust_changes.outputs.has_swap_rust }}
           NETWORK_RESULT: ${{ needs.rust_network.result }}
           NETWORK_SELECTED: ${{ needs.rust_changes.outputs.has_binary_rust }}
           BUILD_RESULT: ${{ needs.pre_build.result }}
@@ -584,13 +713,20 @@ jobs:
         run: |
           set -euo pipefail
           test "$CLASSIFIER_RESULT" = success
+          test "$SOURCE_GUARDS_RESULT" = success
           check_result() {
             case "$1:$2" in
               true:success|false:skipped) return 0 ;;
               *) echo "Unexpected selected/result pair: $1:$2" >&2; return 1 ;;
             esac
           }
-          check_result "$BINARY_FREE_SELECTED" "$BINARY_FREE_RESULT"
+          pool_selected=false
+          if [[ "$STANDARD_SELECTED" == true || "$SWAP_SELECTED" == true ]]; then
+            pool_selected=true
+          fi
+          test "$BINARY_FREE_SELECTED" = "$pool_selected"
+          check_result "$STANDARD_SELECTED" "$STANDARD_RESULT"
+          check_result "$SWAP_SELECTED" "$SWAP_RESULT"
           check_result "$NETWORK_SELECTED" "$NETWORK_RESULT"
           check_result "$BUILD_SELECTED" "$BUILD_RESULT"
           check_result "$CONSISTENCY_SELECTED" "$CONSISTENCY_RESULT"
@@ -980,7 +1116,7 @@ jobs:
   sora_parliament_lifecycle:
     if: needs.rust_changes.outputs.run_sora_parliament_lifecycle == 'true'
     needs: [rust_changes, ci_image]
-    runs-on: [self-hosted, Linux, iroha2]
+    runs-on: ubuntu-24.04
     container:
       image: ${{ needs.ci_image.outputs.image }}
     timeout-minutes: 120
@@ -1064,6 +1200,8 @@ jobs:
         with:
           cache-on-failure: "true"
           shared-key: sora-parliament-lifecycle
+          # Partial cache hits prune this directory. Keep each run's evidence outside it.
+          workspaces: ". -> ${{ env.CARGO_TARGET_DIR }}"
       - name: Test Parliament crypto benchmark evidence checker
         if: always()
         run: python3 -m pytest -q scripts/tests/check_sora_parliament_crypto_bench_test.py
@@ -1072,7 +1210,8 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          readonly evidence_dir="$SORA_PARLIAMENT_CRYPTO_EVIDENCE_DIR"
+          # Cargo runs each benchmark in its package directory.
+          readonly evidence_dir="$PWD/$SORA_PARLIAMENT_CRYPTO_EVIDENCE_DIR"
           readonly allocation_evidence="$evidence_dir/allocations.tsv"
           readonly criterion_dir="$evidence_dir/criterion"
 

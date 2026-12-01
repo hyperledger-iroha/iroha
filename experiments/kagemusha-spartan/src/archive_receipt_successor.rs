@@ -126,6 +126,7 @@ fn receiver_table(
 impl ReceiverReceipt {
     /// Public words 64..79: the twelve expected words, the form bit, the subject and the
     /// exact statement digest.
+    #[cfg(test)]
     pub(in crate::native::engine) fn public_words(&self) -> [Fp; 15] {
         std::array::from_fn(|i| match i {
             12 => Fp::from(u64::from(self.send)),

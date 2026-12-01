@@ -188,12 +188,7 @@ mod tests {
 
     #[test]
     fn multiplicity_and_helper_use_their_committed_rows() {
-        let block = |base| Block {
-            base,
-            lo: 1,
-            hi: 3,
-            m: 3,
-        };
+        let block = |base| Block { base, lo: 1, hi: 3 };
         let phase = 16..32;
         check_committed_columns(&[block(0), block(16)], &[0, 1, 2, 3], &phase);
         for (multiplicity, helper) in [(8, 16), (0, 8), (0, 24)] {

@@ -3,7 +3,6 @@
 //! result is compared with the native iroha_pasta computation.
 
 use ff::{Field, PrimeField};
-use group::{Curve as _, Group as _};
 use iroha_pasta::poseidon::{FULL_ROUNDS, PARTIAL_ROUNDS, PoseidonField, WIDTH, permute_with};
 use iroha_pasta::{PastaAffine, PastaCurve};
 

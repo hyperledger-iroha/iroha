@@ -39,26 +39,10 @@ pub enum PaymentDigest {
 pub struct AuthenticatedReceipt {
     local: usize,
     digest: Source,
-    proof_digest: Source,
-    capsule: [Source; 2],
-    comb: usize,
-    wallet_row: usize,
 }
 impl AuthenticatedReceipt {
     pub fn digest(&self) -> Source {
         self.digest
-    }
-    pub fn proof_digest(&self) -> Source {
-        self.proof_digest
-    }
-    pub fn capsule(&self) -> [Source; 2] {
-        self.capsule
-    }
-    pub fn comb(&self) -> usize {
-        self.comb
-    }
-    pub fn wallet_row(&self) -> usize {
-        self.wallet_row
     }
     pub fn byte(&self, index: usize) -> Source {
         assert!(index < BODY_BYTES + 64);
@@ -107,8 +91,6 @@ impl Operation {
 struct BodyFields {
     op_items: Vec<(Fp, Lin<Fp>)>,
     op_cells: [usize; 3],
-    proof_cell: usize,
-    capsule_indices: [usize; 2],
 }
 fn append_body_fields(
     w: &Wiring<Fp>,
@@ -221,11 +203,10 @@ fn append_body_fields(
     let proof_cell = c.cell(fp(&proof), 255);
     c.eq(own(proof_cell, 1), c.bytes(&proof_indices));
     nonzero(c, fp(&proof), own(proof_cell, 1));
-    let capsule_indices = std::array::from_fn::<_, 2, _>(|j| {
+    for j in 0..2 {
         let k = c.cell(word(&receipt.body[274 + 16 * j..290 + 16 * j]), 128);
         c.eq(own(k, 1), packed(&c, 274 + 16 * j, 16));
-        k
-    });
+    }
     let capsule_sum = (274..306).fold(vec![], |a, k| plus(&a, &own(k, 1)));
     let capsule_value = Fp::from(
         receipt.body[274..306]
@@ -248,39 +229,32 @@ fn append_body_fields(
             nonzero(c, source.value(w), source.linear());
         }
     }
-    BodyFields {
-        op_items,
-        op_cells,
-        proof_cell,
-        capsule_indices,
-    }
+    BodyFields { op_items, op_cells }
 }
 
 /// Exact unsigned intent, validated against current credential and statement.
 /// This is not an authenticated receipt or a proof-admission capability.
 pub struct PreparedBody {
+    #[cfg(test)]
     body: [u8; BODY_BYTES],
     local: usize,
+    #[cfg(test)]
     message: Source,
+    #[cfg(test)]
     operation: Source,
-    proof: Source,
-    capsule: [Source; 2],
 }
 impl PreparedBody {
+    #[cfg(test)]
     pub fn body(&self) -> &[u8; BODY_BYTES] {
         &self.body
     }
+    #[cfg(test)]
     pub fn message(&self) -> Source {
         self.message
     }
+    #[cfg(test)]
     pub fn operation_id(&self) -> Source {
         self.operation
-    }
-    pub fn proof_digest(&self) -> Source {
-        self.proof
-    }
-    pub fn capsule(&self) -> [Source; 2] {
-        self.capsule
     }
     pub fn byte(&self, i: usize) -> Source {
         assert!(i < BODY_BYTES);
@@ -443,12 +417,7 @@ pub fn append_preparation_operation(
     for byte in body.iter().chain(mb.as_ref()) {
         c.byte(*byte);
     }
-    let BodyFields {
-        op_items,
-        op_cells,
-        proof_cell,
-        capsule_indices,
-    } = append_body_fields(
+    let BodyFields { op_items, op_cells } = append_body_fields(
         w, family, &receipt, credential, statement, operation, payment, &mut c,
     );
     let indices: Vec<_> = (BODY_BYTES..BODY_BYTES + 32).collect();
@@ -485,18 +454,20 @@ pub fn append_preparation_operation(
             &mut rng,
         );
     }
+    #[cfg(test)]
     let source = |cell| Source {
         array: local,
         cell,
         instance: 0,
     };
     Ok(PreparedBody {
+        #[cfg(test)]
         body: *body,
         local,
+        #[cfg(test)]
         message: source(message_cells[1]),
+        #[cfg(test)]
         operation: source(op_cells[1]),
-        proof: source(proof_cell),
-        capsule: capsule_indices.map(source),
     })
 }
 
@@ -571,12 +542,7 @@ pub fn append_own_operation(
     {
         c.byte(*b);
     }
-    let BodyFields {
-        op_items,
-        op_cells,
-        proof_cell,
-        capsule_indices,
-    } = append_body_fields(
+    let BodyFields { op_items, op_cells } = append_body_fields(
         w, family, receipt, credential, statement, operation, payment, &mut c,
     );
     let rle: Vec<_> = (SIGNATURE..SIGNATURE + 32).rev().collect();
@@ -643,12 +609,11 @@ pub fn append_own_operation(
             id: nonnative::WALLET_TABLE,
         },
     );
-    let wallet_row = if let Some(row) = installed_wallet {
+    if installed_wallet.is_some() {
         let duplicate = comb + nonnative::A_WTABLE;
         assert_eq!(w.arrays.len(), duplicate + 1, "comb wallet table is last");
         w.tables.retain(|(array, _)| *array != duplicate);
         w.arrays.pop();
-        row
     } else {
         // Mandatory external authentication of the omitted variable payment table.
         // The complete proof verifies its commitment against this exact signed C.
@@ -673,8 +638,7 @@ pub fn append_own_operation(
                 vec![],
             ]);
         }
-        comb + nonnative::A_WTABLE
-    };
+    }
     let mut seen = std::collections::HashSet::new();
     w.tables.retain(|(_, id)| seen.insert(*id));
     let source = |cell| Source {
@@ -685,10 +649,6 @@ pub fn append_own_operation(
     Ok(AuthenticatedReceipt {
         local,
         digest: source(object_cells[1]),
-        proof_digest: source(proof_cell),
-        capsule: capsule_indices.map(source),
-        comb,
-        wallet_row,
     })
 }
 
@@ -774,7 +734,6 @@ pub struct ReceiptOpening {
     successor: Source,
     statement: Source,
     proof: Source,
-    capsule: [Source; 2],
     payment: Source,
 }
 impl ReceiptOpening {
@@ -813,9 +772,6 @@ impl ReceiptOpening {
     }
     pub fn proof_digest(&self) -> Source {
         self.proof
-    }
-    pub fn capsule(&self) -> [Source; 2] {
-        self.capsule
     }
     pub fn payment_digest(&self) -> Source {
         self.payment
@@ -862,7 +818,8 @@ pub fn append_opening_total(
     let wallet = [pack(34, 16), pack(50, 16)];
     let provider = [pack(66, 16), pack(82, 16)];
     let sequence = pack(98, 16);
-    let capsule = [pack(274, 16), pack(290, 16)];
+    pack(274, 16);
+    pack(290, 16);
     let mut canonical = |offset: usize| {
         let indices: Vec<_> = (offset..offset + 32).collect();
         let integer = BigUint::from_bytes_le(&receipt.body[offset..offset + 32]);
@@ -968,7 +925,6 @@ pub fn append_opening_total(
         successor: source(successor),
         statement: source(statement),
         proof: source(proof),
-        capsule: capsule.map(source),
         payment: source(payment),
     }
 }

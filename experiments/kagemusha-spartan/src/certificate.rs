@@ -13,16 +13,22 @@ use iroha_pasta::{
     poseidon::{self, PoseidonField},
 };
 use num_bigint::{BigInt, BigUint};
-use num_traits::{One, Zero};
+use num_traits::One;
+#[cfg(test)]
+use num_traits::Zero;
 
 use crate::{
     fs::SpikeRng,
     full::{Wiring, constant_entries},
     nonnative::{self, CheckShape, Port},
     p256::{self, Point},
-    r1cs::{Instance, Witness},
     sha,
-    uniform::{self, Array, Lin, UniformCircuit, constant, link, own, plus, scaled},
+    uniform::{self, Array, Lin, constant, link, own, plus, scaled},
+};
+#[cfg(test)]
+use crate::{
+    r1cs::{Instance, Witness},
+    uniform::UniformCircuit,
 };
 
 const SIGN_DOMAIN: u64 = u64::from_le_bytes(*b"kgwcert1");
@@ -32,8 +38,11 @@ const SIGNATURE_BYTES: usize = 64;
 const KEY_START: usize = 35;
 const SIGNATURE_START: usize = BODY_BYTES;
 const MESSAGE_START: usize = BODY_BYTES + SIGNATURE_BYTES;
+#[cfg(test)]
 pub const KEY_IO: usize = 128;
+#[cfg(test)]
 pub const DIGEST_IO: usize = KEY_IO + 65;
+#[cfg(test)]
 pub const SCHEME_IO: usize = DIGEST_IO + 1;
 const ROOT_TABLE: u32 = 8;
 
@@ -526,6 +535,7 @@ pub(crate) fn hash_relation(
     }
 }
 
+#[cfg(test)]
 pub struct Built {
     pub circuit: UniformCircuit<Fp>,
     pub instance: Instance<Fp>,
@@ -546,8 +556,10 @@ pub(crate) struct Prepared {
     pub local: usize,
     pub issuer_x: [usize; 3],
     pub issuer_y: [usize; 3],
+    #[cfg(test)]
     pub message_cell: usize,
     pub digest_cell: usize,
+    #[cfg(test)]
     pub sha: usize,
 }
 
@@ -685,7 +697,7 @@ pub(crate) fn prepare_role(
     );
     assert_eq!(w.arrays[local].values[mcell][0], m);
     assert_eq!(w.arrays[local].values[dcell][0], digest);
-    let (sha_at, _) = add_signature(
+    let (_sha_at, _) = add_signature(
         &mut w,
         gfam,
         local,
@@ -701,14 +713,17 @@ pub(crate) fn prepare_role(
         local,
         issuer_x: xc,
         issuer_y: yc,
+        #[cfg(test)]
         message_cell: mcell,
         digest_cell: dcell,
-        sha: sha_at,
+        #[cfg(test)]
+        sha: _sha_at,
     })
 }
 
 /// Standalone public certificate outputs. Compositions use the private ports
 /// and bind their own public context rather than duplicating these IO bytes.
+#[cfg(test)]
 pub(crate) fn expose(
     w: &mut Wiring<Fp>,
     gfam: usize,
@@ -1091,6 +1106,7 @@ pub(crate) fn append_signer_total(
     }
 }
 
+#[cfg(test)]
 pub fn build(context: &RootContext, cert: &Certificate) -> Result<Built, &'static str> {
     let Prepared {
         mut wiring,

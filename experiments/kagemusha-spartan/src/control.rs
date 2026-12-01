@@ -218,15 +218,12 @@ impl Witness {
 
 pub struct ControlOperation<R> {
     mode: Modes,
-    before: StateCells,
     after: StateCells,
     statement: StatementCells,
-    credential: CurrentCredential,
     receipt: R,
     refresh: RefreshBranch,
     lineage: [Source; context::LINEAGE_FIELDS],
     context: [Source; context::FIELDS],
-    table: [Source; 4],
 }
 pub type CompleteControl = ControlOperation<AuthenticatedReceipt>;
 pub type PreparedControl = ControlOperation<receipt::PreparedBody>;
@@ -235,17 +232,8 @@ impl<R> ControlOperation<R> {
     pub fn mode(&self) -> Modes {
         self.mode
     }
-    pub fn before(&self) -> &StateCells {
-        &self.before
-    }
-    pub fn after(&self) -> &StateCells {
-        &self.after
-    }
     pub fn statement(&self) -> &StatementCells {
         &self.statement
-    }
-    pub fn credential(&self) -> &CurrentCredential {
-        &self.credential
     }
     pub fn receipt(&self) -> &R {
         &self.receipt
@@ -265,9 +253,6 @@ impl<R> ControlOperation<R> {
     }
     pub fn context(&self) -> [Source; context::FIELDS] {
         self.context
-    }
-    pub fn table(&self) -> [Source; 4] {
-        self.table
     }
 }
 impl PreparedControl {
@@ -412,15 +397,12 @@ fn append_with<R>(
     let lineage = load::lineage(&after, predecessor);
     Ok(ControlOperation {
         mode,
-        before,
         after,
         statement,
-        credential,
         receipt,
         refresh,
         lineage,
         context: predecessor.context(),
-        table: predecessor.table(),
     })
 }
 

@@ -42,7 +42,7 @@ impl Headers {
         }
         let mut b0 = (len as u128).to_be_bytes();
         b0[0] = (u8::from(has_aad) << 6) | (((tag_len as u8 - 2) / 2) << 3) | (l - 1) as u8;
-        b0[1..1 + nonce.len()].copy_from_slice(nonce);
+        b0[1..=nonce.len()].copy_from_slice(nonce);
         Ok(Self { b0 })
     }
 
@@ -258,7 +258,7 @@ mod tests {
             let l = 15 - n;
             let mut a0 = [0; 16];
             a0[0] = (l - 1) as u8;
-            a0[1..1 + n].copy_from_slice(&nonce[..n]);
+            a0[1..=n].copy_from_slice(&nonce[..n]);
             for tag_len in (4..=16).step_by(2) {
                 for aad in [false, true] {
                     let headers = Headers::new(&nonce[..n], tag_len, aad, 0xfe7c).unwrap();

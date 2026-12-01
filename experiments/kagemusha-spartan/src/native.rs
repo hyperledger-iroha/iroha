@@ -236,6 +236,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Native-only result of total fixed-profile parsing and actual verification.
 /// A false verdict may authorize only the Receive relation's Burn outcome.
 pub(crate) struct IncomingCandidate {
+    #[cfg(test)]
     payment_digest: Fp,
     profile: [Fp; 64],
     proof_digest: Fp,
