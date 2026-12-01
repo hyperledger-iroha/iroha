@@ -3396,7 +3396,10 @@ impl<'s> Worker<'s> {
 
         match catch_unwind(AssertUnwindSafe(|| self.commit_inner(block, qc, publish))) {
             Ok(Err(error)) if self.recovery.is_some() => {
-                let reason = format!("publication requires recovery: {error}");
+                let reason = match error {
+                    PublicationError::RecoveryRequired(reason) => reason,
+                    other => format!("publication requires recovery: {other}"),
+                };
                 self.recovery = Some(reason.clone());
                 Err(PublicationError::RecoveryRequired(reason))
             }
@@ -3533,7 +3536,7 @@ impl<'s> Worker<'s> {
                 return Err(error);
             }
             crate::state::StatePublicationOutcome::RecoveryRequired(reason) => {
-                return Err(publication::original_refusal(reason));
+                return Err(publication::original_recovery(reason));
             }
         }
         let state_events = state_events

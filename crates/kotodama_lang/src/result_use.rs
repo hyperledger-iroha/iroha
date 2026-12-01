@@ -15,8 +15,9 @@ use crate::{
 };
 
 use crate::semantic::{
-    CallTarget, CompilerIntrinsic, ExprKind, SemanticError, Type, TypedBlock, TypedExpr,
-    TypedParam, TypedStatement, TypedSumPattern, aggregate_binding_origin, resolve_struct_type,
+    CallTarget, CompilerIntrinsic, ExprKind, SemanticError, Type, TypedBlock, TypedClause,
+    TypedExpr, TypedParam, TypedSpec, TypedStatement, TypedSumPattern, aggregate_binding_origin,
+    resolve_struct_type,
 };
 
 /// A fixed product field or a compact set of possible bounded-list slots.
@@ -975,6 +976,15 @@ impl Flow {
             self.branches(left, right, Some(pattern), tail_used)
         }
     }
+    /// Treat every place a specification mentions as used. A specification emits no code, so it
+    /// neither moves values nor changes what later statements may read.
+    fn specification(&mut self, clause: &TypedClause) {
+        crate::semantic::visit_expressions(&clause.condition, &mut |expression| {
+            if let Some(place) = place(expression) {
+                self.consume(&place);
+            }
+        });
+    }
     fn statement(&mut self, statement: &TypedStatement) -> Result<(), SemanticError> {
         match statement {
             TypedStatement::Let { name, value } => {
@@ -1032,6 +1042,7 @@ impl Flow {
                 init,
                 cond,
                 step,
+                invariants,
                 body,
                 ..
             } => {
@@ -1040,6 +1051,9 @@ impl Flow {
                 }
                 if let Some(cond) = cond {
                     self.expression(cond)?;
+                }
+                for invariant in invariants {
+                    self.specification(invariant);
                 }
                 let initial = self.fork();
                 let mut iteration = self.fork();
@@ -1056,7 +1070,15 @@ impl Flow {
                 }
                 self.loop_paths(initial, iteration, body)?;
             }
-            TypedStatement::ForEachMap { map, body, .. } => {
+            TypedStatement::ForEachMap {
+                map,
+                invariants,
+                body,
+                ..
+            } => {
+                for invariant in invariants {
+                    self.specification(invariant);
+                }
                 // Iteration reads each item only on paths which visit it. A
                 // break/return must not silently drop unvisited Result items.
                 let temporary = place(map).is_none();
@@ -1123,6 +1145,7 @@ impl Flow {
                 self.expression(key)?;
                 self.expression(value)?;
             }
+            TypedStatement::Prove(clause) => self.specification(clause),
             TypedStatement::Break | TypedStatement::Continue => {
                 self.exits.push(LoopExit {
                     pending: std::mem::take(&mut self.pending),
@@ -1373,7 +1396,12 @@ impl Flow {
                 }
             }
             ExprKind::OptionNone => return Ok(Shape::default()),
-            ExprKind::VariantCode(_)
+            // Specification forms occur only inside clauses, which `specification` handles.
+            ExprKind::Old(_)
+            | ExprKind::SpecResult
+            | ExprKind::Quantified { .. }
+            | ExprKind::Spec { .. }
+            | ExprKind::VariantCode(_)
             | ExprKind::IntLiteral(_)
             | ExprKind::DecimalLiteral { .. }
             | ExprKind::Bool(_)
@@ -1391,6 +1419,7 @@ impl Flow {
 pub(crate) fn check_with_diagnostic(
     parameters: &[TypedParam],
     body: &TypedBlock,
+    specification: &TypedSpec,
     durable: BTreeSet<String>,
 ) -> Result<(), Box<(SemanticError, Option<SemanticDiagnostic>)>> {
     // Publishing a Result to durable state consumes the local value. State
@@ -1402,6 +1431,9 @@ pub(crate) fn check_with_diagnostic(
     let result = (|| {
         for parameter in parameters {
             flow.bind(&parameter.name, Shape::typed(&parameter.ty))?;
+        }
+        for clause in specification.clauses() {
+            flow.specification(clause);
         }
         flow.block(body, true)?;
         flow.check_exit()
@@ -1796,6 +1828,7 @@ mod tests {
                 init: None,
                 cond: Some(boolean(true)),
                 step: None,
+                invariants: Vec::new(),
                 body: empty.clone(),
             },
             TypedStatement::ForEachMap {
@@ -1805,6 +1838,7 @@ mod tests {
                     expr: ExprKind::List(Vec::new()),
                     ty: Type::List(Box::new(Type::Bool), 1),
                 },
+                invariants: Vec::new(),
                 body: empty,
             },
         ];

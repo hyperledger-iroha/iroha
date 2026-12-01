@@ -1664,6 +1664,15 @@ public final class MultisigPolicyBuilder {
     }
 
     public func build() throws -> MultisigPolicy {
+        try buildValidated().policy
+    }
+
+    /// Return the canonical multisig account after validating its controller with the native account codec.
+    public func buildAccountAddress() throws -> AccountAddress {
+        try buildValidated().address
+    }
+
+    private func buildValidated() throws -> (policy: MultisigPolicy, address: AccountAddress) {
         guard let resolvedThreshold = threshold else {
             throw MultisigBuilderError.thresholdNotSet
         }
@@ -1707,16 +1716,17 @@ public final class MultisigPolicyBuilder {
         var canonical = Data([try AddressHeader.new(version: 0, classId: .multiSig, normVersion: 1).encode()])
         try ControllerPayload.multiSig(version: version, threshold: resolvedThreshold, members: payloadMembers)
             .encode(into: &canonical)
-        _ = try AccountAddress.fromCanonicalBytes(canonical)
+        let address = try AccountAddress.fromCanonicalBytes(canonical)
         let cbor = encodeMultisigPolicyCTAP2(version: version,
                                              threshold: resolvedThreshold,
                                              members: payloadMembers)
         let digest = blake2bMac256(cbor, personal: AccountAddress.multisigPersonalisation)
-        return MultisigPolicy(version: version,
-                              threshold: resolvedThreshold,
-                              members: canonicalMembers,
-                              ctap2Cbor: cbor,
-                              digestBlake2b256: digest)
+        let policy = MultisigPolicy(version: version,
+                                    threshold: resolvedThreshold,
+                                    members: canonicalMembers,
+                                    ctap2Cbor: cbor,
+                                    digestBlake2b256: digest)
+        return (policy, address)
     }
 
     private func curveId(for algorithm: SigningAlgorithm) -> CurveId {

@@ -168,13 +168,19 @@ fn check(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     if super::super::native::available() {
-        let actual =
-            super::super::native::verify_borrowed(key, sig, msg).map_err(|err| match err {
-                super::super::UncachedRejection::Key(err) => err.into_parse_error().into(),
-                super::super::UncachedRejection::Signature => Error::BadSignature,
-            });
+        let actual = super::super::native::verify_borrowed(key, sig, msg);
+        #[cfg(debug_assertions)]
         assert_eq!(
-            actual, expected,
+            actual,
+            Ed25519Sha512::verify_uncached_with_strict_key(msg, sig, key),
+            "native and portable rejection key={key:02x?} sig={sig:02x?}"
+        );
+        let admission = actual.map_err(|err| match err {
+            super::super::UncachedRejection::Key(err) => err.into_parse_error().into(),
+            super::super::UncachedRejection::Signature => Error::BadSignature,
+        });
+        assert_eq!(
+            admission, expected,
             "native admission key={key:02x?} sig={sig:02x?}"
         );
     }

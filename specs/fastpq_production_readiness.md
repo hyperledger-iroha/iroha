@@ -59,10 +59,12 @@ SMT source dimensions and checked allocation/work limits before private work.
 Whole artifacts and cumulative decoding have additional bounds.
 
 Defaults remain 524,288 bytes per child, 2 GiB charged construction payload per
-segment and 2^42 structural work units. Current q77 native measurements and genuine profile/proof pins remain pending.
-The structural plan includes the complete 64 MiB retained Metal pool during the CPU quotient
-phase as well as digest dispatches. These are structural charges, not process
-RSS reservations or latency promises.
+segment and 2^42 structural work units. A fixed-seed CPU run reproduced the
+tracked q77 proof under those limits.
+The structural plan charges the complete 64 MiB retained Metal pool alongside
+the largest active phase, including the CPU quotient and Metal commitments.
+The [native proof comparison](../docs/validation/fastpq/q77-metal-proving.md)
+reports observed memory and latency separately.
 The same limits include retained internal Merkle nodes, coverage, pending
 owners and opening scratch. Same-attempt caches bind immutable context and the
 original roots; selected leaves are recomputed and every opening must
@@ -78,10 +80,14 @@ future proof admission in that process; recovery requires a fresh process.
 
 ## Captured proof evidence
 
-The following captures describe their earlier source/profile only. They are
-not q77 SHA3/SHAKE or retirement evidence. Current native generation, independent
-replay, exact pin review, complete CPU/SIMD/Metal parity and final-source network
-validation must be rerun before any current-candidate qualification claim.
+The frozen SHA3/SHAKE fixture reproduced its proof on scalar CPU and NEON.
+A second fixed-SMT fixture produced identical proof bytes on scalar CPU and
+required Metal. Both fixtures passed separate verifier checks on the M4 Max.
+[Proof measurements and replay](../docs/validation/fastpq/q77-cpu-replay.md)
+
+The two-child and maximum-occupancy captures below describe earlier sources.
+Current multi-segment workload captures, independent pin review, broader
+hardware parity and final-source network validation remain open.
 
 The [two-child memory-repair measurement](../docs/validation/fastpq/two-child-memory-repair.md)
 records complete ordinary and AXT proofs after physical-source release and
@@ -100,7 +106,7 @@ cryptographic security.
 
 | Owner | Required outcome | Remaining evidence |
 | --- | --- | --- |
-| API | One canonical normal proving/verification workflow | Current q77 normal API, retained and migrated controls, authentic descriptor/proof pins, complete producer/replay and finalized-network checks remain pending. |
+| API | One canonical normal proving/verification workflow | The frozen q77 fixture has a pinned CPU proof and separate replay. Current normal-API workload coverage, independent descriptor and pin review, and finalized-network checks remain open. |
 | Relation and resource owners | Complete supported application shapes within unchanged limits | Rerun two-child and maximum four-key ordinary/AXT-context proofs and independent replays on q77 under unchanged caps; broader shapes and fleet time/RSS remain open. |
 | Hardware owners | Deterministic complete proofs and bounded failures | Preserve complete same-fixture parity while measuring optimized public facades; qualify actual device cleanup/quarantine and supported hardware. No missing-device skip counts as a pass. |
 | Cryptographic reviewers | Independently qualified masked protocol | Artifact-bound soundness, hiding, Fiat–Shamir/qROM, concrete SHA3/SHAKE framing and multi-target and arithmetic/side-channel analysis. |

@@ -25,6 +25,8 @@ pub enum AstNodeKind {
     Const,
     /// Trigger declaration.
     Trigger,
+    /// Seiyaku-level invariant declaration.
+    Invariant,
     /// Function parameter declaration.
     Parameter,
     /// Named type reference.
@@ -151,6 +153,7 @@ pub(crate) enum DeclarationKind {
     State,
     Const,
     Trigger,
+    Invariant,
     Parameter,
 }
 impl DeclarationKind {
@@ -165,6 +168,7 @@ impl DeclarationKind {
             Self::Const => "const declaration",
             Self::Permission => "permission declaration",
             Self::Trigger => "trigger declaration",
+            Self::Invariant => "invariant declaration",
             Self::Parameter => "parameter",
         }
     }
@@ -211,6 +215,7 @@ pub(crate) enum BindingFactKind {
     Pattern,
     Iterator,
     Comprehension,
+    Quantifier,
 }
 /// Exact source fact for one non-parameter lexical binding declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]

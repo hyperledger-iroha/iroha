@@ -5,10 +5,11 @@ route. It lets MCP clients discover tools and resources and call reviewed
 Torii/Connect endpoints through JSON-RPC.
 
 Torii itself is the only MCP server, process, and listener involved.
-Route-backed tool and resource dispatch re-enters Torii's existing
-authoritative router in-process and remains subject to the selected route's
-normal admission policy. Explicit Torii-local helpers execute inside the same
-MCP handler without fabricating another route. This design does not start or
+Route-backed tools and resource reads reuse the router Torii initialized at
+startup. Each internal request carries the normalized peer address as connection
+information and passes through the selected route's normal admission policy.
+Explicit Torii-local helpers execute inside the same MCP handler without
+fabricating another route. This design does not start or
 plan a gateway, sidecar, proxy server, second listener, or separate MCP
 deployment unit.
 
@@ -151,6 +152,13 @@ non-JSON UTF-8 bodies are represented as escaped JSON strings. Success
 `content[].text` is derived only from the HTTP status and never includes route
 body, metadata, role, trigger, or permission text. MCP clients must likewise
 treat `structuredContent` as data rather than instructions.
+
+Torii decodes each JSON route body once and moves it into the single or batched
+response. The complete JSON-RPC envelope counts toward the serializer's nesting
+limit. Tool pagination and batch byte accounting use the final writer's size
+counter. An empty array or object fits at the last permitted nesting level.
+A single tool result that exceeds the limit returns
+`response_serialization_failed`.
 
 ## Protocol Behavior
 
@@ -342,7 +350,14 @@ Notes:
 
 - A non-string, non-numeric, or out-of-range `cursor` is rejected as
   `invalid_cursor`.
-- Effective page size is `max(1, torii.mcp.max_tools_per_list)`.
+- A page contains up to `max(1, torii.mcp.max_tools_per_list)` descriptors
+  and must fit within `torii.mcp.max_request_bytes`, including the request
+  ID, metadata and any continuation cursor. If the first descriptor at a
+  cursor exceeds that budget, the request returns a response-size error.
+- On first discovery or listing, Torii indexes the canonical JSON of its
+  visible tool descriptors and computes the toolset hash. For each listing,
+  it finds the page boundary by binary search and copies the selected
+  descriptor bytes into the bounded response with that request's ID and metadata.
 - `inputSchema` is sanitized before publication so clients always see a
   top-level object schema. Security-relevant `anyOf`, `oneOf`, `allOf`, and
   `not` constraints plus `if`/`then`/`else` branches are preserved and enforced
@@ -394,7 +409,10 @@ handler policy are authoritative.
 
 ### `tools/call`
 
-Executes one tool.
+Executes one tool. Registry construction prepares the argument schema after
+applying route authentication requirements. Single and batched calls validate
+the decoded arguments against that schema. For route-backed tools, dispatch
+checks the exact method and path first and rejects ambiguous template matches.
 
 Params:
 

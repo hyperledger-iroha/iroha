@@ -7,6 +7,7 @@ pub mod block_detail;
 pub mod compose;
 pub mod developer;
 mod hex;
+pub mod proofs;
 pub mod state;
 pub mod torii;
 pub use accounts::{GeneratedAccount, TokenDraft, asset_literal, token_domain_label};

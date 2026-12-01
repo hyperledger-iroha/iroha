@@ -1,0 +1,12 @@
+name = "iroha_formal"
+version = "0.1.0"
+defaultTargets = ["Iroha", "Kotodama"]
+
+[[lean_lib]]
+name = "Iroha"
+# One elaboration may not exhaust a shared host; this does not affect build traces.
+weakLeanArgs = ["-M6144"]
+
+[[lean_lib]]
+name = "Kotodama"
+weakLeanArgs = ["-M6144"]

@@ -1,6 +1,9 @@
 //! Golden-like tests for AoS ad-hoc bodies and borrowed views.
 //! Validates roundtrip and truncation detection for common shapes.
-use norito::core::Error;
+use norito::{
+    aos,
+    core::{Error, WireLayout, WireLayoutGuard},
+};
 #[test]
 fn aos_view_str_bool_roundtrip() {
     let rows: Vec<(u64, &str, bool)> = vec![(1, "alice", true), (2, "bob", false)];
@@ -281,5 +284,153 @@ fn aos_optu32_view_truncation_detected() {
     assert!(res.is_err());
     if let Err(e) = res {
         assert!(matches!(e, Error::LengthMismatch));
+    }
+}
+
+// These compact prefixes cover one-, two- and three-byte lengths.
+const AOS_LENGTH_VECTORS: &[(usize, &[u8])] = &[
+    (0, &[0]),
+    (1, &[1]),
+    (127, &[127]),
+    (128, &[0x80, 1]),
+    (16_383, &[0xff, 0x7f]),
+    (16_384, &[0x80, 0x80, 1]),
+];
+
+#[test]
+fn aos_string_and_byte_rows_match_length_boundary_vectors() {
+    let id = 0xfedc_ba98_7654_3210u64;
+    let value = 0x8765_4321u32;
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        for &(len, prefix) in AOS_LENGTH_VECTORS {
+            let name = "é".repeat(len / 2) + &"x".repeat(len % 2);
+            let field = name.as_bytes();
+            let flag = len % 2 != 0;
+            let mut expected = if layout == WireLayout::Fixed {
+                1u64.to_le_bytes().to_vec()
+            } else {
+                vec![1]
+            };
+            expected.push(1); // AoS format version
+            expected.extend_from_slice(&id.to_le_bytes());
+            if layout == WireLayout::Fixed {
+                expected.extend_from_slice(&(len as u64).to_le_bytes());
+            } else {
+                expected.extend_from_slice(prefix);
+            }
+            expected.extend_from_slice(field);
+            expected.push(u8::from(flag));
+
+            assert_eq!(
+                aos::encode_rows_u64_str_bool(&[(id, &name, flag)]),
+                expected
+            );
+            assert_eq!(
+                aos::encode_rows_u64_bytes_bool(&[(id, field, flag)]),
+                expected
+            );
+            if len == 127 {
+                *expected.last_mut().unwrap() = 0xff; // Every nonzero flag byte decodes to true.
+            }
+            assert_eq!(
+                aos::decode_rows_u64_str_bool(&expected).unwrap(),
+                [(id, name.clone(), flag)]
+            );
+            assert_eq!(
+                aos::decode_rows_u64_bytes_bool(&expected).unwrap(),
+                [(id, field.to_vec(), flag)]
+            );
+
+            expected.pop();
+            expected.extend_from_slice(&value.to_le_bytes());
+            expected.push(u8::from(flag));
+            assert_eq!(
+                aos::encode_rows_u64_str_u32_bool(&[(id, &name, value, flag)]),
+                expected
+            );
+            assert_eq!(
+                aos::encode_rows_u64_bytes_u32_bool(&[(id, field, value, flag)]),
+                expected
+            );
+            if len == 127 {
+                *expected.last_mut().unwrap() = 0x80;
+            }
+            assert_eq!(
+                aos::decode_rows_u64_str_u32_bool(&expected).unwrap(),
+                [(id, name.clone(), value, flag)]
+            );
+            assert_eq!(
+                aos::decode_rows_u64_bytes_u32_bool(&expected).unwrap(),
+                [(id, field.to_vec(), value, flag)]
+            );
+        }
+    }
+}
+
+#[test]
+fn aos_string_row_count_crosses_each_prefix_boundary() {
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        for &(count, compact_prefix) in AOS_LENGTH_VECTORS {
+            let count_le = (count as u64).to_le_bytes();
+            let prefix = if layout == WireLayout::Fixed {
+                &count_le[..]
+            } else {
+                compact_prefix
+            };
+            let mut header = prefix.to_vec();
+            header.push(1); // AoS format version
+            let name_prefix = if layout == WireLayout::Fixed { 8 } else { 1 };
+            let three = aos::encode_rows_u64_str_bool(&vec![(0, "", true); count]);
+            let four = aos::encode_rows_u64_str_u32_bool(&vec![(0, "", u32::MAX, true); count]);
+            for (body, row_len) in [
+                (three, 8 + name_prefix + 1),
+                (four, 8 + name_prefix + 4 + 1),
+            ] {
+                assert!(body.starts_with(&header));
+                assert_eq!(body.len(), header.len() + count * row_len);
+            }
+        }
+    }
+}
+
+#[test]
+fn aos_string_decoders_report_structural_errors_before_invalid_utf8() {
+    fn check(
+        body: Vec<u8>,
+        decode_text: impl Fn(&[u8]) -> Result<(), Error>,
+        decode_bytes: impl Fn(&[u8]) -> Result<(), Error>,
+    ) {
+        assert!(matches!(decode_text(&body), Err(Error::InvalidUtf8)));
+        decode_bytes(&body).expect("arbitrary byte rows are valid");
+        let mut trailing = body.clone();
+        trailing.push(0xee);
+        for malformed in [&body[..body.len() - 1], &body[..body.len() - 4], &trailing] {
+            let structure = decode_bytes(malformed).unwrap_err();
+            assert!(!matches!(structure, Error::InvalidUtf8));
+            assert_eq!(
+                decode_text(malformed).unwrap_err().to_string(),
+                structure.to_string()
+            );
+        }
+    }
+
+    let bad = [0xff; 16];
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        check(
+            aos::encode_rows_u64_bytes_bool(&[(13, &bad, true), (u64::MAX, b"ok", false)]),
+            |body| aos::decode_rows_u64_str_bool(body).map(drop),
+            |body| aos::decode_rows_u64_bytes_bool(body).map(drop),
+        );
+        check(
+            aos::encode_rows_u64_bytes_u32_bool(&[
+                (13, &bad, 77, true),
+                (u64::MAX, b"ok", 0, false),
+            ]),
+            |body| aos::decode_rows_u64_str_u32_bool(body).map(drop),
+            |body| aos::decode_rows_u64_bytes_u32_bool(body).map(drop),
+        );
     }
 }

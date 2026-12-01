@@ -50,7 +50,7 @@ an end-to-end prover or production performance qualification.
 | `fastpq_digest384_last_fields` | Six-lane last-fields continuation | Pipeline limit | — | Preserves canonical field-word and state order. |
 | `digest384_hash_frames_v1` | Canonical framed six-lane Digest384 | Pipeline limit | — | Processes admitted complete byte frames. |
 | `digest384_indexed_first_coordinate_v1` | Indexed first-coordinate Digest384 | Pipeline limit | — | Preserves indexed ordered digest geometry. |
-| `fastpq_sha3_256_continuations` | SHA3-256 byte continuation | Pipeline limit | — | Uses the original continuation kernel and exact byte length. |
+| `fastpq_sha3_256_continuations` | SHA3-256 byte continuation | Pipeline limit | — | Each thread absorbs one exact-length body and runs the 24 Keccak rounds on 25 scalar lanes. Adjacent threads access adjacent scratch words. The kernel clears all 25 scratch words per job. |
 
 The descriptors are available at runtime via
 `fastpq_prover::metal_kernel_descriptors()` for tooling that wants to display

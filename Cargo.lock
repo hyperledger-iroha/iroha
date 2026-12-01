@@ -6328,6 +6328,7 @@ dependencies = [
  "ivm_abi",
  "ivm_artifact_admission",
  "kotodama_surface",
+ "kotodama_verify",
  "norito",
  "rayon",
 ]
@@ -6355,6 +6356,14 @@ dependencies = [
  "kotodama_lang",
  "kotodama_surface",
  "norito",
+]
+
+[[package]]
+name = "kotodama_verify"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "num-bigint 0.5.1",
+ "num-traits",
 ]
 
 [[package]]
@@ -6753,6 +6762,7 @@ dependencies = [
  "iroha_test_samples",
  "iroha_torii_shared",
  "iroha_version",
+ "kotodama_lang",
  "musubi",
  "norito",
  "rand 0.10.3",

@@ -41,6 +41,19 @@ pub(super) enum CompletionSite {
     /// Inside a `kotoage`/`言挙げ` or `view` header after its parameter list or return type,
     /// where `authorize(...)` may follow.
     FunctionHeader,
+    /// After a complete signature or a specification clause, where `requires(...)` and
+    /// `ensures(...)` may follow.
+    FunctionClause {
+        /// The function is a public entry, whose `requires` names an error.
+        public: bool,
+    },
+    /// After a `for ... in range(N)` header or one of its clauses, where `invariant(...)` may
+    /// follow.
+    LoopClause,
+    /// Inside the parentheses of a specification.
+    Specification,
+    /// After `#[`, where a function attribute is expected.
+    Attribute,
     /// The explicit caller policy in a public function header.
     Authorization,
     /// A declared native event name after `emit`.
@@ -105,11 +118,48 @@ fn item_block(run: &[&TokenKind]) -> Block {
     }
 }
 
+fn is_ident(kind: &TokenKind, spelling: &str) -> bool {
+    matches!(kind, TokenKind::Ident(name) if name == spelling)
+}
+
+/// Whether a `(` after `run` opens a specification: a function clause, an `invariant`
+/// declaration, a loop `invariant` or a `prove` statement.
+fn opens_specification(block: Option<&Block>, run: &[&TokenKind]) -> bool {
+    let Some((last, head)) = run.split_last() else {
+        return false;
+    };
+    match block {
+        None | Some(Block::Unit(_)) => {
+            let head = without_attributes(head);
+            let header = head.iter().any(|kind| {
+                matches!(
+                    kind,
+                    TokenKind::Fn | TokenKind::Hajimari | TokenKind::Kaizen
+                )
+            });
+            if header {
+                head.contains(&&TokenKind::RParen)
+                    && (is_ident(last, "requires") || is_ident(last, "ensures"))
+            } else {
+                matches!((head, last), ([keyword], TokenKind::Ident(_)) if is_ident(keyword, "invariant"))
+            }
+        }
+        Some(Block::Function) => {
+            (head.is_empty() && is_ident(last, "prove"))
+                || (head.first() == Some(&&TokenKind::For) && is_ident(last, "invariant"))
+        }
+        Some(Block::Struct | Block::Other) => false,
+    }
+}
+
 fn item_site(unit: UnitKind, run: &[&TokenKind], parens: usize) -> CompletionSite {
     let run = without_attributes(run);
     let Some(last) = run.last() else {
         return CompletionSite::ItemStart(unit);
     };
+    if run == [&TokenKind::Hash, &TokenKind::LBracket] {
+        return CompletionSite::Attribute;
+    }
     let header = run.iter().any(|kind| {
         matches!(
             kind,
@@ -141,6 +191,16 @@ fn item_site(unit: UnitKind, run: &[&TokenKind], parens: usize) -> CompletionSit
             .iter()
             .any(|kind| matches!(kind, TokenKind::Kotoage | TokenKind::View));
     let after_return_type = run.contains(&&TokenKind::Arrow);
+    // Clauses follow a complete signature: a public function declares its policy first.
+    let public = run
+        .iter()
+        .any(|kind| matches!(kind, TokenKind::Kotoage | TokenKind::View));
+    let lifecycle = run
+        .iter()
+        .any(|kind| matches!(kind, TokenKind::Hajimari | TokenKind::Kaizen));
+    let complete = header
+        && run.contains(&&TokenKind::RParen)
+        && (!public || run.contains(&&TokenKind::Authorize));
     match last {
         TokenKind::Kotoage | TokenKind::View if run.len() == 1 => {
             CompletionSite::AfterEntrypointModifier
@@ -154,6 +214,14 @@ fn item_site(unit: UnitKind, run: &[&TokenKind], parens: usize) -> CompletionSit
         TokenKind::RParen if entrypoint => CompletionSite::FunctionHeader,
         TokenKind::Ident(_) | TokenKind::Greater if entrypoint && after_return_type => {
             CompletionSite::FunctionHeader
+        }
+        TokenKind::RParen if complete => CompletionSite::FunctionClause {
+            public: public || lifecycle,
+        },
+        TokenKind::Ident(_) | TokenKind::Greater if complete && after_return_type => {
+            CompletionSite::FunctionClause {
+                public: public || lifecycle,
+            }
         }
         _ => CompletionSite::Nothing,
     }
@@ -185,6 +253,8 @@ pub(super) fn completion_site(tokens: &[Token], offset: u32) -> CompletionSite {
     let mut stack = Vec::<Block>::new();
     let mut run = Vec::<&TokenKind>::new();
     let mut parens = 0_usize;
+    // Whether the outermost open parenthesis belongs to a specification.
+    let mut specification = false;
     for token in before {
         match &token.kind {
             TokenKind::LBrace => {
@@ -206,6 +276,10 @@ pub(super) fn completion_site(tokens: &[Token], offset: u32) -> CompletionSite {
             }
             TokenKind::Semicolon if parens == 0 => run.clear(),
             kind @ (TokenKind::LParen | TokenKind::LBracket) => {
+                if parens == 0 {
+                    specification = matches!(kind, TokenKind::LParen)
+                        && opens_specification(stack.last(), &run);
+                }
                 parens += 1;
                 run.push(kind);
             }
@@ -215,6 +289,9 @@ pub(super) fn completion_site(tokens: &[Token], offset: u32) -> CompletionSite {
             }
             kind => run.push(kind),
         }
+    }
+    if parens > 0 && specification {
+        return CompletionSite::Specification;
     }
     match stack.last() {
         None => {
@@ -238,6 +315,7 @@ pub(super) fn completion_site(tokens: &[Token], offset: u32) -> CompletionSite {
             Some(TokenKind::Else) => CompletionSite::AfterElse,
             Some(TokenKind::Emit) => CompletionSite::Event,
             Some(TokenKind::Let | TokenKind::Var) => CompletionSite::Type,
+            Some(TokenKind::RParen) if range_loop_header(&run) => CompletionSite::LoopClause,
             Some(_) => CompletionSite::Expression,
         },
         Some(Block::Struct) => match run.last() {
@@ -246,6 +324,15 @@ pub(super) fn completion_site(tokens: &[Token], offset: u32) -> CompletionSite {
         },
         Some(Block::Other) => CompletionSite::Nothing,
     }
+}
+
+/// Whether `run` is a complete `for name in range(...)` header, with or without clauses.
+fn range_loop_header(run: &[&TokenKind]) -> bool {
+    matches!(
+        run,
+        [TokenKind::For, TokenKind::Ident(_), TokenKind::In, range, TokenKind::LParen, ..]
+            if is_ident(range, "range")
+    )
 }
 
 /// Statement keywords offered at the start of a statement.
@@ -365,6 +452,236 @@ const KEYWORD_DOCS: &[(&str, &str)] = &[
         "Declares a read-only public function: `view fn name() authorize(anyone) -> Type { ... }`. Use a declared permission instead of `anyone` to restrict callers. Views cannot mutate durable state, emit ledger instructions or perform host side effects.",
     ),
 ];
+
+/// One-line documentation of the contextual specification names.
+///
+/// They are ordinary identifiers outside the positions described here, so they are never part of
+/// the keyword vocabulary.
+const SPECIFICATION_DOCS: &[(&str, &str)] = &[
+    (
+        "requires",
+        "States a precondition. On `kotoage`/`言挙げ` fn, `view fn`, `hajimari`/`始まり` and `kaizen`/`改善` the clause also names a nominal error and compiles to `require(condition, error)` at entry: `requires(amount > 0, VaultError::NotPositive)`. On a private `fn` it takes the condition only, emits nothing, and every call must prove it.",
+    ),
+    (
+        "ensures",
+        "States what holds at every normal return: `ensures(total == old(total) + amount)`. `result` is the returned value and `old(e)` the value of `e` at entry. Emits no code; the verifier proves it.",
+    ),
+    (
+        "invariant",
+        "`invariant name(condition);` in a seiyaku holds between invocations and mentions durable state and constants only. `invariant(condition)` after a `for` header holds when the loop starts and after every iteration. Emits no code; the verifier proves it.",
+    ),
+    (
+        "prove",
+        "`prove(condition);` states a fact that holds whenever execution reaches it. Emits no code; once proved it may be used afterwards.",
+    ),
+    (
+        "verified",
+        "`#[verified]` proves that no reachable implicit fault exists in the function: out-of-domain or inexact arithmetic, division by zero, `quantity` underflow, an out-of-range list operation or a read of absent durable state.",
+    ),
+    (
+        "old",
+        "`old(e)`: the value of `e` at function entry. Available in `ensures`, loop `invariant` and `prove`.",
+    ),
+    (
+        "result",
+        "`result`: the value returned by the function. Available in `ensures`.",
+    ),
+    (
+        "implies",
+        "`implies(a, b)`: `b` whenever `a` holds; `b` is only meaningful under `a`.",
+    ),
+    (
+        "forall",
+        "`forall(Type name, ...: condition)`: the condition holds for every value of the variables.",
+    ),
+    (
+        "exists",
+        "`exists(Type name, ...: condition)`: the condition holds for some value of the variables.",
+    ),
+    (
+        "sum",
+        "`sum(map)`: the sum of every value of a `StateMap` whose values are `int`, `decimal` or `quantity`.",
+    ),
+    (
+        "ledger::asset::balance",
+        "The balance after the effects this invocation has queued so far, and the entry balance under `old`. In a public `requires` it is the executed ledger read.",
+    ),
+    (
+        "ledger::asset::total_supply",
+        "The total of one asset definition after the effects this invocation has queued so far, and the entry total under `old`.",
+    ),
+    (
+        "ledger::nft::owner",
+        "The owner of one NFT after the effects this invocation has queued so far, and the entry owner under `old`.",
+    ),
+];
+
+/// Documentation of one contextual specification name.
+pub(super) fn specification_documentation(name: &str) -> Option<&'static str> {
+    SPECIFICATION_DOCS
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .map(|(_, text)| *text)
+}
+
+/// Contextual specification name at `offset`, when the cursor is on one in a position that gives
+/// it its specification meaning.
+pub(super) fn specification_name_at(tokens: &[Token], offset: u32) -> Option<&'static str> {
+    let index = tokens
+        .iter()
+        .position(|token| token.range.start <= offset && offset < token.range.end)?;
+    let TokenKind::Ident(_) = &tokens[index].kind else {
+        return None;
+    };
+    // Extend the name over its whole `a::b::c` path.
+    let mut first = index;
+    while first >= 2
+        && tokens[first - 1].kind == TokenKind::ColonColon
+        && matches!(tokens[first - 2].kind, TokenKind::Ident(_))
+    {
+        first -= 2;
+    }
+    let mut last = index;
+    while tokens.get(last + 1).map(|token| &token.kind) == Some(&TokenKind::ColonColon)
+        && matches!(
+            tokens.get(last + 2).map(|token| &token.kind),
+            Some(TokenKind::Ident(_))
+        )
+    {
+        last += 2;
+    }
+    let name = tokens[first..=last]
+        .iter()
+        .filter_map(|token| match &token.kind {
+            TokenKind::Ident(segment) => Some(segment.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("::");
+    let (name, _) = SPECIFICATION_DOCS
+        .iter()
+        .find(|(candidate, _)| *candidate == name)?;
+    let next = |offset: usize| tokens.get(last + offset).map(|token| &token.kind);
+    let called = next(1) == Some(&TokenKind::LParen);
+    let declares = |function: &str| {
+        tokens
+            .windows(2)
+            .any(|pair| pair[0].kind == TokenKind::Fn && is_ident(&pair[1].kind, function))
+    };
+    let previous = first.checked_sub(1).map(|index| &tokens[index].kind);
+    let site = completion_site(tokens, tokens[first].range.start);
+    let applies = match *name {
+        "requires" | "ensures" => called && matches!(site, CompletionSite::FunctionClause { .. }),
+        "invariant" => match site {
+            CompletionSite::ItemStart(UnitKind::Seiyaku | UnitKind::Fragment) => {
+                matches!(next(1), Some(TokenKind::Ident(_))) && next(2) == Some(&TokenKind::LParen)
+            }
+            CompletionSite::LoopClause | CompletionSite::Expression => {
+                called && loop_clause_at(tokens, first)
+            }
+            _ => false,
+        },
+        "prove" => called && site == CompletionSite::Statement && !declares("prove"),
+        "verified" => site == CompletionSite::Attribute,
+        "result" => {
+            !called && site == CompletionSite::Specification && previous != Some(&TokenKind::Dot)
+        }
+        _ => called && site == CompletionSite::Specification && previous != Some(&TokenKind::Dot),
+    };
+    applies.then_some(*name)
+}
+
+/// Whether the token at `index` follows a loop header: every token back to `for` belongs to the
+/// same statement.
+fn loop_clause_at(tokens: &[Token], index: usize) -> bool {
+    tokens[..index]
+        .iter()
+        .rev()
+        .find(|token| {
+            matches!(
+                token.kind,
+                TokenKind::For | TokenKind::Semicolon | TokenKind::LBrace | TokenKind::RBrace
+            )
+        })
+        .is_some_and(|token| token.kind == TokenKind::For)
+}
+
+fn specification_snippet(name: &str, detail: &str, body: &str) -> EditorCompletion {
+    snippet(
+        name,
+        detail,
+        body.to_owned(),
+        specification_documentation(name)
+            .unwrap_or_default()
+            .to_owned(),
+    )
+}
+
+/// Clauses that may follow a complete function signature.
+fn function_clause_items(public: bool) -> Vec<EditorCompletion> {
+    vec![
+        specification_snippet(
+            "requires",
+            "precondition",
+            if public {
+                "requires(${1:condition}, ${2:Error::Variant})"
+            } else {
+                "requires(${1:condition})"
+            },
+        ),
+        specification_snippet("ensures", "postcondition", "ensures(${1:condition})"),
+    ]
+}
+
+/// The `prove` statement.
+pub(super) fn prove_item() -> EditorCompletion {
+    specification_snippet("prove", "stated fact", "prove(${1:condition});")
+}
+
+/// Forms available only inside a specification. `namespace` is the path already written before
+/// the cursor, empty for a bare name.
+pub(super) fn specification_items(namespace: &str) -> Vec<EditorCompletion> {
+    if namespace.is_empty() {
+        return vec![
+            specification_snippet("old", "entry value", "old(${1:expression})"),
+            specification_snippet("result", "returned value", "result"),
+            specification_snippet("implies", "implication", "implies(${1:a}, ${2:b})"),
+            specification_snippet(
+                "forall",
+                "universal quantifier",
+                "forall(${1:int} ${2:name}: ${3:condition})",
+            ),
+            specification_snippet(
+                "exists",
+                "existential quantifier",
+                "exists(${1:int} ${2:name}: ${3:condition})",
+            ),
+            specification_snippet("sum", "sum of a StateMap", "sum(${1:map})"),
+        ];
+    }
+    [
+        (
+            "ledger::asset::total_supply",
+            "total_supply(asset_definition: ${1:asset_definition})",
+        ),
+        ("ledger::nft::owner", "owner(nft: ${1:nft})"),
+    ]
+    .into_iter()
+    .filter_map(|(path, body)| {
+        let label = path.strip_prefix(namespace)?.strip_prefix("::")?;
+        (!label.contains("::")).then(|| {
+            snippet(
+                label,
+                path,
+                body.to_owned(),
+                specification_documentation(path)
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+    })
+    .collect()
+}
 
 /// Markdown documentation for a keyword spelling. Both spellings of a branded keyword share
 /// the glossary entry.
@@ -534,6 +851,11 @@ pub(super) fn item_start_items(unit: UnitKind) -> Vec<EditorCompletion> {
             doc("view"),
         ));
         items.push(plain_keyword("trigger"));
+        items.push(specification_snippet(
+            "invariant",
+            "durable-state invariant",
+            "invariant ${1:name}(${2:condition});",
+        ));
         items.extend(branded_pair(
             "kotoage",
             " fn",
@@ -570,6 +892,26 @@ pub(super) fn modifier_items(site: CompletionSite) -> Vec<EditorCompletion> {
             keyword_documentation("authorize").unwrap_or_default(),
         )],
         CompletionSite::AfterElse => vec![plain_keyword("if")],
+        CompletionSite::FunctionClause { public } => function_clause_items(public),
+        CompletionSite::LoopClause => vec![specification_snippet(
+            "invariant",
+            "loop invariant",
+            "invariant(${1:condition})",
+        )],
+        CompletionSite::Attribute => vec![
+            keyword_item(
+                "test",
+                "function attribute",
+                "`#[test]` marks a local test function, run by `koto test`.".to_owned(),
+            ),
+            keyword_item(
+                "verified",
+                "function attribute",
+                specification_documentation("verified")
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+        ],
         _ => Vec::new(),
     }
 }
@@ -579,19 +921,16 @@ mod tests {
     use super::*;
     use crate::glossary::BRANDED_KEYWORDS;
 
+    fn tokens(text: &str) -> Vec<Token> {
+        let file = crate::source::SourceFile::new(crate::source::SourceId(0), "site.ko", text);
+        let budget = crate::source::FrontendBudget::v1();
+        crate::lexer::lower_lexed_recovering(&file, budget, crate::syntax::lex(&file, budget)).0
+    }
+
     fn site(source: &str) -> CompletionSite {
         let marker = source.find('|').expect("cursor marker");
         let text = source.replacen('|', "", 1);
-        let tokens = crate::lexer::lower_lexed_recovering(
-            &crate::source::SourceFile::new(crate::source::SourceId(0), "site.ko", &text),
-            crate::source::FrontendBudget::v1(),
-            crate::syntax::lex(
-                &crate::source::SourceFile::new(crate::source::SourceId(0), "site.ko", &text),
-                crate::source::FrontendBudget::v1(),
-            ),
-        )
-        .0;
-        completion_site(&tokens, u32::try_from(marker).expect("short source"))
+        completion_site(&tokens(&text), u32::try_from(marker).expect("short source"))
     }
 
     #[test]
@@ -626,17 +965,18 @@ mod tests {
             CompletionSite::FunctionHeader
         );
         // Authorization belongs before the return type; completed guards never offer it again.
+        let public_clause = CompletionSite::FunctionClause { public: true };
         assert_eq!(
             site("seiyaku A { 言挙げ fn f() authorize(anyone) -> int | {} }"),
-            CompletionSite::Nothing
+            public_clause
         );
         assert_eq!(
             site("seiyaku A { view fn f() authorize(anyone) -> Option<int> | {} }"),
-            CompletionSite::Nothing
+            public_clause
         );
         assert_eq!(
             site("seiyaku A { view fn f() authorize(anyone) -> () | {} }"),
-            CompletionSite::Nothing
+            public_clause
         );
         assert_eq!(
             site("seiyaku A { view fn f() authorize(anyone) -> Option<| {} }"),
@@ -646,16 +986,44 @@ mod tests {
             site("seiyaku A { kotoage fn f() authorize(Ad|) {} }"),
             CompletionSite::Authorization
         );
-        assert_eq!(site("seiyaku A { fn f() | {} }"), CompletionSite::Nothing);
-        assert_eq!(
-            site("seiyaku A { fn f() -> int | {} }"),
-            CompletionSite::Nothing
-        );
-        assert_eq!(site("seiyaku A { 始まり() | {} }"), CompletionSite::Nothing);
+        let private_clause = CompletionSite::FunctionClause { public: false };
+        assert_eq!(site("seiyaku A { fn f() | {} }"), private_clause);
+        assert_eq!(site("seiyaku A { fn f() -> int | {} }"), private_clause);
+        assert_eq!(site("module A { export fn f() | {} }"), private_clause);
+        assert_eq!(site("seiyaku A { 始まり() | {} }"), public_clause);
         assert_eq!(
             site("seiyaku A { permission P;  kotoage fn f() authorize(P) | {} }"),
-            CompletionSite::Nothing
+            public_clause
         );
+        assert_eq!(
+            site("seiyaku A { fn f(int a) requires(a > 0) | {} }"),
+            private_clause
+        );
+        assert_eq!(
+            site("seiyaku A { fn f(int a) requires(a > 0) ensures(| {} }"),
+            CompletionSite::Specification
+        );
+        assert_eq!(
+            site("seiyaku A { fn f(int a) ensures(implies(a > 0, | {} }"),
+            CompletionSite::Specification
+        );
+        assert_eq!(
+            site("seiyaku A { invariant i(| }"),
+            CompletionSite::Specification
+        );
+        assert_eq!(
+            site("seiyaku A { fn f() { prove(| } }"),
+            CompletionSite::Specification
+        );
+        assert_eq!(
+            site("seiyaku A { fn f() { for i in range(2) | } }"),
+            CompletionSite::LoopClause
+        );
+        assert_eq!(
+            site("seiyaku A { fn f() { for i in range(2) invariant(i >= 0) invariant(| } }"),
+            CompletionSite::Specification
+        );
+        assert_eq!(site("seiyaku A { #[| }"), CompletionSite::Attribute);
         assert_eq!(
             site("seiyaku A { fn f() { | } }"),
             CompletionSite::Statement
@@ -766,6 +1134,71 @@ mod tests {
         ] {
             assert!(!is_keyword(&kind) && !is_branded_keyword(&kind), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn specification_names_are_documented_only_in_their_positions() {
+        let source = "seiyaku A { invariant i(sum(m) == n); #[verified] fn f(int a) -> int requires(a > 0) ensures(result == old(n)) { for i in range(2) invariant(i >= 0) { prove(forall(int x: x == x)); } let result = sum(a); for x in xs invariant(true) {} old.result }";
+        let tokens = tokens(source);
+        let mut found = Vec::new();
+        for token in &tokens {
+            if let Some(name) = specification_name_at(&tokens, token.range.start) {
+                found.push((token.range.start, name));
+            }
+        }
+        assert_eq!(
+            found.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
+            [
+                "invariant",
+                "sum",
+                "verified",
+                "requires",
+                "ensures",
+                "result",
+                "old",
+                "invariant",
+                "prove",
+                "forall",
+                "invariant",
+            ],
+            "{source}"
+        );
+        for (name, text) in SPECIFICATION_DOCS {
+            assert!(!crate::lexer::V1_KEYWORDS.contains(name), "{name}");
+            assert!(!text.is_empty(), "{name}");
+        }
+        for operation in crate::ast::SpecOp::ALL {
+            assert!(
+                specification_documentation(operation.source_name()).is_some(),
+                "{operation:?}"
+            );
+        }
+        assert_eq!(
+            specification_items("ledger::asset")
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            ["total_supply"]
+        );
+        assert!(
+            item_start_items(UnitKind::Module)
+                .iter()
+                .all(|item| item.label != "invariant")
+        );
+        assert!(
+            item_start_items(UnitKind::Seiyaku)
+                .iter()
+                .any(|item| item.label == "invariant")
+        );
+        let requires = |public| {
+            modifier_items(CompletionSite::FunctionClause { public })
+                .into_iter()
+                .find(|item| item.label == "requires")
+                .expect("requires clause")
+                .insert_text
+        };
+        assert!(requires(true).contains("Error::Variant"));
+        assert!(!requires(false).contains("Error"));
     }
 
     #[test]

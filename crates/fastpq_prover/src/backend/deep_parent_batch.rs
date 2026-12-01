@@ -24,18 +24,17 @@ fn hash_staged_batch(
     binding: &Context,
     oracle: Oracle,
     level: u32,
-    indices: &[usize],
+    index_at: &(impl Fn(usize) -> Result<usize> + Sync),
     left: &[[u8; 32]],
     right: &mut [[u8; 32]],
     execution: DigestExecutionV1,
 ) -> Result<()> {
-    let frames = indices
+    let frames = left
         .par_iter()
-        .zip(left.par_iter())
         .zip(right.par_iter())
-        .map(|((&index, &left), &right)| {
-            let index =
-                u32::try_from(index).map_err(|_| invalid("DEEP parent batch index exceeds u32"))?;
+        .enumerate()
+        .map(|(position, (&left, &right))| {
+            let index = run_parent_index(index_at, position)?;
             binding.prepare_parent(oracle, level, index, digest(left), digest(right))
         })
         .collect::<Vec<_>>()
@@ -88,17 +87,18 @@ pub(super) fn hash_run_in_place(
     };
     #[cfg(feature = "fastpq-gpu")]
     if matches!(execution, DigestExecutionV1::Device(_)) {
-        const BATCH: usize = super::deep_leaf_batch::CAPACITY;
-        let mut indices = [0; BATCH];
-        for (batch, (right, left)) in right.chunks_mut(BATCH).zip(left.chunks(BATCH)).enumerate() {
-            for (position, slot) in indices[..right.len()].iter_mut().enumerate() {
-                *slot = index_at(batch * BATCH + position)?;
-            }
+        let capacity = super::deep_leaf_batch::submission_capacity(execution);
+        for (batch, (right, left)) in right
+            .chunks_mut(capacity)
+            .zip(left.chunks(capacity))
+            .enumerate()
+        {
+            let start = batch * capacity;
             hash_staged_batch(
                 binding,
                 oracle,
                 level,
-                &indices[..right.len()],
+                &|position| index_at(start + position),
                 left,
                 right,
                 execution,

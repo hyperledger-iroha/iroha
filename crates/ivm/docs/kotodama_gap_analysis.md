@@ -216,7 +216,7 @@ interface, metadata, predecode, and CFG. Warm execution reuses prepared state
 and resets only dirty memory instead of cloning the full VM memory and Merkle
 tree.
 
-`koto check|build|test|fmt|doc|explain|lsp` is the single command surface. The
+`koto check|verify|build|test|fmt|doc|explain|lsp` is the single command surface. The
 Rust compiler library is canonical for `koto`, Musubi, and the Node native bridge. Browsers use a compiler service; there is
 no independent JavaScript or offline browser compiler.
 

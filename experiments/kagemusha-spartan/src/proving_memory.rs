@@ -284,6 +284,7 @@ impl<F: Scalar> UniformCircuit<F> {
             + nested(&self.row_base)
             + nested(&self.blocks)
             + bytes(&self.bounds)
+            + bytes(&self.presence)
             + self.fixed_values.heap_bytes()
             + nested(&self.phase2)
             + bytes(&self.lookup_arrays)
@@ -517,6 +518,23 @@ impl<F: Scalar> UniformCircuit<F> {
         cap(self.witness_and_first_phase_bytes().1)
     }
 
+    /// The layout-indexed witness taken after the first phase, while the dense
+    /// rows still exist: every placed cell's value and, per row, its bitmap
+    /// and rank words (`layout_rows::Presence`). Public layout only.
+    pub(crate) fn packed_witness_bytes(&self) -> u64 {
+        let Some(presence) = self.row_presence() else {
+            return 0;
+        };
+        let words = self.shape.cols() as u128 / 64;
+        let placed: u128 = presence.iter().map(|w| u128::from(w.count_ones())).sum();
+        let per_row = words * size_of::<u64>() as u128
+            + (words + 1) * size_of::<u32>() as u128
+            + size_of::<crate::r1cs::RowFill>() as u128
+            + size_of::<Option<crate::layout_rows::PackedRow<F>>>() as u128
+            + size_of::<Option<crate::layout_rows::Presence>>() as u128;
+        cap(placed * size_of::<F>() as u128 + self.shape.rows() as u128 * per_row)
+    }
+
     /// Count phase workspaces without building lazy plans or changing a witness.
     pub fn phase_memory_accounting(&self) -> PhaseMemoryAccounting {
         let p = self.memory_plan_counts(PlanScope::FullProof);
@@ -627,8 +645,21 @@ impl<F: Scalar> UniformCircuit<F> {
         // two base-field elements on both supported curves. The matrix value
         // is the folded M table's (no program run).
         let opening = phase1 + symbolic + (7 * cols) * field;
-        let additional = phase1
-            .max(helper)
+        // Packed row commitments gather one affine base per placed column.
+        // Both Pasta affine types contain two field elements. Rows run serially.
+        let packed_bases = if self.presence.is_empty() {
+            0
+        } else {
+            self.presence
+                .chunks(cols.div_ceil(64) as usize)
+                .map(|words| words.iter().map(|w| w.count_ones() as u128).sum::<u128>())
+                .max()
+                .unwrap_or(0)
+                * 2
+                * field
+        };
+        let additional = (phase1 + packed_bases)
+            .max(helper + packed_bases)
             .max(outer)
             .max(matrix)
             .max(inner)

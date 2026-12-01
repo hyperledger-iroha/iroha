@@ -4898,6 +4898,7 @@
         "lower_bytes_equality_uses_pointer_eq",
         "lower_get_unwrap_or_on_state_map_reads_without_writing",
         "lower_get_or_insert_writes_the_default_only_on_absence",
+        "a_labelled_default_is_as_lazy_as_a_positional_one",
         "transfer_without_dataspace_passes_a_null_scope_word",
         "signature_scheme_values_pass_their_host_scheme_code",
         "scalar_state_map_get_reuses_presence_blob",
@@ -4922,8 +4923,8 @@
         "rounded_numeric_division_is_constant_folded_or_one_numeric_round_instruction",
         "wrapping_builtins_have_distinct_ir"
       ],
-      "test_names_sha256": "45aadbb785e1fa38b52ee622f803ba9335775376f26b5a3970042c2981779eae"
+      "test_names_sha256": "38f1025001806f790878537d9e76a470afd05409f750ac148c0557fd0c254517"
     }
   ],
-  "test_inventory_sha256": "8e2cdc9dfaa65fb4b18dfd8cfea1dae5d0b2e31b4146e9cfde8e5829bdc8f909"
+  "test_inventory_sha256": "247d9d500a48f07c3b0e0958e896037ecd939d8a13e04542e66b0adeceab0c8f"
 }

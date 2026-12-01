@@ -65,6 +65,11 @@ pub trait JsonWriteSink {
     fn push(&mut self, value: char) -> Result<(), BoundedJsonError>;
     /// Append one UTF-8 string slice.
     fn push_str(&mut self, value: &str) -> Result<(), BoundedJsonError>;
+    /// Escape string content. Custom sinks receive each original fallible character or escape append.
+    #[doc(hidden)]
+    fn write_string_content(&mut self, value: &str) -> Result<(), BoundedJsonError> {
+        write_string_content_scalar(value, self)
+    }
     /// Write the separator and quoted wire name for a derived field.
     #[doc(hidden)]
     fn write_field_prefix(&mut self, first: bool, key: &str) -> Result<(), BoundedJsonError> {
@@ -122,6 +127,10 @@ impl JsonWriteSink for UnboundedJsonSink<'_> {
         self.output.push_str(value);
         Ok(())
     }
+    fn write_string_content(&mut self, value: &str) -> Result<(), BoundedJsonError> {
+        super::escape::write_content(value, self.output);
+        Ok(())
+    }
     fn reserve(&mut self, additional: usize) -> Result<(), BoundedJsonError> {
         self.output.reserve(additional);
         Ok(())
@@ -169,6 +178,18 @@ impl JsonWriteSink for CountingJsonSink {
     }
     fn push_str(&mut self, value: &str) -> Result<(), BoundedJsonError> {
         self.admit(value.len())
+    }
+    fn write_string_content(&mut self, value: &str) -> Result<(), BoundedJsonError> {
+        // Escaping cannot shorten UTF-8. On refusal, the scalar writer stops at the
+        // original accepted prefix even if the serializer catches the sink error.
+        if value.len() > self.limit - self.length {
+            return write_string_content_scalar(value, self);
+        }
+        let start = self.length;
+        super::escape::try_write_content(value, |chunk| self.admit(chunk.len())).or_else(|_| {
+            self.length = start;
+            write_string_content_scalar(value, self)
+        })
     }
     fn begin_container(&mut self) -> Result<(), BoundedJsonError> {
         let next = self
@@ -302,6 +323,18 @@ impl JsonWriteSink for ExactBoxedJsonSink<'_> {
         }
         Ok(())
     }
+    fn write_string_content(&mut self, value: &str) -> Result<(), BoundedJsonError> {
+        if value.len() > self.output.len() - self.length {
+            return write_string_content_scalar(value, self);
+        }
+        let start = self.length;
+        super::escape::try_write_content(value, |chunk| self.push_str(chunk)).or_else(|_| {
+            // Only the cursor owns initialized bytes; replay preserves the fallible
+            // append boundaries of an escape or UTF-8 run that did not fit.
+            self.length = start;
+            write_string_content_scalar(value, self)
+        })
+    }
     fn begin_container(&mut self) -> Result<(), BoundedJsonError> {
         let next = self
             .depth
@@ -389,9 +422,9 @@ where
     // slice. `MaybeUninit<u8>` and `u8` have identical layouts, and ownership
     // transfers without reallocating the destination.
     let output = unsafe { Box::from_raw(Box::into_raw(output) as *mut [u8]) };
-    if std::str::from_utf8(&output).is_err() {
-        return Err(BoundedJsonError::LengthMismatch);
-    }
+    // The boxed sink only appends complete `&str` slices and UTF-8-encoded
+    // chars. Its checked final length covers the whole destination.
+    debug_assert!(std::str::from_utf8(&output).is_ok());
     Ok(output)
 }
 /// Serialize `value` only when its compact JSON body fits in `max_bytes`.
@@ -427,6 +460,25 @@ pub fn to_json_bounded_boxed<T: JsonSerialize + ?Sized>(
 ) -> Result<Box<[u8]>, BoundedJsonError> {
     to_json_bounded_boxed_with_allocator(value, max_bytes, allocate_exact_json_destination)
 }
+
+/// Count the compact JSON bytes for a native value inside `enclosing_depth` containers.
+///
+/// Use zero at the document root. Only bytes belonging to `value` count toward
+/// `max_bytes`. The counter applies the final writer's byte and nesting limits
+/// in wire order, without allocating a destination.
+pub fn bounded_json_value_len_at_depth(
+    value: &Value,
+    max_bytes: usize,
+    enclosing_depth: usize,
+) -> Result<usize, BoundedJsonError> {
+    let mut counter = CountingJsonSink {
+        depth: enclosing_depth,
+        ..CountingJsonSink::new(max_bytes)
+    };
+    write_value_to(value, &mut counter, enclosing_depth)?;
+    Ok(counter.length)
+}
+
 #[cfg(test)]
 std::thread_local! {
     static DESTINATION_ALLOCATION_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -448,36 +500,27 @@ pub fn write_json_string_to<S: JsonWriteSink + ?Sized>(
     output.push('"')
 }
 
-enum JsonStringContent<'a> {
-    Character(char),
-    Text(&'a str),
-}
-
-fn visit_json_string_content<E>(
+fn write_string_content_scalar<S: JsonWriteSink + ?Sized>(
     value: &str,
-    mut visitor: impl FnMut(JsonStringContent<'_>) -> Result<(), E>,
-) -> Result<(), E> {
+    output: &mut S,
+) -> Result<(), BoundedJsonError> {
     for character in value.chars() {
         match character {
-            '"' => visitor(JsonStringContent::Text("\\\""))?,
-            '\\' => visitor(JsonStringContent::Text("\\\\"))?,
-            '\n' => visitor(JsonStringContent::Text("\\n"))?,
-            '\r' => visitor(JsonStringContent::Text("\\r"))?,
-            '\t' => visitor(JsonStringContent::Text("\\t"))?,
-            '\u{08}' => visitor(JsonStringContent::Text("\\b"))?,
-            '\u{0C}' => visitor(JsonStringContent::Text("\\f"))?,
+            '"' => output.push_str("\\\"")?,
+            '\\' => output.push_str("\\\\")?,
+            '\n' => output.push_str("\\n")?,
+            '\r' => output.push_str("\\r")?,
+            '\t' => output.push_str("\\t")?,
+            '\u{08}' => output.push_str("\\b")?,
+            '\u{0C}' => output.push_str("\\f")?,
             control if (control as u32) < 0x20 => {
                 const HEX: &[u8; 16] = b"0123456789abcdef";
                 let byte = control as u8;
-                visitor(JsonStringContent::Text("\\u00"))?;
-                visitor(JsonStringContent::Character(
-                    HEX[(byte >> 4) as usize] as char,
-                ))?;
-                visitor(JsonStringContent::Character(
-                    HEX[(byte & 0x0f) as usize] as char,
-                ))?;
+                output.push_str("\\u00")?;
+                output.push(HEX[(byte >> 4) as usize] as char)?;
+                output.push(HEX[(byte & 0x0f) as usize] as char)?;
             }
-            ordinary => visitor(JsonStringContent::Character(ordinary))?,
+            ordinary => output.push(ordinary)?,
         }
     }
     Ok(())
@@ -492,10 +535,7 @@ pub fn write_json_string_content_to<S: JsonWriteSink + ?Sized>(
     value: &str,
     output: &mut S,
 ) -> Result<(), BoundedJsonError> {
-    visit_json_string_content(value, |content| match content {
-        JsonStringContent::Character(character) => output.push(character),
-        JsonStringContent::Text(text) => output.push_str(text),
-    })
+    output.write_string_content(value)
 }
 
 /// Stream one [`fmt::Display`] value as a JSON string without staging its text.
@@ -1346,6 +1386,45 @@ mod tests {
         collections::BTreeMap,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn private_string_sinks_preserve_each_scalar_refusal_prefix() {
+        for value in ["abc🦀déf", "a\0雪\u{001f}", "x\\\t\n\u{000b}y"] {
+            let mut wire = String::new();
+            super::super::escape::write_content(value, &mut wire);
+            for cap in 1..=wire.len() + 1 {
+                let mut reference_count = CountingJsonSink::new(cap);
+                let mut count = CountingJsonSink::new(cap);
+                reference_count.push('[').unwrap();
+                count.push('[').unwrap();
+                let expected = write_string_content_scalar(value, &mut reference_count);
+                assert_eq!(
+                    count.write_string_content(value),
+                    expected,
+                    "{value:?} {cap}"
+                );
+                assert_eq!(count.length, reference_count.length, "{value:?} {cap}");
+
+                let mut reference_bytes = String::new();
+                let mut reference = ExactJsonSink::new(&mut reference_bytes, cap);
+                let mut storage = vec![MaybeUninit::new(0_u8); cap];
+                let mut exact = ExactBoxedJsonSink::new(&mut storage);
+                reference.push('[').unwrap();
+                exact.push('[').unwrap();
+                let expected = write_string_content_scalar(value, &mut reference);
+                assert_eq!(
+                    exact.write_string_content(value),
+                    expected,
+                    "{value:?} {cap}"
+                );
+                let accepted = exact.length;
+                assert_eq!(accepted, reference_bytes.len(), "{value:?} {cap}");
+                // SAFETY: every slot was initialized to zero before the writer ran.
+                let bytes = unsafe { storage[..accepted].assume_init_ref() };
+                assert_eq!(bytes, reference_bytes.as_bytes(), "{value:?} {cap}");
+            }
+        }
+    }
     #[derive(crate::derive::JsonSerialize)]
     struct Payload {
         label: String,
@@ -2038,6 +2117,36 @@ mod empty_terminal_tests {
     //! Empty terminal containers share the parser's original structural boundary.
 
     use super::*;
+
+    #[test]
+    fn subtree_length_agrees_with_the_boxed_writer_at_enclosing_depth() {
+        let max_depth = MAX_JSON_VALUE_NESTING_DEPTH;
+        for value in [
+            Value::from("🦀\\\""),
+            Value::Array(vec![]),
+            Value::Object(BTreeMap::new()),
+            Value::Array(vec![Value::Null]),
+        ] {
+            let len = to_json_bounded_boxed(&value, usize::MAX).unwrap().len();
+            for depth in [0, 3, max_depth - 2, max_depth - 1, max_depth] {
+                let wrapped = (0..depth).fold(value.clone(), |child, _| Value::Array(vec![child]));
+                let measured = bounded_json_value_len_at_depth(&value, len, depth);
+                let written = to_json_bounded_boxed(&wrapped, usize::MAX)
+                    .map(|bytes| bytes.len() - 2 * depth);
+                assert_eq!(measured, written);
+                if measured.is_ok() {
+                    assert_eq!(
+                        bounded_json_value_len_at_depth(&value, len - 1, depth),
+                        Err(BoundedJsonError::BodyTooLarge)
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            bounded_json_value_len_at_depth(&Value::Null, usize::MAX, usize::MAX),
+            Err(BoundedJsonError::Unsupported)
+        );
+    }
 
     fn nested_empty(containers: usize, object: bool, alternate: bool) -> (Value, String) {
         let (mut value, mut text) = if object {

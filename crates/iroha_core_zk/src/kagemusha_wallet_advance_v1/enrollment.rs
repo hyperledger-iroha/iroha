@@ -472,6 +472,11 @@ where
         let mut found = None;
         for slot in self.slots()? {
             let Some(intent) = self.read_intent_for_enrollment_search(&slot)? else {
+                // Retained custody of another scheme that never reached its intent is
+                // classified read-only from its exact phase originals, never reconciled.
+                if self.foreign_enrollment_without_intent(&slot)? {
+                    continue;
+                }
                 // A missing intent is not permission to replace a surviving key or wallet.
                 // Reconcile first, preserving unknown key/storage answers on older Android.
                 match self.status(&slot) {

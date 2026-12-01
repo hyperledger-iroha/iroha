@@ -22,6 +22,7 @@ iroha_primitives = { path = "../iroha_primitives", default-features = false }
 ivm_abi = { path = "../ivm_abi" }
 ivm_artifact_admission = { path = "../ivm_artifact_admission" }
 kotodama_surface = { path = "../kotodama_surface" }
+kotodama_verify = { path = "../kotodama_verify" }
 norito = { path = "../norito", default-features = false, features = ["node-codec"] }
 rayon.workspace = true
 

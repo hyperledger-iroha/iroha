@@ -11,6 +11,51 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 import check_parliament_ballot_arena_sufficiency as check
 
+RUNNER_PATH = SCRIPTS.parent / "docs/validation/parliament_ballot_arena_sufficiency/run_validation.py"
+RUNNER_SPEC = importlib.util.spec_from_file_location("arena_validation_runner", RUNNER_PATH)
+runner = importlib.util.module_from_spec(RUNNER_SPEC)
+RUNNER_SPEC.loader.exec_module(runner)
+
+
+def test_runner_resolves_toolchain_and_caller_relative_oracle(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runner, "OUT", tmp_path)
+    oracle = tmp_path / "arena oracle"
+    oracle.touch(mode=0o700)
+    monkeypatch.setattr(sys, "argv", ["run_validation.py", "--oracle", oracle.name])
+    sysroot = tmp_path / "rust toolchain"
+    rustdoc = sysroot / "share/doc/rust/html/src"
+    rustdoc.mkdir(parents=True)
+    with patch.object(runner.subprocess, "check_output", return_value=f"{sysroot}\n") as rustc:
+        with patch.object(runner.subprocess, "Popen") as child:
+            child.return_value.wait.side_effect = [2, 0, 0, 0, 0, 0]
+            runner.main()
+    rustc.assert_called_once_with(["rustc", "--print", "sysroot"], cwd=SCRIPTS.parent, text=True)
+    rows = json.loads((tmp_path / "validation-receipt.json").read_text())["commands"]
+    commands = {row["label"]: row["command"] for row in rows}
+    source, native = commands["source-model"], commands["native-oracle"]
+    assert source[source.index("--rustdoc-root") + 1] == str(rustdoc)
+    assert native[native.index("--oracle") + 1] == str(oracle.resolve())
+    assert source[0] == native[0] == commands["python-tests"][0] == sys.executable
+
+
+@pytest.mark.parametrize("args", [[], ["--oracle", "missing"], ["--oracle", "nonexecutable"]])
+def test_runner_rejects_invalid_oracle_before_checks(args, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "nonexecutable").touch(mode=0o600)
+    monkeypatch.setattr(sys, "argv", ["run_validation.py", *args])
+    with patch.object(runner, "validation_commands") as commands, pytest.raises(SystemExit) as error:
+        runner.main()
+    assert error.value.code == 2
+    assert "--oracle" in capsys.readouterr().err
+    commands.assert_not_called()
+
+
+def test_runner_identifies_missing_rust_docs_component(tmp_path):
+    with patch.object(runner.subprocess, "check_output", return_value=str(tmp_path)):
+        with pytest.raises(FileNotFoundError, match="rustup component add rust-docs"):
+            runner.validation_commands(tmp_path / "oracle")
+
 
 def test_frontend_spatial_envelope_covers_every_buddy_order():
     proof = check.frontend_spatial_proof()

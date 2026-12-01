@@ -1,0 +1,23 @@
+{
+  "schema": "sora-cars.native-segmented-sdk-fixture.v1",
+  "case": "zero-motion",
+  "scope": "Exact native public-bundle request and separately CLI-verified JSON report under synthetic signed local fixture trust. Browser parsing remains endpoint-reported; no binary report parity, deployed finality, producer transition, settlement or composed-security claim.",
+  "components": 1,
+  "proofs": 1,
+  "source_commit": "7667e62b72bb48d3891269d39e69fc4437f43439",
+  "source_manifest": "javascript/iroha_js/test/fixtures/game-finalized-segmented-v1/zero-motion/provenance.json",
+  "source_manifest_sha256": "1bd39f211a96f3c21b69017fbfa18ddb846d26640f24a82d0fedbf3f39b318a4",
+  "native_gate_sha256": "762e4661963ea36bbbb92ef59c134b544c149a7daa7a3bd23a31a21e6ac75df2",
+  "files": [
+    {
+      "file": "request.nrt",
+      "bytes": 218,
+      "sha256": "054f2667959ba3f1146e6dc3cd212d522c7cca0a1353e111b679eb29e7e0f8eb"
+    },
+    {
+      "file": "report.json",
+      "bytes": 3890,
+      "sha256": "43fce296cdb667205caaee26defdf8d99f70b122172250bd7cb358e9304864e6"
+    }
+  ]
+}

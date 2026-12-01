@@ -445,7 +445,7 @@ fn malformed_geometry_widths_public_cells_and_all_field_coordinates_fail() {
             let mut changed = complete;
             changed[column] = invalid;
             assert!(matches!(project_base_row(index, &changed),
-                Err(Error::NonCanonicalGoldilocksElement { indices, .. }) if indices == [column]));
+                Err(Error::NonCanonicalGoldilocksElement { indices, .. }) if indices == [column, index.get()]));
         }
     }
     for column in 0..COMMITTED_COLUMN_COUNT {

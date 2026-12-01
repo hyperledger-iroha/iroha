@@ -244,6 +244,28 @@ fn verified_beacon_seed_and_pairing_error_precedence_use_fixed_scratch() {
         );
         let (transcript, partials) = transcript_and_partials::<P>(b"valid");
         let mut invalid = partials[0];
+        for bytes in [
+            [0; THRESHOLD_BLS_PUBLIC_KEY_BYTES],
+            G2Affine::identity().to_compressed(),
+        ] {
+            invalid.proof_x = bytes;
+            assert_eq!(
+                without_allocations(|| transcript.verify_partial_signature(b"valid", &invalid)),
+                Err(ThresholdBlsError::InvalidPartialSignatureProof)
+            );
+        }
+        invalid = partials[0];
+        for bytes in [
+            [0; THRESHOLD_BLS_SIGNATURE_BYTES],
+            G1Affine::identity().to_compressed(),
+        ] {
+            invalid.proof_y = bytes;
+            assert_eq!(
+                without_allocations(|| transcript.verify_partial_signature(b"valid", &invalid)),
+                Err(ThresholdBlsError::InvalidPartialSignatureProof)
+            );
+        }
+        invalid = partials[0];
         invalid.z_s = [0xff; 32];
         assert_eq!(
             without_allocations(|| transcript.combine_partial_signatures(b"valid", &[invalid])),

@@ -602,6 +602,10 @@ mod addition_tests {
             expected.extend([composition.host, composition.registry]);
             expected.extend(composition.addition.definitions());
         }
+        // Every native bundle that answers `iroha.custom` has one multisig registration successor.
+        for composition in catalog.multisig_registration_compositions.values() {
+            expected.extend(composition.definitions());
+        }
         // Spartan publishes a distinct native ledger implementation for each supported
         // predecessor owner, retaining that owner's services and storage dependencies.
         expected.extend(catalog.spartan_predecessors.values().copied());

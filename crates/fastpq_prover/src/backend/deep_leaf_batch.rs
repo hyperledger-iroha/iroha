@@ -21,7 +21,7 @@ use crate::{DigestExecutionV1, Error, Result};
 use fastpq_isi::keccak256::{Sha3_256V1, Sha3Digest256V1 as Digest};
 use rayon::prelude::*;
 /// Bound independent of worker count, witness, transcript or device availability.
-pub(super) const CAPACITY: usize = 1024;
+pub(super) const CAPACITY: usize = crate::keccak_batch::CPU_MAX_JOBS;
 /// Leaves packed and hashed by one sequential scalar job of a run. A run's job
 /// count is its length over this extent, independent of the worker count.
 const RUN_JOB_LEAVES: usize = 256;
@@ -56,17 +56,35 @@ pub(super) fn preflight_execution(execution: DigestExecutionV1) -> Result<()> {
 /// retained per-job SHA3 owners and every concurrent Keccak permutation scratch.
 /// Paired SIMD retains state25 + saved25 + scratch35 two-lane cells.
 /// Charge that per job conservatively; scalar execution uses fewer cells.
-pub(super) fn payload_bytes(binding: &Context, oracle: Oracle, leaf_bytes: usize) -> Result<usize> {
+pub(super) fn payload_bytes(
+    binding: &Context,
+    oracle: Oracle,
+    leaf_bytes: usize,
+    stripe_leaves: usize,
+    execution: DigestExecutionV1,
+) -> Result<usize> {
     let body = binding
         .tree_frame_bytes(oracle)
         .map_err(|e| binding_error(&e))?;
     if body > MAX_PREPARED_HASH_FRAME_BYTES {
         return Err(invalid("compact tree body exceeds its fixed bound"));
     }
+    // CPU workers and selected openings retain their original bound. A device
+    // commitment stages up to one submission, always within its stripe.
+    let count = CAPACITY.max(stripe_leaves.min(submission_capacity(execution)));
+    // Only the at-most-CAPACITY CPU jobs need a working prefix and paired
+    // permutation scratch. Every prepared frame borrows its immutable prefix.
+    let cpu_scratch = mul(
+        CAPACITY,
+        Sha3_256V1::RETAINED_BYTES + 85 * 2 * size_of::<u64>(),
+    )?;
     add(
-        crate::keccak_batch::device_payload_bytes(CAPACITY, mul(CAPACITY, body)?)?,
+        add(
+            crate::keccak_batch::device_payload_bytes(count, mul(count, body)?)?,
+            cpu_scratch,
+        )?,
         mul(
-            CAPACITY,
+            count,
             add(
                 leaf_bytes,
                 add(
@@ -74,25 +92,35 @@ pub(super) fn payload_bytes(binding: &Context, oracle: Oracle, leaf_bytes: usize
                     Digest::BYTES
                         + 2 * size_of::<usize>()
                         + size_of::<Result<()>>()
-                        + size_of::<Result<PreparedHashFrame>>()
-                        + size_of::<PreparedHashFrame>()
-                        + Sha3_256V1::RETAINED_BYTES
-                        + size_of::<crate::keccak_batch::Job<'_>>()
-                        + 85 * 2 * size_of::<u64>(),
+                        + size_of::<Result<PreparedHashFrame<'_>>>()
+                        + size_of::<PreparedHashFrame<'_>>()
+                        + size_of::<crate::keccak_batch::Job<'_>>(),
                 )?,
             )?,
         )?,
     )
 }
+
+/// Maximum independent continuations in one submission for this executor.
+pub(super) const fn submission_capacity(execution: DigestExecutionV1) -> usize {
+    match execution {
+        DigestExecutionV1::Cpu => CAPACITY,
+        #[cfg(feature = "fastpq-gpu")]
+        DigestExecutionV1::Device(_) => crate::keccak_batch::MAX_JOBS,
+    }
+}
 /// Hash already-owned canonical bodies in fixed index order.
 #[cfg(any(test, feature = "fastpq-gpu", feature = "simd"))]
 pub(super) fn execute_prepared(
-    frames: &[PreparedHashFrame],
+    frames: &[PreparedHashFrame<'_>],
     output: &mut [[u8; 32]],
     execution: DigestExecutionV1,
 ) -> Result<()> {
     preflight_execution(execution)?;
-    if frames.is_empty() || frames.len() > CAPACITY || frames.len() != output.len() {
+    if frames.is_empty()
+        || frames.len() > submission_capacity(execution)
+        || frames.len() != output.len()
+    {
         return Err(invalid(
             "compact prepared batch has another exact bounded shape",
         ));
@@ -265,7 +293,8 @@ fn hash_run_job(
     }
     Ok(())
 }
-/// Stage a run for a required device in batches of at most [`CAPACITY`].
+/// Pack and frame each device batch in one parallel pass. Each worker reads
+/// the payload it just wrote while that row is still in its local cache.
 #[cfg(feature = "fastpq-gpu")]
 fn hash_run_staged(
     binding: &Context,
@@ -276,30 +305,24 @@ fn hash_run_staged(
     output: &mut [[u8; 32]],
     execution: DigestExecutionV1,
 ) -> Result<()> {
+    let capacity = submission_capacity(execution);
     let mut payloads =
-        SecretPolynomial::<u8>::zeroed(mul(output.len().min(CAPACITY), leaf_bytes)?)?;
-    let mut indices = [0; CAPACITY];
-    for (batch, digests) in output.chunks_mut(CAPACITY).enumerate() {
-        let start = batch * CAPACITY;
+        SecretPolynomial::<u8>::zeroed(mul(output.len().min(capacity), leaf_bytes)?)?;
+    for (batch, digests) in output.chunks_mut(capacity).enumerate() {
+        let start = batch * capacity;
         let staged = &mut payloads[..digests.len() * leaf_bytes];
-        let results = staged
+        let frames = staged
             .par_chunks_exact_mut(leaf_bytes)
             .enumerate()
-            .map(|(position, payload)| pack(start + position, payload))
-            .collect::<Vec<Result<()>>>();
-        results.into_iter().collect::<Result<()>>()?;
-        for (position, slot) in indices[..digests.len()].iter_mut().enumerate() {
-            *slot = index(start + position);
-        }
-        hash(
-            binding,
-            oracle,
-            &indices[..digests.len()],
-            staged,
-            leaf_bytes,
-            digests,
-            execution,
-        )?;
+            .map(|(position, payload)| {
+                let offset = start + position;
+                pack(offset, payload)?;
+                binding.prepare_leaf(oracle, run_leaf_index(index, offset)?, payload)
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        execute_prepared(&frames, digests, execution)?;
     }
     Ok(())
 }

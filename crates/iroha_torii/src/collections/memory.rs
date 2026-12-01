@@ -235,6 +235,84 @@ pub fn path_copy_bytes(name: &str, value: Option<&Value>) -> Result<usize, Colle
     Ok(bytes)
 }
 
+/// Containers and keys that projecting the `count` selected paths (`path(i)`) builds for
+/// every row: each map of the selected-path trie is one owned B-tree holding its
+/// distinct keys, and each key is an exact-length copy of its segment. The selected
+/// values' heap comes on top, per row. `None` when one path also names a map of
+/// another (that row graph reuses a copied value as a container) or when a path is
+/// selected twice (projecting the repeat allocates its last key again before the map
+/// drops it): the caller then keeps the per-path charge. Computing the shape allocates
+/// nothing.
+pub fn projection_shape_bytes<'p>(
+    count: usize,
+    path: impl Fn(usize) -> &'p str,
+) -> Result<Option<usize>, CollectionError> {
+    let depth = |index: usize| path(index).split('.').count();
+    for shorter in 0..count {
+        for longer in 0..count {
+            let segments = depth(shorter);
+            let contains = depth(longer) > segments
+                && path_prefix(path(longer), segments) == Some(path(shorter));
+            let repeats = longer != shorter && path(longer) == path(shorter);
+            if contains || repeats {
+                return Ok(None);
+            }
+        }
+    }
+    let mut bytes = 0;
+    // Each map is identified by the path prefix that leads to it; the root by depth 0.
+    for owner in 0..count {
+        for level in 0..depth(owner) {
+            let node = path_prefix(path(owner), level);
+            let first_owner = (0..owner).all(|earlier| {
+                depth(earlier) <= level || path_prefix(path(earlier), level) != node
+            });
+            if !first_owner {
+                continue;
+            }
+            let mut children = 0;
+            for child in 0..count {
+                if depth(child) <= level || path_prefix(path(child), level) != node {
+                    continue;
+                }
+                let key = path_prefix(path(child), level + 1);
+                let first_key = (0..child).all(|earlier| {
+                    depth(earlier) <= level || path_prefix(path(earlier), level + 1) != key
+                });
+                if first_key {
+                    children += 1;
+                    let segment = path(child).split('.').nth(level).unwrap_or_default();
+                    bytes = add(bytes, segment.len())?;
+                }
+            }
+            bytes = add(
+                bytes,
+                norito::core::owned_btree_allocation_bytes::<String, Value>(children)
+                    .map_err(|_| capacity("projection containers"))?,
+            )?;
+        }
+    }
+    Ok(Some(bytes))
+}
+
+/// The first `segments` dot-separated segments of `path` (empty for zero), or `None`
+/// when it has fewer.
+fn path_prefix(path: &str, segments: usize) -> Option<&str> {
+    if segments == 0 {
+        return Some("");
+    }
+    let mut seen = 0;
+    for (index, byte) in path.bytes().enumerate() {
+        if byte == b'.' {
+            seen += 1;
+            if seen == segments {
+                return Some(&path[..index]);
+            }
+        }
+    }
+    (seen + 1 == segments).then_some(path)
+}
+
 fn capacity_error() -> CollectionError {
     capacity("accounting")
 }
@@ -367,5 +445,56 @@ mod service_depth_tests {
             source.json_serialize_to(sink)
         });
         assert_eq!(manual.visits.get(), 1);
+    }
+
+    #[test]
+    fn projection_shape_counts_one_container_per_trie_map() {
+        let leaf =
+            |entries| norito::core::owned_btree_allocation_bytes::<String, Value>(entries).unwrap();
+        let shape =
+            |paths: &[&'static str]| projection_shape_bytes(paths.len(), |i| paths[i]).unwrap();
+        assert_eq!(
+            shape(&["height", "hash", "created_at"]),
+            Some(leaf(3) + "height".len() + "hash".len() + "created_at".len())
+        );
+        // Shared prefixes share one nested map.
+        assert_eq!(
+            shape(&["box.wire_id", "box.framed_sha256", "kind"]),
+            Some(
+                leaf(2)
+                    + "box".len()
+                    + "kind".len()
+                    + leaf(2)
+                    + "wire_id".len()
+                    + "framed_sha256".len()
+            )
+        );
+        assert_eq!(
+            shape(&["a.b.c", "a.b.d", "a.e"]),
+            Some(leaf(1) + 1 + leaf(2) + 2 + leaf(2) + 2),
+            "root holds a; a holds b and e; a.b holds c and d"
+        );
+        // A path that is also another path's container keeps the per-path charge.
+        assert_eq!(shape(&["metadata", "metadata.tier"]), None);
+        assert_eq!(shape(&["metadata.tier", "metadata"]), None);
+        // A repeated path allocates its last key a second time: per-path charge too.
+        assert_eq!(shape(&["height", "hash", "height"]), None);
+        assert_eq!(shape(&["metadata.tier", "metadata.tier"]), None);
+        assert_eq!(
+            shape(&["meta", "metadata.tier"]).map(|_| ()),
+            Some(()),
+            "only whole segments nest"
+        );
+        assert_eq!(shape(&[]), Some(0));
+    }
+
+    #[test]
+    fn path_prefix_cuts_whole_segments() {
+        assert_eq!(path_prefix("a.b.c", 0), Some(""));
+        assert_eq!(path_prefix("a.b.c", 1), Some("a"));
+        assert_eq!(path_prefix("a.b.c", 2), Some("a.b"));
+        assert_eq!(path_prefix("a.b.c", 3), Some("a.b.c"));
+        assert_eq!(path_prefix("a.b.c", 4), None);
+        assert_eq!(path_prefix("height", 1), Some("height"));
     }
 }

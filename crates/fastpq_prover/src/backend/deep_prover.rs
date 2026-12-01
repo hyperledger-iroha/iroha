@@ -29,7 +29,9 @@ use super::{
     deep_masked_replay::{
         MaskedReplayPlan, MaskedTraceReplay, ReplayLimits, TRACE_MASK_COEFFICIENTS,
     },
-    deep_node_cache::{CommittedNodes, NodeCachePlan, PendingNodes, opening_payload_bytes},
+    deep_node_cache::{
+        CommittedNodes, NodeCachePlan, PendingNodes, opening_payload_bytes, rebuilt_sibling_bound,
+    },
     deep_polynomial::{DeepPolynomial, DeepPolynomialSource, WORKSPACE_BYTES},
     deep_proof::{
         self, DeepProof, FriGroup, FriRound, FriValues, OodAnswers, OpeningPlans,
@@ -186,13 +188,14 @@ impl<'a, R: DeepRelation> ProducerPlan<'a, R> {
         })
     }
 
-    /// Execute exactly the preflighted attempt; aborts never reuse entropy.
+    /// Prepare the source inside the admitted attempt so projection failures
+    /// reach the observer before entropy is sampled.
     pub(super) fn build(
         self,
-        columns: OwnedTraceSource,
+        source: impl FnOnce() -> Result<OwnedTraceSource>,
         rng: &mut impl TryCryptoRng,
     ) -> Result<Vec<u8>> {
-        self.build_with_replay(rng, |limits, rng| columns.into_replay(limits, rng))
+        self.build_with_replay(rng, |limits, rng| source()?.into_replay(limits, rng))
     }
 
     /// Preserve malformed borrowed-source controls without a second normal API.
@@ -247,7 +250,7 @@ impl<'a, R: DeepRelation> ProducerPlan<'a, R> {
                 "DEEP producer did not begin with dummy transcript message",
             ));
         }
-        // Initialization consumes and clears the physical source before any tree
+        // Initialize replay on the projected source allocation before any tree
         // cache is allocated, preserving the original transcript/RNG order.
         let mut replay = initialize(replay_limits, rng)?;
         if replay.plan() != replay_plan {
@@ -790,22 +793,26 @@ fn hash_call_charges(openings: &OpeningPlans, tree_hashes: usize) -> Result<usiz
             2,
         )?,
     )?;
-    // Cached openings regenerate queried leaves and leaf-level siblings,
-    // then reconstruct each original root once before DTO publication.
-    let opening_hashes = |plan: &super::merkle_multiproof::MultiproofPlan| -> Result<usize> {
-        add(
-            plan.work().queried_leaves
-                + plan
-                    .sibling_positions()
-                    .iter()
-                    .filter(|p| p.level == 0)
-                    .count(),
-            plan.work().parent_hashes,
-        )
-    };
-    let mut cached_opening_hashes = mul(2, opening_hashes(&openings.initial)?)?;
-    for plan in &openings.rounds {
-        cached_opening_hashes = add(cached_opening_hashes, opening_hashes(plan)?)?;
+    // Cached openings regenerate selected leaves and omitted internal siblings
+    // before reconstructing the original root once.
+    let opening_hashes =
+        |leaves, plan: &super::merkle_multiproof::MultiproofPlan| -> Result<usize> {
+            add(
+                plan.work().queried_leaves
+                    + plan
+                        .sibling_positions()
+                        .iter()
+                        .filter(|p| p.level == 0)
+                        .count(),
+                add(
+                    plan.work().parent_hashes,
+                    rebuilt_sibling_bound(leaves, QUERY_COUNT),
+                )?,
+            )
+        };
+    let mut cached_opening_hashes = mul(2, opening_hashes(LDE_ROWS, &openings.initial)?)?;
+    for (leaves, plan) in deep_proof::GROUP_LEAVES.into_iter().zip(&openings.rounds) {
+        cached_opening_hashes = add(cached_opening_hashes, opening_hashes(leaves, plan)?)?;
     }
     // Ten whole raw SHAKE tapes, nine chain commitments and one OOD H per
     // prover/verifier replay, plus the eight independent cold SHA3 device KATs.
@@ -865,6 +872,7 @@ fn keccak_permutation_charges(binding: &Context, openings: &OpeningPlans) -> Res
                 )?,
             )?;
             parent_hashes = add(parent_hashes, mul(2, plan.work().parent_hashes)?)?;
+            parent_hashes = add(parent_hashes, rebuilt_sibling_bound(leaves, QUERY_COUNT))?;
         } else {
             leaf_hashes = add(leaf_hashes, 1)?;
             parent_hashes = add(parent_hashes, 1)?;
@@ -939,16 +947,15 @@ fn encode_bounded(proof: &DeepProof, maximum: usize) -> Result<Vec<u8>> {
     }
     Ok(output)
 }
-/// Keep the established quotient-phase pool reserve and each row/coefficient
-/// live-staging envelope. SHA3 row/coefficient forecasts do not include root
-/// tables: those public tables can persist from an earlier exact-root FFT in
-/// the same process. Charge both full caches outside every phase maximum: the
-/// device's stage tables and the CPU transform's root-power tables.
+/// The idle Metal pool, public device stage tables and CPU root-power cache
+/// may persist while any phase runs. Charge them alongside the largest
+/// live phase, which includes its own active allocations and staging.
 fn active_phase_payload(quotient: usize, rows: usize, coefficients: usize) -> Result<usize> {
     add(
-        add(quotient, crate::gpu_memory::METAL_POOL_MAX_CACHED_BYTES)?
-            .max(rows)
-            .max(coefficients),
+        add(
+            quotient.max(rows).max(coefficients),
+            crate::gpu_memory::METAL_POOL_MAX_CACHED_BYTES,
+        )?,
         add(
             crate::gpu_memory::METAL_TWIDDLE_PAYLOAD_ALLOWANCE,
             crate::cyclotomic::ROOT_TABLE_CACHE_MAX_BYTES,

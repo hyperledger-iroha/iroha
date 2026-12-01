@@ -1,8 +1,16 @@
-//! Retained, bounded payload input for publishing an already prepared native CAR plan.
+//! Retained, bounded payload input for publishing a native CAR plan.
 //!
+//! [`SourceCarInput`] derives the plan of an unprepared file or directory; [`PreparedCarInput`]
+//! pairs an already prepared plan with its flattened payload file. Neither retains payload bytes.
 //! Acquisition authenticates local file custody and exact length, not payload commitments.
-//! Callers must verify the plan, manifest and complete stream before publication. The original
-//! descriptor and its ancestors remain retained across every verification and upload pass.
+//! Callers must verify the plan, manifest and complete stream before publication. A payload file's
+//! original descriptor and ancestors remain retained across every verification and upload pass; a
+//! directory source retains its root and compares every file and directory with its acquisition
+//! snapshot.
+
+mod source;
+
+pub use source::{SourceCarInput, SourcePayloadReader};
 
 use crate::CarBuildPlan;
 use iroha_fs::{FileSnapshot, RetainedFile};
@@ -11,7 +19,7 @@ use std::{
     path::Path,
 };
 
-/// Maximum on-disk payload accepted by prepared publication; never an in-memory allocation.
+/// Maximum on-disk payload accepted for streaming publication; never an in-memory allocation.
 pub const MAX_STREAMING_INPUT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// A reviewed plan and the exact retained file containing its flattened payload.

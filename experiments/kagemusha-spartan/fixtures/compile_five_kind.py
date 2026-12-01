@@ -87,6 +87,13 @@ def recheck_fixed_point(final, env):
               if final.with_suffix(f".round-{round_no}.unqualified.norito").is_file()]
     if not rounds or rounds != list(range(1, rounds[-1] + 1)):
         raise ValueError("missing consecutive fixed-point compiler outputs")
+    # The compiler returns after one confirming round, so the only rounds equal
+    # to their predecessor are the last two.
+    tapes = [read_bounded(final.with_suffix(f".round-{n}.unqualified.norito"),
+                          10 * 1024 * 1024) for n in rounds]
+    repeats = [n for n in rounds[1:] if tapes[n - 1] == tapes[n - 2]]
+    if len(rounds) < 3 or repeats != rounds[-2:]:
+        raise ValueError("the compiler rounds do not end in exactly three identical rounds")
     prior = final.with_suffix(f".round-{rounds[-1]}.unqualified.norito")
     bundle = final / "program-bundle.norito"
     if prior.samefile(bundle):

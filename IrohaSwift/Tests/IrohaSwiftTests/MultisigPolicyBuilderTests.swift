@@ -20,6 +20,11 @@ final class MultisigPolicyBuilderTests: XCTestCase {
                        publicKey: secondPublicKey)
 
         let policy = try builder.build()
+        let address = try builder.buildAccountAddress()
+        let derived = try XCTUnwrap(address.multisigPolicyInfo())
+        XCTAssertEqual(derived.threshold, policy.threshold)
+        XCTAssertEqual(derived.members.count, policy.members.count)
+        XCTAssertEqual(derived.digestBlake2b256Hex, "0x" + policy.digestBlake2b256.hexUppercased())
 
         XCTAssertEqual(policy.members.count, 2)
         XCTAssertEqual(policy.threshold, 2)
@@ -33,6 +38,11 @@ final class MultisigPolicyBuilderTests: XCTestCase {
                        weight: 1,
                        publicKey: Data(repeating: 0x33, count: 32))
 
+        XCTAssertThrowsError(try builder.buildAccountAddress()) { error in
+            guard case MultisigBuilderError.thresholdNotSet = error else {
+                return XCTFail("Expected thresholdNotSet, got \(error)")
+            }
+        }
         XCTAssertThrowsError(try builder.build()) { error in
             guard case MultisigBuilderError.thresholdNotSet = error else {
                 return XCTFail("Expected thresholdNotSet, got \(error)")

@@ -15,7 +15,7 @@ use super::{
 use iroha_data_model::smart_contract::manifest::DynamicAccessHint;
 use iroha_model_base::state_path::StatePath;
 use kotodama_surface::builtins::{Builtin, BuiltinLowering, PointerConstructor};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod sum;
 use sum::{emit_sum_value, load_sum_payload, load_sum_tag, sum_layout_for_type};
@@ -2009,6 +2009,14 @@ fn lower_list_comprehension(
     let append = ctx.new_label();
     let step = ctx.new_label();
     let end = ctx.new_label();
+    // Outer variables assigned inside the comprehension are carried across its iterations.
+    let mut mutations = BTreeSet::new();
+    collect_expr_mutations(expression, &mut mutations);
+    if let Some(condition) = condition {
+        collect_expr_mutations(condition, &mut mutations);
+    }
+    mutations.retain(|name| vars.contains_key(name));
+    let carried = initialize_loop_phi(ctx, vars, &mutations);
     ctx.finish_current(Terminator::Jump(header));
     ctx.start_block(header);
     let keep_going = emit_binary(ctx, BinaryOp::Lt, index, source_len);
@@ -2019,10 +2027,11 @@ fn lower_list_comprehension(
     });
     ctx.start_block(body);
     let item_value = load_list_element(ctx, source_list, index, &source_element);
-    let mut comprehension_vars = vars.clone();
+    let mut comprehension_vars = env_with_loop_phi(ctx, vars, &carried);
     comprehension_vars.insert(item.to_owned(), item_value);
     if let Some(condition) = condition {
         let condition = lower_expr(ctx, condition, &mut comprehension_vars);
+        copy_env_to_phi(ctx, &comprehension_vars, &carried);
         ctx.finish_current(Terminator::Branch {
             cond: condition,
             then_bb: append,
@@ -2033,6 +2042,7 @@ fn lower_list_comprehension(
     }
     ctx.start_block(append);
     let value = lower_expr(ctx, expression, &mut comprehension_vars);
+    copy_env_to_phi(ctx, &comprehension_vars, &carried);
     let result_len = emit_load64_imm(ctx, result, 0);
     store_list_element(ctx, result, result_len, value, &result_element);
     ctx.current_instr(Instr::Binary {
@@ -2052,6 +2062,7 @@ fn lower_list_comprehension(
     });
     ctx.finish_current(Terminator::Jump(header));
     ctx.start_block(end);
+    apply_loop_phi(ctx, vars, &carried);
     result
 }
 fn emit_product_value_eq<'a>(
@@ -3367,60 +3378,61 @@ fn push_copy(block: &mut BasicBlock, dest: Temp, src: Temp) {
     }
     block.instrs.push(Instr::Copy { dest, src });
 }
-/// The environment and predecessor block produced by one conditional arm.
-struct ConditionalExit<'a> {
-    env: &'a HashMap<String, Temp>,
+/// The environment and predecessor block with which one branch reaches a join.
+struct BranchExit {
+    env: HashMap<String, Temp>,
     block: usize,
 }
 
-fn merge_conditional_envs(
+/// Close the current block with a jump to `join` and record the exit.
+fn finish_branch(ctx: &mut LowerCtx, env: HashMap<String, Temp>, join: Label) -> BranchExit {
+    ctx.finish_current(Terminator::Jump(join));
+    BranchExit {
+        env,
+        block: ctx.blocks.len() - 1,
+    }
+}
+
+/// Open the join block and bind every outer variable that a branch changed to its merged value.
+///
+/// Local names cannot be shadowed, so a name of the entry environment always denotes the same
+/// variable in every branch.
+fn merge_branch_envs(
     ctx: &mut LowerCtx,
     entry_env: &HashMap<String, Temp>,
-    then_branch: ConditionalExit<'_>,
-    else_branch: ConditionalExit<'_>,
+    exits: &[BranchExit],
     join_label: Label,
     vars: &mut HashMap<String, Temp>,
 ) {
-    let ConditionalExit {
-        env: then_env,
-        block: then_exit,
-    } = then_branch;
-    let ConditionalExit {
-        env: else_env,
-        block: else_exit,
-    } = else_branch;
     let mut products = Vec::new();
-    let mut mutated = BTreeSet::new();
-    for (name, entry_temp) in entry_env {
-        let then_temp = then_env.get(name).copied().unwrap_or(*entry_temp);
-        let else_temp = else_env.get(name).copied().unwrap_or(*entry_temp);
-        if then_temp != *entry_temp || else_temp != *entry_temp {
-            mutated.insert(name.clone());
-        }
-    }
-    for name in mutated {
-        let entry_temp = entry_env
-            .get(&name)
-            .copied()
-            .expect("entry env must contain variable");
-        let then_temp = then_env.get(&name).copied().unwrap_or(entry_temp);
-        let else_temp = else_env.get(&name).copied().unwrap_or(entry_temp);
+    let mutated = entry_env
+        .iter()
+        .filter(|(name, entry)| {
+            exits
+                .iter()
+                .any(|exit| exit.env.get(*name).unwrap_or(entry) != *entry)
+        })
+        .map(|(name, entry)| (name.clone(), *entry))
+        .collect::<BTreeMap<_, _>>();
+    for (name, entry_temp) in mutated {
         if let Some(ty) = ctx.product_binding_type(&name) {
             let words = runtime_value_word_types(&ty)
                 .into_iter()
                 .map(|_| ctx.new_temp())
                 .collect::<Vec<_>>();
-            copy_runtime_value_words_to_block(ctx, then_exit, then_temp, &ty, &words);
-            copy_runtime_value_words_to_block(ctx, else_exit, else_temp, &ty, &words);
+            for exit in exits {
+                let value = exit.env.get(&name).copied().unwrap_or(entry_temp);
+                copy_runtime_value_words_to_block(ctx, exit.block, value, &ty, &words);
+            }
             products.push((name, ty, words));
             continue;
         }
         let join_temp = ctx.new_temp();
-        if let Some(block) = ctx.blocks.get_mut(then_exit) {
-            push_copy(block, join_temp, then_temp);
-        }
-        if let Some(block) = ctx.blocks.get_mut(else_exit) {
-            push_copy(block, join_temp, else_temp);
+        for exit in exits {
+            let value = exit.env.get(&name).copied().unwrap_or(entry_temp);
+            if let Some(block) = ctx.blocks.get_mut(exit.block) {
+                push_copy(block, join_temp, value);
+            }
         }
         vars.insert(name, join_temp);
     }
@@ -3510,6 +3522,11 @@ fn collect_expr_reads(expr: &TypedExpr, reads: &mut BTreeSet<String>) {
         | semantic::ExprKind::ResultOk { value }
         | semantic::ExprKind::ResultErr { error: value }
         | semantic::ExprKind::Propagate { value } => collect_expr_reads(value, reads),
+        // Specifications are never lowered; see `lower_expr`.
+        semantic::ExprKind::Old(_)
+        | semantic::ExprKind::SpecResult
+        | semantic::ExprKind::Quantified { .. }
+        | semantic::ExprKind::Spec { .. } => {}
         semantic::ExprKind::Call { args, .. }
         | semantic::ExprKind::NamedCall { args, .. }
         | semantic::ExprKind::Tuple(args)
@@ -3566,7 +3583,10 @@ fn collect_statement_reads(statement: &TypedStatement, reads: &mut BTreeSet<Stri
             collect_expr_reads(value, reads);
         }
         TypedStatement::Return(Some(value)) => collect_expr_reads(value, reads),
-        TypedStatement::Return(None) | TypedStatement::Break | TypedStatement::Continue => {}
+        TypedStatement::Return(None)
+        | TypedStatement::Break
+        | TypedStatement::Continue
+        | TypedStatement::Prove(_) => {}
         TypedStatement::If {
             cond,
             then_branch,
@@ -3630,35 +3650,49 @@ fn collect_block_mutations(block: &TypedBlock, mutations: &mut BTreeSet<String>)
 }
 fn collect_statement_mutations(statement: &TypedStatement, mutations: &mut BTreeSet<String>) {
     match statement.kind() {
-        TypedStatement::Let { name, .. } => {
+        TypedStatement::Let { name, value } => {
             mutations.insert(name.clone());
+            collect_expr_mutations(value, mutations);
         }
         TypedStatement::If {
+            cond,
             then_branch,
             else_branch,
-            ..
         } => {
+            collect_expr_mutations(cond, mutations);
             collect_block_mutations(then_branch, mutations);
             if let Some(else_branch) = else_branch {
                 collect_block_mutations(else_branch, mutations);
             }
         }
         TypedStatement::IfLet {
+            value,
             then_branch,
             else_branch,
             ..
         } => {
+            collect_expr_mutations(value, mutations);
             collect_block_mutations(then_branch, mutations);
             if let Some(else_branch) = else_branch {
                 collect_block_mutations(else_branch, mutations);
             }
         }
-        TypedStatement::While { body, .. } => collect_block_mutations(body, mutations),
+        TypedStatement::While { cond, body } => {
+            collect_expr_mutations(cond, mutations);
+            collect_block_mutations(body, mutations);
+        }
         TypedStatement::For {
-            init, step, body, ..
+            init,
+            cond,
+            step,
+            body,
+            ..
         } => {
             if let Some(init) = init {
                 collect_statement_mutations(init, mutations);
+            }
+            if let Some(cond) = cond {
+                collect_expr_mutations(cond, mutations);
             }
             if let Some(step) = step {
                 collect_statement_mutations(step, mutations);
@@ -3666,19 +3700,132 @@ fn collect_statement_mutations(statement: &TypedStatement, mutations: &mut BTree
             collect_block_mutations(body, mutations);
         }
         TypedStatement::ForEachMap {
-            key, value, body, ..
+            key,
+            value,
+            map,
+            body,
+            ..
         } => {
+            collect_expr_mutations(map, mutations);
             mutations.insert(key.clone());
             if let Some(value) = value {
                 mutations.insert(value.clone());
             }
             collect_block_mutations(body, mutations);
         }
-        TypedStatement::Expr(_)
-        | TypedStatement::Return(_)
+        TypedStatement::MapSet { map, key, value } => {
+            collect_expr_mutations(map, mutations);
+            collect_expr_mutations(key, mutations);
+            collect_expr_mutations(value, mutations);
+        }
+        TypedStatement::Expr(value) | TypedStatement::Return(Some(value)) => {
+            collect_expr_mutations(value, mutations);
+        }
+        TypedStatement::Return(None)
         | TypedStatement::Break
         | TypedStatement::Continue
-        | TypedStatement::MapSet { .. } => {}
+        | TypedStatement::Prove(_) => {}
+    }
+}
+/// Collect the names assigned by the blocks inside an expression.
+fn collect_expr_mutations(expr: &TypedExpr, mutations: &mut BTreeSet<String>) {
+    match expr.kind() {
+        semantic::ExprKind::Binary { left, right, .. } => {
+            collect_expr_mutations(left, mutations);
+            collect_expr_mutations(right, mutations);
+        }
+        semantic::ExprKind::Unary { expr, .. }
+        | semantic::ExprKind::NumericCast { expr }
+        | semantic::ExprKind::NumericTryCast { expr } => {
+            collect_expr_mutations(expr, mutations);
+        }
+        semantic::ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_mutations(cond, mutations);
+            collect_expr_mutations(then_expr, mutations);
+            collect_expr_mutations(else_expr, mutations);
+        }
+        semantic::ExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expr_mutations(condition, mutations);
+            collect_block_mutations(then_branch, mutations);
+            collect_block_mutations(else_branch, mutations);
+        }
+        semantic::ExprKind::IfLet {
+            value,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_expr_mutations(value, mutations);
+            collect_block_mutations(then_branch, mutations);
+            collect_block_mutations(else_branch, mutations);
+        }
+        semantic::ExprKind::Match { value, arms } => {
+            collect_expr_mutations(value, mutations);
+            for arm in arms {
+                collect_block_mutations(&arm.body, mutations);
+            }
+        }
+        semantic::ExprKind::JsonObject(entries) => {
+            for (_, value) in entries {
+                collect_expr_mutations(value, mutations);
+            }
+        }
+        semantic::ExprKind::OptionSome { value }
+        | semantic::ExprKind::ResultOk { value }
+        | semantic::ExprKind::ResultErr { error: value }
+        | semantic::ExprKind::Propagate { value } => collect_expr_mutations(value, mutations),
+        semantic::ExprKind::Call { args, .. }
+        | semantic::ExprKind::NamedCall { args, .. }
+        | semantic::ExprKind::Tuple(args)
+        | semantic::ExprKind::List(args)
+        | semantic::ExprKind::JsonArray(args) => {
+            for arg in args {
+                collect_expr_mutations(arg, mutations);
+            }
+        }
+        semantic::ExprKind::ListComprehension {
+            expression,
+            source,
+            condition,
+            ..
+        } => {
+            collect_expr_mutations(source, mutations);
+            collect_expr_mutations(expression, mutations);
+            if let Some(condition) = condition {
+                collect_expr_mutations(condition, mutations);
+            }
+        }
+        semantic::ExprKind::StructLiteral { fields, .. } => {
+            for (_, value) in fields {
+                collect_expr_mutations(value, mutations);
+            }
+        }
+        semantic::ExprKind::Member { object, .. } => collect_expr_mutations(object, mutations),
+        semantic::ExprKind::Index { target, index } => {
+            collect_expr_mutations(target, mutations);
+            collect_expr_mutations(index, mutations);
+        }
+        // Specifications are never lowered; see `lower_expr`.
+        semantic::ExprKind::Old(_)
+        | semantic::ExprKind::SpecResult
+        | semantic::ExprKind::Quantified { .. }
+        | semantic::ExprKind::Spec { .. }
+        | semantic::ExprKind::Ident(_)
+        | semantic::ExprKind::VariantCode(_)
+        | semantic::ExprKind::IntLiteral(_)
+        | semantic::ExprKind::DecimalLiteral { .. }
+        | semantic::ExprKind::Bool(_)
+        | semantic::ExprKind::String(_)
+        | semantic::ExprKind::Bytes(_)
+        | semantic::ExprKind::OptionNone => {}
     }
 }
 fn live_before_statement(
@@ -3792,46 +3939,49 @@ fn apply_loop_phi(
     }
 }
 fn copy_env_to_loop_phi(ctx: &mut LowerCtx, env: &HashMap<String, Temp>) {
-    if let Some(phi) = ctx.current_loop_phi() {
-        let mut copies: Vec<(Temp, Temp)> = Vec::new();
-        let mut entries = phi.iter().collect::<Vec<_>>();
-        entries.sort_by_key(|(left, _)| *left);
-        for (name, dest) in entries {
-            if let Some(src) = env.get(name)
-                && dest != src
-            {
-                copies.push((*dest, *src));
+    if let Some(phi) = ctx.current_loop_phi().cloned() {
+        copy_env_to_phi(ctx, env, &phi);
+    }
+}
+fn copy_env_to_phi(ctx: &mut LowerCtx, env: &HashMap<String, Temp>, phi: &HashMap<String, Temp>) {
+    let mut copies: Vec<(Temp, Temp)> = Vec::new();
+    let mut entries = phi.iter().collect::<Vec<_>>();
+    entries.sort_by_key(|(left, _)| *left);
+    for (name, dest) in entries {
+        if let Some(src) = env.get(name)
+            && dest != src
+        {
+            copies.push((*dest, *src));
+        }
+    }
+    // Read every carried value before writing any phi word: separately
+    // rebound products can still share the previous iteration's leaves.
+    let mut word_copies = Vec::new();
+    for (dest, src) in copies {
+        if let Some((ty, destinations)) = ctx.product_loop_phis.get(&dest).cloned() {
+            let mut words = Vec::with_capacity(destinations.len());
+            collect_function_value_words(ctx, src, &ty, &mut words);
+            if words.len() != destinations.len() {
+                ctx.record_error("internal error: loop product word count mismatch".into());
             }
+            word_copies.extend(destinations.into_iter().zip(words));
+        } else {
+            word_copies.push((dest, src));
         }
-        // Read every carried value before writing any phi word: separately
-        // rebound products can still share the previous iteration's leaves.
-        let mut word_copies = Vec::new();
-        for (dest, src) in copies {
-            if let Some((ty, destinations)) = ctx.product_loop_phis.get(&dest).cloned() {
-                let mut words = Vec::with_capacity(destinations.len());
-                collect_function_value_words(ctx, src, &ty, &mut words);
-                if words.len() != destinations.len() {
-                    ctx.record_error("internal error: loop product word count mismatch".into());
-                }
-                word_copies.extend(destinations.into_iter().zip(words));
-            } else {
-                word_copies.push((dest, src));
-            }
+    }
+    let destinations = word_copies
+        .iter()
+        .map(|(dest, _)| *dest)
+        .collect::<HashSet<_>>();
+    for (_, src) in &mut word_copies {
+        if destinations.contains(src) {
+            let captured = ctx.new_temp();
+            emit_copy(ctx, captured, *src);
+            *src = captured;
         }
-        let destinations = word_copies
-            .iter()
-            .map(|(dest, _)| *dest)
-            .collect::<HashSet<_>>();
-        for (_, src) in &mut word_copies {
-            if destinations.contains(src) {
-                let captured = ctx.new_temp();
-                emit_copy(ctx, captured, *src);
-                *src = captured;
-            }
-        }
-        for (dest, src) in word_copies {
-            emit_copy(ctx, dest, src);
-        }
+    }
+    for (dest, src) in word_copies {
+        emit_copy(ctx, dest, src);
     }
 }
 fn lower_block_with_live_after(
@@ -3866,7 +4016,9 @@ fn lower_expression_block(
     block: &TypedBlock,
     vars: &mut HashMap<String, Temp>,
 ) -> Option<Temp> {
-    let value = lower_block_tail_with_live_after(ctx, block, vars, &BTreeSet::new());
+    // Every outer variable may be read after the expression.
+    let live_after = vars.keys().cloned().collect();
+    let value = lower_block_tail_with_live_after(ctx, block, vars, &live_after);
     if semantic::typed_block_diverges(block) {
         // `return`, `break`, `continue`, or recursively divergent expression
         // lowering leaves a deliberately unreachable continuation current.
@@ -3933,8 +4085,8 @@ fn lower_statement(
             then_branch,
             else_branch,
         } => {
-            let entry_env = vars.clone();
             let cond_t = lower_expr(ctx, cond, vars);
+            let entry_env = vars.clone();
             let then_label = ctx.new_label();
             let else_label = ctx.new_label();
             let end_label = ctx.new_label();
@@ -3946,29 +4098,14 @@ fn lower_statement(
             ctx.start_block(then_label);
             let mut then_vars = entry_env.clone();
             lower_block_with_live_after(ctx, then_branch, &mut then_vars, live_after);
-            ctx.finish_current(Terminator::Jump(end_label));
-            let then_idx = ctx.blocks.len() - 1;
+            let then_exit = finish_branch(ctx, then_vars, end_label);
             ctx.start_block(else_label);
             let mut else_vars = entry_env.clone();
             if let Some(b) = else_branch {
                 lower_block_with_live_after(ctx, b, &mut else_vars, live_after);
             }
-            ctx.finish_current(Terminator::Jump(end_label));
-            let else_idx = ctx.blocks.len() - 1;
-            merge_conditional_envs(
-                ctx,
-                &entry_env,
-                ConditionalExit {
-                    env: &then_vars,
-                    block: then_idx,
-                },
-                ConditionalExit {
-                    env: &else_vars,
-                    block: else_idx,
-                },
-                end_label,
-                vars,
-            );
+            let else_exit = finish_branch(ctx, else_vars, end_label);
+            merge_branch_envs(ctx, &entry_env, &[then_exit, else_exit], end_label, vars);
         }
         TypedStatement::IfLet {
             pattern,
@@ -3976,8 +4113,8 @@ fn lower_statement(
             then_branch,
             else_branch,
         } => {
-            let entry_env = vars.clone();
             let sum = lower_expr(ctx, value, vars);
+            let entry_env = vars.clone();
             let then_label = ctx.new_label();
             let else_label = ctx.new_label();
             let end_label = ctx.new_label();
@@ -3986,29 +4123,14 @@ fn lower_statement(
             let mut then_vars = entry_env.clone();
             bind_sum_pattern(ctx, pattern, sum, &mut then_vars);
             lower_block_with_live_after(ctx, then_branch, &mut then_vars, live_after);
-            ctx.finish_current(Terminator::Jump(end_label));
-            let then_idx = ctx.blocks.len() - 1;
+            let then_exit = finish_branch(ctx, then_vars, end_label);
             ctx.start_block(else_label);
             let mut else_vars = entry_env.clone();
             if let Some(else_branch) = else_branch {
                 lower_block_with_live_after(ctx, else_branch, &mut else_vars, live_after);
             }
-            ctx.finish_current(Terminator::Jump(end_label));
-            let else_idx = ctx.blocks.len() - 1;
-            merge_conditional_envs(
-                ctx,
-                &entry_env,
-                ConditionalExit {
-                    env: &then_vars,
-                    block: then_idx,
-                },
-                ConditionalExit {
-                    env: &else_vars,
-                    block: else_idx,
-                },
-                end_label,
-                vars,
-            );
+            let else_exit = finish_branch(ctx, else_vars, end_label);
+            merge_branch_envs(ctx, &entry_env, &[then_exit, else_exit], end_label, vars);
         }
         TypedStatement::While { cond, body } => {
             let cond_label = ctx.new_label();
@@ -4016,6 +4138,8 @@ fn lower_statement(
             let end_label = ctx.new_label();
             let entry_vars = vars.clone();
             let mut mutations = BTreeSet::new();
+            collect_expr_mutations(cond, &mut mutations);
+            let condition_assigns = !mutations.is_empty();
             collect_block_mutations(body, &mut mutations);
             let mut loop_reads = BTreeSet::new();
             collect_expr_reads(cond, &mut loop_reads);
@@ -4028,6 +4152,10 @@ fn lower_statement(
             ctx.start_block(cond_label);
             let mut cond_vars = env_with_loop_phi(ctx, &entry_vars, &loop_phi);
             let cond_t = lower_expr(ctx, cond, &mut cond_vars);
+            if condition_assigns {
+                // The exit edge leaves from here, so the carried values are the condition's.
+                copy_env_to_loop_phi(ctx, &cond_vars);
+            }
             ctx.finish_current(Terminator::Branch {
                 cond: cond_t,
                 then_bb: body_label,
@@ -4050,6 +4178,7 @@ fn lower_statement(
             init,
             cond,
             step,
+            invariants: _,
             body,
         } => {
             if let Some(s) = init {
@@ -4061,6 +4190,10 @@ fn lower_statement(
             let end_label = ctx.new_label();
             let entry_vars = vars.clone();
             let mut mutations = BTreeSet::new();
+            if let Some(cond) = cond {
+                collect_expr_mutations(cond, &mut mutations);
+            }
+            let condition_assigns = !mutations.is_empty();
             collect_block_mutations(body, &mut mutations);
             if let Some(step) = step {
                 collect_statement_mutations(step, &mut mutations);
@@ -4085,6 +4218,9 @@ fn lower_statement(
             } else {
                 emit_i64_const(ctx, 1)
             };
+            if condition_assigns {
+                copy_env_to_loop_phi(ctx, &cond_vars);
+            }
             ctx.finish_current(Terminator::Branch {
                 cond: cond_t,
                 then_bb: body_label,
@@ -4141,6 +4277,7 @@ fn lower_statement(
             key,
             value,
             map,
+            invariants: _,
             body,
         } => {
             let Type::List(element, _) = semantic::resolve_struct_type(&map.ty) else {
@@ -4195,6 +4332,8 @@ fn lower_statement(
             *vars = entry_vars;
             apply_loop_phi(ctx, vars, &loop_phi);
         }
+        // Proved by the verifier before code generation; emits nothing.
+        TypedStatement::Prove(_) => {}
         TypedStatement::MapSet { map, key, value } => {
             let key_tmp = lower_expr(ctx, key, vars);
             let value_tmp = lower_expr(ctx, value, vars);
@@ -4852,19 +4991,27 @@ fn lower_map_fallback(
             else_bb: default_block,
         });
 
+        let entry_env = vars.clone();
         ctx.start_block(present_block);
         let existing = decode_state_map_value_blob(ctx, blob, &spec.value)
             .expect("durable map value should decode");
         copy_runtime_value_words(ctx, existing, &spec.value, &result_words);
-        ctx.finish_current(Terminator::Jump(end_block));
+        let present_exit = finish_branch(ctx, entry_env.clone(), end_block);
 
         ctx.start_block(default_block);
-        let default = lower_expr(ctx, default_expr, vars);
+        let mut default_vars = entry_env.clone();
+        let default = lower_expr(ctx, default_expr, &mut default_vars);
         let _ = lower_state_map_set_value(ctx, &base, key, &spec.key, &spec.value, default);
         copy_runtime_value_words(ctx, default, &spec.value, &result_words);
-        ctx.finish_current(Terminator::Jump(end_block));
+        let default_exit = finish_branch(ctx, default_vars, end_block);
 
-        ctx.start_block(end_block);
+        merge_branch_envs(
+            ctx,
+            &entry_env,
+            &[present_exit, default_exit],
+            end_block,
+            vars,
+        );
         return rebuild_runtime_value(ctx, &spec.value, &result_words);
     }
 
@@ -4889,6 +5036,7 @@ fn lower_map_fallback(
         else_bb: default_block,
     });
 
+    let entry_env = vars.clone();
     ctx.start_block(present_block);
     ctx.current_instr(Instr::Binary {
         dest: result,
@@ -4896,10 +5044,11 @@ fn lower_map_fallback(
         left: stored_value,
         right: zero,
     });
-    ctx.finish_current(Terminator::Jump(end_block));
+    let present_exit = finish_branch(ctx, entry_env.clone(), end_block);
 
     ctx.start_block(default_block);
-    let default = lower_expr(ctx, default_expr, vars);
+    let mut default_vars = entry_env.clone();
+    let default = lower_expr(ctx, default_expr, &mut default_vars);
     ctx.current_instr(Instr::MapSet {
         map,
         key,
@@ -4911,9 +5060,15 @@ fn lower_map_fallback(
         left: default,
         right: zero,
     });
-    ctx.finish_current(Terminator::Jump(end_block));
+    let default_exit = finish_branch(ctx, default_vars, end_block);
 
-    ctx.start_block(end_block);
+    merge_branch_envs(
+        ctx,
+        &entry_env,
+        &[present_exit, default_exit],
+        end_block,
+        vars,
+    );
     result
 }
 
@@ -6433,6 +6588,11 @@ fn lower_named_call(
             continue;
         }
         seen[index] = true;
+        // `get_or_insert` evaluates its default only when the key is absent, wherever the
+        // label is written.
+        if index == 2 && target.builtin() == Some(Builtin::GetOrInsert) {
+            continue;
+        }
         if named_argument_requires_capture(&args[index]) {
             captured[index] = Some(lower_expr(ctx, &args[index], vars));
         }
@@ -6626,6 +6786,15 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
         return temp;
     }
     match &expr.expr {
+        semantic::ExprKind::Old(_)
+        | semantic::ExprKind::SpecResult
+        | semantic::ExprKind::Quantified { .. }
+        | semantic::ExprKind::Spec { .. } => {
+            ctx.record_error(
+                "internal error: a specification expression reached code generation".into(),
+            );
+            emit_i64_const(ctx, 0)
+        }
         semantic::ExprKind::VariantCode(code) => emit_i64_const(ctx, i64::from(*code)),
         semantic::ExprKind::JsonObject(_) | semantic::ExprKind::JsonArray(_) => {
             lower_json_construction(ctx, expr, vars)
@@ -6927,15 +7096,18 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                 then_bb: then_label,
                 else_bb: else_label,
             });
+            let entry_env = vars.clone();
             ctx.start_block(then_label);
-            let then_v = lower_expr(ctx, then_expr, &mut vars.clone());
+            let mut then_vars = entry_env.clone();
+            let then_v = lower_expr(ctx, then_expr, &mut then_vars);
             copy_runtime_value_words(ctx, then_v, &expr.ty, &result_words);
-            ctx.finish_current(Terminator::Jump(end_label));
+            let then_exit = finish_branch(ctx, then_vars, end_label);
             ctx.start_block(else_label);
-            let else_v = lower_expr(ctx, else_expr, &mut vars.clone());
+            let mut else_vars = entry_env.clone();
+            let else_v = lower_expr(ctx, else_expr, &mut else_vars);
             copy_runtime_value_words(ctx, else_v, &expr.ty, &result_words);
-            ctx.finish_current(Terminator::Jump(end_label));
-            ctx.start_block(end_label);
+            let else_exit = finish_branch(ctx, else_vars, end_label);
+            merge_branch_envs(ctx, &entry_env, &[then_exit, else_exit], end_label, vars);
             rebuild_runtime_value(ctx, &expr.ty, &result_words)
         }
         semantic::ExprKind::If {
@@ -6956,17 +7128,21 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                 then_bb: then_label,
                 else_bb: else_label,
             });
+            let entry_env = vars.clone();
+            let mut exits = Vec::with_capacity(2);
             ctx.start_block(then_label);
-            if let Some(then_value) = lower_expression_block(ctx, then_branch, &mut vars.clone()) {
+            let mut then_vars = entry_env.clone();
+            if let Some(then_value) = lower_expression_block(ctx, then_branch, &mut then_vars) {
                 copy_runtime_value_words(ctx, then_value, &expr.ty, &result_words);
-                ctx.finish_current(Terminator::Jump(end_label));
+                exits.push(finish_branch(ctx, then_vars, end_label));
             }
             ctx.start_block(else_label);
-            if let Some(else_value) = lower_expression_block(ctx, else_branch, &mut vars.clone()) {
+            let mut else_vars = entry_env.clone();
+            if let Some(else_value) = lower_expression_block(ctx, else_branch, &mut else_vars) {
                 copy_runtime_value_words(ctx, else_value, &expr.ty, &result_words);
-                ctx.finish_current(Terminator::Jump(end_label));
+                exits.push(finish_branch(ctx, else_vars, end_label));
             }
-            ctx.start_block(end_label);
+            merge_branch_envs(ctx, &entry_env, &exits, end_label, vars);
             rebuild_runtime_value(ctx, &expr.ty, &result_words)
         }
         semantic::ExprKind::IfLet {
@@ -6984,24 +7160,29 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                 .into_iter()
                 .map(|_| ctx.new_temp())
                 .collect::<Vec<_>>();
+            let entry_env = vars.clone();
+            let mut exits = Vec::with_capacity(2);
             ctx.start_block(then_label);
-            let mut then_vars = vars.clone();
+            let mut then_vars = entry_env.clone();
             bind_sum_pattern(ctx, pattern, sum, &mut then_vars);
             if let Some(then_value) = lower_expression_block(ctx, then_branch, &mut then_vars) {
                 copy_runtime_value_words(ctx, then_value, &expr.ty, &result_words);
-                ctx.finish_current(Terminator::Jump(end_label));
+                exits.push(finish_branch(ctx, then_vars, end_label));
             }
             ctx.start_block(else_label);
-            if let Some(else_value) = lower_expression_block(ctx, else_branch, &mut vars.clone()) {
+            let mut else_vars = entry_env.clone();
+            if let Some(else_value) = lower_expression_block(ctx, else_branch, &mut else_vars) {
                 copy_runtime_value_words(ctx, else_value, &expr.ty, &result_words);
-                ctx.finish_current(Terminator::Jump(end_label));
+                exits.push(finish_branch(ctx, else_vars, end_label));
             }
-            ctx.start_block(end_label);
+            merge_branch_envs(ctx, &entry_env, &exits, end_label, vars);
             rebuild_runtime_value(ctx, &expr.ty, &result_words)
         }
         semantic::ExprKind::Match { value, arms } => {
             if matches!(&value.ty, Type::Enum(_) | Type::ErrorEnum(_)) {
                 let code = lower_expr(ctx, value, vars);
+                let entry_env = vars.clone();
+                let mut exits = Vec::with_capacity(arms.len());
                 let end = ctx.new_label();
                 let result_words = runtime_value_word_types(&expr.ty)
                     .into_iter()
@@ -7021,15 +7202,16 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                         });
                     }
                     ctx.start_block(body);
-                    if let Some(value) = lower_expression_block(ctx, &arm.body, &mut vars.clone()) {
+                    let mut arm_vars = entry_env.clone();
+                    if let Some(value) = lower_expression_block(ctx, &arm.body, &mut arm_vars) {
                         copy_runtime_value_words(ctx, value, &expr.ty, &result_words);
-                        ctx.finish_current(Terminator::Jump(end));
+                        exits.push(finish_branch(ctx, arm_vars, end));
                     }
                     if index + 1 < arms.len() {
                         ctx.start_block(next);
                     }
                 }
-                ctx.start_block(end);
+                merge_branch_envs(ctx, &entry_env, &exits, end, vars);
                 return rebuild_runtime_value(ctx, &expr.ty, &result_words);
             }
             // Normalize the canonical exhaustive early-return spelling of
@@ -7062,25 +7244,27 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                 then_bb: tag_one_label,
                 else_bb: tag_zero_label,
             });
+            let entry_env = vars.clone();
+            let mut exits = Vec::with_capacity(2);
             ctx.start_block(tag_one_label);
-            let mut tag_one_vars = vars.clone();
+            let mut tag_one_vars = entry_env.clone();
             bind_sum_pattern(ctx, &tag_one_arm.pattern, sum, &mut tag_one_vars);
             if let Some(tag_one_value) =
                 lower_expression_block(ctx, &tag_one_arm.body, &mut tag_one_vars)
             {
                 copy_runtime_value_words(ctx, tag_one_value, &expr.ty, &result_words);
-                ctx.finish_current(Terminator::Jump(end_label));
+                exits.push(finish_branch(ctx, tag_one_vars, end_label));
             }
             ctx.start_block(tag_zero_label);
-            let mut tag_zero_vars = vars.clone();
+            let mut tag_zero_vars = entry_env.clone();
             bind_sum_pattern(ctx, &tag_zero_arm.pattern, sum, &mut tag_zero_vars);
             if let Some(tag_zero_value) =
                 lower_expression_block(ctx, &tag_zero_arm.body, &mut tag_zero_vars)
             {
                 copy_runtime_value_words(ctx, tag_zero_value, &expr.ty, &result_words);
-                ctx.finish_current(Terminator::Jump(end_label));
+                exits.push(finish_branch(ctx, tag_zero_vars, end_label));
             }
-            ctx.start_block(end_label);
+            merge_branch_envs(ctx, &entry_env, &exits, end_label, vars);
             rebuild_runtime_value(ctx, &expr.ty, &result_words)
         }
         semantic::ExprKind::OptionSome { value } => {
@@ -7236,8 +7420,10 @@ fn lower_sum_error_bridge(
         then_bb: success,
         else_bb: failure,
     });
+    let entry_env = vars.clone();
     ctx.start_block(failure);
-    let error = lower_expr(ctx, &args[1], vars);
+    let mut failure_vars = entry_env.clone();
+    let error = lower_expr(ctx, &args[1], &mut failure_vars);
     if name == CompilerIntrinsic::Expect {
         let Type::ErrorEnum(error_type) = semantic::resolve_struct_type(&args[1].ty) else {
             unreachable!("typed nominal sum expectation error")
@@ -7265,13 +7451,13 @@ fn lower_sum_error_bridge(
     let output = ctx.new_temp();
     let rejected = emit_sum_value(ctx, result_ty, 0, Some(error));
     emit_copy(ctx, output, rejected);
-    ctx.finish_current(Terminator::Jump(end));
+    let failure_exit = finish_branch(ctx, failure_vars, end);
     ctx.start_block(success);
     let payload = load_sum_payload(ctx, tagged, &payload_ty);
     let accepted = emit_sum_value(ctx, result_ty, 1, Some(payload));
     emit_copy(ctx, output, accepted);
-    ctx.finish_current(Terminator::Jump(end));
-    ctx.start_block(end);
+    let success_exit = finish_branch(ctx, entry_env.clone(), end);
+    merge_branch_envs(ctx, &entry_env, &[failure_exit, success_exit], end, vars);
     output
 }
 fn lower_tagged_unwrap(
@@ -7765,15 +7951,17 @@ fn lower_short_circuit_bool(
     // Materialize the short-circuit result without evaluating the right-hand side.
     // Both predecessors use `Copy` so compiler fact propagation treats `result` as
     // a genuine control-flow merge rather than a block-local constant.
+    let entry_env = vars.clone();
     ctx.start_block(short_label);
     let short_result = emit_i64_const(ctx, short_value);
     emit_copy(ctx, result, short_result);
-    ctx.finish_current(Terminator::Jump(join_label));
+    let short_exit = finish_branch(ctx, entry_env.clone(), join_label);
     ctx.start_block(rhs_label);
-    let right_value = lower_expr(ctx, right, &mut vars.clone());
+    let mut right_vars = entry_env.clone();
+    let right_value = lower_expr(ctx, right, &mut right_vars);
     emit_copy(ctx, result, right_value);
-    ctx.finish_current(Terminator::Jump(join_label));
-    ctx.start_block(join_label);
+    let right_exit = finish_branch(ctx, right_vars, join_label);
+    merge_branch_envs(ctx, &entry_env, &[short_exit, right_exit], join_label, vars);
     result
 }
 fn lower_state_handle_arg(
@@ -10496,6 +10684,30 @@ mod tests {
         }
         assert!(state_gets >= 1, "get_or_insert reads before writing");
         assert!(state_sets >= 1, "get_or_insert writes the default");
+    }
+    #[test]
+    fn a_labelled_default_is_as_lazy_as_a_positional_one() {
+        let blocks = |call: &str| {
+            let src = format!(
+                "permission W; state StateMap<int, int> balances; fn g() -> int {{ return 7; }} kotoage fn f() authorize(W) -> int {{ return balances.get_or_insert({call}); }}"
+            );
+            let typed = analyze(&parse(&src).unwrap()).unwrap();
+            let ir = lower(&typed).expect("lower");
+            let function = ir
+                .functions
+                .iter()
+                .find(|function| function.name == "f")
+                .expect("function f");
+            function
+                .blocks
+                .iter()
+                .map(|block| format!("{:?}", block.instrs))
+                .collect::<Vec<_>>()
+        };
+        let positional = blocks("1, g()");
+        assert!(!positional[0].contains("Call"), "the default is lazy");
+        assert_eq!(blocks("key: 1, default: g()"), positional);
+        assert_eq!(blocks("default: g(), key: 1"), positional);
     }
     #[test]
     fn transfer_without_dataspace_passes_a_null_scope_word() {

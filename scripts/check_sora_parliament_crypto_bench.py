@@ -66,6 +66,7 @@ SOURCE_INPUT_PATHS = (
     "crates/iroha_crypto/benches/parliament_crypto.rs",
     "crates/iroha_crypto/src/lib.rs",
     "crates/iroha_crypto/src/threshold_bls.rs",
+    "crates/iroha_crypto/src/threshold_bls/proof_msm.rs",
     "crates/iroha_crypto/src/timed_ovn.rs",
     "crates/iroha_crypto/src/tle.rs",
     "scripts/check_sora_parliament_crypto_bench.py",

@@ -35,6 +35,10 @@ source spans instead of flattening the link failure into text.
 | `E_INT_OVERFLOW` | semantic/runtime | Checked arithmetic overflowed; wrapping requires an explicit operation. |
 | `E_INTERNAL_BUILTIN` | semantic | Source attempted to use allocation, pointers, raw syscalls, or another compiler-only capability. |
 | `E_SECRET_*` | semantic | Secret information-flow policy rejected a public sink, control-flow dependency, or unapproved operation. |
+| `E_SPEC_POSITION`, `E_SPEC_TYPE`, `E_SPEC_IMPURE` | parse/semantic | A specification clause, invariant or `prove` statement is misplaced, ill-typed, or contains an operation with an effect. |
+| `E_REQUIRES_ERROR_MISSING`, `E_REQUIRES_ERROR_PRIVATE` | semantic | A public `requires` lacks its nominal error, or a private `requires` names one. |
+| `E_RESULT_OUTSIDE_ENSURES`, `E_OLD_OUTSIDE_POST` | semantic | `result` or `old` is used where no returned value or entry state exists. |
+| `E_VERIFY_REFUTED`, `E_VERIFY_UNKNOWN`, `E_VERIFY_UNSUPPORTED` | semantic | A specified unit did not prove an obligation; see [native verification](kotodama_verification.md). |
 
 For the precise summary and remediation of any registered code, run:
 

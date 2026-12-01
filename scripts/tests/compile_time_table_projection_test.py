@@ -18,7 +18,7 @@ KOTODAMA_MANIFEST = (
 )
 ISO_MANIFEST = ROOT / "crates/ivm/src/assets/iso20022_schema_v1/manifest.json"
 REGISTRY_PROVIDER_SHA256 = (
-    "70afb35bbfb24e318f28e0015d7ea2de705aa2e5298190ae6ae5e5b0356bec1e"
+    "793f7ff44ae4099e560de67fd9f7301c6d6d409a7f05b360ed0a0993842c1408"
 )
 
 
@@ -445,7 +445,7 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             len(rows),
             inventory.count("built_in_wire_id!(") + inventory.count("governance_wire_id!("),
         )
-        self.assertEqual(len(rows), 449)
+        self.assertEqual(len(rows), 453)
         self.assertEqual(len({row[1] for row in rows}), len(rows))
         self.assertEqual(len({row[3] for row in rows}), len(rows))
         self.assertEqual(
@@ -453,7 +453,7 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             {
                 "register_slice": 374,
                 "register": 36,
-                "register_tolerant": 32,
+                "register_tolerant": 36,
                 "register_slice_tolerant": 7,
             },
         )
@@ -480,6 +480,23 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             "ProposeKagemushaVerifierReleaseRetireV1",
         ):
             self.assertFalse(any(retired in row[1] for row in rows), retired)
+        # The four additions retain the registration mode and order of the preceding 449 rows.
+        additions = {
+            ("base", "crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1",
+             "register_tolerant", "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1"),
+            ("base", "crate::isi::child_runtime::AuthorizeChildRuntimeActionV1",
+             "register_tolerant", "iroha.runtime.child_admin.authorize.v1"),
+            ("base", "crate::isi::child_runtime::AttestChildRuntimeSupportV1",
+             "register_tolerant", "iroha.runtime.child_admin.attest.v1"),
+            ("base", "crate::isi::runtime_carrier::StageRuntimeCarrierArtifactV1",
+             "register_tolerant", "iroha.runtime.generic_carrier.stage_artifact.v1"),
+        }
+        self.assertTrue(additions.issubset(rows))
+        preceding = "".join("\t".join(row) + "\n" for row in rows if row not in additions)
+        self.assertEqual(
+            hashlib.sha256(preceding.encode()).hexdigest(),
+            "70afb35bbfb24e318f28e0015d7ea2de705aa2e5298190ae6ae5e5b0356bec1e",
+        )
         canonical = "".join("\t".join(row) + "\n" for row in rows).encode()
         self.assertEqual(hashlib.sha256(canonical).hexdigest(), REGISTRY_PROVIDER_SHA256)
         registry = (

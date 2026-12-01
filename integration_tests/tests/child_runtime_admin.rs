@@ -368,7 +368,7 @@ fn draft(network: &Network, height: u64, marker: u8) -> Result<ChangeSetV1> {
     let mut agreed = None;
     for peer in network.validators() {
         let response = peer.client().client().post_runtime_draft_upgrade_json(
-            "iroha.dataspace.restricted_read_delegation.v1",
+            "iroha.runtime.child_retirement.v1",
             height,
             &hex::encode([marker; 32]),
         )?;
@@ -502,7 +502,33 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
     let client = network.client();
     let original = foundation()?;
     let initial = policy();
-    let cancelled = draft(&network, harness::tip(&client)? + 14, 0x41)?;
+    // This foundation has its own permission bundle. Every seat must refuse
+    // an uncompiled restricted-read successor before drafting the supported
+    // child retirement addition under the same administrator policy.
+    let height = harness::tip(&client)? + 14;
+    for peer in network.validators() {
+        let refusal = peer
+            .client()
+            .client()
+            .post_runtime_draft_upgrade_json(
+                "iroha.dataspace.restricted_read_delegation.v1",
+                height,
+                &hex::encode([0x41; 32]),
+            )
+            .expect_err("child permission bundle has no restricted-read successor")
+            .to_string();
+        let body = refusal
+            .strip_prefix("Failed to draft runtime upgrade: 400 Bad Request ")
+            .ok_or_else(|| eyre!("expected an HTTP 400 restricted-read refusal: {refusal}"))?;
+        let envelope: iroha_torii_shared::ErrorEnvelope = json::from_str(body)?;
+        ensure!(
+            envelope.code == "query_validation_failed"
+                && envelope.message
+                    == "addition iroha.dataspace.restricted_read_delegation.v1: restricted-read predecessor composition is not compiled"
+        );
+        ensure!(harness::runtime_view(peer)?.selection_id_hex == original.to_string());
+    }
+    let cancelled = draft(&network, height, 0x41)?;
     let cancelled_id = cancelled.id()?;
     let schedule = certificate(
         &network,

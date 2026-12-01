@@ -22,6 +22,7 @@ impl View {
             Self::State => icon::STATE,
             Self::Composer => icon::COMPOSE,
             Self::Contracts => icon::CONTRACTS,
+            Self::Proofs => icon::PROOFS,
             Self::Packages => icon::PACKAGES,
             Self::Endpoints => icon::ENDPOINTS,
             Self::Logs => icon::LOGS,
@@ -378,6 +379,10 @@ impl Desktop {
     pub(super) fn navigation(&mut self, ui: &mut Ui) {
         let palette = widgets::palette(ui);
         ui.add_space(10.0);
+        // Short windows keep every destination and the observed validators in reach.
+        if ui.available_height() < 640.0 {
+            ui.spacing_mut().item_spacing.y = 2.0;
+        }
         for view in View::ALL {
             let badge = match view {
                 View::Blocks => Some(self.blocks_feed.len()),
@@ -436,8 +441,9 @@ impl Desktop {
                 self.observe_peer(chosen);
             }
         }
-        // The mascot only takes room the navigation does not need on short windows.
-        if ui.available_height() > 190.0 {
+        // The mascot only takes room the navigation does not need on short windows. It sits in
+        // the proof garden's circle while that view is open.
+        if ui.available_height() > 190.0 && self.view != View::Proofs {
             ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                 ui.add_space(12.0);
                 let mood = Mood::for_phase(self.selected.as_ref().map(|selected| selected.phase));

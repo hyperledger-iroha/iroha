@@ -80,7 +80,7 @@ fn expected_token_errors_use_source_spellings_and_insertion_points() {
         ("seiyaku S { fn f(int a { } }", "expected `)`, found `{`"),
         (
             "seiyaku S { permission A;  kotoage fn run() authorize(A) ok {} }",
-            "expected `authorize(Admin)`, a return type, or the function body `{`, found identifier `ok`",
+            "expected `authorize(Admin)`, a return type, a specification clause, or the function body `{`, found identifier `ok`",
         ),
         (
             "seiyaku S { fn f() { let x = 1 as int; } }",

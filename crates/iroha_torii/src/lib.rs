@@ -1445,10 +1445,12 @@ fn alias_resolve_ok(
     account_id: &str,
     index: Option<u64>,
     source: &'static str,
+    rekey_from_account_id: Option<&str>,
 ) -> Result<AxResponse, Error> {
     let payload = routing::AliasResolveResponseDto {
         alias: alias.to_owned(),
         account_id: account_id.to_owned(),
+        rekey_from_account_id: rekey_from_account_id.map(str::to_owned),
         index,
         source: Some(source.to_owned()),
     };
@@ -1600,6 +1602,7 @@ fn resolve_alias_via_service(
                         &account_id_string,
                         Some(record.index.0),
                         "alias_service",
+                        None,
                     )
                 }
                 target => alias_non_account_target_response(target),
@@ -2233,11 +2236,25 @@ fn execute_alias_resolve_local_read(
     request: &routing::AliasResolveRequestDto,
 ) -> Result<AxResponse, Error> {
     let alias = parse_exact_account_alias_label_with_live_state(app, &request.alias)?;
-    if let Some((alias, account_id, source)) =
+    if let Some((canonical, account_id, source)) =
         resolve_alias_on_route(app, routing_decision, &alias.canonical)?
     {
+        if !account_alias_rekey_anchor_matches(
+            app,
+            &alias.label,
+            request.rekey_from_account_id.as_deref(),
+            &account_id,
+        )? {
+            return Ok(account_alias_not_found_response(&canonical));
+        }
         let account_id_string = account_id.to_string();
-        return alias_resolve_ok(&alias, &account_id_string, None, source);
+        return alias_resolve_ok(
+            &canonical,
+            &account_id_string,
+            None,
+            source,
+            request.rekey_from_account_id.as_deref(),
+        );
     }
     Ok(account_alias_not_found_response(&alias.canonical))
 }
@@ -2246,14 +2263,53 @@ fn execute_alias_resolve_unrouted_local_read(
     app: &SharedAppState,
     canonical: &str,
     alias_label: &iroha_data_model::account::rekey::AccountAlias,
+    rekey_from_account_id: Option<&str>,
 ) -> Result<AxResponse, Error> {
     if let Some((alias, account_id, source)) =
         resolve_alias_label_on_chain(app, canonical.to_owned(), alias_label)?
     {
+        if !account_alias_rekey_anchor_matches(
+            app,
+            alias_label,
+            rekey_from_account_id,
+            &account_id,
+        )? {
+            return Ok(account_alias_not_found_response(canonical));
+        }
         let account_id_string = account_id.to_string();
-        return alias_resolve_ok(&alias, &account_id_string, None, source);
+        return alias_resolve_ok(
+            &alias,
+            &account_id_string,
+            None,
+            source,
+            rekey_from_account_id,
+        );
     }
     Ok(account_alias_not_found_response(canonical))
+}
+/// Check a pinned account against native controller lineage, never alias ownership history.
+#[cfg(any(feature = "app_api", test))]
+fn account_alias_rekey_anchor_matches(
+    app: &SharedAppState,
+    alias: &iroha_data_model::account::rekey::AccountAlias,
+    rekey_from_account_id: Option<&str>,
+    expected_active: &AccountId,
+) -> Result<bool, Error> {
+    let Some(anchor) = rekey_from_account_id else {
+        return Ok(true);
+    };
+    let (anchor, _) = parse_exact_account_id_literal(anchor)?;
+    let state = app.state.view();
+    let now_ms = routing::asset_alias_observation_time_ms(&app.state);
+    let active = iroha_core::sns::resolve_active_account_id_rekey_lineage_for_alias(
+        state.world(),
+        &state.nexus().dataspace_catalog,
+        alias,
+        &anchor,
+        now_ms,
+    )
+    .map_err(live_dataspace_resolution_error)?;
+    Ok(active.as_ref() == Some(expected_active))
 }
 #[cfg(any(feature = "app_api", test))]
 fn execute_alias_resolve_index_local_read(
@@ -2559,6 +2615,7 @@ struct AppState {
     mcp: iroha_config::parameters::actual::ToriiMcp,
     mcp_rate_limiter: limits::RateLimiter,
     mcp_tools: Arc<Vec<mcp::ToolSpec>>,
+    mcp_discovery_catalog: std::sync::OnceLock<mcp::DiscoveryCatalog>,
     mcp_dispatch_inflight: Arc<tokio::sync::Semaphore>,
     mcp_long_poll_inflight: Arc<tokio::sync::Semaphore>,
     mcp_inflight_requests: Arc<mcp::McpInflightRegistry>,
@@ -17899,10 +17956,7 @@ fn is_known_global_asset_balance_query(
     request: &impl SignedQueryScopeInput,
     target: &AccountId,
 ) -> bool {
-    use iroha_data_model::{
-        asset::{AssetBalancePolicy, AssetBalanceScope},
-        query::{QueryRequest, SingularQueryBox},
-    };
+    use iroha_data_model::query::{QueryRequest, SingularQueryBox};
     let QueryRequest::Singular(SingularQueryBox::FindAssetById(query)) =
         request.request_with_authority().request()
     else {
@@ -19102,43 +19156,6 @@ fn dataspace_id_for_alias_segment(
 #[cfg(feature = "app_api")]
 fn torii_state_view_ledger_time_ms(state_view: &iroha_core::state::StateView<'_>) -> u64 {
     state_view.query_ledger_time_ms()
-}
-#[cfg(feature = "app_api")]
-fn asset_definition_home_dataspace_id(
-    app: &AppState,
-    definition_id: &AssetDefinitionId,
-) -> Result<Option<DataSpaceId>, Error> {
-    let (dataspace_alias, is_global) = {
-        let state_view = app.state.view();
-        let world = state_view.world();
-        if let Some(dataspace) = routing::asset_definition_dataspace_for_read(world, definition_id)?
-        {
-            return Ok(Some(dataspace));
-        }
-        if let Some(domain) = world.asset_definition_domains().get(definition_id) {
-            (Some(domain.dataspace().as_ref().to_owned()), false)
-        } else {
-            let Ok(definition) = world.asset_definition(definition_id) else {
-                return Ok(None);
-            };
-            (
-                definition
-                    .alias()
-                    .as_ref()
-                    .map(|alias| alias.dataspace_segment().to_owned()),
-                definition.balance_scope_policy() == AssetBalancePolicy::Global,
-            )
-        }
-    };
-    dataspace_alias
-        .as_deref()
-        .map(|alias| dataspace_id_for_alias_segment(app, alias))
-        .transpose()
-        .map(|resolved| {
-            resolved
-                .flatten()
-                .or_else(|| is_global.then_some(DataSpaceId::UNIVERSAL))
-        })
 }
 #[cfg(feature = "app_api")]
 fn contract_alias_dataspace_id(
@@ -21735,15 +21752,37 @@ async fn sanitize_exact_alias_route_response(
                 || canonical_account_literal != dto.account_id
                 || dto.index.is_some()
                 || dto.source.as_deref() != Some("active_sns")
+                || dto.rekey_from_account_id != request.rekey_from_account_id
             {
                 return invalid(
                     "routed alias response disagrees with the authoritative active binding"
                         .to_owned(),
                 );
             }
+            let alias = match parse_exact_account_alias_label_with_live_state(app, &request.alias) {
+                Ok(alias) => alias,
+                Err(error) => return invalid(format!("invalid routed alias selector: {error}")),
+            };
+            match account_alias_rekey_anchor_matches(
+                app,
+                &alias.label,
+                request.rekey_from_account_id.as_deref(),
+                &canonical_account,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return invalid(
+                        "routed alias response has no proven controller continuity".to_owned(),
+                    );
+                }
+                Err(error) => {
+                    return invalid(format!("failed to verify routed alias continuity: {error}"));
+                }
+            }
             norito::json::to_vec(&routing::AliasResolveResponseDto {
                 alias: expected.0,
                 account_id: expected.1.to_string(),
+                rekey_from_account_id: request.rekey_from_account_id,
                 index: None,
                 source: Some("active_sns".to_owned()),
             })
@@ -32327,6 +32366,7 @@ async fn handler_alias_resolve(
                 &app,
                 &(alias.canonical),
                 &alias.label,
+                request.rekey_from_account_id.as_deref(),
             );
         }
         Err(error) => {
@@ -42609,6 +42649,7 @@ ingress,
             mcp: self.mcp.clone(),
             mcp_rate_limiter: self.mcp_rate_limiter.clone(),
             mcp_tools: mcp_tools.clone(),
+            mcp_discovery_catalog: std::sync::OnceLock::new(),
             mcp_dispatch_inflight,
             mcp_long_poll_inflight,
             mcp_inflight_requests,
@@ -43995,6 +44036,7 @@ async fn handler_mcp_jsonrpc(
                 )
             }
         }
+        mcp::JsonRpcRequestOutcome::Encoded(response) => response,
         mcp::JsonRpcRequestOutcome::Cancelled => {
             mcp::private_no_store_response(StatusCode::NO_CONTENT)
         }

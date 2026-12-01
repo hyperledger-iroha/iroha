@@ -2953,7 +2953,6 @@ fn multisig_register_run_defaults_to_domainless_home_domain() {
         signatories: vec![account.to_string()],
         weights: vec![1],
         quorum: 1,
-        account: Some(account.to_string()),
         transaction_ttl: std::time::Duration::from_millis(
             iroha::executor_data_model::isi::multisig::DEFAULT_MULTISIG_TTL_MS,
         )
@@ -2982,6 +2981,14 @@ fn multisig_register_run_defaults_to_domainless_home_domain() {
     assert_eq!(
         register.home_domain, None,
         "CLI default multisig registration should not invent a home domain"
+    );
+    assert_eq!(
+        register.account,
+        register
+            .spec
+            .account_id()
+            .expect("the specification derives an identity"),
+        "CLI multisig registration should name the identity its specification derives"
     );
 }
 #[test]

@@ -116,6 +116,10 @@ name = "chain_wire"
 harness = false
 
 [[bench]]
+name = "multisig_transaction"
+harness = false
+
+[[bench]]
 name = "amx_write_proof"
 harness = false
 

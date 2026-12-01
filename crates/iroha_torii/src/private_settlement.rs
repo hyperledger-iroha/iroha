@@ -740,11 +740,6 @@ pub fn spawn_private_settlement_finality_reconciliation_v1(
     }))
 }
 
-#[derive(Clone, Debug, crate::json_macros::JsonSerialize)]
-struct PrivateSettlementApiErrorV1 {
-    code: String,
-}
-
 #[cfg(feature = "test-network-private-settlement-route-control")]
 const PRIVATE_SETTLEMENT_TEST_NETWORK_STATE_EVIDENCE_DOMAIN_V1: &[u8] =
     b"iroha:test-network:private-settlement:combined-state-evidence:v1\0";
@@ -797,12 +792,12 @@ fn private_settlement_test_network_peer_is_local_v1(
 }
 
 fn error_response(status: StatusCode, code: &'static str) -> Response {
-    let mut response = JsonBody(PrivateSettlementApiErrorV1 {
-        code: code.to_owned(),
-    })
-    .into_response();
-    *response.status_mut() = status;
-    response
+    let (_, message) = crate::generic_error_for_status(status);
+    (
+        status,
+        JsonBody(iroha_torii_shared::ErrorEnvelope::new(code, message)),
+    )
+        .into_response()
 }
 
 /// Capture all replicated evidence from the same original immutable publication.
@@ -2311,6 +2306,47 @@ mod tests {
         transaction::FeePaymentIntent,
     };
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
+
+    #[tokio::test]
+    async fn availability_refusals_retain_public_codes_across_typed_error_negotiation() {
+        use axum::{Router, body::Body, http::Request, routing::post};
+        use tower::ServiceExt as _;
+
+        for code in [
+            "private_settlement_invalid_request",
+            "private_settlement_phase_rejected",
+        ] {
+            let router = Router::new()
+                .route(
+                    "/",
+                    post(move || async move { error_response(StatusCode::BAD_REQUEST, code) }),
+                )
+                .layer(axum::middleware::from_fn(
+                    crate::enforce_typed_error_contract,
+                ));
+            for (mime, format) in [
+                ("application/json", crate::ResponseFormat::Json),
+                (
+                    crate::utils::NORITO_MIME_TYPE,
+                    crate::ResponseFormat::Norito,
+                ),
+            ] {
+                let request = Request::post("/")
+                    .header("accept", mime)
+                    .body(Body::empty())
+                    .unwrap();
+                let response = router.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let envelope = crate::decode_error_envelope(&body, format).expect("public refusal");
+                assert_eq!(envelope.code(), code);
+                assert_eq!(envelope.message(), "The request is invalid.");
+                assert!(envelope.details.is_none());
+            }
+        }
+    }
 
     fn abort_carrier_manifest_fixture() -> AtomicPrivateSettlementV1 {
         let sponsor = KeyPair::from_seed(vec![0xD4; 32], Algorithm::Ed25519);

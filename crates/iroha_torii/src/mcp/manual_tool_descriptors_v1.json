@@ -2826,7 +2826,7 @@
    "function": "iroha_explorer_blocks_query_tool",
    "name": "iroha.explorer.blocks.query",
    "effect": "read",
-   "description": "Query Explorer blocks. Fields: hash, height, created_at, prev_block_hash, transactions_hash, transactions_rejected, transactions_total. Fixed bounded order: newest first; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"filter\":\"height >= 1200\",\"select\":[\"hash\",\"height\"]}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "description": "Query Explorer blocks. Fields: hash, height, created_at, prev_block_hash, transactions_hash, transactions_rejected, transactions_total. Fixed bounded order: newest first; default limit 25, maximum 1,000 (fixed-size block summaries). Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"filter\":\"height >= 1200\",\"select\":[\"hash\",\"height\"]}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
    "method": "POST",
    "path_template": "/v1/explorer/blocks/query",
    "input_schema": {
@@ -4106,7 +4106,7 @@
    "function": "iroha_blocks_list_tool",
    "name": "iroha.blocks.list",
    "effect": "read",
-   "description": "List visible Explorer block summaries (`GET /v1/explorer/blocks`). Fields: hash, height, created_at, prev_block_hash, transactions_hash, transactions_rejected, transactions_total. Fixed bounded order: newest first; default limit 25, maximum 100; `height` bounds in the filter's top-level `and` also bound the walk. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"filter\":\"height >= 901 and height <= 1000\",\"select\":[\"height\",\"hash\"],\"limit\":100}. Optional canonical target authentication expands the anonymous public-dataspace view. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "description": "List visible Explorer block summaries (`GET /v1/explorer/blocks`). Fields: hash, height, created_at, prev_block_hash, transactions_hash, transactions_rejected, transactions_total. Fixed bounded order: newest first; default limit 25, maximum 1,000 (fixed-size block summaries); `height` bounds in the filter's top-level `and` also bound the walk. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"filter\":\"height >= 901 and height <= 1000\",\"select\":[\"height\",\"hash\"],\"limit\":100}. Optional canonical target authentication expands the anonymous public-dataspace view. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
    "method": "GET",
    "path_template": "/v1/explorer/blocks",
    "input_schema": {

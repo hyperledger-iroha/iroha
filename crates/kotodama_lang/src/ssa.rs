@@ -1217,25 +1217,15 @@ fn evaluate_ssa_instruction(
             left,
             right,
         } => binary(*dest, *left, *right, checked_binary_constant, *op),
-        ir::Instr::WrappingBinary {
-            dest,
-            op,
-            left,
-            right,
-        } => binary(*dest, *left, *right, wrapping_binary_constant, *op),
+        // Wrapping operations work on `int` values behind a reference, never on machine words.
+        ir::Instr::WrappingBinary { dest, .. } | ir::Instr::WrappingNeg { dest, .. } => {
+            (Value::decode(*dest), SccpValue::Overdefined)
+        }
         ir::Instr::Unary { dest, op, operand } => {
             let state = match analysis.value(Value::decode(*operand)) {
                 SccpValue::Integer(value) => {
                     unary_constant(*op, value).map_or(SccpValue::Overdefined, SccpValue::Integer)
                 }
-                SccpValue::Unknown => SccpValue::Unknown,
-                SccpValue::Overdefined => SccpValue::Overdefined,
-            };
-            (Value::decode(*dest), state)
-        }
-        ir::Instr::WrappingNeg { dest, operand } => {
-            let state = match analysis.value(Value::decode(*operand)) {
-                SccpValue::Integer(value) => SccpValue::Integer(value.wrapping_neg()),
                 SccpValue::Unknown => SccpValue::Unknown,
                 SccpValue::Overdefined => SccpValue::Overdefined,
             };
@@ -1260,24 +1250,6 @@ fn checked_binary_constant(op: crate::ast::BinaryOp, left: i64, right: i64) -> O
         BinaryOp::Le => Some(i64::from(left <= right)),
         BinaryOp::Gt => Some(i64::from(left > right)),
         BinaryOp::Ge => Some(i64::from(left >= right)),
-    }
-}
-fn wrapping_binary_constant(op: crate::ast::BinaryOp, left: i64, right: i64) -> Option<i64> {
-    use crate::ast::BinaryOp;
-    match op {
-        BinaryOp::Add => Some(left.wrapping_add(right)),
-        BinaryOp::Sub => Some(left.wrapping_sub(right)),
-        BinaryOp::Mul => Some(left.wrapping_mul(right)),
-        BinaryOp::Div
-        | BinaryOp::Mod
-        | BinaryOp::And
-        | BinaryOp::Or
-        | BinaryOp::Eq
-        | BinaryOp::Ne
-        | BinaryOp::Lt
-        | BinaryOp::Le
-        | BinaryOp::Gt
-        | BinaryOp::Ge => None,
     }
 }
 fn unary_constant(op: crate::ast::UnaryOp, operand: i64) -> Option<i64> {
@@ -1394,71 +1366,9 @@ fn simplify_ssa_instruction(instruction: &ir::Instr, analysis: &SccpAnalysis) ->
                 | BinaryOp::Ge => None,
             }
         }
-        ir::Instr::WrappingBinary {
-            dest,
-            op,
-            left,
-            right,
-        } => {
-            let left_constant = integer_value(analysis, *left);
-            let right_constant = integer_value(analysis, *right);
-            if let (Some(left), Some(right)) = (left_constant, right_constant) {
-                return wrapping_binary_constant(*op, left, right)
-                    .map(|value| ir::Instr::Const { dest: *dest, value });
-            }
-            match op {
-                BinaryOp::Add if left_constant == Some(0) => Some(ir::Instr::Copy {
-                    dest: *dest,
-                    src: *right,
-                }),
-                BinaryOp::Add if right_constant == Some(0) => Some(ir::Instr::Copy {
-                    dest: *dest,
-                    src: *left,
-                }),
-                BinaryOp::Sub if right_constant == Some(0) => Some(ir::Instr::Copy {
-                    dest: *dest,
-                    src: *left,
-                }),
-                BinaryOp::Sub if left == right => Some(ir::Instr::Const {
-                    dest: *dest,
-                    value: 0,
-                }),
-                BinaryOp::Mul if left_constant == Some(0) || right_constant == Some(0) => {
-                    Some(ir::Instr::Const {
-                        dest: *dest,
-                        value: 0,
-                    })
-                }
-                BinaryOp::Mul if left_constant == Some(1) => Some(ir::Instr::Copy {
-                    dest: *dest,
-                    src: *right,
-                }),
-                BinaryOp::Mul if right_constant == Some(1) => Some(ir::Instr::Copy {
-                    dest: *dest,
-                    src: *left,
-                }),
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => None,
-                BinaryOp::Div
-                | BinaryOp::Mod
-                | BinaryOp::And
-                | BinaryOp::Or
-                | BinaryOp::Eq
-                | BinaryOp::Ne
-                | BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge => None,
-            }
-        }
         ir::Instr::Unary { dest, op, operand } => integer_value(analysis, *operand)
             .and_then(|operand| unary_constant(*op, operand))
             .map(|value| ir::Instr::Const { dest: *dest, value }),
-        ir::Instr::WrappingNeg { dest, operand } => {
-            integer_value(analysis, *operand).map(|value| ir::Instr::Const {
-                dest: *dest,
-                value: value.wrapping_neg(),
-            })
-        }
         _ => None,
     }
 }

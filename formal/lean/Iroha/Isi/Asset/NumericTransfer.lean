@@ -1,0 +1,151 @@
+import Iroha.Isi.Asset.NumericFee
+import Iroha.Isi.Asset.NumericFeeFrame
+
+/-! Standalone transfer admission, transcript reservation, principal and deferred payment
+observation. An explicit second entry into the same preparer serves the batch dispatcher. -/
+namespace Iroha.Isi.Asset.Numeric
+
+def ordinaryReceive (a : AccountId) (dst : AssetKey) (q : Nat) :=
+  admit a dst.account (some (dst.definition,q))
+
+def prepareUser (a : AccountId) (src dst : AssetKey) (q : Nat) : Prog State Plan :=
+  prepare a src dst q true (ordinaryReceive a dst q) .payment none
+
+def transferClass : Effects := {fam := true, moves := true, burns := true, authz := true, registers := true}
+
+theorem prepareUser_within (a s t q) : (prepareUser a s t q).Within transferClass :=
+  prepare_within transferClass rfl rfl _ _ _ _ _ _ _ _ (admit_within transferClass rfl rfl rfl rfl rfl a t.account (some (t.definition,q)))
+
+def Transfer.exec (a : AccountId) (src : AssetKey) (to : AccountId) (q : Nat) : Prog State Unit := do
+  let dst := AssetKey.mk to src.definition .global
+  let _ ← read (fun w => resolvedOwner w a src)
+  let p ← prepare a src dst q false (ordinaryReceive a dst q) .payment none
+  let hash ← read (fun w => lookup w.fam.callHash .policy)
+  wrap a hash p
+
+def Transfer.Transition (a : AccountId) (src : AssetKey) (to : AccountId) (q : Nat) (w v : W) : Prop :=
+  let dst := AssetKey.mk to src.definition .global
+  ∃ key p m hash, resolvedOwner w a src = .ok key ∧
+    Prepared a src dst q false (ordinaryReceive a dst q) .payment none w p m ∧
+    lookup m.fam.callHash .policy = .ok hash ∧
+    Transcript.Wrapped transcriptLens maintenanceLens a hash [p.toTranscript] (applyPlan p false) m () v
+
+theorem Transfer.ok (a s t q w v) :
+    (Transfer.exec a s t q).run w = .ok ((),v) ↔ Transfer.Transition a s t q w v := by
+  isi_ok [Transfer.exec,Transfer.Transition,read_ok,prepare_ok,wrap,Transcript.wrap_ok]
+
+theorem Transfer.within (a s t q) : (Transfer.exec a s t q).Within transferClass := by
+  let dst := AssetKey.mk t s.definition .global
+  have hp := prepare_within transferClass rfl rfl a s dst q false (ordinaryReceive a dst q) .payment none
+    (admit_within transferClass rfl rfl rfl rfl rfl a t (some (s.definition,q)))
+  unfold Transfer.exec
+  effects [read_within,hp,wrap_within transferClass rfl rfl]
+
+theorem Transfer.authority (a s t q w v) (h : (Transfer.exec a s t q).run w = .ok ((),v)) :
+    ∃ k, Routing.resolve w.fam.routing w.ledger s = .ok k ∧ sourceAuthority w a k := by
+  obtain ⟨k,_,_,_,hk,_⟩ := (Transfer.ok ..).mp h
+  cases hr : Routing.resolve w.fam.routing w.ledger s with
+  | error e => simp [resolvedOwner,hr,Bind.bind,Except.bind] at hk
+  | ok v =>
+    refine ⟨v,rfl,?_⟩
+    cases hs : sourceAuthority w a v <;> simp_all [resolvedOwner,check,Bind.bind,Except.bind]
+
+/-- Admission can burn a configured creation fee. Supply conservation therefore includes all
+actually executed burns in the shared event trace. The principal itself has zero supply delta. -/
+theorem Transfer.conservation (a s t q w v) (h : (Transfer.exec a s t q).run w = .ok ((),v))
+    (d : AssetDefId) : v.ledger.supply d + burnedBy d ((Transfer.exec a s t q).trace w) = w.ledger.supply d := by
+  let es := (Transfer.exec a s t q).trace w
+  have he : ∀ e ∈ es, transferClass.allows e = true := (Transfer.within ..).trace_allows w
+  have noMint : ∀ e ∈ es, e.minted d = 0 := by
+    intro e hs
+    have := he e hs
+    cases e <;> simp_all [transferClass,Effects.allows,LedgerEvent.minted]
+  have zero (xs : List LedgerEvent) (h : ∀ e ∈ xs, e.minted d = 0) : mintedBy d xs = 0 := by
+    induction xs with
+    | nil => rfl
+    | cons e rest ih =>
+      change e.minted d + mintedBy d rest = 0
+      rw [h e List.mem_cons_self, ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
+  have hm := zero es noMint
+  have hr : ∀ e ∈ es, e.retires d = false := by
+    intro e hs
+    have := he e hs
+    cases e <;> simp_all [transferClass,Effects.allows,LedgerEvent.retires]
+  have hs := run_supply h d hr
+  change v.ledger.supply d + burnedBy d es = w.ledger.supply d + mintedBy d es at hs
+  simpa only [hm,Nat.add_zero] using hs
+
+/-- Deterministic transcript flush and reservation before a standalone transfer enters apply. -/
+def ReservedFor (a : AccountId) (call : Nat) (p : Plan) (w entry : W) : Prop :=
+  ∃ flushed reserved occ,
+    Transcript.flushState w.fam.transcript w.fam.maintenance.transcripts = .ok flushed ∧
+    Transcript.prepare flushed a call [p.toTranscript] = .ok (reserved,occ) ∧
+    entry = {w with fam := {w.fam with
+      maintenance := {w.fam.maintenance with transcripts := []}, transcript := reserved}}
+
+/-- From the registered handler to the actual principal call: transcript reservation, payment
+observation and both repeated settlements preserve precisely the ledger used for preparation. -/
+theorem Transfer.no_stale_fee_delta {a s t q w v} (ok : (Transfer.exec a s t q).run w = .ok ((),v))
+    (keyed : ∀ m, (ordinaryReceive a ⟨t,s.definition,.global⟩ q).run w = .ok ((),m) →
+      Maintenance.Keyed m.fam.maintenance) :
+    ∃ p prepared call entered r n applied m,
+      Prepared a s ⟨t,s.definition,.global⟩ q false (ordinaryReceive a ⟨t,s.definition,.global⟩ q)
+        .payment none w p prepared ∧
+      lookup prepared.fam.callHash .policy = .ok call ∧ ReservedFor a call p prepared entered ∧
+      Recorded p entered r ∧
+      (settle p.source).run r = .ok ((),n) ∧ (settle p.destination).run n = .ok ((),applied) ∧
+      (principal p).run applied = .ok ((),m) ∧ applied.ledger = prepared.ledger ∧
+      aligned applied.ledger p = true := by
+  obtain ⟨_,p,prepared,call,_,hp,hashOk,wrapped⟩ := (Transfer.ok ..).mp ok
+  obtain ⟨ready,agreement⟩ := prepared_ready hp keyed
+  obtain ⟨flushed,reserved,occ,_,flushOk,reserveOk,body,_⟩ := wrapped
+  obtain ⟨r,n,x,m,observe,src,dst,principalOk,_⟩ := applyPlan_window body
+  have ⟨hkey,hs,hd⟩ := ready
+  let entered : W := {prepared with fam := {prepared.fam with
+    transcript := reserved, maintenance := {prepared.fam.maintenance with transcripts := []}}}
+  have enteredReady : ReadyPlan entered.fam.maintenance p := ⟨hkey,hs,hd⟩
+  have same := ready_window_ledger enteredReady observe src dst
+  exact ⟨p,prepared,call,entered,r,n,x,m,hp,hashOk,⟨flushed,reserved,occ,flushOk,reserveOk,rfl⟩,
+    observe,src,dst,principalOk,same,same ▸ agreement⟩
+
+theorem Transfer.positive {a s t q w v} (ok : (Transfer.exec a s t q).run w = .ok ((),v)) :
+    q ≠ 0 := by
+  obtain ⟨_,_,_,_,_,⟨_,_,_,_,pre,_⟩,_⟩ := (Transfer.ok ..).mp ok
+  intro zero
+  simp [preAdmission,zero,check,Bind.bind,Except.bind] at pre
+
+isi "iroha.transfer" / "Asset" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Transfer<Asset, Quantity, Account>",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericTransferPlan {",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericAssetMovement {",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_transfer_delta_exact_with_control_policy(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn apply_prechecked_numeric_asset_transfer_delta_exact(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn prepare_privacy_reserve_allowance_update(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_resolved_numeric_asset_transfer_policies(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_user_numeric_asset_source_authority(",
+    "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::pub(super) fn ensure_receiving_account(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn resolve_numeric_asset_transfer_scope(",
+    "crates/iroha_core/src/retail_fee.rs::pub(crate) fn record_payment(",
+    "crates/iroha_core/src/retail_fee.rs::fn settle_balance_until(",
+    "crates/iroha_core/src/state/prepared_transfer_transcript.rs::pub(crate) fn apply_with_prepared_transfer_transcripts<T>(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn assert_numeric_spec_with(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_usage_policy_for_accounts<'a>(",
+    "crates/iroha_core/src/state.rs::pub fn numeric_spec_for(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_numeric_asset_transfer_availability(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn active_control_record(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn prepare_outbound_asset_transfer_control_update(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn bucket_start_ms(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(super) fn prepare_retail_daily_usage_update(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn transfer_source_dataspace_hint(",
+    "crates/iroha_core/src/retail_fee.rs::fn registry(",
+    "crates/iroha_core/src/retail_fee.rs::fn project(",
+    "crates/iroha_core/src/retail_fee.rs::fn funds_available(",
+    "crates/iroha_core/src/retail_fee.rs::pub fn write_account("]
+  model := Transfer.exec
+  characterization := [Transfer.ok]
+  effects := [Transfer.within]
+  authority := [Transfer.authority]
+  conservation := [Transfer.conservation]
+  property := [Transfer.no_stale_fee_delta,Transfer.positive]
+
+end Iroha.Isi.Asset.Numeric

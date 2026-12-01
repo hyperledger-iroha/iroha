@@ -340,6 +340,105 @@ fn verify_signature_accepts_mixed_algorithms() {
     tx.verify_signature()
         .expect("mixed-algorithm multisig should verify");
 }
+
+#[test]
+fn multisig_bundle_matches_individual_payload_signatures_and_weights() {
+    let ed = checked_random_keypair_with_algorithm(Algorithm::Ed25519);
+    let secp = checked_random_keypair_with_algorithm(Algorithm::Secp256k1);
+    let policy = MultisigPolicy::new(
+        5,
+        vec![
+            MultisigMember::new(ed.public_key().clone(), 2).unwrap(),
+            MultisigMember::new(secp.public_key().clone(), 3).unwrap(),
+        ],
+    )
+    .unwrap();
+    let builder = TransactionBuilder::new(
+        test_network_id(0x29),
+        AccountId::new_multisig(policy),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "shared payload".into())]);
+    let expected = MultisigSignatures::new(
+        [&secp, &ed]
+            .map(|key| {
+                MultisigSignature::new(
+                    key.public_key().clone(),
+                    checked_transaction_payload_signature(key.private_key(), builder.payload()),
+                )
+            })
+            .into(),
+    );
+    let partial = builder
+        .clone()
+        .try_sign_multisig([secp.private_key()])
+        .unwrap();
+    assert_eq!(
+        partial.verify_signature(),
+        Err(TransactionSignatureError::InsufficientMultisigWeight {
+            collected: 3,
+            required: 5,
+        })
+    );
+    let partially_signed = builder
+        .clone()
+        .with_multisig_signatures(partial.multisig_signatures().unwrap().clone());
+    assert_eq!(
+        partially_signed
+            .clone()
+            .try_sign_multisig([secp.private_key()]),
+        Err(TransactionSignatureError::NonCanonicalMultisigSignatures)
+    );
+    let completed = partially_signed
+        .try_sign_multisig([ed.private_key()])
+        .unwrap();
+    assert_eq!(completed.multisig_signatures(), Some(&expected));
+    completed.verify_signature().unwrap();
+
+    let complete = builder
+        .try_sign_multisig([secp.private_key(), ed.private_key()])
+        .unwrap();
+    assert_eq!(complete.multisig_signatures(), Some(&expected));
+    complete.verify_signature().unwrap();
+}
+
+#[test]
+fn multisig_reports_the_first_invalid_witness_even_after_quorum() {
+    let mut keys = [
+        checked_random_keypair(),
+        checked_random_keypair(),
+        checked_random_keypair(),
+    ];
+    keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
+    let policy = MultisigPolicy::new(
+        1,
+        keys[..2]
+            .iter()
+            .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let mut transaction = TransactionBuilder::new(
+        test_network_id(0x2A),
+        AccountId::new_multisig(policy),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .try_sign_multisig(keys.iter().map(KeyPair::private_key))
+    .unwrap();
+    assert_eq!(
+        transaction.verify_signature(),
+        Err(TransactionSignatureError::UnknownMultisigSigner)
+    );
+
+    // The first member already meets quorum. Its signature cannot authorize
+    // the second member, and that error precedes the third signer's membership check.
+    transaction.multisig_signatures.as_mut().unwrap().signatures[1].signature =
+        transaction.signature.0.clone();
+    assert!(matches!(
+        transaction.verify_signature(),
+        Err(TransactionSignatureError::CryptoError(_))
+    ));
+}
 #[test]
 fn signature_count_tracks_all_multisig_entries() {
     let signer = checked_random_keypair();

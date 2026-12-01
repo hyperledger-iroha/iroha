@@ -18,7 +18,7 @@ use iroha::{
         },
         prelude::*,
         smart_contract::{ContractAddress, ContractAlias, ContractArtifactId},
-        transaction::{FeePaymentIntent, TransactionBuilder},
+        transaction::{FeePaymentIntent, TransactionBuilder, TransactionPayload},
     },
 };
 #[cfg(test)]
@@ -252,6 +252,16 @@ impl DeploymentPreflight {
         norito::json::to_value(self)
     }
 }
+/// Read-only view of one signature-verified native deployment step, in submission order.
+pub struct DeploymentTransactionIntent<'a> {
+    /// Native deployment step name from the authenticated plan.
+    pub name: &'a str,
+    /// Canonical hash of the complete signed transaction.
+    pub transaction_hash: &'a str,
+    /// Original signature-bound transaction payload including authority, executable, metadata and fees.
+    pub payload: &'a TransactionPayload,
+}
+
 /// Prepared signed deployment. Private storage prevents construction outside the verified service.
 #[derive(Clone, Debug)]
 pub struct PreparedDeployment {
@@ -262,6 +272,25 @@ impl PreparedDeployment {
     #[must_use]
     pub const fn preflight(&self) -> &DeploymentPreflight {
         &self.record.preflight
+    }
+
+    /// Inspect each original signed step without returning its signature or accumulating decoded transactions.
+    ///
+    /// # Errors
+    /// Rejects a step whose retained bytes, transaction hash or signature do not verify.
+    pub fn visit_transaction_intents(
+        &self,
+        mut visit: impl FnMut(DeploymentTransactionIntent<'_>),
+    ) -> DeploymentResult<()> {
+        for step in &self.record.transactions {
+            let transaction = decode_transaction(step).map_err(DeploymentError::Journal)?;
+            visit(DeploymentTransactionIntent {
+                name: &step.name,
+                transaction_hash: &step.hash,
+                payload: transaction.payload(),
+            });
+        }
+        Ok(())
     }
 }
 #[derive(Clone, Debug, norito::derive::JsonSerialize, norito::derive::JsonDeserialize)]
@@ -654,6 +683,28 @@ impl DeploymentService {
             .map_err(DeploymentError::Journal)?;
         self.validate_plan(&record)?;
         Ok(record.preflight)
+    }
+
+    /// Inspect the ordered transaction intents after authenticating the retained journal and
+    /// matching the caller's original preflight. No network request, signing or submission occurs.
+    ///
+    /// # Errors
+    /// Rejects unsafe storage, changed signed steps, a different signing authority, or a plan
+    /// whose complete preflight differs from the independently retained review.
+    pub fn visit_retained_transaction_intents(
+        &self,
+        journal_dir: &Path,
+        expected: &DeploymentPreflight,
+        visit: impl FnMut(DeploymentTransactionIntent<'_>),
+    ) -> DeploymentResult<()> {
+        let _profile = ChainDiscriminantGuard::enter(self.config.account_chain_discriminant);
+        let journal = Journal::open(journal_dir, false).map_err(DeploymentError::Journal)?;
+        let record: PlanRecord = journal
+            .read("plan.json")
+            .map_err(DeploymentError::Journal)?;
+        self.validate_plan(&record)?;
+        record.preflight.require_same_plan(expected)?;
+        PreparedDeployment { record }.visit_transaction_intents(visit)
     }
 
     /// Read optional activation guidance from the original authenticated signed plan.

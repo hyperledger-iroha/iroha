@@ -3,6 +3,84 @@
 // Included by `privacy_release_evidence::tests` to preserve exact libtest names.
 use super::*;
 const RAYON_POOL_CHILD_MARKER_V1: &str = "IROHA_PRIVACY_RELEASE_RAYON_POOL_CHILD_V1";
+#[test]
+fn anonymous_pgc_bootstrap_evidence_uses_selected_namespace_wire_bytes() {
+    use crate::privacy_engines::anonymous_pgc::{AnonymousPgcError, AnonymousPgcReadError};
+
+    let mut pairs = (2..18)
+        .map(|value| {
+            TwistedElGamalKeyPairV1::from_secret(evidence_secret_scalar_v1(value)).unwrap()
+        })
+        .collect::<Vec<_>>();
+    pairs.sort_by_key(TwistedElGamalKeyPairV1::public_key);
+    let keys = pairs
+        .iter()
+        .map(TwistedElGamalKeyPairV1::public_key)
+        .collect::<Vec<_>>();
+    let randomness = (200..216)
+        .map(evidence_secret_scalar_v1)
+        .collect::<Vec<_>>();
+    let balances = vec![100; keys.len()];
+    let encrypted = keys
+        .iter()
+        .zip(&randomness)
+        .map(|(key, randomness)| encrypt_with_randomness(*key, 100, randomness).unwrap())
+        .collect::<Vec<_>>();
+    let material = anonymous_pgc_bootstrap_material_v1(
+        &keys,
+        &encrypted,
+        &balances,
+        &randomness,
+        1600,
+        PrivacyReleaseCaseKindV1::PositiveCanonicalEndToEnd,
+    )
+    .expect("real release bootstrap proof");
+    let profile =
+        compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1).unwrap();
+    let binding = TranscriptBindingV1 {
+        network_id: &[0x81; 32],
+        genesis_hash: [0x81; 32],
+        action_index: 0,
+        statement_digest: material.bootstrap_digest,
+        parameter_id: *profile.parameter_id.as_bytes(),
+        parameter_digest: *profile.parameter_digest.as_bytes(),
+        verifier_digest: *profile.verifier_digest.as_bytes(),
+        statement_schema_digest: *profile.statement_schema_digest.as_bytes(),
+        engine_manifest_digest: *profile.engine_manifest_digest.as_bytes(),
+        generator_digest: AnonymousPgcParametersV1::get().unwrap().generator_digest(),
+    };
+    let canonical = material.namespace.canonical_wire_bytes_v1().unwrap();
+    let runtime_only = norito::encode_canonical(&material.namespace).unwrap();
+    assert_ne!(canonical, runtime_only);
+    for (namespace, accepted) in [(&canonical, true), (&runtime_only, false)] {
+        let statement = AnonymousPgcBootstrapStatementV1::new(
+            namespace,
+            *material.initial_root.as_bytes(),
+            material.initial_epoch,
+            1600,
+            &keys,
+            &encrypted,
+            &binding,
+        )
+        .unwrap();
+        let verified = verify_bootstrap_encoded(&statement, &material.proof);
+        if accepted {
+            let verified = verified.expect("selected wire transcript");
+            assert_eq!(verified.account_count(), 16);
+            assert_eq!(verified.total_supply(), 1600);
+        } else {
+            assert!(
+                matches!(
+                    verified,
+                    Err(AnonymousPgcReadError::Relation(
+                        AnonymousPgcError::BootstrapProofEquationFailed
+                    ))
+                ),
+                "runtime-only layout cannot substitute the wire transcript"
+            );
+        }
+    }
+}
 fn compiled_profile_digest_mutations_v1() -> [fn(&mut CompiledPrivacyProfileV1); 5] {
     [
         |profile| profile.parameter_id.0[0] ^= 1,

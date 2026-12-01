@@ -3511,6 +3511,10 @@
           "alias": {
             "description": "Alias string to resolve.",
             "type": "string"
+          },
+          "rekey_from_account_id": {
+            "description": "Optional canonical I105 account identifier. When present, the alias resolves only if its active account is this account or a native signer-authorized rekey descendant of it; otherwise the alias reads as not found.",
+            "type": "string"
           }
         },
         "required": [
@@ -3533,6 +3537,10 @@
             "description": "Deterministic alias index if available.",
             "format": "uint64",
             "type": "integer"
+          },
+          "rekey_from_account_id": {
+            "description": "Exact requested rekey anchor whose native controller continuity was checked. Present only when the request supplied it.",
+            "type": "string"
           },
           "source": {
             "description": "Backend source for the alias mapping.",
@@ -12270,6 +12278,37 @@
         ],
         "type": "object"
       },
+      "ExplorerBlockListQuery": {
+        "additionalProperties": false,
+        "description": "Bounded Explorer block-feed query. The shared filter, select, limit and cursor controls of ExplorerListQuery, with pages of up to 1,000 block summaries; sort, aggregate and include_total are rejected. Empty pages can carry a continuation. See specs/torii/collection_queries.md.",
+        "properties": {
+          "cursor": {
+            "description": "The previous page's `next_cursor`.",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "filter": {
+            "$ref": "#/components/schemas/CollectionFilter"
+          },
+          "limit": {
+            "default": 25,
+            "description": "Page size, at most 1,000 block summaries; a page may hold fewer rows when its scan budget is spent.",
+            "format": "uint32",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "select": {
+            "description": "Fields to return, at their full-row JSON paths.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "ExplorerBlocksPage": {
         "additionalProperties": false,
         "properties": {
@@ -12277,7 +12316,7 @@
             "items": {
               "$ref": "#/components/schemas/JsonValue"
             },
-            "maxItems": 100,
+            "maxItems": 1000,
             "type": "array"
           },
           "next_cursor": {
@@ -79792,9 +79831,9 @@
             "required": false,
             "schema": {
               "default": 25,
-              "description": "Page size; a page may hold fewer rows when its scan budget is spent.",
+              "description": "Page size, at most 1,000 block summaries; a page may hold fewer rows when its scan budget is spent.",
               "format": "uint32",
-              "maximum": 100,
+              "maximum": 1000,
               "minimum": 1,
               "type": "integer"
             }
@@ -79864,7 +79903,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ExplorerListQuery"
+                "$ref": "#/components/schemas/ExplorerBlockListQuery"
               }
             }
           },

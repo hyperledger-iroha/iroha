@@ -564,7 +564,14 @@ NODE
 
 copy_replay_baseline() {
   local output_dir="$1"
+  local linked_path
   cp -R "${REPLAY_BASELINE}/." "${output_dir}/"
+  # Relative links from the sealed source can resolve differently in the copy.
+  linked_path="$(find "${output_dir}" -type l -print -quit)" || return 1
+  if [[ -n "${linked_path}" ]]; then
+    echo "error: OpenAPI replay baseline copy contains a symbolic link." >&2
+    return 1
+  fi
   # cp preserves read-only modes from the sealed mirror. The generator and
   # version sync need writable files and directories in this private copy.
   find "${output_dir}" \( -type d -o -type f \) -exec chmod u+rwX {} +

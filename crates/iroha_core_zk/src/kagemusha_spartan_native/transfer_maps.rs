@@ -1062,6 +1062,8 @@ mod tests {
             })
         ));
 
+        assert_eq!(snapshot(&root), damaged, "the refused retry writes nothing");
+
         // The original leaf and its opening are still readable under the source root.
         let (expected, checkpoint) = selected(&mut provider, &slot, parameters, wallet);
         let (leaf, opening) =
@@ -1069,6 +1071,7 @@ mod tests {
                 maps.member_or_low(Role::Pending, full, word(9))
             })
             .unwrap();
+        assert_eq!(leaf.value, word(90));
         assert_eq!(leaf, removed.leaf);
         assert_eq!(opening.leaf_root(&leaf).unwrap(), full);
         assert_eq!(

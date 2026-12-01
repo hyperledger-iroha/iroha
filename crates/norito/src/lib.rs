@@ -1018,9 +1018,10 @@ pub mod json {
     pub use canonical::validate_canonical_json_with_buffer;
     mod validated;
     pub use bounded::{
-        BoundedJsonError, FastJsonWrite, JsonWriteSink, to_json_bounded, to_json_bounded_boxed,
-        visit_json_display_text, write_json_display_to, write_json_object_key_to,
-        write_json_string_content_to, write_json_string_to, write_json_unbounded,
+        BoundedJsonError, FastJsonWrite, JsonWriteSink, bounded_json_value_len_at_depth,
+        to_json_bounded, to_json_bounded_boxed, visit_json_display_text, write_json_display_to,
+        write_json_object_key_to, write_json_string_content_to, write_json_string_to,
+        write_json_unbounded,
     };
     #[doc(hidden)]
     pub use bounded::{

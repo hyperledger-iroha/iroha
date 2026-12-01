@@ -21876,6 +21876,7 @@
             "symbols": [
               "EXPLORER_CURSOR_DEFAULT_LIMIT",
               "EXPLORER_CURSOR_MAX_LIMIT",
+              "EXPLORER_BLOCK_FEED_MAX_LIMIT",
               "EXPLORER_CURSOR_MAX_SCAN",
               "EXPLORER_CURSOR_MAX_KEY_BYTES",
               "EXPLORER_CURSOR_MAX_ENCODED_BYTES",
@@ -21884,6 +21885,7 @@
             "exprs": {
               "EXPLORER_CURSOR_DEFAULT_LIMIT": "25",
               "EXPLORER_CURSOR_MAX_LIMIT": "100",
+              "EXPLORER_BLOCK_FEED_MAX_LIMIT": "1_000",
               "EXPLORER_CURSOR_MAX_SCAN": "512",
               "EXPLORER_CURSOR_MAX_KEY_BYTES": "1_024",
               "EXPLORER_CURSOR_MAX_ENCODED_BYTES": "1_424",
@@ -22226,6 +22228,7 @@
               "ASSET_HOLDERS_LIVE_MAX_EXAMINED_ROWS",
               "ASSET_HOLDERS_LIVE_MAX_RETAINED_BYTES",
               "EXPLORER_HISTORY_MAX_SCANNED_BLOCKS_V1",
+              "EXPLORER_BLOCK_FEED_MAX_SCANNED_BLOCKS",
               "EXPLORER_HISTORY_MAX_SCANNED_CANDIDATES_V1",
               "EXPLORER_HISTORY_MAX_INSPECTED_ENTRYPOINTS_V1",
               "EXPLORER_SNAPSHOT_MAX_EXAMINED_HOLDERS_V1",
@@ -22265,6 +22268,7 @@
               "ASSET_HOLDERS_LIVE_MAX_EXAMINED_ROWS": "65_536",
               "ASSET_HOLDERS_LIVE_MAX_RETAINED_BYTES": "8 * 1024 * 1024",
               "EXPLORER_HISTORY_MAX_SCANNED_BLOCKS_V1": "crate::explorer::EXPLORER_CURSOR_MAX_SCAN",
+              "EXPLORER_BLOCK_FEED_MAX_SCANNED_BLOCKS": "crate::explorer::EXPLORER_BLOCK_FEED_MAX_LIMIT as usize",
               "EXPLORER_HISTORY_MAX_SCANNED_CANDIDATES_V1": "crate::explorer::EXPLORER_CURSOR_MAX_SCAN",
               "EXPLORER_HISTORY_MAX_INSPECTED_ENTRYPOINTS_V1": "crate::explorer::EXPLORER_CURSOR_MAX_SCAN",
               "EXPLORER_SNAPSHOT_MAX_EXAMINED_HOLDERS_V1": "65_536",
@@ -31094,6 +31098,17 @@
               "path": "crates/iroha_data_model/src/block/consensus/staking_policy.rs",
               "sites": {
                 "self.max_slash_bps > 10_000": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "JSON Schema oneOf accepts exactly one matching branch. The MCP argument validator stops counting after the second match so it can reject ambiguous input.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/mcp.rs",
+              "sites": {
+                ".take(2)": 1
               }
             }
           ]

@@ -275,7 +275,6 @@
     "\"direct builtin {} has no syscall in the canonical registry\"",
     "\"durable map value should decode\"",
     "\"durable state value is not encodable\"",
-    "\"entry env must contain variable\"",
     "\"entrypoint `{entrypoint_name}` has an invalid return schema\"",
     "\"entrypoint `{entrypoint_name}` returns {words} flattened words, exceeding the ABI v1 public table limit of {}\"",
     "\"entrypoint exceeds the ABI v1 limit of {} source parameters and {} flattened words\"",
@@ -304,6 +303,7 @@
     "\"internal error: List.take result lost List type\"",
     "\"internal error: List.try_push receiver lost List type\"",
     "\"internal error: List.try_set receiver lost List type\"",
+    "\"internal error: a specification expression reached code generation\"",
     "\"internal error: aggregate equality expected Option or Result\"",
     "\"internal error: aggregate parameter `{}` ABI word count mismatch\"",
     "\"internal error: bounded iteration requires a List\"",
@@ -488,6 +488,7 @@
     "lower_bytes_equality_uses_pointer_eq",
     "lower_get_unwrap_or_on_state_map_reads_without_writing",
     "lower_get_or_insert_writes_the_default_only_on_absence",
+    "a_labelled_default_is_as_lazy_as_a_positional_one",
     "transfer_without_dataspace_passes_a_null_scope_word",
     "signature_scheme_values_pass_their_host_scheme_code",
     "scalar_state_map_get_reuses_presence_blob",
@@ -597,6 +598,7 @@
     "lower_bytes_equality_uses_pointer_eq",
     "lower_get_unwrap_or_on_state_map_reads_without_writing",
     "lower_get_or_insert_writes_the_default_only_on_absence",
+    "a_labelled_default_is_as_lazy_as_a_positional_one",
     "transfer_without_dataspace_passes_a_null_scope_word",
     "signature_scheme_values_pass_their_host_scheme_code",
     "scalar_state_map_get_reuses_presence_blob",
@@ -1046,7 +1048,7 @@
     },
     {
       "name": "lower_map_fallback",
-      "sha256": "2119749bdda50d7f29358f67b1dd7bc20edd507985151fb175f42addc63cb969",
+      "sha256": "7abe88ca1b5b273e9f30c1bce93a4ad38678c0ec981a54ccc17c95074d324a06",
       "calls": 1
     },
     {
@@ -1562,12 +1564,12 @@
       "emit_copy(ctx,slot,temp)"
     ],
     [
-      "copy_env_to_loop_phi",
+      "copy_env_to_phi",
       "emit_copy",
       "emit_copy(ctx,captured,*src)"
     ],
     [
-      "copy_env_to_loop_phi",
+      "copy_env_to_phi",
       "emit_copy",
       "emit_copy(ctx,dest,src)"
     ],
@@ -1950,7 +1952,7 @@
   "map_fallback_routes": [],
   "take2_routing_sha256": "b1650954f4a7561a74585cf95f8896cbf504b7a828e957ddb4caaf2cc2d06c11",
   "source": {
-    "bytes": 427531,
-    "sha256": "39dd9c976633bdcacf9a17dad3efe86456a9c86caf8836f3590c9a4432c069fc"
+    "bytes": 436703,
+    "sha256": "359388c7346cb911a8e567a32c058256cf1d8ea576846a37c4a1e4993fddc8d3"
   }
 }

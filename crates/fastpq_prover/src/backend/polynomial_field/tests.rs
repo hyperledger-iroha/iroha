@@ -2,6 +2,23 @@
 
 use super::super::polynomial_reference;
 use super::*;
+use rand::{SeedableRng, TryRng, rngs::StdRng};
+
+// Independent inverse through all three Frobenius conjugates in F_{p^4}.
+fn frobenius_inverse(point: GoldilocksFp4V1) -> Option<GoldilocksFp4V1> {
+    if point == GoldilocksFp4V1::ZERO || point.noncanonical_coefficient().is_some() {
+        return None;
+    }
+    let first = point.power(GOLDILOCKS_MODULUS);
+    let second = first.power(GOLDILOCKS_MODULUS);
+    let third = second.power(GOLDILOCKS_MODULUS);
+    let conjugates = first.mul(second).mul(third);
+    let [norm, b, c, d] = point.mul(conjugates).coefficients();
+    if [b, c, d] != [0; 3] {
+        return None;
+    }
+    norm.inverse().map(|inverse| conjugates.mul_base(inverse))
+}
 
 #[test]
 fn field_inverses_preserve_the_existing_basis_and_all_coordinates() {
@@ -29,6 +46,74 @@ fn field_inverses_preserve_the_existing_basis_and_all_coordinates() {
             );
         }
     }
+}
+
+#[test]
+fn quartic_inverse_matches_frobenius_on_every_coordinate_support() {
+    let mut rng = StdRng::from_seed([43; 32]);
+    for support in 1_u8..16 {
+        for sample in 0..8 {
+            let words = core::array::from_fn(|lane| {
+                if support & (1 << lane) == 0 {
+                    0
+                } else if sample == 0 {
+                    GOLDILOCKS_MODULUS - 1
+                } else {
+                    1 + rng.try_next_u64().unwrap() % (GOLDILOCKS_MODULUS - 1)
+                }
+            });
+            let point = GoldilocksFp4V1::new(words).unwrap();
+            assert_eq!(point.inverse(), Some(frobenius_inverse(point).unwrap()));
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual timing of dense quartic inversion on one CPU thread"]
+fn benchmark_quartic_inverse_against_frobenius() {
+    use std::{
+        hint::black_box,
+        time::{Duration, Instant},
+    };
+
+    const POINTS: u32 = 4_096;
+    const SAMPLES: usize = 11;
+    let mut rng = StdRng::from_seed([79; 32]);
+    let points: Vec<_> = (0..POINTS)
+        .map(|_| {
+            GoldilocksFp4V1::new(core::array::from_fn(|_| {
+                1 + rng.try_next_u64().unwrap() % (GOLDILOCKS_MODULUS - 1)
+            }))
+            .unwrap()
+        })
+        .collect();
+    for &point in &points {
+        let expected = frobenius_inverse(point).unwrap();
+        assert_eq!(point.inverse(), Some(expected));
+        assert_eq!(point.mul(expected), GoldilocksFp4V1::ONE);
+    }
+    let methods: [fn(GoldilocksFp4V1) -> Option<GoldilocksFp4V1>; 2] =
+        [frobenius_inverse, GoldilocksFp4V1::inverse];
+    let mut times = [[Duration::ZERO; SAMPLES]; 2];
+    for sample in 0..SAMPLES {
+        for step in 0..2 {
+            let method = (sample + step) % 2;
+            let inverse = methods[method];
+            let start = Instant::now();
+            for &point in &points {
+                black_box(inverse(black_box(point)).unwrap());
+            }
+            times[method][sample] = start.elapsed() / POINTS;
+        }
+    }
+    for samples in &mut times {
+        samples.sort_unstable();
+    }
+    eprintln!(
+        "{POINTS} dense points, median of {SAMPLES} batches, time per inverse: Frobenius {:?}, tower norm {:?}",
+        times[0][SAMPLES / 2],
+        times[1][SAMPLES / 2]
+    );
 }
 
 #[test]

@@ -217,6 +217,8 @@ fn private_dpn_quote_refuses_changed_account_scope_owner_expiry_and_policy() {
             1_000,
             Duration::from_secs(60),
             &[],
+            1,
+            || panic!("unrelated or conflicting catalog must not query parameters"),
             None,
             policy,
             account_alias,
@@ -274,6 +276,8 @@ fn private_dataspace_quote_pays_dataspace_and_owner_alias_without_parent_catalog
         1_000,
         Duration::from_secs(60),
         &[],
+        1,
+        || panic!("unrelated or conflicting catalog must not query parameters"),
         None,
         &account_policy(),
         resolve_private_owner_alias("builders", "admin").unwrap(),
@@ -352,6 +356,8 @@ fn private_dataspace_quote_pays_dataspace_and_owner_alias_without_parent_catalog
             1_000,
             Duration::from_secs(60),
             &[],
+            1,
+            || panic!("unrelated or conflicting catalog must not query parameters"),
             Some(&existing),
             &account_policy(),
             resolve_private_owner_alias("builders", "admin").unwrap(),
@@ -390,6 +396,8 @@ fn private_dataspace_quote_refuses_reserved_aliases_physical_scopes_and_changed_
             now,
             ttl,
             catalog,
+            1,
+            || panic!("unrelated or conflicting catalog must not query parameters"),
             record,
             &account_policy(),
             resolve_private_owner_alias("builders", "admin").unwrap(),
@@ -483,4 +491,77 @@ fn private_dataspace_preparation_does_not_dispatch_after_deadline_or_for_invalid
         )
         .is_err()
     );
+}
+
+#[test]
+fn retired_physical_namespace_requires_the_exact_owner_generation_and_committed_height() {
+    use iroha_data_model::{nexus::RetiredDataSpaceV1, parameter::Parameter};
+    use iroha_model_base::topology::LaneId;
+
+    let owner = iroha_test_samples::gen_account_in("tests").0;
+    let selector = private_dataspace_selector("cbsi").unwrap();
+    let id = DataSpaceId::from_hash(&selector.name_hash());
+    let catalog = [NexusDataspaceCatalogStatus {
+        alias: "cbsi".into(),
+        dataspace_id: id.as_u64(),
+        ..Default::default()
+    }];
+    let lease = NameRecordV1::new(
+        selector.clone(),
+        owner.clone(),
+        vec![],
+        0,
+        1,
+        10_000,
+        20_000,
+        30_000,
+        Metadata::default(),
+    );
+    let retired = RetiredDataSpaceV1 {
+        dataspace_id: id,
+        alias: "cbsi".into(),
+        owner: owner.clone(),
+        ownership_generation: lease.ownership_generation,
+        lanes: vec![LaneId::new(6)],
+        retirement_height: 12_700,
+    };
+    let quote = |record: Option<RetiredDataSpaceV1>, height, lease: Option<&NameRecordV1>| {
+        quote_private_dataspace(
+            &dataspace_policy(),
+            &selector,
+            owner.clone(),
+            1_000,
+            Duration::from_secs(60),
+            &catalog,
+            height,
+            || {
+                let mut params = Parameters::default();
+                if let Some(record) = record {
+                    let retirements = DataSpaceRetirementsV1::default().with_retirement(record)?;
+                    params.set_parameter(Parameter::Custom(retirements.into_custom_parameter()?));
+                }
+                Ok(params)
+            },
+            lease,
+            &account_policy(),
+            resolve_private_owner_alias("cbsi", "admin").unwrap(),
+            None,
+        )
+    };
+    let height = retired.retirement_height;
+    assert!(quote(Some(retired.clone()), height, Some(&lease)).is_ok());
+    assert!(quote(Some(retired.clone()), height + 1, Some(&lease)).is_ok());
+    assert!(quote(Some(retired.clone()), height - 1, Some(&lease)).is_err());
+    assert!(quote(Some(retired.clone()), height, None).is_err());
+    assert!(quote(None, height, Some(&lease)).is_err());
+    for mutation in 0..4 {
+        let mut other = retired.clone();
+        match mutation {
+            0 => other.owner = iroha_test_samples::gen_account_in("other").0,
+            1 => other.ownership_generation += 1,
+            2 => other.alias = "other".into(),
+            _ => other.dataspace_id = DataSpaceId::new(42),
+        }
+        assert!(quote(Some(other), height, Some(&lease)).is_err());
+    }
 }

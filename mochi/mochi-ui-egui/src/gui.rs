@@ -8,6 +8,7 @@ mod develop;
 mod endpoints;
 mod home;
 mod ledger;
+mod proofs;
 #[cfg(test)]
 mod responsiveness_tests;
 mod theme;
@@ -25,13 +26,17 @@ use mochi_core::{
         ManagedNetwork, ManagedPhase, ManagedStatus, ManagedValidatorStatus, PreparedLocalnet,
         SavedDeployment, SubmissionOutcome,
     },
+    proofs::{NativeRunner, ProofRunner, is_kotodama_source, is_proof_report},
     run_state_query,
 };
 use std::{
     collections::VecDeque,
     path::PathBuf,
     pin::Pin,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender},
+    },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -77,12 +82,13 @@ enum View {
     State,
     Composer,
     Contracts,
+    Proofs,
     Packages,
     Endpoints,
     Logs,
 }
 impl View {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Home,
         Self::Accounts,
         Self::Blocks,
@@ -90,6 +96,7 @@ impl View {
         Self::State,
         Self::Composer,
         Self::Contracts,
+        Self::Proofs,
         Self::Packages,
         Self::Endpoints,
         Self::Logs,
@@ -103,6 +110,7 @@ impl View {
             Self::State => "State",
             Self::Composer => "Transactions",
             Self::Contracts => "Contracts",
+            Self::Proofs => "Proofs",
             Self::Packages => "Packages",
             Self::Endpoints => "Endpoints",
             Self::Logs => "Logs",
@@ -613,6 +621,8 @@ struct Desktop {
     motion: viz::Motion,
     /// The Contracts view's call and view form.
     call: develop::CallForm,
+    /// Contract verification and the instruction catalog; independent of any network.
+    proofs: proofs::ProofsView,
 }
 
 impl Desktop {
@@ -711,6 +721,7 @@ impl Desktop {
             publication_output: None,
             motion: viz::Motion::default(),
             call: develop::CallForm::default(),
+            proofs: proofs::ProofsView::default(),
         }
     }
 
@@ -1063,6 +1074,9 @@ impl Desktop {
     }
 
     fn poll(&mut self) {
+        if self.proofs.poll() {
+            self.motion.celebrate();
+        }
         for received in 1..=UPDATES_PER_FRAME {
             let Some((epoch, message)) = self.next_update() else {
                 break;
@@ -1454,6 +1468,12 @@ impl Desktop {
         let Some(path) = dropped.into_iter().next() else {
             return;
         };
+        // Reports belong to Proofs wherever they land; sources are proved only while it is open.
+        if is_proof_report(&path) || (self.view == View::Proofs && is_kotodama_source(&path)) {
+            self.view = View::Proofs;
+            self.submit_proof(&path);
+            return;
+        }
         if !develop::is_contract_input(&path) {
             self.error = Some(format!(
                 "Mochi deploys .ko sources, .to bytecode, Musubi.toml manifests and package directories; {} is none of these.",
@@ -1475,6 +1495,25 @@ impl Desktop {
             |name| name.to_string_lossy().into_owned(),
         );
         widgets::notify(context, format!("Ready to deploy {name}"));
+    }
+
+    /// Open a proof report, or prove a Kotodama source away from the window's thread.
+    fn submit_proof(&mut self, path: &std::path::Path) {
+        let path = match &self.workspace {
+            Some(workspace) => workspace.resolve_path(path),
+            None => self.workspace_path.native.join(path),
+        };
+        self.proofs.submit(
+            &path,
+            || Ok(Arc::new(NativeRunner) as Arc<dyn ProofRunner>),
+            &self.sender.waker,
+        );
+    }
+
+    fn proofs(&mut self, ui: &mut egui::Ui) {
+        if let Some(path) = self.proofs.show(ui, self.brand.as_ref()) {
+            self.submit_proof(&path);
+        }
     }
 
     fn fetch_state(&mut self, next: bool) {
@@ -1948,6 +1987,7 @@ impl Desktop {
                             View::State => self.state(ui),
                             View::Composer => self.composer(ui),
                             View::Contracts => self.contracts(ui),
+                            View::Proofs => self.proofs(ui),
                             View::Packages => self.packages(ui),
                             View::Endpoints => self.endpoints(ui),
                             View::Logs => self.logs(ui),
@@ -1974,7 +2014,11 @@ impl Desktop {
                     painter.text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        format!("{}  Drop a contract to deploy it", icon::DROP),
+                        if self.view == View::Proofs {
+                            format!("{}  {}", icon::DROP, proofs::DROP_HINT)
+                        } else {
+                            format!("{}  Drop a contract to deploy it", icon::DROP)
+                        },
                         egui::FontId::proportional(22.0),
                         palette.sakura,
                     );
@@ -3643,6 +3687,7 @@ mod tests {
                     View::State => desktop.state(ui),
                     View::Composer => desktop.composer(ui),
                     View::Contracts => desktop.contracts(ui),
+                    View::Proofs => desktop.proofs(ui),
                     View::Packages => desktop.packages(ui),
                     View::Endpoints => desktop.endpoints(ui),
                     View::Logs => desktop.logs(ui),
@@ -3717,6 +3762,27 @@ mod tests {
         assert_eq!(desktop.view, View::Contracts);
         assert!(!desktop.busy, "dropping never dispatches a deployment");
         assert!(desktop.review.is_none());
+    }
+
+    #[test]
+    fn dropped_reports_open_proofs_and_sources_are_proved_only_there() {
+        let mut desktop = Desktop::model(PathBuf::from("unused"));
+        let report = proofs::samples::fixture("auction.proof.json");
+        drop_file(&mut desktop, report);
+        assert_eq!(desktop.view, View::Proofs);
+        assert!(desktop.error.is_none());
+        assert!(desktop.contract_path.is_empty());
+
+        // While Proofs is open a source is proved, not prepared for deployment.
+        drop_file(&mut desktop, proofs::samples::fixture("savings.ko"));
+        assert_eq!(desktop.view, View::Proofs);
+        assert!(desktop.contract_path.is_empty());
+        assert!(!desktop.busy, "proving never blocks the desktop");
+
+        desktop.view = View::Home;
+        drop_file(&mut desktop, proofs::samples::fixture("savings.ko"));
+        assert_eq!(desktop.view, View::Contracts);
+        assert!(desktop.contract_path.ends_with("savings.ko"));
     }
 
     #[test]

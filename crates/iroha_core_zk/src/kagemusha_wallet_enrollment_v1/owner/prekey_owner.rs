@@ -318,6 +318,12 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
                 {
                     return Err(Error::Original("pre-key initial dispatch"));
                 }
+                // A retained Client of another scheme is that scheme's request. It is refused
+                // here, before any publication, so its original is never republished by an
+                // owner of this scheme.
+                if original.scheme.scheme_id() != self.config.scheme.scheme_id() {
+                    return Err(Error::Original("pre-key request changed originals"));
+                }
                 original.client_nonce
             }
             None => nonce()?,

@@ -9,6 +9,7 @@ import inspect
 import io
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 from types import SimpleNamespace
@@ -640,8 +641,8 @@ class GitEnvironmentRegistryTests(unittest.TestCase):
             library.assert_not_called()
 
 
-class NativeRunTests(unittest.TestCase):
-    """End to end with a real native child whose lifetime the test controls."""
+class NativeRunFixture(unittest.TestCase):
+    """Shared setup, real-child controls and assertions for native harness tests."""
 
     publication_fixture = None
 
@@ -922,7 +923,7 @@ class NativeRunTests(unittest.TestCase):
         run = Path(line["run_directory"])
         return run, json.loads((run / "report.json").read_text())
 
-    def test_accepted_run_merges_the_record_with_kernel_process_observations(self):
+    def assert_accepted_run_merges_the_record_with_kernel_process_observations(self):
         status, line, _ = self.run_window_tee()
         self.assertEqual((status, line["verdict"], line["reasons"]), (0, "accepted", []))
         run, report = self.report(line)
@@ -994,6 +995,16 @@ class NativeRunTests(unittest.TestCase):
         self.assertEqual({path for path in listed if path.endswith(".log")}, set())
         for path, row in listed.items():
             self.assertEqual(harness.sha256_file(run / path), (row["sha256"], row["bytes"]))
+
+    def salvage_scope(self):
+        return ["salvage", "--repository", str(self.repository), *SCOPE, "--executable", str(TEE)]
+
+
+class NativeRunTests(NativeRunFixture):
+    """End to end with a real native child whose lifetime the test controls."""
+
+    def test_accepted_run_merges_the_record_with_kernel_process_observations(self):
+        self.assert_accepted_run_merges_the_record_with_kernel_process_observations()
 
     def test_unattributed_share_above_one_percent_is_rejected_and_retained(self):
         def over(record):
@@ -1122,16 +1133,34 @@ class NativeRunTests(unittest.TestCase):
         return result
 
     def run_failed_command(self, *extra):
+        arguments = ["run", "--repository", str(self.repository), *SCOPE, "--output-root", str(self.root),
+                     "--interval-ms", "50", "--timeout-seconds", "30", *extra, "--", str(CAT)]
+        absent = str(Path(self.directory.name) / "absent-input")
         if self.publication_fixture is not None:
-            # Native-only '-' makes this actual CAT wait for admitted stdin EOF;
-            # ordinary platforms keep the original absent-file argv below.
-            return self._run_after_live_input(
-                ["run", "--repository", str(self.repository), *SCOPE, "--output-root", str(self.root),
-                 "--interval-ms", "50", "--timeout-seconds", "30", *extra, "--", str(CAT), "-",
-                 str(Path(self.directory.name) / "absent-input")], b"")
-        return self.run_harness(["run", "--repository", str(self.repository), *SCOPE, "--output-root", str(self.root),
-                            "--interval-ms", "50", "--timeout-seconds", "30", *extra, "--",
-                            str(CAT), str(Path(self.directory.name) / "absent-input")])
+            return self._run_after_live_input([*arguments, "-", absent], b"")
+        if sys.platform != "darwin":
+            return self.run_harness([*arguments, absent])
+
+        # Let the original monitor bind a live CAT before it sees EOF and opens the missing file.
+        append = harness.observer.ResourceObservationJournal.append
+        read_end, write_end = os.pipe()
+        with os.fdopen(read_end, "rb") as stdin, os.fdopen(write_end, "wb") as release:
+            def after_baseline(journal, observation):
+                append(journal, observation)
+                self.assertEqual(journal.count, 1)
+                pid = observation["processes"][0]["identity"]["pid"]
+                # Watch for real exit without consuming the harness's wait4 status.
+                with closing(select.kqueue()) as exits:
+                    change = select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD,
+                                           fflags=select.KQ_NOTE_EXIT)
+                    exits.control([change], 0, 0)
+                    release.close()
+                    events = exits.control([], 1, 20)
+                self.assertEqual([event.ident for event in events], [pid])
+                self.assertTrue(events[0].fflags & select.KQ_NOTE_EXIT)
+
+            with mock.patch.object(harness.observer.ResourceObservationJournal, "append", after_baseline):
+                return self.run_harness([*arguments, "-", absent], stdin=stdin)
 
     def test_failed_commands_are_recorded_and_earlier_failures_are_never_erased(self):
         status, line, _ = self.run_failed_command()
@@ -1680,9 +1709,6 @@ class NativeRunTests(unittest.TestCase):
         else:
             self.assertEqual(harness.main(["run", *SCOPE, "--output-root", str(REPOSITORY / "scripts"), "--",
                                            str(CAT)]), 2)
-
-    def salvage_scope(self):
-        return ["salvage", "--repository", str(self.repository), *SCOPE, "--executable", str(TEE)]
 
     def test_salvage_accepts_only_unchanged_accepted_evidence_in_the_same_scope(self):
         status, line, _ = self.run_tee()

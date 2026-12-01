@@ -9,6 +9,7 @@ use crate::{
     lexer::{Token, TokenKind},
     semantic::TypedProgram,
     source::{FrontendBudget, MAX_SOURCE_BYTES, SourceFile, SourceId, TextRange},
+    verify::{VerificationOptions, VerificationReport},
 };
 use indexmap::IndexMap;
 use iroha_data_model::{
@@ -1064,9 +1065,11 @@ impl CompilerSession {
         let runtime = if has_runtime_entrypoint {
             let mut runtime_options = self.options.clone();
             runtime_options.mode = CompilerMode::Production;
+            // Tests may run while a specification is still being proved; the projection they run
+            // against is never published.
             Some(
                 CompilerSession::new(runtime_options)
-                    .build_typed_program(runtime_typed, Some(&target.source_name))?,
+                    .build_unproved_program(runtime_typed, Some(&target.source_name))?,
             )
         } else {
             None
@@ -1092,14 +1095,83 @@ impl CompilerSession {
     /// Compile a fully resolved and linked typed-HIR program inside the trusted driver.
     ///
     /// This is the only post-link code-generation entry point. It deliberately accepts no AST, so
-    /// package managers cannot reintroduce source rewriting after module type/effect analysis.
+    /// package managers cannot reintroduce source rewriting after module type/effect analysis. A
+    /// specified program is proved first: an unproved specification never reaches an artifact.
     pub(crate) fn build_typed_program(
+        &self,
+        program: TypedProgram,
+        source_name: Option<&str>,
+    ) -> Result<CompileOutput, DiagnosticBundle> {
+        run_with_compiler_stack(move || {
+            if crate::verify::is_specified(&program) {
+                let report = crate::verify::verify(&program, &VerificationOptions::default());
+                if let Some(diagnostics) = crate::verify::diagnostics(&program, &report) {
+                    return Err(diagnostics);
+                }
+            }
+            self.build_typed_program_inner(program, source_name)
+        })
+        .map_err(|_| compiler_worker_unavailable_diagnostic(source_name))?
+    }
+    /// Compile a local test projection without discharging its specification.
+    fn build_unproved_program(
         &self,
         program: TypedProgram,
         source_name: Option<&str>,
     ) -> Result<CompileOutput, DiagnosticBundle> {
         run_with_compiler_stack(move || self.build_typed_program_inner(program, source_name))
             .map_err(|_| compiler_worker_unavailable_diagnostic(source_name))?
+    }
+    /// Discharge every obligation of one source without emitting an artifact.
+    ///
+    /// # Errors
+    /// Returns the ordinary front-end diagnostics when the source does not check.
+    pub fn verify(
+        &self,
+        request: CompileRequest<'_>,
+        options: &VerificationOptions,
+    ) -> Result<VerificationReport, DiagnosticBundle> {
+        run_with_compiler_stack(move || {
+            let _chain_discriminant = self.enter_chain_discriminant();
+            let parsed = self.parse_compilation_unit(request)?;
+            let resolved = self.resolve_compilation_unit(parsed)?;
+            let typed = self.type_effect_compilation_unit(resolved)?;
+            self.verify_typed_program(typed, request.source_name, options)
+        })
+        .map_err(|_| compiler_worker_unavailable_diagnostic(request.source_name))?
+    }
+    /// Discharge every obligation of one complete source inventory.
+    ///
+    /// # Errors
+    /// Returns the ordinary front-end diagnostics when the inventory does not check.
+    pub fn verify_source_bundle(
+        &self,
+        request: crate::linker::SourceLinkRequest,
+        options: &VerificationOptions,
+    ) -> Result<VerificationReport, DiagnosticBundle> {
+        run_with_compiler_stack(move || {
+            let _chain_discriminant = self.enter_chain_discriminant();
+            let linked = crate::linker::ModuleBuildGraph::default()
+                .link(request, self.linker_options())
+                .map_err(crate::linker::SourceGraphError::into_diagnostics)?;
+            self.verify_typed_program(linked.program, None, options)
+        })
+        .map_err(|_| compiler_worker_unavailable_diagnostic(None))?
+    }
+    /// Discharge every obligation of a typed program and, when requested, compare the bytecode the
+    /// ordinary pipeline emits for it.
+    pub(crate) fn verify_typed_program(
+        &self,
+        program: TypedProgram,
+        source_name: Option<&str>,
+        options: &VerificationOptions,
+    ) -> Result<VerificationReport, DiagnosticBundle> {
+        let mut report = crate::verify::verify(&program, options);
+        if options.bytecode {
+            let output = self.build_typed_program_inner(program.clone(), source_name)?;
+            crate::verify::validate_bytecode(&program, &output.artifact, options, &mut report);
+        }
+        Ok(report)
     }
     fn build_typed_program_inner(
         &self,
@@ -1261,6 +1333,7 @@ pub(crate) fn validate_test_module_source(
         let invalid = match item {
             Item::State(_) => Some("durable state declaration"),
             Item::Trigger(_) => Some("trigger declaration"),
+            Item::Invariant(_) => Some("invariant declaration"),
             Item::Function(function)
                 if function.modifiers.kind != crate::ast::FunctionKind::Private =>
             {

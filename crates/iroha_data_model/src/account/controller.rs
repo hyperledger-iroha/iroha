@@ -167,6 +167,15 @@ pub struct MultisigPolicy {
     threshold: u16,
     members: Vec<MultisigMember>,
 }
+
+// Policy member order is defined by algorithm name and key bytes. PublicKey::Ord
+// uses the numeric algorithm tag, which has a different order for mixed policies.
+fn policy_key(key: &PublicKey) -> Result<(&'static str, &[u8]), MultisigPolicyError> {
+    key.borrowed_parts()
+        .map(|(algorithm, bytes)| (algorithm.as_static_str(), bytes))
+        .map_err(|_| MultisigPolicyError::MalformedPublicKey)
+}
+
 impl MultisigPolicy {
     /// Current policy version for newly created policies.
     pub const CURRENT_VERSION: u8 = 1;
@@ -178,24 +187,12 @@ impl MultisigPolicy {
     pub fn new(threshold: u16, members: Vec<MultisigMember>) -> Result<Self, MultisigPolicyError> {
         let mut members = members;
         for member in &members {
-            member
-                .public_key()
-                .try_to_bytes()
-                .map_err(|_| MultisigPolicyError::MalformedPublicKey)?;
+            policy_key(member.public_key())?;
         }
         members.sort_unstable_by(|left, right| {
-            let (left_algorithm, left_payload) = left
-                .public_key()
-                .try_to_bytes()
-                .expect("validated member key");
-            let (right_algorithm, right_payload) = right
-                .public_key()
-                .try_to_bytes()
-                .expect("validated member key");
-            left_algorithm
-                .as_static_str()
-                .cmp(right_algorithm.as_static_str())
-                .then_with(|| left_payload.cmp(right_payload))
+            policy_key(left.public_key())
+                .expect("validated member key")
+                .cmp(&policy_key(right.public_key()).expect("validated member key"))
         });
         Self::from_serialized(Self::CURRENT_VERSION, threshold, members)
     }
@@ -254,10 +251,7 @@ impl MultisigPolicy {
         let mut previous: Option<(&'static str, &'a [u8])> = None;
         for (key, weight) in members {
             validation.member(weight, || {
-                let (algorithm, payload) = key
-                    .try_to_bytes()
-                    .map_err(|_| MultisigPolicyError::MalformedPublicKey)?;
-                let current = (algorithm.as_static_str(), payload);
+                let current = policy_key(key)?;
                 let order = previous.map(|previous| previous.cmp(&current));
                 previous = Some(current);
                 Ok(order)
@@ -279,6 +273,19 @@ impl MultisigPolicy {
     #[must_use]
     pub fn members(&self) -> &[MultisigMember] {
         &self.members
+    }
+    /// Look up a signer's weight in the canonical member vector.
+    pub(crate) fn member_weight(&self, signer: &PublicKey) -> Option<u16> {
+        let key = policy_key(signer).ok()?;
+        let index = self
+            .members
+            .binary_search_by(|member| {
+                policy_key(member.public_key())
+                    .expect("validated member key")
+                    .cmp(&key)
+            })
+            .ok()?;
+        Some(self.members[index].weight())
     }
     /// Clone the canonical member vector with one exact, fallible allocation.
     ///
@@ -755,6 +762,45 @@ mod tests {
         assert_eq!(policy.threshold(), 2);
         assert_eq!(policy.total_weight(), 3);
         assert_eq!(policy.version(), MultisigPolicy::CURRENT_VERSION);
+    }
+    #[test]
+    fn multisig_member_weight_matches_linear_lookup_in_mixed_policy() {
+        let algorithms = [
+            Algorithm::Secp256k1,
+            Algorithm::Ed25519,
+            #[cfg(feature = "bls")]
+            Algorithm::BlsNormal,
+            Algorithm::Ed25519,
+        ];
+        let members = algorithms
+            .into_iter()
+            .enumerate()
+            .map(|(index, algorithm)| {
+                let signer = checked_random_keypair_with_algorithm(algorithm);
+                MultisigMember::new(
+                    signer.public_key().clone(),
+                    u16::try_from(index + 1).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let policy = MultisigPolicy::new(3, members).unwrap();
+        let unknown = checked_random_public_key();
+        let mut discarded = unknown.clone();
+        discarded.zeroize_for_confidential_discard();
+        for signer in policy
+            .members()
+            .iter()
+            .map(MultisigMember::public_key)
+            .chain([&unknown, &discarded])
+        {
+            let expected = policy
+                .members()
+                .iter()
+                .find(|member| member.public_key() == signer)
+                .map(MultisigMember::weight);
+            assert_eq!(policy.member_weight(signer), expected);
+        }
     }
     #[test]
     fn multisig_member_confidential_discard_is_idempotent() {

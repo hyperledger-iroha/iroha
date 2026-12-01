@@ -26,7 +26,6 @@ use super::{
     polynomial_transform::validate_coefficients, secret_polynomial::SecretPolynomial,
 };
 use crate::{Error, Result, field::GoldilocksFp4V1 as F};
-use rayon::prelude::*;
 
 /// Exclusive degree bound and exact returned coefficient extent.
 pub(super) const DEGREE_BOUND: usize = super::deep_geometry::FRI_DEGREES[0];
@@ -148,25 +147,20 @@ impl<'a> DeepPolynomialSource<'a> {
     /// The checked pair retains the trace generator supplied by the geometry
     /// owner. This step does not establish commitment or AIR consistency.
     pub(super) fn prepare(self, points: OodPair) -> PreparedDeepPolynomial<'a> {
-        // One Horner evaluation per column and point. The columns are
-        // independent, so they are evaluated as one job each and collected in
-        // column order.
-        let [first, second] = points.points();
-        let pairs: Vec<[F; 2]> = (0..COMMITTED_COLUMN_COUNT)
-            .into_par_iter()
-            .map(|column| {
-                (0..self.trace.extent(column)).rev().fold(
-                    [F::ZERO; 2],
-                    |[at_first, at_second], degree| {
-                        let coefficient = F::embed_base(self.trace.coefficient(column, degree));
-                        [
-                            at_first.mul(first).add(coefficient),
-                            at_second.mul(second).add(coefficient),
-                        ]
-                    },
-                )
-            })
-            .collect();
+        let pairs = match self.trace {
+            TraceCoefficients::VanishingReplay(replay) => replay.evaluate_trace_at(points.points()),
+            #[cfg(test)]
+            TraceCoefficients::Dense(columns) => columns
+                .iter()
+                .map(|column| {
+                    points.points().map(|point| {
+                        column.iter().rev().fold(F::ZERO, |sum, &coefficient| {
+                            sum.mul(point).add(F::embed_base(coefficient))
+                        })
+                    })
+                })
+                .collect(),
+        };
         let trace_answers =
             core::array::from_fn(|point| core::array::from_fn(|column| pairs[column][point]));
         let quotient_answers = self.quotient_halves().map(|half| {

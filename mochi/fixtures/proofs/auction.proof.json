@@ -1,0 +1,430 @@
+{
+  "assumptions": [
+    "the instance was first deployed with this code, or its previous code maintained the same invariants (this seiyaku declares no kaizen)",
+    "ledger statements are about the effects this invocation queues; network fees, admission fees and triggers are applied outside it"
+  ],
+  "checkers": [
+    {
+      "name": "kotodama-kernel",
+      "status": "checked",
+      "version": "1"
+    },
+    {
+      "name": "ivm-bytecode",
+      "status": "not_run",
+      "version": "1"
+    }
+  ],
+  "schema": "iroha.proof_report.v1",
+  "subject": {
+    "kind": "seiyaku",
+    "name": "SakuraAuction",
+    "source": "auction.ko",
+    "source_hash": "083400ce5422a098c96947baec29c411c32e9970214a80b36adba3e95e04716f"
+  },
+  "totals": {
+    "proved": 17,
+    "refuted": 2,
+    "unknown": 1,
+    "unsupported": 1
+  },
+  "units": [
+    {
+      "kind": "hajimari",
+      "name": "hajimari",
+      "obligations": [
+        {
+          "certificate": {
+            "digest": "4c1f1169db4ba6db23057f081f781b72221efab3fc47fe28e8dea873f5676731",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::hajimari/invariant/0",
+          "kind": "invariant",
+          "location": {
+            "column": 23,
+            "file": "auction.ko",
+            "line": 13
+          },
+          "status": "proved",
+          "title": "covered: sum(escrowed) >= highest"
+        },
+        {
+          "certificate": {
+            "digest": "4c1f1169db4ba6db23057f081f781b72221efab3fc47fe28e8dea873f5676731",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::hajimari/invariant/1",
+          "kind": "invariant",
+          "location": {
+            "column": 23,
+            "file": "auction.ko",
+            "line": 14
+          },
+          "status": "proved",
+          "title": "leading: implies(highest > 0, escrowed.get(leader).unwrap_or(0) == highest)"
+        }
+      ]
+    },
+    {
+      "kind": "kotoage",
+      "name": "bid",
+      "obligations": [
+        {
+          "certificate": {
+            "digest": "50f1e9a7aacb9abfacc7d49e4986269cff9ee32b695edf6f246ec9621a6ecf9d",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::bid/ensures/0",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "auction.ko",
+            "line": 28
+          },
+          "status": "proved",
+          "title": "highest == amount"
+        },
+        {
+          "certificate": {
+            "digest": "50f1e9a7aacb9abfacc7d49e4986269cff9ee32b695edf6f246ec9621a6ecf9d",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::bid/ensures/1",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "auction.ko",
+            "line": 29
+          },
+          "status": "proved",
+          "title": "leader == context::authority()"
+        },
+        {
+          "certificate": null,
+          "counterexample": {
+            "amount": "0.0000000000000000000000000001",
+            "closed": "false",
+            "currency": "value #1",
+            "escrowed[value #1]": "0.0000000000000000000000000001",
+            "escrowed[value #2]": "0",
+            "highest": "0",
+            "leader": "value #2",
+            "seller": "value #1",
+            "vault": "value #1"
+          },
+          "detail": null,
+          "id": "SakuraAuction::bid/ensures/2",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "auction.ko",
+            "line": 30
+          },
+          "status": "refuted",
+          "title": "sum(escrowed) == old(sum(escrowed)) + amount"
+        },
+        {
+          "certificate": {
+            "digest": "915526d670c2f5fe3c329d2a53210665eda10245a4436a277fc6fbeacea38ab5",
+            "nodes": 41
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::bid/invariant/3",
+          "kind": "invariant",
+          "location": {
+            "column": 23,
+            "file": "auction.ko",
+            "line": 13
+          },
+          "status": "proved",
+          "title": "covered: sum(escrowed) >= highest"
+        },
+        {
+          "certificate": {
+            "digest": "50f1e9a7aacb9abfacc7d49e4986269cff9ee32b695edf6f246ec9621a6ecf9d",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::bid/invariant/4",
+          "kind": "invariant",
+          "location": {
+            "column": 23,
+            "file": "auction.ko",
+            "line": 14
+          },
+          "status": "proved",
+          "title": "leading: implies(highest > 0, escrowed.get(leader).unwrap_or(0) == highest)"
+        }
+      ]
+    },
+    {
+      "kind": "kotoage",
+      "name": "refund",
+      "obligations": [
+        {
+          "certificate": {
+            "digest": "98ed8120147831d65df0475009757b60bd6cfda54340f6807f5e4641acd54a65",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::refund/ensures/0",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "auction.ko",
+            "line": 42
+          },
+          "status": "proved",
+          "title": "escrowed.get(context::authority()).unwrap_or(0) == 0"
+        },
+        {
+          "certificate": {
+            "digest": "98ed8120147831d65df0475009757b60bd6cfda54340f6807f5e4641acd54a65",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::refund/ensures/1",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "auction.ko",
+            "line": 43
+          },
+          "status": "proved",
+          "title": "highest == old(highest)"
+        },
+        {
+          "certificate": {
+            "digest": "cccb6a94bb295bae6a7e8108d1e206dca95c322c6dc8f8adaa4bfb68d1af16d9",
+            "nodes": 47
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::refund/invariant/2",
+          "kind": "invariant",
+          "location": {
+            "column": 23,
+            "file": "auction.ko",
+            "line": 13
+          },
+          "status": "proved",
+          "title": "covered: sum(escrowed) >= highest"
+        },
+        {
+          "certificate": {
+            "digest": "1c94c1d2f16a8a555d4016022882049ec451a888e0b45a727b2d7641232ae485",
+            "nodes": 48
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::refund/invariant/3",
+          "kind": "invariant",
+          "location": {
+            "column": 23,
+            "file": "auction.ko",
+            "line": 14
+          },
+          "status": "proved",
+          "title": "leading: implies(highest > 0, escrowed.get(leader).unwrap_or(0) == highest)"
+        }
+      ]
+    },
+    {
+      "kind": "kotoage",
+      "name": "close",
+      "obligations": [
+        {
+          "certificate": {
+            "digest": "98ed8120147831d65df0475009757b60bd6cfda54340f6807f5e4641acd54a65",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::close/ensures/0",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "auction.ko",
+            "line": 54
+          },
+          "status": "proved",
+          "title": "closed"
+        },
+        {
+          "certificate": null,
+          "counterexample": {
+            "closed": "false",
+            "currency": "value #1",
+            "escrowed[value #1]": "0.0000000000000000000000000001",
+            "highest": "0.0000000000000000000000000001",
+            "leader": "value #1",
+            "seller": "value #1",
+            "vault": "value #1"
+          },
+          "detail": null,
+          "id": "SakuraAuction::close/ensures/1",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "auction.ko",
+            "line": 55
+          },
+          "status": "refuted",
+          "title": "ledger::asset::balance(account: seller, asset_definition: currency) == old(ledger::asset::balance(account: seller, asset_definition: currency)) + old(highest)"
+        },
+        {
+          "certificate": {
+            "digest": "28c1964973692fa2487e97f15786b860a9e8ad12dde98efda92e59900d983a37",
+            "nodes": 24
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::close/invariant/2",
+          "kind": "invariant",
+          "location": {
+            "column": 23,
+            "file": "auction.ko",
+            "line": 13
+          },
+          "status": "proved",
+          "title": "covered: sum(escrowed) >= highest"
+        },
+        {
+          "certificate": {
+            "digest": "98ed8120147831d65df0475009757b60bd6cfda54340f6807f5e4641acd54a65",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::close/invariant/3",
+          "kind": "invariant",
+          "location": {
+            "column": 23,
+            "file": "auction.ko",
+            "line": 14
+          },
+          "status": "proved",
+          "title": "leading: implies(highest > 0, escrowed.get(leader).unwrap_or(0) == highest)"
+        }
+      ]
+    },
+    {
+      "kind": "kotoage",
+      "name": "extend",
+      "obligations": [
+        {
+          "certificate": {
+            "digest": "3fb3ca37a3ca1bfeeef15e3c7caa7b74e06bceaf51eb24aae1f14d76aef4a46b",
+            "nodes": 9
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::extend/arithmetic/0",
+          "kind": "arithmetic",
+          "location": null,
+          "status": "proved",
+          "title": "multiplication stays in the `int` domain"
+        },
+        {
+          "certificate": {
+            "digest": "cdba95a0aab2f3186f82b666d1826443f057217538d3dc03c6503e50a289d431",
+            "nodes": 3
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::extend/ensures/1",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "auction.ko",
+            "line": 67
+          },
+          "status": "proved",
+          "title": "result > blocks"
+        },
+        {
+          "certificate": {
+            "digest": "625f8cba020a66ea1ebeccbf1964fc4361331a25f8a31ff854aea2fcb9ccdd6f",
+            "nodes": 3
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::extend/invariant/2",
+          "kind": "invariant",
+          "location": {
+            "column": 23,
+            "file": "auction.ko",
+            "line": 13
+          },
+          "status": "proved",
+          "title": "covered: sum(escrowed) >= highest"
+        },
+        {
+          "certificate": {
+            "digest": "7ead885f201d14ace09e6a6dd0c0bc39d300f61996ff1dca07172ea2fce41005",
+            "nodes": 5
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::extend/invariant/3",
+          "kind": "invariant",
+          "location": {
+            "column": 23,
+            "file": "auction.ko",
+            "line": 14
+          },
+          "status": "proved",
+          "title": "leading: implies(highest > 0, escrowed.get(leader).unwrap_or(0) == highest)"
+        }
+      ]
+    },
+    {
+      "kind": "view",
+      "name": "weight",
+      "obligations": [
+        {
+          "certificate": null,
+          "counterexample": null,
+          "detail": "case nesting limit reached",
+          "id": "SakuraAuction::weight/ensures/0",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "auction.ko",
+            "line": 73
+          },
+          "status": "unknown",
+          "title": "implies(size > 0 && days > 0, result >= size)"
+        }
+      ]
+    },
+    {
+      "kind": "view",
+      "name": "countdown",
+      "obligations": [
+        {
+          "certificate": null,
+          "counterexample": null,
+          "detail": null,
+          "id": "SakuraAuction::countdown/unsupported/0",
+          "kind": "unsupported",
+          "location": null,
+          "status": "unsupported",
+          "title": "a loop of more than 64 iterations needs an invariant"
+        }
+      ]
+    }
+  ]
+}

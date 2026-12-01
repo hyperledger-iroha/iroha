@@ -143,6 +143,33 @@ fn reject(proof: &DeepProof) {
 }
 
 #[test]
+fn decoded_plans_bind_every_initial_query_in_order_for_sparse_and_shared_fibers() {
+    for positions in [maximal_queries(), (0..QUERY_COUNT).collect()] {
+        let proof = fixture(&positions);
+        let bytes = norito::encode_canonical(&proof).unwrap();
+        let decoded = DecodedProof::decode(&bytes, bytes.len(), MAX_ALLOCATION_CHARGES).unwrap();
+        assert_eq!(decoded.proof(), &proof);
+        let mut challenge: Vec<_> = positions
+            .iter()
+            .map(|&position| u32::try_from(position).unwrap())
+            .collect();
+        let plans = decoded.plans_for(&challenge).unwrap();
+        assert_eq!(plans.initial.queried_indices(), positions);
+        for i in 0..QUERY_COUNT {
+            challenge[i] ^= 1;
+            assert!(decoded.plans_for(&challenge).is_err());
+            challenge[i] ^= 1;
+        }
+        challenge.swap(0, QUERY_COUNT - 1);
+        assert!(decoded.plans_for(&challenge).is_err());
+        challenge.swap(0, QUERY_COUNT - 1);
+        assert!(decoded.plans_for(&challenge[..QUERY_COUNT - 1]).is_err());
+        challenge.push(challenge[0]);
+        assert!(decoded.plans_for(&challenge).is_err());
+    }
+}
+
+#[test]
 fn exact_linked_upper_frontier_encodes_below_512k_and_roundtrips() {
     let queries = maximal_queries();
     let proof = fixture(&queries);

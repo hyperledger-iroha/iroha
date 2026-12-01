@@ -4180,11 +4180,6 @@ mod multisig {
         /// Threshold of total weight required for authentication
         #[arg(short, long)]
         pub quorum: u16,
-        /// Account id to use for the multisig controller. If omitted, a new
-        /// random domainless account id is generated locally, the private key is
-        /// discarded, and the registration defaults to a domainless home-domain policy.
-        #[arg(long)]
-        pub account: Option<String>,
         /// Time-to-live for multisig transactions.
         /// Example: "1y 6M 2w 3d 12h 30m 30s"
         #[arg(short, long, default_value_t = default_transaction_ttl())]
@@ -4214,13 +4209,6 @@ mod multisig {
                     return Err(eyre!("duplicate signatory entries are not allowed"));
                 }
             }
-            let account = if let Some(literal) = self.account {
-                resolve_account_id(context, &literal).wrap_err("failed to resolve --account")?
-            } else {
-                let generated =
-                    KeyPair::try_random().wrap_err("failed to generate multisig account id")?;
-                AccountId::new(generated.public_key().clone())
-            };
             let quorum =
                 NonZeroU16::new(self.quorum).ok_or_else(|| eyre!("quorum should not be 0"))?;
             let transaction_ttl_ms = self
@@ -4231,11 +4219,11 @@ mod multisig {
                 .and_then(NonZeroU64::new)
                 .ok_or_else(|| eyre!("ttl should be between 1 ms and 584942417 years"))?;
             let spec = MultisigSpec::new(signatories_with_weights, quorum, transaction_ttl_ms);
+            let instruction = MultisigRegister::from_spec(None::<DomainId>, spec)
+                .wrap_err("the signatories, weights and quorum form no multisig account")?;
             if !context.output_instructions() {
-                context.println(format!("multisig account id: {account}"))?;
+                context.println(format!("multisig account id: {}", instruction.account))?;
             }
-            let instruction =
-                MultisigRegister::with_account(account.clone(), None::<DomainId>, spec);
             context
                 .finish([iroha::data_model::isi::InstructionBox::from(instruction)])
                 .wrap_err("Failed to register multisig account")

@@ -417,7 +417,7 @@ impl Context {
         oracle: Oracle,
         index: u32,
         payload: &[u8],
-    ) -> crate::Result<PreparedHashFrame> {
+    ) -> crate::Result<PreparedHashFrame<'_>> {
         let frame = self.leaf_frame(oracle, index, payload).map_err(|error| {
             crate::Error::InvalidTraceShape {
                 details: error.to_string(),
@@ -481,7 +481,7 @@ impl Context {
         index: u32,
         left: Digest,
         right: Digest,
-    ) -> crate::Result<PreparedHashFrame> {
+    ) -> crate::Result<PreparedHashFrame<'_>> {
         let (tag, round, leaves, _) =
             oracle
                 .shape()

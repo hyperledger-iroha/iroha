@@ -608,10 +608,25 @@ impl<'a> CstAstLowerer<'a> {
         self.expect(TokenKind::RBracket)?;
         Ok(Expr::List(elements.into_inner()))
     }
+    /// Whether the group opening at the current token closes directly before the end of the
+    /// enclosing group or before its next tuple element.
+    fn group_fills_enclosing_group(&self) -> bool {
+        let inner = self.current_delimiter_depth().saturating_add(1);
+        let Some(close) = (self.pos + 1..self.tokens.len()).find(|index| {
+            self.delimiter_depths[*index] == inner && self.tokens[*index].kind == TokenKind::RParen
+        }) else {
+            return true;
+        };
+        self.tokens
+            .get(close + 1)
+            .is_none_or(|token| matches!(token.kind, TokenKind::RParen | TokenKind::Comma))
+    }
     fn parse_parenthesized(&mut self, opening: Token) -> ParseResult<Expr> {
         let group_start = opening.range.start;
         let mut openings = vec![opening];
-        while self.peek(TokenKind::LParen) {
+        // Redundant groups share one frame. A group followed by an operator is an operand of the
+        // enclosing group's expression, which the recursive call below parses.
+        while self.peek(TokenKind::LParen) && self.group_fills_enclosing_group() {
             openings.push(self.bump());
         }
         let opening_count = openings.len();
@@ -689,6 +704,9 @@ impl<'a> CstAstLowerer<'a> {
                     format!("`{name}!` looks like a macro call; Kotodama has no macros"),
                 )
                 .with_help("use an ordinary typed constructor such as `AccountId::parse(\"...\")`, `Json::parse(\"{...}\")`, or a `b\"...\"` bytes literal"));
+        }
+        if let Some(expression) = self.parse_specification_form(&ident_token, &name)? {
+            return Ok(expression);
         }
         if let Some(error) = self.foreign_sum_constructor_error(&ident_token, &name, name_range) {
             return Err(error);
@@ -841,6 +859,127 @@ impl<'a> CstAstLowerer<'a> {
         } else {
             Ok(Expr::Ident(name))
         }
+    }
+    /// Parse a name that is contextual inside a specification.
+    ///
+    /// Outside specifications every one of these names is an ordinary identifier or call.
+    fn parse_specification_form(
+        &mut self,
+        ident_token: &Token,
+        name: &str,
+    ) -> ParseResult<Option<Expr>> {
+        let Some(grammar) = self.specification else {
+            return Ok(None);
+        };
+        if !self.peek(TokenKind::LParen) {
+            return Ok((name == "result").then_some(Expr::SpecResult));
+        }
+        match name {
+            "forall" | "exists" => self
+                .parse_quantified(ident_token.range.start, name == "forall")
+                .map(Some),
+            "old" => {
+                self.bump();
+                let ParsedCallArguments {
+                    mut args,
+                    argument_names,
+                    ..
+                } = self.parse_call_arguments(None)?;
+                self.expect(TokenKind::RParen)?;
+                if argument_names.is_some() || args.len() != 1 {
+                    return Err(self
+                        .coded_error(
+                            ident_token.clone(),
+                            "E_SPEC_TYPE",
+                            "`old` takes exactly one expression",
+                        )
+                        .with_help("write `old(expression)` for the value of the expression at function entry"));
+                }
+                let value = args.pop().expect("one `old` argument");
+                Ok(Some(Expr::Old(Box::new(value))))
+            }
+            _ => {
+                let Some(op) = SpecOp::from_source_name(name).filter(|op| {
+                    // A public `requires` is executed, so its balance is the runtime read.
+                    *op != SpecOp::LedgerBalance || grammar == SpecificationGrammar::Verifier
+                }) else {
+                    return Ok(None);
+                };
+                self.bump();
+                let ParsedCallArguments {
+                    args,
+                    argument_names,
+                    ..
+                } = self.parse_call_arguments(None)?;
+                self.expect(TokenKind::RParen)?;
+                Ok(Some(Expr::SpecCall {
+                    op,
+                    args: args.into_inner(),
+                    argument_names,
+                }))
+            }
+        }
+    }
+    /// Parse `forall(Type name, ...: condition)` after its keyword.
+    fn parse_quantified(&mut self, start: u32, universal: bool) -> ParseResult<Expr> {
+        self.with_syntax(SyntaxKind::QuantifiedExpr, start, |this| {
+            let owner = this.begin_node(AstNodeKind::Expression, start);
+            let form = if universal { "forall" } else { "exists" };
+            let shape = format!(
+                "write `{form}(Type name: condition)`, with more variables separated by `,`"
+            );
+            this.expect(TokenKind::LParen)?;
+            let mut binders = PendingValues::new(|binder: QuantifierBinder| {
+                crate::ast::drop_type_iterative(binder.ty);
+            });
+            loop {
+                let mut ty = PendingType::new(
+                    this.parse_type_expr()
+                        .map_err(|error| error.with_help(shape.clone()))?,
+                );
+                let (name, name_token) = this
+                    .expect_ident_token()
+                    .map_err(|error| error.with_help(shape.clone()))?;
+                if name == "result" {
+                    return Err(this
+                        .coded_error(
+                            name_token,
+                            "E_SPEC_POSITION",
+                            "`result` names the returned value and cannot be a quantified variable",
+                        )
+                        .with_help("choose another variable name"));
+                }
+                this.record_binding(
+                    owner,
+                    binders.len(),
+                    name.clone(),
+                    name_token.range,
+                    BindingFactKind::Quantifier,
+                );
+                binders.push(QuantifierBinder {
+                    ty: ty.take(),
+                    name,
+                });
+                if !this.peek(TokenKind::Comma) {
+                    break;
+                }
+                this.bump();
+            }
+            this.expect(TokenKind::Colon)?;
+            let mut body = PendingExpr::new(this.parse_expr()?);
+            this.expect(TokenKind::RParen)?;
+            let range = TextRange::new(start, this.previous_end(start));
+            Ok(this.finish_owned_expression(
+                owner,
+                AstNodeKind::Expression,
+                range,
+                Expr::Quantified {
+                    universal,
+                    binders: binders.into_inner(),
+                    body: Box::new(body.take()),
+                },
+            ))
+        })
     }
     /// `E_LEGACY_SUM_CONSTRUCTOR` for `Some(x)`, `None`, `Ok(x)`, `Err(x)` and
     /// mis-cased paths such as `Option::Some(x)`, with an exact fix.
@@ -1183,7 +1322,11 @@ impl<'a> CstAstLowerer<'a> {
                         this.source_expression(
                             AstNodeKind::Expression,
                             token.range,
-                            Expr::Ident(name.clone()),
+                            if this.specification.is_some() && name == "result" {
+                                Expr::SpecResult
+                            } else {
+                                Expr::Ident(name.clone())
+                            },
                         ),
                         true,
                     )

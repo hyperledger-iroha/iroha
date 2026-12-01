@@ -76,6 +76,7 @@ packages = [
   "kotodama_lang",
   "kotodama_surface",
   "kotodama_toolchain",
+  "kotodama_verify",
   "zk_ace_prover",
 ]
 

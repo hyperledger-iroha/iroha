@@ -135,6 +135,11 @@
       "browser": "./dist/classedRace.js",
       "import": "./dist/classedRace.js"
     },
+    "./game-proof-worker": {
+      "types": "./game-proof-worker.d.ts",
+      "browser": "./dist/gameProofWorker.js",
+      "import": "./dist/gameProofWorker.js"
+    },
     "./game": {
       "types": "./game.d.ts",
       "browser": "./dist/game.js",
@@ -233,6 +238,9 @@
       ],
       "classed-race": [
         "./classed-race.d.ts"
+      ],
+      "game-proof-worker": [
+        "./game-proof-worker.d.ts"
       ],
       "game": [
         "./game.d.ts"
@@ -334,6 +342,7 @@
     "race.d.ts",
     "classed-race.d.ts",
     "game.d.ts",
+    "game-proof-worker.d.ts",
     "game-resources.d.ts",
     "nft.d.ts",
     "petal.d.ts",

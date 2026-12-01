@@ -1,4 +1,4 @@
-kotodama-diagnostic-explanations-v1	311
+kotodama-diagnostic-explanations-v1	321
 code	phase	summary	help	bad_example	fixed_example
 E_ACCESS_INCOMPLETE	Semantic	production access metadata could not be derived	For a literal trigger specification, supply an object with a valid `id` or a base64 JSON string containing a canonical Norito Trigger frame. Supported dynamic access uses conservative metadata; an undecodable literal is rejected in production.	-	-
 E_AMBIGUOUS_EXPORT	Resolve	multiple modules define the same declared package export	Keep exactly one module definition for each exported function.	-	-
@@ -131,6 +131,7 @@ E_NON_CANONICAL_NUMERIC	Semantic	a numeric value was not in canonical int, decim
 E_NUMERIC_ROUNDING_MODE	Semantic	an explicitly rounded numeric operation received an unknown rounding mode	Use one of the seven V1 modes: toward_zero, away_from_zero, floor, ceil, nearest_even, nearest_away, or nearest_toward_zero.	-	-
 E_NUMERIC_ROUND_ARITY	Semantic	an explicitly rounded numeric operation has the wrong number of arguments	Pass every declared argument, positionally or by its declared label; rounded division requires divisor, scale, and mode.	-	-
 E_NUMERIC_ROUND_RECEIVER	Semantic	an explicitly rounded numeric method was called on an unsupported receiver	Use decimal.div_round, quantity.div_round, or quantity.ratio_round with the operand types declared by the V1 numeric matrix.	-	-
+E_OLD_OUTSIDE_POST	Semantic	`old` is used where there is no entry state to compare with	Use `old(e)` only in `ensures`, in a loop `invariant` or in `prove`. A `requires` already describes the entry state, and a seiyaku `invariant` relates the current values of durable state only.	-	-
 E_PACKAGE_BUDGET	Parse	a typed-module package graph exceeds a fixed V1 frontend budget	Reduce the package source count or aggregate source bytes before linking.	-	-
 E_PACKAGE_IMPORT_CYCLE	Resolve	locked package imports form a dependency cycle	Break the cycle and keep the typed-module package graph acyclic.	-	-
 E_PATTERN_FAMILY	Semantic	a namespaced pattern belongs to the wrong sum family	Match Option values with Option::some/none and Result values with Result::ok/err.	-	-
@@ -165,9 +166,12 @@ E_QUERY_RESULT_TYPE	Semantic	a typed core-query projection was assigned to an in
 E_QUORUM_RANGE	Semantic	an account quorum is outside the protocol's nonzero 16-bit domain	Use an int from 1 through 65535. This is a protocol-field bound, not the range of Kotodama int.	-	-
 E_RANGE_SYNTAX	Parse	a loop uses an `a..b` range operator	Count with `range(N)`, which iterates 0 up to N - 1 with a compile-time bound; offset the index for other starting points.	for i in 0..10 {\n}	for i in range(10) {\n}
 E_REPEATING_DECIMAL	Semantic	exact decimal division has a nonterminating result	Choose decimal.div_round, quantity.div_round or ratio_round, or mul_div_round for a fused product, with an explicit scale and rounding mode.	-	-
+E_REQUIRES_ERROR_MISSING	Semantic	a public `requires` does not name the error it rejects with	Name a nominal error: `requires(amount > 0, VaultError::NotPositive)`. The clause compiles to `require(condition, error)` at entry.	view fn half(int amount) authorize(anyone) -> int\n    requires(amount > 0)\n{\n    return amount;\n}	view fn half(int amount) authorize(anyone) -> int\n    requires(amount > 0, VaultError::NotPositive)\n{\n    return amount;\n}
+E_REQUIRES_ERROR_PRIVATE	Semantic	a private `requires` names an error value	Write the condition only. The body of a private function assumes its `requires` and every call must prove it, so there is no rejection to name.	fn half(int amount) -> int\n    requires(amount > 0, VaultError::NotPositive)\n{\n    return amount;\n}	fn half(int amount) -> int\n    requires(amount > 0)\n{\n    return amount;\n}
 E_RESERVED_DECLARATION	Resolve	a declaration collided with a reserved language or builtin name	Choose an ASCII identifier that is not a V1 keyword, type, namespace, or builtin.	-	-
 E_RESERVED_IMPORT	Resolve	an import alias collides with a compiler-owned capability namespace	Choose a non-reserved explicit alias for the imported package.	-	-
 E_RESULT_MUST_USE	Semantic	a fallible Result value was left unhandled	Handle the Result with match, return, or propagation using ?, or explicitly discard it with let _ = expression;.	-	-
+E_RESULT_OUTSIDE_ENSURES	Semantic	`result` is used where no returned value exists	`result` names the returned value in `ensures` of a function that returns one. It is unavailable inside `old`; rename a binding called `result` to mention it in another specification.	-	-
 E_RETIRED_DECLARATION_ORDER	Parse	a typed declaration is written `name: Type` instead of the type-first `Type name`	Place the type before the name, for example `fn add(int lhs)`, `state int value;`, `const int limit = 1;` or `let int count = 0;`.	fn add(amount: int) {\n}	fn add(int amount) {\n}
 E_RETIRED_NUMERIC_HELPER	Parse	source calls a retired width-specific or generic numeric helper	Use exact operators, named int/decimal/quantity conversions, or native `json { ... }` construction.	-	-
 E_RETIRED_NUMERIC_SUFFIX	Lex	a numeric literal uses a retired suffix	Use an unsuffixed literal in an explicit int, decimal, or quantity context; Kotodama V1 has no numeric literal suffixes.	-	-
@@ -198,6 +202,9 @@ E_SECRET_UNKNOWN_CALL	Semantic	secret data was passed through a call whose flow 
 E_SOURCE_NOT_FOUND	Resolve	a declared source dependency is absent	Supply the referenced file inside the explicit source bundle and use its canonical relative path.	-	-
 E_SOURCE_OWNERSHIP	Resolve	one fragment is assigned to multiple source units	Give each fragment a single owning contract or module; use exported module declarations for shared dependencies.	-	-
 E_SOURCE_UNIT_KIND	Resolve	a source dependency has the wrong unit kind	Use a bare declaration fragment for include, a module for import, and a seiyaku as the contract entry file.	-	-
+E_SPEC_IMPURE	Semantic	a specification contains an operation with an effect	Use pure expressions only: no assignments, state writes, ledger instructions, events, calls to effectful functions, `Secret<T>` values, `expect` or postfix `?`. A block inside a specification may bind immutable `let` locals.	-	-
+E_SPEC_POSITION	Semantic	a specification or one of its forms is not available here	A public `requires` must be executable, an `invariant` declaration mentions durable state and constants only, modules declare no invariants, and test code carries no specification. Clauses follow the complete signature.	-	-
+E_SPEC_TYPE	Semantic	a specification expression is ill-typed	Conditions are `bool`; `sum` takes a numeric `StateMap`, `old` one value, ledger forms their declared identifiers, and quantified variables have a value type with equality. Division is not available: state the property by multiplication.	-	-
 E_STATE_HAJIMARI_INCOMPLETE	Semantic	scalar durable state is not initialized on every normal `hajimari`/`始まり` path	Assign every reported scalar state on all branches and before every early return; loop-only and short-circuited writes are not definite.	-	-
 E_STATE_HAJIMARI_REQUIRED	Semantic	scalar durable state was declared without a hajimari/始まり hook	Declare hajimari/始まり and initialize every scalar state value before any normal return or fallthrough.	-	-
 E_STATE_MAP_ALIAS	Semantic	a StateMap was treated as an in-memory first-class value	Access the declared StateMap directly through get, set, remove, or bounded iteration.	-	-
@@ -260,6 +267,9 @@ E_UNSUPPORTED_LOOP	Parse	a `while`, `loop` or three-clause `for (init; condition
 E_UNSUPPORTED_OPERATOR	Lex	`&`, `|`, `++` or a closure is used; Kotodama has no such operator	Boolean AND and OR are `&&` and `||`; increment with `+= 1`. Kotodama has no references, bitwise operators or closures; call a named `fn` instead of a closure.	count++;	count += 1;
 E_UPGRADE_BASE_INVALID	Artifact	the prior upgrade artifact failed canonical admission	Use the previously deployed complete .to artifact as the upgrade base.	-	-
 E_UPGRADE_INCOMPATIBLE	Artifact	the replacement does not preserve the deployed durable state schema	Preserve every existing state name and complete type; new scalar state requires kaizen and initialized runtime values.	-	-
+E_VERIFY_REFUTED	Semantic	a specification does not hold	The reported assignment satisfies every assumption and violates the stated property. Correct the code or the specification.	-	-
+E_VERIFY_UNKNOWN	Semantic	a specification could not be proved	Strengthen the assumptions with `requires`, `invariant` or a preceding `prove`, or state a simpler property. An unproved specification never reaches an artifact.	-	-
+E_VERIFY_UNSUPPORTED	Semantic	a specified unit uses a construct the verifier does not model	Rewrite the reported construct with operations the verifier models, or move it out of the specified unit; it is never skipped.	-	-
 E_VIEW_AUTHORIZATION_MISSING	Parse	a public view has no explicit caller policy	Choose a declared permission or `authorize(anyone)` before the return type.	-	-
 E_WILDCARD_IMPORT	Resolve	a module graph requests a wildcard import	Replace the wildcard with explicit package aliases and exported function names.	-	-
 E_ZK_MODE_REQUIRED	Semantic	a ZK-only operation was retained without ZK compilation policy	Build the seiyaku with explicit ZK project policy or remove the ZK-only operation.	-	-

@@ -540,6 +540,29 @@ impl BuildDriver {
             .build_typed_program(linked.program, Some(source_name))
             .map_err(BuildError::Compile)
     }
+    /// Discharge every proof obligation of one linked project without publishing generated files.
+    ///
+    /// # Errors
+    /// Returns the front-end diagnostics when the project does not check.
+    pub fn verify_project(
+        &self,
+        graph: SourceLinkRequest,
+        options: &crate::verify::VerificationOptions,
+    ) -> Result<crate::verify::VerificationReport, BuildError> {
+        crate::session::run_with_compiler_stack(move || {
+            let _chain_discriminant = self.session.enter_chain_discriminant();
+            let linked = self
+                .graph
+                .link(graph, self.session.linker_options())
+                .map_err(BuildError::SourceGraph)?;
+            self.session
+                .verify_typed_program(linked.program, None, options)
+                .map_err(BuildError::Compile)
+        })
+        .map_err(|_| {
+            BuildError::Compile(crate::session::compiler_worker_unavailable_diagnostic(None))
+        })?
+    }
     /// Validate one reusable package through this driver's shared graph.
     pub fn validate_package_project(
         &self,

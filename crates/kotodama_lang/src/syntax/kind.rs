@@ -32,6 +32,8 @@ pub enum SyntaxKind {
     FixtureItem,
     /// Standalone local test target declaration.
     TestTargetItem,
+    /// Seiyaku-level `invariant name(condition);` declaration.
+    InvariantItem,
     /// Attribute attached to an item.
     Attribute,
     /// Function parameter list.
@@ -88,6 +90,16 @@ pub enum SyntaxKind {
     TailExpr,
     /// Bounded loop statement.
     ForStmt,
+    /// `prove(condition);` statement.
+    ProveStmt,
+    /// `requires(condition[, error])` function clause.
+    RequiresClause,
+    /// `ensures(condition)` function clause.
+    EnsuresClause,
+    /// `invariant(condition)` loop clause.
+    LoopInvariant,
+    /// `forall(Type name, ...: condition)` or `exists(...)` specification expression.
+    QuantifiedExpr,
     /// Tokens skipped during recovery.
     ErrorNode,
     /// Spaces, newlines, or other Unicode whitespace.

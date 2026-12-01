@@ -67,6 +67,20 @@ source build, PATH discovery or project-local secret export is involved.
   deployments, so a changed or missing input still resumes without typing a path.
   **Transactions**, **State**, **Packages** and **Logs** cover the remaining
   workflows.
+- **Proofs** shows formal proofs as a garden: every obligation or theorem is one
+  petal, every function or instruction one blossom. Proved petals are open,
+  undecided ones closed buds, refuted ones torn and unsupported ones outlines.
+  It starts with the bundled catalog of theorems about the Iroha Special
+  Instructions. Enter or drop a `.ko` to prove it, or a `*.proof.json` to read it
+  ([`iroha.proof_report.v1`](../specs/kotodama_verification.md)). Four cloths
+  numbered い ろ は に follow the work from writing to sealing, and the seal 証 is
+  stamped only when every obligation is proved and a checker is listed: white on
+  red when this build or this session checked it, red on paper when only a file
+  says so. Hover a
+  petal for its statement, checker and axioms; select one for its source clause,
+  certificate, axioms or breaking values. Arrow keys move between petals, `N` and
+  `P` between open obligations, `/` searches. Motion runs only after a change and
+  stops when egui's animation time is zero.
 - The theme follows the operating system and can be toggled in the header. The
   mascot's face follows the selected network's phase; poke it for a squish.
   Sakura petals fall when a localnet starts or a deployment applies.
@@ -150,6 +164,17 @@ configs. Neither account defaults to a bundled sample key. Observations and
 previews reject a removed/replaced generation and never adopt a new network
 implicitly. Canonical stream transport checks endpoint and network identity.
 
+`mochi-core::proofs` owns report parsing and the `ProofRunner` boundary. Parsing is
+strict and bounded: a report whose totals disagree with its obligations, whose
+evidence contradicts a status, or which names another schema is refused. A report
+read from a file is labelled as not re-checked. Sources are read only beside the
+report, and a source that differs from the digest in the report is flagged.
+`NativeRunner` proves a source in-process with the kernel of the compiler Mochi is built with; no
+external program is run.
+Instruction theorems are presented as statements about the Lean models, tied to the
+Rust handlers by reviewed source digests; Rust code is never presented as verified,
+and bytecode (Level 3) appears only when a report lists a checker for it.
+
 ## Focused checks
 
 `ci/check_mochi.sh --ui-fast` exercises Mochi's headless views, activity filters,
@@ -217,6 +242,14 @@ ledger evidence:
 ```sh
 MOCHI_PREVIEW_RUNTIME=<dir with kagami and iroha3d> MOCHI_PREVIEW_OUT=<dir> \
   cargo test -p mochi-ui --features gui --bin mochi design_previews -- --ignored --nocapture
+```
+
+The Proofs view renders the same way from `fixtures/proofs` and synthetic catalogs,
+without validators:
+
+```sh
+MOCHI_PREVIEW_OUT=<dir> \
+  cargo test -p mochi-ui --features gui --bin mochi proof_design_previews -- --ignored --nocapture
 ```
 
 Shared generator/worker tests live in `iroha_deploy`; custody tests live in

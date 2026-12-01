@@ -846,7 +846,7 @@ impl EditorSnapshot {
                     ResolvedSymbolKind::Enum => 13,
                     ResolvedSymbolKind::State => 6,
                     ResolvedSymbolKind::Const => 21,
-                    ResolvedSymbolKind::Permission => 14,
+                    ResolvedSymbolKind::Permission | ResolvedSymbolKind::Invariant => 14,
                     _ => 9,
                 };
                 self.definitions.insert(
@@ -1227,6 +1227,11 @@ impl EditorSnapshot {
                     return Some((path, message));
                 }
             }
+        }
+        if let Some(name) = context::specification_name_at(&unit.tokens, offset)
+            && let Some(documentation) = context::specification_documentation(name)
+        {
+            return Some((name.to_owned(), documentation.to_owned()));
         }
         if let Some(definition) = self.definition(source, offset) {
             if let Some(signature) = &definition.signature {
@@ -1918,6 +1923,11 @@ impl EditorSnapshot {
                     }
                 }
             }
+            if context::completion_site(&unit.tokens, offset)
+                == context::CompletionSite::Specification
+            {
+                candidates.extend(context::specification_items(namespace));
+            }
             for mut signature in intrinsic_signatures() {
                 if let Some(suffix) = signature.name.strip_prefix(&format!("{namespace}::")) {
                     signature.name = suffix.to_owned();
@@ -2019,7 +2029,9 @@ impl EditorSnapshot {
                 return items;
             }
             context::CompletionSite::Nothing => return Vec::new(),
-            context::CompletionSite::Statement | context::CompletionSite::Expression => {}
+            context::CompletionSite::Statement
+            | context::CompletionSite::Expression
+            | context::CompletionSite::Specification => {}
             _ => return context::modifier_items(site),
         }
         let mut candidates = BTreeMap::new();
@@ -2066,6 +2078,7 @@ impl EditorSnapshot {
                     DeclarationKind::Enum => 13,
                     DeclarationKind::SourceUnit
                     | DeclarationKind::Trigger
+                    | DeclarationKind::Invariant
                     | DeclarationKind::Permission => continue,
                     _ => 6,
                 };
@@ -2107,6 +2120,13 @@ impl EditorSnapshot {
                 .into_iter()
                 .map(|keyword| context::plain_keyword(keyword)),
         );
+        match site {
+            context::CompletionSite::Statement => items.push(context::prove_item()),
+            context::CompletionSite::Specification => {
+                items.extend(context::specification_items(""));
+            }
+            _ => {}
+        }
         items.extend(
             kotodama_surface::source_policy::V1_SOURCE_TYPE_NAMES
                 .iter()
@@ -2275,6 +2295,9 @@ fn symbol_documentation(header: &str) -> String {
         {
             context::keyword_documentation(written).unwrap_or_default()
         }
+        None if written == "invariant" => context::specification_documentation(written)
+            .unwrap_or_default()
+            .to_owned(),
         None => String::new(),
     }
 }
@@ -4186,5 +4209,69 @@ mod tests {
                 .rename(SourceId(0), cursor(source, "answer"), "value")
                 .is_err()
         );
+    }
+    #[test]
+    fn specifications_complete_hover_navigate_and_rename_in_their_positions() {
+        let source = "seiyaku Savings { error enum E { Bad = 1 } state StateMap<AccountId, int> held; state int total; invariant backed(sum(held) == total); hajimari() { total = 0; } kotoage fn add(AccountId owner, int amount) authorize(anyone) requires(amount > 0, E::Bad) ensures(total == old(total) + amount) { prove(amount > 0); for i in range(2) invariant(i >= 0) { total = total + amount; } } }";
+        let snapshot = EditorSnapshot::single("savings.ko", source, false);
+        assert!(snapshot.is_complete(), "{source}");
+        let hover = |fragment: &str, skip: usize| {
+            snapshot
+                .hover(SourceId(0), cursor(source, fragment) + skip as u32)
+                .unwrap_or_else(|| panic!("hover at {fragment}"))
+        };
+        assert!(hover("requires(", 0).1.contains("precondition"));
+        assert!(hover("ensures(", 0).1.contains("normal return"));
+        assert!(hover("prove(", 0).1.contains("reaches it"));
+        assert!(hover("invariant(i", 0).1.contains("after every iteration"));
+        assert!(hover("old(total)", 0).1.contains("function entry"));
+        assert!(hover("sum(held)", 0).1.contains("StateMap"));
+        // A declared invariant shows its own header; names inside clauses keep their types.
+        assert!(hover("backed(", 0).0.starts_with("invariant backed"));
+        assert_eq!(hover("amount > 0, E", 0).0, "int amount");
+        assert!(
+            snapshot
+                .document_symbols(SourceId(0))
+                .iter()
+                .flat_map(|symbol| &symbol.children)
+                .any(|symbol| symbol.name == "backed" && symbol.detail == "invariant")
+        );
+        let rename = snapshot
+            .rename(SourceId(0), cursor(source, "amount) authorize"), "value")
+            .expect("parameter rename");
+        // Declaration, `requires`, `ensures`, `prove` and the assignment.
+        assert_eq!(rename.sources.len(), 5, "{:?}", rename.sources);
+        let labels = |text: &str| {
+            let marker = text.find('|').expect("cursor");
+            let text = text.replacen('|', "", 1);
+            EditorSnapshot::single("site.ko", &text, false)
+                .completions(SourceId(0), marker as u32)
+                .into_iter()
+                .map(|item| item.label)
+                .collect::<Vec<_>>()
+        };
+        let clause = labels("seiyaku A { state int total; fn f(int a) -> int | { a } }");
+        assert_eq!(clause, ["requires", "ensures"]);
+        let specification =
+            labels("seiyaku A { state int total; fn f(int a) -> int ensures(|) { a } }");
+        for name in [
+            "old", "result", "implies", "forall", "exists", "sum", "total", "a",
+        ] {
+            assert!(specification.iter().any(|label| label == name), "{name}");
+        }
+        let statement = labels("seiyaku A { fn f() { | } }");
+        assert!(statement.iter().any(|label| label == "prove"));
+        assert!(statement.iter().all(|label| label != "old"));
+        assert!(
+            labels("seiyaku A { fn f(AssetDefinitionId d) ensures(ledger::asset::|) {} }")
+                .iter()
+                .any(|label| label == "total_supply")
+        );
+        assert!(
+            labels("seiyaku A { | }")
+                .iter()
+                .any(|label| label == "invariant")
+        );
+        assert_eq!(labels("seiyaku A { #[|] fn f() {} }"), ["test", "verified"]);
     }
 }

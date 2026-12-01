@@ -1357,6 +1357,65 @@ mod tests {
         )
     }
     #[test]
+    fn anonymous_pgc_network_bootstrap_reaches_original_signed_native_consumer() {
+        use crate::executor::attachment_custody::{
+            AttachmentCustody,
+            pgc_bootstrap::{BootstrapContext, BootstrapError},
+        };
+        use iroha_data_model::{
+            isi::privacy::BootstrapPrivacyPgcAccountsV1, privacy::PrivacyCompiledProfileSnapshotV1,
+            transaction::Executable,
+        };
+
+        let key_pair = KeyPair::try_from_seed(vec![0x19; 32], Algorithm::Ed25519).unwrap();
+        let context = context(&key_pair);
+        let action = build_privacy_release_anonymous_pgc_network_action_v1(
+            &context,
+            &context,
+            asset(),
+            PrivacyPoolIdV1::new([0x29; 32]),
+            [0x39; 32],
+            key_pair.private_key(),
+        )
+        .expect("real bootstrap and payment producer");
+        let source = &action.bootstrap_transaction;
+        let Executable::Instructions(instructions) = source.instructions() else {
+            panic!("direct original bootstrap instruction");
+        };
+        assert_eq!(instructions.len(), 1);
+        let original = instructions[0]
+            .as_any()
+            .downcast_ref::<BootstrapPrivacyPgcAccountsV1>()
+            .unwrap();
+        let bootstrap = original.bootstrap.clone().into();
+        let profile: PrivacyCompiledProfileSnapshotV1 = compiled_privacy_profile_v1(
+            iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1,
+        )
+        .unwrap()
+        .into();
+        let mut custody = AttachmentCustody::new(source).unwrap();
+        let result: Result<(), BootstrapError> =
+            custody.direct(0, &context.authority, |invocation| {
+                let (handle, _) = invocation.open_pgc_bootstrap(original)?;
+                invocation
+                    .consume_pgc_bootstrap(
+                        0,
+                        &bootstrap,
+                        handle,
+                        BootstrapContext {
+                            network_id: &context.network_id,
+                            genesis_hash: context.genesis_hash,
+                            profile: &profile,
+                        },
+                    )
+                    .map(|_| ())
+            });
+        result.expect("canonical network proof verifies under original signed custody");
+        custody
+            .finish()
+            .expect("the original proof occurrence was consumed");
+    }
+    #[test]
     fn scalar_derivation_is_nonzero_and_domain_separated() {
         let left = secret_scalar_v1([7; 32], b"left", 0).expect("left scalar");
         let right = secret_scalar_v1([7; 32], b"right", 0).expect("right scalar");

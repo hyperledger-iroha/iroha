@@ -1,0 +1,393 @@
+# Kotodama native verification
+
+Kotodama contracts can state what they guarantee, and the compiler proves it before an artifact
+exists. Developers write Kotodama only. The proof kernel is part of the toolchain, needs no external
+program, and its certificates can be re-checked independently by Lean.
+
+This document is normative for the specification syntax, its meaning, the obligations the compiler
+generates and the trust boundary. [`kotodama_grammar.md`](kotodama_grammar.md) remains normative for
+everything else in the language.
+
+## 1. The rule
+
+**A specification that is not proved never reaches an artifact.** A source unit that contains a
+contract clause, an `invariant`, a `prove` statement or a `#[verified]` function is *specified*.
+`koto build` discharges every obligation of a specified unit and fails when one is refuted, unknown
+or unsupported. There is no flag that builds a specified unit without proving it.
+
+Verification happens on the developer's machine and in CI. Nodes, the IVM, artifacts and consensus
+are unchanged: a specified unit compiles to exactly the bytes it would compile to without its
+specification, except that a public `requires` clause compiles to the runtime check it names.
+
+## 2. Syntax
+
+```ebnf
+function        = attribute* "fn" identifier parameters return-type? clause* block ;
+kotoage         = attribute* kotoage-keyword "fn" identifier parameters authorization
+                  return-type? clause* block ;
+view            = attribute* "view" "fn" identifier parameters authorization
+                  return-type? clause* block ;
+hajimari        = attribute* hajimari-keyword parameters clause* block ;
+kaizen          = attribute* kaizen-keyword parameters clause* block ;
+attribute       = "#[" "verified" "]" ;
+clause          = "requires" "(" spec ("," expression)? ","? ")"
+                | "ensures" "(" spec ","? ")" ;
+for-statement   = "for" for-header ("invariant" "(" spec ","? ")")* block ;
+invariant-item  = "invariant" identifier "(" spec ","? ")" ";" ;
+prove-statement = "prove" "(" spec ","? ")" ";" ;
+spec            = expression | quantified ;
+quantified      = ("forall" | "exists") "(" type identifier ("," type identifier)* ":" spec ")" ;
+```
+
+`requires`, `ensures`, `invariant`, `prove`, `forall`, `exists`, `old`, `result`, `sum` and
+`implies` are contextual: they have their specification meaning only in the positions above and
+inside a `spec`, and remain ordinary identifiers elsewhere. A clause follows the return type (or the
+parameters and authorization when there is none) and precedes the block.
+
+```kotodama
+seiyaku Savings {
+    permission Operator;
+    error enum SavingsError { NotPositive = 1, Insufficient = 2 }
+
+    state StateMap<AccountId, quantity> balances;
+    state quantity total;
+
+    invariant backed(sum(balances) == total);
+
+    hajimari() {
+        total = 0;
+    }
+
+    kotoage fn deposit(AccountId owner, quantity amount) authorize(Operator)
+        requires(amount > 0, SavingsError::NotPositive)
+        ensures(balances.get(owner).unwrap_or(0) == old(balances.get(owner).unwrap_or(0)) + amount)
+        ensures(total == old(total) + amount)
+    {
+        balances[owner] = balances.get(owner).unwrap_or(0) + amount;
+        total = total + amount;
+    }
+
+    kotoage fn move_between(AccountId source, AccountId destination, quantity amount) authorize(Operator)
+        requires(amount > 0, SavingsError::NotPositive)
+        requires(balances.get(source).unwrap_or(0) >= amount, SavingsError::Insufficient)
+        ensures(total == old(total))
+    {
+        balances[source] = balances.get(source).unwrap_or(0) - amount;
+        balances[destination] = balances.get(destination).unwrap_or(0) + amount;
+    }
+}
+```
+
+### 2.1 `requires`
+
+On a public entry (`kotoage`, `view`, `hajimari`, `kaizen`) the second argument, a nominal error
+value, is mandatory. The clause compiles to `require(condition, error)` at function entry, in clause
+order, before the body. The proof may assume the condition only because the artifact enforces it; a
+caller can never violate it silently. On a private function the error argument is forbidden, no code
+is emitted, the body assumes the condition and every call site must prove it.
+
+A public `requires` condition must be executable: it may not use specification-only operations.
+
+### 2.2 `ensures`
+
+`ensures` must hold at every normal return. `result` denotes the returned value (not available for
+Unit). `old(e)` evaluates `e` with durable state and ledger reads taken at function entry, after the
+public `requires` checks and before the body; parameters, locals and bound variables inside it keep
+their value. A public function that returns the outer type `Result<T, E>` rolls its effects back on
+`Result::err`; at such a return the specification sees the entry state and an unchanged ledger.
+
+### 2.3 `invariant`
+
+A seiyaku `invariant` is established by `hajimari` from empty durable state (or by empty state when
+the seiyaku declares no `hajimari`), established by `kaizen` from arbitrary typed durable state, and
+preserved by every `kotoage`. Public functions may assume it at entry. It may mention durable state
+and constants only. Because a contract address cannot be re-entered while it is executing, the
+invariant need not hold at nested calls.
+
+A loop `invariant` must hold when the loop starts and after every iteration. Without one, the
+verifier unrolls the loop completely when its bound is at most 64 iterations. A traversal of a
+`List` is always unrolled to the list's static capacity and takes no invariant.
+
+### 2.4 `prove`
+
+`prove(e);` must hold whenever execution reaches it, so its proof uses path facts only (section 3).
+It emits no code and is available as a path fact afterwards.
+
+### 2.5 `#[verified]`
+
+Contract clauses speak about executions that succeed. `#[verified]` adds Level 1 safety for one
+function: no reachable implicit fault. Implicit faults are out-of-domain or inexact arithmetic,
+division by zero, `quantity` underflow, an out-of-range list operation and reading absent durable
+state. Explicit rejections (`require`, `expect`, public `requires`, returned `Result::err`) are
+intended behaviour and are not faults. Exhausting gas, memory or a host size limit is outside Level 1.
+An operation that may fault for a reason the logic cannot express (an inexact decimal product or
+quotient, a partial decoder) is an obligation that stays unproved.
+
+### 2.6 Specification expressions
+
+A `spec` uses the pure fragment of the language: literals, parameters, locals, constants, durable
+state reads, `map.get`, `map.contains`, field access, arithmetic, comparison, Boolean operators,
+conditionals, `match`, `Option`/`Result` construction and inspection, list length and element reads,
+immutable `context::` values and effect-free private functions (which are unfolded). It adds:
+
+| Form | Meaning |
+| --- | --- |
+| `old(e)` | `e` in the entry state |
+| `result` | the returned value |
+| `implies(a, b)` | `b` whenever `a`; `b` is only meaningful under `a` |
+| `forall(T x: p)`, `exists(T x: p)` | quantification over every value of `T` |
+| `sum(m)` | the sum of the values of a `StateMap<K, int>`, `StateMap<K, decimal>` or `StateMap<K, quantity>` |
+| `ledger::asset::balance(account:, asset_definition:, dataspace:)` | the balance after the effects queued so far (entry ledger under `old`) |
+| `ledger::asset::total_supply(asset_definition:)` | the definition total after the effects queued so far |
+| `ledger::nft::owner(nft:)` | the NFT owner after the effects queued so far |
+
+Specification arithmetic is mathematical: integers and exact decimals without a domain bound, and
+division is not available. It never faults.
+
+## 3. Execution model
+
+An entry point runs to completion and then its queued ledger instructions are applied; any failure
+rejects the whole transaction. The verifier therefore keeps three things apart:
+
+- **path facts**, established by the program itself (branch conditions, explicit rejections, checked
+  arithmetic that did not fault). Every obligation may use them;
+- **commit facts**, true only if the queued effects also apply: a transferred or minted amount was
+  positive, a transferred NFT belonged to its source. Only `ensures` and invariants may use them,
+  because they speak about executions whose effects apply. `prove`, preconditions of private
+  functions and Level 1 obligations never use them;
+- **the observed ledger**, what `ledger::…` reads return *during* execution: the snapshot the
+  invocation started from. Queued effects, its own and those of its callers, are not visible to it.
+  It is therefore unrelated to the effect ledger, which is what `ledger::…` denotes in a
+  specification (a public `requires` is executable and reads the observed ledger).
+
+The effect ledger is a projection: the ledger at the point where this invocation's effects start to
+apply, changed by the principal movements this invocation queues and by nothing else. Transaction
+fees, fee-sponsor charges, account-admission fees (which can debit, credit or burn), retail
+maintenance and payment fees, and the effects of triggers are applied by the network and are not part
+of it. Nothing says that a source held enough: the transfer itself establishes that, against a
+balance the projection does not contain. A governed callback whose artifacts are discarded applies
+neither state nor effects, and no statement is made about it.
+
+`balance` is the global-scope balance. A transfer, mint or burn of a definition that keeps one
+partition per data space does not change it.
+
+A call to another seiyaku leaves this contract's durable state unchanged (it cannot be re-entered)
+and makes the effect ledger arbitrary from that point, because the callee may queue anything its own
+authority admits. `old(…)` still denotes the entry ledger.
+
+A quantifier over an opaque type ranges over the codes of that type's values, and one over a numeric
+type over that type's domain. Lists are values: reading, comparing and traversing them is modelled,
+mutating them is not, because list handles can be shared.
+
+Values are modelled as follows. `int` is an integer in `-2^511 ..= 2^511 - 1`; `decimal` and
+`quantity` are rationals that are whole multiples of `10^-28` with `quantity ≥ 0`. Checked arithmetic
+is exact; its result is in the domain on every path that continues. `AccountId`, `Name`, `string`,
+`bytes`, `Json` and the other scalar types are opaque values with equality, where distinct canonical
+literals are distinct. Cryptography, encodings and other host reads are uninterpreted functions of
+their arguments: equal arguments give equal results and nothing else is assumed.
+
+A block in expression position (`if`, `if let` and `match` values, and `match` statements) assigns
+the variables of the enclosing function like a statement block does. A source function called in a
+specification may not: there, a block that assigns an outer variable or returns is `unsupported`.
+Also `unsupported` are a `json` object key containing U+001F, and an invariant that names an account
+by an alias, which can be rebound between calls.
+
+A construct the verifier does not model inside a specified unit is reported as `unsupported` with
+its source range. It is never skipped.
+
+## 4. Obligations
+
+| Kind | Obligation |
+| --- | --- |
+| `ensures` | the clause holds at each normal return |
+| `invariant` | the seiyaku invariant is established or preserved |
+| `precondition` | a private callee's `requires` holds at the call |
+| `loop-entry`, `loop-step` | a loop invariant holds initially and is preserved |
+| `prove` | the stated fact holds |
+| `arithmetic` | Level 1: a checked operation stays in its domain |
+| `division` | Level 1: a divisor is nonzero and an exact quotient exists |
+| `bounds` | Level 1: a list operation is in range |
+| `presence` | Level 1: a durable scalar has been initialized; in a `kaizen`, one it has not written may predate the migration |
+| `bytecode` | Level 3: the emitted bytecode implements the source (section 9) |
+
+Private functions with clauses are verified once against their clauses and used through them: the
+caller proves `requires`, forgets the state the callee may write and assumes `ensures`. Private
+functions without clauses are unfolded at the call. Recursion does not exist in Kotodama, so
+unfolding terminates.
+
+## 5. Logic and certificates
+
+Every obligation is a closed implication `assumptions ⟹ goal` over
+
+- Boolean structure,
+- linear constraints `c₀ + Σ cᵢ·tᵢ ⋈ 0` with `⋈` one of `≤`, `<`, `=`, rational coefficients and
+  terms of sort `Int` or `Rat`,
+- uninterpreted functions and predicates, finite maps with `select`, `store` and `sum`, and
+  universally quantified assumptions.
+
+Opaque values are numbers too: a sort with equality embeds in the integers, so equality of accounts
+is an ordinary linear equality and distinct literals get distinct codes.
+
+The **kernel** (`kotodama_verify::kernel`) accepts an obligation only with a *certificate*: a finite
+tree whose nodes are
+
+| Node | Meaning |
+| --- | --- |
+| `split a` | case distinction on an atom |
+| `lemma l` | add one instance of a fixed, valid axiom schema |
+| `conflict f` | a listed formula is false under the atoms decided so far |
+| `farkas [(a, λ)…]` | a nonnegative combination of decided linear atoms is `0 < 0` |
+
+The axiom schemas are: trichotomy of a linear term, the definition of a conditional, congruence of
+functions, predicates and `select`, `select` over `store`, `sum` over `store` and the empty map,
+`sum` bounds for nonnegative maps, products of two linear constraints, products of an equation with a
+term, the definition of truncated division and remainder, instantiation of a universal formula at
+ground values of its sort, and the witness of a universal formula that fails. Integer atoms are tightened when they are
+read (`t < 0` over integers is `t + 1 ≤ 0` after clearing denominators and dividing by the common
+factor), so cutting planes are splits.
+
+The search for certificates is not trusted. A wrong certificate is rejected by the kernel; a missing
+one leaves the obligation `unknown`. When the search instead finds a concrete assignment, it is
+evaluated against the obligation; only an assignment under which every assumption is true and the
+goal is false is reported as a counterexample. An assignment that gives a chosen value to an
+uninterpreted function, to the result of a summarized loop or helper, or to an operation the logic
+cannot judge need not correspond to an execution: the obligation is then `unknown`, with the reason.
+A `loop-step` obligation starts from an arbitrary state of its own and may be refuted there.
+
+`formal/lean/Kotodama` contains the same logic in Lean, the same certificate checker as a Lean
+function, and the theorem that a checked certificate implies the obligation in every model
+(`Kotodama.check_sound`). `koto verify --emit-lean` writes each obligation with its certificate as a
+Lean file; `koto verify --lean` runs the pinned Lean on them. The native kernel and the Lean
+checker are separate implementations of one specification.
+
+## 6. Commands
+
+| Command | Behaviour |
+| --- | --- |
+| `koto verify <source>` | prove every obligation, print the table, exit nonzero unless all are proved |
+| `koto verify --report <file.json>` | also write the `iroha.proof_report.v1` report |
+| `koto verify --emit-lean <dir>` | write every proved obligation with its certificate as Lean theorems |
+| `koto verify --lean <project>` | check every certificate with the pinned Lean of the `formal/lean` project and record it as a checker |
+| `koto verify --bytecode` | also compile the unit with the ordinary pipeline and compare every public function with its bytecode (section 9); exit nonzero unless all are proved |
+| `koto build` | proves a specified unit first; see section 1. It does not compare bytecode |
+| `koto check` | type-checks specifications without proving them |
+
+The search has deterministic limits (case splits, lemma instances, terms), never wall-clock limits,
+so the same source gives the same verdict on every machine.
+
+Diagnostics carry stable codes: `E_VERIFY_REFUTED` (with the counterexample),
+`E_VERIFY_UNKNOWN`, `E_VERIFY_UNSUPPORTED`, `E_SPEC_POSITION`,
+`E_SPEC_IMPURE`, `E_REQUIRES_ERROR_MISSING`, `E_REQUIRES_ERROR_PRIVATE`,
+`E_RESULT_OUTSIDE_ENSURES`, `E_OLD_OUTSIDE_POST` and `E_SPEC_TYPE`.
+
+## 7. Report format
+
+`iroha.proof_report.v1` is the one format for contract verification and for the instruction catalog;
+Mochi renders both.
+
+```json
+{
+  "schema": "iroha.proof_report.v1",
+  "subject": { "kind": "seiyaku", "name": "Savings", "source": "savings.ko", "source_hash": "…" },
+  "checkers": [ { "name": "kotodama-kernel", "version": "1", "status": "checked" },
+                { "name": "ivm-bytecode", "version": "1", "status": "partial",
+                  "functions": { "validated": 2, "total": 3 } },
+                { "name": "lean", "version": "4.30.0", "status": "checked" } ],
+  "totals": { "proved": 12, "refuted": 0, "unknown": 0, "unsupported": 0 },
+  "units": [
+    { "name": "deposit", "kind": "kotoage",
+      "obligations": [
+        { "id": "Savings::deposit/ensures/0", "kind": "ensures", "status": "proved",
+          "title": "total == old(total) + amount",
+          "location": { "file": "savings.ko", "line": 18, "column": 17 },
+          "certificate": { "digest": "…", "nodes": 9 },
+          "counterexample": null } ] } ],
+  "assumptions": [ "…" ]
+}
+```
+
+`subject.kind` is `seiyaku` or `isi_catalog`. In the catalog a unit is one instruction (or variant),
+`kind` is its family, an obligation is one theorem, `title` is its statement and `certificate` is
+replaced by `axioms`. `status` is one of `proved`, `refuted`, `unknown`, `unsupported`.
+
+`lean` is listed when `--lean` ran, with the version the project pins. `ivm-bytecode` is the Level 3 checker. Its status is `not_run` without `--bytecode`, `checked` when
+the bytecode of every public function was proved to implement its source and `partial` otherwise;
+`functions` counts the proved ones. Each compared function is a unit of kind `bytecode` with
+obligations of kind `bytecode`, in addition to the unit of its specification. A function that is not
+compared has one `unsupported` obligation whose title is the reason.
+
+## 8. Ledger operations
+
+The principal effects the verifier gives to `ledger::…` operations are those of the corresponding
+instruction models in `formal/lean/Iroha/Isi`: a transfer moves exactly its amount between two
+balances of one definition and leaves every other balance and every total unchanged; a mint adds its
+amount to one balance and to the total; a burn removes it from both; an NFT transfer changes one
+owner; metadata, role, permission, transfer-control and trigger-enablement operations move no value.
+Every other operation makes the effect ledger arbitrary.
+
+## 9. Trust boundary
+
+A contract's invariants hold for an instance that was first deployed with this code, or that was
+upgraded by a `kaizen` proved to establish them. Code can be replaced without a `kaizen` when the
+new code declares none; the report lists that as an assumption of every seiyaku with invariants and
+no `kaizen`.
+
+A proved report means: the kernel accepted a certificate for every obligation generated from this
+source. It relies on the obligation generator (`kotodama_lang::verify`), on the kernel, on the
+ledger-operation effects of section 8 describing the deployed executor, and on the compiler
+producing bytecode that implements the source. It does not rely on the search, on Lean, or on
+anything a contract author wrote. It says nothing about fees, availability, key custody, the
+soundness of cryptography, or properties nobody specified.
+
+### 9.1 Bytecode correspondence (Level 3)
+
+`koto verify --bytecode` replaces the trust in the compiler by a check of its output: translation
+validation of the admitted artifact against the typed source. It is listed as a separate checker and
+never implied by the others; a specification proved without it is a statement about the source.
+
+The artifact is decoded after the ordinary admission check; nothing of the compiler's own
+bookkeeping is used. Starting at the root of each public function, its bytecode is executed
+symbolically with the same symbolic arguments and durable state as the source, laid out as the
+authenticated callable schemas say. Addresses are concrete offsets inside separate regions (frames,
+argument and result tables, allocations, literals); a typed pointer denotes the same symbolic value
+as in the source execution. Calls, frames, result tables and return addresses follow the protected
+calling convention, including its checks. Every path is followed to a return, a nominal rejection or
+a trap. The source is executed exactly: private functions are unfolded, loops unrolled, and their
+clauses and invariants are not used. Then the kernel proves, for every path:
+
+| Title | Meaning |
+| --- | --- |
+| the bytecode returns wherever the source returns | no trap, rejection or conditional fault of the bytecode is reachable where the source succeeds |
+| the bytecode returns only where the source returns | where the bytecode returns, no `require`, `expect` or checked operation of the source fails |
+| the bytecode rejects with the error of the source | nominal rejections have the same error type and code, and a fault stands for a fault |
+| the result is the source result | the decoded result table is the returned value |
+| `x` is left as the source leaves it | equality of every durable scalar, and of every map at an arbitrary key |
+| the queued ledger effects are those of the source | the same sequence of instructions and events, with the same arguments |
+
+Kind, authorization, triggers, argument and result schemas, permissions, error types, events and
+durable state declared by the artifact must be those of the source. Refutations carry a counterexample; a difference that rests
+on a value the logic knows nothing about (an uninterpreted function, or which arguments the host
+accepts) is `unknown`. A construct outside the model makes its function `unsupported` with the
+instruction and the reason; no path is skipped, so a `checked` function has been compared completely.
+
+Covered: both engines (the frozen baseline encoding and C10); `int`, `decimal` and `quantity`
+arithmetic, comparison, conversion and rounding; branches, counted loops that unroll to constant
+bounds, private calls; products, `Option`, `Result`, enums and nominal errors as values, arguments,
+results and stored values; durable scalars and `StateMap` read, write, removal and membership;
+identifier, text and number literals; context values; asset and NFT transfer, mint and burn, account
+and NFT metadata, role grants and domain registration; events; JSON construction; hashes and lengths.
+
+Not covered, and reported as `unsupported`: lists, cursors, pages and bounded scans; calls to another
+seiyaku; recoverable numeric operations (`try_from`) and decimal-to-integer rounding; private
+(`Secret`) values and the zero-knowledge host calls; other ledger operations and ledger queries;
+JSON readers and generic encodings; raw state paths; bytes accessed as words; loops whose bound is
+not constant; functions with more than 1,024 bytecode paths, 256 joined source outcomes or 4,096
+iterations of one loop.
+
+The result relies on the symbolic executor (`kotodama_lang::verify::bytecode`) describing the
+instructions, the host calls and the calling convention as the engine executes them, on the source
+executor, and on the kernel. Both executors compute numeric, state and ledger operations with the
+same functions, so they share their meaning: a misunderstanding of what an operation does is a
+matter of sections 3 and 8, not of the comparison. Outside it are executions that run out of gas,
+memory, stack or state size, entries at which a durable scalar does not exist (other than
+`hajimari`), what the network does after the invocation, and access hints, which only schedule.

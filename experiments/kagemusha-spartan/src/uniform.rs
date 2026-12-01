@@ -475,6 +475,10 @@ pub struct UniformCircuit<F> {
     row_base: Vec<Vec<usize>>,
     blocks: Vec<Vec<Block>>,
     bounds: Vec<usize>,
+    /// The public placement of the witness half, a bit per cell (row major):
+    /// set at every present cell `build_rows` places, the only cells the build
+    /// and the prover's writers address. Empty for an imported program.
+    presence: Vec<u64>,
     /// Trailing fixed rows and their values (row major).
     fixed_rows: usize,
     fixed_values: FixedValues<F>,
@@ -2693,17 +2697,9 @@ impl<F: Scalar> UniformCircuit<F> {
         // Only the public layout decides which pages to touch and which rows
         // the prover may skip. A present private zero is written just like any
         // other scalar. Structural holes can keep their demand-zero pages.
-        // TODO: store only the present cells if the allocator count matters.
-        // The Receive primary's dense witness is 2^22 field elements (134 MB
-        // counted as in use), but its zero-on-demand pages are touched only
-        // where a cell is present: 3,946 of 8,192 16 KiB pages (65 MB) for
-        // 1.81M present cells (58 MB); the secondary touches 1,603 of 4,096
-        // pages (26 MB) for 0.78M cells (25 MB). Packing would therefore save
-        // about 8 MB resident, not the 77 MB the in-use count suggests. A
-        // packed witness would keep, per row, the present runs' offsets
-        // (public) and their values, and serve `kern::Rows::cell`, the row
-        // commitments (already support-driven), the outer gather and the
-        // inner first fold through that index.
+        // The primary proof packs the written witness after its first-phase
+        // commitments. Keep the public placement bitmap so that it can recover
+        // the dense row values from the occupied columns.
         let mut w = crate::kern::zeroed(shape.rows() * cols);
         let mut written = vec![false; shape.rows()];
         // Every present cell has a position of its own.
@@ -2786,7 +2782,6 @@ impl<F: Scalar> UniformCircuit<F> {
                 shape.rows() * cols
             );
         }
-        drop(taken);
         if std::env::var("ZKS_PLACE").is_ok() {
             // Per row: present cells and the row's bound.
             let mut per_row = vec![0usize; shape.rows()];
@@ -2839,6 +2834,9 @@ impl<F: Scalar> UniformCircuit<F> {
                 "{label}: a padding fixed row holds no constant"
             );
             w[r * cols_n] = F::ONE;
+            // Placed like a cell, so a dense-account caller's padding row
+            // keeps its 1 when the prover indexes its witness by layout.
+            taken[(r * cols_n) >> 6] |= 1;
         }
         // The fixed tail as its nonzero runs (padding rows hold one entry,
         // read without touching their zero pages).
@@ -2870,6 +2868,7 @@ impl<F: Scalar> UniformCircuit<F> {
             row_base,
             blocks,
             bounds,
+            presence: taken,
             fixed_rows,
             fixed_values,
             wallet_rows,
@@ -7451,6 +7450,10 @@ impl<F: Scalar> Circuit<F> for UniformCircuit<F> {
     }
     fn row_bounds(&self, _shape: &Shape) -> Option<Vec<usize>> {
         Some(self.bounds.clone())
+    }
+    fn row_presence(&self) -> Option<&[u64]> {
+        (self.verifier_only.is_none() && self.shape.cols() >= 64 && !self.presence.is_empty())
+            .then_some(self.presence.as_slice())
     }
     fn phase1_rows(&self, _shape: &Shape) -> usize {
         self.p1_rows

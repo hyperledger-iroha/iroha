@@ -3,7 +3,8 @@ fn pop_broker_sources_never_export_recipient_private_keys() {
     let broker = include_str!("../runtime_provider_broker.rs");
     let protocol = include_str!("protocol_primitives.rs");
     let recipient_client = include_str!("pop_recipient_client.rs");
-    let joined = [broker, protocol, recipient_client].join("\n");
+    let dispatch = include_str!("protocol/platform/operation_dispatch/pop.rs");
+    let joined = [broker, protocol, recipient_client, dispatch].join("\n");
     for forbidden in [
         "PopCredentialRuntimeSecretsV1",
         "PopRuntimeResolveResultWireV1",

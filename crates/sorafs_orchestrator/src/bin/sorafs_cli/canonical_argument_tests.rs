@@ -221,7 +221,8 @@ fn load_prepared_storage_payload_uses_canonical_directory_ordering() {
             .expect("build canonical directory payload");
     let manifest = super::deployment_integrity_tests::manifest(&expected_plan, &expected_payload);
     let (payload, files, payload_kind) =
-        load_prepared_storage_payload(&payload_dir, &manifest).expect("load storage payload");
+        super::deployment_integrity_tests::load_prepared_storage_payload(&payload_dir, &manifest)
+            .expect("load storage payload");
     assert_eq!(payload_kind, "directory");
     assert_eq!(payload, expected_payload);
     let files = files.expect("directory payload should include file entries");

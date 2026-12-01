@@ -6,7 +6,7 @@ use norito::{DeserializePayload, SerializePayload};
 /// Goldilocks prime `2^64 - 2^32 + 1`.
 pub const GOLDILOCKS_MODULUS_V1: u64 = 0xffff_ffff_0000_0001;
 /// Non-residue in the irreducible extension polynomial `X^4 - 7`.
-const FP4_NON_RESIDUE_V1: u64 = 7;
+pub(crate) const FP4_NON_RESIDUE_V1: u64 = 7;
 
 /// Canonically encoded element of `Goldilocks[X] / (X^4 - 7)`.
 ///

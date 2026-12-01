@@ -25,6 +25,7 @@ pub mod lifecycle_activation;
 pub mod lifecycle_preflight;
 pub(crate) mod lifecycle_support;
 pub mod migration;
+pub(crate) mod multisig_registration;
 pub(crate) mod native_amx_capture;
 pub(crate) mod native_escrow_capture;
 pub(crate) mod native_game_capture;
@@ -108,6 +109,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::IVM_C10.module
         || through == catalog::additions::RUNTIME_RETIREMENT.module
         || through == catalog::additions::CHILD_ADMIN.module
+        || through == catalog::additions::MULTISIG_REGISTRATION.module
     {
         &catalog.additions[last..=last]
     } else {
@@ -118,7 +120,8 @@ pub fn activate_additions_for_testing(
         if current.active.contains(&addition.implementation)
             || (addition.module == catalog::additions::IVM_C10.module
                 && catalog::ivm_c10::selected(&current))
-            || (addition.module == catalog::additions::RESTRICTED_DATASPACE_READ.module
+            || ((addition.module == catalog::additions::RESTRICTED_DATASPACE_READ.module
+                || addition.module == catalog::additions::MULTISIG_REGISTRATION.module)
                 && addition.rebinds.keys().all(|wire| {
                     current.bindings.iter().any(|binding| {
                         binding.wire_id == *wire

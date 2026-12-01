@@ -926,27 +926,23 @@ async fn execute_torii_read_fanout_for_resolved_routes_admitted(
             .await
         }
         ToriiReadFanoutMergeV1::Portfolio => {
-            match execute_torii_fanout_json_payloads_resolved_routes(
+            // Each route returns the caller's complete authorized portfolio. One execution
+            // answers from one World, so a data space binding that changes between two routes
+            // cannot list a Global balance twice.
+            let Some(route) = collection_execution_route(app.as_ref(), &routes) else {
+                return torii_proxy_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "route_unavailable",
+                    "no visible data space route serves this portfolio",
+                );
+            };
+            execute_torii_read_for_route(
                 app,
-                routes,
-                route_scope,
-                crate::ToriiReadPayload {
-                    endpoint,
-                    path_args,
-                    query_string,
-                    body,
-                },
+                route,
+                torii_read_request(endpoint, route_scope, route, path_args, query_string, body),
                 proxy_memory,
             )
             .await
-            {
-                Ok((payloads, diagnostics, routed_by, budget)) => {
-                    merge_with_torii_fanout_headers(diagnostics, || {
-                        merged_portfolio_response(payloads, routed_by, budget)
-                    })
-                }
-                Err(response) => response,
-            }
         }
         ToriiReadFanoutMergeV1::DataspaceSummary => {
             match execute_torii_fanout_json_payloads_resolved_routes(

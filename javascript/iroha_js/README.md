@@ -5762,6 +5762,17 @@ When a transaction also deposits an NFT, its `StakeGameItemV1` must identify the
 same session and expected manifest. The transaction's explicit wallet fee limit
 is separate from the stake and item deposit.
 
+`@iroha/iroha-js/game-proof-worker` connects to an independently operated
+`iroha-game-worker-v1` HTTP service. `encodeGameVerificationRequestV1` takes
+the caller's selected network, trusted context, block, session and revision.
+Pass that archive to `createFinalizedGameWorkerClientV1({ origin }).reserve(...)`,
+upload the complete replay with `job.uploadReplay(blob)`, and stream the proof
+to an awaited sink with `job.downloadProof(write)`. Publish the saved proof
+after the download completes. Reports carry the worker's claims and the label
+`assurance: "endpoint-reported"`. Independent verification requires the
+selected native verifier and trusted inputs. On-chain settlement follows the
+ledger's registered execution profile.
+
 The separate `@iroha/iroha-js/race` entry point encodes the first compiled SORA CARS
 adapter's tracks, integer state, results, public replay and native prover payload.
 It maps six control words to twelve opaque input bytes and computes the generic

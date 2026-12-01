@@ -458,6 +458,12 @@ fn lower_token_kind(kind: SyntaxKind, text: &str) -> Result<Option<TokenKind>, S
         | SyntaxKind::TriggerItem
         | SyntaxKind::FixtureItem
         | SyntaxKind::TestTargetItem
+        | SyntaxKind::InvariantItem
+        | SyntaxKind::RequiresClause
+        | SyntaxKind::EnsuresClause
+        | SyntaxKind::LoopInvariant
+        | SyntaxKind::ProveStmt
+        | SyntaxKind::QuantifiedExpr
         | SyntaxKind::Attribute
         | SyntaxKind::ParamList
         | SyntaxKind::ArgumentList

@@ -8,10 +8,15 @@ use fastpq_isi::keccak256::Sha3_256V1;
 use fastpq_isi::keccak256::Sha3Digest256V1;
 #[cfg(any(test, feature = "fastpq-gpu", feature = "simd"))]
 use rayon::prelude::*;
-/// Same fixed admission bounds for scalar, SIMD and device execution.
-pub const MAX_JOBS: usize = 1024;
+/// Largest physical SHA3 submission. A full q77 row stripe spans eight such
+/// submissions; each has 256 SIMD groups on the 32-wide Metal pipeline.
+pub const MAX_JOBS: usize = 8192;
+/// Bound for CPU batches and transcript-selected openings.
+pub const CPU_MAX_JOBS: usize = 1024;
 pub const MAX_BODY_BYTES: usize = 8192;
 pub const RATE: usize = 136;
+/// A Metal continuation retains one Keccak-f[1600] state in its transposed scratch region.
+pub(super) const METAL_STATE_WORDS: usize = 25;
 /// A borrowed complete canonical SHA3 continuation; caller owns private bytes.
 #[cfg_attr(
     not(any(test, feature = "fastpq-gpu", feature = "simd")),
@@ -53,9 +58,13 @@ impl<'a> Job<'a> {
         })
     }
 }
-#[cfg(any(test, feature = "fastpq-gpu", feature = "simd"))]
+#[cfg(any(test, feature = "fastpq-gpu"))]
 pub fn validate(jobs: &[Job<'_>], output_count: usize) -> Result<usize> {
-    if jobs.is_empty() || jobs.len() > MAX_JOBS || output_count != jobs.len() {
+    validate_up_to(jobs, output_count, MAX_JOBS)
+}
+#[cfg(any(test, feature = "fastpq-gpu", feature = "simd"))]
+fn validate_up_to(jobs: &[Job<'_>], output_count: usize, capacity: usize) -> Result<usize> {
+    if jobs.is_empty() || jobs.len() > capacity || output_count != jobs.len() {
         return Err(invalid(
             "Keccak batch requires its exact bounded cardinality",
         ));
@@ -73,7 +82,7 @@ pub fn validate(jobs: &[Job<'_>], output_count: usize) -> Result<usize> {
 /// At most two live states and their bounded scratch exist in each CPU worker.
 #[cfg(any(test, feature = "fastpq-gpu", feature = "simd"))]
 pub fn hash_cpu(jobs: &[Job<'_>], output: &mut [[u8; 32]]) -> Result<()> {
-    validate(jobs, output.len())?;
+    validate_up_to(jobs, output.len(), CPU_MAX_JOBS)?;
     output
         .par_chunks_mut(2)
         .zip(jobs.par_chunks(2))
@@ -86,7 +95,7 @@ pub fn hash_cpu(jobs: &[Job<'_>], output: &mut [[u8; 32]]) -> Result<()> {
 /// consecutive continuations still share the paired kernel.
 #[cfg(any(test, feature = "simd"))]
 pub fn hash_cpu_in_order(jobs: &[Job<'_>], output: &mut [[u8; 32]]) -> Result<()> {
-    validate(jobs, output.len())?;
+    validate_up_to(jobs, output.len(), CPU_MAX_JOBS)?;
     for (out, pair) in output.chunks_mut(2).zip(jobs.chunks(2)) {
         hash_pair_or_scalar(pair, out);
     }
@@ -112,8 +121,10 @@ fn hash_pair_or_scalar(pair: &[Job<'_>], out: &mut [[u8; 32]]) {
         *out = job.scalar().into_bytes();
     }
 }
-/// Fixed actual buffer extents, padded to the existing shared-page owner.
-/// The enclosing prover separately charges the complete retained global pool.
+/// Conservative live Metal backing bound. Rounding each of the five regions
+/// to a 16 KiB page separately covers packing them with 256-byte alignment
+/// and rounding the complete arena to a page. The pool admits exact capacities.
+/// The enclosing prover separately charges the complete idle global pool.
 /// Public KAT storage finishes before private staging; retain the greater peak.
 pub fn device_payload_bytes(count: usize, body_bytes: usize) -> Result<usize> {
     if count == 0 || count > MAX_JOBS || body_bytes > count * MAX_BODY_BYTES {
@@ -128,7 +139,7 @@ pub fn device_payload_bytes(count: usize, body_bytes: usize) -> Result<usize> {
         2 * count * 8,
         body_bytes.max(1),
         4 * count * 8,
-        60 * count * 8,
+        METAL_STATE_WORDS * count * size_of::<u64>(),
     ] {
         total = total
             .checked_add(bytes.div_ceil(page) * page)

@@ -1,6 +1,8 @@
 //! Compile the five real wallet operations until the full serialized verifier
-//! originals agree across successive recursive generations. A final sequential
-//! wallet chain reuses that one generation and requires every native decision.
+//! originals agree across three successive recursive generations. After the
+//! first equality, one more ordinary transition with fresh entropy and the
+//! previous round's proof history must reproduce it. A final sequential wallet
+//! chain reuses that one generation and requires every native decision.
 use super::*;
 use crate::{
     chain_fixture::Chain,
@@ -14,6 +16,47 @@ use std::{path::Path, sync::Arc};
 type Circuits = (Arc<UniformCircuit<Fp>>, Arc<UniformCircuit<Fq>>);
 type Layouts = (Layout, Layout);
 type History = (CompilerPayment, receive::Witness);
+
+/// Identical consecutive written ten-tape tuples needed before the closing
+/// chain: the first equality and one confirming transition
+/// (release_gate.py `CONFIRMATIONS`).
+const CONFIRMATIONS: usize = 3;
+/// Compiler rounds proved before giving up (five_kind_evidence.py `MAX_ROUNDS`).
+const MAX_ROUNDS: usize = 12;
+
+/// What the compiler loop does after proving one round.
+#[derive(Debug, PartialEq, Eq)]
+enum Closure {
+    /// Prove another round; this many identical tuples end at this one.
+    Open(usize),
+    /// The last `CONFIRMATIONS` written rounds are identical.
+    Closed,
+}
+
+/// Advance the stop rule by one proved round.
+///
+/// `run` counts the identical consecutive tuples ending at the previous round.
+/// The unwritten seed tuple is round 0, so equality with it never counts
+/// towards the written rounds the release gate reads. A tuple that changes
+/// after an equality panics. That equality did not survive another transition
+/// with fresh entropy and proof history, so it is not a fixed point, and
+/// restarting the count would hide that.
+fn closure(round: usize, run: usize, equal: bool) -> Closure {
+    let run = if equal {
+        run + 1
+    } else {
+        assert!(
+            run == 1,
+            "round {round} changed the ten-tape tuple after {run} identical rounds"
+        );
+        1
+    };
+    if run.min(round) >= CONFIRMATIONS {
+        Closure::Closed
+    } else {
+        Closure::Open(run)
+    }
+}
 
 fn pins(pair: &full::UniformPair) -> [[u8; 32]; 2] {
     [pair.cp.program_digest(), pair.cs.program_digest()]
@@ -383,7 +426,7 @@ fn final_history(
 }
 
 #[test]
-#[ignore = "generates all ten real wallet program originals until complete byte closure and verifies a fresh final chain"]
+#[ignore = "generates all ten real wallet program originals until three identical rounds and verifies a fresh final chain"]
 fn compile_five_kind_wallet_program_bundle() {
     compile_wallet_programs(CompilerGroup::Three);
 }
@@ -413,7 +456,13 @@ fn compile_wallet_programs(group: CompilerGroup) {
         let mut archive = (seeds.primary[4].clone(), seeds.secondary[4].clone());
         let mut history: Option<History> = None;
         let mut previous = all_programs(&ordinary, &archive).encode().unwrap();
-        for round in 1..=12 {
+        // The seed tuple is round 0: round 1 is compared with it, but it is
+        // never written as a round file.
+        let mut run = 1;
+        // TODO: only the ignored multi-hour group-four run through
+        // fixtures/compile_five_kind.py proves the confirming round end to end
+        // on real tapes; the `closure` tests below cover the stop rule alone.
+        for round in 1..=MAX_ROUNDS {
             let gens = generators(&ordinary, &archive);
             let send = &ordinary.kinds[full::SEND];
             let receive = &ordinary.kinds[full::RECEIVE];
@@ -472,33 +521,92 @@ fn compile_wallet_programs(group: CompilerGroup) {
                 actual == result.tapes.encode().unwrap(),
                 "actual proved originals equal the public preflight"
             );
-            if actual == previous {
-                let fixed = generators(&next, &archive);
-                final_history(
-                    &payer,
-                    params,
-                    next,
-                    &chain,
-                    &fixed,
-                    result.target,
-                    &actual,
-                    &output,
-                );
-                return;
-            }
+            // Every written round, the confirming ones included, prints its
+            // bundle so the evidence adapter can match the log to each file.
             eprintln!(
                 "five-kind round {round} genuine bundle {} B {:?}",
                 actual.len(),
                 blake3::hash(&actual)
             );
+            match closure(round, run, actual == previous) {
+                Closure::Closed => {
+                    let fixed = generators(&next, &archive);
+                    final_history(
+                        &payer,
+                        params,
+                        next,
+                        &chain,
+                        &fixed,
+                        result.target,
+                        &actual,
+                        &output,
+                    );
+                    return;
+                }
+                Closure::Open(identical) => run = identical,
+            }
             previous = actual;
             history = Some((payment.original, witness));
             ordinary = next;
         }
         panic!(
-            "all ten wallet originals did not reach byte closure in twelve actual compiler rounds"
+            "all ten wallet originals did not repeat in {CONFIRMATIONS} consecutive written rounds within {MAX_ROUNDS} actual compiler rounds"
         );
     });
+}
+
+/// The round at which `closure` closes for a history of round equalities, or
+/// `None` when the cap comes first, applied as `compile_wallet_programs` does.
+fn closing_round(equal: &[bool]) -> Option<usize> {
+    let mut run = 1;
+    for (round, &equal) in (1..=MAX_ROUNDS).zip(equal) {
+        match closure(round, run, equal) {
+            Closure::Closed => return Some(round),
+            Closure::Open(identical) => run = identical,
+        }
+    }
+    None
+}
+
+#[test]
+fn fixed_point_needs_a_confirming_round_after_the_first_equality() {
+    // Rounds 2 and 3 are the first equal pair; the earlier compiler returned
+    // there. Round 4 must reproduce them.
+    assert_eq!(closure(3, 1, true), Closure::Open(2));
+    assert_eq!(closure(4, 2, true), Closure::Closed);
+    assert_eq!(closing_round(&[false, false, true, true]), Some(4));
+    assert_eq!(closing_round(&[false, true, true]), Some(3));
+    assert_eq!(closing_round(&[false, false, true]), None);
+}
+
+#[test]
+fn equality_with_the_unwritten_seed_does_not_count() {
+    assert_eq!(closure(1, 1, true), Closure::Open(2));
+    assert_eq!(closure(2, 2, true), Closure::Open(3));
+    assert_eq!(closing_round(&[true, true, true]), Some(3));
+}
+
+#[test]
+fn fixed_point_closes_within_the_cap() {
+    let mut late = [false; MAX_ROUNDS];
+    late[MAX_ROUNDS - 2..].fill(true);
+    assert_eq!(closing_round(&late), Some(MAX_ROUNDS));
+    // A first equality at the last round leaves no room for confirmation.
+    let mut last = [false; MAX_ROUNDS + 1];
+    last[MAX_ROUNDS - 1..].fill(true);
+    assert_eq!(closing_round(&last), None);
+}
+
+#[test]
+#[should_panic(expected = "round 4 changed the ten-tape tuple after 2 identical rounds")]
+fn confirming_round_must_reproduce_the_equal_pair() {
+    closing_round(&[false, false, true, false]);
+}
+
+#[test]
+#[should_panic(expected = "round 2 changed the ten-tape tuple after 2 identical rounds")]
+fn tuple_changing_after_it_matched_the_seed_fails() {
+    closing_round(&[true, false]);
 }
 
 /// Independent post-build extraction for an already completed compiler run.

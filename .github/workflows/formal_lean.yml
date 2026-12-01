@@ -1,0 +1,54 @@
+name: Lean models and proofs
+
+# Kernel-checked models of the Iroha Special Instructions and of the Kotodama proof kernel.
+# Theorems are about the models; handler digests tie each model to its reviewed Rust source.
+on:
+  pull_request:
+    paths:
+      - "formal/lean/**"
+      - "scripts/formal/isi_catalog.py"
+      - "pytests/scripts/isi_catalog_test.py"
+      - "crates/kotodama_verify/**"
+      - "crates/iroha_core/src/**"
+      - "crates/iroha_data_model/src/**"
+      - "crates/iroha_executor_data_model/src/**"
+      - ".github/workflows/formal_lean.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-lean-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  lean:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Install the pinned Lean toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -E 's/^leanprover\/lean4:v//' formal/lean/lean-toolchain)"
+          archive="lean-${version}-linux"
+          curl --fail --location --silent --show-error --output "$RUNNER_TEMP/${archive}.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v${version}/${archive}.tar.zst"
+          echo "$(tr -d '\n' < formal/lean/lean-toolchain.sha256)  $RUNNER_TEMP/${archive}.tar.zst" | sha256sum --check -
+          mkdir -p "$RUNNER_TEMP/lean"
+          tar --zstd -xf "$RUNNER_TEMP/${archive}.tar.zst" -C "$RUNNER_TEMP/lean" --strip-components=1
+          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+      - name: Check the catalog and its Rust anchors
+        run: python3 -B scripts/formal/isi_catalog.py --check
+      - name: Build the proof kernel mirror
+        working-directory: formal/lean
+        run: lake build Kotodama
+      - name: Exercise the checker's rejection controls
+        run: |
+          python3 -m pip install --disable-pip-version-check pytest
+          python3 -B -m pytest -q pytests/scripts/isi_catalog_test.py

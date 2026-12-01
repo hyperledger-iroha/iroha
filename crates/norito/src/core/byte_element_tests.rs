@@ -320,6 +320,37 @@ fn byte_element_array_decode_preserves_every_malformed_rejection() {
 }
 
 #[test]
+fn byte_array_late_bad_prefix_defers_field_limits_to_the_element_decoder() {
+    let hash = core::array::from_fn::<_, 32, _>(|i| (i * 13 + 5) as u8);
+    for flags in layouts() {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        let mut bytes = encode_everywhere(&hash);
+        let stride = bytes.len() / hash.len();
+        bytes[31 * stride] = 2;
+
+        // A zero ceiling rejects the first valid element. A ceiling of one
+        // reaches the final invalid prefix. The probe must defer both errors.
+        for (limit, expected_length) in [(0, 1), (1, 2)] {
+            let limits = DecodeLimits::new(usize::MAX, limit, usize::MAX, usize::MAX, 8);
+            with_payload_ctx_flags(&bytes, flags, || {
+                let access = payload_ctx_max_access();
+                let probe = with_decode_limits(limits, || {
+                    byte_sequence::decode_canonical_byte_array::<32>(&bytes, flags)
+                });
+                assert!(matches!(probe, Ok(None)));
+                assert_eq!(payload_ctx_max_access(), access);
+            });
+            let decoded =
+                with_decode_limits(limits, || decode_element_framed_byte_array::<32>(&bytes));
+            assert!(
+                matches!(decoded, Err(Error::FieldLengthExceeded { length, limit: actual })
+                if length == expected_length && actual == limit as u64)
+            );
+        }
+    }
+}
+
+#[test]
 fn reserve_decode_allocation_units_matches_sequential_one_byte_charges() {
     for (outer, inner, units) in [(10, 4, 3), (10, 4, 5), (3, 10, 5), (5, 5, 5), (0, 9, 1)] {
         let measure = |batched: bool| {

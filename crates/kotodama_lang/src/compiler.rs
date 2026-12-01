@@ -12365,6 +12365,9 @@ fn validate_codegen_supported(tp: &semantic::TypedProgram) -> Result<(), Vec<ir:
             | EK::Bytes(_)
             | EK::Ident(_)
             | EK::OptionNone => Ok(()),
+            EK::Old(_) | EK::SpecResult | EK::Quantified { .. } | EK::Spec { .. } => {
+                Err("a specification expression cannot be executed".to_owned())
+            }
         }
     }
     fn block_ok(b: &semantic::TypedBlock) -> Result<(), String> {
@@ -12373,7 +12376,7 @@ fn validate_codegen_supported(tp: &semantic::TypedProgram) -> Result<(), Vec<ir:
                 S::Let { value, .. } => expr_ok(value)?,
                 S::Expr(e) => expr_ok(e)?,
                 S::Return(Some(e)) => expr_ok(e)?,
-                S::Return(None) | S::Break | S::Continue => {}
+                S::Return(None) | S::Break | S::Continue | S::Prove(_) => {}
                 S::If {
                     cond,
                     then_branch,

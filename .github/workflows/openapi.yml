@@ -146,13 +146,34 @@ jobs:
           tools/openapi/scripts/__tests__/openapi-safe-file.test.mjs
           tools/openapi/scripts/__tests__/provision-openapi-cargo-lock.test.mjs
           tools/openapi/scripts/__tests__/openapi-signature.test.mjs
+      - &prepare_openapi_signers
+        name: Prepare the operator OpenAPI signer allowlist
+        id: openapi_signers
+        env:
+          OPENAPI_ALLOWED_SIGNERS_JSON: ${{ vars.OPENAPI_ALLOWED_SIGNERS_JSON }}
+        run: |
+          umask 077
+          file=$(mktemp "${RUNNER_TEMP:?}/openapi-signers.XXXXXXXX")
+          if [ -z "$OPENAPI_ALLOWED_SIGNERS_JSON" ]; then
+            OPENAPI_ALLOWED_SIGNERS_JSON='{"version":1,"allow":[]}'
+          fi
+          printf '%s' "$OPENAPI_ALLOWED_SIGNERS_JSON" > "$file"
+          printf 'file=%s\n' "$file" >> "$GITHUB_OUTPUT"
       - name: Verify unsigned development artifact metadata
+        env: &openapi_signers_file
+          OPENAPI_ALLOWED_SIGNERS_FILE: ${{ steps.openapi_signers.outputs.file }}
         run: |
           node tools/openapi/scripts/verify-openapi-release-inputs.mjs
           node tools/openapi/scripts/verify-openapi-versions.mjs --allow-unsigned
           node tools/openapi/scripts/check-openapi-signatures.mjs \
+            --allowed-signers="${OPENAPI_ALLOWED_SIGNERS_FILE:?}" \
             --allow-unsigned=latest \
             --allow-unsigned=current
+      - &remove_openapi_signers
+        name: Remove the temporary OpenAPI signer allowlist
+        if: always() && steps.openapi_signers.outputs.file != ''
+        env: *openapi_signers_file
+        run: rm -f -- "$OPENAPI_ALLOWED_SIGNERS_FILE"
 
   canonical-spec:
     name: Canonical Torii static-authority parity
@@ -184,7 +205,10 @@ jobs:
       - name: Install the deterministic OpenAPI dependency graph
         working-directory: tools/openapi
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - *prepare_openapi_signers
       - name: Replay and verify canonical OpenAPI authorities
+        env: *openapi_signers_file
         run: bash ci/check_openapi_spec.sh
+      - *remove_openapi_signers
       - name: Regenerate Android bindings twice from the pinned commit
         run: bash ci/check_android_codegen.sh

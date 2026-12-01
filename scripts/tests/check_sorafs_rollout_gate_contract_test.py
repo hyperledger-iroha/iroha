@@ -25843,7 +25843,10 @@ def test_gateway_compliance_control_surface_is_single_canonical_authenticated_fa
         assert handler in torii
         assert handler in control
 
-    assert control.count("verify_canonical_network_request(") == 1
+    assert control.count("crate::authenticate_canonical_account_headers(") == 1
+    assert "crate::app_auth::CanonicalRequestParts { method, uri, body }" in control
+    assert "authorize_gateway_compliance_world(&world, &verified)" in control
+    assert "require_controller_authority(world.runtime_selection(), verified)" in control
     assert "sorafs_gateway_compliance_operator" in control
     assert "require_exact_canonical_json" in control
     assert "MAX_GATEWAY_COMPLIANCE_CATALOG_BYTES_V1" in control

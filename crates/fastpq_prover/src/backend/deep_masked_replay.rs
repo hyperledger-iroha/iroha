@@ -17,15 +17,19 @@
 //! the transcript security reduction.
 
 #[cfg(test)]
-use super::polynomial_field::PolynomialField;
+use super::{compact_public_columns::SourceTraceColumns, polynomial_field::PolynomialField};
 
 use rand::TryCryptoRng;
 use rayon::prelude::*;
 
+#[path = "deep_masked_replay/ood.rs"]
+mod ood;
+
 use super::{
     FriDomain, GOLDILOCKS_MODULUS, add_mod,
-    compact_public_columns::{COMMITTED_COLUMN_COUNT, SourceTraceColumns},
+    compact_public_columns::COMMITTED_COLUMN_COUNT,
     deep_geometry::{COSET_OFFSET, LDE_ROOT, LDE_ROWS, QUERY_COUNT, TRACE_ROWS},
+    deep_trace_source::TraceMatrix,
     field_pow, mul_mod,
     secret_polynomial::SecretPolynomial,
     sub_mod,
@@ -68,7 +72,7 @@ pub(super) struct MaskedReplayPlan {
     domain: FriDomain,
     trace_domain: Domain,
     max_passes: usize,
-    /// Includes the borrowed physical source, all owned coefficients/entropy,
+    /// Includes the in-place source/coefficient allocation, entropy,
     /// one stripe and the maximum simultaneously retained selected-row buffer.
     /// Excludes allocator metadata, Rayon internals and callback-owned buffers.
     pub(super) payload_bytes: usize,
@@ -78,7 +82,6 @@ pub(super) struct MaskedReplayPlan {
     pub(super) coefficient_bytes: usize,
     pub(super) stripe_bytes: usize,
     pub(super) entropy_bytes: usize,
-    pub(super) source_bytes: usize,
     pub(super) selected_bytes: usize,
     pub(super) maximum_column_transforms: usize,
     pub(super) entropy_attempts: usize,
@@ -148,7 +151,6 @@ impl MaskedReplayPlan {
         };
         let cells = mul(rows, width)?;
         let coefficient_bytes = mul(cells, size_of::<u64>())?;
-        let source_bytes = mul(mul(rows, source_width)?, size_of::<u64>())?;
         let entropy_coordinates = add(
             mul(width, trace_mask)?,
             mul(add(quotient_mask, mul(2, rows)?)?, 4)?,
@@ -157,7 +159,7 @@ impl MaskedReplayPlan {
         let max_selected = 2 * QUERY_COUNT;
         let selected_bytes = mul(mul(max_selected, width)?, size_of::<u64>())?;
         let payload_bytes = add(
-            add(source_bytes, mul(2, coefficient_bytes)?)?,
+            mul(2, coefficient_bytes)?,
             add(entropy_bytes, selected_bytes)?,
         )?;
         // One rejection has probability (2^32-1)/2^64 < 2^-32. This
@@ -219,7 +221,6 @@ impl MaskedReplayPlan {
             coefficient_bytes,
             stripe_bytes: coefficient_bytes,
             entropy_bytes,
-            source_bytes,
             selected_bytes,
             maximum_column_transforms,
             entropy_attempts,
@@ -272,7 +273,7 @@ fn sample_base(rng: &mut impl TryCryptoRng, attempts: usize) -> Result<u64> {
 /// Retained unmasked coefficients plus fresh private masks; no duplicated masked matrix.
 pub(super) struct MaskedTraceReplay {
     plan: MaskedReplayPlan,
-    coefficients: SecretPolynomial<u64>,
+    coefficients: TraceMatrix,
     entropy: ReplayEntropy,
     remaining_passes: usize,
 }
@@ -329,7 +330,8 @@ impl MaskedStripe<'_> {
 }
 
 impl MaskedTraceReplay {
-    /// Resource planning precedes complete source validation and entropy sampling.
+    /// Borrowed column-major reference used by differential and malformed-source controls.
+    #[cfg(test)]
     pub(super) fn new(
         limits: ReplayLimits,
         columns: &[&[u64]],
@@ -348,20 +350,41 @@ impl MaskedTraceReplay {
         )
     }
 
+    #[cfg(test)]
     fn from_validated_columns<'a>(
         plan: MaskedReplayPlan,
         column: impl Fn(usize) -> &'a [u64] + Sync,
         rng: &mut impl TryCryptoRng,
     ) -> Result<Self> {
+        // Keep the borrowed reference independent of the production in-place path.
         let entropy = ReplayEntropy::sample(plan, rng)?;
-        let mut coefficients = SecretPolynomial::zeroed(plan.coefficient_bytes / size_of::<u64>())?;
+        let mut coefficients = TraceMatrix::copy_columns(plan.width, plan.rows, column)?;
+        for output in coefficients.chunks_exact_mut(plan.rows) {
+            cyclotomic::ifft(output, plan.trace_domain);
+        }
+        Ok(Self {
+            plan,
+            coefficients,
+            entropy,
+            remaining_passes: plan.max_passes,
+        })
+    }
+
+    /// The inverse transform replaces each projected column inside its original allocation.
+    pub(super) fn from_validated_matrix(
+        plan: MaskedReplayPlan,
+        mut coefficients: TraceMatrix,
+        rng: &mut impl TryCryptoRng,
+    ) -> Result<Self> {
+        if coefficients.len() != plan.coefficient_bytes / size_of::<u64>() {
+            return Err(invalid(
+                "physical source requires the fixed complete projected matrix",
+            ));
+        }
+        let entropy = ReplayEntropy::sample(plan, rng)?;
         coefficients
-            .par_chunks_mut(plan.rows)
-            .enumerate()
-            .for_each(|(index, output)| {
-                output.copy_from_slice(column(index));
-                cyclotomic::ifft(output, plan.trace_domain);
-            });
+            .par_chunks_exact_mut(plan.rows)
+            .for_each(|column| cyclotomic::ifft(column, plan.trace_domain));
         Ok(Self {
             plan,
             coefficients,
@@ -544,26 +567,27 @@ impl MaskedTraceReplay {
                 continue;
             }
             let offset = self.plan.domain.point(stripe);
-            let vanishing = sub_mod(field_pow(offset, self.plan.rows as u64), 1);
-            values
-                .par_chunks_mut(self.plan.rows)
-                .zip(self.coefficients.par_chunks(self.plan.rows))
-                .zip(self.entropy.trace.par_chunks(self.plan.trace_mask))
+            // All columns use the same offset^degree. Borrow the first output
+            // column for those powers until the other transforms finish.
+            let (powers, outputs) = values.split_at_mut(self.plan.rows);
+            let (first_column, columns) = self.coefficients.split_at(self.plan.rows);
+            let (first_mask, masks) = self.entropy.trace.split_at(self.plan.trace_mask);
+            let mut power = 1;
+            for slot in powers.iter_mut() {
+                *slot = power;
+                power = mul_mod(power, offset);
+            }
+            let vanishing = sub_mod(power, 1);
+            let domain = self.plan.trace_domain;
+            outputs
+                .par_chunks_exact_mut(self.plan.rows)
+                .zip(columns.par_chunks_exact(self.plan.rows))
+                .zip(masks.par_chunks_exact(self.plan.trace_mask))
                 .for_each(|((output, coefficients), mask)| {
-                    let mut power = 1;
-                    for (degree, (value, &coefficient)) in
-                        output.iter_mut().zip(coefficients).enumerate()
-                    {
-                        let effective = if degree < mask.len() {
-                            add_mod(coefficient, mul_mod(vanishing, mask[degree]))
-                        } else {
-                            coefficient
-                        };
-                        *value = mul_mod(effective, power);
-                        power = mul_mod(power, offset);
-                    }
-                    cyclotomic::fft(output, self.plan.trace_domain);
+                    output.copy_from_slice(powers);
+                    transform_twisted_column(output, coefficients, mask, vanishing, domain);
                 });
+            transform_twisted_column(powers, first_column, first_mask, vanishing, domain);
             visit(MaskedStripe {
                 plan: self.plan,
                 stripe,
@@ -572,6 +596,29 @@ impl MaskedTraceReplay {
         }
         Ok(())
     }
+}
+
+// Replace the public powers with coefficients of C(offset*X) +
+// (offset^N - 1) r(offset*X), then evaluate them over the trace subgroup.
+fn transform_twisted_column(
+    powers: &mut [u64],
+    coefficients: &[u64],
+    mask: &[u64],
+    vanishing: u64,
+    domain: Domain,
+) {
+    let (low_powers, high_powers) = powers.split_at_mut(mask.len());
+    let (low_coefficients, high_coefficients) = coefficients.split_at(mask.len());
+    for ((power, &coefficient), &randomizer) in
+        low_powers.iter_mut().zip(low_coefficients).zip(mask)
+    {
+        let masked = add_mod(coefficient, mul_mod(vanishing, randomizer));
+        *power = mul_mod(masked, *power);
+    }
+    for (power, &coefficient) in high_powers.iter_mut().zip(high_coefficients) {
+        *power = mul_mod(coefficient, *power);
+    }
+    cyclotomic::fft(powers, domain);
 }
 
 fn transform_work(rows: usize) -> Result<usize> {

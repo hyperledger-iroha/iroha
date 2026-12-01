@@ -1,0 +1,148 @@
+import Iroha.Core.Witness
+import Iroha.Isi.Governance.SccpInit
+import Iroha.Isi.Governance.SccpForgery
+import Iroha.Isi.Governance.SccpLight
+import Iroha.Isi.Governance.SccpPanel
+
+/-! Success witnesses of the SCCP instructions that move no value: initialization, forged-mint
+proofs, forgery evidence, light-client advances and equivocation reports, and the fast-pause panel. -/
+
+namespace Iroha.Isi.Witness.SccpEvidence
+open Iroha Iroha.Isi.Governance Iroha.Isi.Governance.Sccp
+
+def emptyLedger : Ledger := ⟨fun _ => none, fun _ => none, fun _ => 0, fun _ => false⟩
+def noAuthz : Authz := ⟨fun _ => [], fun _ => [], fun _ => none⟩
+def alice : AccountId := ⟨5⟩
+
+/-! ## Initialization and forged mints -/
+
+def base : State Unit where
+  height := 100
+  now := 1000
+  params := none
+  degraded := 0
+  routes := []
+  inbound := fun _ => none
+  outbound := fun _ => none
+  byNonce := fun _ => none
+  pendingIn := fun _ => 0
+  pendingOut := fun _ => 0
+  refunds := fun _ => 0
+  recon := fun _ => none
+  forgedMints := fun _ => false
+  leaves := 0
+  fastTaira := fun _ => false
+  fastDestination := fun _ => false
+  event := fun _ _ => none
+  lc := 0
+  learned := fun _ _ => 0
+  feeSink := none
+  selfClaim := false
+  pol := ()
+
+/-- The signed genesis block initializes SCCP with route 1 and its escrow account 100. -/
+theorem initialize_succeeds :
+    (Initialize.exec [(1, ⟨100⟩)] ⟨true, 1, 100, 0⟩ 5).succeeds
+      ⟨emptyLedger, noAuthz, ⟨base, true, some 4, fun _ => true, true, fun _ => true, none, none⟩⟩
+      = true := by decide +kernel
+witness "iroha.instruction.v1::sccp::InitializeSccpV1" := initialize_succeeds
+
+/-- Revision 0 of route 1 is quarantined; its reconciliation window is open until 2000. -/
+def quarantined : State Unit :=
+  { base with
+    params := some ⟨true, 1, 100, 0⟩
+    routes := [(1, ⟨⟨100⟩, 0, [(0, ⟨.bidirectional, 20, 1000, 0, false, false, true, false, 9⟩)]⟩)]
+    recon := fun k => if k = (1, 0) then some ⟨2000, 0, none, 0⟩ else none
+    event := fun n p => if n = 1 ∧ p = 6 then some (.finalized 9 78 3 (some 5)) else none }
+
+/-- Message 78 (nonce 3, amount 5) was never recorded, yet a verified finalization of the
+quarantined deployment names it. -/
+theorem forgedMint_succeeds :
+    (ProveForgedMint.exec (some ⟨78, 3, 5, true⟩) 1 0 6).succeeds
+      ⟨emptyLedger, noAuthz, quarantined⟩ = true := by decide +kernel
+witness "iroha.instruction.v1::sccp::ProveSccpForgedMintV1" := forgedMint_succeeds
+
+/-! ## Forgery evidence -/
+
+/-- Generation 1 is liable with members `(lane 0, validator 1)` and `(lane 0, validator 2)`. -/
+def forgeryState : Forgery.State where
+  height := 100
+  params := true
+  direct := some 5
+  parent := true
+  current := 1
+  generations := fun g => if g = 1 then some ⟨10, none, 7, [some (0, 1), some (0, 2)], true, true⟩ else none
+  offences := fun _ => none
+  maximum := none
+  evidence := fun _ => none
+  anchor := fun h => if h = 50 then some (99, 12) else none
+
+def forgeryCrypto : Forgery.Crypto := ⟨fun _ _ => true, fun e _ => 1000 + e.tag⟩
+
+/-- A certificate for height 50 signed by both members carries block 11, but the anchored block of
+height 50 is 99: the committee signed a conflicting block. -/
+theorem forgery_succeeds :
+    (Forgery.exec forgeryCrypto alice ⟨5, true, 1, 7, 50, 11, 12, [0, 1]⟩).succeeds
+      ⟨emptyLedger, noAuthz, forgeryState⟩ = true := by decide +kernel
+witness "iroha.instruction.v1::sccp::SubmitSccpForgeryEvidenceV1" := forgery_succeeds
+
+/-! ## Light clients -/
+
+def lightState : Light.State where
+  now := 1000
+  clients := fun n => if n = 1 then some ⟨10, 1, 5, 8, none, 0⟩ else none
+  sets := fun _ => none
+  checkpoints := fun _ => none
+  strides := fun _ => none
+  work := 0
+  workLimit := 100
+  profiles := true
+
+def verifier : Light.Verifier :=
+  ⟨fun _ => some 3, fun _ _ => some 2, fun _ _ _ => some ⟨[(2, 22)], [], [(11, 111)], some (11, 2)⟩,
+   fun _ _ _ _ => some 99, fun p h s _ => p + h + s⟩
+
+/-- Anybody advances client 1 to head 11 with a verified frame. -/
+theorem advance_succeeds :
+    (Light.Advance.exec verifier alice 1 7 none).succeeds ⟨emptyLedger, noAuthz, lightState⟩ = true := by
+  decide +kernel
+witness "iroha.instruction.v1::sccp::AdvanceSccpLightClientV1" := advance_succeeds
+
+/-- Anybody freezes client 1 with a verified conflicting pair. -/
+theorem equivocation_succeeds :
+    (Light.ReportEquivocation.exec verifier alice 1 7 8).succeeds ⟨emptyLedger, noAuthz, lightState⟩ = true := by
+  decide +kernel
+witness "iroha.instruction.v1::sccp::ReportSccpLightClientEquivocationV1" := equivocation_succeeds
+
+/-! ## Fast-pause panel -/
+
+def drawn : List AccountId := (List.range 10).map (fun i => ⟨21 + i⟩)
+
+/-- Ten drawn members, all seats held (acceptance open until 500), five seats per role. -/
+def panelState : Panel.State where
+  height := 100
+  now := 400
+  chain := 9
+  params := some ⟨5, 100, 10⟩
+  panel := some ⟨1, 500, drawn, [], 7, 8⟩
+  rounds := fun _ => none
+  armed := some (.accept 1)
+  live := fun _ => true
+  head := fun _ => 4
+  suspendedUntil := fun _ => none
+  pauseUntil := fun _ => none
+  eligible := fun _ => true
+  observed := true
+
+theorem acceptSeat_succeeds :
+    (Panel.Accept.exec ⟨21⟩ 1).succeeds ⟨emptyLedger, noAuthz, panelState⟩ = true := by decide +kernel
+witness "iroha.instruction.v1::sccp::AcceptSccpPausePanelSeatV1" := acceptSeat_succeeds
+
+/-- A primary member endorses the pause of network 1 at governance head 4. -/
+theorem endorse_succeeds :
+    (Panel.Endorse.exec ⟨21⟩ ⟨1, 7, 4, 5, 9⟩).succeeds
+      ⟨emptyLedger, noAuthz, { panelState with armed := some (.endorse 1 7 4 5 9) }⟩ = true := by
+  decide +kernel
+witness "iroha.instruction.v1::sccp::EndorseSccpFastPauseV1" := endorse_succeeds
+
+end Iroha.Isi.Witness.SccpEvidence

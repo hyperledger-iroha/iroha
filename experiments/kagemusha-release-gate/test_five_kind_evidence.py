@@ -91,6 +91,9 @@ def compile_log(tags, payment="1", first_equality=False):
              f"test {TEST_PREFIX}fixed_point::compile_five_kind_wallet_"
              "program_bundle_group_four ... authentic geometry"]
     for n, tag in enumerate(tags, start=1):
+        if n > 1:
+            lines.append(f"round {n} receiver accumulator decisions "
+                         "[false, false, true, true]")
         lines.append(f"round {n} fresh Send decisions [true, true, true, true]"
                      " actual Payment Sizes { peer: 10231, envelope: 9382, "
                      'companion: 749, pair: 8480 } Hash("'
@@ -200,6 +203,18 @@ class Fixture(unittest.TestCase):
         path.write_text(json.dumps(doc))
         return path
 
+    seal = True
+
+    def seal_pass(self):
+        """The pass's result record names its log's digest and both stages."""
+        path = self.repro and self.repro.parent / "result.json"
+        if not self.seal or not path or not path.is_file() or path.is_symlink():
+            return
+        doc = json.loads(path.read_text())
+        doc.setdefault("stages", [fk.COMPILE_TEST, fk.REDERIVE_TEST])
+        doc["logSha256"] = fk.sha256(self.repro.read_bytes())
+        path.write_text(json.dumps(doc))
+
     def write_pass_result(self, **changes):
         doc = {"source": self.commit, "exit": 0,
                "program": fk.sha256(bundle_bytes(self.rounds[-1])), **changes}
@@ -283,6 +298,7 @@ class Fixture(unittest.TestCase):
         return path
 
     def args(self, *extra, output=None):
+        self.seal_pass()
         out = output or self.tmp / f"evidence-{len(os.listdir(self.tmp))}.json"
         argv = ["build", "--repo", str(self.repo), "--revision", self.commit,
                 "--branch", "optimizations", "--build-tree", str(self.tree),
@@ -1498,6 +1514,95 @@ class HarnessLayouts(Fixture):
                       problems)
         self.assertIn("originals: escapes the receipt directory", problems)
 
+    def result_detail(self):
+        ev, _ = self.build(code=1)
+        return self.source(ev, "independent reproduction")["detail"]
+
+    def test_result_record_must_name_the_log_and_both_stages(self):
+        want = "no record binds its rederive invocation to the revision"
+        self.write_pass_result(stages=[fk.COMPILE_TEST])
+        self.assertIn(want, self.result_detail())
+        self.seal = False
+        self.write_pass_result(stages=[fk.COMPILE_TEST, fk.REDERIVE_TEST],
+                               logSha256="0" * 64)
+        self.assertIn(want, self.result_detail())
+
+    def test_symlinked_result_record_fails(self):
+        self.repro = None
+        spec = self.pipeline_pass()
+        failed = self.tmp / "failed.json"
+        failed.write_text(json.dumps({"source": self.commit, "exit": 1}))
+        (self.tmp / "pipeline-pass" / "result.json").symlink_to(failed)
+        ev, _ = self.build("--reproduction", spec, code=1)
+        self.assertIn("result.json is not a regular file",
+                      self.source(ev, "independent reproduction")["detail"])
+
+    def test_symlinked_group_directory_differs(self):
+        sealed = self.receipt_path.parent
+        (sealed / "wallet").rename(sealed / "real-wallet")
+        (sealed / "wallet").symlink_to(sealed / "real-wallet")
+        self.input_record = None
+        ev, _ = self.build(code=1)
+        self.assertIn("wallet: the group directory is a symlink",
+                      self.source(ev, "authenticated originals receipt")[
+                          "problems"])
+
+    def test_null_image_encoding_is_not_masked(self):
+        self.stage_record(fk.COMPILE_TEST, self.final, image=None)
+        ev, _ = self.build(code=1)
+        self.assertEqual(self.source(ev, "producing run")["outcome"],
+                         "differs")
+
+    def test_every_supplied_receipt_identity_is_checked(self):
+        extra = self.tmp / "extra"
+        shutil.copytree(self.receipt_path.parent, extra)
+        doc = json.loads((extra / "receipt.json").read_text())
+        doc["sourceCommit"] = "f" * 40
+        (extra / "receipt.json").write_text(json.dumps(doc))
+        ev, _ = self.build("--originals-receipt", str(extra / "receipt.json"),
+                           code=1)
+        outcomes = [x["outcome"] for x in ev["candidate"]["sources"]
+                    if x["role"] == "authenticated originals receipt"]
+        self.assertEqual(sorted(outcomes), ["differs", "verified"])
+
+    def test_missing_or_misplaced_receiver_decisions_do_not_pass(self):
+        line = "round 2 receiver accumulator decisions [false, false, true, true]\n"
+        whole = compile_log(self.rounds)
+        for text in (whole.replace(line, ""),
+                     whole.replace("round 1 fresh", line.replace(
+                         "round 2", "round 1") + "round 1 fresh"),
+                     whole.replace("[false, false, true, true]",
+                                   "[false, true]", 1),
+                     whole.replace("[false, false, true, true]",
+                                   "[maybe, false, true, true]", 1)):
+            self.log.write_text(text)
+            ev, _ = self.build(code=1)
+            self.assertNotEqual(self.source(
+                ev, "compiler and rederive tests passed")["outcome"],
+                "attested")
+
+    def test_stray_round_file_is_refused(self):
+        stray = self.final.with_suffix(".round-13.unqualified.norito")
+        stray.write_bytes(bundle_bytes("stray"))
+        self.assertEqual(quiet_main(self.args()[0]), 2)
+
+    def test_hard_linked_rounds_are_one_write(self):
+        third = self.final.with_suffix(".round-3.unqualified.norito")
+        fourth = self.final.with_suffix(".round-4.unqualified.norito")
+        fourth.unlink()
+        os.link(third, fourth)
+        ev, _ = self.build(code=1)
+        self.assertEqual(self.source(ev, "compiler stop rule")["detail"],
+                         "two rounds are one file")
+
+    def test_final_aliasing_an_earlier_round_differs(self):
+        final = self.final / "program-bundle.norito"
+        final.unlink()
+        os.link(self.final.with_suffix(".round-2.unqualified.norito"), final)
+        ev, _ = self.build(code=1)
+        self.assertIn("aliases", self.source(
+            ev, "final bundle equals the last compile round")["detail"])
+
     def test_changed_adapter_is_reported_by_verify(self):
         _, out = self.build(code=0)
         ev = json.loads(out.read_text())
@@ -1714,9 +1819,7 @@ class Logs(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
         log = tmp / "five.log"
-        text = compile_log(("r1", "fixed")).replace(
-            "round 2 fresh", "round 2 receiver accumulator decisions "
-                             "[false, false, true, true]\nround 2 fresh")
+        text = compile_log(("r1", "fixed"))
         log.write_text(text)
         _, facts = fk.parse_log(log)
         [inv] = facts["invocations"]

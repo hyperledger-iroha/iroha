@@ -56,7 +56,8 @@ fn bounded_leaf_batches_match_canonical_hashes_for_every_oracle_and_worker_count
                             );
                         }
                         assert!(
-                            payload_bytes(&binding, oracle, width).unwrap()
+                            payload_bytes(&binding, oracle, width, count, DigestExecutionV1::Cpu)
+                                .unwrap()
                                 > CAPACITY * (width + 32)
                         );
                     }
@@ -129,6 +130,61 @@ fn prepared_leaf_parent_and_shape_paths_have_the_same_canonical_hash() {
         .is_err()
     );
 }
+#[cfg(feature = "fastpq-gpu")]
+#[test]
+fn device_planning_charges_the_live_submission_width() {
+    let binding = Context::new(b"submission sizing").unwrap();
+    let cpu = DigestExecutionV1::Cpu;
+    let device = DigestExecutionV1::Device(crate::Digest384GpuBackendV1::Metal);
+    let charge =
+        |rows, mode| payload_bytes(&binding, Oracle::QuotientAndMask, 96, rows, mode).unwrap();
+    let width = submission_capacity(device);
+    assert_eq!(submission_capacity(cpu), CAPACITY);
+    assert!(width > CAPACITY);
+    assert_eq!(charge(1, device), charge(width, cpu));
+    assert!(charge(width, device) > charge(CAPACITY, device));
+    assert_eq!(charge(2 * width, device), charge(width, device));
+}
+
+#[cfg(all(feature = "fastpq-gpu", target_os = "macos"))]
+#[test]
+#[ignore = "requires actual Metal execution across a large commitment submission and its tail"]
+fn actual_metal_leaf_and_parent_runs_preserve_indices_across_submissions() {
+    let _lane = crate::backend::acquire_gpu_lane();
+    let binding = Context::new(b"wide required-device runs").unwrap();
+    let oracle = Oracle::QuotientAndMask;
+    let execution = DigestExecutionV1::Device(crate::Digest384GpuBackendV1::Metal);
+    let count = submission_capacity(execution) + 3;
+    let mut right = SecretPolynomial::<[u8; 32]>::zeroed(count).unwrap();
+    let index = |offset: usize| 3 + offset * 4;
+    let pack = |offset: usize, bytes: &mut [u8]| {
+        bytes.fill(0);
+        bytes[..8].copy_from_slice(&(offset as u64).to_le_bytes());
+        Ok(())
+    };
+    hash_run(&binding, oracle, 96, index, pack, &mut right, execution).unwrap();
+    let left = [[7; 32]].repeat(count);
+    let mut reference = Vec::with_capacity(count);
+    for offset in 0..count {
+        let mut body = [0; 96];
+        pack(offset, &mut body).unwrap();
+        let position = u32::try_from(index(offset)).unwrap();
+        let leaf = binding.hash_leaf(oracle, position, &body).unwrap();
+        assert_eq!(right[offset], leaf.into_bytes());
+        reference.push(
+            binding
+                .hash_parent(oracle, 1, position, Digest::from_bytes(left[offset]), leaf)
+                .unwrap()
+                .into_bytes(),
+        );
+    }
+    super::super::deep_parent_batch::hash_run_in_place(
+        &binding, oracle, 1, 3, 4, &left, &mut right, execution,
+    )
+    .unwrap();
+    assert_eq!(&right[..], reference);
+}
+
 #[cfg(feature = "fastpq-gpu")]
 #[test]
 fn unavailable_cuda_cannot_silently_use_poseidon_or_scalar_sha3() {

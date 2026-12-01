@@ -12,6 +12,8 @@
 //! ```
 //!
 //! Each view is written as a binary PPM image; the generation is stopped afterwards.
+//! `proof_design_previews` renders the Proofs view the same way from committed reports and
+//! synthetic catalogs. It needs only `MOCHI_PREVIEW_OUT` and starts nothing.
 //! `live_walkthrough_with_a_real_generation` uses the same variables and writes to `live/`: it
 //! drives fee-quoted quick actions, an automatically approved deployment, the call card and
 //! the Resume list through genuine validators, with no fixture observations.
@@ -705,6 +707,100 @@ fn design_previews_with_a_real_generation() {
         .stop()
         .expect("stop the captured preview generation");
     drop(cleanup.temporary.take());
+}
+
+/// The Proofs view in every state, both themes and two widths. Reports are fixtures: they assert
+/// nothing about the real catalog or any contract.
+#[test]
+#[ignore = "writes design previews; set MOCHI_PREVIEW_OUT"]
+fn proof_design_previews() {
+    use mochi_core::proofs::{LoadedProof, ProofOrigin, ProofReport};
+    use proofs::samples;
+
+    let Some(out) = std::env::var_os("MOCHI_PREVIEW_OUT").map(PathBuf::from) else {
+        eprintln!("MOCHI_PREVIEW_OUT is unset; nothing rendered");
+        return;
+    };
+    std::fs::create_dir_all(&out).unwrap();
+    // Shown as the bundled catalog appears; its instructions and theorems are invented.
+    let catalog = |report: ProofReport| LoadedProof {
+        report,
+        origin: ProofOrigin::Bundled,
+        sources: Default::default(),
+    };
+    let proved_here = || LoadedProof::verified(samples::savings(), &samples::fixture("savings.ko"));
+    let facts = |unit: usize| 4 + (unit * 7) % 4;
+    let proved = || catalog(samples::garden_with(236, facts, |_, _| "proved"));
+    let broken = || {
+        catalog(samples::garden_with(236, facts, |unit, fact| {
+            match (unit, fact) {
+                (unit, 1) if unit % 47 == 3 => "refuted",
+                (unit, 2..) if unit % 31 == 5 => "unknown",
+                (unit, _) if unit % 59 == 7 => "unsupported",
+                _ => "proved",
+            }
+        }))
+    };
+    for (theme, tag) in [(Theme::Light, "light"), (Theme::Dark, "dark")] {
+        let mut renderer = Renderer::new(theme);
+        let mut view =
+            |name: &str, size: Vec2, frames: Option<usize>, proof: Option<LoadedProof>| {
+                let mut desktop = Desktop::model(PathBuf::from("unused"));
+                desktop.brand = brand::Brand::load(&renderer.context);
+                desktop.view = View::Proofs;
+                if let Some(proof) = proof {
+                    desktop.proofs.install(proof);
+                }
+                renderer.size = size;
+                match frames {
+                    // Part of the bloom wave: capture itself renders four more frames.
+                    Some(frames) => {
+                        for _ in 0..frames {
+                            let _ = renderer.frame(&mut desktop);
+                        }
+                    }
+                    None => desktop.proofs.settle(),
+                }
+                // The rolling counter reaches its total within a second.
+                if frames.is_none() {
+                    for _ in 0..12 {
+                        let _ = renderer.frame(&mut desktop);
+                    }
+                }
+                renderer.capture(&mut desktop, &out.join(format!("proofs-{name}-{tag}.ppm")));
+            };
+        let window = Vec2::new(1280.0, 840.0);
+        let page = Vec2::new(1280.0, 1500.0);
+        view("empty", window, None, None);
+        view("catalog", page, None, Some(proved()));
+        view("catalog-failures", window, None, Some(broken()));
+        view("bloom", window, Some(6), Some(proved()));
+        view(
+            "dense",
+            window,
+            None,
+            Some(catalog(samples::garden(1_000, 5))),
+        );
+        view("sealed", page, None, Some(proved_here()));
+        view(
+            "reported",
+            window,
+            None,
+            Some(samples::open("savings.proof.json")),
+        );
+        view(
+            "refuted",
+            page,
+            None,
+            Some(samples::open("auction.proof.json")),
+        );
+        view(
+            "narrow",
+            Vec2::new(920.0, 1500.0),
+            None,
+            Some(samples::open("auction.proof.json")),
+        );
+    }
 }
 
 /// A setup hook with a parameter, a mutable entrypoint and two views, so the call card's

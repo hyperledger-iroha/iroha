@@ -19,6 +19,109 @@ use tokio::runtime::Runtime;
 fn start_network(context: &'static str) -> Option<(sandbox::SerializedNetwork, Runtime)> {
     sandbox::start_network_blocking_or_skip(NetworkBuilder::new(), context).unwrap()
 }
+#[test]
+fn metadata_role_authority_requires_explicit_role_management() -> Result<()> {
+    use iroha_core::{
+        executor::Executor,
+        state::World,
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+    };
+
+    let mouse = AccountId::new(
+        iroha::crypto::KeyPair::try_from_seed(vec![81; 32], iroha::crypto::Algorithm::Ed25519)?
+            .public_key()
+            .clone(),
+    );
+    for granted in [false, true] {
+        let world = World::with(
+            [],
+            [
+                Account::new(ALICE_ID.clone()).build(&ALICE_ID),
+                Account::new(mouse.clone()).build(&ALICE_ID),
+            ],
+            [],
+        );
+        let mut config = TestChainConfig::new(world, 0);
+        config
+            .genesis_instructions
+            .push(Grant::account_permission(CanManageRoles, ALICE_ID.clone()).into());
+        if granted {
+            config
+                .genesis_instructions
+                .push(Grant::account_permission(CanManageRoles, mouse.clone()).into());
+        }
+        let chain =
+            CertifiedTestChain::start(config).expect("apply the genuine signed fixture genesis");
+        let state = chain.state();
+        let mut block = state.block(BlockHeader::new(
+            2_u64.try_into()?,
+            Some(
+                state
+                    .view()
+                    .latest_block_hash()
+                    .expect("signed genesis parent"),
+            ),
+            None,
+            1_000,
+            0,
+        ));
+        let mut transaction = block.transaction();
+        let register: InstructionBox = Register::role(
+            Role::new("METADATA_ROLE_CONTROL".parse()?, mouse.clone()).add_permission(
+                CanModifyAccountMetadata {
+                    account: mouse.clone(),
+                },
+            ),
+        )
+        .into();
+        let registration =
+            Executor::Initial.execute_instruction(&mut transaction, &mouse, &register);
+        if granted {
+            registration?;
+        } else {
+            assert_eq!(
+                registration.expect_err("metadata authority alone cannot register a role"),
+                ValidationFail::NotPermitted("Can't register role".to_owned()),
+            );
+        }
+        assert_eq!(
+            Executor::Initial
+                .execute_instruction(
+                    &mut transaction,
+                    &ALICE_ID,
+                    &Grant::account_permission(CanManageRoles, mouse.clone()).into(),
+                )
+                .expect_err("role management is an explicitly genesis-only capability"),
+            ValidationFail::NotPermitted(
+                "authority cannot grant or revoke permission `CanManageRoles`".to_owned()
+            ),
+        );
+        assert_eq!(
+            Executor::Initial
+                .execute_instruction(
+                    &mut transaction,
+                    &ALICE_ID,
+                    &SetKeyValue::account(mouse.clone(), "key".parse()?, Json::from("value"))
+                        .into(),
+                )
+                .expect_err("role management must not give Alice Mouse's metadata permission"),
+            ValidationFail::NotPermitted("authority cannot modify this metadata".to_owned()),
+        );
+        if granted {
+            Executor::Initial.execute_instruction(
+                &mut transaction,
+                &mouse,
+                &Grant::account_role("METADATA_ROLE_CONTROL".parse()?, ALICE_ID.clone()).into(),
+            )?;
+            Executor::Initial.execute_instruction(
+                &mut transaction,
+                &ALICE_ID,
+                &SetKeyValue::account(mouse.clone(), "key".parse()?, Json::from("value")).into(),
+            )?;
+        }
+    }
+    Ok(())
+}
 fn err_chain_contains(err: &eyre::Report, needle: &str) -> bool {
     err.chain().any(|cause| cause.to_string().contains(needle))
 }

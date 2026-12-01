@@ -769,6 +769,14 @@ fn musubi_mcp_dispatch_requires_a_fresh_exact_target_account_proof() {
 fn find_tool_spec_by_name_accepts_only_listed_exact_names() {
     let cfg = iroha_config::parameters::actual::ToriiMcp::default();
     let tools = build_tool_specs(&cfg);
+    assert!(tools.windows(2).all(|pair| pair[0].name < pair[1].name));
+    for expected in &tools {
+        let actual = find_tool_spec_by_name(&tools, &expected.name).expect("listed tool");
+        assert!(std::ptr::eq(actual, expected));
+    }
+    assert!(find_tool_spec_by_name(&[], "iroha.health").is_none());
+    assert!(find_tool_spec_by_name(&tools, "").is_none());
+    assert!(find_tool_spec_by_name(&tools, "zzzz").is_none());
     assert!(find_tool_spec_by_name(&tools, "torii.healthCheck").is_none());
     let tool = find_tool_spec_by_name(&tools, "torii.get_health")
         .expect("the exact tools/list name should resolve to the health tool");
@@ -836,6 +844,86 @@ async fn dispatch_route_preserves_inbound_remote_addr_for_internal_allowlist_che
         body.get("header").and_then(Value::as_str),
         Some("198.51.100.23")
     );
+}
+#[tokio::test]
+async fn dispatch_route_reuses_unmatched_routes_and_scopes_connect_info_to_each_request() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{Extension, Router, extract::ConnectInfo, middleware, routing::get};
+
+    struct CloneProbe(Arc<AtomicUsize>);
+    impl Clone for CloneProbe {
+        fn clone(&self) -> Self {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Self(Arc::clone(&self.0))
+        }
+    }
+
+    let clones = Arc::new(AtomicUsize::new(0));
+    let nested = Router::new()
+        .route(
+            "/parameters",
+            get(
+                |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                 Extension(middleware_peer): Extension<SocketAddr>| async move {
+                    assert_eq!(peer, middleware_peer);
+                    peer.to_string()
+                },
+            ),
+        )
+        .layer(middleware::from_fn(
+            |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+             mut req: Request<Body>,
+             next: middleware::Next| async move {
+                assert!(req.extensions().get::<InternalMcpDispatch>().is_some());
+                let header_peer = req
+                    .headers()
+                    .get(limits::REMOTE_ADDR_HEADER)
+                    .map(|value| value.to_str().expect("normalized IP header").to_owned());
+                assert_eq!(
+                    header_peer,
+                    (!peer.ip().is_unspecified()).then(|| peer.ip().to_string())
+                );
+                req.extensions_mut().insert(peer);
+                next.run(req).await
+            },
+        ));
+    let router = Router::new()
+        .route("/unrelated", get(|| async {}))
+        .layer(Extension(CloneProbe(Arc::clone(&clones))))
+        .nest("/v1", nested);
+    let app = mk_app_state_for_tests();
+    let _owner = app.mcp_dispatch_router.install(router);
+    let setup_clones = clones.load(Ordering::Relaxed);
+    let extra_headers = Value::Object(Map::from([(
+        limits::REMOTE_ADDR_HEADER.into(),
+        Value::from("127.0.0.1"),
+    )]));
+    for (remote, expected) in [
+        (Some("198.51.100.2"), "198.51.100.2:0"),
+        (Some("2001:0db8:0:0:0:0:0:7"), "[2001:db8::7]:0"),
+        (None, "0.0.0.0:0"),
+        (Some("invalid"), "0.0.0.0:0"),
+    ] {
+        let mut headers = HeaderMap::new();
+        if let Some(remote) = remote {
+            headers.insert(limits::REMOTE_ADDR_HEADER, HeaderValue::from_static(remote));
+        }
+        let response = dispatch_route(
+            &app,
+            &headers,
+            Method::GET,
+            iroha_torii_shared::route_catalog::application_api::PARAMETERS_GET.path(),
+            Some(&extra_headers),
+            Vec::new(),
+            None,
+            None,
+        )
+        .await
+        .expect("dispatch to nested route");
+        assert_eq!(response["body"].as_str(), Some(expected));
+        assert_eq!(clones.load(Ordering::Relaxed), setup_clones);
+    }
 }
 #[tokio::test]
 async fn governance_mcp_rejects_noncanonical_ids_before_inner_dispatch() {
@@ -2837,7 +2925,7 @@ fn collection_tools_advertise_the_shared_collection_query_controls() {
         arguments.insert("select".to_owned(), Value::from("id"));
         arguments.insert("limit".to_owned(), Value::from(5_u64));
         arguments.insert("cursor".to_owned(), Value::from("c1_A-z"));
-        validate_tool_arguments(tool, &arguments)
+        validate_tool_arguments(tool, &Value::Object(arguments.clone()))
             .unwrap_or_else(|error| panic!("{name} rejected canonical arguments: {error}"));
         if fixed_order {
             for (control, value) in [
@@ -2851,7 +2939,7 @@ fn collection_tools_advertise_the_shared_collection_query_controls() {
                 let mut unsupported = arguments.clone();
                 unsupported.insert(control.to_owned(), value);
                 assert!(
-                    validate_tool_arguments(tool, &unsupported).is_err(),
+                    validate_tool_arguments(tool, &Value::Object(unsupported)).is_err(),
                     "{name} must reject unsupported `{control}`"
                 );
             }
@@ -2860,14 +2948,14 @@ fn collection_tools_advertise_the_shared_collection_query_controls() {
             let mut retired_arguments = arguments.clone();
             retired_arguments.insert(retired.to_owned(), Value::from(1_u64));
             assert!(
-                validate_tool_arguments(tool, &retired_arguments).is_err(),
+                validate_tool_arguments(tool, &Value::Object(retired_arguments)).is_err(),
                 "{name} must reject retired `{retired}`"
             );
         }
         let mut zero_limit = arguments.clone();
         zero_limit.insert("limit".to_owned(), Value::from(0_u64));
         assert!(
-            validate_tool_arguments(tool, &zero_limit).is_err(),
+            validate_tool_arguments(tool, &Value::Object(zero_limit)).is_err(),
             "{name} must reject `limit: 0`"
         );
     }
@@ -3118,7 +3206,7 @@ async fn explorer_feed_tools_send_the_shared_query_to_their_routes() {
             std::sync::Arc::clone(&app),
             &HeaderMap::new(),
             "iroha.instructions.list",
-            retired.as_object().expect("retired arguments"),
+            &retired,
         )
         .await;
         assert_eq!(
@@ -3137,9 +3225,7 @@ async fn explorer_feed_tools_send_the_shared_query_to_their_routes() {
             std::sync::Arc::clone(&app),
             &HeaderMap::new(),
             name,
-            norito::json!({ "filter": filter, "select": "kind,block", "limit": 2 })
-                .as_object()
-                .expect("feed arguments"),
+            &norito::json!({ "filter": filter, "select": "kind,block", "limit": 2 }),
         )
         .await;
         assert_eq!(

@@ -28,7 +28,7 @@ pub(super) fn prove(
             ..ProducerLimits::default()
         },
     )?
-    .build(source, &mut StdRng::seed_from_u64(seed))
+    .build(|| Ok(source), &mut StdRng::seed_from_u64(seed))
 }
 
 /// Exact admitted child-frame and query geometry within the unchanged ceilings.

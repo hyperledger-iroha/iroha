@@ -188,7 +188,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/kotodama_toolchain/src/koto_test_driver_tests.rs',
-        '8221c2be0f512b9a477092041783273350c06583ca35948894ffd71c5ec42999',
+        '54306d4a0457955efa0954ec05fa86d86ff605a51fd927a4f995fbd35cb9c9ac',
         (
             AssetSpec('001.ko', 'e005c7a50dbd95fc718ff68174019a8313a923d497efe1eab9dbfb3f161e9d52', 892, True),
             AssetSpec('002.ko', '63961644f937f1cc2e56f76506f3578fc93067ce0da0da17203855519f13394d', 217, True),
@@ -256,7 +256,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/kotodama_lang/src/resolved.rs',
-        'cb2d022e5892de32e25ad447c0b5d9f9e6a5fef249dab0db7557970102298b5a',
+        'f4ae375e2fdfca2dcd70ba4f6e13e09cf57056e7d4917ffcd36fd3aeae9f9958',
         (
             AssetSpec('001.ko', 'a15f6256b419624f839af6961586120b08958cb3886b9f7a51671471b7a85e88', 176, False),
             AssetSpec('002.ko', 'fbdce614e48b118614c6817b2ec40eaa3719125c19ec72fe332acd0d5c0e8577', 249, False),
@@ -272,7 +272,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/kotodama_lang/src/secret.rs',
-        'b54119fafb128cffd77dda679d0a2d9f3ea67dd68e0da7ff0471b9275e23b1f9',
+        '4e70076417755ae23f34b5be93d30acc84d124a9fe27c6dc3da66f502b2fa257',
         (
             AssetSpec('001.ko', '2cabbe93cb0612dc119067e16807af6d72934d1fef6cbf0b193f9fcaea6cc746', 328, True),
             AssetSpec('002.ko', '3bf686a7b1c809bc2fc16c988cba69c53b041e5e74b0fa8933aa1595fb70ca87', 246, True),
