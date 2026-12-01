@@ -5,6 +5,10 @@ on:
     paths:
       - ".github/workflows/numeric_v1_fuzz.yml"
       - "ci/provision_hosted_build_swap.py"
+      - "crates/iroha_crypto/Cargo.toml"
+      - "crates/iroha_derive/src/**"
+      - "crates/iroha_data_model_derive/src/**"
+      - "crates/iroha_schema_derive/src/**"
       - "crates/iroha_primitives/src/bigint.rs"
       - "crates/iroha_primitives/src/numeric.rs"
       - "crates/iroha_primitives/src/numeric/**"

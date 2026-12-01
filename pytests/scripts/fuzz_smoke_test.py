@@ -225,6 +225,10 @@ class FuzzSmokeTests(unittest.TestCase):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         required_paths = (
             '"ci/provision_hosted_build_swap.py"',
+            '"crates/iroha_crypto/Cargo.toml"',
+            '"crates/iroha_derive/src/**"',
+            '"crates/iroha_data_model_derive/src/**"',
+            '"crates/iroha_schema_derive/src/**"',
             '"crates/kotodama_lang/src/**"',
             '"crates/kotodama_lang/tests/**"',
             '"crates/ivm/fuzz/**"',
