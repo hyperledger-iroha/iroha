@@ -62,7 +62,7 @@ pub const SYSCALL_TRANSFER_V1: u32 = 0x24;
 pub const SYSCALL_TRANSFER_V1_BATCH_BEGIN: u32 = 0x29;
 /// End the current FASTPQ transfer batch scope.
 pub const SYSCALL_TRANSFER_V1_BATCH_END: u32 = 0x2A;
-/// Submit a pre-baked FASTPQ batch via a Norito-encoded [`TransferAssetBatch`].
+/// Submit a pre-baked FASTPQ batch via a Norito-encoded `TransferAssetBatch`.
 pub const SYSCALL_TRANSFER_V1_BATCH_APPLY: u32 = 0x2B;
 /// Transfer a numeric asset balance within an explicit dataspace scope.
 pub const SYSCALL_TRANSFER_ASSET_SCOPED: u32 = 0x2C;
@@ -99,7 +99,7 @@ pub const SYSCALL_STATE_LEN: u32 = 0x01_0032;
 pub const SYSCALL_STATE_COUNT: u32 = 0x01_0033;
 /// Decode one canonical Kotodama `StateMap` key from a page returned by [`SYSCALL_STATE_SCAN`].
 ///
-/// Args: r10 = &NoritoBytes(Vec<StatePath>), r11 = &Name(base), r12 = index
+/// Args: r10 = `&NoritoBytes(Vec<StatePath>)`, r11 = &Name(base), r12 = index
 /// Ret:  r10 = &NoritoBytes(canonical key), or 0 when index is out of range
 pub const SYSCALL_STATE_MAP_KEY_AT: u32 = 0x01_0034;
 /// Encode one compiler-flattened typed durable value.
@@ -121,7 +121,7 @@ pub const SYSCALL_STATE_PATH_FROM_NAME: u32 = 0x01_0037;
 ///
 /// Args: r10 = &NoritoBytes(StatePath map), r11 = &NoritoBytes(StateCursorV1) or 0,
 /// r12 = limit (1..=64), r13 = r14 = r15 = 0.
-/// Ret: r10 = &NoritoBytes(Vec<StatePath>), r11 = next cursor or 0,
+/// Ret: r10 = `&NoritoBytes(Vec<StatePath>)`, r11 = next cursor or 0,
 /// r12 = selected keys, r13 = examined positions. No count or lookahead is performed.
 pub const SYSCALL_STATE_SCAN: u32 = 0x01_0038;
 /// Maximum distinct current positions examined by one live map page, including tombstones.
@@ -217,7 +217,7 @@ pub const SYSCALL_JSON_DECODE: u32 = 0x58;
 pub const SYSCALL_SCHEMA_ENCODE: u32 = 0x59;
 /// Schema-based Norito decode: r10 = &Name schema, r11 = &NoritoBytes -> r10 = &Json
 pub const SYSCALL_SCHEMA_DECODE: u32 = 0x5A;
-/// Schema info: r10 = &Name schema -> r10 = &Json {"id":"<hex>", "version":N}
+/// Schema info: r10 = &Name schema -> r10 = `&Json {"id":"<hex>", "version":N}`
 pub const SYSCALL_SCHEMA_INFO: u32 = 0x5B;
 /// Decode a canonical Norito-framed `Name` from `NoritoBytes` and return a host-owned `&Name` TLV.
 ///
@@ -227,7 +227,7 @@ pub const SYSCALL_NAME_DECODE: u32 = 0x5C;
 ///
 /// Numeric Int, Decimal, and Quantity frames are checked before publication.
 ///
-/// Args: r10 = &PointerType::<T>
+/// Args: r10 = `&PointerType::<T>`
 /// Ret:  r10 = &NoritoBytes(payload = complete TLV bytes)
 pub const SYSCALL_POINTER_TO_NORITO: u32 = 0x5D;
 /// Decode a NoritoBytes payload produced by [`SYSCALL_POINTER_TO_NORITO`] back into the
@@ -237,7 +237,7 @@ pub const SYSCALL_POINTER_TO_NORITO: u32 = 0x5D;
 /// envelope and reject null input.
 ///
 /// Args: r10 = &NoritoBytes, r11 = expected pointer type id (u16)
-/// Ret:  r10 = &PointerType::<T>
+/// Ret:  r10 = `&PointerType::<T>`
 pub const SYSCALL_POINTER_FROM_NORITO: u32 = 0x5E;
 /// Compare two pointer-ABI TLVs for deep equality by content (header + payload).
 ///

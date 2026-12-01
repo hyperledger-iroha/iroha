@@ -25,6 +25,8 @@
 //! the exact independently reviewed source archive, release-artifact manifest,
 //! target inventory, report, and evidence archive.  No such external audit
 //! artifact is asserted or embedded by this module.
+//!
+//! [`validate_timed_ovn_official_release_audit_manifest_bytes_v1`]: crate::timed_ovn::validate_timed_ovn_official_release_audit_manifest_bytes_v1
 
 use core::{fmt, marker::PhantomData};
 use std::{collections::HashSet, vec::Vec};

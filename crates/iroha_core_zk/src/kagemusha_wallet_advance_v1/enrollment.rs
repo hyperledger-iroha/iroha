@@ -177,7 +177,7 @@ impl<'a> KagemushaWalletFreshGenerationV1<'a> {
 )]
 #[norito_schema(name = "iroha_core::zk::kagemusha_wallet_advance_v1::IntentV1")]
 pub struct KagemushaWalletIntentV1 {
-    /// Version; exactly [`KAGEMUSHA_WALLET_INTENT_FILE_VERSION_V1`].
+    /// File format version, always `1`.
     pub version: u16,
     /// Slot.
     pub slot: [u8; 32],
@@ -262,7 +262,7 @@ pub struct KagemushaWalletAbandonedSlotV1 {
 #[derive(Debug, Clone, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::zk::kagemusha_wallet_advance_v1::EnrollmentRecordV1")]
 pub struct KagemushaWalletEnrollmentRecordV1 {
-    /// Version; exactly [`KAGEMUSHA_WALLET_ENROLLMENT_FILE_VERSION_V1`].
+    /// File format version, always `1`.
     pub version: u16,
     /// Slot.
     pub slot: [u8; 32],

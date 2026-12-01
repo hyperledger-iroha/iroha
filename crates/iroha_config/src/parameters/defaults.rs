@@ -3877,7 +3877,7 @@ pub mod time {
     pub const NTS_PER_PEER_BUFFER: usize = 16;
     /// Enable EMA smoothing of network offset.
     pub const NTS_SMOOTHING_ENABLED: bool = false;
-    /// EMA alpha in [0,1]; higher means more responsive.
+    /// EMA alpha in the inclusive range from 0 to 1. Higher values respond faster.
     pub const NTS_SMOOTHING_ALPHA: f64 = 0.2;
     /// Maximum allowed adjustment per minute (ms) when smoothing.
     pub const NTS_MAX_ADJUST_MS_PER_MIN: u64 = 50;

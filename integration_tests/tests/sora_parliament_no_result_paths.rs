@@ -700,17 +700,34 @@ pub(super) async fn exercise_public_finding_no_result_retries_and_restore(
         .last()
         .expect("four-validator network has a restore peer")
         .clone();
+    let snapshot_dir = restart_peer.kura_store_dir().join("snapshot");
+    let snapshot_deadline = Instant::now() + network.sync_timeout();
+    loop {
+        if integration_tests::sync::published_snapshot_height(&snapshot_dir)?
+            .is_some_and(|height| height >= second_retry_height)
+        {
+            break;
+        }
+        eyre::ensure!(
+            Instant::now() < snapshot_deadline,
+            "restore peer did not publish a complete snapshot at height {second_retry_height}",
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
     let config_layers = network.config_layers().collect::<Vec<_>>();
     assert!(
         restart_peer.shutdown_if_started().await,
         "deadline-retry restore peer must be running",
     );
+    let startup_timeout = network.peer_startup_timeout();
     tokio::time::timeout(
-        network.peer_startup_timeout(),
+        startup_timeout,
         restart_peer.start_checked(config_layers.iter(), None),
     )
     .await
-    .map_err(|_| eyre!("public-finding restore exceeded {OPERATION_TIMEOUT:?}"))??;
+    .map_err(|_| {
+        eyre!("public-finding restore at height {second_retry_height} exceeded {startup_timeout:?}")
+    })??;
     tokio::time::timeout(
         network.sync_timeout(),
         restart_peer.once_block(second_retry_height),

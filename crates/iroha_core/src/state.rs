@@ -32424,7 +32424,7 @@ impl State {
     /// Read one complete native execution for an off-chain reader, starting the
     /// authenticating walk at the nearest verified history checkpoint instead of
     /// signed genesis (see
-    /// [`read_executed_carrier_from_checkpoints`](crate::smartcontracts::isi::tx::read_executed_carrier_from_checkpoints)).
+    /// `read_executed_carrier_from_checkpoints`).
     /// Source work depends on node-local checkpoints: on-chain readers must use
     /// [`Self::read_finalized_execution_carrier`].
     /// # Errors
@@ -34563,16 +34563,17 @@ impl State {
         }
         Ok(())
     }
-    /// Install Nexus configuration sourced from this process's validated startup configuration.
+    /// Install SORA Nexus configuration from this process's validated startup configuration.
     ///
-    /// Unlike [`Self::set_nexus`], this is the single boundary allowed to establish the immutable
-    /// configured lane and dataspace catalog baselines. Snapshot/runtime topology is supplied
+    /// This is the single boundary allowed to establish the immutable
+    /// configured lane and data space catalog baselines. Snapshot/runtime topology is supplied
     /// through `lane_catalog` and `dataspace_catalog`; callers must retain the process-configured
     /// values in `configured_lane_catalog` and `configured_dataspace_catalog`.
     ///
     /// # Errors
     ///
-    /// Returns a `LaneLifecycleError` under the same conditions as [`Self::set_nexus`].
+    /// Returns [`LaneLifecycleError`] if a storage budget cannot be installed, the
+    /// catalog cannot be read, or the configured topology conflicts with committed state.
     pub fn set_nexus_from_config(
         &mut self,
         mut nexus: iroha_config::parameters::actual::Nexus,
@@ -39166,7 +39167,7 @@ pub fn sccp_policy_hash_v1(world: &(impl WorldReadOnly + ?Sized), height: u64) -
 }
 /// [`sccp_policy_hash_v1`] of a state without light-client profile activations: version 1 of
 /// every source chain. Genesis signing, the p2p handshake (Strict and emergency Fast, through
-/// [`compute_genesis_confidential_policy_hash`], so peers at different heights still connect
+/// `compute_genesis_confidential_policy_hash`, so peers at different heights still connect
 /// after an activation) and snapshot identities use it; it changes only if a release edits a
 /// version-1 profile, which the append-only rule forbids.
 #[must_use]
@@ -41062,7 +41063,7 @@ impl<'state> StateBlock<'state> {
     /// Commit changes aggregated during application of block.
     ///
     /// # Errors
-    /// Returns [`TransactionsBlockError`] when finalized FASTPQ source ownership is
+    /// Returns `TransactionsBlockError` when finalized FASTPQ source ownership is
     /// invalid or flushing the transaction batch fails.
     pub fn commit(self) -> Result<(), TransactionsBlockError> {
         self.require_storage_admission()

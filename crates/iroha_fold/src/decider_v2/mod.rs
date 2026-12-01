@@ -38,7 +38,7 @@
 //! shift reduction and one opening. The batch's claims list every member's
 //! committed polynomials in member order, except that a key polynomial whose
 //! commitment an earlier member already opens shares that claim
-//! ([`batch_claims`]).
+//! (`batch_claims`).
 //!
 //! Two transcripts (the DESIGN.md section 9.0 split): the *field transcript*
 //! runs natively over the decider's scalar field ([`FieldTranscript`]) and
@@ -95,7 +95,7 @@ pub struct DeciderV2Proof<C: PastaCurve> {
     pub at_rho: Vec<C::ScalarExt>,
     /// The shift-reduction round polynomials at `0, 2`.
     pub shift: Vec<[C::ScalarExt; 2]>,
-    /// The committed polynomials at `sigma`, in claim order ([`batch_claims`]).
+    /// The committed polynomials at `sigma`, in claim order (`batch_claims`).
     pub at_sigma: Vec<C::ScalarExt>,
 }
 

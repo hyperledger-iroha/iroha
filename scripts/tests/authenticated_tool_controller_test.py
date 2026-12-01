@@ -26,10 +26,10 @@ SOURCE = (
 CONTRACT = "iroha.authenticated-tool-os-isolation.v1"
 
 
-def controller_rustc_command(output: Path, host_platform: str) -> list[str]:
-    """Build the direct qualification binary with platform-scoped lints."""
+def controller_rustc_command(output: Path) -> list[str]:
+    """Build the independently compilable controller with strict warnings on every host."""
 
-    command = [
+    return [
         "rustc",
         "--edition",
         "2024",
@@ -37,12 +37,10 @@ def controller_rustc_command(output: Path, host_platform: str) -> list[str]:
         "warnings",
         "-D",
         "unsafe-code",
+        str(SOURCE),
+        "-o",
+        str(output),
     ]
-    if host_platform != "darwin":
-        # Non-macOS builds retain only the fail-closed unavailable entrypoint.
-        command.extend(["-A", "dead-code"])
-    command.extend([str(SOURCE), "-o", str(output)])
-    return command
 
 
 @pytest.fixture(scope="module")
@@ -51,7 +49,7 @@ def controller(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
     output = tmp_path_factory.mktemp("authenticated-tool-controller") / "controller"
     subprocess.run(
-        controller_rustc_command(output, sys.platform),
+        controller_rustc_command(output),
         cwd=ROOT,
         check=True,
         stdin=subprocess.DEVNULL,
@@ -61,16 +59,10 @@ def controller(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return output.resolve(strict=True)
 
 
-@pytest.mark.parametrize(
-    ("host_platform", "allows_dead_code"),
-    [("darwin", False), ("linux", True), ("win32", True)],
-)
-def test_controller_compile_lints_are_platform_scoped(
-    tmp_path: Path, host_platform: str, allows_dead_code: bool
-) -> None:
-    command = controller_rustc_command(tmp_path / "controller", host_platform)
+def test_controller_compile_lints_are_strict(tmp_path: Path) -> None:
+    command = controller_rustc_command(tmp_path / "controller")
 
-    assert ("dead-code" in command) is allows_dead_code
+    assert "-A" not in command
     assert command.count("warnings") == 1
     assert command.count("unsafe-code") == 1
 

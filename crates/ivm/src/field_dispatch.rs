@@ -1,7 +1,7 @@
 //! Runtime selection of BN254 field arithmetic backends.
 //!
 //! `FieldArithmetic` is implemented for scalar and SIMD variants.
-//! [`field_impl`] chooses between them based on [`vector::simd_choice`],
+//! [`field_impl`] chooses between them based on [`crate::simd_choice`],
 //! enabling SSE2/AVX2/AVX-512 or NEON acceleration transparently.
 use crate::vector::{SimdChoice, simd_choice};
 use std::any::Any;
@@ -51,7 +51,7 @@ pub fn field_impl_test_lock() -> MutexGuard<'static, ()> {
 static TEST_CHOICE: AtomicU8 = AtomicU8::new(0);
 /// Return the field arithmetic backend selected for this platform.
 ///
-/// Hardware detection is cached by [`vector::simd_choice`], while each lookup
+/// Hardware detection is cached by [`crate::simd_choice`], while each lookup
 /// applies the current file policy and supported caller override. A configuration
 /// reload cannot leave field arithmetic on a previously selected SIMD backend.
 pub fn field_impl() -> &'static dyn FieldArithmetic {

@@ -19,8 +19,8 @@
 //! schedule and term tests. TODO(T18): a native-versus-loader parity test
 //! over the same proofs and tamper corpora lands with that loader.
 //!
-//! [`ConstraintFilter`] is a crate-internal hook: production folds keep every
-//! term ([`AllTerms`], inlined to nothing); the malicious-prover tests omit
+//! `ConstraintFilter` is a crate-internal hook: production folds keep every
+//! term (`AllTerms`, inlined to nothing); the malicious-prover tests omit
 //! the terms a forged witness violates, on the prover side to build a
 //! quotient that is a polynomial, and on the verifier side to show that the
 //! verifier rejects exactly because of those terms.

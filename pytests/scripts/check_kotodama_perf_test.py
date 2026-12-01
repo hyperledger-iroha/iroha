@@ -1030,12 +1030,15 @@ class KotodamaPerfGateTests(unittest.TestCase):
             PERF.validate_candidate_provenance(candidate, revision)
 
     def test_baseline_version_derive_semicolon_warning_is_scoped(self) -> None:
-        self.check_baseline_proc_macro_warning("iroha_version_derive")
+        self.check_baseline_semicolon_warning("iroha_version_derive", "proc-macro")
 
     def test_baseline_telemetry_derive_semicolon_warning_is_scoped(self) -> None:
-        self.check_baseline_proc_macro_warning("iroha_telemetry_derive")
+        self.check_baseline_semicolon_warning("iroha_telemetry_derive", "proc-macro")
 
-    def check_baseline_proc_macro_warning(self, crate_name: str) -> None:
+    def test_baseline_core_semicolon_warning_is_scoped(self) -> None:
+        self.check_baseline_semicolon_warning("iroha_core", "lib")
+
+    def check_baseline_semicolon_warning(self, crate_name: str, crate_type: str) -> None:
         wrapper = ROOT / "scripts/kotodama_baseline_rustc.py"
         compiler_args = runpy.run_path(str(wrapper))["compiler_args"]
         package = self.root / "crates" / crate_name
@@ -1045,13 +1048,13 @@ class KotodamaPerfGateTests(unittest.TestCase):
             'fn _probe(x: bool) -> u32 { match x { true => 1, false => dep::bail!(), } }'
         )
         manifest = package / "Cargo.toml"
-        manifest.write_text('[lib]\nproc-macro = true\n')
+        manifest.write_text(f'[lib]\ncrate-type = ["{crate_type}"]\n')
         git = ["git", "-C", str(self.root)]
         subprocess.run([*git, "init", "-q"], check=True)
         subprocess.run([*git, "add", "crates"], check=True)
         subprocess.run(
             [*git, "-c", "user.name=Kotodama test", "-c", "user.email=kotodama@example.invalid",
-             "commit", "-qm", "proc-macro fixture"], check=True,
+             "commit", "-qm", "frozen crate fixture"], check=True,
         )
         revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
         rustc = subprocess.check_output(
@@ -1062,7 +1065,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         dep_lib = self.root / "libdep.rlib"
         subprocess.run([rustc, "--crate-type", "rlib", str(dep), "-o", str(dep_lib)], check=True)
         args = [
-            "--crate-name", crate_name, "--crate-type", "proc-macro",
+            "--crate-name", crate_name, "--crate-type", crate_type,
             "--extern", f"dep={dep_lib}", "-Dfuture-incompatible", "--emit", "metadata",
             "--out-dir", str(self.root), str(source),
         ]
@@ -1082,7 +1085,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
             self.assertIn("warning: trailing semicolon", result.stderr)
             for original, replacement in (
                 (crate_name, "another_crate"),
-                ("proc-macro", "rlib"),
+                (crate_type, "rlib"),
                 (str(source), str(self.root / "candidate/src/lib.rs")),
             ):
                 changed = [replacement if arg == original else arg for arg in args]

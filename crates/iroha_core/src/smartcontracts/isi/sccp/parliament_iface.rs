@@ -3,8 +3,8 @@
 //!
 //! SCCP reads nothing else of the Parliament's ballot: it parses no certificate internals and
 //! never calls the ballot code directly. The positioned pass is Parliament's: SCCP lists its
-//! rank-three and pause items into the cursor that owner begins ([`ForeignPassOwnerV1`]),
-//! and reads Parliament's terms of the due predicate through [`governance_due`]. The binding
+//! rank-three and pause items into the cursor that owner begins (`ForeignPassOwnerV1`),
+//! and reads Parliament's terms of the due predicate through `governance_due`. The binding
 //! ballot stays unavailable until the Parliament workstream qualifies and activates it, so
 //! the launch gate stays closed. Unavailable latency is never read as zero.
 

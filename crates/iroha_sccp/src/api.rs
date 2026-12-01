@@ -3,9 +3,10 @@
 //! These records use Norito binary encoding and Norito JSON. Fixed-size byte arrays are hex
 //! strings; the variable-length transfer payload is padded standard base64.
 //!
-//! [`SccpCertificateV1`] carries the Sumeragi CommitQC, its compressed aggregate signature,
-//! the 221-byte finality header and the signing committee. Both proof bundles carry their
-//! block reference and certificate; [`SccpRotationV1`] carries the successor committee.
+//! [`SccpCertificateV1`](crate::api::SccpCertificateV1) carries the Sumeragi CommitQC, its compressed
+//! aggregate signature, the 221-byte finality header and the signing committee. Both proof
+//! bundles carry their block reference and certificate. [`SccpRotationV1`](crate::api::SccpRotationV1)
+//! carries the successor committee.
 //!
 //! Decoding, conversions and `check_shape` do not authenticate these records. Torii must
 //! run [`crate::v1::finality::verify_certificate`] using its authenticated committee and
@@ -14,9 +15,9 @@
 //! state before submitting (§5.1.3–§5.1.6). A committee supplied by a peer is not a trust
 //! anchor. No API record or conversion substitutes for the current certified result `X`.
 //!
-//! [`SccpCapabilitiesV1`] and [`views`] describe committed identity, parameters, profiles,
-//! message status, pages, light-client state, governance and history paths. Stored registry
-//! and light-client records use their data-model types directly.
+//! [`SccpCapabilitiesV1`](crate::api::SccpCapabilitiesV1) and [`views`](crate::api::views) describe committed
+//! identity, parameters, profiles, message status, pages, light-client state, governance and
+//! history paths. Stored registry and light-client records use their data-model types directly.
 //!
 //! Governance diagnostics preserve unavailable Parliament eligibility and due-work sources.
 

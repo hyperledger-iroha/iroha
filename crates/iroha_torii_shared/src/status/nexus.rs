@@ -340,7 +340,7 @@ pub struct NexusLaneTeuStatus {
     pub median_layer_width: u64,
     /// Scheduler utilization percentage (0..100) for this lane.
     pub scheduler_utilization_pct: u64,
-    /// Histogram buckets for scheduler layer widths (le = [1,2,4,8,16,32,64,128]).
+    /// Histogram buckets for scheduler layer widths (`le = [1, 2, 4, 8, 16, 32, 64, 128]`).
     pub layer_width_buckets: SchedulerLayerWidthBuckets,
     /// Detached overlay executions prepared in the latest block.
     pub detached_prepared: u64,

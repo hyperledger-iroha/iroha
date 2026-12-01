@@ -15,7 +15,7 @@
 //! - Exact reconstruction of the deterministic generic Binding AIR trace commitment
 //!
 //! Size and structural limits are enforced to reject oversized or malformed payloads
-//! deterministically (see [`StarkVerifierLimits`]).
+//! deterministically (see [`crate::stark::StarkVerifierLimits`]).
 #![allow(clippy::needless_pass_by_value)]
 use fastpq_isi::{GoldilocksDigestDomainV1, hash_bytes_384_v1};
 use iroha_data_model::privacy::{

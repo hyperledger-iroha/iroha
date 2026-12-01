@@ -402,7 +402,7 @@ fn activate_profile_in(
 }
 
 /// Apply an enacted `ActivateLightClientProfile` against this release's compiled profiles; see
-/// [`activate_profile_in`].
+/// `activate_profile_in`.
 ///
 /// # Errors
 ///

@@ -557,7 +557,7 @@ pub(crate) fn fold_claims_cells<C: PastaCurve>(
 /// The Q step without business ([`QKind::Frame`]): it folds the preceding A
 /// instance (A4, the previous operation's last A or the segment's Rebase, as
 /// its witness chooses) and folds the claim that instance exports into Q's
-/// claim accumulator ([`export_claim_cells`]): the predecessor's `acc_V` after
+/// claim accumulator (`export_claim_cells`): the predecessor's `acc_V` after
 /// a Rebase, the trivial claim otherwise. A segment's first instance folds no
 /// A instance; its placeholder carries [`trivial_export`].
 #[derive(Clone, Debug)]

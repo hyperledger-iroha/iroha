@@ -972,8 +972,8 @@ pub mod settlement {
 /// NEVO DPN application-role and scoped enrollment permissions.
 ///
 /// The application-role markers carry exactly the JSON `null` payload emitted by a unit struct.
-/// Their lifecycle requires a direct [`DpnAdmin`] after genesis, except the narrowly scoped
-/// enrollment capability below can grant only [`DpnUser`]. The capability carries an exact domain.
+/// Their lifecycle requires a direct [`dpn::DpnAdmin`] after genesis, except the narrowly scoped
+/// enrollment capability below can grant only [`dpn::DpnUser`]. The capability carries an exact domain.
 /// Its issuance requires a direct administrator who owns that live domain. A direct administrator
 /// or the current live domain owner can revoke it, including after ownership transfer.
 pub mod dpn {

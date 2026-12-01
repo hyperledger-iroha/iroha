@@ -88,8 +88,8 @@ const _: () = {
 #[derive(Clone)]
 /// Secret opening material for a Jindo polynomial commitment.
 ///
-/// The opening is returned by [`commit_polynomial_v1`] and must match the
-/// corresponding witness and commitment passed to [`prove_batched_evaluation_v1`].
+/// The commitment procedure produces this opening. Batched evaluation requires
+/// the matching witness polynomial and commitment for each opening.
 pub struct JindoOpeningV1 {
     polynomial: Zeroizing<Vec<JindoFieldElementV1>>,
     blinder: Zeroizing<Vec<JindoFieldElementV1>>,

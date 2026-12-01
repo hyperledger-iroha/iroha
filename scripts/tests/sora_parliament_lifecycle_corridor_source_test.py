@@ -779,6 +779,7 @@ def validate_public_finding_no_result_retries_and_restore(source: str) -> None:
     for marker in (
         "exercise_public_finding_no_result_retries_and_restore(",
         "let builder = enactment::builder(",
+        '.write(["snapshot", "mode"], "read_write")',
         "CORRIDOR_NPOS_EPOCH_LENGTH_BLOCKS,",
         "enactment::fund_citizen_fees(&network, &client, &citizens).await?;",
         "failure_paths::install_threshold_sessions(&network, &client).await?;",
@@ -813,6 +814,8 @@ def validate_public_finding_no_result_retries_and_restore(source: str) -> None:
         "peer_rejected.state_payload_hex",
         "peer_retry.state_payload_hex",
         "peer_second_retry.state_payload_hex",
+        "integration_tests::sync::published_snapshot_height(&snapshot_dir)?",
+        ".is_some_and(|height| height >= second_retry_height)",
         "restart_peer.start_checked(config_layers.iter(), None)",
         "restored_retry.state_payload_hex",
         "restored_second_retry.state_payload_hex",
@@ -1841,6 +1844,9 @@ class SoraParliamentLifecycleCorridorSourceTests(unittest.TestCase):
             "ParliamentNoResultKindV1::PublicFindingDeadlineExpired",
             "attempt_sequence: 2",
             "peer_retry.state_payload_hex",
+            '.write(["snapshot", "mode"], "read_write")',
+            "integration_tests::sync::published_snapshot_height(&snapshot_dir)?",
+            ".is_some_and(|height| height >= second_retry_height)",
             "restored_second_retry.state_payload_hex",
             NO_RESULT_RESTART_CONTRACT_ABSENCE,
         ):

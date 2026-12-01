@@ -5,7 +5,7 @@ use norito::{
     derive::{NoritoDeserialize, NoritoSerialize},
 };
 
-/// Governance-related telemetry snapshot embedded into [`Status`].
+/// Governance-related telemetry snapshot embedded in [`Status`](crate::status::Status).
 #[derive(
     Clone,
     Debug,

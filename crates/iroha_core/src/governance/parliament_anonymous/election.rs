@@ -1098,7 +1098,7 @@ impl AnonymousParliamentAttemptStateV1 {
     ///
     /// # Errors
     /// As [`Self::invitation`], and [`Error::CredentialRequired`] for the acceptance of a
-    /// binding seat, which only [`Self::accept_binding_seat`] records.
+    /// binding seat, which only `Self::accept_binding_seat` records.
     pub fn record_invitation_response(
         &mut self,
         governance_attempt_id: GovernanceAttemptId,

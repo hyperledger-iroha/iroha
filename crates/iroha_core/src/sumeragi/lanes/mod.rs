@@ -11,11 +11,8 @@ pub(crate) mod custody;
 
 /// Authentication of original lane certificates and reproduced admission evidence.
 pub mod evidence;
-/// The executor of a lane instance.
 pub mod executor;
-/// The global chain as lane instances use it: applied tip, anchors, checks and the queue.
 pub mod global;
-/// The global chain's merge of certified lane blocks.
 pub mod merge;
 mod proposal_reads;
 pub use proposal_reads::ProposalReadScope;
@@ -28,7 +25,6 @@ pub mod registry;
 pub mod routing;
 /// The node's lane instances.
 pub mod runner;
-/// The lane step of a global block: frontiers, samples, lifecycle and autoscale.
 pub mod step;
 /// The durable block store of a lane instance.
 pub mod store;

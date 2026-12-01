@@ -3,7 +3,7 @@
 //! Every honest peer derives identical bytes from committed state; wallets and destinations
 //! never trust them and verify everything themselves. Torii, the CLI and tests share these
 //! functions. The record views (message status union, pages, light-client detail, governance
-//! detail, history paths) live in [`views`]; history paths go through the validated `O(log n)`
+//! detail, history paths) live in `views`; history paths go through the validated `O(log n)`
 //! node cache of `history`.
 //!
 //! Native proof queries acquire compact original Global receipts through the caller's

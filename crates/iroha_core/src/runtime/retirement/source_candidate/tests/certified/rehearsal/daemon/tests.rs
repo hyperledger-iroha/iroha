@@ -116,35 +116,31 @@ fn checkpoint_copy_refuses_truncation_growth_and_replaced_original() {
             .kind(),
         std::io::ErrorKind::InvalidData
     );
-    let directory = tempfile::tempdir().unwrap();
-    let owner = PrivateDirectory::open_or_create(directory.path()).unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let owner = PrivateDirectory::open_or_create(temporary.path().join("checkpoint")).unwrap();
     owner
         .write_atomic("source", b"original", PublishMode::CreateNew)
         .unwrap();
     assert!(
         copy_original(
-            &directory.path().join("source"),
-            &directory.path().join("too-large"),
+            &owner.path().join("source"),
+            &owner.path().join("too-large"),
             7
         )
         .is_err()
     );
-    assert!(!directory.path().join("too-large").exists());
-    let (original, copy) = copy_original(
-        &directory.path().join("source"),
-        &directory.path().join("copy"),
-        8,
-    )
-    .unwrap();
+    assert!(!owner.path().join("too-large").exists());
+    let (original, copy) =
+        copy_original(&owner.path().join("source"), &owner.path().join("copy"), 8).unwrap();
     original.recheck().unwrap();
     copy.recheck().unwrap();
     assert_eq!(
-        std::fs::read(directory.path().join("copy")).unwrap(),
+        std::fs::read(owner.path().join("copy")).unwrap(),
         b"original"
     );
     std::fs::rename(
-        directory.path().join("source"),
-        directory.path().join("retired-name"),
+        owner.path().join("source"),
+        owner.path().join("retired-name"),
     )
     .unwrap();
     owner
@@ -167,8 +163,8 @@ fn signed_parent_and_child_configurations_round_trip_without_runtime_overrides()
             (&parent, parent_configuration()),
             (&child, child_configuration(parent.network_id(), home)),
         ] {
-            let directory = tempfile::tempdir().unwrap();
-            let owner = PrivateDirectory::open_or_create(directory.path()).unwrap();
+            let temporary = tempfile::tempdir().unwrap();
+            let owner = PrivateDirectory::open_or_create(temporary.path().join("node")).unwrap();
             owner
                 .write_atomic(
                     "genesis.nrt",

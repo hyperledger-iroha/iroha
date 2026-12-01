@@ -20,7 +20,6 @@ pub mod alias;
 pub mod alias_setup;
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod beacon;
-/// Block types and helpers.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod block;
 /// Lane compliance policy evaluation.
@@ -35,7 +34,6 @@ pub mod da;
 /// Signed committee and monetary staking authority for opaque deferred execution.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub(crate) mod deferred_authority;
-/// Guard-owned execution witness recorder, its sparse Merkle tree and state-root projections.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod exec_witness;
 /// Local execution attempts and non-consensus retry outcomes.
@@ -69,13 +67,10 @@ pub mod interlane;
 /// ISO bridge helpers (reference data ingestion, etc.).
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod iso_bridge;
-/// Jurisdiction attestation/SDN enforcement helpers.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod jurisdiction;
-/// Kiso: storage primitives and data layout.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod kiso;
-/// Persistent block storage (Kura) backend.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod kura;
 /// Rebuildable, non-consensus Musubi description and keyword search projection.
@@ -122,7 +117,6 @@ pub(crate) mod publication_lock;
 /// Reader/writer publication locks with original release-driven retry custody.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod publication_rwlock;
-/// Query API types and execution.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod query;
 /// Transaction queue and mempool logic.
@@ -142,7 +136,6 @@ pub mod retail_fee;
 /// Retained P2P ownership through final gossip processing.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod retained_gossip;
-/// Live runtime upgrades: the definitions this release executes and each root's selection.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod runtime;
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
@@ -150,10 +143,8 @@ mod secure_file_metadata;
 /// Unified XOR settlement engine.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod settlement;
-/// Smart contracts and host ABI.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod smartcontracts;
-/// World state snapshots.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod snapshot;
 /// Ledger-backed SNS ownership helpers.
@@ -162,7 +153,6 @@ pub mod sns;
 /// Shared Soracloud runtime snapshot types and traits.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod soracloud_runtime;
-/// In-memory state and view types.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod state;
 /// Process-local, non-consensus operator diagnostics (Nexus economics, settlement, lanes, queue).
@@ -179,7 +169,6 @@ pub mod telemetry;
 /// Network Time Service (scaffolding)
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod time;
-/// Adaptive threshold-BLS timelock-release session and share verification.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod tle_release;
 /// Shared Torii helpers (query surfaces, filters).
@@ -201,12 +190,8 @@ pub mod validation_fee_rewards;
 pub mod validator_committee_evidence;
 /// Crate-local path to `iroha_core_zk`; external crates import `iroha_core_zk` directly.
 pub(crate) use iroha_core_zk as zk;
-/// Adapters that build zk verification guardrails from a State's frozen ZK settings: the
-/// committed validity policy for limits and switches, the node's own values for local resources.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod zk_guardrails;
-/// Committed ZK validity policy: the chain parameter that decides proof limits, windows,
-/// verifier switches, relation-selecting keys and verification gas.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod zk_validity_policy;
 pub use block::InvalidGenesisError;

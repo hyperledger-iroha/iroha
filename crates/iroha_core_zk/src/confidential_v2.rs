@@ -1,7 +1,7 @@
 //! Shared confidential note, tree, and verifier-key primitives.
 //!
 //! Wallet applications construct proofs through
-//! [`super::confidential::ConfidentialProver`], which owns secret inputs and
+//! [`crate::confidential::ConfidentialProver`], which owns secret inputs and
 //! selects the canonical relation and key. Circuit-specific proof builders are
 //! restricted to this ZK module so callers cannot bypass that workflow.
 

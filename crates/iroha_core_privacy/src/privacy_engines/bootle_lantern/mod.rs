@@ -206,9 +206,9 @@ pub fn verify_bound_presentation_v1(
 }
 /// Strictly decode and verify one canonical typed Bootle/Lantern presentation.
 ///
-/// This is the sole encoded production verifier. It composes the fixed-width, exact canonical
-/// decoder with [`verify_bound_presentation_v1`], so callers cannot accidentally stop after
-/// structural wire validation or reconstruct a weaker transcript.
+/// This is the sole encoded production verifier. After exact canonical decoding, it builds the
+/// relation and transcript from the governed statement, policy and genesis hash, then verifies
+/// the presentation against both.
 ///
 /// # Errors
 ///

@@ -507,7 +507,7 @@ impl<C: PastaCurve> TranscriptReader<'_, C, DescriptorHash<C>> {
     }
 }
 
-/// The transcript a descriptor selects ([`TranscriptV1`]), as one hash type.
+/// The transcript a descriptor selects ([`crate::cs::TranscriptV2`]), as one hash type.
 #[derive(Clone, Debug)]
 pub enum DescriptorHash<C: PastaCurve>
 where

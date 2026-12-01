@@ -1,6 +1,9 @@
 //! Tests that a restarted peer restores its state.
 use eyre::{Result, WrapErr, eyre};
-use integration_tests::{sandbox, sync::run_on_dedicated_thread};
+use integration_tests::{
+    sandbox,
+    sync::{published_snapshot_height, run_on_dedicated_thread},
+};
 use iroha::data_model::{
     prelude::*,
     query::error::{FindError, QueryExecutionFail},
@@ -32,39 +35,6 @@ async fn find_asset(client: &Client, id: &AssetId) -> Result<Option<Asset>> {
         )))) if missing.as_ref() == id => Ok(None),
         Err(error) => Err(error.into()),
     }
-}
-fn published_snapshot_height(snapshot_dir: &Path) -> Result<Option<u64>> {
-    let pointer = match std::fs::read_to_string(snapshot_dir.join("current")) {
-        Ok(pointer) => pointer,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let generation = pointer.strip_suffix('\n').unwrap_or(&pointer);
-    eyre::ensure!(
-        generation.len() == 64
-            && generation
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-        "snapshot current pointer is not a canonical generation digest"
-    );
-    let directory = snapshot_dir.join("generations").join(generation);
-    for artifact in [
-        "snapshot.data",
-        "snapshot.sha256",
-        "snapshot.sig",
-        "snapshot.merkle.json",
-    ] {
-        if !directory.join(artifact).is_file() {
-            return Ok(None);
-        }
-    }
-    let bytes = std::fs::read(directory.join("snapshot.data"))?;
-    let value: norito::json::Value = norito::json::from_slice(&bytes)?;
-    let hashes = value
-        .get("block_hashes")
-        .and_then(norito::json::Value::as_array)
-        .ok_or_else(|| eyre!("published snapshot omits block hashes"))?;
-    Ok(Some(u64::try_from(hashes.len())?))
 }
 #[test]
 fn published_snapshot_height_requires_complete_canonical_generation() -> Result<()> {

@@ -522,7 +522,7 @@ pub struct RefreshStagePlan {
     policy: OwnPolicy,
 }
 impl RefreshStagePlan {
-    /// Hard Q1 [receipt,update,certificate] and Q2 [current credential,certificate].
+    /// Hard Q1 `[receipt, update, certificate]` and Q2 `[current credential, certificate]`.
     /// # Errors
     /// Invalid fixed scheme-root key.
     pub fn signature_schemas(policy: OwnPolicy) -> Result<[QSignaturePlan; 2], Error> {

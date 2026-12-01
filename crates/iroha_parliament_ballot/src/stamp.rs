@@ -19,6 +19,7 @@
 //! deterministic, for fixtures and tests. Any nonce that reaches the difficulty is valid, so
 //! the parallel search may return any of them.
 //!
+//! [`stamp_work_digest_v1`]: iroha_data_model::governance::anonymous_ballot::digests::stamp_work_digest_v1
 //! [`verify_stamp_v1`]: iroha_data_model::governance::anonymous_ballot::digests::verify_stamp_v1
 
 use std::{

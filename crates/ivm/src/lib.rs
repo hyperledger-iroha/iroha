@@ -10,11 +10,11 @@
 //! follow the layout of the specification:
 //!
 //! * [`instruction`] – opcode constants and bit-field helpers
-//! * [`decoder`] – fixed-width 32-bit instruction decoder
-//! * [`memory`] – region based memory with permission checks
+//! * `decoder` – [`decode`] reads fixed-width 32-bit instructions
+//! * `memory` – [`Memory`] provides region based memory with permission checks
 //! * [`gas`] – gas accounting utilities
 //! * [`host`] – syscall trait and default implementation
-//! * [`vector`] – SIMD helpers and crypto primitives
+//! * `vector` – SIMD helpers and crypto primitives such as [`sha256_compress`]
 //! * [`zk`] – zero‑knowledge mode support
 //!
 //! Run `cargo doc --open` to build the API reference locally. Documentation for
