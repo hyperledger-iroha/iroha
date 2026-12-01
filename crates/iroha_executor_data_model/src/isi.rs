@@ -878,9 +878,9 @@ pub mod multisig {
         pub fn account_id(&self) -> Result<AccountId, MultisigSpecAccountError> {
             let mut members = Vec::with_capacity(self.signatories.len());
             for (account, weight) in &self.signatories {
-                let signatory = account
-                    .try_signatory()
-                    .ok_or_else(|| MultisigSpecAccountError::Signatory(Box::new(account.clone())))?;
+                let signatory = account.try_signatory().ok_or_else(|| {
+                    MultisigSpecAccountError::Signatory(Box::new(account.clone()))
+                })?;
                 members.push(MultisigMember::new(signatory.clone(), u16::from(*weight))?);
             }
             Ok(AccountId::new_multisig(MultisigPolicy::new(
