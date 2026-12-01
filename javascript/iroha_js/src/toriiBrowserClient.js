@@ -2234,6 +2234,9 @@ export class ToriiBrowserClient {
       signal: signalFrom(opts),
       successStatuses: TRANSACTION_ADMISSION_SUCCESS_STATUSES,
       responseObserver: (response) => {
+        if (response.url && response.url !== this.#baseUrl + "/v1/pipeline/transactions") {
+          rejectType("transaction receipt URL differs from the configured pipeline endpoint");
+        }
         requireMatchingReceiptHashHeader(
           response,
           "x-iroha-entrypoint-hash",
