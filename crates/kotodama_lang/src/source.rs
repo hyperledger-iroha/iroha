@@ -166,6 +166,9 @@ pub struct LineColumn {
     /// One-based display column.
     pub column: usize,
 }
+// Bound the UTF-8 work per column lookup independently of the line length.
+const COLUMN_STRIDE: usize = 256;
+
 /// Immutable source file with a precomputed line index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceFile {
@@ -175,9 +178,9 @@ pub struct SourceFile {
     text: Arc<str>,
     original_len: usize,
     line_starts: Arc<[u32]>,
-    // Sparse byte-offset / Unicode-scalar-count pairs bound column lookup work
-    // even when an entire contract is written on one line.
-    character_checkpoints: Arc<[(u32, u32)]>,
+    // ASCII columns are byte distances. Otherwise entry i counts the scalars
+    // before the UTF-8 boundary at or just before byte i * COLUMN_STRIDE.
+    character_checkpoints: Option<Arc<[u32]>>,
 }
 impl SourceFile {
     /// Construct a source file without applying frontend budgets.
@@ -229,13 +232,19 @@ impl SourceFile {
                 line_starts.push(next);
             }
         }
-        let mut character_checkpoints = vec![(0_u32, 0_u32)];
-        for (characters, (offset, _)) in text.char_indices().enumerate() {
-            if offset - character_checkpoints.last().expect("initial checkpoint").0 as usize >= 256
-            {
-                character_checkpoints.push((offset as u32, characters as u32));
+        let character_checkpoints = (!text.is_ascii()).then(|| {
+            let mut counts = Vec::with_capacity(1 + text.len() / COLUMN_STRIDE);
+            counts.push(0);
+            let mut start = 0;
+            let mut scalars = 0;
+            for offset in (COLUMN_STRIDE..=text.len()).step_by(COLUMN_STRIDE) {
+                let end = text.floor_char_boundary(offset);
+                scalars += text[start..end].chars().count() as u32;
+                counts.push(scalars);
+                start = end;
             }
-        }
+            Arc::from(counts)
+        });
         Self {
             id,
             package_identity,
@@ -243,7 +252,7 @@ impl SourceFile {
             text,
             original_len,
             line_starts: line_starts.into(),
-            character_checkpoints: character_checkpoints.into(),
+            character_checkpoints,
         }
     }
     /// Return the stable source identifier.
@@ -292,19 +301,22 @@ impl SourceFile {
             .partition_point(|line_start| *line_start <= bounded)
             .saturating_sub(1);
         let line_start = self.line_starts[line_index] as usize;
-        let mut byte_offset = bounded as usize;
-        while byte_offset > line_start && !self.text.is_char_boundary(byte_offset) {
-            byte_offset -= 1;
-        }
-        let characters_before = |offset: usize| {
-            let index = self
-                .character_checkpoints
-                .partition_point(|(byte, _)| *byte as usize <= offset)
-                .saturating_sub(1);
-            let (byte, characters) = self.character_checkpoints[index];
-            characters as usize + self.text[byte as usize..offset].chars().count()
+        let offset = bounded as usize;
+        let column = if let Some(counts) = &self.character_checkpoints {
+            let end = self.text.floor_char_boundary(offset);
+            if end - line_start <= COLUMN_STRIDE {
+                self.text[line_start..end].chars().count() + 1
+            } else {
+                let characters_before = |offset: usize| {
+                    let index = offset / COLUMN_STRIDE;
+                    let start = self.text.floor_char_boundary(index * COLUMN_STRIDE);
+                    counts[index] as usize + self.text[start..offset].chars().count()
+                };
+                characters_before(end) - characters_before(line_start) + 1
+            }
+        } else {
+            offset - line_start + 1
         };
-        let column = characters_before(byte_offset) - characters_before(line_start) + 1;
         LineColumn {
             line: line_index.saturating_add(1),
             column,
@@ -437,7 +449,55 @@ mod tests {
                 prefix.rsplit('\n').next().unwrap().chars().count() + 1
             );
         }
-        assert!(source.character_checkpoints.len() < text.len() / 200);
+        assert_eq!(
+            source.character_checkpoints.as_deref().unwrap().len(),
+            1 + text.len() / super::COLUMN_STRIDE
+        );
+    }
+
+    #[test]
+    fn ascii_columns_need_only_the_line_index() {
+        let text = format!("{}\t\r\n\nlast\n", "x".repeat(768));
+        let source = SourceFile::new(SourceId(0), "ascii.ko", &text);
+        assert!(source.character_checkpoints.is_none());
+        for offset in (0..=text.len()).chain([u32::MAX as usize]) {
+            let prefix = &text[..offset.min(text.len())];
+            let position = source.line_column(offset as u32);
+            assert_eq!(
+                position.line,
+                prefix.bytes().filter(|&b| b == b'\n').count() + 1
+            );
+            assert_eq!(
+                position.column,
+                prefix.rsplit('\n').next().unwrap().len() + 1
+            );
+        }
+        let empty = SourceFile::new(SourceId(1), "empty.ko", "");
+        assert_eq!(
+            empty.line_column(u32::MAX),
+            super::LineColumn { line: 1, column: 1 }
+        );
+    }
+
+    #[test]
+    fn utf8_checkpoint_at_eof_and_inside_a_scalar() {
+        // The first stride lands inside the four-byte scalar. EOF is also a stride boundary.
+        let text = format!("{}😀\n{}é", "x".repeat(255), "y".repeat(506));
+        assert_eq!(text.len(), 768);
+        let source = SourceFile::new(SourceId(0), "edge.ko", &text);
+        for offset in (0..=text.len()).chain([u32::MAX as usize]) {
+            let end = text.floor_char_boundary(offset.min(text.len()));
+            let prefix = &text[..end];
+            let position = source.line_column(offset as u32);
+            assert_eq!(
+                position.line,
+                prefix.bytes().filter(|&b| b == b'\n').count() + 1
+            );
+            assert_eq!(
+                position.column,
+                prefix.rsplit('\n').next().unwrap().chars().count() + 1
+            );
+        }
     }
 
     #[test]
