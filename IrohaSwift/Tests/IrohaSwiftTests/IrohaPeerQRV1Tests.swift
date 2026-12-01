@@ -443,7 +443,13 @@ final class IrohaPeerQRV1Tests: XCTestCase {
     func testReedSolomonParityMatchesSharedCrossPlatformVector() {
         // Shard i byte b = (73 i + 31 b + 7) mod 256; Kotlin pins the same digests.
         func digest(_ count: Int) -> String {
-            let shards = (0..<count).map { i in Data((0..<256).map { b in UInt8((73 * i + 31 * b + 7) % 256) }) }
+            let shards = (0..<count).map { i -> Data in
+                let shardOffset = 73 * i + 7
+                let bytes = (0..<256).map { b -> UInt8 in
+                    UInt8((shardOffset + 31 * b) % 256)
+                }
+                return Data(bytes)
+            }
             var all = Data()
             for row in 0..<(count + 1) / 2 { all.append(IrohaPeerQRParityV1.parity(of: shards, row: row)) }
             return SHA256.hash(data: all).map { String(format: "%02x", $0) }.joined()
