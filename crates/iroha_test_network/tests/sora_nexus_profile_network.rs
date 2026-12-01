@@ -78,6 +78,9 @@ use std::{
 #[path = "support/profile_files.rs"]
 mod profile_files;
 use profile_files::{owner_only_dir, private_file, workspace};
+#[path = "support/public_profile_catalog.rs"]
+mod public_profile_catalog;
+use public_profile_catalog::{profile_lanes, taira_catalog_only};
 #[path = "support/profile_peers.rs"]
 mod profile_peers;
 use profile_peers::{Peers, configure_lifecycle};
@@ -102,9 +105,6 @@ const PHASE: Duration = Duration::from_secs(300);
 const STATUS_RETRY: Duration = Duration::from_secs(30);
 /// Effective heights each authorizing validator pre-signs.
 const INSTALL_RANGE: u16 = 16;
-/// Kagami's Digital Shekel asset and domain, which live in the Taira-only `is` dataspace.
-const TAIRA_ONLY_MARKERS: [&str; 2] = ["7ZepsJTHCVLKsrFFNZGSRGZgvBhv", "\"boi.is\""];
-
 fn required_binary(variable: &str, kind: BinaryKind) -> Result<ResolvedProgram> {
     let qualified = resolve_release_prebuilt_binary(kind)?;
     let path = std::env::var_os(variable)
@@ -254,44 +254,6 @@ fn read_profile_node(node_file: &Path) -> Result<actual::Root> {
     user.parse().map_err(|report| eyre!("{report:?}"))
 }
 
-/// Lane indices the profile's baseline catalog defines.
-fn profile_lanes(profile: &Profile) -> Result<BTreeSet<i64>> {
-    profile
-        .static_config()
-        .get("nexus")
-        .and_then(|nexus| nexus.get("lane_catalog"))
-        .and_then(toml::Value::as_array)
-        .ok_or_else(|| eyre!("profile has no lane catalog"))?
-        .iter()
-        .map(|lane| {
-            lane.get("index")
-                .and_then(toml::Value::as_integer)
-                .ok_or_else(|| eyre!("lane without index"))
-        })
-        .collect()
-}
-
-/// Whether a Kagami Taira genesis instruction belongs to the Taira catalog the profile omits.
-fn taira_catalog_only(instruction: &Value, lanes: &BTreeSet<i64>) -> Result<bool> {
-    let text = json::to_string(instruction)?;
-    if TAIRA_ONLY_MARKERS
-        .iter()
-        .any(|marker| text.contains(marker))
-    {
-        return Ok(true);
-    }
-    for kind in ["RegisterPublicLaneValidator", "ActivatePublicLaneValidator"] {
-        if let Some(lane) = instruction
-            .get(kind)
-            .and_then(|body| body.get("lane_id"))
-            .and_then(Value::as_i64)
-        {
-            return Ok(!lanes.contains(&lane));
-        }
-    }
-    Ok(false)
-}
-
 /// A short-epoch beacon network cannot initialize the Taira collateral protocol.
 fn profile_allows_instruction(profile: &Profile, instruction: &InstructionBox) -> bool {
     use iroha_data_model::{isi::sccp::InitializeSccpV1, sccp::params::SCCP_MIN_EPOCH_MS_V1};
@@ -330,8 +292,7 @@ fn profile_manifest(
                 "genesis instruction count changed during serialization"
             );
             for (instruction, typed) in instructions.drain(..).zip(original.instructions()) {
-                if profile_allows_instruction(profile, typed)
-                    && !taira_catalog_only(&instruction, &lanes)?
+                if profile_allows_instruction(profile, typed) && !taira_catalog_only(typed, &lanes)
                 {
                     kept.push(instruction);
                 }
@@ -1038,6 +999,8 @@ fn short_epoch_qual_genesis_excludes_only_sccp_initialization_from_the_beacon_fi
         parameters: SccpParametersV1::taira_default(),
         reset_nonce: [1; 32],
     };
+    let production = Profile::compiled(ProfileId::SoraNexusV1).unwrap();
+    assert!(profile_allows_instruction(&production, &initialize.into()));
     assert!(!profile_allows_instruction(&profile, &initialize.into()));
     assert!(profile_allows_instruction(
         &profile,
@@ -1048,24 +1011,19 @@ fn short_epoch_qual_genesis_excludes_only_sccp_initialization_from_the_beacon_fi
 #[test]
 fn taira_catalog_content_is_recognized() {
     let lanes = BTreeSet::from([0, 1, 2, 3]);
-    let register = |lane: i64| {
-        json::from_str::<Value>(&format!(
-            r#"{{"RegisterPublicLaneValidator":{{"lane_id":{lane},"initial_stake":"1"}}}}"#
-        ))
-        .unwrap()
+    use iroha_data_model::{domain::Domain, isi::Register};
+    use iroha_model_base::domain::DomainId;
+    let domain = |id: &str| {
+        Register::domain(Domain::new(DomainId::parse_fully_qualified(id).unwrap())).into()
     };
-    assert!(!taira_catalog_only(&register(3), &lanes).unwrap());
-    assert!(taira_catalog_only(&register(4), &lanes).unwrap());
-    let domain = json::from_str::<Value>(r#"{"Register":{"Domain":{"id":"boi.is"}}}"#).unwrap();
-    assert!(taira_catalog_only(&domain, &lanes).unwrap());
+    assert!(taira_catalog_only(&domain("boi.is"), &lanes));
     let mut nested = json::from_str::<Value>(r#"{"a":["x-old-y",{"b":"old"}],"c":1}"#).unwrap();
     assert_eq!(replace_text(&mut nested, "old", "new"), 2);
     assert_eq!(
         nested,
         json::from_str::<Value>(r#"{"a":["x-new-y",{"b":"new"}],"c":1}"#).unwrap()
     );
-    let other = json::from_str::<Value>(r#"{"Register":{"Domain":{"id":"x.universal"}}}"#).unwrap();
-    assert!(!taira_catalog_only(&other, &lanes).unwrap());
+    assert!(!taira_catalog_only(&domain("x.universal"), &lanes));
     let profile = Profile::compiled(PROFILE).unwrap();
     assert_eq!(profile_lanes(&profile).unwrap(), lanes);
     assert_eq!(hex_lower(&[0x0a, 0xff]), "0aff");
