@@ -40,22 +40,29 @@ class NodeTestArchives(unittest.TestCase):
             self.write_program(binary, cases)
             self.results[binary] = {"binary": binary, "sha256": ci.digest(path), "cases": cases}
 
-    def write_program(self, binary, cases, *, status=0, summary=True, extra=""):
+    def write_program(self, binary, cases, *, status=0, summary=True, extra="", write_log=True, extra_summary=False, display=None):
         suite = self.suites[binary]
         path = Path(suite["path"])
         output = [f"test {name} ... {state}" for name, state in cases.items()]
+        records = [f"{state} {name}" for name, state in cases.items()]
         if extra:
-            output.append(extra)
+            records.append(extra)
         if summary:
             ignored = sum(state == "ignored" for state in cases.values())
             output.append(f"test result: ok. {len(cases)-ignored} passed; 0 failed; {ignored} ignored; "
                           "0 measured; 0 filtered out; finished in 0.01s")
+            if display is not None:
+                output[-1] = display(output[-1])
+            if extra_summary:
+                output.append(output[-1])
         path.write_text(
             "#!/usr/bin/env python3\nfrom pathlib import Path\nimport os, sys\n"
             f"assert Path.cwd() == Path({str(self.root)!r})\n"
             "if not Path(os.environ['CARGO_BIN_EXE_fixture']).is_file(): sys.exit(94)\n"
             "assert Path(os.environ['CARGO_BIN_EXE_fixture']).read_text() == 'original helper'\n"
             f"assert os.environ['CARGO_PKG_NAME'] == {suite['package']!r}\n"
+            "assert sys.argv[1] == '--logfile' and len(sys.argv) == 3\n"
+            f"if {write_log!r}: Path(sys.argv[2]).write_text({chr(10).join(records)!r})\n"
             f"print({chr(10).join(output)!r}); sys.exit({status})\n"
         )
         path.chmod(0o755)
@@ -85,7 +92,16 @@ class NodeTestArchives(unittest.TestCase):
             ({}, {"case": "ok"}),
             ({}, {**self.runnable, "unplanned": "ok"}),
             ({}, {**self.runnable, "later": "ok"}),
-            ({"extra": "test case ... ok"}, self.runnable),
+            ({"extra": "ok case"}, self.runnable),
+            ({"extra": "ok additional"}, self.runnable),
+            ({"extra": "ignored: wrong reason ghost"}, self.runnable),
+            ({"extra_summary": True}, self.runnable),
+            ({"display": lambda s: s + s[s.find(". "):]}, self.runnable),
+            ({"display": lambda s: s.replace("ok.", "FAILED.")}, self.runnable),
+            ({"display": lambda s: s.replace("ok.", "none.")}, self.runnable),
+            ({"display": lambda s: s.replace("0 failed", "1 failed")}, self.runnable),
+            ({"display": lambda s: s.replace("0 filtered out", "1 filtered out")}, self.runnable),
+            ({"write_log": False}, {}),
             ({"summary": False}, {}),
         ]:
             binary = "iroha_core" if cases else "cli::bin/tool"
@@ -93,6 +109,15 @@ class NodeTestArchives(unittest.TestCase):
                 self.write_program(binary, cases, **kwargs)
                 with self.assertRaises(ValueError), contextlib.redirect_stdout(io.StringIO()):
                     ci.run_harness(binary, self.suites[binary])
+
+    def test_native_summary_keeps_its_three_chunks_across_concurrent_stdout(self):
+        def interleaved(summary):
+            return ("product trace " + summary.replace("result: ok.", "result: TRACE\nokMORE TRACE.")
+                    .replace("filtered out;", "filtered outTRACE\n;"))
+
+        self.write_program("iroha_core", self.runnable, display=interleaved)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ci.run_harness("iroha_core", self.suites["iroha_core"])["cases"], self.runnable)
 
     def test_cargo_invocations_must_match_each_native_harness(self):
         launches = [{key: suite[key] for key in ("path", "cwd", "env")} for suite in self.suites.values()]
@@ -134,6 +159,19 @@ class NodeTestArchives(unittest.TestCase):
             ci.capture(record, [path])
 
     @unittest.skipUnless(shutil.which("rustc"), "the native libtest control needs rustc")
+    def test_empty_native_libtest_requires_its_real_empty_log_and_summary(self):
+        source = self.root / "empty.rs"
+        source.write_text("//! Native binary without test cases.\n")
+        binary = "cli::bin/tool"
+        suite = self.suites[binary]
+        subprocess.run(["rustc", "--test", source, "-o", suite["path"]], check=True)
+        suite["sha256"] = ci.digest(Path(suite["path"]))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(ci.run_harness(binary, suite)["cases"], {})
+        self.assertIn("0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;", output.getvalue())
+
+    @unittest.skipUnless(shutil.which("rustc"), "the native libtest control needs rustc")
     def test_real_libtest_launches_its_original_cargo_helper(self):
         # Compile the helper path into the harness, as Kagami and Torii do on Linux.
         helper = self.root / "cargo_helper"
@@ -146,7 +184,10 @@ class NodeTestArchives(unittest.TestCase):
             '  let helper = env!("CARGO_BIN_EXE_fixture");\n'
             '  assert_eq!(std::env::var("CARGO_BIN_EXE_fixture").unwrap(), helper);\n'
             '  assert_eq!(std::process::Command::new(helper).output().unwrap().stdout, b"real helper");\n'
-            '}\n#[test] #[ignore] fn later() { panic!("not runnable"); }\n'
+            '  use std::io::Write as _;\n'
+            '  let writer = std::thread::spawn(|| std::io::stdout().write_all(b"native trace on stdout ").unwrap());\n'
+            '  writer.join().unwrap();\n'
+            '}\n#[test] #[ignore = "expensive on this machine"] fn later() { panic!("not runnable"); }\n'
             '#[test] #[should_panic(expected = "intentional")] fn expected_panic() { panic!("intentional"); }\n'
         )
         suite = self.suites["iroha_core"]

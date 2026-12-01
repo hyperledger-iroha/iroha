@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 GROUPS = ("core", "torii", "other")
 OUTPUT = Path("target/ci/node")
@@ -157,36 +158,70 @@ def build(packages: list[str]) -> None:
                                      "suites": suites, "archives": archives})
 
 
+def native_case_results(path: Path, expected: dict) -> dict:
+    """Read libtest's private result file, independent of concurrent node stdout."""
+    ignored_names = {name for name, outcome in expected.items() if outcome == "ignored"}
+    cases = {}
+    for line in path.read_text().splitlines():
+        outcome, separator, name = line.partition(" ")
+        if outcome == "ignored:":
+            # Rust writes the reason verbatim before the final test name.
+            matches = [test for test in ignored_names if name.endswith(" " + test)]
+            if len(matches) != 1:
+                raise ValueError(f"unexpected ignored libtest record: {line}")
+            name, = matches
+            outcome = "ignored"
+        if not separator or outcome not in ("ok", "ignored") or name in cases:
+            raise ValueError(f"invalid or duplicate libtest record: {line}")
+        cases[name] = outcome
+    return cases
+
+
 def run_harness(binary: str, suite: dict) -> dict:
     executable = Path(suite["path"])
     if digest(executable) != suite["sha256"]:
         raise ValueError(f"wrong executable for {binary}")
     env = {**os.environ, **suite["env"]}
-    cases = {}
-    summary = None
-    duplicate = False
-    result_line = re.compile(r"^test (.+?) \.\.\. (ok|ignored(?:,.*)?|FAILED)$")
-    summary_line = re.compile(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; "
-                              r"(\d+) measured; (\d+) filtered out;")
-    with subprocess.Popen([str(executable)], cwd=suite["cwd"], env=env,
-                          stdout=subprocess.PIPE, text=True, errors="replace", bufsize=1) as process:
-        for line in process.stdout:
-            print(line, end="", flush=True)
-            if match := result_line.fullmatch(line.rstrip("\r\n")):
-                name, outcome = match.groups()
-                # Stable libtest adds this display annotation; nextest lists the Rust test name.
-                if name not in suite["cases"]:
-                    name = name.removesuffix(" - should panic")
-                duplicate |= name in cases
-                cases[name] = outcome.split(",", 1)[0]
-            elif match := summary_line.match(line):
-                duplicate |= summary is not None
-                summary = tuple(map(int, match.groups()))
-        status = process.wait()
     expected = suite["cases"]
     ignored = sum(value == "ignored" for value in expected.values())
-    if status or duplicate or cases != expected or summary != (len(expected) - ignored, 0, ignored, 0, 0):
-        raise ValueError(f"failed or incomplete original test harness: {binary} (exit {status}, summary {summary})")
+    expected_summary = (len(expected) - ignored, 0, ignored, 0, 0)
+    # The pinned libtest writes the heading, verdict, and complete count tuple
+    # separately. Concurrent stdout writers can add text between these chunks.
+    marker = "test result: "
+    tokens = re.compile(r"test result: |ok|FAILED|\. (\d+) passed; (\d+) failed; (\d+) ignored; "
+                        r"(\d+) measured; (\d+) filtered out")
+    markers = count_tuples = 0
+    saw_ok = saw_failure = False
+    counts = None
+    with tempfile.TemporaryDirectory() as directory:
+        # The pinned stable libtest writes one result per test here. Iroha's logger
+        # also writes to stdout and can interleave with libtest's pretty formatter.
+        logfile = Path(directory) / "libtest.log"
+        with subprocess.Popen([str(executable), "--logfile", str(logfile)], cwd=suite["cwd"], env=env,
+                              stdout=subprocess.PIPE, text=True, errors="replace", bufsize=1) as process:
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                if not markers and marker not in line:
+                    continue
+                for token in tokens.finditer(line):
+                    value = token[0]
+                    if value == marker:
+                        markers += 1
+                    elif not markers:
+                        continue
+                    elif token[1] is not None:
+                        count_tuples += 1
+                        counts = tuple(map(int, token.groups()))
+                    elif not count_tuples:
+                        saw_ok |= value == "ok"
+                        saw_failure |= value == "FAILED"
+            status = process.wait()
+        if (status or markers != 1 or count_tuples != 1 or not saw_ok or saw_failure
+                or counts != expected_summary or not logfile.is_file()):
+            raise ValueError(f"failed or incomplete original test harness: {binary} (exit {status}, counts {counts})")
+        cases = native_case_results(logfile, expected)
+    if cases != expected:
+        raise ValueError(f"native test results differ from the planned inventory: {binary}")
     return {"binary": binary, "sha256": suite["sha256"], "cases": cases}
 
 
