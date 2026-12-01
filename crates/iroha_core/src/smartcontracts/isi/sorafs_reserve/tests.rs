@@ -456,7 +456,10 @@ fn duplicate_registration_preserves_funded_reserve_terms_balances_and_journal() 
                 .clone()
                 .execute(&operations, transaction)
                 .expect_err("even the operations authority cannot register twice");
-            assert!(error.to_string().contains("already registered"), "{error}");
+            assert_eq!(
+                error,
+                invalid_parameter("reserve provider account is already registered")
+            );
             assert!(registration.execute(&provider, transaction).is_err());
         }
         Ok(())
