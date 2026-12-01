@@ -844,7 +844,7 @@ fn fallback_config_is_limited_to_local_commands() {
     ])
     .expect("parse offline taikai cek rotation");
     assert!(args.command.allows_fallback_config());
-    let args = Args::try_parse_from([
+    let mut watcher = vec![
         "iroha",
         "app",
         "taikai",
@@ -858,26 +858,19 @@ fn fallback_config_is_limited_to_local_commands() {
         "stream-1",
         "--rendition-id",
         "1080p-main",
-    ])
-    .expect("parse offline taikai watcher");
+    ];
+    let args = Args::try_parse_from(&watcher).expect("parse offline taikai watcher");
     assert!(args.command.allows_fallback_config());
-    let args = Args::try_parse_from([
-        "iroha",
-        "app",
-        "taikai",
-        "ingest",
-        "watch",
-        "--source-dir",
-        ".",
-        "--event-id",
-        "demo-event",
-        "--stream-id",
-        "stream-1",
-        "--rendition-id",
-        "1080p-main",
-        "--publish-da",
-    ])
-    .expect("parse publishing taikai watcher");
+    watcher.push("--publish-da");
+    let error = Args::try_parse_from(&watcher).expect_err("publishing requires a receipt key");
+    assert_eq!(
+        error.kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+    assert!(error.to_string().contains("--operator-public-key"));
+    let operator = fixture_key_pair(1).public_key().to_string();
+    watcher.extend(["--operator-public-key", &operator]);
+    let args = Args::try_parse_from(watcher).expect("parse publishing taikai watcher");
     assert!(!args.command.allows_fallback_config());
     let args = Args::try_parse_from(["iroha", "tools", "address", "convert", "sora1"])
         .expect("parse address conversion");

@@ -599,6 +599,7 @@ jobs:
       - uses: ./.github/actions/start-core-test-container
         with:
           image: ${{ needs.ci_image.outputs.image }}
+          openssh-client: ${{ contains(format(',{0},', matrix.packages), ',iroha_cli_lib,') }}
       - name: Enforce data-model compile-unit budget
         if: matrix.compile_unit_budget
         run: >-
