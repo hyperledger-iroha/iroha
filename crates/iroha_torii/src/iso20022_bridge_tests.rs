@@ -13022,3 +13022,5 @@ include!("iso20022_bridge/tests/wrong_family_test.rs");
 include!("iso20022_bridge/tests/reported_returns.rs");
 
 include!("iso20022_bridge/tests/native_payments.rs");
+
+include!("iso20022_bridge/tests/persisted_record_fixtures.rs");

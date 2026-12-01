@@ -6277,6 +6277,24 @@ fn required_nullable_time_ms(
             .ok_or(InvalidPersistedNullableField::InvalidValue),
     }
 }
+/// Validate one populated ISO journal payment using the same typed decoder as recovery.
+///
+/// The input is the JSON value of `context.native_payment`. This offline structural and
+/// intent/receipt consistency check does not consult ledger state.
+pub fn verify_iso_native_payment(input: impl std::io::Read) -> bool {
+    let mut bytes = Vec::new();
+    if input
+        .take(ISO_PERSISTED_RECORD_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > ISO_PERSISTED_RECORD_MAX_BYTES
+    {
+        return false;
+    }
+    norito::json::from_slice::<JsonValue>(&bytes)
+        .is_ok_and(|value| matches!(native_payment_from_value(&value), Ok(Some(_))))
+}
+
 fn persisted_record_from_value(value: &JsonValue) -> Option<(String, IsoMessageRecordV2)> {
     let obj = value.as_object()?;
     if !json_object_has_exact_keys(obj, PERSISTED_RECORD_REQUIRED_KEYS) {

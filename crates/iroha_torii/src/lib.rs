@@ -1228,6 +1228,7 @@ mod frame_test_support;
 #[cfg(feature = "app_api")]
 mod gov;
 mod iso20022_bridge;
+pub use iso20022_bridge::verify_iso_native_payment;
 mod limits;
 mod mcp;
 #[cfg(feature = "app_api")]

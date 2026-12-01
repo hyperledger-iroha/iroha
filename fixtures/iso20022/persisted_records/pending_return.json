@@ -1,0 +1,91 @@
+{
+  "change_reason_codes": [],
+  "context": {
+    "asset_definition_id": null,
+    "asset_id": null,
+    "collateral_effective_date": null,
+    "collateral_haircut": null,
+    "collateral_obligation_id": null,
+    "collateral_original_amount": null,
+    "collateral_original_currency": null,
+    "collateral_original_instrument_id": null,
+    "collateral_reason_code": null,
+    "collateral_substitute_amount": null,
+    "collateral_substitute_currency": null,
+    "collateral_substitute_instrument_id": null,
+    "collateral_substitution_type": null,
+    "ledger_id": null,
+    "native_payment": null,
+    "plan_atomicity": null,
+    "plan_execution_order": null,
+    "reported_return": {
+      "amount": "5",
+      "currency": "USD",
+      "disposition": "pending_original",
+      "original_message_id": "pending_native",
+      "original_payload_hash": "6a8584fe6d0542a53a9ff9c45096c0e060ea60122d4499ff3f657c62a61d6ef8",
+      "original_transaction_hash": null,
+      "reason_code": "AC01"
+    },
+    "security_instrument_id": null,
+    "settlement_amount": null,
+    "settlement_currency": null,
+    "settlement_date": null,
+    "settlement_movement_type": null,
+    "settlement_payment_type": null,
+    "settlement_quantity": null,
+    "source_account_address": null,
+    "source_account_id": null,
+    "target_account_address": null,
+    "target_account_id": null
+  },
+  "detail": "recorded inbound ISO 20022 pacs.004 lifecycle message",
+  "hold_reason_code": null,
+  "ledger_tx_queued": false,
+  "message_id": "pending_return",
+  "metadata": {
+    "business_message_id": "pending_return-biz",
+    "business_service": null,
+    "embedded_signature_detected": false,
+    "message_type": "pacs.004",
+    "payload_hash": "445d5c5cacb72cdf18f007159ad9160a312ec021385de9ea9f0c5e56e06e44d6",
+    "profile_id": "generic-iso20022",
+    "reference_snapshot_id": "snapshot",
+    "uetr": null
+  },
+  "parties": {
+    "admitting_operator_key": "ed0120248ACBDBAF9E050196DE704BEA2D68770E519150D103B587DAE2D9CAD53DD930",
+    "admitting_participant_id": "originator-bank",
+    "counterparty_financial_id": "DEUTDEFF",
+    "counterparty_participant_id": "originator-bank",
+    "originator_financial_id": "MARKDEFF",
+    "originator_participant_id": "counterparty-bank",
+    "pinned_profile_id": "generic-iso20022",
+    "pinned_profile_policy_sha256": "f8f66f2cbcfa25c0b8bcfe25f7bfbe368dea419175d8d158b2fdfc4ba3c75cb0",
+    "pinned_signature_policy": "record_only"
+  },
+  "record_sha256": "043270f72ba5ec5e2bf8d3c4b05510484e7e66de25f2c0eb9f5a12fb5f766fb4",
+  "rejection_reason_code": null,
+  "replay_expires_at_ms": 61001,
+  "settled_at_ms": null,
+  "state": "Pending",
+  "status_history": [
+    {
+      "detail": null,
+      "pacs002_code": "ACTC",
+      "reason_code": null,
+      "status": "Pending",
+      "updated_at_ms": 1000
+    },
+    {
+      "detail": "recorded inbound ISO 20022 pacs.004 lifecycle message",
+      "pacs002_code": "ACTC",
+      "reason_code": null,
+      "status": "Pending",
+      "updated_at_ms": 1001
+    }
+  ],
+  "transaction_hash": null,
+  "updated_at_ms": 1001,
+  "version": 3
+}
