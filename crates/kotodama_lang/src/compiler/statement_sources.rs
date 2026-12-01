@@ -145,10 +145,11 @@ impl<'a> Cursor<'a> {
 }
 
 /// Partition every emitted function into statement intervals and generated-code gaps.
-pub(super) fn complete_map(
+pub(super) fn map_intervals<T>(
     functions: &[EmbeddedSourceMapEntryV1],
     statements: &[EmbeddedSourceMapEntryV1],
-) -> Vec<EmbeddedSourceMapEntryV1> {
+    mut project: impl FnMut(&EmbeddedSourceMapEntryV1, std::ops::Range<u64>) -> T,
+) -> Vec<T> {
     let mut entries = Vec::new();
     let mut statements = statements.iter().peekable();
     for function in functions {
@@ -159,18 +160,13 @@ pub(super) fn complete_map(
             let statement = statements.next().expect("peeked statement");
             debug_assert!(cursor <= statement.pc_start && statement.pc_end <= function.pc_end);
             if cursor < statement.pc_start {
-                let mut generated = function.clone();
-                generated.pc_start = cursor;
-                generated.pc_end = statement.pc_start;
-                entries.push(generated);
+                entries.push(project(function, cursor..statement.pc_start));
             }
-            entries.push(statement.clone());
+            entries.push(project(statement, statement.pc_start..statement.pc_end));
             cursor = statement.pc_end;
         }
         if cursor < function.pc_end {
-            let mut generated = function.clone();
-            generated.pc_start = cursor;
-            entries.push(generated);
+            entries.push(project(function, cursor..function.pc_end));
         }
     }
     entries
@@ -290,6 +286,52 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sidecar_keeps_statement_start_kind_at_collapsed_intervals() {
+        let entry = |name: &str, start, end| EmbeddedSourceMapEntryV1 {
+            function_name: name.to_owned(),
+            pc_start: start,
+            pc_end: end,
+            source: EmbeddedSourceLocation {
+                source_path: None,
+                source_id: 0,
+                byte_start: 0,
+                byte_end: 1,
+                line: 1,
+                column: 1,
+            },
+        };
+        let report = CompileReport {
+            artifact_hash: iroha_crypto::Hash::new(b"collapsed statement"),
+            source_map: vec![entry("first", 0, 16), entry("second", 16, 20)],
+            statement_map: vec![entry("helper", 4, 4), entry("helper", 8, 12)],
+            budget_report: vec![],
+            access_hint_diagnostics: AccessHintDiagnostics::default(),
+        };
+        let expected = [
+            (0, 4, "first", "function"),
+            (4, 4, "helper", "statement"),
+            (4, 8, "first", "statement"),
+            (8, 12, "helper", "statement"),
+            (12, 16, "first", "function"),
+            (16, 20, "second", "function"),
+        ];
+        let json = json::parse_value(&report.render_source_map_json().unwrap()).unwrap();
+        let rows = json["entries"].as_array().unwrap();
+        let locations = report.symbolized_source_map();
+        assert_eq!(rows.len(), expected.len());
+        assert_eq!(locations.len(), expected.len());
+        for ((row, location), (start, end, name, kind)) in rows.iter().zip(locations).zip(expected)
+        {
+            assert_eq!((location.pc_start, location.pc_end), (start, end));
+            assert_eq!(location.function_name, name);
+            assert_eq!(row["pc_start"].as_u64(), Some(start));
+            assert_eq!(row["pc_end"].as_u64(), Some(end));
+            assert_eq!(row["function_name"].as_str(), Some(name));
+            assert_eq!(row["source_kind"].as_str(), Some(kind));
         }
     }
 

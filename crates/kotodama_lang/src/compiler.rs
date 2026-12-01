@@ -310,7 +310,12 @@ impl CompileReport {
     /// Inlined instructions retain the helper's original source location.
     #[must_use]
     pub fn symbolized_source_map(&self) -> Vec<EmbeddedSourceMapEntryV1> {
-        statement_sources::complete_map(&self.source_map, &self.statement_map)
+        statement_sources::map_intervals(&self.source_map, &self.statement_map, |entry, pcs| {
+            let mut location = entry.clone();
+            location.pc_start = pcs.start;
+            location.pc_end = pcs.end;
+            location
+        })
     }
     /// Render the canonical, hash-bound source-map sidecar shared by all compiler drivers.
     ///
@@ -318,35 +323,35 @@ impl CompileReport {
     /// artifact hash in this document prevents a driver from accidentally pairing
     /// source locations with different bytecode.
     pub fn render_source_map_json(&self) -> Result<String, json::Error> {
-        let entries = self
-            .symbolized_source_map()
-            .into_iter()
-            .map(|entry| {
+        let mut statements = self.statement_map.iter().peekable();
+        let entries = statement_sources::map_intervals(
+            &self.source_map,
+            &self.statement_map,
+            |entry, pcs| {
+                // Sidecar kind is keyed by start PC. A collapsed statement can share
+                // its start with the next interval, so retain equal starts until we pass them.
+                while statements.peek().is_some_and(|s| s.pc_start < pcs.start) {
+                    statements.next();
+                }
+                let kind = if statements.peek().is_some_and(|s| s.pc_start == pcs.start) {
+                    "statement"
+                } else {
+                    "function"
+                };
                 report_json_object([
+                    ("source_kind", json::Value::from(kind)),
                     (
-                        "source_kind",
-                        json::Value::from(
-                            if self
-                                .statement_map
-                                .binary_search_by_key(&entry.pc_start, |statement| {
-                                    statement.pc_start
-                                })
-                                .is_ok()
-                            {
-                                "statement"
-                            } else {
-                                "function"
-                            },
-                        ),
+                        "function_name",
+                        json::Value::from(entry.function_name.as_str()),
                     ),
-                    ("function_name", json::Value::from(entry.function_name)),
-                    ("pc_start", json::Value::from(entry.pc_start)),
-                    ("pc_end", json::Value::from(entry.pc_end)),
+                    ("pc_start", json::Value::from(pcs.start)),
+                    ("pc_end", json::Value::from(pcs.end)),
                     (
                         "source_path",
                         entry
                             .source
                             .source_path
+                            .as_deref()
                             .map_or(json::Value::Null, json::Value::from),
                     ),
                     (
@@ -364,8 +369,8 @@ impl CompileReport {
                     ("line", json::Value::from(u64::from(entry.source.line))),
                     ("column", json::Value::from(u64::from(entry.source.column))),
                 ])
-            })
-            .collect();
+            },
+        );
         json::to_string_pretty(&report_json_object([
             ("sidecar_version", json::Value::from(1_u64)),
             ("kind", json::Value::from("source-map")),
