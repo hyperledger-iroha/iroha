@@ -18,7 +18,7 @@ use iroha_data_model_derive::model;
 use iroha_primitives::json::Json;
 use iroha_schema::Ident;
 pub use settlement::{SettlementReplayDispositionV1, SettlementReplayV1};
-use std::{collections::BTreeSet, format, string::String, vec::Vec};
+use std::{collections::BTreeSet, format, string::String};
 #[model]
 mod model {
     use super::*;

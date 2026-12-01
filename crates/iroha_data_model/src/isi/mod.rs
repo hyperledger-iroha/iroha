@@ -2656,7 +2656,7 @@ pub mod error {
     use iroha_data_model_derive::model;
     use iroha_schema::IntoSchema;
     use norito::codec::{Decode, Encode};
-    use std::{boxed::Box, fmt::Debug, format, string::String, vec::Vec};
+    use std::{boxed::Box, fmt::Debug, format, string::String};
     #[model]
     mod model {
         use super::*;

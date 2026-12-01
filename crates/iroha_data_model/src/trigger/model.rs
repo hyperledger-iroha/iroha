@@ -20,7 +20,6 @@ use std::{
     cmp, format,
     num::{NonZeroU32, NonZeroU64},
     string::String,
-    vec::Vec,
 };
 #[model]
 mod model {

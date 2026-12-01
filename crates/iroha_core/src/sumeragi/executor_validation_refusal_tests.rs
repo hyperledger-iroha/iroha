@@ -1154,6 +1154,14 @@ fn prepared_certificate_uses_bounded_signed_root_without_rewalking_execution_his
 #[test]
 fn successor_context_uses_original_parent_and_bounded_signed_root_without_history_rewalk() {
     use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+    if crate::unit_test_support::run_in_isolated_harness(
+        "sumeragi::executor::validation_refusal_tests::successor_context_uses_original_parent_and_bounded_signed_root_without_history_rewalk",
+    ) {
+        return;
+    }
+    // Keep the eight setup commits' retired State versions out of the reader's
+    // exact budget comparison. The isolated epoch cannot delay other tests.
+    let _history_retirement = crossbeam_epoch::pin();
     publication_tests::with_worker_from(
         || {
             let mut chain =

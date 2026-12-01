@@ -8,7 +8,7 @@ use iroha_data_model_derive::model;
 use iroha_macro::FromVariant;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
-use std::{string::String, vec::Vec};
+use std::string::String;
 #[model]
 mod model {
     use super::*;
