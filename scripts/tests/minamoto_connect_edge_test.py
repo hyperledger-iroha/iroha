@@ -83,10 +83,16 @@ class MinamotoConnectEdgeTests(unittest.TestCase):
         conf = prefix / 'nginx.conf'
         conf.write_text(f'''daemon off;
 master_process off;
+pid logs/nginx.pid;
 error_log stderr warn;
 events {{}}
 http {{
     access_log off;
+    client_body_temp_path client_body_temp;
+    proxy_temp_path proxy_temp;
+    fastcgi_temp_path fastcgi_temp;
+    uwsgi_temp_path uwsgi_temp;
+    scgi_temp_path scgi_temp;
     upstream minamoto_connect_torii {{ server 127.0.0.1:{stub.server_port}; }}
     include "{CONFIG}/minamoto-connect-http.conf";
     server {{
@@ -97,7 +103,7 @@ http {{
     }}
 }}
 ''')
-        command = [NGINX, '-p', str(prefix), '-c', str(conf)]
+        command = [NGINX, '-p', str(prefix), '-e', 'stderr', '-c', str(conf)]
         subprocess.run([*command, '-t'], check=True)
         process = subprocess.Popen(command)
         cls.addClassCleanup(process.wait, timeout=5)
