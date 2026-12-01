@@ -459,6 +459,55 @@ fn support(
     Ok(())
 }
 
+// Publish under the existing child selection before asking it to change its bound handlers.
+// Every descriptor has its own threshold certificate, full committee support and activation.
+fn publish_descriptors(
+    network: &Network,
+    client: &Client,
+    initial: &ChildRuntimeAdminPolicyV1,
+    draft: &ChangeSetV1,
+) -> Result<u64> {
+    let mut next_nonce = 0;
+    let voters = network.validators().len();
+    for descriptor in &draft.publish {
+        let effective_height = harness::tip(client)? + u64::try_from(voters)? + 3;
+        let publication = ChangeSetV1 {
+            network: draft.network,
+            root: draft.root,
+            predecessor: draft.predecessor,
+            successor: draft.predecessor,
+            effective_height,
+            qualification: draft.qualification,
+            publish: vec![descriptor.clone()],
+            transitions: Vec::new(),
+        };
+        let id = publication.id()?;
+        let schedule = certificate(
+            network,
+            initial,
+            next_nonce,
+            ChildRuntimeAdminActionV1::Schedule {
+                change_set: publication,
+                provenance: Vec::new(),
+            },
+            usize::from(initial.threshold),
+        )?;
+        let height = submit(client, schedule)?;
+        harness::await_height_on_every_peer(network, height)?;
+        support(network, client, id, draft.predecessor, voters)?;
+        carry(network, client, effective_height)?;
+        assert_record(
+            network,
+            id,
+            ChangeSetStatusV1::Activated(effective_height),
+            draft.predecessor,
+            voters,
+        )?;
+        next_nonce += 1;
+    }
+    Ok(next_nonce)
+}
+
 fn verify_history(network: &Network, through: u64) -> Result<Hash> {
     let genesis = network.genesis().0;
     let validators = iroha_genesis::signed_genesis_validator_pops(&genesis)?
@@ -528,12 +577,21 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
         );
         ensure!(harness::runtime_view(peer)?.selection_id_hex == original.to_string());
     }
-    let cancelled = draft(&network, height, 0x41)?;
+    let complete = draft(&network, height, 0x41)?;
+    let first_nonce = publish_descriptors(&network, &client, &initial, &complete)?;
+    let cancelled = draft(&network, harness::tip(&client)? + 14, 0x41)?;
+    ensure!(
+        cancelled.publish.is_empty()
+            && cancelled.predecessor == complete.predecessor
+            && cancelled.successor == complete.successor
+            && cancelled.transitions == complete.transitions,
+        "signed descriptor publications must leave the original transition intact"
+    );
     let cancelled_id = cancelled.id()?;
     let schedule = certificate(
         &network,
         &initial,
-        0,
+        first_nonce,
         ChildRuntimeAdminActionV1::Schedule {
             change_set: cancelled,
             provenance: Vec::new(),
@@ -560,7 +618,7 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
     let cancel = certificate(
         &network,
         &initial,
-        1,
+        first_nonce + 1,
         ChildRuntimeAdminActionV1::Cancel(cancelled_id),
         2,
     )?;
@@ -583,7 +641,7 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
         certificate(
             &network,
             &initial,
-            2,
+            first_nonce + 2,
             ChildRuntimeAdminActionV1::Schedule {
                 change_set: lapsed.clone(),
                 provenance: Vec::new(),
@@ -610,10 +668,13 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
     };
     reject(
         &client,
-        certificate(&network, &initial, 3, action.clone(), 1)?,
+        certificate(&network, &initial, first_nonce + 3, action.clone(), 1)?,
         "falls short of the committed threshold",
     )?;
-    let height = submit(&client, certificate(&network, &initial, 3, action, 2)?)?;
+    let height = submit(
+        &client,
+        certificate(&network, &initial, first_nonce + 3, action, 2)?,
+    )?;
     harness::await_height_on_every_peer(&network, height)?;
     support(&network, &client, id, original, 4)?;
     // Support is every actual committee member, not merely consensus's three-vote quorum.
@@ -648,7 +709,7 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
         certificate(
             &network,
             &initial,
-            4,
+            first_nonce + 4,
             ChildRuntimeAdminActionV1::RotatePolicy(rotated.clone()),
             2,
         )?,
@@ -678,10 +739,10 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
     let action = ChildRuntimeAdminActionV1::RotatePolicy(next);
     reject(
         &restarted.client(),
-        certificate(&network, &rotated, 5, action.clone(), 2)?,
+        certificate(&network, &rotated, first_nonce + 5, action.clone(), 2)?,
         "falls short of the committed threshold",
     )?;
-    let valid = certificate(&network, &rotated, 5, action, 3)?;
+    let valid = certificate(&network, &rotated, first_nonce + 5, action, 3)?;
     let height = submit(&restarted.client(), valid.clone())?;
     harness::await_height_on_every_peer(&network, height)?;
     reject(&restarted.client(), valid, "action names another policy")?;
