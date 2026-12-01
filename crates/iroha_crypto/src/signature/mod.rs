@@ -12,7 +12,7 @@ pub use bls::BlsSigningError;
 pub use borrowed_payload::{BorrowedSignaturePayload, BorrowedSignaturePayloadError};
 pub use encoding::{
     SignatureEncodingError, ed25519_validate_signature_encoding,
-    mldsa65_validate_signature_encoding,
+    mldsa65_validate_signature_encoding, mldsa87_validate_signature_encoding,
 };
 #[cfg(feature = "bls")]
 pub(crate) mod bls;
@@ -88,7 +88,7 @@ pub(crate) fn bls_full_key_cache_accesses_for_tests() -> usize {
 
 fn public_key_material_cached(public_key: &PublicKey) -> Result<PublicKeyMaterial<'_>, Error> {
     let (algorithm, payload) = public_key.try_to_bytes()?;
-    if algorithm == Algorithm::MlDsa {
+    if matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
         return crate::parse_public_key_material(algorithm, payload).map_err(Error::from);
     }
     #[cfg(feature = "sm")]
@@ -325,13 +325,34 @@ impl Signature {
         let payload: Vec<u8> = hex_decode(payload.as_ref())?;
         Self::try_from_bytes(&payload)
     }
+    /// Verify a message with its FIPS 204 signing context.
+    ///
+    /// An empty context uses the ordinary verification path for every algorithm.
+    ///
+    /// # Errors
+    /// Returns an error for malformed keys, a failed signature, an unavailable
+    /// verifier, or a nonempty context with an algorithm lacking context support.
+    pub fn verify_with_context(
+        &self,
+        public_key: &PublicKey,
+        context: &[u8],
+        payload: &[u8],
+    ) -> Result<(), Error> {
+        if context.is_empty() {
+            return self.verify(public_key, payload);
+        }
+        let (algorithm, bytes) = public_key.try_to_bytes()?;
+        let parameters = mldsa::Parameters::for_algorithm(algorithm).ok_or(Error::BadSignature)?;
+        mldsa::verify_with_context(parameters, bytes, context, &self.payload, payload)
+            .map_err(mldsa::Rejection::into_error)
+    }
     /// Verify `payload` using signed data and [`crate::KeyPair::public_key`].
     ///
     /// # Errors
     /// Fails if the message doesn't pass verification
     pub fn verify(&self, public_key: &PublicKey, payload: &[u8]) -> Result<(), Error> {
         let algorithm = public_key.try_algorithm()?;
-        if algorithm != Algorithm::MlDsa {
+        if !matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
             algorithm
                 .require_implementation(crate::CryptoOperation::VerifySignature)
                 .map_err(Error::UnsupportedImplementation)?;
@@ -345,8 +366,8 @@ impl Signature {
         }
         let material = public_key_material_cached(public_key)?;
         let public_key_full = match material {
-            PublicKeyMaterial::MlDsa(bytes) => {
-                return mldsa::verify(bytes, &self.payload, payload)
+            PublicKeyMaterial::MlDsa(parameters, bytes) => {
+                return mldsa::verify(parameters, bytes, &self.payload, payload)
                     .map_err(mldsa::Rejection::into_error);
             }
             #[cfg(feature = "sm")]

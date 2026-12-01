@@ -26,7 +26,7 @@ export const CANONICAL_REQUEST_MAX_METHOD_BYTES_V1: 32;
 /** Maximum UTF-8 bytes in the canonical V1 percent-encoded path. */
 export const CANONICAL_REQUEST_MAX_PATH_BYTES_V1: 65536;
 /** Maximum detached-signature bytes accepted by canonical V1 auth. */
-export const CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1: 3309;
+export const CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1: 4627;
 /** Maximum decoded bytes in a forwarded canonical V1 witness. */
 export const CANONICAL_REQUEST_MAX_WITNESS_BYTES_V1: 786432;
 

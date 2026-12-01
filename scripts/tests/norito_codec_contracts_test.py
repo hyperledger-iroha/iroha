@@ -65,13 +65,15 @@ class NoritoCodecContractsTest(unittest.TestCase):
                 validator(self.sources)
         GATE.validate(self.sources)
 
+    def test_two_pass_selector_requires_both_measured_payloads(self) -> None:
+        owner = GATE.two_pass_columnar_selector(self.sources)
+        for payload in ("aos", "ncb"):
+            with self.subTest(payload=payload):
+                sources = self.mutated(GATE.COLUMNAR, f"{payload}.len()", "0", owner.name)
+                self.assert_rejected(GATE.validate_columnar, sources, "columnar.selection_owner")
+
     def test_scoped_contract_mutations_have_exact_diagnostics(self) -> None:
-        selection_owner = GATE.role(
-            self.sources,
-            GATE.COLUMNAR,
-            lambda item: "ADAPTIVE_TAG_NCB,ncb" in item.code and "ADAPTIVE_TAG_AOS,aos" in item.code,
-            "columnar.selection_owner",
-        ).name
+        selection_owner = GATE.two_pass_columnar_selector(self.sources).name
         cases = (
             (GATE.validate_columnar, GATE.COLUMNAR, None, "DESC_U64_STR_BOOL: u8 = 0x13", "DESC_U64_STR_BOOL: u8 = 0x12", "columnar.wire_value:DESC_U64_STR_BOOL"),
             (GATE.validate_columnar, GATE.COLUMNAR, None, "ncb_len < aos_len", "ncb_len <= aos_len", "columnar.aos_wins_equal_length"),

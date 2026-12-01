@@ -3395,6 +3395,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "graviola"
+version = "0.4.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc0377ccc5ef095424121430046e475cf06658e23475b1af526655cfad0b86b2"
+dependencies = [
+ "cfg-if",
+ "getrandom 0.4.3",
+]
+
+[[package]]
 name = "group"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4608,6 +4618,7 @@ dependencies = [
  "fastpq_isi",
  "fiat-crypto",
  "ghash",
+ "graviola",
  "group 0.13.0",
  "hex",
  "hex-literal",
@@ -5505,9 +5516,7 @@ name = "iroha_schema_derive"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "darling",
- "iroha_derive",
  "iroha_schema",
- "manyhow",
  "proc-macro2",
  "quote",
  "syn 3.0.9",
@@ -10189,6 +10198,8 @@ dependencies = [
  "blake3",
  "hex",
  "hkdf",
+ "keccak 0.2.2",
+ "libc",
  "ml-dsa",
  "ml-kem",
  "norito",
@@ -12332,6 +12343,7 @@ dependencies = [
  "rand 0.10.3",
  "rand_chacha 0.10.0",
  "rand_distr",
+ "rayon",
  "reqwest",
  "sha2 0.11.1",
  "sorafs_car",
@@ -12348,6 +12360,7 @@ dependencies = [
  "tower",
  "walkdir",
  "zeroize",
+ "zlib-rs",
 ]
 
 [[package]]

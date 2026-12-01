@@ -5426,8 +5426,8 @@ pub(crate) fn enforce_fraud_policy(
                 iroha_crypto::ed25519_parse_signature(signature_bytes)
                     .map_err(|err| signature_parse_rejection(err.to_string()))?
             }
-            iroha_crypto::Algorithm::MlDsa => {
-                iroha_crypto::mldsa65_parse_signature(signature_bytes)
+            suite @ (iroha_crypto::Algorithm::MlDsa | iroha_crypto::Algorithm::MlDsa87) => {
+                iroha_crypto::mldsa_parse_signature(suite, signature_bytes)
                     .map_err(|err| signature_parse_rejection(err.to_string()))?
             }
             _ => iroha_crypto::Signature::try_from_bytes(signature_bytes).map_err(|err| {
@@ -7698,6 +7698,38 @@ pub mod tests {
                 assert_eq!(fail.code(), SignatureRejectionCode::AlgorithmNotPermitted);
             }
             other => panic!("expected AlgorithmNotPermitted rejection, got {other:?}"),
+        }
+    }
+    #[test]
+    fn mldsa_policy_distinguishes_parameter_sets_at_transaction_admission() {
+        use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+        for (selected, excluded) in [
+            (Algorithm::MlDsa, Algorithm::MlDsa87),
+            (Algorithm::MlDsa87, Algorithm::MlDsa),
+        ] {
+            let keypair = checked_random_tx_keypair_with_algorithm(selected);
+            let tx = TransactionBuilder::new(
+                test_network_id(),
+                AccountId::new(keypair.public_key().clone()),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "selected ML-DSA suite".into())])
+            .sign(keypair.private_key());
+            let (_clock, time) = TimeSource::new_mock(tx.creation_time());
+            let admit = |algorithm| {
+                AcceptedTransaction::accept_with_time_source(
+                    tx.clone(),
+                    &test_network_id(),
+                    Duration::ZERO,
+                    TransactionParameters::default(),
+                    &CryptoAdmissionPolicyV1::new(vec![algorithm]).unwrap(),
+                    &time,
+                )
+            };
+            assert!(admit(selected).is_ok());
+            assert!(matches!(admit(excluded),
+                Err(AcceptTransactionFail::SignatureVerification(fail))
+                if fail.code() == SignatureRejectionCode::AlgorithmNotPermitted));
         }
     }
     #[test]

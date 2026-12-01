@@ -895,8 +895,9 @@ impl VerifiedStreamTokenGatewayCheckV1 {
     /// Core Append later rechecks the immutable envelope and current permission after publication.
     ///
     /// # Errors
-    /// Rejects another purpose/source, changed State, missing durable evidence, stale permission,
-    /// malformed clock or the original elapsed monotonic deadline. It never renews that deadline.
+    /// An intervening State publication returns the original signed Check for fresh verification
+    /// before any callback. Another purpose/source, missing durable evidence, stale permission,
+    /// a malformed clock or the original elapsed monotonic deadline still rejects the operation.
     #[expect(
         clippy::result_large_err,
         reason = "Failure returns the original prepared check and signed attempt without allocating during refusal"
@@ -933,25 +934,16 @@ impl VerifiedStreamTokenGatewayCheckV1 {
             result
                 .validate_for_request(request, prepared.expected.qualification)
                 .map_err(|_| Error::Authority)?;
-            if !is_stable_state_view_generation(generation, prepared.state.state_view_generation())
-            {
-                return Err(Error::Authority.into());
-            }
+            ensure_verification_generation(&prepared.state, generation)?;
             let view = prepared.state.view();
-            if !is_stable_state_view_generation(generation, prepared.state.state_view_generation())
-            {
-                return Err(Error::Authority.into());
-            }
+            ensure_verification_generation(&prepared.state, generation)?;
             let cut = history::authenticate(&view, &prepared, &mut bound)?;
             if cut.applied_floor() != native_floor(applied_floor) {
                 return Err(Error::Authority.into());
             }
             prepared.round.ensure_live().map_err(Error::from)?;
             let _publication = prepared.state.stream_token_gateway_publication_lease();
-            if !is_stable_state_view_generation(generation, prepared.state.state_view_generation())
-            {
-                return Err(Error::Authority.into());
-            }
+            ensure_verification_generation(&prepared.state, generation)?;
             let time = sample_time().map_err(|_| Error::Clock)?;
             validate_time(time)?;
             if time.earliest_unix_ms < time_at_verification.earliest_unix_ms {

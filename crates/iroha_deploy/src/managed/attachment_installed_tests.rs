@@ -18,8 +18,10 @@ use crate::{
         BootstrapError, BootstrapStore, InstalledNetworkProfile, InstalledNetworkProfiles,
     },
     verify::{
-        finality::{FinalitySource, FinalityVerifier, GenesisAnchor},
-        http::HttpFinalitySource,
+        finality::{
+            AttestationOutcome, AttestationQuorum, FinalitySource, FinalityVerifier, GenesisAnchor,
+        },
+        http::{HttpFinalityError, HttpFinalitySource},
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -1017,6 +1019,16 @@ pub(super) fn source_for(
     height: u64,
     root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
 ) -> TestResult<HttpFinalitySource> {
+    source_for_with_deadline(prepared, config, peers, height, root_scope).map(|(source, _)| source)
+}
+
+fn source_for_with_deadline(
+    prepared: &PreparedLocalnet,
+    config: &Config,
+    peers: &[PeerId],
+    height: u64,
+    root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
+) -> TestResult<(HttpFinalitySource, Instant)> {
     ensure!(
         prepared.peers.len() == 4 && peers.len() == 4,
         "parent committee endpoints differ"
@@ -1030,14 +1042,61 @@ pub(super) fn source_for(
             Ok(Client::builder(selected).build()?)
         })
         .collect::<TestResult<Vec<_>>>()?;
-    Ok(HttpFinalitySource::new(
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let source = HttpFinalitySource::new(
         config.network_id,
         NonZeroU64::new(height).ok_or_else(|| eyre!("zero parent cursor"))?,
         clients.clone(),
         peers.iter().cloned().zip(clients).collect(),
-        Instant::now() + Duration::from_secs(20),
+        deadline,
         root_scope,
-    )?)
+    )?;
+    Ok((source, deadline))
+}
+
+fn observe_all_parent_peers(
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    wait: impl Fn(Duration),
+    mut observe: impl FnMut() -> TestResult<AttestationQuorum>,
+) -> TestResult<()> {
+    ensure!(
+        now() < deadline,
+        "parent finality observation deadline elapsed"
+    );
+    loop {
+        let report = observe()?;
+        let finished = now();
+        ensure!(
+            finished < deadline,
+            "parent finality observation arrived after its deadline: {report:?}"
+        );
+        ensure!(
+            report.required == 3 && report.peers.len() == 4,
+            "unexpected parent committee: {report:?}"
+        );
+        if report.verified() == 4 {
+            return Ok(());
+        }
+        // The verifier retains this HTTP source's closed error as its Display string.
+        // Read includes authentication and decoding failures, so it must remain terminal.
+        ensure!(
+            report.verified() == report.required
+                && report.peers.iter().all(|(_, outcome)| match outcome {
+                    AttestationOutcome::Verified(_) => true,
+                    AttestationOutcome::Unreachable(reason) =>
+                        reason == &HttpFinalityError::MovingTip.to_string()
+                            || reason == &HttpFinalityError::Deadline.to_string(),
+                    AttestationOutcome::Rejected(_) | AttestationOutcome::Missing => false,
+                }),
+            "independent parent release needs all four actual HTTP attestations: {report:?}"
+        );
+        wait(Duration::from_millis(50).min(deadline.saturating_duration_since(finished)));
+        ensure!(
+            now() < deadline,
+            "parent finality observation deadline elapsed with a partial round: {report:?}"
+        );
+    }
 }
 
 fn independently_observed_parent(
@@ -1046,7 +1105,7 @@ fn independently_observed_parent(
     anchor: &GenesisAnchor,
     peers: &[PeerId],
 ) -> TestResult<FinalityVerifier> {
-    let source = source_for(
+    let (source, deadline) = source_for_with_deadline(
         prepared,
         config,
         peers,
@@ -1055,60 +1114,70 @@ fn independently_observed_parent(
             .sumeragi_context
             .root_scope,
     )?;
+    let source = source.at_durable_tip();
     let mut verifier = FinalityVerifier::from_genesis(
         anchor,
         &source.finality_proof(NonZeroU64::new(1).unwrap())?,
     )?;
-    let challenge: [u8; 32] = rand::random();
-    let quorum = match verifier.observe(&source, &challenge) {
-        Ok(quorum) => quorum,
-        Err(failure) => {
-            // The production source deliberately bounds its transport diagnostics. Keep
-            // the exact SDK failure in this disposable fixture without printing configs,
-            // signing material or request headers. These reads establish no readiness.
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut diagnostics = Vec::new();
-            for (index, (endpoint, peer)) in prepared.peers.iter().zip(peers).enumerate() {
-                let mut selected = config.clone();
-                selected.torii_api_url = endpoint.torii_url.parse()?;
-                let client = Client::builder(selected)
-                    .build()?
-                    .with_request_deadline(deadline);
-                let scope = iroha_genesis::signed_genesis_consensus_metadata(&anchor.genesis)?
-                    .sumeragi_context
-                    .root_scope;
-                let mut height = NonZeroU64::new(1).unwrap();
-                for _ in 0..4 {
-                    match client.get_sumeragi_finality_attestation(height, challenge, peer, scope) {
-                        Ok(_) => {
-                            diagnostics
-                                .push(format!("peer {index}: authenticated height {height}"));
+    observe_all_parent_peers(deadline, Instant::now, thread::sleep, || {
+        // Each complete observation authenticates fresh statements from the original roster.
+        let challenge: [u8; 32] = rand::random();
+        match verifier.observe(&source, &challenge) {
+            Ok(quorum) => Ok(quorum),
+            Err(failure) => {
+                // The production source deliberately bounds its transport diagnostics. Keep
+                // the exact SDK failure in this disposable fixture without printing configs,
+                // signing material or request headers. These reads establish no readiness.
+                let diagnostic_deadline = deadline.min(Instant::now() + Duration::from_secs(10));
+                let mut diagnostics = Vec::new();
+                for (index, (endpoint, peer)) in prepared.peers.iter().zip(peers).enumerate() {
+                    if Instant::now() >= diagnostic_deadline {
+                        break;
+                    }
+                    let mut selected = config.clone();
+                    selected.torii_api_url = endpoint.torii_url.parse()?;
+                    let client = Client::builder(selected)
+                        .build()?
+                        .with_request_deadline(diagnostic_deadline);
+                    let scope = iroha_genesis::signed_genesis_consensus_metadata(&anchor.genesis)?
+                        .sumeragi_context
+                        .root_scope;
+                    let mut height = NonZeroU64::new(1).unwrap();
+                    for _ in 0..4 {
+                        if Instant::now() >= diagnostic_deadline {
                             break;
                         }
-                        Err(error) => {
-                            let detail: String = format!("{error:#}").chars().take(2_048).collect();
-                            diagnostics.push(format!("peer {index}, height {height}: {detail}"));
-                            let Some(next) = error
+                        match client
+                            .get_sumeragi_finality_attestation(height, challenge, peer, scope)
+                        {
+                            Ok(_) => {
+                                diagnostics
+                                    .push(format!("peer {index}: authenticated height {height}"));
+                                break;
+                            }
+                            Err(error) => {
+                                let detail: String =
+                                    format!("{error:#}").chars().take(2_048).collect();
+                                diagnostics
+                                    .push(format!("peer {index}, height {height}: {detail}"));
+                                let Some(next) = error
                                 .downcast_ref::<iroha::client::BridgeFinalityAttestationTipMismatch>()
                                 .and_then(|progress| NonZeroU64::new(progress.response().applied_height))
                             else {
                                 break;
                             };
-                            height = next;
+                                height = next;
+                            }
                         }
                     }
                 }
+                Err(eyre!(
+                    "parent finality observation failed: {failure:?}; direct SDK diagnostics: {}",
+                    diagnostics.join("; ")
+                ))
             }
-            return Err(eyre!(
-                "parent finality observation failed: {failure:?}; direct SDK diagnostics: {}",
-                diagnostics.join("; ")
-            ));
         }
-    };
-    ensure!(
-        quorum.verified() == 4,
-        "independent parent release needs all four actual HTTP attestations"
-    );
+    })?;
     Ok(verifier)
 }
 
@@ -1575,6 +1644,129 @@ fn inspect_parent_files(root: &Path, needles: &[&[u8]]) -> TestResult<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn parent_attachment_requires_one_complete_round_before_the_shared_deadline() {
+    use crate::verify::finality::{AttestedTip, FinalityError};
+    use iroha_crypto::{Algorithm, KeyPair};
+    use std::cell::Cell;
+
+    let roster: Vec<_> = (1_u8..=4)
+        .map(|seed| {
+            PeerId::new(
+                KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal)
+                    .public_key()
+                    .clone(),
+            )
+        })
+        .collect();
+    let height = NonZeroU64::MIN;
+    let block_hash = HashOf::from_untyped_unchecked(Hash::new(b"observed parent"));
+    let full = || AttestationQuorum {
+        height,
+        block_hash,
+        required: 3,
+        peers: roster
+            .iter()
+            .cloned()
+            .map(|peer| {
+                (
+                    peer,
+                    AttestationOutcome::Verified(AttestedTip { height, block_hash }),
+                )
+            })
+            .collect(),
+    };
+    let partial = |index: usize, outcome| {
+        let mut report = full();
+        report.peers[index].1 = outcome;
+        report
+    };
+    let unavailable = |error: HttpFinalityError| AttestationOutcome::Unreachable(error.to_string());
+    let start = Instant::now();
+    let now = Cell::new(start);
+    let wait = |duration| now.set(now.get() + duration);
+
+    // The two partial sets have all four signers in their union. Neither may authorize release.
+    let mut complementary = [
+        partial(0, unavailable(HttpFinalityError::MovingTip)),
+        partial(1, unavailable(HttpFinalityError::Deadline)),
+    ]
+    .into_iter();
+    let failure = observe_all_parent_peers(
+        start + Duration::from_millis(100),
+        || now.get(),
+        wait,
+        || {
+            Ok(complementary
+                .next()
+                .expect("no read past the original deadline"))
+        },
+    )
+    .unwrap_err();
+    assert!(failure.to_string().contains("deadline"));
+    assert_eq!(now.get(), start + Duration::from_millis(100));
+    assert!(complementary.next().is_none());
+
+    now.set(start);
+    let mut eventual = [
+        partial(2, unavailable(HttpFinalityError::MovingTip)),
+        full(),
+    ]
+    .into_iter();
+    observe_all_parent_peers(
+        start + Duration::from_secs(1),
+        || now.get(),
+        wait,
+        || {
+            Ok(eventual
+                .next()
+                .expect("release immediately on one full round"))
+        },
+    )
+    .unwrap();
+    assert!(eventual.next().is_none());
+
+    // Generic SDK Read collapses transport, codec, and authentication refusals. A later
+    // successful sample cannot erase such a refusal, a missing response, or a rejected signer.
+    for outcome in [
+        unavailable(HttpFinalityError::Read),
+        AttestationOutcome::Missing,
+        AttestationOutcome::Rejected(FinalityError::StaleChallenge),
+    ] {
+        let mut report = Some(partial(3, outcome));
+        let refusal = observe_all_parent_peers(
+            start + Duration::from_secs(1),
+            || now.get(),
+            |_| panic!("hard refusal cannot wait"),
+            || Ok(report.take().expect("hard refusal cannot be retried")),
+        )
+        .unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .starts_with("independent parent release needs all four actual HTTP attestations")
+        );
+        assert!(report.is_none());
+    }
+
+    now.set(start);
+    let deadline = start + Duration::from_secs(1);
+    let late = observe_all_parent_peers(
+        deadline,
+        || now.get(),
+        |_| panic!("late response cannot wait"),
+        || {
+            now.set(deadline);
+            Ok(full())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        late.to_string()
+            .starts_with("parent finality observation arrived after its deadline")
+    );
 }
 
 #[test]

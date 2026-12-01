@@ -116,6 +116,39 @@ impl SignerStreamTokenReservationReviewV1<'_> {
     }
 }
 
+/// A role-11 reservation and the custody observed by its finalized BeforeProvider Check.
+#[derive(Debug)]
+pub struct SignerStreamTokenReservedV1 {
+    reservation: SignerOperationReservationV1,
+    custody: SignerCustodyUseContextV1,
+}
+
+impl SignerStreamTokenReservedV1 {
+    /// Bind the signed reservation window to its authenticated Reserve execution time.
+    ///
+    /// # Errors
+    /// Refuses a zero, expired, future-starting or overlong reservation. The caller must
+    /// obtain the reservation and timestamp from the same finalized operation row.
+    pub fn from_finalized(
+        reservation: SignerOperationReservationV1,
+        recorded_at_unix_ms: u64,
+        custody: SignerCustodyUseContextV1,
+    ) -> Result<Self, SignerOperationErrorV1> {
+        let expires = reservation.expires_at_unix_ms;
+        if recorded_at_unix_ms == 0
+            || recorded_at_unix_ms > custody.now_unix_ms
+            || expires <= custody.now_unix_ms
+            || expires - recorded_at_unix_ms > MAX_RESERVATION_MS
+        {
+            return Err(SignerOperationErrorV1::ReservationConflict);
+        }
+        Ok(Self {
+            reservation,
+            custody,
+        })
+    }
+}
+
 /// Privately constructed expectation for checking exclusive reservation ownership.
 pub struct SignerOperationReservationCheckV1<'a> {
     request: SignerOperationReservationRequestV1<'a>,
@@ -255,7 +288,7 @@ pub trait SignerOperationStateSourceV1: Send + Sync {
         &self,
         request: &SignerOperationReservationRequestV1<'_>,
         review: &SignerStreamTokenReservationReviewV1<'_>,
-    ) -> Result<SignerOperationReservationV1, SignerOperationErrorV1>;
+    ) -> Result<SignerStreamTokenReservedV1, SignerOperationErrorV1>;
 
     /// Authenticate exact still-exclusive, unexpired ownership and return fresh custody state.
     ///
@@ -457,7 +490,7 @@ impl SignerOperationCoordinatorV1 {
         {
             return Err(SignerOperationErrorV1::InvalidOperation);
         }
-        self.begin_with_reservation(intent, |request| self.source.reserve(request))
+        self.begin_with_reservation(intent, |request| Ok((self.source.reserve(request)?, None)))
     }
 
     /// Keep the exact reviewed body/window in scope until the native role-11 Reserve CAS.
@@ -497,14 +530,15 @@ impl SignerOperationCoordinatorV1 {
             {
                 return Err(SignerOperationErrorV1::InvalidOperation);
             }
-            self.source.reserve_stream_token(
+            let granted = self.source.reserve_stream_token(
                 request,
                 &SignerStreamTokenReservationReviewV1 {
                     body,
                     signing_payload,
                     reviewed,
                 },
-            )
+            )?;
+            Ok((granted.reservation, Some(granted.custody)))
         })
     }
 
@@ -513,13 +547,19 @@ impl SignerOperationCoordinatorV1 {
         intent: SignerOperationIntentV1,
         reserve: impl FnOnce(
             &SignerOperationReservationRequestV1<'_>,
-        ) -> Result<SignerOperationReservationV1, SignerOperationErrorV1>,
+        ) -> Result<
+            (
+                SignerOperationReservationV1,
+                Option<SignerCustodyUseContextV1>,
+            ),
+            SignerOperationErrorV1,
+        >,
     ) -> Result<SignerOperationV1<'_>, SignerOperationErrorV1> {
         let intent_digest = intent
             .digest()
             .map_err(|_| SignerOperationErrorV1::InvalidOperation)?;
         let custody = self.verify(&self.source.observe(&self.binding)?)?;
-        let reservation = reserve(&SignerOperationReservationRequestV1 {
+        let (reservation, after_reserve) = reserve(&SignerOperationReservationRequestV1 {
             intent: &intent,
             intent_digest,
             custody: &custody,
@@ -533,6 +573,9 @@ impl SignerOperationCoordinatorV1 {
             signatures: Vec::new(),
             poisoned: false,
         };
+        if let Some(context) = after_reserve {
+            operation.accept_custody_context(&context)?;
+        }
         operation.validate_reservation()?;
         operation.refresh_reserved(SignerReservedObservationPhaseV1::BeforeProvider)?;
         Ok(operation)

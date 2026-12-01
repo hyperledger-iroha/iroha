@@ -14,6 +14,8 @@ pub const ED_25519: &str = "ed25519";
 pub const SECP_256_K1: &str = "secp256k1";
 /// String algorithm representation
 pub const ML_DSA: &str = "ml-dsa";
+/// FIPS 204 ML-DSA-87 algorithm name.
+pub const ML_DSA_87: &str = "ml-dsa-87";
 
 /// String algorithm representation
 pub const GOST_34_10_2012_256_A: &str = "gost3410-2012-256-paramset-a";
@@ -71,7 +73,7 @@ pub enum Algorithm {
 
     /// BLS12-381 (small) scheme
     BlsSmall = 3,
-    /// ML‑DSA (Dilithium) post-quantum signature scheme
+    /// FIPS 204 ML-DSA-65 signature scheme
     MlDsa = 4,
 
     /// GOST R 34.10-2012 with the `CryptoPro` 256-bit parameter set A (RFC 4357).
@@ -91,6 +93,8 @@ pub enum Algorithm {
 
     /// SM2 signature scheme (GM/T 0003-2012)
     Sm2 = 10,
+    /// FIPS 204 ML-DSA-87 signature scheme.
+    MlDsa87 = 11,
 }
 impl Algorithm {
     /// Every canonical first-release algorithm, ordered by its published wire tag.
@@ -108,6 +112,7 @@ impl Algorithm {
         Self::Gost3410_2012_512ParamSetA,
         Self::Gost3410_2012_512ParamSetB,
         Self::Sm2,
+        Self::MlDsa87,
     ];
 
     /// Maps the algorithm to its static string representation
@@ -116,6 +121,7 @@ impl Algorithm {
             Self::Ed25519 => ED_25519,
             Self::Secp256k1 => SECP_256_K1,
             Self::MlDsa => ML_DSA,
+            Self::MlDsa87 => ML_DSA_87,
             Self::Gost3410_2012_256ParamSetA => GOST_34_10_2012_256_A,
             Self::Gost3410_2012_256ParamSetB => GOST_34_10_2012_256_B,
             Self::Gost3410_2012_256ParamSetC => GOST_34_10_2012_256_C,
@@ -137,7 +143,8 @@ impl Algorithm {
             | Self::Gost3410_2012_256ParamSetB
             | Self::Gost3410_2012_256ParamSetC
             | Self::Sm2 => 64,
-            Self::MlDsa => 3_309,
+            Self::MlDsa => crate::ML_DSA_65_SIGNATURE_BYTES,
+            Self::MlDsa87 => crate::ML_DSA_87_SIGNATURE_BYTES,
             Self::Gost3410_2012_512ParamSetA | Self::Gost3410_2012_512ParamSetB => 128,
             Self::BlsNormal => 96,
             Self::BlsSmall => 48,
@@ -156,6 +163,7 @@ impl FromStr for Algorithm {
             ED_25519 => Ok(Algorithm::Ed25519),
             SECP_256_K1 => Ok(Algorithm::Secp256k1),
             ML_DSA => Ok(Algorithm::MlDsa),
+            ML_DSA_87 => Ok(Algorithm::MlDsa87),
 
             GOST_34_10_2012_256_A => Ok(Algorithm::Gost3410_2012_256ParamSetA),
 
@@ -199,6 +207,7 @@ impl TryFrom<u8> for Algorithm {
             3 => Ok(Algorithm::BlsSmall),
 
             10 => Ok(Algorithm::Sm2),
+            11 => Ok(Algorithm::MlDsa87),
             _ => Err(()),
         }
     }
@@ -252,6 +261,7 @@ impl IntoSchema for Algorithm {
         }
 
         push_variant("Sm2", Algorithm::Sm2 as u32);
+        push_variant("MlDsa87", Algorithm::MlDsa87 as u32);
         map.insert::<Self>(iroha_schema::Metadata::Enum(iroha_schema::EnumMeta {
             variants,
         }));
@@ -301,6 +311,7 @@ mod tests {
             "gost3410-2012-512-paramset-a",
             "gost3410-2012-512-paramset-b",
             "sm2",
+            "ml-dsa-87",
         ];
         assert_eq!(Algorithm::ALL.len(), published.len());
         for (tag, (&algorithm, name)) in Algorithm::ALL.iter().zip(published).enumerate() {
@@ -320,7 +331,7 @@ mod tests {
             assert_eq!(json, format!("\"{name}\""));
             assert_eq!(json::from_str::<Algorithm>(&json).unwrap(), algorithm);
         }
-        for tag in 11..=u8::MAX {
+        for tag in 12..=u8::MAX {
             assert_eq!(Algorithm::try_from(tag), Err(()));
         }
         let mut map = iroha_schema::MetaMap::new();
@@ -328,7 +339,7 @@ mod tests {
         let Some(iroha_schema::Metadata::Enum(schema)) = map.get::<Algorithm>() else {
             panic!("canonical enum schema")
         };
-        assert_eq!(schema.variants.len(), 11);
+        assert_eq!(schema.variants.len(), 12);
         for (tag, variant) in schema.variants.iter().enumerate() {
             assert_eq!(variant.discriminant as usize, tag);
             assert_eq!(variant.tag, format!("{:?}", Algorithm::ALL[tag]));
@@ -341,6 +352,7 @@ mod tests {
         cases.push((Algorithm::Ed25519, ED_25519, 0u8));
         cases.push((Algorithm::Secp256k1, SECP_256_K1, 1u8));
         cases.push((Algorithm::MlDsa, ML_DSA, 4u8));
+        cases.push((Algorithm::MlDsa87, ML_DSA_87, 11u8));
 
         cases.extend_from_slice(&[
             (
@@ -386,6 +398,7 @@ mod tests {
         assert_eq!(Algorithm::Ed25519.signature_payload_len(), 64);
         assert_eq!(Algorithm::Secp256k1.signature_payload_len(), 64);
         assert_eq!(Algorithm::MlDsa.signature_payload_len(), 3_309);
+        assert_eq!(Algorithm::MlDsa87.signature_payload_len(), 4_627);
 
         {
             assert_eq!(

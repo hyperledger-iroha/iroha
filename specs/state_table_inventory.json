@@ -21,7 +21,7 @@
     "application_accumulators": 6,
     "classified_domain_literals": 1315,
     "construction_users": 56,
-    "state_hash_functions": 257,
+    "state_hash_functions": 258,
     "protocol_carriers": 12,
     "witness_families": 11,
     "open_defects": 11
@@ -383,6 +383,7 @@
       {"path":"crates/iroha_core/src/state/world_state_accumulator.rs","function":"verify_captured_accumulator","count":1,"roots":["world_state_root"]},
       {"path":"crates/iroha_core/src/state/world_state_accumulator.rs","function":"verify_world_state_accumulator","count":1,"roots":["world_state_root"]},
       {"path":"crates/iroha_core/src/state/world_state_accumulator.rs","function":"world_state_transition","count":1,"roots":["world_state_root"]},
+      {"path":"crates/iroha_core/src/state/world_state_snapshot.rs","function":"capture_original_snapshot","count":1,"roots":["world_state_root"]},
       {"path":"crates/iroha_core/src/sumeragi/certified_chain.rs","function":"instance","count":1,"use":"seed","reason":"Derives a sampling seed or an identifier from committed records or from the current block"},
       {"path":"crates/iroha_core/src/sumeragi/certified_chain.rs","function":"proof_source_cut","count":1,"use":"record","reason":"Hashes or returns the exact original native block-wire prefix identity used only to invalidate a local finality-proof cursor; no State root or independent finality authority"},
       {"path":"crates/iroha_core/src/sumeragi/evidence.rs","function":"committed_evidence_prune_keys_from_state","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},

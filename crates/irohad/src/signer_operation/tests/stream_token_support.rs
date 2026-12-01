@@ -206,7 +206,7 @@ impl SignerOperationStateSourceV1 for StreamSource {
         &self,
         request: &SignerOperationReservationRequestV1<'_>,
         review: &SignerStreamTokenReservationReviewV1<'_>,
-    ) -> Result<SignerOperationReservationV1, SignerOperationErrorV1> {
+    ) -> Result<SignerStreamTokenReservedV1, SignerOperationErrorV1> {
         let body_bytes = review
             .signing_payload()
             .strip_prefix(sorafs_manifest::token::STREAM_TOKEN_SIGNATURE_DOMAIN_V1)
@@ -229,7 +229,11 @@ impl SignerOperationStateSourceV1 for StreamSource {
         self.reads.lock().unwrap().reserves += 1;
         let reservation = self.base.reserve(request)?;
         *self.last_reserved_review.lock().unwrap() = Some(*review.reviewed());
-        Ok(reservation)
+        SignerStreamTokenReservedV1::from_finalized(
+            reservation,
+            request.custody().verified_at_unix_ms(),
+            self.base.state.lock().unwrap().context,
+        )
     }
 
     fn observe_reserved(

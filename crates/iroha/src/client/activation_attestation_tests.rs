@@ -637,6 +637,47 @@ fn client_tip_progress_envelope(
 }
 
 #[test]
+fn durable_tip_reader_reports_only_an_exact_view_and_status_race() {
+    let root_scope = current_finality_fixture().1.root_scope();
+    let selected = client_tip_progress_fixture();
+    for (requested, applied, status, challenge, typed) in [
+        (40, 40, 41, selected.challenge, true),
+        (40, 40, 39, selected.challenge, true),
+        (40, 39, 40, selected.challenge, false),
+        (40, 40, 40, selected.challenge, false),
+        (40, 40, 41, [18; 32], false),
+    ] {
+        let mut progress = selected.clone();
+        progress.requested_height = requested;
+        progress.applied_height = applied;
+        progress.status_height = status;
+        progress.challenge = challenge;
+        let response = mk_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            norito::to_bytes(&client_tip_progress_envelope(progress.clone())).unwrap(),
+            Some(APPLICATION_NORITO),
+        );
+        let (result, request) = capture_request(response, |transport| {
+            let client = current_finality_client().with_test_http_transport(transport);
+            mark_data_model_compatible(&client);
+            client.get_latest_sumeragi_finality_attestation(
+                selected.challenge,
+                &selected.node_id,
+                root_scope,
+            )
+        });
+        assert_eq!(request.url.path(), "/v1/bridge/finality/attestation/latest");
+        let error = result.expect_err("an unsigned observation cannot authenticate finality");
+        assert_eq!(
+            error
+                .downcast_ref::<BridgeFinalityAttestationTipMismatch>()
+                .map(BridgeFinalityAttestationTipMismatch::response),
+            typed.then_some(&progress)
+        );
+    }
+}
+
+#[test]
 fn bridge_finality_attestation_reader_preserves_only_bound_typed_tip_progress() {
     let root_scope = current_finality_fixture().1.root_scope();
     for (requested, applied, status) in [(10, 9, 10), (9, 10, 10), (10, 10, 9)] {

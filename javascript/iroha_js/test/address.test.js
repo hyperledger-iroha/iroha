@@ -695,6 +695,7 @@ test("curve registry accepts only exact canonical V1 algorithm labels in src and
     for (const [algorithm, curveId] of [
       ["ed25519", 1],
       ["ml-dsa", 2],
+      ["ml-dsa-87", 16],
       ["bls_normal", 3],
       ["secp256k1", 4],
       ["bls_small", 5],
@@ -821,6 +822,7 @@ test("every V1 curve round-trips without process-wide configuration", () => {
   for (const [algorithm, publicKey] of [
     ["secp256k1", SECP256K1_PUBLIC_KEY],
     ["gost3410-2012-256-paramset-a", GOST256_PUBLIC_KEY],
+    ["ml-dsa-87", Buffer.alloc(2592, 0xa5)],
     ["sm2", SM2_PUBLIC_KEY],
     ["bls_normal", BLS_NORMAL_PUBLIC_KEY],
     ["bls_small", BLS_SMALL_PUBLIC_KEY],

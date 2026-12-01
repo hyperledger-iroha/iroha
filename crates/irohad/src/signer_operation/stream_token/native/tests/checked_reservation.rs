@@ -33,7 +33,7 @@ impl PreparedReview {
             },
             profile_handle: "sorafs.sf1@1.0.0".into(),
             max_streams: 2,
-            ttl_epoch: now + 60,
+            ttl_epoch: now - 1 + 900,
             rate_limit_bytes: 1024,
             issued_at: now - 1,
             requests_per_minute: 60,
@@ -58,7 +58,7 @@ impl PreparedReview {
     fn reserve(
         &self,
         source: &NativeStreamTokenSourceV1,
-    ) -> Result<SignerOperationReservationV1, SignerOperationErrorV1> {
+    ) -> Result<SignerStreamTokenReservedV1, SignerOperationErrorV1> {
         source.reserve_stream_token(
             &SignerOperationReservationRequestV1 {
                 intent: &self.reviewed.intent,
@@ -75,7 +75,7 @@ impl PreparedReview {
 }
 
 struct NativeAttempt {
-    result: Result<SignerOperationReservationV1, SignerOperationErrorV1>,
+    result: Result<SignerStreamTokenReservedV1, SignerOperationErrorV1>,
     actions: Vec<Action>,
     fixture: Fixture,
     reviewed: StreamTokenReviewedV1,
@@ -171,7 +171,8 @@ fn finalized_current_check_cannot_reserve_with_substituted_local_custody() {
 #[test]
 fn reservation_returns_only_after_its_distinct_finalized_before_provider_check() {
     let attempt = attempt_reservation(false);
-    let reservation = attempt.result.unwrap();
+    let grant = attempt.result.unwrap();
+    let reservation = grant.reservation;
     let [
         Action::Check(current),
         Action::Reserve(reviewed),
@@ -192,6 +193,15 @@ fn reservation_returns_only_after_its_distinct_finalized_before_provider_check()
         panic!("a Current or later-phase Check cannot stand in for BeforeProvider");
     };
     assert_eq!(row.operation.reservation, reservation);
+    assert_eq!(
+        reservation.expires_at_unix_ms - row.reserved_execution.recorded_at_unix_ms,
+        MAX_RESERVATION_MS
+    );
+    assert_eq!(
+        before.reviewed.request.expires_at_unix_ms - before.reviewed.request.issued_at_unix_ms,
+        900_000
+    );
+    assert!(grant.custody.now_unix_ms >= row.reserved_execution.recorded_at_unix_ms);
     assert_eq!(row.operation.outcome, StreamTokenOutcomeV1::Reserved);
     let current = capture_stream_token_authority_v1(
         &attempt.fixture.state.view(),

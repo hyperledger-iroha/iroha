@@ -141,6 +141,11 @@ fn generated_provider_plan_recovers_exact_original_economics_and_interval() {
     let cap = policy(&material.proposal.capabilities).unwrap();
     assert!(cap.https_host.split('.').all(|label| label.len() <= 63));
     assert_ne!(cap.https_port, 0);
+    assert_eq!(
+        cap.ttl_secs,
+        iroha_config::parameters::defaults::sorafs::storage::tokens::DEFAULT_TTL_SECS
+    );
+    assert_eq!(policy(&advert.body.capabilities).unwrap(), cap);
     assert_eq!(original.https_origin(), cap.https_origin().unwrap());
     assert!(cap.https_host.ends_with(".localhost"));
     let recovered = prepared

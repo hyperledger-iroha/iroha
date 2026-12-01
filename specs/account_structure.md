@@ -223,6 +223,7 @@ All key bytes are encoded exactly as returned by `PublicKey::to_bytes`; decoders
 | `0x0D` | GOST R 34.10‑2012 (512, set A) | `gost` | Canonical identity exists in every build; cryptographic operations require the GOST implementation. |
 | `0x0E` | GOST R 34.10‑2012 (512, set B) | `gost` | Canonical identity exists in every build; cryptographic operations require the GOST implementation. |
 | `0x0F` | SM2 | `sm` | DistID length (u16 BE) + DistID bytes + 65‑byte SEC1 uncompressed SM2 key; canonical identity exists in every build; cryptographic operations require the SM implementation. |
+| `0x10` | ML-DSA-87 | `pqc` | FIPS 204 public key (2,592 bytes) and signature (4,627 bytes). |
 
 Slots `0x06–0x09` remain unassigned for additional curves; introducing a new
 algorithm requires matching data-model, SDK, host, fixture, and test coverage
@@ -307,7 +308,8 @@ Key implementation details:
 - **Canonical ML-DSA-65 single-key layout**
   `0x02 | 0x02 | 0x02 | 0x07A0 | key_bytes`, where the first `0x02` is the
   single-key header, the second is the extended controller tag, the third is
-  the ML-DSA curve id, and `0x07A0` is the big-endian 1,952-byte key length.
+  the ML-DSA-65 curve id, and `0x07A0` is the big-endian 1,952-byte key length.
+  ML-DSA-87 uses `0x02 | 0x02 | 0x10 | 0x0A20 | key_bytes` with 2,592 key bytes.
 
 The fixture bundle in `fixtures/account/address_vectors.json` publishes I105
 outputs plus non-canonical vectors used to assert rejection on public

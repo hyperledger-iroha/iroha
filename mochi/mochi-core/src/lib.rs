@@ -6,6 +6,7 @@ pub mod accounts;
 pub mod block_detail;
 pub mod compose;
 pub mod developer;
+mod hex;
 pub mod state;
 pub mod torii;
 pub use accounts::{GeneratedAccount, TokenDraft, asset_literal, token_domain_label};
@@ -17,6 +18,7 @@ pub use compose::{
     TransactionComposeOptions, TransactionPreview, compose_preview_with_options,
     drafts_from_json_str, drafts_to_pretty_json,
 };
+pub use hex::encode_lower_hex;
 pub use state::{
     StateCursor, StateEntry, StatePage, StateQueryError, StateQueryKind, run_state_query,
 };

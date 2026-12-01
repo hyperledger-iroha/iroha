@@ -529,6 +529,8 @@ function algorithmTagForCurveId(curve, context) {
       return 3;
     case "ml-dsa":
       return 4;
+    case "ml-dsa-87":
+      return 11;
     case "gost3410-2012-256-paramset-a":
       return 5;
     case "gost3410-2012-256-paramset-b":
@@ -558,6 +560,8 @@ function curveIdForAlgorithmTag(tag, context) {
       return curveIdFromAlgorithm("bls_small");
     case 4:
       return curveIdFromAlgorithm("ml-dsa");
+    case 11:
+      return curveIdFromAlgorithm("ml-dsa-87");
     case 5:
       return curveIdFromAlgorithm("gost3410-2012-256-paramset-a");
     case 6:

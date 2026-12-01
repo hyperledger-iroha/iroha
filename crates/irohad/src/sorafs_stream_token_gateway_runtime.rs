@@ -171,6 +171,7 @@ pub fn start_reconciler(
                     let tick_capture = Arc::clone(&capture);
                     match tokio::task::spawn_blocking(move || tick_capture.reconcile_background()).await {
                         Ok(Ok(StreamTokenReconciliationOutcomeV1::Idle
+                            | StreamTokenReconciliationOutcomeV1::ForegroundInProgress
                             | StreamTokenReconciliationOutcomeV1::Reconciled(_))) => {}
                         Ok(Err(error)) if is_transient(error) => {
                             iroha_logger::warn!(
@@ -291,6 +292,7 @@ mod tests {
             &self,
             max_items: u32,
             deadline: std::time::Instant,
+            _foreground_digest: &dyn Fn() -> Option<[u8; 32]>,
         ) -> Result<StreamTokenGatewayReconciliationReadV1, StreamTokenGatewayAdmissionErrorV1>
         {
             self.pending(max_items, deadline)

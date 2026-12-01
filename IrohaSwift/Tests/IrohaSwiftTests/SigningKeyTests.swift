@@ -390,51 +390,52 @@ final class SigningKeyTests: XCTestCase {
             NoritoNativeBridge.shared.mldsaSupported,
             "ML-DSA bridge is unavailable in this environment."
         )
-        let keypair = try MlDsaKeypair.generate(suite: .mlDsa65)
-        let signingKey = try SigningKey.mldsa(keypair,
-                                              metadata: SigningMetadata(label: "mldsa"))
-        let message = Data("swift-ml-dsa".utf8)
-        let signature = try signingKey.sign(message)
-        let expectedLength = keypair.suite.parameters().signatureLength
-        XCTAssertEqual(signature.count, expectedLength)
+        for (suite, algorithm) in [(MlDsaSuite.mlDsa65, SigningAlgorithm.mlDsa), (.mlDsa87, .mlDsa87)] {
+            let keypair = try MlDsaKeypair.generate(suite: suite)
+            let signingKey = try SigningKey.mldsa(keypair,
+                                                  metadata: SigningMetadata(label: "mldsa"))
+            let message = Data("swift-ml-dsa".utf8)
+            let signature = try signingKey.sign(message)
+            let expectedLength = keypair.suite.parameters().signatureLength
+            XCTAssertEqual(signature.count, expectedLength)
 
-        guard let verified = NoritoNativeBridge.shared.verifyDetached(
-            algorithm: .mlDsa,
-            publicKey: try signingKey.publicKey(),
-            message: message,
-            signature: signature
-        ) else {
-            try failRequiredNativeTestCapability(
-                "ML-DSA verify bridge is unavailable in this environment."
+            guard let verified = NoritoNativeBridge.shared.verifyDetached(
+                algorithm: algorithm,
+                publicKey: try signingKey.publicKey(),
+                message: message,
+                signature: signature
+            ) else {
+                try failRequiredNativeTestCapability(
+                    "ML-DSA verify bridge is unavailable in this environment."
+                )
+            }
+            XCTAssertTrue(verified)
+
+            let otherKeypair = try MlDsaKeypair.generate(suite: suite)
+            let inconsistentKeypair = try MlDsaKeypair(
+                suite: suite,
+                publicKey: otherKeypair.publicKey,
+                secretKey: keypair.secretKey
             )
-        }
-        XCTAssertTrue(verified)
-
-        let otherKeypair = try MlDsaKeypair.generate(suite: .mlDsa65)
-        let inconsistentKeypair = try MlDsaKeypair(
-            suite: .mlDsa65,
-            publicKey: otherKeypair.publicKey,
-            secretKey: keypair.secretKey
-        )
-        XCTAssertThrowsError(try SigningKey.mldsa(inconsistentKeypair)) { error in
-            guard case MlDsaError.inconsistentKeypair = error else {
-                return XCTFail("inconsistent ML-DSA-65 keypair failed with unexpected error: \(error)")
+            XCTAssertThrowsError(try SigningKey.mldsa(inconsistentKeypair)) { error in
+                guard case MlDsaError.inconsistentKeypair = error else {
+                    return XCTFail("inconsistent ML-DSA keypair failed with unexpected error: \(error)")
+                }
             }
         }
     }
 
-    func testProtocolMlDsaSigningKeyRejectsNon65SuitesBeforeBridge() throws {
-        for suite in [MlDsaSuite.mlDsa44, .mlDsa87] {
-            let parameters = suite.parameters()
-            let keypair = try MlDsaKeypair(
-                suite: suite,
-                publicKey: Data(repeating: 0xA5, count: parameters.publicKeyLength),
-                secretKey: Data(repeating: 0x5A, count: parameters.secretKeyLength)
-            )
-            XCTAssertThrowsError(try SigningKey.mldsa(keypair)) { error in
-                guard case MlDsaError.unsupportedProtocolSuite = error else {
-                    return XCTFail("\(suite) failed with unexpected error: \(error)")
-                }
+    func testProtocolMlDsaSigningKeyRejectsMlDsa44BeforeBridge() throws {
+        let suite = MlDsaSuite.mlDsa44
+        let parameters = suite.parameters()
+        let keypair = try MlDsaKeypair(
+            suite: suite,
+            publicKey: Data(repeating: 0xA5, count: parameters.publicKeyLength),
+            secretKey: Data(repeating: 0x5A, count: parameters.secretKeyLength)
+        )
+        XCTAssertThrowsError(try SigningKey.mldsa(keypair)) { error in
+            guard case MlDsaError.unsupportedProtocolSuite = error else {
+                return XCTFail("\(suite) failed with unexpected error: \(error)")
             }
         }
     }

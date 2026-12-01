@@ -14,11 +14,11 @@ use iroha_data_model::sorafs::stream_token_gateway::{
     StreamTokenGatewayAdmissionDeliveryStateV1, StreamTokenGatewayAdmissionErrorV1,
     StreamTokenGatewayAdmissionQualificationV1, StreamTokenGatewayAdmissionReadbackV1,
     StreamTokenGatewayAdmissionRecordV1, StreamTokenGatewayAdmissionRequestV1,
-    StreamTokenGatewayAdmissionResultV1,
+    StreamTokenGatewayAdmissionResultV1, native::stream_token_gateway_pending_readback_digest_v1,
 };
 use std::{
     fmt,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 /// Background scheduling decision, distinct from an authenticated empty pending result.
@@ -26,14 +26,18 @@ use std::{
 pub enum StreamTokenGatewayReconciliationReadV1 {
     /// Complete native preparation found no local work. No Check was signed or consumed.
     Idle,
+    /// Fresh preparation committed the exact sole record already being reconciled locally.
+    ForegroundInProgress,
     /// Pending readback authenticated by the original signed native Check.
     Checked(StreamTokenGatewayAdmissionReadbackV1),
 }
-/// Outcome of one background callback-recovery tick; neither variant grants serving authority.
+/// Scheduling outcome of one background callback-recovery tick. It grants no serving authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamTokenReconciliationOutcomeV1 {
     /// No work was scheduled; this is not proof of delivery or authenticated emptiness.
     Idle,
+    /// The complete pending suffix matches the live authenticated foreground admission.
+    ForegroundInProgress,
     /// One fully checked bounded batch completed, with this many delivered records.
     Reconciled(u32),
 }
@@ -93,8 +97,9 @@ pub trait StreamTokenGatewayAdmissionProviderV1: Send + Sync + fmt::Debug {
     /// Prepare background recovery under the original deadline, without signing an empty poll.
     ///
     /// Idle requires complete native preparation, including finality and current permissions;
-    /// a preparation error must remain an error. Pending work requires the same signed Check
-    /// as `pending`. This scheduling-only method must never replace startup or request proofs.
+    /// a preparation error must remain an error. Only a complete, unmetered prepared prefix
+    /// matching the live foreground's original singleton commitment may skip a nonempty poll.
+    /// All other pending work requires the same signed Check as `pending`.
     ///
     /// # Errors
     ///
@@ -104,6 +109,7 @@ pub trait StreamTokenGatewayAdmissionProviderV1: Send + Sync + fmt::Debug {
         &self,
         max_items: u32,
         deadline: Instant,
+        foreground_digest: &dyn Fn() -> Option<[u8; 32]>,
     ) -> Result<StreamTokenGatewayReconciliationReadV1, StreamTokenGatewayAdmissionErrorV1>;
     /// Durably acknowledge one callback only after reputation admission succeeds.
     ///
@@ -177,6 +183,15 @@ pub trait StreamTokenReputationDeliveryV1: Send + Sync + fmt::Debug {
         deadline: Instant,
     ) -> Result<(), StreamTokenGatewayAdmissionErrorV1>;
 }
+// One process-local scheduling hint per capture. The foreground owns the strong reference
+// only while it can finish this specific request. It never supplies evidence of delivery.
+struct ForegroundAdmission {
+    request: StreamTokenGatewayAdmissionRequestV1,
+    deadline: Instant,
+    // Published only after a signed Admission authenticates this request's original record.
+    pending_digest: OnceLock<[u8; 32]>,
+}
+
 /// Qualified Torii capture boundary combining native admission with finalized reputation delivery.
 #[derive(Clone)]
 pub struct StreamTokenAdmissionCaptureV1 {
@@ -186,6 +201,7 @@ pub struct StreamTokenAdmissionCaptureV1 {
     expected_qualification: StreamTokenGatewayAdmissionQualificationV1,
     reconcile_max_items: u32,
     operation_timeout: Duration,
+    foreground: Arc<Mutex<Weak<ForegroundAdmission>>>,
 }
 impl fmt::Debug for StreamTokenAdmissionCaptureV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -236,6 +252,7 @@ impl StreamTokenAdmissionCaptureV1 {
             expected_qualification,
             reconcile_max_items,
             operation_timeout,
+            foreground: Arc::default(),
         };
         capture.ensure_configured_binding(deadline)?;
         Ok(capture)
@@ -294,11 +311,29 @@ impl StreamTokenAdmissionCaptureV1 {
         request.validate()?;
         self.reconcile_until(None, deadline)?;
         self.ensure_configured_binding(deadline)?;
+        // The externally visible Admit can precede the return of its authenticated readback.
+        let foreground = self.track_foreground(request, deadline);
         let admission = self.provider.admit(request, deadline)?;
         admission.validate_for_request(request, self.expected_qualification)?;
         self.ensure_configured_binding(deadline)?;
         match admission.delivery_state {
-            StreamTokenGatewayAdmissionDeliveryStateV1::Pending { .. } => {
+            StreamTokenGatewayAdmissionDeliveryStateV1::Pending {
+                predecessor_sequence,
+            } => {
+                if let Some(owner) = &foreground {
+                    let singleton = StreamTokenGatewayAdmissionReadbackV1 {
+                        acknowledged_through_sequence: predecessor_sequence,
+                        high_water_sequence: admission.record.outcome.binding.gateway_sequence,
+                        records: vec![admission.record],
+                    };
+                    if let Ok(digest) = stream_token_gateway_pending_readback_digest_v1(
+                        self.expected_qualification,
+                        self.reconcile_max_items,
+                        &singleton,
+                    ) {
+                        let _ = owner.pending_digest.set(digest);
+                    }
+                }
                 self.reconcile_until(Some(&admission.record), deadline)?;
             }
             StreamTokenGatewayAdmissionDeliveryStateV1::AcknowledgedExactReplay { .. } => {
@@ -317,6 +352,64 @@ impl StreamTokenAdmissionCaptureV1 {
         ensure_live(deadline)?;
         Ok(admission.record)
     }
+    fn track_foreground(
+        &self,
+        request: &StreamTokenGatewayAdmissionRequestV1,
+        deadline: Instant,
+    ) -> Option<Arc<ForegroundAdmission>> {
+        if norito::core::decode_limits_active() {
+            return None;
+        }
+        let mut slot = self.foreground.try_lock().ok()?;
+        if slot.strong_count() != 0 {
+            return None;
+        }
+        let foreground = Arc::new(ForegroundAdmission {
+            request: request.clone(),
+            deadline,
+            pending_digest: OnceLock::new(),
+        });
+        *slot = Arc::downgrade(&foreground);
+        Some(foreground)
+    }
+
+    fn foreground_pending_digest(&self) -> Option<[u8; 32]> {
+        if norito::core::decode_limits_active() {
+            return None;
+        }
+        let owner = self.foreground.try_lock().ok()?.upgrade()?;
+        if Instant::now() >= owner.deadline {
+            return None;
+        }
+        owner.pending_digest.get().copied()
+    }
+
+    fn foreground_owns_only_pending(
+        &self,
+        pending: &StreamTokenGatewayAdmissionReadbackV1,
+    ) -> bool {
+        let [record] = pending.records.as_slice() else {
+            return false;
+        };
+        if pending.high_water_sequence != record.outcome.binding.gateway_sequence
+            || norito::core::decode_limits_active()
+        {
+            return false;
+        }
+        let owner = self
+            .foreground
+            .try_lock()
+            .ok()
+            .and_then(|slot| slot.upgrade());
+        owner.is_some_and(|owner| {
+            owner.request.serving_attempt_id == record.serving_attempt_id
+                && record
+                    .validate_for_request(&owner.request, self.expected_qualification)
+                    .is_ok()
+                && Instant::now() < owner.deadline
+        })
+    }
+
     /// Replay the oldest durable callback suffix after a crash or outage.
     ///
     /// # Errors
@@ -327,7 +420,7 @@ impl StreamTokenAdmissionCaptureV1 {
         self.reconcile_one_batch(None, self.begin_operation()?)
             .map(|outcome| outcome.delivered)
     }
-    /// Run one background tick, allowing native preparation to leave an empty poll unsigned.
+    /// Run one background tick, deferring an exact locally owned singleton or an empty poll.
     ///
     /// # Errors
     /// Preserves preparation, binding, deadline, readback, callback and acknowledgement errors.
@@ -336,13 +429,26 @@ impl StreamTokenAdmissionCaptureV1 {
     ) -> Result<StreamTokenReconciliationOutcomeV1, StreamTokenGatewayAdmissionErrorV1> {
         let deadline = self.begin_operation()?;
         self.ensure_configured_binding(deadline)?;
-        let pending = self
-            .provider
-            .pending_for_background(self.reconcile_max_items, deadline)?;
+        let pending =
+            self.provider
+                .pending_for_background(self.reconcile_max_items, deadline, &|| {
+                    self.foreground_pending_digest()
+                })?;
         self.ensure_configured_binding(deadline)?;
         match pending {
             StreamTokenGatewayReconciliationReadV1::Idle => {
                 Ok(StreamTokenReconciliationOutcomeV1::Idle)
+            }
+            StreamTokenGatewayReconciliationReadV1::ForegroundInProgress => {
+                Ok(StreamTokenReconciliationOutcomeV1::ForegroundInProgress)
+            }
+            StreamTokenGatewayReconciliationReadV1::Checked(pending)
+                if self.foreground_owns_only_pending(&pending) =>
+            {
+                // No record may be omitted, including a later row beyond a one-record page.
+                pending.validate(self.reconcile_max_items, self.expected_qualification)?;
+                self.ensure_configured_binding(deadline)?;
+                Ok(StreamTokenReconciliationOutcomeV1::ForegroundInProgress)
             }
             StreamTokenGatewayReconciliationReadV1::Checked(pending) => self
                 .reconcile_readback(None, deadline, &(pending))

@@ -67,6 +67,50 @@ fn bench_encode(c: &mut Criterion) {
     group.finish();
 }
 #[cfg(feature = "bench-internal")]
+fn bench_adaptive_encode(c: &mut Criterion) {
+    let mut group = c.benchmark_group("adaptive_u64_str_bool");
+    let n = 1024;
+    group.throughput(criterion::Throughput::Elements(n as u64));
+    for (case, wide_ids) in [
+        ("short_status", true),
+        ("half_distinct", true),
+        ("mixed_width", false),
+        ("long_repeated", false),
+        ("unique", false),
+        ("unique", true),
+    ] {
+        let labels: Vec<_> = (0..n)
+            .map(|i| match case {
+                "short_status" => ["open", "closed", "held", "paid"][i % 4].to_owned(),
+                "half_distinct" => format!("institution-account-label-{:04}", i % (n / 2)),
+                "mixed_width" if i % 4 == 0 => format!("institution-account-reference-{i:04}"),
+                "mixed_width" => "x".to_owned(),
+                "long_repeated" => format!("institution-account-label-{:04}", i % 4),
+                _ => format!("institution-account-label-{i:04}"),
+            })
+            .collect();
+        let rows: Vec<_> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let id = if wide_ids {
+                    [0, u64::MAX][i % 2]
+                } else {
+                    i as u64
+                };
+                (id, name.as_str(), i % 3 == 0)
+            })
+            .collect();
+        let id_distribution = if wide_ids { "wide" } else { "sequential" };
+        let bytes = ncb::encode_ncb_u64_str_bool(&rows).len();
+        eprintln!("NCB {id_distribution}/{case}: {bytes} bytes for {n} rows");
+        group.bench_with_input(BenchmarkId::new(id_distribution, case), &rows, |b, rows| {
+            b.iter(|| ncb::encode_ncb_u64_str_bool(std::hint::black_box(rows)))
+        });
+    }
+    group.finish();
+}
+#[cfg(feature = "bench-internal")]
 fn bench_decode(c: &mut Criterion) {
     let mut group = c.benchmark_group("decode_u64_str_bool");
     for &n in &[1usize, 8, 64, 512, 4096] {
@@ -353,7 +397,7 @@ fn bench_decode(c: &mut Criterion) {
     group.finish();
 }
 #[cfg(feature = "bench-internal")]
-criterion_group!(benches, bench_encode, bench_decode);
+criterion_group!(benches, bench_encode, bench_decode, bench_adaptive_encode);
 #[cfg(feature = "bench-internal")]
 criterion_main!(benches);
 #[cfg(not(feature = "bench-internal"))]

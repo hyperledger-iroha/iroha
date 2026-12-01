@@ -21834,7 +21834,7 @@
               "CANONICAL_REQUEST_MAX_ALIAS_LITERAL_BYTES_V1": "3 * iroha_model_base::name::MAX_NAME_BYTES + 2",
               "CANONICAL_REQUEST_WITNESS_MAX_SIGNATURES_V1": "64",
               "CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1": "3 * 1024 * 1024 / 4",
-              "CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1": "Algorithm::MlDsa.signature_payload_len()"
+              "CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1": "Algorithm::MlDsa87.signature_payload_len()"
             }
           },
           {

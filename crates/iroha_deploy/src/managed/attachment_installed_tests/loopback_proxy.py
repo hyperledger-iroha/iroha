@@ -14,6 +14,7 @@ import threading
 import urllib.parse
 
 
+MAX_CONNECTIONS = 16
 MAX_BODY = 64 * 1024 * 1024
 MAX_CAPTURE = 256 * 1024 * 1024
 
@@ -28,7 +29,7 @@ def run():
         raise ValueError("exactly four numeric-loopback parent validators are required")
     capture_lock = threading.Lock()
     capture_size = 0
-    capacity = threading.BoundedSemaphore(16)
+    capacity = threading.BoundedSemaphore(MAX_CONNECTIONS)
 
     def capture(data):
         nonlocal capture_size
@@ -97,6 +98,8 @@ def run():
     class Server(http.server.ThreadingHTTPServer):
         daemon_threads = True
         block_on_close = False
+        # Admit a burst up to the worker limit and let process_request refuse the excess.
+        request_queue_size = MAX_CONNECTIONS + 1
 
         def get_request(self):
             connection, address = super().get_request()

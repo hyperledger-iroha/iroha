@@ -247,12 +247,22 @@ def has_literal_syntax(source: str, attribute: str) -> bool:
     return any(re.sub(r"\s+", "", masked[match.start():match.end()]) == expected for match in re.finditer(pattern, source))
 
 
+def two_pass_columnar_selector(sources: dict[str, str]) -> Function:
+    """Find the owner that measures both encoded payloads before choosing a tag."""
+    return role(
+        sources,
+        COLUMNAR,
+        lambda item: "letaos_len=aos.len();" in item.code and "letncb_len=ncb.len();" in item.code,
+        "columnar.selection_owner",
+    )
+
+
 def validate_columnar(sources: dict[str, str]) -> None:
     code = _mask_non_code(production(sources[COLUMNAR]))
     for name, expected in COLUMNAR_WIRE_VALUES.items():
         match = re.search(rf"\bconst\s+{name}\s*:\s*u8\s*=\s*(0x[0-9A-Fa-f]+|[0-9]+)(?:u8)?\s*;", code)
         require(match is not None and int(match.group(1), 0) == expected, f"columnar.wire_value:{name}")
-    selection = role(sources, COLUMNAR, lambda item: "ADAPTIVE_TAG_NCB,ncb" in item.code and "ADAPTIVE_TAG_AOS,aos" in item.code, "columnar.selection_owner")
+    selection = two_pass_columnar_selector(sources)
     require("ifncb_len<aos_len{(ADAPTIVE_TAG_NCB,ncb)}else{(ADAPTIVE_TAG_AOS,aos)}" in selection.code, "columnar.aos_wins_equal_length")
     require(has_literal_syntax(selection.raw_body, '#[cfg(feature="adaptive-telemetry")]') and has_literal_syntax(selection.raw_body, '#[cfg(feature="adaptive-telemetry-log")]'), "columnar.telemetry_feature_isolation")
     utf8 = role(sources, COLUMNAR, lambda item: "simdutf8::basic::from_utf8" in item.code, "columnar.utf8_owner")

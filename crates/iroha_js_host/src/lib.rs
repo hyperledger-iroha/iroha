@@ -383,19 +383,7 @@ pub fn validation_fee_verify_current_policy_proof_v1(
             .map_err(|error| napi::Error::from_reason(error.to_string()))?,
     })
 }
-const SUPPORTED_CRYPTO_ALGORITHMS: &[Algorithm] = &[
-    Algorithm::Ed25519,
-    Algorithm::Secp256k1,
-    Algorithm::BlsNormal,
-    Algorithm::BlsSmall,
-    Algorithm::MlDsa,
-    Algorithm::Gost3410_2012_256ParamSetA,
-    Algorithm::Gost3410_2012_256ParamSetB,
-    Algorithm::Gost3410_2012_256ParamSetC,
-    Algorithm::Gost3410_2012_512ParamSetA,
-    Algorithm::Gost3410_2012_512ParamSetB,
-    Algorithm::Sm2,
-];
+const SUPPORTED_CRYPTO_ALGORITHMS: &[Algorithm] = Algorithm::ALL;
 const MAX_KOTODAMA_SOURCE_NAME_BYTES: usize = 4096;
 /// Bounded canonical Kotodama compiler request accepted by the Node binding.
 #[napi(object)]
@@ -1190,10 +1178,12 @@ pub fn crypto_verify(
             Ok(signature) => signature,
             Err(_) => return Ok(false),
         },
-        Algorithm::MlDsa => match iroha_crypto::mldsa65_parse_signature(signature.as_ref()) {
-            Ok(signature) => signature,
-            Err(_) => return Ok(false),
-        },
+        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => {
+            match iroha_crypto::mldsa_parse_signature(suite, signature.as_ref()) {
+                Ok(signature) => signature,
+                Err(_) => return Ok(false),
+            }
+        }
         _ => match Signature::try_from_bytes(signature.as_ref()) {
             Ok(signature) => signature,
             Err(_) => return Ok(false),

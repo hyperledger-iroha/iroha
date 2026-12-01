@@ -67,6 +67,7 @@ use initial_admission::InitialAdmission;
 mod enrollment;
 #[path = "stream_token_custody/renewal.rs"]
 pub(super) mod renewal;
+pub(in crate::managed) use enrollment::DiscoveryCustody;
 pub use enrollment::RetainedCustodyEnrollment;
 
 /// Separate node observation, exact original inclusion and freshly proved current custody.

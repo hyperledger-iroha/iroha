@@ -26,6 +26,44 @@ mod support;
 use support::*;
 
 #[test]
+fn finalized_reservation_duration_starts_at_execution_and_must_still_be_live() {
+    let fixture = fixture();
+    let mut observed = fixture.source.state.lock().unwrap().context;
+    let execution = 10_000;
+    observed.now_unix_ms = execution + 4_000;
+    let reservation = SignerOperationReservationV1 {
+        reservation_id: [1; 32],
+        fence: 1,
+        expires_at_unix_ms: execution + MAX_RESERVATION_MS,
+    };
+    assert!(SignerStreamTokenReservedV1::from_finalized(reservation, execution, observed).is_ok());
+    for (start, now, expires) in [
+        (
+            execution,
+            observed.now_unix_ms,
+            reservation.expires_at_unix_ms + 1,
+        ),
+        (
+            execution,
+            reservation.expires_at_unix_ms,
+            reservation.expires_at_unix_ms,
+        ),
+        (execution, execution - 1, reservation.expires_at_unix_ms),
+        (0, 1, 2),
+    ] {
+        observed.now_unix_ms = now;
+        let invalid = SignerOperationReservationV1 {
+            expires_at_unix_ms: expires,
+            ..reservation
+        };
+        assert!(matches!(
+            SignerStreamTokenReservedV1::from_finalized(invalid, start, observed),
+            Err(SignerOperationErrorV1::ReservationConflict)
+        ));
+    }
+}
+
+#[test]
 fn role11_reservation_source_receives_exact_body_window_and_reviewed_digest() {
     let harness = Harness::new();
     let body = body(0x74);

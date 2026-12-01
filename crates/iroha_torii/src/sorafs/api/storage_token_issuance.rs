@@ -380,6 +380,17 @@ async fn issue_storage_token(
     let token_issue = match issuance_result {
         Ok(token) => token.receive(),
         Err(err) => {
+            if let Some(reason) = signer_unavailability_reason(&err) {
+                error!(reason, "stream token runtime signer unavailable");
+                let mut response = json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "stream token issuance is temporarily unavailable",
+                );
+                response
+                    .headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+                return response;
+            }
             return match &err {
                 StreamTokenIssuerError::IssuanceQuotaExceeded {
                     limit,
@@ -418,21 +429,6 @@ async fn issue_storage_token(
                 | StreamTokenIssuerError::IssuanceQuotaStateUnavailable
                 | StreamTokenIssuerError::ClockRollback { .. } => {
                     error!(?err, "stream token issuance quota state unavailable");
-                    let mut response = json_error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "stream token issuance is temporarily unavailable",
-                    );
-                    response
-                        .headers_mut()
-                        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
-                    response
-                }
-                StreamTokenIssuerError::RuntimeSignerUnavailable
-                | StreamTokenIssuerError::SignerEvidenceInvalid
-                | StreamTokenIssuerError::SignerStateChanged
-                | StreamTokenIssuerError::SignerFinalityUnavailable
-                | StreamTokenIssuerError::SignerClockRollback => {
-                    error!("stream token runtime signer unavailable");
                     let mut response = json_error(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "stream token issuance is temporarily unavailable",
@@ -511,6 +507,18 @@ async fn issue_storage_token(
     ]);
     (StatusCode::OK, response_headers, JsonBody(response)).into_response()
 }
+#[cfg(feature = "app_api")]
+fn signer_unavailability_reason(error: &StreamTokenIssuerError) -> Option<&'static str> {
+    match error {
+        StreamTokenIssuerError::RuntimeSignerUnavailable => Some("runtime_unavailable"),
+        StreamTokenIssuerError::SignerEvidenceInvalid => Some("evidence_invalid"),
+        StreamTokenIssuerError::SignerStateChanged => Some("state_changed"),
+        StreamTokenIssuerError::SignerFinalityUnavailable => Some("finality_unavailable"),
+        StreamTokenIssuerError::SignerClockRollback => Some("clock_rollback"),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "app_api")]
 fn paid_token_pending_response(body: String, client_id: &str, nonce: &str) -> Response {
     let mut headers = HeaderMap::new();

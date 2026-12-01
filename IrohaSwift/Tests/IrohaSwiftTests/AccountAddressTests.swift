@@ -372,7 +372,7 @@ final class AccountAddressTests: XCTestCase {
     }
 
     func testCanonicalIdentityRecognitionDoesNotDependOnSwiftFeatureFlags() {
-        for algorithm in ["ed25519", "secp256k1", "bls_normal", "bls_small", "ml-dsa",
+        for algorithm in ["ed25519", "secp256k1", "bls_normal", "bls_small", "ml-dsa", "ml-dsa-87",
             "gost3410-2012-256-paramset-a", "gost3410-2012-256-paramset-b",
             "gost3410-2012-256-paramset-c", "gost3410-2012-512-paramset-a",
             "gost3410-2012-512-paramset-b", "sm2"] {
@@ -458,9 +458,12 @@ final class AccountAddressTests: XCTestCase {
         }
     }
 
-    func testMlDsaCanonicalIdentityRequiresProtocolSuite65KeyMaterial() throws {
-        let publicKey = Data(repeating: 0xA5, count: 1_952)
-        for algorithm in ["ml-dsa"] {
+    func testMlDsaCanonicalIdentitiesCarryTheirOwnSuiteAndLength() throws {
+        for (algorithm, size, header) in [
+            ("ml-dsa", 1_952, Data([0x02, 0x02, 0x02, 0x07, 0xA0])),
+            ("ml-dsa-87", 2_592, Data([0x02, 0x02, 0x10, 0x0A, 0x20]))
+        ] {
+            let publicKey = Data(repeating: 0xA5, count: size)
             let address = try AccountAddress.fromAccount(
                 publicKey: publicKey,
                 algorithm: algorithm
@@ -468,7 +471,7 @@ final class AccountAddressTests: XCTestCase {
             let canonical = try address.canonicalBytes()
             XCTAssertEqual(
                 Data(canonical.prefix(5)),
-                Data([0x02, 0x02, 0x02, 0x07, 0xA0]),
+                header,
                 algorithm
             )
             XCTAssertEqual(Data(canonical.suffix(publicKey.count)), publicKey, algorithm)

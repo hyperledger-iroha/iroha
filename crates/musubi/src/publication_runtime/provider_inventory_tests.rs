@@ -1,7 +1,60 @@
 // Publisher-side transport and immutable original-set controls. Signed specimens here are
 // transport fixtures; native completion, admission and publication qualification remain separate.
-fn serve_inventory_once(
+fn read_inventory_request(
+    listener: &TcpListener,
+    deadline: std::time::Instant,
+) -> (std::net::TcpStream, Vec<u8>) {
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "inventory request never arrived"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("inventory accept failed: {error}"),
+        }
+    };
+    // Accepted sockets inherit the listener's non-blocking mode on BSD-derived platforms;
+    // reads below must block (bounded by the timeout) instead of failing with WouldBlock.
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 2048];
+    let (start, length) = loop {
+        let count = stream.read(&mut buffer).unwrap();
+        assert_ne!(count, 0);
+        request.extend_from_slice(&buffer[..count]);
+        assert!(request.len() <= 8192);
+        if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            let headers = std::str::from_utf8(&request[..end]).unwrap();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            break (end + 4, length);
+        }
+    };
+    while request.len() < start + length {
+        let count = stream.read(&mut buffer).unwrap();
+        assert_ne!(count, 0);
+        request.extend_from_slice(&buffer[..count]);
+        assert!(request.len() <= 8192);
+    }
+    (stream, request)
+}
+
+fn serve_inventory(
     original: Option<MusubiProviderBundleVerificationAttestationV1>,
+    busy_first: bool,
 ) -> (Url, thread::JoinHandle<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap())
@@ -10,51 +63,19 @@ fn serve_inventory_once(
     listener.set_nonblocking(true).unwrap();
     let server = thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "inventory request never arrived"
-                    );
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("inventory accept failed: {error}"),
-            }
-        };
-        // Accepted sockets inherit the listener's non-blocking mode on BSD-derived platforms;
-        // reads below must block (bounded by the timeout) instead of failing with WouldBlock.
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0u8; 2048];
-        let (start, length) = loop {
-            let count = stream.read(&mut buffer).unwrap();
-            assert_ne!(count, 0);
-            request.extend_from_slice(&buffer[..count]);
-            assert!(request.len() <= 8192);
-            if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                let headers = std::str::from_utf8(&request[..end]).unwrap();
-                let length = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (key, value) = line.split_once(':')?;
-                        key.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap();
-                break (end + 4, length);
-            }
-        };
-        while request.len() < start + length {
-            let count = stream.read(&mut buffer).unwrap();
-            assert_ne!(count, 0);
-            request.extend_from_slice(&buffer[..count]);
-            assert!(request.len() <= 8192);
+        if busy_first {
+            let (mut stream, first) = read_inventory_request(&listener, deadline);
+            let original = original
+                .as_ref()
+                .expect("busy fixture returns the signed original");
+            let offset = first.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            assert_eq!(
+                &first[offset..],
+                norito::encode_canonical(&original.key()).unwrap()
+            );
+            stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         }
+        let (mut stream, request) = read_inventory_request(&listener, deadline);
         let (status, body) = original.map_or_else(
             || ("204 No Content", Vec::new()),
             |original| ("200 OK", norito::encode_canonical(&original).unwrap()),
@@ -135,8 +156,8 @@ fn publisher_inventory_acquires_exact_three_with_manager_identity_and_reuses_ful
     let state = tempdir().unwrap();
     bind_inventory_fixture(&mut fixture, state.path());
     let mut servers = Vec::new();
-    for attestation in &fixture.attestations {
-        let (url, server) = serve_inventory_once(Some(attestation.clone()));
+    for (index, attestation) in fixture.attestations.iter().enumerate() {
+        let (url, server) = serve_inventory(Some(attestation.clone()), index == 1);
         fixture
             .runtime
             .provider_gateways
@@ -278,8 +299,8 @@ fn publisher_inventory_retains_no_partial_set_and_refuses_unknown_provider_befor
     let mut fixture = rebase_fixture();
     let state = tempdir().unwrap();
     bind_inventory_fixture(&mut fixture, state.path());
-    let (first, first_server) = serve_inventory_once(Some(fixture.attestations[0].clone()));
-    let (second, second_server) = serve_inventory_once(None);
+    let (first, first_server) = serve_inventory(Some(fixture.attestations[0].clone()), false);
+    let (second, second_server) = serve_inventory(None, false);
     fixture
         .runtime
         .provider_gateways

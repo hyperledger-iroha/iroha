@@ -508,7 +508,11 @@ mod signature_custody {
         #[cfg(feature = "sm")]
         values.push(Algorithm::Sm2);
         #[cfg(all(feature = "pqc", feature = "bls", feature = "gost", feature = "sm"))]
-        assert_eq!(values.len(), 11, "all shipping algorithms must execute");
+        assert_eq!(
+            values.len(),
+            11,
+            "all algorithms within the Musubi V1 signature bound must execute"
+        );
         values
     }
 
@@ -678,6 +682,17 @@ mod signature_custody {
         Err("Musubi seed-ingress receipt signature failed"),
         Err("Musubi namespace delegation signature failed"),
     ];
+
+    #[cfg(feature = "pqc")]
+    #[test]
+    fn mldsa87_approval_exceeds_the_musubi_v1_signature_bound() {
+        let pair = KeyPair::try_from_seed(vec![0x87; 32], Algorithm::MlDsa87).unwrap();
+        let fixture = fixtures(AccountId::new(pair.public_key().clone()), &[pair]);
+        assert_measured(
+            &fixture,
+            [Err("Musubi approval signature payload length is invalid"); 3],
+        );
+    }
 
     #[test]
     fn every_shipping_algorithm_uses_uncached_borrowed_musubi_signature_validation() {

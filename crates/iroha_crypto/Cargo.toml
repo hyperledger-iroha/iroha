@@ -20,8 +20,9 @@ bfv-test-fixtures = []
 # General application surface. Consensus-only consumers should use
 # `consensus` so they do not pull PQC and batch-verification helpers.
 application = ["rand", "json", "ecc-batch", "bfv-accel", "pqc"]
-# Validators reuse dalek's read-only basepoint table for signing and key generation.
-consensus = ["rand", "bls", "ed25519-dalek/fast"]
+# Select the native Ed25519 kernels on supported CPUs.
+consensus = ["rand", "bls", "ed25519-native", "ed25519-dalek/fast"]
+ed25519-native = ["dep:graviola"]
 # Complete portable shipping node surface.
 node-crypto = ["application", "consensus", "gost", "sm", "rayon"]
 json = ["norito/json"]
@@ -130,6 +131,9 @@ time = { workspace = true, features = ["formatting", "parsing"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 rustix = { version = "1.1.4", features = ["fs"] }
+
+[target.'cfg(any(target_arch = "aarch64", target_arch = "x86_64"))'.dependencies]
+graviola = { version = "0.4.5", default-features = false, optional = true }
 
 [dev-dependencies]
 ml-dsa = { workspace = true }
