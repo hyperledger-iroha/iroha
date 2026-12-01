@@ -707,8 +707,8 @@ An enum with no hook may retain its returned actual value privately through
 complete frame verification. Complete graph funding and prepared enum workspace
 integration remain explicit caller obligations.
 The shared positional and Option prefix kernels bound and borrow each declared
-payload without charging its byte length as an allocation. Element-framed
-`[u8; N]` decoding likewise checks borrowed element prefixes while filling fixed
+payload without charging its byte length as an allocation. For Compact and Fixed
+`[u8; N]` payloads, one pass checks canonical prefixes and copies bytes into fixed
 stack storage without a heap charge. Generic fixed arrays always use their
 encoder's element-framed layout; explicit raw fields and nominal raw-byte types
 retain their fixed-width decoders. Input length never selects an array layout.
@@ -1807,6 +1807,10 @@ before the flag bitset. A dictionary wins exactly when
 blob that exceeds the u32 offset range can still use a representable dictionary.
 Tagged adaptive encoding falls back to AoS if neither representation fits.
 
+For three-column `(u64, &[u8], bool)` rows, the Rust NCB encoder sizes the
+body and writes offsets and borrowed fields directly into its output. The
+adaptive encoder uses AoS if the NCB row count or byte offsets exceed `u32`.
+
 For enum `Code(u32)` values, the Rust adaptive encoder counts the ZigZag
 varint bytes between consecutive codes, including codes separated by `Name`
 rows. The first code occupies four bytes in either layout. For `c >= 2`
@@ -1821,11 +1825,30 @@ a dictionary if its offsets fit. The tagged adaptive helper can use AoS
 when neither NCB representation fits. Lookups scan up to four distinct
 labels of at most eight UTF-8 bytes before building a hash table.
 
+For Rust four-column `(u64, &[u8], u32, bool)` rows, the adaptive encoder
+compares the existing AoS and NCB bodies at every row count. Up to 64 rows
+the size probe chooses AoS on ties. Above 64 rows the encoder calculates
+the sizes before writing and keeps NCB on ties. If the count or concatenated
+byte blob exceeds the NCB `u32` limit, the adaptive encoder uses AoS.
+For a byte field of length `L`, the AoS body pays its active length prefix
+in addition to the payload. When AoS wins above 64 rows, its tag and body share
+one allocation. The encoder reuses the size comparison's upper bound, counting
+exact field-prefix widths only when that bound reaches the NCB size.
+The NCB body aligns the ID column to eight bytes and the offsets
+and values to four bytes. It packs the flags into bits and writes offsets and
+borrowed payloads directly into the sized output buffer.
+
 ## AoS Ad-hoc (Adaptive Columnar)
 
 The `norito::aos` helpers used by adaptive columnar encoders follow the same
 length prefix rules and honor the active `COMPACT_LEN` flag, so embedded AoS
 payloads stay consistent with their parent Norito headers.
+For three- and four-column string or byte rows, the Rust writer sums the active
+length-prefix widths and field sizes before allocating the body. The string
+decoder checks the complete byte-row structure, then validates UTF-8 while
+reusing each name's allocation.
+Compact field lengths below 128 occupy one byte, which the row writer appends
+directly. The count prefix already records the body's compact-length use.
 
 ## Derived Record Layout
 

@@ -1523,6 +1523,9 @@ fn reserve_decode_allocation_units(units: usize) -> Result<(), Error> {
 }
 fn reserve_decode_allocation_u64(length: u64) -> Result<(), Error> {
     budget_scope::with_active(|layers| {
+        if layers.is_empty() {
+            return Ok(());
+        }
         for (index, layer) in decode_attempt::layers_in_order(layers) {
             let limit = limit_to_u64(layer.budget.limits.max_total_allocated_bytes());
             if let Err(attempted) =
@@ -2074,7 +2077,7 @@ pub fn effective_decode_flags() -> Option<u8> {
     current_decode_flags_effective()
 }
 #[inline]
-fn effective_layout_flags() -> u8 {
+pub(crate) fn effective_layout_flags() -> u8 {
     current_decode_flags_effective().unwrap_or_else(default_encode_flags)
 }
 /// True if compact varint length encoding is enabled for the current decode.
@@ -2329,9 +2332,7 @@ pub fn write_len_to_vec(out: &mut Vec<u8>, value: u64) {
 #[doc(hidden)]
 pub fn write_len_to_vec_with_flags(out: &mut Vec<u8>, value: u64, flags: u8) {
     if compact_len_enabled_for_flags(flags) {
-        let mut buf = [0u8; MAX_VARINT_BYTES];
-        let used = encode_varint(value, &mut buf);
-        out.extend_from_slice(&buf[..used]);
+        write_varint_len_to_vec(out, value);
         note_compact_len_emitted();
     } else {
         out.extend_from_slice(&value.to_le_bytes());
@@ -2417,7 +2418,12 @@ pub fn write_varint_len<W: Write>(writer: &mut W, value: u64) -> std::io::Result
     writer.write_all(&buf[..used])
 }
 /// Append a compact varint length prefix regardless of layout flags.
+#[inline]
 pub fn write_varint_len_to_vec(out: &mut Vec<u8>, value: u64) {
+    if value < 0x80 {
+        out.push(value as u8);
+        return;
+    }
     let mut buf = [0u8; MAX_VARINT_BYTES];
     let used = encode_varint(value, &mut buf);
     out.extend_from_slice(&buf[..used]);
@@ -3019,27 +3025,24 @@ pub(crate) fn varint_encoded_len_u64(value: u64) -> usize {
     varint_encoded_len(value)
 }
 fn decode_varint_from_slice(bytes: &[u8]) -> Result<(u64, usize), Error> {
-    if bytes.is_empty() {
-        return Err(Error::LengthMismatch);
+    let (&first, rest) = bytes.split_first().ok_or(Error::LengthMismatch)?;
+    if first < 0x80 {
+        return Ok((u64::from(first), 1));
     }
-    let mut result = 0u64;
-    let mut shift = 0u32;
-    for (idx, byte) in bytes.iter().copied().enumerate().take(MAX_VARINT_BYTES) {
-        let payload = (byte & 0x7f) as u64;
+    let mut result = u64::from(first & 0x7f);
+    for (idx, &byte) in rest.iter().take(MAX_VARINT_BYTES - 1).enumerate() {
+        let shift = 7 * (idx + 1);
+        let payload = u64::from(byte & 0x7f);
         if shift == 63 && payload > 1 {
             return Err(Error::LengthMismatch);
         }
         result |= payload << shift;
         if byte & 0x80 == 0 {
-            let used = idx + 1;
-            if used != varint_encoded_len(result) {
+            // A multi-byte encoding is minimal exactly when its highest group is nonzero.
+            if payload == 0 {
                 return Err(Error::LengthMismatch);
             }
-            return Ok((result, used));
-        }
-        shift += 7;
-        if shift >= 64 {
-            break;
+            return Ok((result, idx + 2));
         }
     }
     Err(Error::LengthMismatch)

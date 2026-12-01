@@ -10,6 +10,26 @@ fn active_count() -> usize {
 }
 
 #[test]
+fn allocation_reservations_observe_an_intervening_budget_scope() {
+    assert_eq!(active_count(), 0);
+    reserve_decode_allocation_u64(u64::MAX).unwrap();
+    let (result, usage) = with_decode_limits_measured(bytes_limit(3), || {
+        reserve_decode_allocation_u64(2)?;
+        reserve_decode_allocation_u64(2)
+    });
+    assert!(matches!(
+        result,
+        Err(Error::TotalAllocationExceeded {
+            attempted: 4,
+            limit: 3
+        })
+    ));
+    assert_eq!(usage.total_allocated_bytes(), 2);
+    assert_eq!(active_count(), 0);
+    reserve_decode_allocation_u64(u64::MAX).unwrap();
+}
+
+#[test]
 fn owned_context_admits_native_control_and_retains_it_through_the_last_clone() {
     let layout = DecodeBudgetContext::allocation_layout();
     let short = iroha_allocation::AllocationBudget::new(layout.size() - 1);

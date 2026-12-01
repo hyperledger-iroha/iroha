@@ -711,7 +711,9 @@ impl Ed25519Sha512 {
             feature = "ed25519-native",
             any(target_arch = "aarch64", target_arch = "x86_64")
         ))]
-        if native::available() {
+        // Graviola's debug CPU probes allocate while checking environment overrides.
+        // Use the stack-only strict equation below for borrowed admission in debug builds.
+        if !cfg!(debug_assertions) && native::available() {
             return native::verify_borrowed(key_payload, signature, message);
         }
         let key = public_key::parse(key_payload).map_err(UncachedRejection::Key)?;
