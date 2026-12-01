@@ -339,6 +339,24 @@ exercise one, two and three blocks respectively. The 128-byte workload takes
 the new path. The M3 Max timings in the preceding table were measured before
 this change. Its separate native comparison is pending.
 
+For the 64 distinct keys and 128-byte messages in that comparison, the
+scheduled verifier takes 53, 90 and 158 Keccak kernel calls for ML-DSA-44,
+-65 and -87 respectively in the verification model, including the challenge.
+The current row-pair layout leaves room to remove at most **one, one and
+zero** more calls by changing their order. These are counts for this corpus.
+
+To obtain the bound, count each useful permutation of one state once. The
+matrix streams take five squeezes each, the challenge takes one, and the
+public key, message representative and commitment take their padded SHAKE256
+block counts. This gives `U = 100, 175, 312` useful permutations. Before
+the last pair of rows is ready, only `64 + (K − 2) × packed_row_bytes`
+commitment input bytes are available. The last `S = 4, 3, 3` commitment
+blocks must therefore run in sequence after all matrix work. A two-state
+kernel needs at least `S + ceil((U − S) / 2)` calls, or 52, 89 and 158.
+The bound assumes one verification at a time and both rows of a pair
+becoming available together. Reducing the cost of a call or decoding its
+output can still reduce verification time at the bound.
+
 ### Reading the challenge sampler in SHAKE256 blocks
 
 The FIPS 204 `SampleInBall` implementation reads one 136-byte SHAKE256 rate
