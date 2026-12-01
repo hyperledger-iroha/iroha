@@ -1564,6 +1564,8 @@ through `KeystoreKeyProvider.withPreference(...)` remains effective for plain
 rejecting substituted public keys and inconsistent input pairs without changing
 the v4 bundle layout.
 
+For standalone ML-DSA-87, use `MlDsa87KeyPair.generate()` or `fromFipsSeed(seed)`. The SDK uses the native FIPS 204 implementation in `connect_norito_bridge` and takes explicit context bytes in `key.sign(context, message)`. Verification takes the raw public key, the same context, the message and the detached signature in `MlDsa87KeyPair.verify`.
+
 ## Resolving Account Aliases
 
 `HttpClientTransport.resolveAccountAlias` posts to Torii's `/v1/aliases/resolve`

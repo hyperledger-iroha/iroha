@@ -300,6 +300,7 @@ impl AccountProfileValidationFixture {
         let static_data = {
             let pipeline_cfg = view.pipeline().clone();
             StaticValidationData {
+                external_signing_definition: None,
                 expected_block_height: 2,
                 max_clock_drift: view.world().parameters().sumeragi().max_clock_drift(),
                 tx_params: view.world().parameters().transaction(),

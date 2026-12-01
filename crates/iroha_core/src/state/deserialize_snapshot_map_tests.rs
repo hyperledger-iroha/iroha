@@ -705,6 +705,7 @@ fn a_baseline_world_excludes_additions_and_independent_profile_storage() {
             "c10_triggers",
             "game_partitions",
             "kagemusha_spartan_programs",
+            "mldsa87_transaction_keys",
             "parliament_anonymous_attempts",
             "parliament_anonymous_boards",
             "parliament_anonymous_due",
@@ -766,6 +767,7 @@ fn a_serving_baseline_snapshot_restores_uninstalled_authority_tables_empty() {
         "c10_triggers",
         "game_partitions",
         "kagemusha_spartan_programs",
+        "mldsa87_transaction_keys",
         "parliament_anonymous_attempts",
         "parliament_anonymous_boards",
         "parliament_anonymous_due",
@@ -836,4 +838,182 @@ fn a_serving_baseline_snapshot_restores_uninstalled_authority_tables_empty() {
         parse_world(&budget, map, &seed).is_err(),
         "an uninstalled member in the snapshot is refused"
     );
+}
+
+#[test]
+fn mldsa87_key_snapshot_requires_selected_originals_and_validates_both_cuts() {
+    use crate::runtime::catalog::additions::MLDSA87_TRANSACTION_KEYS;
+    use iroha_data_model::{
+        Registrable,
+        account::{Account, MultisigMember, MultisigPolicy},
+    };
+    use iroha_test_samples::{ALICE_ID, BOB_ID};
+
+    const MEMBER: &str = "mldsa87_transaction_keys";
+    let mut world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
+    world
+        .set_parameter_for_testing(
+            crate::sumeragi::test_chain::crypto_fixture_policy()
+                .into_parameter()
+                .unwrap(),
+        )
+        .unwrap();
+    let ivm = IVM::new(0);
+    let seed = IvmSeed {
+        ivm: &ivm,
+        _marker: PhantomData,
+    };
+    let budget = AllocationBudget::new(
+        iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+    );
+    let snapshot = |world: &World, include_table: bool| {
+        let uninstalled =
+            crate::runtime::uninstalled_world_members(world.runtime_selection.view().get())
+                .expect("supported selection")
+                .members;
+        let encoded = json::to_json(world).expect("serialize original World and MV predecessor");
+        let members = json_object_members(&encoded).expect("World members");
+        let originals = members
+            .iter()
+            .filter(|(key, _)| {
+                if *key == MEMBER {
+                    include_table
+                } else {
+                    !uninstalled.contains(key)
+                }
+            })
+            .map(|(key, raw)| format!("\"{key}\":{raw}"))
+            .collect::<Vec<_>>();
+        format!("{{{}}}", originals.join(","))
+    };
+    let restore_raw = |input: &str| {
+        let mut map = SnapshotJsonMap::parse_world_fixture(input)?;
+        map.omit_uninstalled_world_members()?;
+        parse_world(&budget, map, &seed)
+    };
+    let restore = |world: &World, include| restore_raw(&snapshot(world, include));
+    let refusal = |world: &World, include: bool| {
+        restore(world, include)
+            .err()
+            .expect("invalid snapshot must be refused")
+            .to_string()
+    };
+    assert!(
+        restore(&world, false)
+            .expect("baseline without future table")
+            .mldsa87_transaction_keys
+            .view()
+            .iter()
+            .next()
+            .is_none()
+    );
+    assert!(refusal(&world, true).contains(MEMBER));
+    crate::runtime::activate_additions_for_testing(&world, MLDSA87_TRANSACTION_KEYS.module)
+        .expect("activate independent enrollment storage");
+    assert!(refusal(&world, false).contains(MEMBER));
+    assert!(
+        restore(&world, true)
+            .expect("selected table starts empty")
+            .mldsa87_transaction_keys
+            .view()
+            .iter()
+            .next()
+            .is_none()
+    );
+
+    let digest = Hash::new(b"original enrollment");
+    let active = MlDsa87TransactionKeyRecordV1::successor(None, 0, Some(digest)).expect("install");
+    let revoked = MlDsa87TransactionKeyRecordV1::successor(Some(active), 1, None).expect("revoke");
+    let write = |account: &AccountId, record| {
+        let mut block = world.block();
+        block
+            .mldsa87_transaction_keys
+            .insert(account.clone(), record);
+        block.commit();
+    };
+    write(&ALICE_ID, active);
+    let original = snapshot(&world, true);
+    let record_json = json::to_json(&active).expect("record encoding");
+    let zero_json = record_json.replace(r#""generation":1"#, r#""generation":0"#);
+    assert_ne!(zero_json, record_json);
+    let malformed = original.replacen(&record_json, &zero_json, 1);
+    assert_ne!(malformed, original);
+    assert!(
+        restore_raw(&malformed).is_err(),
+        "generation zero is not a record"
+    );
+    write(&ALICE_ID, revoked);
+    let restored =
+        restore(&world, true).expect("restore revoked generation and original predecessor");
+    assert_eq!(
+        restored.view().mldsa87_transaction_keys().get(&ALICE_ID),
+        Some(&revoked)
+    );
+    assert_eq!(
+        restored
+            .mldsa87_transaction_keys
+            .block_and_revert()
+            .get(&ALICE_ID),
+        Some(&active)
+    );
+
+    write(&BOB_ID, active);
+    assert!(refusal(&world, true).contains("registered original member"));
+    write(&BOB_ID, revoked);
+    assert!(refusal(&world, true).contains("invalid predecessor ML-DSA-87"));
+    write(&ALICE_ID, revoked);
+    assert_eq!(
+        restore(&world, true)
+            .expect("revoked generation survives the member's departure")
+            .mldsa87_transaction_keys
+            .view()
+            .get(&BOB_ID),
+        Some(&revoked),
+    );
+
+    let impossible = MlDsa87TransactionKeyRecordV1 {
+        key_digest: None,
+        ..active
+    };
+    write(&ALICE_ID, impossible);
+    assert!(refusal(&world, true).contains("invalid current ML-DSA-87"));
+    write(&ALICE_ID, active);
+    assert!(refusal(&world, true).contains("invalid predecessor ML-DSA-87"));
+    let exhausted = MlDsa87TransactionKeyRecordV1 {
+        generation: std::num::NonZeroU64::MAX,
+        ..active
+    };
+    write(&ALICE_ID, exhausted);
+    assert!(refusal(&world, true).contains("invalid current ML-DSA-87"));
+    write(&ALICE_ID, active);
+    assert!(refusal(&world, true).contains("invalid predecessor ML-DSA-87"));
+    let policy = |algorithm| {
+        iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![algorithm])
+            .unwrap()
+            .into_parameter()
+            .unwrap()
+    };
+    let set_policy = |algorithm| {
+        let mut block = world.block();
+        block.set_parameter_for_testing(policy(algorithm)).unwrap();
+        block.commit();
+    };
+    set_policy(iroha_crypto::Algorithm::Secp256k1);
+    assert!(refusal(&world, true).contains("original ordinary algorithm"));
+    set_policy(iroha_crypto::Algorithm::Ed25519);
+    assert!(refusal(&world, true).contains("invalid predecessor ML-DSA-87"));
+    let multisig = AccountId::new_multisig(
+        MultisigPolicy::new(
+            2,
+            [&*ALICE_ID, &*BOB_ID]
+                .into_iter()
+                .map(|account| {
+                    MultisigMember::new(account.expect_single_signatory().clone(), 1).unwrap()
+                })
+                .collect(),
+        )
+        .unwrap(),
+    );
+    write(&multisig, active);
+    assert!(refusal(&world, true).contains("single-key account"));
 }

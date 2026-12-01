@@ -70,22 +70,19 @@ fn without_allocations<T>(operation: impl FnOnce() -> T) -> T {
 
 #[cfg(feature = "pqc")]
 fn verify_facades(key: &PublicKey, signature: &Signature, message: &[u8], valid: bool) {
-    let (algorithm, bytes) = key.to_bytes();
-    let check = |outcome| {
+    let (_, bytes) = key.to_bytes();
+    for outcome in [
+        without_allocations(|| signature.verify(key, message)),
+        without_allocations(|| verify_signature_for_admission(signature, key, message)),
+        without_allocations(|| {
+            pqc_verify_batch_deterministic(&[message], &[signature.payload()], &[bytes], [0; 32])
+        }),
+    ] {
         if valid {
-            assert!(matches!(outcome, Ok(())));
+            assert!(outcome.is_ok());
         } else {
             assert!(matches!(outcome, Err(Error::BadSignature)));
         }
-    };
-    check(without_allocations(|| signature.verify(key, message)));
-    check(without_allocations(|| {
-        verify_signature_for_admission(signature, key, message)
-    }));
-    if algorithm == Algorithm::MlDsa {
-        check(without_allocations(|| {
-            pqc_verify_batch_deterministic(&[message], &[signature.payload()], &[bytes], [0; 32])
-        }));
     }
 }
 
@@ -112,28 +109,46 @@ fn native_known_answer_verifies_cold_and_repeated_without_rust_allocation() {
     ))
     .unwrap();
     let rows = vectors.get("mldsa").unwrap().as_array().unwrap();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut checked = [false; 2];
     for row in rows {
-        let algorithm = match row.get("suite").unwrap().as_str() {
-            Some("mldsa65") => Algorithm::MlDsa,
-            Some("mldsa87") => Algorithm::MlDsa87,
-            _ => continue,
-        };
         let bytes = |field| hex::decode(row.get(field).unwrap().as_str().unwrap()).unwrap();
-        let key = PublicKey::from_bytes(algorithm, &bytes("public_key")).unwrap();
-        let signature = Signature::from_bytes(&bytes("signature"));
         let message = bytes("message");
-        for _ in 0..3 {
-            verify_facades(&key, &signature, &message, true);
-        }
         let mut changed_message = message.clone();
         changed_message.push(0x51);
-        verify_facades(&key, &signature, &changed_message, false);
-        seen.insert(algorithm);
+        match row.get("suite").unwrap().as_str() {
+            Some("mldsa65") => {
+                let key = PublicKey::from_bytes(Algorithm::MlDsa, &bytes("public_key")).unwrap();
+                let signature = Signature::from_bytes(&bytes("signature"));
+                for _ in 0..3 {
+                    verify_facades(&key, &signature, &message, true);
+                }
+                verify_facades(&key, &signature, &changed_message, false);
+                checked[0] = true;
+            }
+            Some("mldsa87") => {
+                use iroha_crypto::mldsa87::{PublicKey, Signature, VerificationError};
+                let key_bytes = bytes("public_key");
+                let signature_bytes = bytes("signature");
+                let key = PublicKey::from_bytes(&key_bytes).unwrap();
+                let signature = Signature::from_bytes(&signature_bytes).unwrap();
+                for _ in 0..3 {
+                    assert_eq!(
+                        without_allocations(|| key.verify(&[], &message, signature)),
+                        Ok(())
+                    );
+                }
+                assert_eq!(
+                    without_allocations(|| key.verify(&[], &changed_message, signature)),
+                    Err(VerificationError::Signature)
+                );
+                checked[1] = true;
+            }
+            _ => {}
+        }
     }
     assert_eq!(
-        seen,
-        std::collections::BTreeSet::from([Algorithm::MlDsa, Algorithm::MlDsa87])
+        checked, [true; 2],
+        "both distinct FIPS 204 suites require native known answers"
     );
 }
 

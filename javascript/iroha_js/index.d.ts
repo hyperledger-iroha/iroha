@@ -94,7 +94,6 @@ export const CRYPTO_ALGORITHMS: Readonly<{
   ED25519: "ed25519";
   SECP256K1: "secp256k1";
   ML_DSA: "ml-dsa";
-  ML_DSA_87: "ml-dsa-87";
   BLS_NORMAL: "bls_normal";
   BLS_SMALL: "bls_small";
   GOST_2012_256_A: "gost3410-2012-256-paramset-a";
@@ -11657,6 +11656,20 @@ export function supportedCryptoAlgorithms(): CryptoAlgorithm[];
 export function normalizeCryptoAlgorithm(
   algorithm?: string,
 ): CryptoAlgorithm;
+
+/** Standalone FIPS 204 ML-DSA-87 key pair held by the native crypto backend. */
+export interface MlDsa87KeyPair {
+  readonly publicKey: Uint8Array;
+  sign(context: Uint8Array, message: Uint8Array): Uint8Array;
+}
+
+/** Raw FIPS 204 functions with an explicit context up to 255 bytes. */
+export const mlDsa87: Readonly<{
+  generate(): MlDsa87KeyPair;
+  fromFipsSeed(seed: Uint8Array): MlDsa87KeyPair;
+  fromPrivateKey(privateKey: Uint8Array): MlDsa87KeyPair;
+  verify(publicKey: Uint8Array, context: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean;
+}>;
 
 export function generateKeyPair(options?: {
   seed?: ArrayBufferView | ArrayBuffer | Buffer;

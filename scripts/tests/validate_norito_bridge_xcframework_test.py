@@ -649,7 +649,9 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
             "soranet_mldsa_parameters",
             "soranet_mldsa_generate_keypair",
             "soranet_mldsa_sign",
+            "soranet_mldsa_sign_with_context",
             "soranet_mldsa_verify",
+            "soranet_mldsa_verify_with_context",
         ):
             with self.subTest(missing=missing):
                 self.payload["required_symbols"] = [

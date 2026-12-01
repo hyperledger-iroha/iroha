@@ -1814,7 +1814,6 @@ private func musubiAlgorithmOrderV1(_ algorithm: String) throws -> UInt8 {
     case "bls_normal": return 2
     case "bls_small": return 3
     case "mldsa", "ml-dsa": return 4
-    case "ml-dsa-87": return 11
     case "gost3410-2012-256-paramset-a": return 5
     case "gost3410-2012-256-paramset-b": return 6
     case "gost3410-2012-256-paramset-c": return 7
@@ -1835,7 +1834,6 @@ private func musubiAlgorithmStaticNameV1(_ algorithm: String) throws -> String {
     case "bls_normal": return "bls_normal"
     case "bls_small": return "bls_small"
     case "mldsa", "ml-dsa": return "ml-dsa"
-    case "ml-dsa-87": return "ml-dsa-87"
     case "gost3410-2012-256-paramset-a": return "gost3410-2012-256-paramset-a"
     case "gost3410-2012-256-paramset-b": return "gost3410-2012-256-paramset-b"
     case "gost3410-2012-256-paramset-c": return "gost3410-2012-256-paramset-c"

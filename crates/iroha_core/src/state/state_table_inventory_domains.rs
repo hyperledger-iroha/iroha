@@ -371,6 +371,35 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
+        reason: "Native implementation module selected for multisig registration at the account identity derived from its specification.",
+        literals: &[r"iroha.multisig.derived_registration.v1"],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Immutable ML-DSA-87 transaction enrollment module and instruction wire identifiers used by the governed catalog and dispatch registry.",
+        literals: &[
+            r"iroha.transaction.mldsa87.key.set.v1",
+            r"iroha.transaction.mldsa87.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Immutable reference closure for the root-wide ML-DSA-87 transaction authorization and signer reservation service.",
+        literals: &[
+            r"iroha.transaction_authorization.mldsa87.v1:external-only:original-member-enrollment:compare-and-set-generation:key-digest:kind0-classic:kind1-generation-key-signature:weighted-canonical-members:primary-first:exact-definition-marker:ordered-generation-check:selected-resource-reserve",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Digest of one enrolled ML-DSA-87 public key, and the FIPS 204 context and signing prehash binding one transaction to its original member, key generation and selected definition.",
+        literals: &[
+            r"iroha:transaction:ml-dsa-87:authorization:v1",
+            r"iroha:transaction:ml-dsa-87:enrollment-key:v1\0",
+            r"iroha:transaction:ml-dsa-87:signing:v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
         reason: "Exact wire identity of the native off-chain signing key instruction, including its built-in dispatch entry. It selects the instruction layout; neither the identifier nor its registration computes a digest or grants the instruction authority",
         literals: &[r"iroha.account.signing_key.set.v1"],
     },

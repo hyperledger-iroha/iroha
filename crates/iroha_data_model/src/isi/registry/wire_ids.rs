@@ -169,6 +169,7 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(crate::isi::game_partition::CancelReservedGameUnitImportV1 => "iroha.game_partition.cancel_import_reservation.v1", register, tolerant),
     // Added after the frozen baseline by the `iroha.account.signing_key.v1` addition.
     built_in_wire_id!(crate::isi::account_signing_key::SetAccountSigningKeyV1 => "iroha.account.signing_key.set.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::mldsa87_transaction_key::SetMlDsa87TransactionKeyV1 => "iroha.transaction.mldsa87.key.set.v1", register, tolerant),
     // Added after the frozen baseline by the `iroha.governance.parliament.anonymous.v1` addition.
     built_in_wire_id!(crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1 => "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1", register, tolerant),
     built_in_wire_id!(crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1 => "iroha.governance.parliament.anonymous.attempt.create.v1", register, tolerant),

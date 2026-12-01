@@ -16,8 +16,7 @@ enum class SigningAlgorithm(
     GOST_2012_256_C(7, "Gost3410_2012_256ParamSetC", "gost3410-2012-256-paramset-c"),
     GOST_2012_512_A(8, "Gost3410_2012_512ParamSetA", "gost3410-2012-512-paramset-a"),
     GOST_2012_512_B(9, "Gost3410_2012_512ParamSetB", "gost3410-2012-512-paramset-b"),
-    SM2(10, "Sm2", "sm2"),
-    ML_DSA_87(11, "MlDsa87", "ml-dsa-87");
+    SM2(10, "Sm2", "sm2");
 
     fun supportsHardwareBackedKeys(): Boolean = this == ED25519
 
@@ -34,7 +33,6 @@ enum class SigningAlgorithm(
                     || normalized == "secpk1" -> SECP256K1
                 normalized == "mldsa"
                     || normalized == "mldsa65" -> ML_DSA
-                normalized == "mldsa87" -> ML_DSA_87
                 normalized == "blsnormal"
                     || normalized == "bls12381g1" -> BLS_NORMAL
                 normalized == "blssmall"

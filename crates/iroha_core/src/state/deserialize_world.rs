@@ -8102,6 +8102,70 @@ fn validate_account_signing_key_persistence(world: &World) -> Result<(), json::E
     validate_account_signing_key_persistence_cut(&keys, &reservations, "predecessor")
 }
 
+/// Validate original account identity and enrollment generation in both retained MV cuts.
+fn validate_mldsa87_transaction_key_persistence(world: &World) -> Result<(), json::Error> {
+    fn validate_cut(
+        keys: &impl mv::storage::StorageReadOnly<AccountId, MlDsa87TransactionKeyRecordV1>,
+        accounts: &impl mv::storage::StorageReadOnly<AccountId, AccountValue>,
+        policy: Option<&iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1>,
+        selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+        cut: &str,
+    ) -> Result<(), json::Error> {
+        let mut occupied = false;
+        let mut active = false;
+        for (account, record) in keys.iter() {
+            occupied = true;
+            active |= record.key_digest.is_some();
+            let reason = if account.try_signatory().is_none() {
+                "enrollment requires an original single-key account"
+            } else if record.key_digest.is_some() && accounts.get(account).is_none() {
+                "an active enrollment requires its registered original member"
+            } else if record.key_digest.is_some()
+                && !crate::runtime::mldsa87_transaction_key_state::original_algorithm_allowed(
+                    account, policy,
+                )
+            {
+                "the active member requires its original ordinary algorithm for revocation"
+            } else if !record.is_valid() {
+                "the generation cannot start revoked or leave a live key without a successor generation"
+            } else {
+                continue;
+            };
+            return Err(json::Error::InvalidField {
+                field: "world.mldsa87_transaction_keys".into(),
+                message: format!("invalid {cut} ML-DSA-87 transaction key record: {reason}"),
+            });
+        }
+        crate::runtime::mldsa87_transaction_key_state::validate_retained_selection(
+            selection, occupied, active,
+        )
+        .map_err(|reason| json::Error::InvalidField {
+            field: "world.mldsa87_transaction_keys".into(),
+            message: format!("invalid {cut} ML-DSA-87 enrollment authority: {reason}"),
+        })
+    }
+    let current_parameters = world.parameters.view();
+    let previous_parameters = world.parameters.predecessor_view();
+    validate_cut(
+        &world.mldsa87_transaction_keys.view(),
+        &world.accounts.view(),
+        current_parameters.get().crypto_policy(),
+        world.runtime_selection.view().get(),
+        "current",
+    )?;
+    validate_cut(
+        &world.mldsa87_transaction_keys.block_and_revert(),
+        &world.accounts.block_and_revert(),
+        previous_parameters
+            .get()
+            .as_ref()
+            .unwrap_or_else(|| current_parameters.get())
+            .crypto_policy(),
+        world.runtime_selection.block_and_revert().get(),
+        "predecessor",
+    )
+}
+
 fn validate_domain_endorsement_index_cut(
     endorsements: &impl StorageReadOnly<HashOf<DomainEndorsement>, DomainEndorsementRecord>,
     by_domain: &impl StorageReadOnly<DomainId, Vec<HashOf<DomainEndorsement>>>,
@@ -9125,6 +9189,8 @@ fn decode_world_fields(
         AccountId,
         iroha_data_model::account::signing_key::AccountSigningKeyRecordV1,
     > = take_required(&mut map, "account_signing_keys")?;
+    let mldsa87_transaction_keys: Storage<AccountId, MlDsa87TransactionKeyRecordV1> =
+        take_required(&mut map, "mldsa87_transaction_keys")?;
     let account_signing_key_reservations: Storage<
         AccountId,
         iroha_data_model::account::signing_key::AccountSigningKeyReservationV1,
@@ -9317,6 +9383,7 @@ fn decode_world_fields(
         game_partitions,
         account_signing_keys,
         account_signing_key_reservations,
+        mldsa87_transaction_keys,
         runtime_obligations,
         runtime_deferred_consents,
         runtime_amx_captures,
@@ -9770,6 +9837,7 @@ fn parse_world(
     validate_da_pin_persistence(&world)?;
     validate_game_partition_persistence(&world)?;
     validate_account_signing_key_persistence(&world)?;
+    validate_mldsa87_transaction_key_persistence(&world)?;
     validator_committee::validate_persisted_progress(&world.view()).map_err(|message| {
         json::Error::InvalidField {
             field: "world.validator_committee".to_owned(),

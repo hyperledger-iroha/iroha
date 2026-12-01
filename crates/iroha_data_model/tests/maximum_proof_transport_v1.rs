@@ -736,3 +736,129 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
         defaults.transaction().max_tx_bytes()
     );
 }
+
+#[cfg(feature = "pqc")]
+fn selected_action_remainder(
+    envelope: &PrivacyRuntimeProofEnvelopeV1,
+    algorithm: Algorithm,
+    count: usize,
+    single: bool,
+) -> u64 {
+    use iroha_data_model::{runtime::definition::DefinitionId, transaction::mldsa87};
+    let definition = DefinitionId([0xab; 32]);
+    let keys: Vec<_> = (1..=count)
+        .map(|i| {
+            let mut seed = [0x7a; 32];
+            seed[..2].copy_from_slice(&u16::try_from(i).unwrap().to_le_bytes());
+            let original = KeyPair::from_seed(seed.to_vec(), algorithm);
+            let selected = iroha_crypto::mldsa87::KeyPair::from_fips_seed(&seed).unwrap();
+            (original, selected)
+        })
+        .collect();
+    let authority = if single {
+        assert_eq!(count, 1);
+        AccountId::new(keys[0].0.public_key().clone())
+    } else {
+        AccountId::new_multisig(
+            MultisigPolicy::new(
+                u16::try_from(count).unwrap(),
+                keys.iter()
+                    .map(|(key, _)| MultisigMember::new(key.public_key().clone(), 1).unwrap())
+                    .collect(),
+            )
+            .unwrap(),
+        )
+    };
+    let (mut builder, _) = transport_builder(envelope, authority);
+    builder.set_creation_time(CREATION_TIME);
+    builder.set_nonce(NonZeroU32::MAX);
+    builder.set_ttl(admissible_ttl());
+    let signers = keys
+        .iter()
+        .map(|(original, key)| mldsa87::SigningMember::MlDsa87 {
+            signer: original.public_key(),
+            generation: NonZeroU64::MAX,
+            key,
+        })
+        .collect::<Vec<_>>();
+    let signed = builder
+        .sign_with_mldsa87_definition(definition, &signers)
+        .unwrap();
+    assert_eq!(signed.signature_count(), count);
+    assert_flag_required_metadata(&signed);
+    assert_eq!(
+        mldsa87::requested_definition(signed.payload()).unwrap(),
+        Some(definition)
+    );
+    let primary = signed.signature().payload().payload();
+    assert_eq!(primary.len(), mldsa87::ML_DSA_87_MEMBER_BYTES);
+    // The model's selected verifier checks the canonical first member equals the duplicate
+    // primary before checking every member proof and original signer membership.
+    let authorization = mldsa87::verify_authorization(&signed, definition, |_| true).unwrap();
+    assert_eq!(authorization.bindings().count(), count);
+    let total = norito::encode_canonical(&signed).unwrap().len();
+    u64::try_from(total - norito::canonical_frame_len(envelope).unwrap()).unwrap()
+}
+
+/// Pin the separate resource geometry of the explicitly selected member format.
+#[test]
+#[cfg(feature = "pqc")]
+fn selected_action_context_is_measured_from_the_signed_transaction() {
+    use iroha_data_model::{
+        parameter::system::resource_coherence::{
+            SELECTED_MLDSA87_ACTION_FRAMING_BYTES, SELECTED_MLDSA87_SIGNER_BYTES,
+            TransactionAuthorizationGeometry,
+        },
+        runtime::definition::DefinitionId,
+    };
+    let geometry = TransactionAuthorizationGeometry::MlDsa87(DefinitionId([0xab; 32]));
+    let limits = PrivacyConsensusLimitsV1::taira_default();
+    let mut ceiling = full_statement_envelope(&limits);
+    ceiling.proof.bytes_mut().bytes = vec![0x5a; limits.max_proof_bytes_per_action as usize];
+    let mut small = ceiling.clone();
+    small.proof.bytes_mut().bytes = vec![0x5a];
+    let mut largest_first = 0;
+    let mut largest_step = 0;
+    for algorithm in Algorithm::ALL {
+        let first = selected_action_remainder(&ceiling, *algorithm, 1, false);
+        let second = selected_action_remainder(&ceiling, *algorithm, 2, false);
+        let single = selected_action_remainder(&ceiling, *algorithm, 1, true);
+        println!(
+            "SELECTED_ACTION_CONTEXT {algorithm} first={first} step={} single={single}",
+            second - first
+        );
+        assert!(single <= SELECTED_MLDSA87_ACTION_FRAMING_BYTES + SELECTED_MLDSA87_SIGNER_BYTES);
+        assert!(
+            second <= SELECTED_MLDSA87_ACTION_FRAMING_BYTES + 2 * SELECTED_MLDSA87_SIGNER_BYTES
+        );
+        largest_first = largest_first.max(first).max(single);
+        largest_step = largest_step.max(second - first);
+    }
+    let mut previous = None;
+    for count in [1, 2, 3, 4, 5, 6, 16, 17, 64, 128, 200] {
+        let bytes = selected_action_remainder(&small, Algorithm::MlDsa, count, false);
+        if let Some((n, before)) = previous
+            && n + 1 == count
+        {
+            largest_step = largest_step.max(bytes - before);
+        }
+        let bound = geometry
+            .maximal_action_transaction_bytes(
+                0,
+                NonZeroU64::new(u64::try_from(count).unwrap()).unwrap(),
+            )
+            .unwrap();
+        assert!(bytes <= bound);
+        previous = Some((count, bytes));
+        println!("SELECTED_ACTION_CONTEXT count={count} bytes={bytes}");
+    }
+    println!(
+        "SELECTED_ACTION_CONTEXT signer={largest_step} framing={}",
+        largest_first - largest_step
+    );
+    assert_eq!(largest_step, SELECTED_MLDSA87_SIGNER_BYTES);
+    assert_eq!(
+        largest_first - largest_step,
+        SELECTED_MLDSA87_ACTION_FRAMING_BYTES
+    );
+}

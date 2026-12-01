@@ -10,7 +10,10 @@
 //! logs, events, metrics, or errors.
 
 mod carrier_envelope;
-pub use carrier_envelope::private_settlement_required_continuation_bytes_v1;
+pub use carrier_envelope::{
+    private_settlement_required_continuation_bytes_v1,
+    private_settlement_required_continuation_bytes_with_authorization,
+};
 mod confidential_encoding;
 mod context;
 pub use context::*;

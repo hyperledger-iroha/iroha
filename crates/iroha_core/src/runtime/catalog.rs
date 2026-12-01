@@ -168,6 +168,7 @@ pub struct ReleaseCatalog {
     retirement_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     c10_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     child_admin_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
+    mldsa87_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     /// Fixed signed-genesis child recipe, compiled once with the immutable catalog.
     child_foundation: Option<(
         RootSelectionV1,
@@ -618,6 +619,7 @@ impl ReleaseCatalog {
             retirement_compositions: BTreeMap::new(),
             c10_compositions: BTreeMap::new(),
             child_admin_compositions: BTreeMap::new(),
+            mldsa87_compositions: BTreeMap::new(),
             child_foundation: None,
             generic_carriers: None,
             parameter_additions: BTreeMap::new(),
@@ -819,6 +821,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::CHILD_ADMIN.module
                 || addition.module == additions::GENERIC_CARRIER_ARTIFACTS.module
                 || addition.module == additions::MULTISIG_REGISTRATION.module
+                || addition.module == additions::MLDSA87_TRANSACTION_KEYS.module
                 || addition.module == additions::CONTRACT_LIFECYCLE.module;
             let (storage_dependencies, interface_dependencies) = if addition.module
                 == additions::NATIVE_GAME_CAPTURE.module
@@ -935,6 +938,18 @@ impl ReleaseCatalog {
         catalog.compile_retirement()?;
         catalog.compile_child_retirement()?;
         catalog.compile_generic_carriers()?;
+        catalog.mldsa87_compositions = catalog.compose_service_addition(
+            additions::MLDSA87_TRANSACTION_KEYS.module,
+            ServiceEntryV1 {
+                name: iroha_data_model::transaction::mldsa87::SERVICE_NAME.into(),
+                reference_closure: iroha_crypto::Hash::new(
+                    iroha_data_model::transaction::mldsa87::SERVICE_CLOSURE,
+                )
+                .into(),
+            },
+            None,
+            None,
+        )?;
         // Every native bundle of the release now exists.
         super::multisig_registration::compile(&mut catalog)?;
         catalog.publish_migrations(migrations)?;
@@ -1355,6 +1370,24 @@ impl ReleaseCatalog {
         effective_height: u64,
         qualification: [u8; 32],
     ) -> Result<ChangeSetV1, CatalogError> {
+        if module == additions::MLDSA87_TRANSACTION_KEYS.module {
+            let composition = self
+                .mldsa87_compositions
+                .get(&current.services_profile)
+                .ok_or_else(|| CatalogError::Addition {
+                    module: module.into(),
+                    reason: "no compiled ML-DSA-87 successor for the selected execution services"
+                        .into(),
+                })?;
+            return self.draft_service_addition(
+                composition,
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
         if module == additions::CHILD_ADMIN.module {
             return self.draft_child_admin(
                 current,

@@ -140,10 +140,6 @@ fn verify_query_signature_for_signer(
             iroha_crypto::mldsa65_validate_signature_encoding(signature.payload())
                 .map_err(|_| SignedQueryValidationError::InvalidSignatureMaterial)?;
         }
-        Ok(iroha_crypto::Algorithm::MlDsa87) => {
-            iroha_crypto::mldsa87_validate_signature_encoding(signature.payload())
-                .map_err(|_| SignedQueryValidationError::InvalidSignatureMaterial)?;
-        }
         _ => {}
     }
     signature
@@ -3646,50 +3642,43 @@ mod candidate {
         }
         #[test]
         fn malformed_mldsa_signature_lengths_rejected_before_verify() {
-            for suite in [
-                iroha_crypto::Algorithm::MlDsa,
-                iroha_crypto::Algorithm::MlDsa87,
+            let keypair = KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::MlDsa)
+                .expect("generate checked ML-DSA query fixture keypair");
+            let make_signed_query = || {
+                QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
+                    FindExecutorDataModel,
+                ))
+                .with_test_authority(AccountId::new(keypair.public_key().clone()))
+                .sign(&keypair)
+            };
+            let signed_query = make_signed_query();
+            let valid_signature = signed_query.signature.0.payload().to_vec();
+            iroha_crypto::mldsa65_parse_signature(&valid_signature)
+                .expect("valid ML-DSA signed query signature parses");
+            for (label, replacement_signature) in [
+                (
+                    "short",
+                    valid_signature[..valid_signature.len() - 1].to_vec(),
+                ),
+                ("overlong", {
+                    let mut payload = valid_signature.clone();
+                    payload.push(0x5C);
+                    payload
+                }),
             ] {
-                let keypair = KeyPair::try_random_with_algorithm(suite)
-                    .expect("generate checked ML-DSA query fixture keypair");
-                let make_signed_query = || {
-                    QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
-                        FindExecutorDataModel,
-                    ))
-                    .with_test_authority(AccountId::new(keypair.public_key().clone()))
-                    .sign(&keypair)
-                };
                 let signed_query = make_signed_query();
-                let valid_signature = signed_query.signature.0.payload().to_vec();
-                iroha_crypto::mldsa_parse_signature(suite, &valid_signature)
-                    .expect("valid ML-DSA signed query signature parses");
-                for (label, replacement_signature) in [
-                    (
-                        "short",
-                        valid_signature[..valid_signature.len() - 1].to_vec(),
-                    ),
-                    ("overlong", {
-                        let mut payload = valid_signature.clone();
-                        payload.push(0x5C);
-                        payload
-                    }),
-                ] {
-                    let signed_query = make_signed_query();
-                    let mut candidate = SignedQueryCandidate {
-                        signature: signed_query.signature,
-                        payload: signed_query.payload,
-                    };
-                    *candidate.signature.0 =
-                        iroha_crypto::Signature::from_bytes(&replacement_signature);
-                    let err = candidate
-                        .into_signed()
-                        .verify_signature()
-                        .err()
-                        .unwrap_or_else(|| {
-                            panic!("{label} ML-DSA signature length must be rejected")
-                        });
-                    assert_eq!(err, SignedQueryValidationError::InvalidSignatureMaterial);
-                }
+                let mut candidate = SignedQueryCandidate {
+                    signature: signed_query.signature,
+                    payload: signed_query.payload,
+                };
+                *candidate.signature.0 =
+                    iroha_crypto::Signature::from_bytes(&replacement_signature);
+                let err = candidate
+                    .into_signed()
+                    .verify_signature()
+                    .err()
+                    .unwrap_or_else(|| panic!("{label} ML-DSA signature length must be rejected"));
+                assert_eq!(err, SignedQueryValidationError::InvalidSignatureMaterial);
             }
         }
         #[test]

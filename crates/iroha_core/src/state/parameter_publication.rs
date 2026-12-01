@@ -134,6 +134,7 @@ pub struct PreparedParameterChange {
     external: Destination<EventBox>,
     internal: Destination<SharedDataEvent>,
     sequence: EventSequence,
+    narrows_crypto_policy: bool,
 }
 impl StateTransaction<'_, '_> {
     /// Prepare all parameter/event backing and validate monetary scope before a writer.
@@ -259,7 +260,19 @@ impl StateTransaction<'_, '_> {
             &self.world.internal_event_buf,
             sequence.preceding_capacity(),
         )?;
+        let narrows_crypto_policy = matches!(next, Parameter::Custom(custom)
+            if custom.id().name().as_ref() == iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::PARAMETER_ID_STR)
+            && current
+                .crypto_policy()
+                .zip(parameters.successor().crypto_policy())
+                .is_some_and(|(before, after)| {
+                    before
+                        .allowed_algorithms()
+                        .iter()
+                        .any(|algorithm| !after.allows(*algorithm))
+                });
         Ok(PreparedParameterChange {
+            narrows_crypto_policy,
             parameters,
             event,
             external,
@@ -291,7 +304,20 @@ impl WorldTransaction<'_, '_> {
                 ParameterRetentionError::StalePredecessor,
             ));
         }
+        if prepared.narrows_crypto_policy {
+            let policy = prepared
+                .parameters
+                .successor()
+                .require_crypto_policy()
+                .map_err(ParameterChangeError::Invalid)?;
+            if self.mldsa87_transaction_keys.iter().any(|(account, record)| {
+                record.key_digest.is_some() && !crate::runtime::mldsa87_transaction_key_state::original_algorithm_allowed(account, Some(policy))
+            }) {
+                return Err(ParameterChangeError::Invalid("ordinary crypto policy must retain the original algorithm of every active ML-DSA-87 enrollment until revocation"));
+            }
+        }
         let PreparedParameterChange {
+            narrows_crypto_policy: _,
             parameters,
             event,
             external,

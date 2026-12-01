@@ -59,8 +59,8 @@ def _require_network_id(value: Any, context: str = "network_id") -> NetworkId:
 
 ED25519_ALGORITHM: Final[str] = "ed25519"
 SECP256K1_ALGORITHM: Final[str] = "secp256k1"
+MlDsa87KeyPair = _crypto.MlDsa87KeyPair
 ML_DSA_ALGORITHM: Final[str] = "ml-dsa"
-ML_DSA_87_ALGORITHM: Final[str] = "ml-dsa-87"
 GOST_3410_2012_256_PARAMSET_A_ALGORITHM: Final[str] = "gost3410-2012-256-paramset-a"
 GOST_3410_2012_256_PARAMSET_B_ALGORITHM: Final[str] = "gost3410-2012-256-paramset-b"
 GOST_3410_2012_256_PARAMSET_C_ALGORITHM: Final[str] = "gost3410-2012-256-paramset-c"
@@ -124,8 +124,8 @@ SM2_DEFAULT_DISTINGUISHED_ID: Final[str] = _crypto.sm2_default_distid()
 __all__ = [
     "ED25519_ALGORITHM",
     "SECP256K1_ALGORITHM",
+    "MlDsa87KeyPair",
     "ML_DSA_ALGORITHM",
-    "ML_DSA_87_ALGORITHM",
     "GOST_3410_2012_256_PARAMSET_A_ALGORITHM",
     "GOST_3410_2012_256_PARAMSET_B_ALGORITHM",
     "GOST_3410_2012_256_PARAMSET_C_ALGORITHM",

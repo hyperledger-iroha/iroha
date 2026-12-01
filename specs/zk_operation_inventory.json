@@ -899,6 +899,10 @@
     "scope": "out",
     "reason": "Off-chain signing key install, rotation and revocation (crates/iroha_core/src/smartcontracts/isi/account_signing_key.rs, specs/account_signing_keys.md). The account itself authorizes it in an ordinary controller-signed transaction; it verifies no proof and carries no ZK or FHE relation."
    },
+   "mldsa87_transaction_key": {
+    "scope": "out",
+    "reason": "The original controller signs enrollment, rotation and revocation of its ML-DSA-87 transaction key under the committed definition. The stored generation and key digest authenticate subsequent transaction signatures. This instruction has no ZK or FHE relation."
+   },
    "governance": {
     "scope": "partial",
     "pattern": "Ballot|Conviction|Parliament",
@@ -10610,6 +10614,11 @@
     {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": ".validate_identifier_claims()"},
     {
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "crate::runtime::mldsa87_transaction_key_state::validate_retained_selection(",
+     "note": "Both current and predecessor snapshot cuts check the selected enrollment authority and its retained records. This protects transaction signature state and verifies no ZK or FHE proof."
+    },
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "symbol": "fn validate_tle_ovn_persistence(world: &World) -> Result<(), json::Error> {"
     },
     {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": "fn validate_tle_ovn_snapshot_network_v1("},
@@ -11364,6 +11373,13 @@
     {
      "token": "restore_validator",
      "name": "validate_ram_lfe_program_policies",
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
+     "name": "validate_retained_selection",
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "count": 1,
      "route": "restore"

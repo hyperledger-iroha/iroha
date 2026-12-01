@@ -45398,6 +45398,7 @@ impl Error {
                     || matches!(
                         error,
                         AcceptTransactionFail::CryptoImplementationUnavailable(_)
+                            | AcceptTransactionFail::AuthorizationDeferred(_)
                     ) =>
             {
                 StatusCode::SERVICE_UNAVAILABLE

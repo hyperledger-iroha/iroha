@@ -22,7 +22,6 @@ _PUBLIC_KEY_SHAPES = {
     0xEA: (2, 48),
     0xEB: (3, 96),
     0xEE: (4, 1952),
-    0x1212: (11, 2592),
     0x1200: (5, 64),
     0x1201: (6, 64),
     0x1202: (7, 64),
@@ -95,7 +94,7 @@ def decode_canonical_public_key_multihash(value: Any, context: str) -> tuple[str
         raise TypeError(f"{context} has an invalid public-key payload length")
     if code == 0xE7 and payload[0] not in (0x02, 0x03):
         raise TypeError(f"{context} has an invalid secp256k1 public-key envelope")
-    if code in (0xEE, 0x1212) and not any(payload):
+    if code == 0xEE and not any(payload):
         raise TypeError(f"{context} has an all-zero ML-DSA public key")
     if code == 0xED and not _is_canonical_prime_order_ed25519_public_key(payload):
         raise TypeError(f"{context} must contain a valid prime-order Ed25519 public key")

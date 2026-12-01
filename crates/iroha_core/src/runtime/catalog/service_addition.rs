@@ -28,6 +28,43 @@ impl Composition {
 }
 
 impl ReleaseCatalog {
+    /// The original enrollment binding selected together with its compiled service and storage.
+    pub(crate) fn mldsa87_enrollment_binding<'a>(
+        &self,
+        selection: &'a RootSelectionV1,
+    ) -> Result<Option<&'a BindingV1>, CatalogError> {
+        use iroha_data_model::{
+            isi::mldsa87_transaction_key::SetMlDsa87TransactionKeyV1, transaction::mldsa87,
+        };
+
+        let wire = SetMlDsa87TransactionKeyV1::WIRE_ID;
+        let Ok(index) = selection
+            .bindings
+            .binary_search_by(|binding| binding.wire_id.as_str().cmp(wire))
+        else {
+            return Ok(None);
+        };
+        let binding = &selection.bindings[index];
+        if !self.service_enabled(
+            selection.services_profile,
+            mldsa87::SERVICE_NAME,
+            iroha_crypto::Hash::new(mldsa87::SERVICE_CLOSURE).into(),
+        )? {
+            return Ok(None);
+        }
+        let compiled = self.mldsa87_compositions.values().any(|composition| {
+            let addition = &composition.addition;
+            composition.services == selection.services_profile
+                && addition.implementation == binding.implementation
+                && addition.interfaces.get(wire) == Some(&binding.interface)
+                && addition
+                    .storage
+                    .get("world.mldsa87_transaction_keys")
+                    .is_some_and(|id| selection.installed_storage.binary_search(id).is_ok())
+        });
+        Ok(compiled.then_some(binding))
+    }
+
     /// Compile every currently supported native service family before publishing migrations.
     pub(super) fn compose_service_addition(
         &mut self,

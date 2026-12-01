@@ -326,7 +326,6 @@ mod digest_function_public {
     const SECP_256_K1: DigestFunction = 0xe7;
     // Provisional multicodec for ML‑DSA (Dilithium3) public keys; align with upstream when assigned.
     const ML_DSA_DILITHIUM3_PK: DigestFunction = 0xee;
-    const ML_DSA_87_PK: DigestFunction = 0x1212;
     // Provisional multicodec assignments for TC26 parameter sets; replace with canonical codes once allocated.
     const GOST_3410_2012_256_A: DigestFunction = 0x1200;
     const GOST_3410_2012_256_B: DigestFunction = 0x1201;
@@ -344,7 +343,6 @@ mod digest_function_public {
             BLS12_381_G1 => Algorithm::BlsNormal,
             BLS12_381_G2 => Algorithm::BlsSmall,
             ML_DSA_DILITHIUM3_PK => Algorithm::MlDsa,
-            ML_DSA_87_PK => Algorithm::MlDsa87,
             GOST_3410_2012_256_A => Algorithm::Gost3410_2012_256ParamSetA,
             GOST_3410_2012_256_B => Algorithm::Gost3410_2012_256ParamSetB,
             GOST_3410_2012_256_C => Algorithm::Gost3410_2012_256ParamSetC,
@@ -363,7 +361,6 @@ mod digest_function_public {
             Algorithm::Ed25519 => ED_25519,
             Algorithm::Secp256k1 => SECP_256_K1,
             Algorithm::MlDsa => ML_DSA_DILITHIUM3_PK,
-            Algorithm::MlDsa87 => ML_DSA_87_PK,
             Algorithm::Gost3410_2012_256ParamSetA => GOST_3410_2012_256_A,
             Algorithm::Gost3410_2012_256ParamSetB => GOST_3410_2012_256_B,
             Algorithm::Gost3410_2012_256ParamSetC => GOST_3410_2012_256_C,
@@ -382,7 +379,6 @@ mod digest_function_private {
     const SECP_256_K1: DigestFunction = 0x1301;
     // Provisional multicodec for ML‑DSA (Dilithium3) private keys; align with upstream when assigned.
     const ML_DSA_DILITHIUM3_SK: DigestFunction = 0x130b;
-    const ML_DSA_87_SK: DigestFunction = 0x1319;
     // Provisional multicodec assignments for TC26 private keys.
     const GOST_3410_2012_256_A: DigestFunction = 0x130c;
     const GOST_3410_2012_256_B: DigestFunction = 0x130d;
@@ -400,7 +396,6 @@ mod digest_function_private {
             BLS12_381_G1 => Algorithm::BlsNormal,
             BLS12_381_G2 => Algorithm::BlsSmall,
             ML_DSA_DILITHIUM3_SK => Algorithm::MlDsa,
-            ML_DSA_87_SK => Algorithm::MlDsa87,
             GOST_3410_2012_256_A => Algorithm::Gost3410_2012_256ParamSetA,
             GOST_3410_2012_256_B => Algorithm::Gost3410_2012_256ParamSetB,
             GOST_3410_2012_256_C => Algorithm::Gost3410_2012_256ParamSetC,
@@ -416,7 +411,6 @@ mod digest_function_private {
             Algorithm::Ed25519 => ED_25519,
             Algorithm::Secp256k1 => SECP_256_K1,
             Algorithm::MlDsa => ML_DSA_DILITHIUM3_SK,
-            Algorithm::MlDsa87 => ML_DSA_87_SK,
             Algorithm::Gost3410_2012_256ParamSetA => GOST_3410_2012_256_A,
             Algorithm::Gost3410_2012_256ParamSetB => GOST_3410_2012_256_B,
             Algorithm::Gost3410_2012_256ParamSetC => GOST_3410_2012_256_C,

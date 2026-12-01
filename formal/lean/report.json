@@ -3,8 +3,8 @@
  "subject": {
   "kind": "isi_catalog",
   "name": "Iroha Special Instructions",
-  "registered": 453,
-  "covered": 453
+  "registered": 454,
+  "covered": 454
  },
  "checkers": [
   {
@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3606,
+  "proved": 3614,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -42598,7 +42598,8 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_alias_dataspace_bootstrap_grant(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_hijiri_parameters(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_da_ingest_admission_policy(",
-    "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events("
+    "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events(",
+    "crates/iroha_core/src/state/parameter_publication.rs::pub(crate) fn install_parameter_change("
    ],
    "obligations": [
     {
@@ -43471,6 +43472,118 @@
      "kind": "witness",
      "status": "proved",
      "title": "(Iroha.Isi.Runtime.Parameters.setTransaction Iroha.Isi.Witness.RuntimeParameter.env { id := 1 }\n        Iroha.Isi.Runtime.Parameters.TxKey.signatures 5).succeeds\n    Iroha.Isi.Witness.RuntimeParameter.world =\n  true",
+     "location": null,
+     "axioms": [],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.transaction.mldsa87.key.set.v1",
+   "kind": "Runtime",
+   "model": "Iroha.Isi.Runtime.TransactionEnrollment.enroll",
+   "rust": [
+    "crates/iroha_core/src/runtime/mldsa87_transaction.rs::impl Execute for SetMlDsa87TransactionKeyV1 {",
+    "crates/iroha_core/src/runtime/mldsa87_transaction.rs::pub(crate) fn capture_enrollment(",
+    "crates/iroha_data_model/src/transaction/mldsa87_enrollment.rs::pub fn successor(",
+    "crates/iroha_data_model/src/transaction/mldsa87_enrollment.rs::pub fn is_valid(",
+    "crates/iroha_core/src/runtime/mldsa87_transaction_key_state.rs::pub(crate) fn original_algorithm_allowed("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Runtime.TransactionEnrollment.enroll_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (r : Iroha.Isi.Runtime.TransactionEnrollment.Request)\n  (w w' : Iroha.World Iroha.Isi.Runtime.TransactionEnrollment.State),\n  (Iroha.Isi.Runtime.TransactionEnrollment.enroll r).run w = Except.ok ((), w') ↔\n    w.ledger.account r.member = true ∧\n      Iroha.Isi.Runtime.TransactionEnrollment.admissible w.fam r = true ∧\n        w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Runtime.TransactionEnrollment.next w.fam r }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.TransactionEnrollment.enroll_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (r : Iroha.Isi.Runtime.TransactionEnrollment.Request),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Runtime.TransactionEnrollment.enroll r)",
+     "location": null,
+     "axioms": [],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.TransactionEnrollment.original_controller",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.Runtime.TransactionEnrollment.Request}\n  {w w' : Iroha.World Iroha.Isi.Runtime.TransactionEnrollment.State},\n  (Iroha.Isi.Runtime.TransactionEnrollment.enroll r).run w = Except.ok ((), w') →\n    w.fam.source = some r ∧ w.ledger.account r.member = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.TransactionEnrollment.advances",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.Runtime.TransactionEnrollment.Request}\n  {w w' : Iroha.World Iroha.Isi.Runtime.TransactionEnrollment.State},\n  (Iroha.Isi.Runtime.TransactionEnrollment.enroll r).run w = Except.ok ((), w') →\n    w'.fam.rows r.member = some (Iroha.Isi.Runtime.TransactionEnrollment.generation w.fam r.member + 1, r.digest) ∧\n      w'.fam.source = none",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.TransactionEnrollment.live_key_keeps_revocation",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.Runtime.TransactionEnrollment.Request}\n  {w w' : Iroha.World Iroha.Isi.Runtime.TransactionEnrollment.State},\n  (Iroha.Isi.Runtime.TransactionEnrollment.enroll r).run w = Except.ok ((), w') →\n    r.digest.isSome = true → w.fam.canRevoke r.member = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.TransactionEnrollment.terminal_generation_revokes",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.Runtime.TransactionEnrollment.Request}\n  {w w' : Iroha.World Iroha.Isi.Runtime.TransactionEnrollment.State},\n  (Iroha.Isi.Runtime.TransactionEnrollment.enroll r).run w = Except.ok ((), w') →\n    r.expected + 1 = 2 ^ 64 - 1 → r.digest = none",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.TransactionEnrollment.other_member",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.Runtime.TransactionEnrollment.Request}\n  {w w' : Iroha.World Iroha.Isi.Runtime.TransactionEnrollment.State},\n  (Iroha.Isi.Runtime.TransactionEnrollment.enroll r).run w = Except.ok ((), w') →\n    ∀ {other : Iroha.AccountId}, other ≠ r.member → w'.fam.rows other = w.fam.rows other",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.TransactionEnrollment.first_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Runtime.TransactionEnrollment.enroll Iroha.Isi.Runtime.TransactionEnrollment.first).succeeds\n    Iroha.Isi.Runtime.TransactionEnrollment.initial =\n  true",
      "location": null,
      "axioms": [],
      "counterexample": null,

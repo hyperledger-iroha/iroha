@@ -475,12 +475,12 @@
         {
           "stage": "queue",
           "path": "crates/iroha_core/src/gossiper.rs",
-          "contains": "AcceptedTransaction::accept_gossip_entrypoint_with_payload_and_prepared_metadata( candidate.entrypoint, Arc::clone(&candidate.payload), candidate.entrypoint_hash, self.state.network_id_ref(), max_clock_drift, tx_limits, crypto_policy, candidate.prepared.as_ref(), candidate.ed25519_prechecked, )"
+          "contains": "AcceptedTransaction::accept_gossip_entrypoint_with_payload_and_prepared_metadata( candidate.entrypoint, Arc::clone(&candidate.payload), candidate.entrypoint_hash, state, max_clock_drift, tx_limits, crypto_policy, candidate.prepared.as_ref(), candidate .precheck_rejection .take() .map_or(Ok(candidate.ed25519_prechecked), Err), )"
         },
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/tx.rs",
-          "contains": "if tx_encoded_len > max_tx_bytes {"
+          "contains": "let cap = limits.max_tx_bytes().get(); if size > cap {"
         },
         {
           "stage": "follower",
@@ -577,7 +577,7 @@
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/tx.rs",
-          "contains": "Self::ensure_signature_limit(signature_count, &limits)?;"
+          "contains": "Self::ensure_signature_limit(tx.signature_count(), &limits)?;"
         }
       ],
       "tests": [
@@ -965,7 +965,7 @@
     {
       "id": "transaction.max_signer_bytes",
       "group": "transaction",
-      "what": "Canonical bytes one more signer adds to a signed transaction: its multisig member key and signature entry with their framing and length-prefix growth, for the largest supported signature algorithm (ML-DSA). The per-signer term of a maximal privacy action's required context.",
+      "what": "Canonical bytes one more signer adds to a signed transaction: its multisig member key and signature entry with their framing and length-prefix growth, for the largest original V1 signature algorithm (ML-DSA-65). The per-signer term of a maximal privacy action's required context.",
       "unit": "bytes",
       "value": 14470,
       "source": "constant",
@@ -983,7 +983,7 @@
         {
           "stage": "follower",
           "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
-          "contains": ".checked_mul(MAX_TRANSACTION_SIGNER_BYTES)?"
+          "contains": "Self::Original => MAX_TRANSACTION_SIGNER_BYTES,"
         }
       ],
       "tests": [
@@ -1021,7 +1021,7 @@
         {
           "stage": "follower",
           "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
-          "contains": ".checked_add(MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES)?"
+          "contains": "Self::Original => MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES,"
         }
       ],
       "tests": [
@@ -1031,6 +1031,84 @@
           "features": [
             "privacy-exact12-conformance"
           ]
+        }
+      ]
+    },
+    {
+      "id": "transaction.mldsa87_max_signer_bytes",
+      "group": "transaction",
+      "what": "Maximum canonical bytes per signer when the root selects the ML-DSA-87 transaction authorization service, including its 7,228-byte enrolled member proof, original controller identity and Norito length prefixes.",
+      "unit": "bytes",
+      "value": 22309,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+        "symbol": "SELECTED_MLDSA87_SIGNER_BYTES",
+        "kind": "const",
+        "expr": "22_309"
+      },
+      "inclusive": true,
+      "fixed": true,
+      "framing": "Measured across all original controller algorithms and up to 200 real enrolled signers. The owning integration test crosses compact length prefixes.",
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "contains": "Self::MlDsa87(_) => SELECTED_MLDSA87_SIGNER_BYTES,"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/tests/maximum_proof_transport_v1.rs",
+          "name": "selected_action_context_is_measured_from_the_signed_transaction",
+          "features": [
+            "pqc",
+            "privacy-exact12-conformance"
+          ]
+        },
+        {
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "name": "selected_resource_limits_check_the_exact_height_and_keep_the_original_cleanup_reserve"
+        }
+      ]
+    },
+    {
+      "id": "transaction.mldsa87_maximal_action_framing_bytes",
+      "group": "transaction",
+      "what": "Fixed canonical framing of a maximal privacy action under the selected ML-DSA-87 authorization service, including the duplicate primary and signed definition marker.",
+      "unit": "bytes",
+      "value": 15149,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+        "symbol": "SELECTED_MLDSA87_ACTION_FRAMING_BYTES",
+        "kind": "const",
+        "expr": "15_149"
+      },
+      "inclusive": true,
+      "fixed": true,
+      "framing": "Measured at the ceiling action size with the original ML-DSA-65 controller and a real enrolled signer, above the largest per-signer increment.",
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "contains": "Self::MlDsa87(_) => SELECTED_MLDSA87_ACTION_FRAMING_BYTES,"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/tests/maximum_proof_transport_v1.rs",
+          "name": "selected_action_context_is_measured_from_the_signed_transaction",
+          "features": [
+            "pqc",
+            "privacy-exact12-conformance"
+          ]
+        },
+        {
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "name": "selected_resource_limits_check_the_exact_height_and_keep_the_original_cleanup_reserve"
         }
       ]
     },
@@ -12705,12 +12783,12 @@
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/resource_coherence.rs",
-          "contains": "validate_successor_resource_limits( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next_cap, after_next_cap, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), )"
+          "contains": "validate_successor_resource_limits_with_authorization( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next_cap, after_next_cap, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), |height| { definition_at(height).map_or( TransactionAuthorizationGeometry::Original, TransactionAuthorizationGeometry::MlDsa87, ) }, )"
         },
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/resource_coherence.rs",
-          "contains": "validate_successor_resource_limits( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next, after_next, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), )"
+          "contains": "validate_successor_resource_limits_with_authorization( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next, after_next, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), |height| { definition_at(height).map_or( TransactionAuthorizationGeometry::Original, TransactionAuthorizationGeometry::MlDsa87, ) }, )"
         },
         {
           "stage": "follower",
@@ -12786,7 +12864,7 @@
     {
       "id": "privacy_action_context_fits_transaction",
       "expr": "proof.privacy_max_action_bytes + transaction.maximal_action_framing_bytes + transaction.max_signatures * transaction.max_signer_bytes <= transaction.max_tx_bytes",
-      "why": "One maximal privacy action and its required context fit the transaction cap: the action envelope (at most max_action_bytes, which holds the proof, the whole statement and the envelope allowance), the measured transaction framing with the admissible authority fee intent, lifetime and nonce and the tx_sequence and expires_at_height metadata the governed require_sequence and require_height_ttl flags make mandatory (measured at u64::MAX, so the relation holds whatever the flags say), and the measured worst bytes of each permitted signer. Admitted signing algorithms are node-local, so the per-signer term is the largest algorithm's. Pure policy checks and the executed-genesis, governance and restore hooks check every successor height's privacy profile against the committed transaction and signature caps, with exact and one-over tests at each; a rejected candidate changes no parameter. At the defaults it needs 9,938,553 of the 10,485,760 bytes, and the largest signature cap the default transaction cap admits is 53.",
+      "why": "One maximal privacy action and its required context fit the transaction cap: the action envelope (at most max_action_bytes, which holds the proof, the whole statement and the envelope allowance), the measured transaction framing with the admissible authority fee intent, lifetime and nonce and the tx_sequence and expires_at_height metadata the governed require_sequence and require_height_ttl flags make mandatory (measured at u64::MAX, so the relation holds whatever the flags say), and the measured worst bytes of each permitted signer. Admitted signing algorithms are node-local, so the per-signer term is the largest algorithm's. Pure policy checks and the executed-genesis, governance and restore hooks check every successor height's privacy profile against the committed transaction and signature caps, with exact and one-over tests at each; a rejected candidate changes no parameter. At the defaults it needs 9,938,553 of the 10,485,760 bytes, and the largest signature cap the default transaction cap admits is 53. This relation uses the original V1 authorization geometry.",
       "expect": {
         "today": "holds",
         "x2_target": "holds"
@@ -12831,7 +12909,7 @@
         {
           "stage": "follower",
           "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
-          "contains": "validate_privacy_action_context(max_transaction_bytes, max_signatures, limits)"
+          "contains": "validate_privacy_action_context_with_authorization( max_transaction_bytes, max_signatures, limits, geometry_at(effective_height), )"
         },
         {
           "stage": "follower",
@@ -12841,12 +12919,57 @@
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/resource_coherence.rs",
-          "contains": "validate_successor_resource_limits( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next_cap, after_next_cap, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), )"
+          "contains": "validate_successor_resource_limits_with_authorization( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next_cap, after_next_cap, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), |height| { definition_at(height).map_or( TransactionAuthorizationGeometry::Original, TransactionAuthorizationGeometry::MlDsa87, ) }, )"
         },
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/resource_coherence.rs",
-          "contains": "validate_successor_resource_limits( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next, after_next, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), )"
+          "contains": "validate_successor_resource_limits_with_authorization( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next, after_next, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), |height| { definition_at(height).map_or( TransactionAuthorizationGeometry::Original, TransactionAuthorizationGeometry::MlDsa87, ) }, )"
+        }
+      ]
+    },
+    {
+      "id": "selected_mldsa87_privacy_action_context_fits_transaction",
+      "expr": "proof.privacy_max_action_bytes + transaction.mldsa87_maximal_action_framing_bytes + transaction.max_signatures * transaction.mldsa87_max_signer_bytes <= transaction.max_tx_bytes",
+      "why": "When the root opts into the ML-DSA-87 signing definition, its maximum action, measured selected framing and enrolled signer reserve must fit. The same check applies to pending privacy boundaries and activation.",
+      "expect": {
+        "today": "holds",
+        "x2_target": "holds"
+      },
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/tests/maximum_proof_transport_v1.rs",
+          "name": "selected_action_context_is_measured_from_the_signed_transaction",
+          "features": [
+            "pqc",
+            "privacy-exact12-conformance"
+          ]
+        },
+        {
+          "path": "crates/iroha_core/src/resource_coherence/tests.rs",
+          "name": "governed_mldsa87_activation_and_restore_require_the_selected_action_geometry"
+        }
+      ],
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "contains": "validate_privacy_action_context_with_authorization( max_transaction_bytes, max_signatures, limits, geometry_at(effective_height), )"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "contains": "if required_transaction_bytes > max_transaction_bytes.get() { return Err( ResourceCoherenceError::PrivacyActionContextExceedsTransaction {"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/resource_coherence.rs",
+          "contains": "validate_successor_resource_limits_with_authorization( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next_cap, after_next_cap, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), |height| { definition_at(height).map_or( TransactionAuthorizationGeometry::Original, TransactionAuthorizationGeometry::MlDsa87, ) }, )"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/resource_coherence.rs",
+          "contains": "validate_successor_resource_limits_with_authorization( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next, after_next, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), |height| { definition_at(height).map_or( TransactionAuthorizationGeometry::Original, TransactionAuthorizationGeometry::MlDsa87, ) }, )"
         }
       ]
     },
@@ -21834,7 +21957,7 @@
               "CANONICAL_REQUEST_MAX_ALIAS_LITERAL_BYTES_V1": "3 * iroha_model_base::name::MAX_NAME_BYTES + 2",
               "CANONICAL_REQUEST_WITNESS_MAX_SIGNATURES_V1": "64",
               "CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1": "3 * 1024 * 1024 / 4",
-              "CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1": "Algorithm::MlDsa87.signature_payload_len()"
+              "CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1": "Algorithm::MlDsa.signature_payload_len()"
             }
           },
           {

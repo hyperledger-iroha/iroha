@@ -2124,11 +2124,14 @@ pub async fn handler_bundle_submit(
     let (max_carrier_bytes, max_participants) = match &carrier {
         ExactPrivateSettlementCarrierV1::RegisterPrepare(register) => {
             validate_phase_manifest_policy(&app, manifest, height).map_err(|_| invalid())?;
-            let config = active_config(&app, height).map_err(|_| invalid())?;
+            let view = app.state.view();
+            let config = active_config_at_view(height, &view).map_err(|_| invalid())?;
             let reserved =
-                iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
+                iroha_data_model::nexus::private_settlement_required_continuation_bytes_with_authorization(
                     &transaction,
                     &register.barrier,
+                    iroha_core::runtime::transaction_authorization_geometry(view.world().runtime_selection(), height.saturating_add(1))
+                        .map_err(|_| crate::Error::AppServiceUnavailable { code: "private_settlement_authorization_unavailable", message: "private-settlement authorization is unavailable".to_owned() })?,
                 )
                 .map_err(|_| invalid())?;
             if reserved > config.max_carrier_bytes {

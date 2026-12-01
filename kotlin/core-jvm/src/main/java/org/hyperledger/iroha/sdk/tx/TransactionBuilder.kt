@@ -48,7 +48,6 @@ class TransactionBuilder(
             val expectedLength = when (algorithm) {
                 SigningAlgorithm.ED25519 -> SignatureAdmission.ED25519_SIGNATURE_LENGTH
                 SigningAlgorithm.ML_DSA -> SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH
-                SigningAlgorithm.ML_DSA_87 -> SignatureAdmission.ML_DSA_87_SIGNATURE_LENGTH
                 else -> throw SigningException("${algorithm.providerName} signer returned no signature")
             }
             throw SigningException(

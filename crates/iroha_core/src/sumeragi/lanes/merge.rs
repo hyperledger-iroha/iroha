@@ -801,6 +801,7 @@ fn load(
 /// The per-transaction checks a block applies (`ValidBlock` static validation): a merged
 /// transaction failing one is dropped instead of invalidating the global block.
 struct Admissibility<'policy> {
+    selection: &'policy iroha_data_model::runtime::definition::RootSelectionV1,
     network: iroha_data_model::NetworkId,
     max_clock_drift: Duration,
     limits: iroha_data_model::parameter::TransactionParameters,
@@ -816,6 +817,7 @@ impl<'policy> Admissibility<'policy> {
             )
         })?;
         Ok(Self {
+            selection: view.world().runtime_selection(),
             network: *view.network_id(),
             max_clock_drift: parameters.sumeragi().max_clock_drift(),
             limits: parameters.transaction(),
@@ -831,7 +833,7 @@ impl<'policy> Admissibility<'policy> {
         {
             return Ok(false);
         }
-        match AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+        match AcceptedTransaction::accept_borrowed_at_root(
             tx,
             &self.network,
             self.max_clock_drift,
@@ -839,6 +841,8 @@ impl<'policy> Admissibility<'policy> {
             self.policy,
             now,
             false,
+            self.selection,
+            block.header().height().get(),
         ) {
             Ok(_) => {}
             Err(error) => match error.into_execution_deferred() {

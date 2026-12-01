@@ -1605,10 +1605,8 @@ fn verify_signature_hex(
     let signature = match algorithm {
         Algorithm::Ed25519 => iroha_crypto::ed25519_parse_signature(&signature_bytes)
             .map_err(|_| TryReadError::SignatureMalformed(signature_hex.to_owned()))?,
-        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => {
-            iroha_crypto::mldsa_parse_signature(suite, &signature_bytes)
-                .map_err(|_| TryReadError::SignatureMalformed(signature_hex.to_owned()))?
-        }
+        Algorithm::MlDsa => iroha_crypto::mldsa65_parse_signature(&signature_bytes)
+            .map_err(|_| TryReadError::SignatureMalformed(signature_hex.to_owned()))?,
         _ => Signature::try_from_bytes(&signature_bytes)
             .map_err(|_| TryReadError::SignatureMalformed(signature_hex.to_owned()))?,
     };

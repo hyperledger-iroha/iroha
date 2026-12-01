@@ -15,8 +15,20 @@ int soranet_mldsa_sign(uint32_t suite_id,
     const uint8_t *secret_key, size_t secret_key_len,
     const uint8_t *message, size_t message_len,
     uint8_t *signature_out, size_t signature_len);
+
+int soranet_mldsa_sign_with_context(uint32_t suite_id,
+    const uint8_t *secret_key, size_t secret_key_len,
+    const uint8_t *context, size_t context_len,
+    const uint8_t *message, size_t message_len,
+    uint8_t *signature_out, size_t signature_len);
 int soranet_mldsa_verify(uint32_t suite_id,
     const uint8_t *public_key, size_t public_key_len,
+    const uint8_t *message, size_t message_len,
+    const uint8_t *signature, size_t signature_len);
+
+int soranet_mldsa_verify_with_context(uint32_t suite_id,
+    const uint8_t *public_key, size_t public_key_len,
+    const uint8_t *context, size_t context_len,
     const uint8_t *message, size_t message_len,
     const uint8_t *signature, size_t signature_len);
 
@@ -237,7 +249,9 @@ static NoritoBridgeExportReference volatile required_exports[] = {
     (NoritoBridgeExportReference)soranet_mldsa_generate_keypair,
     (NoritoBridgeExportReference)soranet_mldsa_parameters,
     (NoritoBridgeExportReference)soranet_mldsa_sign,
+    (NoritoBridgeExportReference)soranet_mldsa_sign_with_context,
     (NoritoBridgeExportReference)soranet_mldsa_verify,
+    (NoritoBridgeExportReference)soranet_mldsa_verify_with_context,
 };
 
 size_t iroha_norito_bridge_retain_exports(void) {

@@ -36,16 +36,3 @@ def test_canonical_literals_return_their_ordering_key():
 def test_noncanonical_literals_are_rejected_with_context(literal):
     with pytest.raises(TypeError, match="signer"):
         decode_canonical_public_key_multihash(literal, "signer")
-
-
-def test_mldsa_public_multicodecs_bind_the_suite_and_length():
-    for code, length, ordinal in [("ee01", 1952, 4), ("9224", 2592, 11)]:
-        header = code + bytes([128 | (length & 127), length >> 7]).hex()
-        literal = header + "A5" * length
-        assert decode_canonical_public_key_multihash(literal, "signer") == (
-            literal, (ordinal, bytes([0xA5]) * length)
-        )
-        other_code = "9224" if ordinal == 4 else "ee01"
-        for malformed in (other_code + literal[len(code):], header + "00" * length):
-            with pytest.raises(TypeError, match="signer"):
-                decode_canonical_public_key_multihash(malformed, "signer")

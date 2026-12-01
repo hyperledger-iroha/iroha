@@ -6551,6 +6551,7 @@ impl Executor {
         state_transaction.current_direct_privacy_instruction_index = None;
         state_transaction.clear_direct_parliament_candidate_testing();
         state_transaction.child_runtime_admin_entrypoint = None;
+        state_transaction.mldsa87_enrollment = None;
         state_transaction.current_direct_sccp_forgery = false;
         state_transaction.clear_direct_sccp_pause();
         state_transaction.current_direct_kagemusha_load_instruction_index = None;
@@ -6943,6 +6944,16 @@ impl Executor {
                         index,
                         contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
                     );
+                    state_transaction.mldsa87_enrollment =
+                        crate::runtime::mldsa87_transaction::capture_enrollment(
+                            state_transaction,
+                            transaction,
+                            authority,
+                            isi,
+                            index,
+                            contract_runtime_context.is_none()
+                                && entrypoint_authorization.is_none(),
+                        )?;
                     state_transaction.child_runtime_admin_entrypoint =
                         crate::runtime::child_admin::capture_direct(
                             state_transaction,
@@ -7026,6 +7037,7 @@ impl Executor {
                     state_transaction.current_direct_privacy_instruction_index = None;
                     state_transaction.clear_direct_parliament_candidate_testing();
                     state_transaction.child_runtime_admin_entrypoint = None;
+                    state_transaction.mldsa87_enrollment = None;
                     state_transaction.current_direct_sccp_forgery = false;
                     state_transaction.clear_direct_sccp_pause();
                     state_transaction.current_direct_kagemusha_load_instruction_index = None;
@@ -7212,6 +7224,7 @@ impl Executor {
         state_transaction.current_direct_privacy_instruction_index = None;
         state_transaction.clear_direct_parliament_candidate_testing();
         state_transaction.child_runtime_admin_entrypoint = None;
+        state_transaction.mldsa87_enrollment = None;
         state_transaction.current_direct_sccp_forgery = false;
         state_transaction.clear_direct_sccp_pause();
         state_transaction.current_direct_kagemusha_load_instruction_index = None;
@@ -7252,6 +7265,7 @@ impl Executor {
         state_transaction.current_direct_privacy_instruction_index = None;
         state_transaction.clear_direct_parliament_candidate_testing();
         state_transaction.child_runtime_admin_entrypoint = None;
+        state_transaction.mldsa87_enrollment = None;
         state_transaction.current_direct_sccp_forgery = false;
         state_transaction.clear_direct_sccp_pause();
         state_transaction.current_direct_kagemusha_load_instruction_index = None;
@@ -7841,8 +7855,11 @@ impl Executor {
         state_transaction.bind_privacy_transaction_intent_v1(privacy_intent_binding);
         state_transaction.bind_privacy_transaction_source_v1(transaction)?;
         let private_settlement_carrier_binding =
-            crate::private_settlement::carrier::signed_private_settlement_carrier_binding_v1(
-                transaction,
+            crate::private_settlement::carrier::signed_private_settlement_carrier_binding_with_authorization(
+                transaction, || {
+                    crate::runtime::transaction_authorization_geometry(state_transaction.world.runtime_selection.get(), state_transaction.block_height())
+                        .map_err(|_| state_transaction.attempt_error_to_validation_fail(crate::execution_attempt::ExecutionAttemptError::Deferred(ivm::ExecutionDeferral::LocalInvariantViolation.into())))
+                },
             )?;
         state_transaction.bind_private_settlement_carrier_v1(private_settlement_carrier_binding);
         let governance_ballot_binding =
@@ -8963,6 +8980,7 @@ impl Executor {
     ) -> Result<(), ValidationFail> {
         state_transaction.clear_direct_parliament_candidate_testing();
         state_transaction.child_runtime_admin_entrypoint = None;
+        state_transaction.mldsa87_enrollment = None;
         self.execute_instruction_with_profile_and_contract_runtime_context(
             state_transaction,
             authority,
@@ -9031,6 +9049,7 @@ impl Executor {
             )
         {
             state_transaction.child_runtime_admin_entrypoint = None;
+            state_transaction.mldsa87_enrollment = None;
         }
         self.execute_instruction_with_policy_context(
             state_transaction,
@@ -9102,6 +9121,7 @@ impl Executor {
         }
         if contract_runtime_context.is_some() {
             state_transaction.child_runtime_admin_entrypoint = None;
+            state_transaction.mldsa87_enrollment = None;
         }
         // Resolution comes before any check that depends on what the instruction is: an
         // envelope execution can never apply (an unbound wire ID, or one this release kept

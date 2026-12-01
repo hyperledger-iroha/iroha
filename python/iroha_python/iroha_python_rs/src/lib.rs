@@ -45,7 +45,7 @@ use iroha_crypto::{
     Algorithm, ExposedPrivateKey, Hash, HashOf, KeyPair, LaneCommitmentId, PrivateKey, PublicKey,
     Signature, derive_keyset_from_slice, ed25519_parse_signature,
     error::ParseError,
-    mldsa_parse_signature,
+    mldsa65_parse_signature,
     sm::{Sm2PrivateKey, Sm2PublicKey, Sm2Signature, encode_sm2_public_key_payload},
 };
 use iroha_data_model::{
@@ -297,7 +297,7 @@ fn supported_crypto_algorithms() -> Vec<Algorithm> {
         Algorithm::Gost3410_2012_512ParamSetB,
     ]);
     algorithms.extend([Algorithm::BlsNormal, Algorithm::BlsSmall]);
-    algorithms.extend([Algorithm::Sm2, Algorithm::MlDsa87]);
+    algorithms.push(Algorithm::Sm2);
     algorithms
 }
 fn parse_algorithm_arg(algorithm: &str) -> PyResult<Algorithm> {
@@ -924,7 +924,7 @@ fn checked_signature_from_bytes_for_algorithm(
 ) -> PyResult<Signature> {
     let signature = match algorithm {
         Algorithm::Ed25519 => ed25519_parse_signature(bytes),
-        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => mldsa_parse_signature(suite, bytes),
+        Algorithm::MlDsa => mldsa65_parse_signature(bytes),
         _ => Signature::try_from_bytes(bytes).map_err(iroha_crypto::Error::from),
     };
     signature.map_err(|err| PyValueError::new_err(format!("{context} is malformed: {err}")))
@@ -12207,6 +12207,78 @@ impl SignedTransactionEnvelope {
             .map_err(|err| PyValueError::new_err(format!("failed to serialize envelope: {err}")))
     }
 }
+/// Standalone FIPS 204 key pair for context-bound ML-DSA-87 signatures.
+#[pyclass(frozen, name = "MlDsa87KeyPair", module = "iroha_native._crypto")]
+struct PyMlDsa87KeyPair(iroha_crypto::mldsa87::KeyPair);
+
+#[pymethods]
+impl PyMlDsa87KeyPair {
+    /// Generate a fresh key pair with operating-system entropy.
+    #[staticmethod]
+    fn generate() -> PyResult<Self> {
+        iroha_crypto::mldsa87::KeyPair::generate()
+            .map(Self)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+    }
+
+    /// Derive from an exact 32-byte FIPS 204 seed.
+    #[staticmethod]
+    fn from_fips_seed(seed: &[u8]) -> PyResult<Self> {
+        let seed = Zeroizing::new(fixed_array::<32>(seed, "ML-DSA-87 FIPS seed")?);
+        iroha_crypto::mldsa87::KeyPair::from_fips_seed(&seed)
+            .map(Self)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    /// Import a validated expanded private key.
+    #[staticmethod]
+    fn from_private_key(private_key: &[u8]) -> PyResult<Self> {
+        iroha_crypto::mldsa87::KeyPair::from_secret_key(private_key)
+            .map(Self)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    /// Raw FIPS 204 verification key.
+    #[getter]
+    fn public_key<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, self.0.public_key().as_bytes())
+    }
+
+    /// Sign the exact message under the supplied FIPS 204 context.
+    fn sign<'py>(
+        &self,
+        py: Python<'py>,
+        context: &[u8],
+        message: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let signature = self
+            .0
+            .sign(context, message)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(PyBytes::new(py, signature.as_bytes()))
+    }
+
+    /// Verify a detached signature with only its raw public key.
+    #[staticmethod]
+    fn verify(
+        public_key: &[u8],
+        context: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> PyResult<bool> {
+        use iroha_crypto::mldsa87::{PublicKey, Signature, VerificationError};
+        let key = PublicKey::from_bytes(public_key)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let result = Signature::from_bytes(signature)
+            .and_then(|signature| key.verify(context, message, signature));
+        match result {
+            Ok(()) => Ok(true),
+            Err(VerificationError::Signature) => Ok(false),
+            Err(error) => Err(PyValueError::new_err(error.to_string())),
+        }
+    }
+}
+
 #[pyfunction]
 #[pyo3(name = "supported_crypto_algorithms")]
 /// Return the canonical names of signature algorithms compiled into the Python SDK.
@@ -13053,7 +13125,7 @@ fn verify_py(
     let public_key = parse_public_key_for_algorithm(algorithm, public_key)?;
     let signature = match match algorithm {
         Algorithm::Ed25519 => ed25519_parse_signature(signature),
-        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => mldsa_parse_signature(suite, signature),
+        Algorithm::MlDsa => mldsa65_parse_signature(signature),
         _ => Signature::try_from_bytes(signature).map_err(Into::into),
     } {
         Ok(signature) => signature,
@@ -15804,6 +15876,7 @@ fn canonical_genesis_header_hash_v1_py(
 #[pymodule]
 fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     ironwood_inspection::register(module)?;
+    module.add_class::<PyMlDsa87KeyPair>()?;
     module.add_class::<state_rows::PyStateProofSchema>()?;
     module.add_function(wrap_pyfunction!(
         state_rows::verify_state_rows_v1_py,

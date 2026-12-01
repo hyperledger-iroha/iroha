@@ -21,14 +21,7 @@ pub fn validate(algorithm: Algorithm, payload: &[u8]) -> Result<(), Error> {
             signature::secp256k1::EcdsaSecp256k1Sha256::validate_public_key_for_decode(payload)
                 .is_ok()
         }
-        Algorithm::MlDsa => {
-            signature::mldsa::validate_public_key(signature::mldsa::Parameters::Dsa65, payload)
-                .is_ok()
-        }
-        Algorithm::MlDsa87 => {
-            signature::mldsa::validate_public_key(signature::mldsa::Parameters::Dsa87, payload)
-                .is_ok()
-        }
+        Algorithm::MlDsa => signature::mldsa::validate_public_key(payload).is_ok(),
         #[cfg(feature = "gost")]
         Algorithm::Gost3410_2012_256ParamSetA
         | Algorithm::Gost3410_2012_256ParamSetB

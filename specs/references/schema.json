@@ -979,10 +979,6 @@
       {
         "discriminant": 10,
         "tag": "Sm2"
-      },
-      {
-        "discriminant": 11,
-        "tag": "MlDsa87"
       }
     ]
   },
@@ -16341,6 +16337,18 @@
       {
         "name": "actual",
         "type": "NumericSpec"
+      }
+    ]
+  },
+  "MlDsa87TransactionKeyRecordV1": {
+    "Struct": [
+      {
+        "name": "generation",
+        "type": "NonZero<u64>"
+      },
+      {
+        "name": "key_digest",
+        "type": "Option<Hash>"
       }
     ]
   },
@@ -31717,6 +31725,18 @@
       {
         "name": "account",
         "type": "AssetUidSystemAccountV1"
+      }
+    ]
+  },
+  "SetMlDsa87TransactionKeyV1": {
+    "Struct": [
+      {
+        "name": "expected_generation",
+        "type": "u64"
+      },
+      {
+        "name": "key_digest",
+        "type": "Option<Hash>"
       }
     ]
   },

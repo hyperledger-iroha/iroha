@@ -1333,6 +1333,12 @@ static int check_mldsa_ffi(uint32_t suite) {
             signature, signature_len)) goto done;
     if (soranet_mldsa_verify(suite, public_key, public_len, changed, sizeof(changed),
             signature, signature_len) != SORANET_PQ_ERR_VERIFICATION_FAILED) goto done;
+    if (soranet_mldsa_sign_with_context(suite, secret_key, secret_len, changed, sizeof(changed),
+            message, sizeof(message), signature, signature_len)) goto done;
+    if (soranet_mldsa_verify_with_context(suite, public_key, public_len, changed, sizeof(changed),
+            message, sizeof(message), signature, signature_len)) goto done;
+    if (soranet_mldsa_verify(suite, public_key, public_len, message, sizeof(message),
+            signature, signature_len) != SORANET_PQ_ERR_VERIFICATION_FAILED) goto done;
     result = 0;
 done:
     for (size_t i = 0; i < sizeof(secret_key); ++i) ((volatile uint8_t *)secret_key)[i] = 0;
@@ -1967,7 +1973,9 @@ cat > "$PUBLISH_MANIFEST" <<EOF
     "soranet_mldsa_parameters",
     "soranet_mldsa_generate_keypair",
     "soranet_mldsa_sign",
+    "soranet_mldsa_sign_with_context",
     "soranet_mldsa_verify",
+    "soranet_mldsa_verify_with_context",
     "connect_norito_free",
     "connect_norito_chain_discriminant_scope_enter",
     "connect_norito_chain_discriminant_scope_exit",

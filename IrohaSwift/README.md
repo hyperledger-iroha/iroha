@@ -898,6 +898,8 @@ Executable batches must be non-empty. Contract-call entries require a positive
 signature-bound gas limit and an exact lowercase V1 Bech32m contract address;
 invalid payloads are rejected before signing.
 
+For standalone ML-DSA-87, use `MlDsaKeypair.generate(suite: .mlDsa87)`. Supply the application context to `sign(message:context:)`. A recipient can verify with `MlDsaKeypair.verify(suite:publicKey:message:signature:context:)` using the sender's public key. The default context is empty.
+
 ### Cancel an asset lock with an exact state precondition
 
 `CancelAssetLockInstructionV1` implements the first-release two-field

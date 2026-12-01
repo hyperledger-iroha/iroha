@@ -51,7 +51,6 @@ fn structural_shapes() -> Vec<(Algorithm, Vec<u8>)> {
         (Algorithm::Ed25519, vec![7; 32]),
         (Algorithm::Secp256k1, [vec![2], vec![7; 32]].concat()),
         (Algorithm::MlDsa, vec![7; ML_DSA_65_PUBLIC_KEY_BYTES]),
-        (Algorithm::MlDsa87, vec![7; ML_DSA_87_PUBLIC_KEY_BYTES]),
     ];
     shapes.extend([
         (Algorithm::BlsNormal, vec![7; 48]),
@@ -198,7 +197,7 @@ fn repeated_sizing_uses_one_finite_prewrite_allowance() {
 }
 #[test]
 fn unknown_tags_and_malformed_known_envelopes_are_fixed_source_refusals() {
-    for tag in [12, 255] {
+    for tag in [11, 255] {
         assert_source_refusal(&compact(vec![tag, 1]));
     }
     // Canonical tags remain recognized independently of backend features;

@@ -201,6 +201,7 @@ export { NoritoRpcClient, NoritoRpcError } from "./noritoRpcClient.js";
 export {
   CRYPTO_ALGORITHMS,
   supportedCryptoAlgorithms,
+  mlDsa87,
   normalizeCryptoAlgorithm,
   generateKeyPair,
   loadKeyPair,

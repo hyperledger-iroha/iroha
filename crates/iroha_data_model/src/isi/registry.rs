@@ -675,6 +675,7 @@ mod tests {
                 "iroha.sorafs.authority.attempt.create.v1",
                 "iroha.sorafs.authority.propose.v1",
                 "iroha.sorafs.bootstrap.repair.apply.v1",
+                "iroha.transaction.mldsa87.key.set.v1",
                 crate::ivm_c10::RegisterTriggerC10V1::WIRE_ID,
             ],
             "instructions added after the frozen baseline changed"

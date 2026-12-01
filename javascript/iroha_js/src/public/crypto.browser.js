@@ -28,6 +28,7 @@ export {
   isPrivacyNativeAvailable,
   loadKeyPair,
   loadSm2KeyPair,
+  mlDsa87,
   normalizeCryptoAlgorithm,
   normalizeRecoveryPhrase,
   privacyCompiledProfileCatalogV1,

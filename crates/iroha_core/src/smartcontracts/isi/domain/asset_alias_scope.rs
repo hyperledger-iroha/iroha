@@ -1413,6 +1413,10 @@ impl Execute for Unregister<Account> {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let account_id = self.object().clone();
+        crate::runtime::mldsa87_transaction_key_state::guard_account_removal(
+            &*state_transaction.world,
+            &account_id,
+        )?;
         crate::smartcontracts::isi::sorafs_authority::guard_account_removal(
             &state_transaction.world,
             &account_id,

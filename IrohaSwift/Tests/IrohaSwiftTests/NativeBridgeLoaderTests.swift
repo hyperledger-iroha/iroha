@@ -62,8 +62,8 @@ final class NativeBridgeLoaderTests: XCTestCase {
         XCTAssertEqual(NoritoBridgeLoader.mldsaRequiredSymbols, [
             "soranet_mldsa_parameters",
             "soranet_mldsa_generate_keypair",
-            "soranet_mldsa_sign",
-            "soranet_mldsa_verify"
+            "soranet_mldsa_sign_with_context",
+            "soranet_mldsa_verify_with_context"
         ])
         XCTAssertTrue(NoritoBridgeLoader.hasRequiredExports(resolving: { _ in true }))
         for missing in NoritoBridgeLoader.mldsaRequiredSymbols {

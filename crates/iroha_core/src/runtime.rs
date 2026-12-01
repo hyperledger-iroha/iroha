@@ -25,6 +25,9 @@ pub mod lifecycle_activation;
 pub mod lifecycle_preflight;
 pub(crate) mod lifecycle_support;
 pub mod migration;
+pub(crate) mod mldsa87_transaction;
+pub use mldsa87_transaction::transaction_authorization_geometry;
+pub(crate) mod mldsa87_transaction_key_state;
 pub(crate) mod multisig_registration;
 pub(crate) mod native_amx_capture;
 pub(crate) mod native_escrow_capture;
@@ -110,6 +113,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::RUNTIME_RETIREMENT.module
         || through == catalog::additions::CHILD_ADMIN.module
         || through == catalog::additions::MULTISIG_REGISTRATION.module
+        || through == catalog::additions::MLDSA87_TRANSACTION_KEYS.module
     {
         &catalog.additions[last..=last]
     } else {
@@ -129,6 +133,17 @@ pub fn activate_additions_for_testing(
                                 == Some(addition.module)
                     })
                 }))
+            || (addition.module == catalog::additions::MLDSA87_TRANSACTION_KEYS.module
+                && catalog
+                    .service_enabled(
+                        current.services_profile,
+                        iroha_data_model::transaction::mldsa87::SERVICE_NAME,
+                        iroha_crypto::Hash::new(
+                            iroha_data_model::transaction::mldsa87::SERVICE_CLOSURE,
+                        )
+                        .into(),
+                    )
+                    .map_err(|error| error.to_string())?)
             || (addition.module == catalog::additions::SORAFS_AUTHORITY.module
                 && sorafs_authority_enabled(&current).map_err(|error| error.to_string())?)
         {
@@ -502,7 +517,11 @@ pub(crate) fn resolve_executing(
         || {
             if let Some(step) = execution::native_step(state_transaction, instruction) {
                 Some(step)
-            } else if obligations::registry::captures_executing(state_transaction, instruction) {
+            } else if mldsa87_transaction_key_state::completes_enrollment(
+                state_transaction,
+                instruction,
+            ) || obligations::registry::captures_executing(state_transaction, instruction)
+            {
                 Some(obligations::Step::Complete)
             } else {
                 obligations::step(instruction, &state_transaction.world)

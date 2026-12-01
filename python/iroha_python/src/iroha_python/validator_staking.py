@@ -286,7 +286,6 @@ _ALGORITHMS = (
     "bls_normal",
     "bls_small",
     "ml-dsa",
-    "ml-dsa-87",
     "gost3410-2012-256-paramset-a",
     "gost3410-2012-256-paramset-b",
     "gost3410-2012-256-paramset-c",

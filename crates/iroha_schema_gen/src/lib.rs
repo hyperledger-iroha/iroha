@@ -76,6 +76,9 @@ macro_rules! schema_types {
             iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1,
             // The one ordinary crypto policy carried by authenticated genesis and Parameters.
             iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+            // Public opt-in enrollment has its own instruction and stored record.
+            iroha_data_model::isi::mldsa87_transaction_key::SetMlDsa87TransactionKeyV1,
+            iroha_data_model::transaction::mldsa87_enrollment::MlDsa87TransactionKeyRecordV1,
             // Independent private roots and body-free parent anchoring.
             iroha_data_model::block::consensus::SumeragiRootScope,
             iroha_data_model::block::consensus::RootFeePolicy,

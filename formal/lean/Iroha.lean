@@ -709,6 +709,7 @@ import Iroha.Isi.Runtime.Threshold
 import Iroha.Isi.Runtime.ThresholdActions
 import Iroha.Isi.Runtime.ThresholdCatalog
 import Iroha.Isi.Runtime.ThresholdReach
+import Iroha.Isi.Runtime.TransactionEnrollment
 import Iroha.Isi.Runtime.TriggerReach
 import Iroha.Isi.Runtime.TriggerVariants
 import Iroha.Isi.Runtime.Triggers

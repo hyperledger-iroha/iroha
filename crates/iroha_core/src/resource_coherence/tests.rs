@@ -966,3 +966,41 @@ fn native_cleanup_reservation_uses_only_the_matching_cuts_outstanding_locks() {
         ));
     }
 }
+
+#[test]
+fn governed_mldsa87_activation_and_restore_require_the_selected_action_geometry() {
+    use iroha_data_model::parameter::system::resource_coherence::TransactionAuthorizationGeometry;
+    let block = 32 * MIB;
+    let world = scheduled_world([block; 3]);
+    let baseline = world.runtime_selection.view().get().clone();
+    let action = world
+        .view()
+        .privacy_consensus_policy()
+        .current_limits
+        .max_action_bytes;
+    let signatures = world.view().parameters().transaction().max_signatures();
+    let original = maximal_action_transaction_bytes(action, signatures).unwrap();
+    set_caps(&world, original, block);
+    validate_restored_policy(&world.view(), 2).unwrap();
+    crate::runtime::activate_additions_for_testing(
+        &world,
+        crate::runtime::catalog::additions::MLDSA87_TRANSACTION_KEYS.module,
+    )
+    .unwrap();
+    let selected = world.runtime_selection.view().get().clone();
+    let definition = crate::runtime::mldsa87_transaction::selected_definition(&selected, 3)
+        .unwrap()
+        .unwrap();
+    let required = TransactionAuthorizationGeometry::MlDsa87(definition)
+        .maximal_action_transaction_bytes(action, signatures)
+        .unwrap();
+    assert!(check_authorization_transition(&world.view(), &baseline, &selected, 3).is_err());
+    assert!(validate_restored_policy(&world.view(), 2).is_err());
+    assert!(check_authorization_transition(&world.view(), &selected, &baseline, 3).is_ok());
+    set_caps(&world, required - 1, block);
+    assert!(check_authorization_transition(&world.view(), &baseline, &selected, 3).is_err());
+    set_caps(&world, required, block);
+    check_authorization_transition(&world.view(), &baseline, &selected, 3).unwrap();
+    validate_final_policy(&world.view(), 2).unwrap();
+    validate_restored_policy(&world.view(), 2).unwrap();
+}

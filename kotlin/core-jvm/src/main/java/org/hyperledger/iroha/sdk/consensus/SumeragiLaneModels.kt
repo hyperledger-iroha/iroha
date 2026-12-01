@@ -15,7 +15,7 @@ const val SUMERAGI_LANES_JSON_MAX_BYTES: Long = 16L * 1024L * 1024L
 
 /** Algorithm names the Rust data model admits in `SumeragiParameters.key_allowed_algorithms`. */
 private val SUMERAGI_KEY_ALGORITHMS: Set<String> = setOf(
-    "ed25519", "secp256k1", "ml-dsa", "ml-dsa-87", "bls_normal", "bls_small",
+    "ed25519", "secp256k1", "ml-dsa", "bls_normal", "bls_small",
     "gost3410-2012-256-paramset-a", "gost3410-2012-256-paramset-b", "gost3410-2012-256-paramset-c",
     "gost3410-2012-512-paramset-a", "gost3410-2012-512-paramset-b", "sm2",
 )

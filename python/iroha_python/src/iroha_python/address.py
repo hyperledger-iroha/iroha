@@ -202,7 +202,6 @@ class AddressHeader:
 class CurveId(IntEnum):
     ED25519 = 1
     MLDSA = 2
-    MLDSA87 = 16
     BLS_NORMAL = 3
     SECP256K1 = 4
     BLS_SMALL = 5
@@ -232,7 +231,6 @@ class CurveId(IntEnum):
             "ed": cls.ED25519,
             "mldsa": cls.MLDSA,
             "ml-dsa": cls.MLDSA,
-            "ml-dsa-87": cls.MLDSA87,
             "ml_dsa": cls.MLDSA,
             "mldsa65": cls.MLDSA,
             "ml-dsa-65": cls.MLDSA,
@@ -280,7 +278,6 @@ class ControllerPayload:
     CONTROLLER_SINGLE_KEY_TAG = 0x00
     CONTROLLER_SINGLE_KEY_EXTENDED_TAG = 0x02
     ML_DSA_65_PUBLIC_KEY_LENGTH = 1_952
-    ML_DSA_87_PUBLIC_KEY_LENGTH = 2_592
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "curve", CurveId.from_byte(self.curve))
@@ -295,13 +292,13 @@ class ControllerPayload:
 
     @classmethod
     def _validate_public_key(cls, curve: CurveId, public_key: bytes) -> None:
-        if curve in (CurveId.MLDSA, CurveId.MLDSA87):
-            length, suite = ((cls.ML_DSA_65_PUBLIC_KEY_LENGTH, 65) if curve == CurveId.MLDSA
-                             else (cls.ML_DSA_87_PUBLIC_KEY_LENGTH, 87))
-            if len(public_key) != length or not any(public_key):
-                raise AccountAddressError(
-                    f"invalid ML-DSA public key: expected a nonzero {length}-byte ML-DSA-{suite} key"
-                )
+        if curve == CurveId.MLDSA and (
+            len(public_key) != cls.ML_DSA_65_PUBLIC_KEY_LENGTH
+            or not any(public_key)
+        ):
+            raise AccountAddressError(
+                "invalid ML-DSA public key: expected a nonzero 1952-byte ML-DSA-65 key"
+            )
 
     @classmethod
     def single_key(cls, public_key: bytes, algorithm: str) -> "ControllerPayload":
@@ -491,7 +488,6 @@ class AccountAddress:
         """Construct one canonical ordered policy; reject duplicate or invalid keys."""
         names = {
             CurveId.ED25519: "ed25519", CurveId.MLDSA: "ml-dsa",
-            CurveId.MLDSA87: "ml-dsa-87",
             CurveId.BLS_NORMAL: "bls_normal", CurveId.BLS_SMALL: "bls_small",
             CurveId.SECP256K1: "secp256k1", CurveId.SM2: "sm2",
             CurveId.GOST_256_A: "gost3410-2012-256-paramset-a",

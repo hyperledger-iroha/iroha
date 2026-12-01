@@ -965,11 +965,12 @@ pub fn world_state_selection_schema_v1(
 }
 
 /// Release-qualified native typed World schemas. Core derives the exact B, B+G, B+G+K
-/// paths and their SoraFS authority successors, plus Ironwood, through native catalog changes.
+/// paths and their SoraFS authority successors, the independent B+ML-DSA-87 enrollment,
+/// and Ironwood through native catalog changes.
 /// Every proof still authenticates its actual schema at its own certified height. This is not
 /// a wildcard for future or foreign schemas.
 ///
-/// Recognizing these typed field meanings does not qualify or approve game, signing-key or
+/// Recognizing these typed field meanings does not qualify or approve game, transaction-key or
 /// SoraFS activation. Each change retains its independent governed admission and qualification.
 pub fn native_world_schema_family_v1() -> Vec<Hash> {
     vec![
@@ -977,6 +978,11 @@ pub fn native_world_schema_family_v1() -> Vec<Hash> {
             0x0c, 0xda, 0xfb, 0xb1, 0xcc, 0x67, 0x14, 0x77, 0xa1, 0x6b, 0x03, 0xd8, 0x30, 0xe2,
             0x1a, 0x37, 0x3e, 0x0e, 0x5c, 0x27, 0x47, 0xbd, 0x86, 0xe2, 0x87, 0xbe, 0x17, 0xa7,
             0x76, 0x59, 0x07, 0x73,
+        ]),
+        Hash::prehashed([
+            0x3d, 0xab, 0xc3, 0x74, 0xea, 0x72, 0xce, 0x06, 0x8d, 0x3f, 0x08, 0xe2, 0xf3, 0x52,
+            0xeb, 0x3f, 0x77, 0x50, 0xbd, 0x3f, 0x79, 0x9c, 0x7e, 0x6c, 0x0a, 0x80, 0x4c, 0x70,
+            0x87, 0xb8, 0x24, 0x2d,
         ]),
         Hash::prehashed([
             0x5f, 0xf5, 0x75, 0x1f, 0x46, 0xe3, 0x8a, 0x05, 0x94, 0xec, 0x48, 0x9d, 0x60, 0xad,

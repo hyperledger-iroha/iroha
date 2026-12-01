@@ -12433,8 +12433,13 @@
     {"path": "crates/iroha_crypto/src/kex/x25519.rs", "purpose": "X25519 session key derivation."},
     {
      "path": "crates/iroha_crypto/src/lib.rs",
-     "purpose": "KeyPair delegates ML-DSA key generation from a seed to the ML-DSA seed expansion owner.",
-     "evidence": "mldsa_seed::derivation::keypair_from_seed("
+     "purpose": "KeyPair delegates ML-DSA-65 key generation from a seed to the ML-DSA-65 seed expansion owner.",
+     "evidence": "mldsa_seed::mldsa65::keypair_from_seed("
+    },
+    {
+     "path": "crates/iroha_crypto/src/mldsa87.rs",
+     "purpose": "ML-DSA-87 key generation expands secret seed material into a FIPS 204 seed under its suite-specific HKDF info.",
+     "evidence": "iroha:ml-dsa-87:fips204:keypair"
     },
     {"path": "crates/iroha_crypto/src/mldsa_seed.rs", "purpose": "ML-DSA key-generation seed expansion."},
     {"path": "crates/iroha_crypto/src/signature/bls/implementation.rs", "purpose": "BLS key-generation seed extraction."},
@@ -13139,6 +13144,7 @@
     {"path": "crates/iroha_crypto/src/hybrid.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},
     {"path": "crates/iroha_crypto/src/hybrid/fixed_owner_tests.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\"", "test"], "test_only": true},
     {"path": "crates/iroha_crypto/src/kex/x25519.rs", "patterns": ["hkdf"]},
+    {"path": "crates/iroha_crypto/src/mldsa87.rs", "patterns": ["hkdf"]},
     {"path": "crates/iroha_crypto/src/mldsa_seed.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},
     {"path": "crates/iroha_crypto/src/signature/bls/implementation.rs", "patterns": ["hkdf"], "cfg": ["feature = \"bls\""]},
     {"path": "crates/iroha_crypto/src/soranet/blinding.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},

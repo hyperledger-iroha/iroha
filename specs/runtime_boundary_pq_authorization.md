@@ -2,7 +2,7 @@
 
 ## Decision under evaluation
 
-Prototype ML-DSA-87 plus SLH-DSA-SHA2-256s as an additional authorization on rare runtime boundary changes and privileged consensus-key rotations. Both signatures would be required from each approving authority. Ordinary transactions can select ML-DSA-87 independently through the committed crypto admission policy. This proposal would require a new governed definition.
+Prototype ML-DSA-87 plus SLH-DSA-SHA2-256s as an additional authorization on rare runtime boundary changes and privileged consensus-key rotations. Both signatures would be required from each approving authority. This proposal would require a new governed definition. Ordinary transactions use ML-DSA-87 under a separately selected transaction authorization definition with an enrolled key for each participating account member. [Transaction authorization](transaction_mldsa87_authorization.md)
 
 CIRG reports that the new quantum result is asymptotic and far more expensive at the standardized parameters than previously known attacks. Its recommendation to diversify mathematical assumptions motivates pairing a module-lattice signature with a stateless hash-based signature. The SHA2 variant also uses a different hash family from ML-DSA's SHAKE. Both still depend on collision-resistant commitments and the integrity of the authority registry. [CIRG statement, November 30, 2026](https://cirg.org/statements/1/)
 

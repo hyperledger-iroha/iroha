@@ -365,7 +365,6 @@ test("crypto algorithm labels cover every known Rust signing algorithm", () => {
     "bls_normal",
     "bls_small",
     "ml-dsa",
-    "ml-dsa-87",
     "gost3410-2012-256-paramset-a",
     "gost3410-2012-256-paramset-b",
     "gost3410-2012-256-paramset-c",
@@ -980,4 +979,26 @@ test("final Kaigi usage clears blinding on native failure and rejects changed ho
     assert.throws(() => crypto.buildKaigiUsageProofV1(input));
     assert.deepEqual(input.blinding, Buffer.alloc(32));
   }
+});
+
+
+test("standalone ML-DSA-87 binds the FIPS seed and application context", async () => {
+  const { createHash } = await import("node:crypto");
+  const { mlDsa87 } = await import("../src/public/crypto.js");
+  // ACVP ML-DSA-keyGen-FIPS204, test case 51.
+  const seed = Buffer.from("a16f5b0796703e2d1a0140a35cbf36efabe70e752ba59b6a9a0e9c4b05302f73", "hex");
+  const key = mlDsa87.fromFipsSeed(seed);
+  assert.equal(createHash("sha256").update(key.publicKey).digest("hex"),
+    "33f49649f05ec2fc3b050007b18ade043bbc8d1c0ded03a269d540486daaa5f4");
+  const context = Buffer.from("iroha:transaction:ml-dsa-87:authorization:v1");
+  const message = Buffer.from("message");
+  const signature = key.sign(context, message);
+  assert.equal(signature.length, 4627);
+  assert.equal(mlDsa87.verify(key.publicKey, context, message, signature), true);
+  assert.equal(mlDsa87.verify(key.publicKey, Buffer.alloc(0), message, signature), false);
+  assert.equal(mlDsa87.verify(key.publicKey, context, Buffer.from("changed"), signature), false);
+  assert.equal(mlDsa87.verify(key.publicKey, context, message, signature.subarray(1)), false);
+  assert.equal(mlDsa87.generate().publicKey.length, 2592);
+  assert.throws(() => mlDsa87.fromPrivateKey(Buffer.alloc(4896)));
+  assert.throws(() => key.sign(Buffer.alloc(256), message));
 });

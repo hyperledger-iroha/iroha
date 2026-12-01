@@ -56,6 +56,9 @@ use toml::{Table, Value};
 
 use crate::governed_activation::harness;
 
+#[path = "child_runtime_admin/mldsa87.rs"]
+mod mldsa87;
+
 #[path = "support/listener_credential.rs"]
 mod listener_credential;
 
@@ -365,10 +368,14 @@ fn certificate(
 }
 
 fn draft(network: &Network, height: u64, marker: u8) -> Result<ChangeSetV1> {
+    draft_addition(network, "iroha.runtime.child_retirement.v1", height, marker)
+}
+
+fn draft_addition(network: &Network, module: &str, height: u64, marker: u8) -> Result<ChangeSetV1> {
     let mut agreed = None;
     for peer in network.validators() {
         let response = peer.client().client().post_runtime_draft_upgrade_json(
-            "iroha.runtime.child_retirement.v1",
+            module,
             height,
             &hex::encode([marker; 32]),
         )?;

@@ -136,6 +136,19 @@ impl PrivateSettlementCarrierBindingV1 {
 pub fn signed_private_settlement_carrier_binding_v1(
     transaction: &SignedTransaction,
 ) -> Result<Option<PrivateSettlementCarrierBindingV1>, ValidationFail> {
+    signed_private_settlement_carrier_binding_with_authorization(transaction, || {
+        Ok(iroha_data_model::parameter::system::resource_coherence::TransactionAuthorizationGeometry::Original)
+    })
+}
+
+/// Resolve the root's signature geometry only for a new Register continuation reservation.
+pub(crate) fn signed_private_settlement_carrier_binding_with_authorization(
+    transaction: &SignedTransaction,
+    geometry: impl FnOnce() -> Result<
+        iroha_data_model::parameter::system::resource_coherence::TransactionAuthorizationGeometry,
+        ValidationFail,
+    >,
+) -> Result<Option<PrivateSettlementCarrierBindingV1>, ValidationFail> {
     let explicit_carrier_count = transaction
         .instructions()
         .explicit_instructions()
@@ -255,9 +268,10 @@ pub fn signed_private_settlement_carrier_binding_v1(
     );
     if let Some(carrier) = instruction.downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>() {
         binding.required_continuation_bytes =
-            iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
+            iroha_data_model::nexus::private_settlement_required_continuation_bytes_with_authorization(
                 transaction,
                 &carrier.barrier,
+                geometry()?,
             )
             .map_err(|error| {
                 ValidationFail::InternalError(format!(
@@ -581,6 +595,55 @@ mod tests {
         assert!(
             required > exact_signed_bytes,
             "Register must reserve its future Finalize envelope"
+        );
+        let definition = iroha_data_model::runtime::definition::DefinitionId([0x23; 32]);
+        let geometry = iroha_data_model::parameter::system::resource_coherence::TransactionAuthorizationGeometry::MlDsa87(definition);
+        let mut selected_binding =
+            signed_private_settlement_carrier_binding_with_authorization(&transaction, || {
+                Ok(geometry)
+            })
+            .unwrap()
+            .unwrap();
+        let selected_required = selected_binding.required_continuation_bytes;
+        assert!(selected_required > required);
+        let enrolled = iroha_crypto::mldsa87::KeyPair::from_fips_seed(&[0x57; 32]).unwrap();
+        let selected_finalize = TransactionBuilder::new(
+            bundle.manifest.network_id,
+            bundle.manifest.sponsor.clone(),
+            bundle.manifest.public_fee_intent.clone(),
+        )
+        .with_instructions([FinalizeAtomicPrivateSettlementV1::new(bundle.clone())])
+        .sign_with_mldsa87_definition(
+            definition,
+            &[
+                iroha_data_model::transaction::mldsa87::SigningMember::MlDsa87 {
+                    signer: sponsor_key.public_key(),
+                    generation: std::num::NonZeroU64::MIN,
+                    key: &enrolled,
+                },
+            ],
+        )
+        .unwrap();
+        let future_frame = SignedTransaction::canonical_frame_len_from_wire_len_v1(
+            selected_finalize.encode_wire_v1().unwrap().len(),
+        )
+        .unwrap();
+        assert!(u64::try_from(future_frame).unwrap() <= selected_required);
+        assert_eq!(
+            selected_binding.consume(
+                barrier.prepared_bundle_digest,
+                instruction_digest,
+                selected_required - 1
+            ),
+            Err(PrivateSettlementCarrierBindingErrorV1::CarrierTooLarge)
+        );
+        assert_eq!(
+            selected_binding.consume(
+                barrier.prepared_bundle_digest,
+                instruction_digest,
+                selected_required
+            ),
+            Ok(())
         );
         let actual_finalize = TransactionBuilder::new(
             bundle.manifest.network_id,

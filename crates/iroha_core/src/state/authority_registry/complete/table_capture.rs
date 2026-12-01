@@ -262,6 +262,11 @@ capture_world_table_once!(
     "world.account_signing_keys"
 );
 capture_world_table_once!(
+    capture_mldsa87_transaction_keys_once,
+    mldsa87_transaction_keys,
+    "world.mldsa87_transaction_keys"
+);
+capture_world_table_once!(
     capture_account_signing_key_reservations_once,
     account_signing_key_reservations,
     "world.account_signing_key_reservations"
@@ -990,6 +995,7 @@ const TABLE_MATERIALIZERS: &[TableMaterializer] = &[
     capture_game_sessions_once::MATERIALIZER,
     capture_game_partitions_once::MATERIALIZER,
     capture_account_signing_keys_once::MATERIALIZER,
+    capture_mldsa87_transaction_keys_once::MATERIALIZER,
     capture_account_signing_key_reservations_once::MATERIALIZER,
     capture_runtime_obligations_once::MATERIALIZER,
     capture_runtime_deferred_consents_once::MATERIALIZER,
@@ -1468,6 +1474,7 @@ mod tests {
             "world.game_sessions",
             "world.game_partitions",
             "world.account_signing_keys",
+            "world.mldsa87_transaction_keys",
             "world.account_signing_key_reservations",
             "world.runtime_obligations",
             "world.runtime_deferred_consents",

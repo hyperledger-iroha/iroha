@@ -104,7 +104,18 @@ pub const ADDITIONS: &[Addition] = &[
     CHILD_ADMIN,
     GENERIC_CARRIER_ARTIFACTS,
     MULTISIG_REGISTRATION,
+    MLDSA87_TRANSACTION_KEYS,
 ];
+
+/// Owner-enrolled ML-DSA-87 transaction signers for this root.
+pub const MLDSA87_TRANSACTION_KEYS: Addition = Addition {
+    module: "iroha.transaction.mldsa87.v1",
+    instructions: &[
+        iroha_data_model::isi::mldsa87_transaction_key::SetMlDsa87TransactionKeyV1::WIRE_ID,
+    ],
+    rebinds: &[],
+    storage: &[StorageAddition::Table("world.mldsa87_transaction_keys")],
+};
 
 /// Multisig registration anchored at the identity its specification derives
 /// ([`crate::runtime::multisig_registration`]).

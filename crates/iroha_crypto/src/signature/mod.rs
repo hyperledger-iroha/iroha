@@ -12,7 +12,7 @@ pub use bls::BlsSigningError;
 pub use borrowed_payload::{BorrowedSignaturePayload, BorrowedSignaturePayloadError};
 pub use encoding::{
     SignatureEncodingError, ed25519_validate_signature_encoding,
-    mldsa65_validate_signature_encoding, mldsa87_validate_signature_encoding,
+    mldsa65_validate_signature_encoding,
 };
 #[cfg(feature = "bls")]
 pub(crate) mod bls;
@@ -88,7 +88,7 @@ pub(crate) fn bls_full_key_cache_accesses_for_tests() -> usize {
 
 fn public_key_material_cached(public_key: &PublicKey) -> Result<PublicKeyMaterial<'_>, Error> {
     let (algorithm, payload) = public_key.try_to_bytes()?;
-    if matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
+    if algorithm == Algorithm::MlDsa {
         return crate::parse_public_key_material(algorithm, payload).map_err(Error::from);
     }
     #[cfg(feature = "sm")]
@@ -248,6 +248,14 @@ impl Signature {
             payload: ConstVec::new(payload),
         }
     }
+    /// Transfer owned signature bytes into immutable storage, shrinking spare capacity as needed.
+    /// This constructor, like [`Self::from_bytes`], makes no validity claim.
+    #[must_use]
+    pub fn from_owned_bytes(payload: Vec<u8>) -> Self {
+        Self {
+            payload: ConstVec::from(payload),
+        }
+    }
     /// Fallibly create a signature from raw bytes received from an external boundary.
     ///
     /// This preserves [`Signature::from_bytes`] for tests and callers that intentionally reproduce
@@ -342,8 +350,10 @@ impl Signature {
             return self.verify(public_key, payload);
         }
         let (algorithm, bytes) = public_key.try_to_bytes()?;
-        let parameters = mldsa::Parameters::for_algorithm(algorithm).ok_or(Error::BadSignature)?;
-        mldsa::verify_with_context(parameters, bytes, context, &self.payload, payload)
+        if algorithm != Algorithm::MlDsa {
+            return Err(Error::BadSignature);
+        }
+        mldsa::verify_with_context(bytes, context, &self.payload, payload)
             .map_err(mldsa::Rejection::into_error)
     }
     /// Verify `payload` using signed data and [`crate::KeyPair::public_key`].
@@ -352,7 +362,7 @@ impl Signature {
     /// Fails if the message doesn't pass verification
     pub fn verify(&self, public_key: &PublicKey, payload: &[u8]) -> Result<(), Error> {
         let algorithm = public_key.try_algorithm()?;
-        if !matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
+        if algorithm != Algorithm::MlDsa {
             algorithm
                 .require_implementation(crate::CryptoOperation::VerifySignature)
                 .map_err(Error::UnsupportedImplementation)?;
@@ -366,8 +376,8 @@ impl Signature {
         }
         let material = public_key_material_cached(public_key)?;
         let public_key_full = match material {
-            PublicKeyMaterial::MlDsa(parameters, bytes) => {
-                return mldsa::verify(parameters, bytes, &self.payload, payload)
+            PublicKeyMaterial::MlDsa(bytes) => {
+                return mldsa::verify(bytes, &self.payload, payload)
                     .map_err(mldsa::Rejection::into_error);
             }
             #[cfg(feature = "sm")]
@@ -1490,6 +1500,15 @@ mod tests {
             "unexpected all-zero bare typed signature error: {err}"
         );
     }
+    #[test]
+    fn exact_owned_signature_preserves_its_backing() {
+        let bytes = vec![0x5a; 128];
+        let original = bytes.as_ptr();
+        let signature = Signature::from_owned_bytes(bytes);
+        assert_eq!(signature.payload().as_ptr(), original);
+        assert_eq!(signature.payload(), &[0x5a; 128]);
+    }
+
     #[test]
     fn signature_of_from_signature_wraps_payload() {
         let payload = (0u8..64).collect::<Vec<_>>();

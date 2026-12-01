@@ -1094,6 +1094,80 @@ fn js_keypair_from_keypair(keypair: KeyPair) -> napi::Result<JsKeyPair> {
         distid: None,
     })
 }
+/// Standalone FIPS 204 signer for context-bound ML-DSA-87 signatures.
+#[napi(js_name = "MlDsa87KeyPair")]
+pub struct JsMlDsa87KeyPair {
+    inner: iroha_crypto::mldsa87::KeyPair,
+}
+
+#[napi]
+impl JsMlDsa87KeyPair {
+    /// Generate a fresh key pair with operating-system entropy.
+    #[napi(factory)]
+    pub fn generate() -> napi::Result<Self> {
+        let inner = iroha_crypto::mldsa87::KeyPair::generate().map_err(norito_to_napi)?;
+        Ok(Self { inner })
+    }
+
+    /// Derive from an exact 32-byte FIPS 204 seed.
+    #[napi(factory)]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn from_fips_seed(seed: Uint8Array) -> napi::Result<Self> {
+        let seed = seed
+            .as_ref()
+            .try_into()
+            .map_err(|_| napi::Error::from_reason("ML-DSA-87 FIPS seed must be 32 bytes"))?;
+        let inner = iroha_crypto::mldsa87::KeyPair::from_fips_seed(seed).map_err(norito_to_napi)?;
+        Ok(Self { inner })
+    }
+
+    /// Import a validated expanded private key.
+    #[napi(factory)]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn from_private_key(private_key: Uint8Array) -> napi::Result<Self> {
+        let inner = iroha_crypto::mldsa87::KeyPair::from_secret_key(private_key.as_ref())
+            .map_err(norito_to_napi)?;
+        Ok(Self { inner })
+    }
+
+    /// Raw FIPS 204 verification key.
+    #[napi(getter)]
+    pub fn public_key(&self) -> Buffer {
+        Buffer::from(self.inner.public_key().as_bytes().to_vec())
+    }
+
+    /// Sign the exact message under the supplied FIPS 204 context.
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn sign(&self, context: Uint8Array, message: Uint8Array) -> napi::Result<Buffer> {
+        let signature = self
+            .inner
+            .sign(context.as_ref(), message.as_ref())
+            .map_err(norito_to_napi)?;
+        Ok(Buffer::from(signature.as_bytes().to_vec()))
+    }
+
+    /// Verify a detached signature with only its raw public key.
+    #[napi]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn verify(
+        public_key: Uint8Array,
+        context: Uint8Array,
+        message: Uint8Array,
+        signature: Uint8Array,
+    ) -> napi::Result<bool> {
+        use iroha_crypto::mldsa87::{PublicKey, Signature, VerificationError};
+        let key = PublicKey::from_bytes(public_key.as_ref()).map_err(norito_to_napi)?;
+        let result = Signature::from_bytes(signature.as_ref())
+            .and_then(|signature| key.verify(context.as_ref(), message.as_ref(), signature));
+        match result {
+            Ok(()) => Ok(true),
+            Err(VerificationError::Signature) => Ok(false),
+            Err(error) => Err(norito_to_napi(error)),
+        }
+    }
+}
+
 /// Return canonical algorithm labels available through the JavaScript native binding.
 #[napi(js_name = "supportedCryptoAlgorithms")]
 pub fn supported_crypto_algorithms_js() -> Vec<String> {
@@ -1178,12 +1252,10 @@ pub fn crypto_verify(
             Ok(signature) => signature,
             Err(_) => return Ok(false),
         },
-        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => {
-            match iroha_crypto::mldsa_parse_signature(suite, signature.as_ref()) {
-                Ok(signature) => signature,
-                Err(_) => return Ok(false),
-            }
-        }
+        Algorithm::MlDsa => match iroha_crypto::mldsa65_parse_signature(signature.as_ref()) {
+            Ok(signature) => signature,
+            Err(_) => return Ok(false),
+        },
         _ => match Signature::try_from_bytes(signature.as_ref()) {
             Ok(signature) => signature,
             Err(_) => return Ok(false),

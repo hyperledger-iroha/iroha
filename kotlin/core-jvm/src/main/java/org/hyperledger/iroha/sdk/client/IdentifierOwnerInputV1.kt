@@ -1,6 +1,5 @@
 package org.hyperledger.iroha.sdk.client
 
-import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
 import java.nio.charset.StandardCharsets
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.core.util.HashLiteral
@@ -63,7 +62,7 @@ internal object IdentifierOwnerInputV1 {
         return value
     }
     fun rawSignature(value: String, path: String): String {
-        require(value.isNotEmpty() && value.length <= 2 * SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH && value.length % 2 == 0 && value.all { it in '0'..'9' || it in 'a'..'f' }) { "$path must be exact lower signature hex" }
+        require(value.isNotEmpty() && value.length <= 2 * CanonicalRequestSigner.CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1 && value.length % 2 == 0 && value.all { it in '0'..'9' || it in 'a'..'f' }) { "$path must be exact lower signature hex" }
         return value
     }
     fun rawNetworkId(value: String): NetworkId {

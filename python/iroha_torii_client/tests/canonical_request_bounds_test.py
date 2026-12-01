@@ -300,10 +300,10 @@ def test_canonical_signature_callbacks_enforce_the_v1_payload_cap() -> None:
         nonce="nonce",
     )
     accepted = build_canonical_request_headers(
-        **common, signer=lambda _message: b"\x01" * 4627
+        **common, signer=lambda _message: b"\x01" * 3309
     )
-    assert len(base64.b64decode(accepted["X-Iroha-Signature"], validate=True)) == 4627
-    for signature in (b"", b"\0" * 64, b"\x01" * 4628, "not-bytes"):
+    assert len(base64.b64decode(accepted["X-Iroha-Signature"], validate=True)) == 3309
+    for signature in (b"", b"\0" * 64, b"\x01" * 3310, "not-bytes"):
         with pytest.raises((TypeError, ValueError), match="signer|signature|bytes"):
             build_canonical_request_headers(
                 **common, signer=lambda _message, value=signature: value

@@ -2280,33 +2280,28 @@ mod tests {
     }
     #[test]
     fn account_address_encodes_mldsa_controller_with_extended_length() {
-        for (algorithm, curve) in [
-            (Algorithm::MlDsa, CurveId::MLDSA),
-            (Algorithm::MlDsa87, CurveId::MLDSA87),
-        ] {
-            let (public_key, _) = checked_random_keypair_with_algorithm(algorithm).into_parts();
-            let (_algorithm, key_payload) = public_key
-                .try_to_bytes()
-                .expect("fixture ML-DSA public key must be well-formed");
-            assert!(
-                key_payload.len() > u8::MAX as usize,
-                "ML-DSA public keys must exercise extended single-key encoding"
-            );
-            let account = AccountId::new(public_key.clone());
-            let address = AccountAddress::from_account_id(&account).expect("encode mldsa");
-            let canonical = address.canonical_bytes().expect("canonical bytes");
-            assert_eq!(canonical[1], CONTROLLER_SINGLE_KEY_EXTENDED_TAG);
-            assert_eq!(canonical[2], curve.as_u8());
-            assert_eq!(
-                usize::from(u16::from_be_bytes([canonical[3], canonical[4]])),
-                key_payload.len()
-            );
-            let roundtrip = AccountAddress::from_canonical_bytes(&canonical)
-                .expect("extended single-key address decodes")
-                .to_account_id()
-                .expect("extended single-key account id decodes");
-            assert_eq!(roundtrip, account);
-        }
+        let (public_key, _) = checked_random_keypair_with_algorithm(Algorithm::MlDsa).into_parts();
+        let (_algorithm, key_payload) = public_key
+            .try_to_bytes()
+            .expect("fixture ML-DSA public key must be well-formed");
+        assert!(
+            key_payload.len() > u8::MAX as usize,
+            "ML-DSA public keys must exercise extended single-key encoding"
+        );
+        let account = AccountId::new(public_key.clone());
+        let address = AccountAddress::from_account_id(&account).expect("encode mldsa");
+        let canonical = address.canonical_bytes().expect("canonical bytes");
+        assert_eq!(canonical[1], CONTROLLER_SINGLE_KEY_EXTENDED_TAG);
+        assert_eq!(canonical[2], CurveId::MLDSA.as_u8());
+        assert_eq!(
+            usize::from(u16::from_be_bytes([canonical[3], canonical[4]])),
+            key_payload.len()
+        );
+        let roundtrip = AccountAddress::from_canonical_bytes(&canonical)
+            .expect("extended single-key address decodes")
+            .to_account_id()
+            .expect("extended single-key account id decodes");
+        assert_eq!(roundtrip, account);
     }
     #[test]
     fn canonical_decode_rejects_reserved_headers_and_controller_class_mismatches() {
