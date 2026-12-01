@@ -1032,6 +1032,114 @@ class KotodamaPerfGateTests(unittest.TestCase):
     def test_baseline_version_derive_semicolon_warning_is_scoped(self) -> None:
         self.check_baseline_semicolon_warning("iroha_version_derive", "proc-macro")
 
+    def test_query_fixture_adapts_only_untimed_setup_and_rejects_substitution(self) -> None:
+        """A harness=false Cargo invocation gets only the authenticated query input."""
+        wrapper = runpy.run_path(str(ROOT / "scripts/kotodama_baseline_rustc.py"))
+        prepare = wrapper["prepare_query_fixture"]
+        compiler_args = wrapper["compiler_args"]
+        root = self.root / "baseline"
+        source = root / wrapper["QUERY_SOURCE"]
+        fixture = self.root / "effective-queries.rs"
+        for path in PERF.BENCHMARK_SOURCE_PATHS:
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_bytes((ROOT / path).read_bytes())
+        authorized = wrapper["AUTHORIZED_SETUP"]
+        candidate_setup = authorized.replace(b"State::try_new(", b"State::new(")
+        self.assertEqual(source.read_bytes().count(candidate_setup), 1)
+        original = source.read_bytes().replace(candidate_setup, wrapper["ORIGINAL_SETUP"])
+        source.write_bytes(original)
+        effective = original.replace(wrapper["ORIGINAL_SETUP"], authorized)
+        package = root / "crates/iroha_core"
+        args = ["--crate-name", "queries", "--cfg", "test", str(source)]
+        with (
+            mock.patch.dict(prepare.__globals__, ORIGINAL_QUERY_SHA256=hashlib.sha256(original).hexdigest(),
+                            EFFECTIVE_QUERY_SHA256=hashlib.sha256(effective).hexdigest()),
+            mock.patch.object(PERF, "_git_head", return_value=PERF.BASELINE_SHA),
+            mock.patch.object(PERF, "_require_git_paths_clean"),
+            mock.patch.dict(os.environ, KOTODAMA_BASELINE_ROOT=str(root), CARGO_MANIFEST_DIR=str(package),
+                            KOTODAMA_BASELINE_QUERY_FIXTURE=str(fixture)),
+        ):
+            prepare(root, fixture)
+            self.assertEqual(fixture.read_bytes(), effective)
+            self.assertEqual(source.read_bytes(), original)
+            with mock.patch("subprocess.check_output", return_value="rustc 1.99.1"):
+                self.assertEqual(compiler_args("rustc", args), [*args[:-1], str(fixture)])
+                unrelated = ["--crate-name", "queries", str(source)]
+                self.assertEqual(compiler_args("rustc", unrelated), unrelated)
+                fixture.write_bytes(effective + b"// drift")
+                with self.assertRaisesRegex(SystemExit, "effective query fixture mismatch"):
+                    compiler_args("rustc", args)
+            with self.assertRaisesRegex(SystemExit, "outside the checkout"):
+                prepare(root, source)
+            source.write_bytes(original + b"// drift")
+            with self.assertRaisesRegex(SystemExit, "original query fixture mismatch"):
+                prepare(root, self.root / "new.rs")
+
+    def test_measured_query_artifact_uses_its_cargo_executable_and_exact_compiler_input(self) -> None:
+        """An actual harness-free Cargo binary must match its pre-measurement identity."""
+        wrapper = runpy.run_path(str(ROOT / "scripts/kotodama_baseline_rustc.py"))
+        verify = wrapper["verify_query_benchmark"]
+        base = (self.root / "frozen").resolve()
+        package = base / "crates/iroha_core"
+        original = base / wrapper["QUERY_SOURCE"]
+        original.parent.mkdir(parents=True)
+        (package / "Cargo.toml").write_text(
+            '[package]\nname = "iroha_core"\nversion = "0.1.0"\nedition = "2024"\n'
+            '[features]\nbench = []\niroha-core-tests = []\n'
+            '[[bench]]\nname = "queries"\nharness = false\n'
+        )
+        original.write_text('fn main() { panic!("original bench must not run"); }\n')
+        fixture = self.root.resolve() / "effective queries.rs"
+        fixture.write_text('fn main() { println!("measured effective query fixture"); }\n')
+        expected = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        # Fixture authentication is covered independently. Here real Cargo and rustc
+        # supply the artifact messages, dep-info and the binary that Cargo actually runs.
+        adapter = self.root / "rustc-fixture.py"
+        adapter.write_text(
+            "#!/usr/bin/env python3\nimport os, sys\n"
+            "compiler, *args = sys.argv[1:]\n"
+            "args = [os.environ['KOTODAMA_BASELINE_QUERY_FIXTURE'] "
+            "if arg.endswith('benches/queries.rs') else arg for arg in args]\n"
+            "os.execvp(compiler, [compiler, *args])\n"
+        )
+        adapter.chmod(0o700)
+        target = self.root.resolve() / "target"
+        log = self.root / "cargo.jsonl"
+        receipt = self.root / "identity.json"
+        command = ["cargo", "bench", "--offline", "--features", "bench,iroha-core-tests",
+                   "--bench", "queries", "--message-format=json-render-diagnostics"]
+        with (
+            mock.patch.dict(verify.__globals__, EFFECTIVE_QUERY_SHA256=expected),
+            mock.patch.dict(os.environ, {
+                "KOTODAMA_BASELINE_ROOT": str(base), "CARGO_TARGET_DIR": str(target),
+                "KOTODAMA_BASELINE_QUERY_FIXTURE": str(fixture), "RUSTC_WRAPPER": str(adapter),
+            }),
+        ):
+            built = subprocess.run([*command, "--no-run"], cwd=package, check=True,
+                                   capture_output=True, text=True).stdout
+            log.write_text(built)
+            verify(log, receipt, measured=False)
+            identity = json.loads(receipt.read_text())
+            binary = Path(identity["executable"])
+            dep_info = binary.with_suffix(".d")
+            self.assertEqual(identity["executable_sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
+            self.assertEqual(identity["compiled_input_sha256"], expected)
+            measured = subprocess.run([*command, "--", "typed_core_query_", "--save-baseline", "base"],
+                                      cwd=package, check=True, capture_output=True, text=True).stdout
+            self.assertIn("measured effective query fixture", measured)
+            log.write_text(measured)
+            verify(log, receipt, measured=True)
+            with self.assertRaisesRegex(SystemExit, "stale or mismatched"):
+                verify(log, self.root / "stale.json", measured=False)
+            with binary.open("ab") as changed:
+                changed.write(b"substituted binary bytes")
+            with self.assertRaisesRegex(SystemExit, "changed during measurement"):
+                verify(log, receipt, measured=True)
+            with dep_info.open("a") as changed:
+                changed.write(f"{binary}: {original}\n")
+            with self.assertRaisesRegex(SystemExit, "dep-info"):
+                verify(log, receipt, measured=True)
+
     def test_baseline_telemetry_derive_semicolon_warning_is_scoped(self) -> None:
         self.check_baseline_semicolon_warning("iroha_telemetry_derive", "proc-macro")
 
@@ -1315,6 +1423,13 @@ class KotodamaPerfGateTests(unittest.TestCase):
             )
         )
         self.assertIn("--bench queries -- typed_core_query_", base_step)
+        for marker in ("--record-query-artifact", "--verify-measured-query"):
+            self.assertEqual(base_step.count(marker), 1)
+        self.assertEqual(base_step.count("--message-format=json-render-diagnostics"), 2)
+        self.assertLess(base_step.index("--no-run"), base_step.index("--record-query-artifact"))
+        self.assertLess(base_step.index("--record-query-artifact"), base_step.index("--save-baseline base >"))
+        self.assertLess(base_step.index("--save-baseline base >"), base_step.index("--verify-measured-query"))
+
         self.assertIn(
             "-p iroha_core --features bench,iroha-core-tests --bench queries",
             base_step,
