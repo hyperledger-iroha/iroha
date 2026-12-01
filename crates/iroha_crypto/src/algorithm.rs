@@ -348,13 +348,12 @@ mod tests {
     }
     #[test]
     fn conversions_are_consistent() {
-        let mut cases = Vec::new();
-        cases.push((Algorithm::Ed25519, ED_25519, 0u8));
-        cases.push((Algorithm::Secp256k1, SECP_256_K1, 1u8));
-        cases.push((Algorithm::MlDsa, ML_DSA, 4u8));
-        cases.push((Algorithm::MlDsa87, ML_DSA_87, 11u8));
-
-        cases.extend_from_slice(&[
+        let cases = [
+            (Algorithm::Ed25519, ED_25519, 0u8),
+            (Algorithm::Secp256k1, SECP_256_K1, 1u8),
+            (Algorithm::BlsNormal, BLS_NORMAL, 2u8),
+            (Algorithm::BlsSmall, BLS_SMALL, 3u8),
+            (Algorithm::MlDsa, ML_DSA, 4u8),
             (
                 Algorithm::Gost3410_2012_256ParamSetA,
                 GOST_34_10_2012_256_A,
@@ -380,12 +379,9 @@ mod tests {
                 GOST_34_10_2012_512_B,
                 9u8,
             ),
-        ]);
-
-        cases.extend_from_slice(&[
-            (Algorithm::BlsNormal, BLS_NORMAL, 2u8),
-            (Algorithm::BlsSmall, BLS_SMALL, 3u8),
-        ]);
+            (Algorithm::Sm2, SM2, 10u8),
+            (Algorithm::MlDsa87, ML_DSA_87, 11u8),
+        ];
         for (alg, name, value) in cases {
             assert_eq!(alg.as_static_str(), name);
             assert_eq!(Algorithm::from_str(name).unwrap(), alg);

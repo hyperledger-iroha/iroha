@@ -51,7 +51,7 @@ impl DiscoveryCustody<'_> {
                 self.provider,
                 &self.owner,
                 &self.policy.binding,
-                &self.schemas,
+                self.schemas.as_slice(),
                 block,
             )
             .map_err(|_| {

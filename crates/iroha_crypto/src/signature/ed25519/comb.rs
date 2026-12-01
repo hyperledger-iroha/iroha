@@ -178,23 +178,37 @@ mod tests {
     #[test]
     fn repeated_key_rejects_mismatches_before_and_after_warming() {
         REPEATED.with_borrow_mut(|cache| *cache = RepeatedKey::default());
-        let s = Scalar::from(17_u8);
-        let h = Scalar::from(23_u8);
-        for n in [9_u8, 11, 9] {
-            let a = ED25519_BASEPOINT_POINT * Scalar::from(n);
-            let k = a.compress().to_bytes();
-            let r = EdwardsPoint::vartime_double_scalar_mul_basepoint(&h, &-a, &s)
-                .compress()
-                .to_bytes();
+        let response = Scalar::from(17_u8);
+        let challenge = Scalar::from(23_u8);
+        for secret in [9_u8, 11, 9] {
+            let point = ED25519_BASEPOINT_POINT * Scalar::from(secret);
+            let key = point.compress().to_bytes();
+            let commitment =
+                EdwardsPoint::vartime_double_scalar_mul_basepoint(&challenge, &-point, &response)
+                    .compress()
+                    .to_bytes();
+            let wrong_response = response + Scalar::ONE;
             for _ in 0..WARMUP {
-                assert!(!matches(&k, &a, &h, &(s + Scalar::ONE), &r));
+                assert!(!matches(
+                    &key,
+                    &point,
+                    &challenge,
+                    &wrong_response,
+                    &commitment
+                ));
             }
-            REPEATED.with_borrow(|c| assert!(c.hot.as_ref().is_none_or(|v| v.0 != k)));
+            REPEATED.with_borrow(|cache| assert!(cache.hot.as_ref().is_none_or(|v| v.0 != key)));
             for _ in 0..WARMUP + 2 {
-                assert!(!matches(&k, &a, &h, &(s + Scalar::ONE), &r));
-                assert!(matches(&k, &a, &h, &s, &r));
+                assert!(!matches(
+                    &key,
+                    &point,
+                    &challenge,
+                    &wrong_response,
+                    &commitment
+                ));
+                assert!(matches(&key, &point, &challenge, &response, &commitment));
             }
-            REPEATED.with_borrow(|c| assert!(c.hot.as_ref().is_some_and(|v| v.0 == k)));
+            REPEATED.with_borrow(|cache| assert!(cache.hot.as_ref().is_some_and(|v| v.0 == key)));
         }
     }
 }
