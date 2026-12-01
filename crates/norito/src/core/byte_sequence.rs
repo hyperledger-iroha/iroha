@@ -123,15 +123,24 @@ pub(super) fn decode_canonical_byte_array<const N: usize>(
     let Some(body) = bytes.get(..used) else {
         return Ok(None);
     };
-    if !canonical_byte_element_body(body, flags) {
-        return Ok(None);
+    let mut out = [0_u8; N];
+    if compact_len_enabled_for_flags(flags) {
+        for (slot, &[prefix, byte]) in out.iter_mut().zip(body.as_chunks::<2>().0) {
+            if prefix != LENGTH_ONE[0] {
+                return Ok(None);
+            }
+            *slot = byte;
+        }
+    } else {
+        for (slot, element) in out.iter_mut().zip(body.as_chunks::<9>().0) {
+            if element[..8] != LENGTH_ONE {
+                return Ok(None);
+            }
+            *slot = element[8];
+        }
     }
     if N != 0 {
         check_decode_field_length(1)?;
-    }
-    let mut out = [0_u8; N];
-    for (slot, byte) in out.iter_mut().zip(byte_element_values(body, flags)) {
-        *slot = byte;
     }
     record_slice_access(bytes, used);
     Ok(Some((out, used)))
