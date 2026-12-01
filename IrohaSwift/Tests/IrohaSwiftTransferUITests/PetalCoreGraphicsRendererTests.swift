@@ -39,7 +39,11 @@ final class PetalCoreGraphicsRendererTests: XCTestCase {
             let r = UInt32(rgba[index * 4])
             let g = UInt32(rgba[index * 4 + 1])
             let b = UInt32(rgba[index * 4 + 2])
-            return UInt8((299 * r + 587 * g + 114 * b + 500) / 1_000)
+            let weightedRed: UInt32 = 299 * r
+            let weightedGreen: UInt32 = 587 * g
+            let weightedBlue: UInt32 = 114 * b
+            let weightedSum = weightedRed + weightedGreen + weightedBlue
+            return UInt8((weightedSum + 500) / 1_000)
         }
         return try PetalLuma(width: width, height: height, pixels: pixels)
     }
