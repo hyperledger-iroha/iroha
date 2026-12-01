@@ -125,6 +125,15 @@ fn bench_sm2_vs_ed25519(c: &mut Criterion) {
         import.bench_function(BenchmarkId::new("public", label), |b| {
             b.iter(|| black_box(encoded.as_str()).parse::<PublicKey>().unwrap())
         });
+        let envelope = iroha_crypto::sm::encode_sm2_public_key_payload(
+            key.distid(),
+            &key.to_sec1_bytes(false),
+        )
+        .unwrap();
+        let raw = hex::encode(&envelope);
+        import.bench_function(BenchmarkId::new("public_raw_hex", label), |b| {
+            b.iter(|| PublicKey::from_hex(Algorithm::Sm2, black_box(&raw)).unwrap())
+        });
         let payload = iroha_crypto::sm::encode_sm2_private_key_payload(
             key.distid(),
             &sm2_private.secret_bytes(),
@@ -138,6 +147,10 @@ fn bench_sm2_vs_ed25519(c: &mut Criterion) {
             b.iter(|| black_box(encoded.as_str()).parse::<PrivateKey>().unwrap())
         });
     }
+    let raw_sig = hex::encode(sm2_signature.as_bytes());
+    import.bench_function("checked_signature_hex", |b| {
+        b.iter(|| Signature::try_from_hex(black_box(&raw_sig)).unwrap())
+    });
     import.finish();
 
     let malformed = iroha_crypto::Sm2Signature {
@@ -279,7 +292,9 @@ fn bench_sm4_gcm_sizes(c: &mut Criterion) {
     let key = Sm4Key::new([0x11; 16]);
     let nonce = [0x22; 12];
     let aad = [0x33; 16];
-    for len in [1, 16, 31, 32, 33, 63, 64, 128, 1024, 4097, 65536] {
+    for len in [
+        1, 16, 31, 32, 33, 63, 64, 127, 128, 192, 255, 256, 1024, 4097, 65536,
+    ] {
         let message = vec![0x44; len];
         let (ciphertext, tag) = key.encrypt_gcm(&nonce, &aad, &message).unwrap();
         group.throughput(Throughput::Bytes(len as u64));
@@ -318,7 +333,9 @@ fn bench_sm4_ccm(c: &mut Criterion) {
     let key = Sm4Key::new([0x11; 16]);
     let nonce: &[u8] = &[0x22; 12];
     let aad = [0x33; 16];
-    for len in [1, 16, 17, 32, 33, 63, 64, 128, 1024, 65536] {
+    for len in [
+        1, 16, 17, 32, 33, 63, 64, 127, 128, 192, 255, 256, 1024, 65536,
+    ] {
         let plaintext = vec![0x44; len];
         group.throughput(Throughput::Bytes(len as u64));
         let (ciphertext, tag) = key.encrypt_ccm(nonce, &aad, &plaintext, 16).unwrap();
