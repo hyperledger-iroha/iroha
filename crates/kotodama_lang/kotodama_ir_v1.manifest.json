@@ -270,7 +270,6 @@
     "\"compiler-owned ListError schema encodes\"",
     "\"constant `{value}` is outside the signed 64-bit range required by this host boundary\"",
     "\"constant `{value}` is outside the unsigned 64-bit range required by this host boundary\"",
-    "\"constructed a positional call\"",
     "\"copy block\"",
     "\"decimal literal reached lowering with non-decimal type {}\"",
     "\"direct builtin {} has no syscall in the canonical registry\"",
@@ -413,6 +412,7 @@
     "direct_syscall_lowering_is_exhaustively_registry_driven_and_fail_closed",
     "lower_simple_function",
     "mixed_calls_evaluate_in_source_order_and_permute_only_temp_references",
+    "nested_named_calls_keep_their_captured_operands_in_separate_scopes",
     "named_list_intrinsic_evaluates_source_order_before_abi_slots",
     "named_quantity_intrinsic_evaluates_dynamic_arguments_in_source_order",
     "require_lowers_declared_error_code_into_abort_ir",
@@ -519,6 +519,7 @@
     "direct_syscall_lowering_is_exhaustively_registry_driven_and_fail_closed",
     "lower_simple_function",
     "mixed_calls_evaluate_in_source_order_and_permute_only_temp_references",
+    "nested_named_calls_keep_their_captured_operands_in_separate_scopes",
     "named_list_intrinsic_evaluates_source_order_before_abi_slots",
     "named_quantity_intrinsic_evaluates_dynamic_arguments_in_source_order",
     "require_lowers_declared_error_code_into_abort_ir",
@@ -1949,7 +1950,7 @@
   "map_fallback_routes": [],
   "take2_routing_sha256": "b1650954f4a7561a74585cf95f8896cbf504b7a828e957ddb4caaf2cc2d06c11",
   "source": {
-    "bytes": 427171,
-    "sha256": "e52507fde689db774bebae25aa6b75516d4bd0ef21467adfc20e961d93ea4800"
+    "bytes": 427531,
+    "sha256": "39dd9c976633bdcacf9a17dad3efe86456a9c86caf8836f3590c9a4432c069fc"
   }
 }
