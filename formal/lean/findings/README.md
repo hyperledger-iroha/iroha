@@ -76,7 +76,7 @@ or **Not reproduced** were run against the Rust on 2026-12-01; the others were n
 
 ## [registry](registry.md)
 
-- Multisig registration rekeys an identity that nobody proved to control
+- Multisig registration rekeys an identity that nobody proved to control (predecessor selection)
 - Initial executor denies issuer-only retail enrollment
 - First direct permission insertion reports pre-existing membership
 - Domain retirement retains asset-definition aliases

@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3602,
+  "proved": 3606,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -35086,6 +35086,7 @@
    "model": "Iroha.Isi.Registry.MultisigRegister.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn execute_register(",
+    "crates/iroha_core/src/runtime/multisig_registration.rs::pub(crate) fn selected(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn validate_registration(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_multisig_account(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
@@ -35199,6 +35200,62 @@
      "kind": "property",
      "status": "proved",
      "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who : Iroha.AccountId} {i : Iroha.Isi.Registry.MultisigRegister.Args}\n  {w v : Iroha.World Iroha.Isi.Registry.MultisigRegister.State},\n  (Iroha.Isi.Registry.MultisigRegister.exec c who i).run w = Except.ok ((), v) →\n    w.ledger.account i.account = false →\n      ∃ r,\n        r.next.spec = i.spec ∧\n          (r.next.account ≠ i.account →\n            Iroha.Isi.Registry.MultisigRegister.Taken c i.account r.next.account w.fam.whole v.fam.whole)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.MultisigRegister.anchor_derived",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who : Iroha.AccountId} {i : Iroha.Isi.Registry.MultisigRegister.Args}\n  {w v : Iroha.World Iroha.Isi.Registry.MultisigRegister.State},\n  (Iroha.Isi.Registry.MultisigRegister.exec c who i).run w = Except.ok ((), v) →\n    w.fam.derived = true →\n      ∃ ctl,\n        Iroha.Isi.Registry.Signatory.controller c.members.toNativeCodec i.spec = Except.ok ctl ∧\n          c.members.account ctl = i.account",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.MultisigRegister.foreign_anchor_refused",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who : Iroha.AccountId} {i : Iroha.Isi.Registry.MultisigRegister.Args}\n  {w : Iroha.World Iroha.Isi.Registry.MultisigRegister.State},\n  w.fam.derived = true →\n    (∀ (ctl : Iroha.Isi.Account.Rekey.Admission.Controller),\n        Iroha.Isi.Registry.Signatory.controller c.members.toNativeCodec i.spec = Except.ok ctl →\n          c.members.account ctl ≠ i.account) →\n      ∀ (v : Iroha.World Iroha.Isi.Registry.MultisigRegister.State),\n        (Iroha.Isi.Registry.MultisigRegister.exec c who i).run w ≠ Except.ok ((), v)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.MultisigRegister.fresh_moves_nothing",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who : Iroha.AccountId} {i : Iroha.Isi.Registry.MultisigRegister.Args}\n  {w v : Iroha.World Iroha.Isi.Registry.MultisigRegister.State},\n  (Iroha.Isi.Registry.MultisigRegister.exec c who i).run w = Except.ok ((), v) →\n    w.fam.derived = true →\n      w.ledger.account i.account = false → Iroha.Isi.Registry.MultisigRegister.Same w.fam.whole v.fam.whole",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.MultisigRegister.replay_ttl",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who : Iroha.AccountId} {i : Iroha.Isi.Registry.MultisigRegister.Args}\n  {w v : Iroha.World Iroha.Isi.Registry.MultisigRegister.State},\n  (Iroha.Isi.Registry.MultisigRegister.exec c who i).run w = Except.ok ((), v) →\n    w.fam.derived = true →\n      w.ledger.account i.account = true →\n        who ≠ i.account →\n          ∃ r,\n            Iroha.Isi.Account.Rekey.Native.read c.members.toNativeCodec\n                  (Iroha.Isi.Account.Rekey.Whole.nativeWorld (Iroha.Isi.Registry.MultisigRegister.wholeWorld w))\n                  i.account =\n                Except.ok (some r) ∧\n              r.spec.ttl = i.spec.ttl",
      "location": null,
      "axioms": [
       "Classical.choice",

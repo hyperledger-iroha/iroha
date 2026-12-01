@@ -1,7 +1,7 @@
 import Iroha.Isi.Registry.MultisigRoleConfig
 import Iroha.Isi.Registry.ControllerMutation
 
-/-! The existing-account branch of native multisig registration. A replay with a different
+/-! The existing-account branch of baseline multisig registration. A replay with a different
 home, universal identity, signatory map or quorum is rejected before touching any posting.
 A successful registration may refresh the transaction TTL. The role writes include the
 native service guard and the effective-permission cache and role epoch tables. -/

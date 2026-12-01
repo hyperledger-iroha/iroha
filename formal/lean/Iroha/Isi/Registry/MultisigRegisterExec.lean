@@ -3,7 +3,9 @@ import Iroha.Isi.Registry.SignatorySafety
 
 /-! MultisigRegister. An existing account is reconciled only with an identical policy, home and
 universal identity. A new one is registered under the *named* identity by any signer and then
-rekeyed to the identity derived from the specification. `creation` is refreshed from the shared
+rekeyed to the identity derived from the specification. `derived` says whether the root selects the
+release addition `iroha.multisig.derived_registration.v1`: the named identity must then be the
+derived one, and only the account itself changes its TTL. `creation` is refreshed from the shared
 tables before the nested registration and absorbed afterwards. -/
 namespace Iroha.Isi.Registry.MultisigRegister
 open Iroha.Isi.Account.Rekey
@@ -14,6 +16,7 @@ open Signatory (Ready controller)
 structure State where
   whole : Whole.State
   creation : AccountCreation.State
+  derived : Bool
 
 structure Args where
   account : AccountId
@@ -48,14 +51,23 @@ def wholeLens : Lens State Whole.State where
 
 def wholeWorld (w : World State) : World Whole.State := ⟨w.ledger,w.authz,w.fam.whole⟩
 
+/-- The successor's condition on the named identity. -/
+def anchored (c : Codec) (i : Args) (selected : Bool) : Check Unit :=
+  if selected then do
+    let ctl ← controller c.members.toNativeCodec i.spec
+    check (c.members.account ctl == i.account) .unauthorized
+  else .ok ()
+
 /-- Reads of the replay branch. -/
-def replayed (c : Codec) (i : Args) (w : World Whole.State) : Check Native.Record := do
+def replayed (c : Codec) (who : AccountId) (i : Args) (selected : Bool) (w : World Whole.State) :
+    Check Native.Record := do
   let ctl ← controller c.members.toNativeCodec i.spec
   check (c.members.account ctl == i.account) .unauthorized
   check (w.fam.dir.bindings.uaid i.account == i.uaid) .unauthorized
   let r ← need (← Native.read c.members.toNativeCodec (nativeWorld w) i.account) .unauthorized
   check (r.home == i.home) .unauthorized
   check (r.spec.signatories == i.spec.signatories && r.spec.quorum == i.spec.quorum) .unauthorized
+  check (!selected || r.spec.ttl == i.spec.ttl || who == i.account) .unauthorized
   return r
 
 def reconcile (c : Codec) (who : AccountId) (i : Args) (r : Native.Record) : Prog Whole.State Unit := do
@@ -102,8 +114,9 @@ def fresh (c : Codec) (who : AccountId) (i : Args) : Prog State Unit := do
 def exec (c : Codec) (who : AccountId) (i : Args) : Prog State Unit := do
   let w ← view
   readResult (Signatory.validate c (wholeWorld w) i.spec)
+  readResult (anchored c i w.fam.derived)
   if w.ledger.account i.account then do
-    let r ← readResult (replayed c i (wholeWorld w))
+    let r ← readResult (replayed c who i w.fam.derived (wholeWorld w))
     (reconcile c who i r).lift wholeLens
   else fresh c who i
 
@@ -140,8 +153,8 @@ theorem fresh_ok (c who i) (w v : World State) {u : Unit} :
       ⟨x,(Signatory.identity_ok ..).2 hx,rfl⟩,y,hy,rfl⟩
 
 def Done (c : Codec) (who : AccountId) (i : Args) (w v : World State) : Prop :=
-  Signatory.validate c (wholeWorld w) i.spec = .ok () ∧
-  ((w.ledger.account i.account = true ∧ ∃ r, replayed c i (wholeWorld w) = .ok r ∧
+  Signatory.validate c (wholeWorld w) i.spec = .ok () ∧ anchored c i w.fam.derived = .ok () ∧
+  ((w.ledger.account i.account = true ∧ ∃ r, replayed c who i w.fam.derived (wholeWorld w) = .ok r ∧
       ∃ x, (reconcile c who i r).run (wholeWorld w) = .ok ((),x) ∧
         v = ⟨x.ledger,x.authz,{w.fam with whole := x.fam}⟩) ∨
    (w.ledger.account i.account = false ∧ Fresh c who i w v))
@@ -150,8 +163,8 @@ theorem exec_ok (c who i) (w v : World State) :
     (exec c who i).run w = .ok ((),v) ↔ Done c who i w v := by
   simp only [exec,bind_ok_iff,view_ok_iff,readResult_ok,Done]
   constructor
-  · rintro ⟨_,_,⟨rfl,rfl⟩,⟨⟩,_,⟨hv,rfl⟩,h⟩
-    refine ⟨hv,?_⟩
+  · rintro ⟨_,_,⟨rfl,rfl⟩,⟨⟩,_,⟨hv,rfl⟩,⟨⟩,_,⟨ha,rfl⟩,h⟩
+    refine ⟨hv,ha,?_⟩
     split at h
     · rename_i live
       obtain ⟨r,_,hp,hl⟩ := bind_ok_iff.1 h
@@ -160,8 +173,8 @@ theorem exec_ok (c who i) (w v : World State) :
       exact Or.inl ⟨live,r,hr,x,hx,rfl⟩
     · rename_i live
       exact Or.inr ⟨by simpa using live,(fresh_ok ..).1 h⟩
-  · rintro ⟨hv,h⟩
-    refine ⟨w,w,⟨rfl,rfl⟩,(),w,⟨hv,rfl⟩,?_⟩
+  · rintro ⟨hv,ha,h⟩
+    refine ⟨w,w,⟨rfl,rfl⟩,(),w,⟨hv,rfl⟩,(),w,⟨ha,rfl⟩,?_⟩
     rcases h with ⟨live,r,hr,x,hx,rfl⟩ | ⟨live,h⟩
     · rw [if_pos live]
       exact bind_ok_iff.2 ⟨r,w,(readResult_ok ..).2 ⟨hr,rfl⟩,Whole.lift_ok.2 ⟨x,hx,rfl⟩⟩

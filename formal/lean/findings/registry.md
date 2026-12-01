@@ -25,9 +25,11 @@ registration never consults its signer, and `MultisigRegister.takeover_counterex
 successful one with a different derived identity applies the entitlement, ownership and lease
 migrations of the anchor. Success in a running node was not reproduced.
 
-Require the anchor to equal the identity derived from the specification, and remove the rekey from
-registration. If a distinct anchor must stay possible, require its signature and refuse it when any
-table still names it.
+A root that selects `iroha.multisig.derived_registration.v1` requires the named account to equal
+the identity derived from the specification. The model proves that a fresh registration under
+this selection preserves bond entitlements, ownership rows and alias leases. On replay, only the
+multisig account itself may change its transaction TTL. See `MultisigRegister.anchor_derived`,
+`fresh_moves_nothing` and `replay_ttl`. The finding above applies to the predecessor selection.
 
 ## Initial executor denies issuer-only retail enrollment
 
