@@ -1,0 +1,114 @@
+name: Verify integration tests with the original PR binaries
+on:
+  push:
+    branches: [codex/ci-5688-retirement-diagnostic]
+    paths: [.github/workflows/network_artifact_diagnostic.yml]
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  IROHA_CLI_DIR: "/__w/${{ github.event.repository.name }}/${{ github.event.repository.name }}/test"
+  TEST_NETWORK_TMP_DIR: /tmp
+  NEXTEST_PROFILE: ci
+
+jobs:
+  ci_image:
+    uses: hyperledger-iroha/iroha/.github/workflows/ci_image_preflight.yml@60c694df9779f8bea41074717c33cdb28214ac85
+    permissions:
+      contents: read
+
+  rust_network:
+    name: Rust network ${{ matrix.lane }} (${{ matrix.package_count }} packages)
+    needs: ci_image
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: integration
+            packages: integration_tests
+            package_count: 1
+    env:
+      IROHA_TEST_REQUIRE_NETWORK: "1"
+      # These packages own real networks; parallel harness tests exhaust the
+      # bounded network-permit queue before queued scenarios can start.
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b741d0d987d7ce353372f087355ad385d722c353
+          persist-credentials: false
+      - name: Verify the candidate commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = b741d0d987d7ce353372f087355ad385d722c353
+          test "$(git rev-parse 'HEAD^{tree}')" = 7f08010b582cfffcd0fb6c84f1aa28e2be8776bd
+          git diff --quiet HEAD
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: rust-network-1.99.1-${{ matrix.lane }}
+      - name: Check and unpack the original PR binary artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/network-bins.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --url https://api.github.com/repos/hyperledger-iroha/iroha/actions/artifacts/15511377013/zip \
+            --output "$archive"
+          echo "d3e1828b5372405f7f79adb676dcf37a90e97fbbd3503bd6b6842e8f247c39f5  $archive" | sha256sum --check
+          python3 -I -S -m zipfile -e "$archive" bins
+          rm "$archive"
+          echo 'Using original run 46646541782 binary artifact 15511377013 (PR head 60c694df9779f8bea41074717c33cdb28214ac85).'
+      - name: Prepare the network binaries and private test directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          binaries="$GITHUB_WORKSPACE/bins"
+          chmod +x "$binaries"/*
+          revision=$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+          test "$revision" = b741d0d987d7ce353372f087355ad385d722c353
+          service_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+          test -n "$service_home"
+          network_root=$(mktemp -d "$service_home/iroha-net.XXXXXXXX")
+          mkdir -m 700 "$network_root/beacon"
+          {
+            printf 'VERGEN_GIT_SHA=%s\n' "$revision"
+            printf 'TEST_NETWORK_TMP_DIR=%s\n' "$network_root"
+            printf 'TAIRA_TESTNET_BEACON_FIXTURE_DIR=%s/beacon\n' "$network_root"
+            printf 'TMPDIR=%s\n' "$network_root"
+            printf 'TEST_NETWORK_BIN_IROHAD=%s/iroha3d\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_TAIRA=%s/iroha3d_taira\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER=%s/iroha_test_runtime_provider_broker\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHA=%s/iroha\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES=%s/iroha3d_private_settlement_routes\n' "$binaries"
+            printf 'KAGAMI_BIN=%s/kagami\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_SORAFS_CLI=%s/sorafs_cli\n' "$binaries"
+          } >> "$GITHUB_ENV"
+      - name: Run locked affected checks
+        run: >
+          python3 scripts/rust_ci.py run
+          --packages "${{ matrix.packages }}"
+          --checks clippy,build,test,doc
+      - name: Upload failed test-network artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: test-network-${{ matrix.lane }}
+          path: ${{ env.TEST_NETWORK_TMP_DIR }}/irohad_test_network_*
+          if-no-files-found: ignore
+          retention-days: 3
