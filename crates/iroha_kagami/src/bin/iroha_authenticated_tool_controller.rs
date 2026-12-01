@@ -10,32 +10,37 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::{OsStr, OsString},
-    fs::{self, Metadata},
-    io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    fs,
+    io::{self, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::{Command, ExitCode},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
     thread,
     time::Duration,
 };
 
 #[cfg(target_os = "macos")]
 use std::{
-    fs::File,
+    fs::{File, Metadata},
+    io::Read,
     os::{
         fd::AsRawFd,
-        unix::process::{CommandExt, ExitStatusExt},
+        unix::{
+            fs::OpenOptionsExt,
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     process::{Child, Output, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
 const CONTRACT: &str = "iroha.authenticated-tool-os-isolation.v1";
 const CONTROLLER_ERROR: u8 = 125;
+#[cfg(target_os = "macos")]
 const CONTROLLER_LIMIT: u8 = 124;
 const MAX_ARGUMENTS: usize = 512;
 const MAX_WRITABLE_FILES: usize = 64;
@@ -43,7 +48,9 @@ const MAX_READABLE_PATHS: usize = 256;
 const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_WALL_SECONDS: f64 = 3600.0;
+#[cfg(target_os = "macos")]
 const MONITOR_INTERVAL: Duration = Duration::from_millis(5);
+#[cfg(target_os = "macos")]
 const CLEANUP_GRACE: Duration = Duration::from_millis(250);
 
 #[cfg(target_os = "macos")]
@@ -63,6 +70,7 @@ impl ControllerError {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn limit(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -79,6 +87,13 @@ enum Platform {
     Linux,
 }
 
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(
+        dead_code,
+        reason = "all hosts parse the full request; the macOS backend consumes writable names"
+    )
+)]
 #[derive(Clone, Debug)]
 struct WritableFile {
     name: String,
@@ -86,6 +101,13 @@ struct WritableFile {
     maximum_bytes: u64,
 }
 
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(
+        dead_code,
+        reason = "all hosts validate the full request; unqualified hosts refuse before execution"
+    )
+)]
 #[derive(Clone, Debug)]
 struct Request {
     platform: Platform,
@@ -105,6 +127,7 @@ struct Request {
     tool: Vec<OsString>,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct FileIdentity {
     device: u64,
@@ -119,12 +142,14 @@ struct FileIdentity {
     sha256: [u8; 32],
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Debug)]
 struct RootSnapshot {
     directory: FileIdentity,
     entries: BTreeMap<String, FileIdentity>,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Debug)]
 struct ReaderResult {
     bytes: Vec<u8>,
@@ -1968,6 +1993,7 @@ fn seatbelt_literal(path: &Path) -> Result<String> {
     Ok(escaped)
 }
 
+#[cfg(target_os = "macos")]
 fn validate_working_directory(request: &Request) -> Result<()> {
     if request.working_directory == Path::new("/") {
         if !request.deny_all_writes {
@@ -1993,6 +2019,7 @@ fn validate_working_directory(request: &Request) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn validate_readable_inputs(request: &Request) -> Result<Vec<(PathBuf, FileIdentity)>> {
     let mut snapshots =
         Vec::with_capacity(request.readable_files.len() + request.readable_directories.len());
@@ -2007,6 +2034,7 @@ fn validate_readable_inputs(request: &Request) -> Result<Vec<(PathBuf, FileIdent
     Ok(snapshots)
 }
 
+#[cfg(target_os = "macos")]
 fn validate_readable_path(path: &Path, require_directory: bool) -> Result<()> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|_| ControllerError::policy("readable input metadata is unavailable"))?;
@@ -2028,6 +2056,7 @@ fn validate_readable_path(path: &Path, require_directory: bool) -> Result<()> {
     validate_trusted_parent_chain(path)
 }
 
+#[cfg(target_os = "macos")]
 fn validate_readable_snapshots(snapshots: &[(PathBuf, FileIdentity)]) -> Result<()> {
     for (path, expected) in snapshots {
         let require_regular = expected.mode & 0o170_000 == 0o100_000;
@@ -2041,6 +2070,7 @@ fn validate_readable_snapshots(snapshots: &[(PathBuf, FileIdentity)]) -> Result<
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn prepare_writable_files(request: &Request) -> Result<()> {
     if request.deny_all_writes {
         return Ok(());
@@ -2053,10 +2083,7 @@ fn prepare_writable_files(request: &Request) -> Result<()> {
                 validate_trusted_path_acl(&writable.path)?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                #[cfg(target_os = "macos")]
                 const SAFE_CREATE_FLAGS: i32 = 0x0000_0100 | 0x0100_0000; // O_NOFOLLOW | O_CLOEXEC.
-                #[cfg(target_os = "linux")]
-                const SAFE_CREATE_FLAGS: i32 = 0x0002_0000 | 0x0008_0000; // O_NOFOLLOW | O_CLOEXEC.
                 let mut options = fs::OpenOptions::new();
                 options
                     .write(true)
@@ -2091,6 +2118,7 @@ fn prepare_writable_files(request: &Request) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn validate_trusted_path(path: &Path, require_root_owner: bool) -> Result<()> {
     let canonical = fs::canonicalize(path)
         .map_err(|_| ControllerError::policy("trusted executable path is unavailable"))?;
@@ -2120,10 +2148,12 @@ fn validate_trusted_path(path: &Path, require_root_owner: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn trusted_executable_mode_is_safe(mode: u32) -> bool {
     mode & 0o6022 == 0 && mode & 0o111 != 0
 }
 
+#[cfg(target_os = "macos")]
 fn validate_trusted_parent_chain(path: &Path) -> Result<()> {
     let runtime_uid = effective_user();
     for parent in path.ancestors().skip(1) {
@@ -2191,11 +2221,7 @@ fn validate_trusted_path_acl(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
-fn validate_trusted_path_acl(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
+#[cfg(target_os = "macos")]
 fn root_snapshot(root: &Path) -> Result<RootSnapshot> {
     let directory = file_identity(root, false, false)?;
     let mut entries = BTreeMap::new();
@@ -2218,6 +2244,7 @@ fn root_snapshot(root: &Path) -> Result<RootSnapshot> {
     Ok(RootSnapshot { directory, entries })
 }
 
+#[cfg(target_os = "macos")]
 fn validate_write_state(request: &Request, initial: Option<&RootSnapshot>) -> Result<()> {
     if request.deny_all_writes {
         return Ok(());
@@ -2284,6 +2311,7 @@ fn validate_write_state(request: &Request, initial: Option<&RootSnapshot>) -> Re
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn directory_stable_fields(identity: &FileIdentity) -> (u64, u64, u32, u32, u32) {
     (
         identity.device,
@@ -2294,6 +2322,7 @@ fn directory_stable_fields(identity: &FileIdentity) -> (u64, u64, u32, u32, u32)
     )
 }
 
+#[cfg(target_os = "macos")]
 fn validate_writable_identity(name: &str, identity: &FileIdentity, limit: u64) -> Result<()> {
     if identity.mode & 0o170_000 != 0o100_000
         || identity.links != 1
@@ -2312,6 +2341,7 @@ fn validate_writable_identity(name: &str, identity: &FileIdentity, limit: u64) -
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn file_identity(path: &Path, require_regular: bool, hash_contents: bool) -> Result<FileIdentity> {
     let metadata = fs::symlink_metadata(path).map_err(|_| {
         ControllerError::policy(format!("path metadata is unavailable: {}", path.display()))
@@ -2341,11 +2371,9 @@ fn file_identity(path: &Path, require_regular: bool, hash_contents: bool) -> Res
     })
 }
 
+#[cfg(target_os = "macos")]
 fn sha256_file(path: &Path) -> Result<[u8; 32]> {
-    #[cfg(target_os = "macos")]
     const SAFE_OPEN_FLAGS: i32 = 0x0000_0100 | 0x0100_0000; // O_NOFOLLOW | O_CLOEXEC.
-    #[cfg(target_os = "linux")]
-    const SAFE_OPEN_FLAGS: i32 = 0x0002_0000 | 0x0008_0000; // O_NOFOLLOW | O_CLOEXEC.
     let mut options = fs::OpenOptions::new();
     options.read(true).custom_flags(SAFE_OPEN_FLAGS);
     let mut file = options
@@ -2381,6 +2409,7 @@ fn sha256_file(path: &Path) -> Result<[u8; 32]> {
     Ok(hash.finish())
 }
 
+#[cfg(target_os = "macos")]
 fn stable_metadata(metadata: &Metadata) -> (u64, u64, u32, u32, u32, u64, u64, i64, i64) {
     (
         metadata.dev(),
@@ -2395,6 +2424,7 @@ fn stable_metadata(metadata: &Metadata) -> (u64, u64, u32, u32, u32, u64, u64, i
     )
 }
 
+#[cfg(target_os = "macos")]
 fn bounded_reader<R: Read + Send + 'static>(
     mut reader: R,
     stream_limit: u64,
@@ -2629,6 +2659,7 @@ fn effective_user() -> u32 {
     unsafe { geteuid() }
 }
 
+#[cfg(target_os = "macos")]
 #[allow(unsafe_code, reason = "getegid has no safe standard-library wrapper")]
 fn effective_group() -> u32 {
     unsafe extern "C" {
@@ -2848,6 +2879,7 @@ fn probe_path(arguments: &[OsString], index: usize) -> Result<&Path> {
         .ok_or_else(|| ControllerError::policy("qualification probe path is missing"))
 }
 
+#[cfg(any(target_os = "macos", test))]
 struct Sha256 {
     state: [u32; 8],
     block: [u8; 64],
@@ -2855,6 +2887,7 @@ struct Sha256 {
     length: u64,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl Sha256 {
     const K: [u32; 64] = [
         0x428a_2f98,
@@ -2983,16 +3016,16 @@ impl Sha256 {
         let block = self.block;
         self.compress(&block);
         let mut output = [0u8; 32];
-        for (chunk, word) in output.chunks_exact_mut(4).zip(self.state) {
-            chunk.copy_from_slice(&word.to_be_bytes());
+        for (chunk, word) in output.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *chunk = word.to_be_bytes();
         }
         output
     }
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut schedule = [0u32; 64];
-        for (index, chunk) in block.chunks_exact(4).enumerate() {
-            schedule[index] = u32::from_be_bytes(chunk.try_into().expect("four-byte chunk"));
+        for (word, &chunk) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(chunk);
         }
         for index in 16..64 {
             let s0 = schedule[index - 15].rotate_right(7)

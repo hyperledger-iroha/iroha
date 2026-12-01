@@ -347,7 +347,7 @@ storage_map! {
 }
 storage_map! {
     /// Per-subject SCCP governance revision counters; absent means 0 and no entry is 0
-    /// (§4.14.3). Write through [`set_governance_revision`](super::set_governance_revision).
+    /// (§4.14.3). Write through [`set_governance_revision`].
     governance_revisions => sccp_governance_revisions: SccpGovernanceSubjectV1 => u64,
     valid(_subject, revision) => *revision != 0
 }
@@ -358,7 +358,7 @@ storage_map! {
 storage_map! {
     /// Pending `(inbound, refund)` settlement counts per `(network, revision)` (§4.14.2);
     /// absent means `(0, 0)` and no entry is `(0, 0)`. Write through
-    /// [`set_pending_counts`](super::set_pending_counts).
+    /// [`set_pending_counts`].
     pending_counts => sccp_pending_counts: (SccpNetworkV1, u32) => (u64, u64),
     valid(_key, (inbound, refunds)) => *inbound != 0 || *refunds != 0
 }

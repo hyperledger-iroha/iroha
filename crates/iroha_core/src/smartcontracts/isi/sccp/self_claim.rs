@@ -162,7 +162,7 @@ fn decode_payload(
 /// * SCCP exists;
 /// * the instructions are `[Register<Account>(Account::new(authority))?,
 ///   AdvanceSccpLightClientV1*, SubmitSccpInboundMessageV1]` (same source network and a bare
-///   self-registration, [`registers_bare_authority`]) or `[SettleSccpV1::Inbound]`;
+///   self-registration, `registers_bare_authority`) or `[SettleSccpV1::Inbound]`;
 /// * the payload (decoded from the proof submission, or from the stored record of a settle)
 ///   names `authority` as its recipient and its amount exceeds `inbound_self_claim_fee`;
 /// * for a settle, the record is `Pending` and settlement can progress

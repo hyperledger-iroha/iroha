@@ -17,7 +17,7 @@
 //! A node's own `[pipeline]` configuration contributes local resource settings
 //! only (workers, caches, tracing, accelerator selection, signature batching,
 //! the default cursor mode of its query endpoints). Fee policy comes from the
-//! validated committed projection in [`crate::pipeline_gas_policy`] and is
+//! validated committed projection in `crate::pipeline_gas_policy` and is
 //! frozen from the same predecessor for queue admission and block execution.
 
 use std::num::NonZeroU64;

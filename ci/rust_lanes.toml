@@ -184,9 +184,9 @@ packages = ["integration_tests"]
 # it never replaces the shipping daemon. The qualified corridor bundle below
 # keeps its own build and provenance protocol.
 [package_binaries]
-iroha_test_network = ["iroha3d", "iroha", "iroha3d_private_settlement_routes"]
+iroha_test_network = ["iroha3d", "iroha", "iroha3d_taira", "iroha3d_private_settlement_routes", "iroha_test_runtime_provider_broker", "kagami"]
 izanami = ["iroha3d", "iroha"]
-integration_tests = ["iroha3d", "iroha", "iroha3d_private_settlement_routes", "kagami", "sorafs_cli"]
+integration_tests = ["iroha3d", "iroha", "iroha3d_private_settlement_routes", "iroha_test_runtime_provider_broker", "kagami", "sorafs_cli"]
 
 # Non-Cargo consumers participate in the same artifact-union calculation.
 # Package triggers use the expanded reverse-dependency closure. Unknown/shared

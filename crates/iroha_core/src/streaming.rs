@@ -925,11 +925,11 @@ impl StreamingHandle {
         }
         Ok(())
     }
-    /// Builder-style variant of [`apply_codec_config`].
+    /// Builder-style variant of [`Self::apply_codec_config`].
     ///
     /// # Errors
     ///
-    /// Propagates errors emitted by [`apply_codec_config`].
+    /// Propagates errors emitted by [`Self::apply_codec_config`].
     pub fn with_codec_config(
         mut self,
         config: &actual::StreamingCodec,

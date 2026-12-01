@@ -120,7 +120,7 @@ impl<R: KagemushaWalletCompletionFrameV1> KagemushaWalletRetainedV1<R> {
 )]
 #[norito_schema(name = "iroha_core::zk::kagemusha_wallet_advance_v1::TombstoneV1")]
 pub struct KagemushaWalletTombstoneV1 {
-    /// Version; exactly [`KAGEMUSHA_WALLET_TOMBSTONE_VERSION_V1`].
+    /// File format version, always `1`.
     pub version: u16,
     /// Operation identity.
     pub operation_id: [u8; 32],

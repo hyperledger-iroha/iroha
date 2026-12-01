@@ -95,7 +95,7 @@ fn revalidate_stored_continuation(
 /// and query limits.
 ///
 /// Captures a lightweight query snapshot, validates the query, and executes it. Stored cursor mode
-/// persists iterators inside the [`LiveQueryStore`] so subsequent `Continue` requests can resume.
+/// persists iterators inside the [`LiveQueryStore`](crate::query::store::LiveQueryStore) so subsequent `Continue` requests can resume.
 ///
 /// # Errors
 /// Returns a validation error if the request is rejected by the executor, or an execution

@@ -15,7 +15,7 @@
 //! 64-byte roster root. The planner trial-applies due items with the same step, so a plan
 //! agrees with what execution records.
 //!
-//! A refusal the node cannot decide ([`AnonymousParliamentErrorV1::is_local`]) is never a
+//! A refusal the node cannot decide ([`super::AnonymousParliamentErrorV1::is_local`]) is never a
 //! verdict: a registration is not rejected for it, and a plan fails instead of recording it.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -342,7 +342,7 @@ impl AnonymousParliamentAttemptStateV1 {
     /// before the item changes anything, so a refused item changes nothing.
     ///
     /// # Errors
-    /// As [`Self::apply_lifecycle_item`], and the error of the seal or the board.
+    /// As `Self::apply_lifecycle_item`, and the error of the seal or the board.
     pub fn apply_item_with_credentials<F>(
         &mut self,
         network_id: &NetworkId,

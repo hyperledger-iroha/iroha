@@ -74,8 +74,8 @@ struct Pending {
 /// Move-only delta storage. No vector adoption or uncharged clone is provided.
 ///
 /// A log records the register geometry of the engine that runs: C10 observations through
-/// [`Self::prepare_batch`] and [`Self::record_reserved`] (32 registers), baseline observations
-/// through [`Self::prepare_baseline_batch`] and [`Self::record_baseline_reserved`] (256). The
+/// `prepare_batch` and `record_reserved` (32 registers), baseline observations
+/// through `prepare_baseline_batch` and `record_baseline_reserved` (256). The
 /// first observation of a geometry records the complete image.
 pub struct DeltaTraceLog {
     rows: TraceRows<Row>,
@@ -125,7 +125,7 @@ impl DeltaTraceLog {
             scope,
         )
     }
-    /// Reserve a batch of baseline observations: [`Self::prepare_batch`] over the baseline
+    /// Reserve a batch of baseline observations: `prepare_batch` over the baseline
     /// engine's 256 registers. The first baseline observation needs all 256.
     pub(crate) fn prepare_baseline_batch(
         &mut self,
@@ -259,7 +259,7 @@ impl DeltaTraceLog {
         self.last = Some(LastImage::C10(RegisterState { pc, gpr, tags }));
         self.advance(pending);
     }
-    /// Record one baseline observation: [`Self::record_reserved`] over the baseline engine's
+    /// Record one baseline observation: `record_reserved` over the baseline engine's
     /// 256 registers, against the preceding baseline image.
     pub(crate) fn record_baseline_reserved(
         &mut self,

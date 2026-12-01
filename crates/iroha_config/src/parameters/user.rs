@@ -3421,7 +3421,7 @@ pub struct Nts {
         default = "defaults::time::NTS_SMOOTHING_ENABLED"
     )]
     pub smoothing_enabled: bool,
-    /// EMA alpha in [0,1]; higher means more responsive.
+    /// EMA alpha in the inclusive range from 0 to 1. Higher values respond faster.
     #[config(
         env = "NTS_SMOOTHING_ALPHA",
         default = "defaults::time::NTS_SMOOTHING_ALPHA"

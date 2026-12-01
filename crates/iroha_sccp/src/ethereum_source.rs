@@ -3,7 +3,7 @@
 //!
 //! This module holds the Norito wire representations of the Ethereum light-client objects that
 //! travel inside SCCP frames (headers, sync committees, bootstraps and updates), their strict
-//! conversions to the [`crate::ethereum_native`] SSZ types, and the execution-layer primitives the
+//! conversions to the SSZ types re-exported at the crate root, and the execution-layer primitives the
 //! verifier opens under an authenticated block: canonical RLP, Merkle-Patricia inclusion proofs,
 //! execution headers read by field index, state accounts, storage words and typed receipts. A
 //! deterministic Merkle-Patricia builder produces roots and proofs for receipt, account and

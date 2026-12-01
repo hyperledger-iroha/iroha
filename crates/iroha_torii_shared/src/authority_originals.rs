@@ -525,7 +525,7 @@ pub struct NativeAccountAliasOriginalV1 {
     pub bound_account: AccountId,
     /// Entire stored native rekey record, including history and provenance.
     pub rekey_record: AccountRekeyRecord,
-    /// Actual Owned<AccountDetails>, preserving its stored label and identifiers.
+    /// Actual `Owned<AccountDetails>`, preserving its stored label and identifiers.
     pub account_value: AccountValue,
     /// Bare native `NameRecord` bytes at the server-derived account lease `StatePath`.
     pub lease_value: Vec<u8>,

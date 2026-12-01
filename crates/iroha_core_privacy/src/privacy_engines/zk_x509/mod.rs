@@ -9,7 +9,7 @@
 //! independent pin and deterministic proof vectors describe this sole protocol.
 //! No compatibility or fallback proof format is accepted.
 //!
-//! [`profile`] fixes the intended relation and AIR resource envelope, while [`merkle`] implements
+//! The `profile` module fixes the intended relation and AIR resource envelope, while `merkle` implements
 //! accumulator semantics shared by the native reference relation and constrained execution.
 //! Consensus use remains unsupported until the concrete joint round-by-round/Fiat–Shamir
 //! security reduction is complete. Reviewer and resource receipts never authorize validity;
@@ -36,7 +36,6 @@ pub mod errors;
 pub(crate) mod fixed_algebraic;
 pub(crate) mod fixed_algebraic_p256;
 pub(crate) mod fixed_algebraic_sha;
-/// Holder-owned private input and ordinary native credential proof construction.
 pub mod holder;
 pub(crate) mod io_air;
 pub(crate) mod main_assembly;

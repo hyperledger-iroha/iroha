@@ -3,19 +3,19 @@
 //! [`create_proof`] writes one proof for one circuit instance:
 //!
 //! 1. the prelude (`transcript_repr` and the instance frame) and the
-//!    instances, committed or absorbed by value ([`advice`]);
-//! 2. the advice commitments, then `theta` ([`advice`]);
+//!    instances, committed or absorbed by value (`advice`);
+//! 2. the advice commitments, then `theta` (`advice`);
 //! 3. the permuted lookup columns `A'`, `S'`, then `beta`, `gamma`
-//!    ([`lookup`]);
-//! 4. the permutation products `z_s` ([`permutation`]) and the lookup
-//!    products `z` ([`lookup`]);
-//! 5. the random polynomial `R`, then `y` ([`vanishing`]);
+//!    (`lookup`);
+//! 4. the permutation products `z_s` (`permutation`) and the lookup
+//!    products `z` (`lookup`);
+//! 5. the random polynomial `R`, then `y` (`vanishing`);
 //! 6. the quotient `h`, evaluated on exactly `d - 1` cosets by the compiled
 //!    evaluator and recombined with a Vandermonde solve ([`quotient`]), split
-//!    into `d - 1` blinded pieces, then `x` ([`vanishing`]);
+//!    into `d - 1` blinded pieces, then `x` (`vanishing`);
 //! 7. the evaluations of spec section 7 rows 7-11 and the multiopen with
 //!    static query grouping, whose IPA returns the folded generator `G'_0`
-//!    ([`multiopen`]); with a `FoldedGenerator` suffix, `G'_0` ends the proof.
+//!    (`multiopen`); with a `FoldedGenerator` suffix, `G'_0` ends the proof.
 //!
 //! # Randomness (`BlindingScheduleV1`, S8)
 //!

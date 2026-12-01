@@ -201,7 +201,7 @@ pub struct Plan {
     vesta: PinnedParams<Eq>,
 }
 impl Plan {
-    /// Pin the predecessor and the one partition [[Q0]] on an inline plan: a single
+    /// Pin the predecessor and the one partition `[[Q0]]` on an inline plan: a single
     /// terminal A proves the recovery and the own receipt beside the hard predecessor.
     /// Native must verify BLS finality before authorizing the receipt-bound Advance
     /// consumed by this relation. The one signature slot is hard: the own receipt

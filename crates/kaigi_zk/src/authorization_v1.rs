@@ -261,8 +261,8 @@ pub struct KaigiAuthorizationPublicInputsV1 {
     pub outputs: KaigiAuthorizationOutputsV1,
 }
 impl KaigiAuthorizationPublicInputsV1 {
-    /// Encode network[4], call[4], host[4], subject[4], sequence, action,
-    /// pre-root[4], C, N, A into the sole instance column.
+    /// Encode `network[4]`, `call[4]`, `host[4]`, `subject[4]`, sequence, action,
+    /// `pre-root[4]`, C, N, A into the sole instance column.
     #[must_use]
     pub fn instance(&self) -> [Scalar; KAIGI_AUTHORIZATION_INSTANCE_ROWS_V1] {
         let mut instance = [Scalar::ZERO; KAIGI_AUTHORIZATION_INSTANCE_ROWS_V1];

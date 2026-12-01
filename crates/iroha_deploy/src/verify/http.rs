@@ -1,7 +1,7 @@
 //! Bounded native HTTP reads for independently authenticated finality verification.
 //!
 //! Endpoint selection never establishes trust. The SDK authenticates each response's request,
-//! network and signer; [`super::finality::FinalityVerifier`] separately verifies its contiguous
+//! network and signer; [`FinalityVerifier`](crate::verify::finality::FinalityVerifier) separately verifies its contiguous
 //! chain and committee. Credentials stay in the caller's immutable per-endpoint SDK contexts.
 
 use std::{

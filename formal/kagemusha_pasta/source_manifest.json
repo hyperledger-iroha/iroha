@@ -12,7 +12,7 @@
   },
   "schema": "kagemusha.pasta.algebra-certificate-sources.v1",
   "sources": {
-    "crates/iroha_pasta/src/curve/hash_to_curve.rs": "7d3325d53641d9b100d90c0b3ff416b50a074df2f468b163caefd46755ee7e38",
+    "crates/iroha_pasta/src/curve/hash_to_curve.rs": "b4292b09aed4b3043e0c72c3a90b3acf4570d4aabc1de7d58ab693a186300115",
     "crates/iroha_pasta/src/curve/pallas.rs": "8982de616390905193125462753e5afe0a3c6f8168bf7dd631c607118b580baa",
     "crates/iroha_pasta/src/curve/vesta.rs": "3140218c00b2f7e666c81b88b5a9cf136b9b7d88f6f1f90dc1ca8d9328ee0100",
     "crates/iroha_pasta/src/field/cios.rs": "1417884e1b2809718936c3f3de81b911beb08670d1693c4b4296620fc7ccb565",

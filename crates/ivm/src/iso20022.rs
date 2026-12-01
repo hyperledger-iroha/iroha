@@ -2733,7 +2733,7 @@ pub fn decode_base64(data: &[u8]) -> Option<Vec<u8>> {
 }
 /// Create a new ISO 20022 message of the given type.
 ///
-/// The message is represented as a deterministic in-memory [`IsoMessage`] slot. Schema helpers and
+/// The message is represented as a deterministic in-memory `IsoMessage` slot. Schema helpers and
 /// validators can inspect or update the fields before the encoded XML is emitted.
 pub fn msg_create(message_type: &str) {
     MESSAGE_STACK.with(|stack| {

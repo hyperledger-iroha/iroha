@@ -116,7 +116,7 @@ impl MusubiProviderAttestationJournalCheckpointScopeV1 {
     /// Construct a non-inert checkpoint-seal scope.
     ///
     /// `journal_policy_digest` must be the result of
-    /// [`MusubiProviderAttestationJournalPolicyV1::digest`].
+    /// [`crate::MusubiProviderAttestationJournalPolicyV1::digest`].
     ///
     /// # Errors
     ///

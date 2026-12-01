@@ -17,7 +17,7 @@
 //!   field inversion for the whole block (batch-affine arithmetic);
 //! - several workers share a large fold in about eight blocks each, taken one
 //!   at a time, so cores of unequal speed fold in proportion to their speed
-//!   ([`block_lanes`]);
+//!   (`block_lanes`);
 //! - the endomorphism half reuses the odd-multiple table with `x` scaled by
 //!   `beta`.
 //!

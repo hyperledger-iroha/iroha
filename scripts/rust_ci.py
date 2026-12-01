@@ -67,6 +67,10 @@ class BinaryArtifact:
 
 BINARY_ARTIFACTS = {
     "iroha3d": BinaryArtifact("irohad", "iroha3d"),
+    "iroha3d_taira": BinaryArtifact("irohad", "iroha3d_taira"),
+    "iroha_test_runtime_provider_broker": BinaryArtifact(
+        "irohad", "iroha_test_runtime_provider_broker", ("test-network-disposable-broker",), "disposable-broker"
+    ),
     "iroha": BinaryArtifact("iroha_cli", "iroha"),
     "kagami": BinaryArtifact("iroha_kagami", "kagami"),
     "koto": BinaryArtifact("kotodama_toolchain", "koto"),
@@ -151,7 +155,8 @@ def _binary_free_jobs(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]],
         budget_job = "execution-model" if "execution-model" in groups else next(iter(groups))
         for job, members in groups.items():
             swap.append({
-                "lane": job, "packages": ",".join(members), "package_count": len(members),
+                "lane": "execution-privacy" if "iroha_core_privacy" in members else job,
+                "packages": ",".join(members), "package_count": len(members),
                 "compile_unit_budget": job == budget_job,
             })
     return standard, swap
@@ -205,6 +210,8 @@ class Classification:
                         "package_count": len(selected),
                     })
         standard, swap = _binary_free_jobs(matrices["binary_free"])
+        privacy = [row for row in swap if row["lane"] == "execution-privacy"]
+        swap = [row for row in swap if row["lane"] != "execution-privacy"]
         return {
             "version": 2,
             "has_rust": self.has_rust,
@@ -226,6 +233,9 @@ class Classification:
             "swap_matrix": {"include": swap},
             "has_standard_rust": bool(standard),
             "has_swap_rust": bool(swap),
+            "has_privacy_rust": bool(privacy),
+            "privacy_packages": privacy[0]["packages"] if privacy else "",
+            "privacy_compile_unit_budget": any(row["compile_unit_budget"] for row in privacy),
             "has_binary_free_rust": bool(matrices["binary_free"]),
             "has_binary_rust": bool(matrices["binary"]),
             "has_binaries": bool(self.binaries),
@@ -1088,10 +1098,12 @@ def _write_github_output(path: Path, result: Classification) -> None:
             f"matrix={json.dumps(document['matrix'], separators=(',', ':'))}\n"
             f"package_count={len(result.impacted_packages)}\n"
         )
-        for key in ("has_binary_free_rust", "has_standard_rust", "has_swap_rust", "has_binary_rust", "has_binaries"):
+        for key in ("has_binary_free_rust", "has_standard_rust", "has_swap_rust", "has_privacy_rust",
+                    "privacy_compile_unit_budget", "has_binary_rust", "has_binaries"):
             handle.write(f"{key}={str(document[key]).lower()}\n")
         for key in ("binary_free_matrix", "standard_matrix", "swap_matrix", "binary_matrix"):
             handle.write(f"{key}={json.dumps(document[key], separators=(',', ':'))}\n")
+        handle.write(f"privacy_packages={document['privacy_packages']}\n")
         handle.write(f"binaries={','.join(result.binaries)}\n")
         for name, selected in result.consumers.items():
             handle.write(f"run_{name}={str(selected).lower()}\n")

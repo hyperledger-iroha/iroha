@@ -11,7 +11,7 @@
 //! The hard-cut wire uses 32 signed-monomial repetitions and has complete
 //! machine-checked unit-difference evidence. Production qualification remains
 //! unavailable until the exact parallel Fiat--Shamir transcript has a pinned
-//! qROM extractor-loss theorem required by [`jindo_security_certificate_v1`].
+//! qROM extractor-loss theorem required by [`JINDO_SECURITY_CERTIFICATE_REQUIREMENTS_V1`].
 use core::{num::NonZeroU32, time::Duration};
 use iroha_crypto::{Hash, PrivateKey, PublicKey};
 use iroha_data_model::{

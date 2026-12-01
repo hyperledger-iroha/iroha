@@ -1059,7 +1059,7 @@ impl ExecSched {
         None
     }
 
-    /// `PayloadRejected` (once per block; the oldest go beyond [`MAX_REJECTS`]).
+    /// `PayloadRejected` (once per block; the oldest go beyond `MAX_REJECTS`).
     pub fn reject(&mut self, height: u64, view: u64, block_hash: Hash32) {
         if self.halted.is_some() {
             return;

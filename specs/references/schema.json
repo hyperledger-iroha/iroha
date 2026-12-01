@@ -7171,10 +7171,6 @@
         "type": "ManifestDigest"
       },
       {
-        "name": "commitment_digest",
-        "type": "BlobDigest"
-      },
-      {
         "name": "alias",
         "type": "Option<String>"
       }

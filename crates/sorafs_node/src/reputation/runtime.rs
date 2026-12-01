@@ -1575,7 +1575,7 @@ pub struct ReputationJournalSubmissionV1 {
 /// Payload-free journal outbox row safe to inspect before submission begins.
 ///
 /// The native instruction is deliberately absent. Call
-/// [`ReputationJournalProducerOutboxV1::begin_submission`] to durably enter
+/// [`ReputationJournalProducerOutboxV1::begin_submission_against_active_policy`] to durably enter
 /// [`ReputationJournalDeliveryStateV1::Ambiguous`] before exact transaction material is exposed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReputationJournalPendingV1 {

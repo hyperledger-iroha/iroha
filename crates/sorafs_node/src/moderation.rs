@@ -1028,7 +1028,7 @@ pub struct ModerationEvidenceViewerAuditKindCount {
 #[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
 #[norito_schema(name = "sorafs_node::moderation::ModerationEvidenceViewerAuditReport")]
 pub struct ModerationEvidenceViewerAuditReport {
-    /// Schema version; currently [`MODERATION_EVIDENCE_VIEWER_AUDIT_REPORT_VERSION_V1`].
+    /// Schema version, currently 1.
     pub version: u16,
     /// Stable report id derived from the payload-free report body.
     pub report_id: [u8; 16],

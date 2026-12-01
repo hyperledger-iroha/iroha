@@ -1,5 +1,5 @@
 //! Kernel registration and completion of obligations: the `iroha.runtime.lifecycle.v1` addition
-//! (`specs/live_runtime_upgrades.md` §7.2, [`crate::runtime::obligations::registry`]).
+//! (`specs/live_runtime_upgrades.md` §7.2, `crate::runtime::obligations::registry`).
 
 use iroha_data_model::{
     account::AccountId,

@@ -1,7 +1,7 @@
 //! Scoreboard builder for the SoraFS multi-source fetch orchestrator.
 //!
 //! The scoreboard converts manifest metadata, provider adverts, and telemetry
-//! snapshots into weighted [`FetchProvider`](crate::multi_fetch::FetchProvider)
+//! snapshots into weighted [`FetchProvider`]
 //! instances that the orchestrator can schedule deterministically. Each run
 //! evaluates capability constraints, honouring range and stream budgets, and
 //! applies the weighting formula described in `specs/sorafs_orchestrator_plan.md`.

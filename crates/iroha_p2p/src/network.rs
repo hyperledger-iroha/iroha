@@ -9222,7 +9222,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc + Sync> NetworkBaseHandle<
             ValidatorDialControlUpdate::Topology(update),
         );
     }
-    /// Send [`UpdatePeerCapabilities`] message on network actor.
+    /// Send an [`UpdatePeerCapabilities`](crate::UpdatePeerCapabilities) message to the network actor.
     pub fn update_peer_capabilities(&self, capabilities: message::UpdatePeerCapabilities) {
         send_control_update(
             &self.update_peer_capabilities_sender,

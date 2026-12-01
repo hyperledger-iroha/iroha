@@ -13,12 +13,12 @@
 //!   first `No` decides `Abort`, the `Yes` that completes the votes at a height `≤ d` decides
 //!   `Commit`, and later proofs are ignored;
 //! - `RelayAmxHandoffV1` advances a participant's tracker by one epoch;
-//! - after every block's transactions, [`StateBlock::advance_sumeragi_amx`] (the output seal's
+//! - after every block's transactions, `StateBlock::advance_sumeragi_amx` (the output seal's
 //!   finalizer) aborts every transaction whose deadline passed undecided — in the first block
 //!   with a height `> d` — and drops the transactions whose deadline passed.
 //!
 //! Every record (`Begin`, `Decision`) is also written into the block's execution witness under
-//! its reserved key ([`crate::exec_witness::record_write_amx_record`]), so the ordinary-write root
+//! its reserved key (`crate::exec_witness::record_write_amx_record`), so the ordinary-write root
 //! of the block's certified result `R` commits it and a participant verifies it with a record
 //! proof, without any change to `R`'s layout. Instruction writes land in the transaction's
 //! witness overlay and roll back with a rejected transaction.
