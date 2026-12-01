@@ -19,14 +19,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 9822c1e0686db97b4da26c123b9244b288cf693f
+          ref: e4fb2d129ebf75ef806c40b985617fb09f3eb991
           persist-credentials: false
       - name: Verify the signed candidate commit and tree
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 9822c1e0686db97b4da26c123b9244b288cf693f
-          test "$(git rev-parse 'HEAD^{tree}')" = 514fd16744a8ff4f8c76c32c6d3f8fc74de3074d
+          test "$(git rev-parse HEAD)" = e4fb2d129ebf75ef806c40b985617fb09f3eb991
+          test "$(git rev-parse 'HEAD^{tree}')" = 5e19bb8439cb8f10d758b28008422515e4f0d875
           git diff --quiet HEAD --
           git log -1 --format='Verified %H tree %T'
       - name: Require a qualified image digest before starting any CI container
@@ -48,14 +48,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 9822c1e0686db97b4da26c123b9244b288cf693f
+          ref: e4fb2d129ebf75ef806c40b985617fb09f3eb991
           persist-credentials: false
       - name: Verify the signed candidate commit and tree
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 9822c1e0686db97b4da26c123b9244b288cf693f
-          test "$(git rev-parse 'HEAD^{tree}')" = 514fd16744a8ff4f8c76c32c6d3f8fc74de3074d
+          test "$(git rev-parse HEAD)" = e4fb2d129ebf75ef806c40b985617fb09f3eb991
+          test "$(git rev-parse 'HEAD^{tree}')" = 5e19bb8439cb8f10d758b28008422515e4f0d875
           git diff --quiet HEAD --
           git log -1 --format='Verified %H tree %T'
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f

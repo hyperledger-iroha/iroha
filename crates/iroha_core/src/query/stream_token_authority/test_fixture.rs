@@ -12,6 +12,10 @@
 //! second before its reference time and the enrollment (a statement issued then) at it, so the
 //! fixture's history is never in the future of a wall clock the reference time was read from,
 //! while a clock uncertainty reaching back before the reference time precedes the statement.
+//!
+//! [`CertifiedTestChain`]: crate::sumeragi::test_chain::CertifiedTestChain
+//! [`StreamTokenRuntimeTestFixtureV1::key`]: crate::query::stream_token_authority::test_fixture::StreamTokenRuntimeTestFixtureV1::key
+//! [`StreamTokenRuntimeTestFixtureV1::new_at`]: crate::query::stream_token_authority::test_fixture::StreamTokenRuntimeTestFixtureV1::new_at
 
 use std::sync::Arc;
 
