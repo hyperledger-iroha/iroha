@@ -746,6 +746,15 @@ fn collect_split_candidates(
 ) -> Vec<SplitCandidate> {
     let mut candidates = Vec::new();
     let mut position = 0usize;
+    let mut clobber_positions = clobbers.positions.iter().copied().peekable();
+    let mut last_clobber = None;
+    // Uses arrive in position order. A clobber at the current use can end its cluster.
+    let mut crosses_clobber = |start, end| {
+        while let Some(position) = clobber_positions.next_if(|&position| position < end) {
+            last_clobber = Some(position);
+        }
+        last_clobber.is_some_and(|position| position >= start)
+    };
     // Code generation may materialize these values directly at a use site.
     let rematerializable = rematerializable_temps(&func.blocks);
     for block in &func.blocks {
@@ -765,7 +774,7 @@ fn collect_split_candidates(
                 });
                 if position != cluster.end
                     && (position - cluster.end > MAX_SPLIT_USE_GAP
-                        || clobbers.crosses(cluster.start, position))
+                        || crosses_clobber(cluster.start, position))
                 {
                     if cluster.use_count >= 2 {
                         candidates.push(*cluster);

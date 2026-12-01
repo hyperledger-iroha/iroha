@@ -146,6 +146,45 @@ fn clobber_scan_keeps_successor_values_and_releases_disconnected_staged_operands
 }
 
 #[test]
+fn split_clusters_include_the_final_call_and_split_after_an_initial_call() {
+    let value = Temp(0);
+    let add = |dest| Instr::Binary {
+        dest,
+        op: crate::ast::BinaryOp::Add,
+        left: value,
+        right: value,
+    };
+    let call = || Instr::Call {
+        dest: None,
+        callee: "callee".into(),
+        args: vec![value, value],
+    };
+    let function = Function {
+        name: "adjacent_clobbers".into(),
+        params: vec![],
+        entry: Label(0),
+        location: crate::ast::SourceLocation { line: 1, column: 1 },
+        blocks: vec![BasicBlock {
+            label: Label(0),
+            instrs: vec![add(Temp(1)), call(), call(), add(Temp(2))],
+            terminator: Terminator::Return(None),
+        }],
+    };
+    let home = Allocation {
+        regs: HashMap::new(),
+        stack: HashMap::from([(value, 0)]),
+        frame_size: 16,
+    };
+    let (_, clobbers) = collect_allocation_inputs(&function);
+    assert_eq!(clobbers.positions, [1, 2]);
+    let spans: Vec<_> = collect_split_candidates(&function, &home, &clobbers)
+        .into_iter()
+        .map(|candidate| (candidate.start, candidate.end, candidate.use_count))
+        .collect();
+    assert_eq!(spans, [(0, 1, 4), (2, 2, 2), (3, 3, 2)]);
+}
+
+#[test]
 fn singleton_returns_and_self_loop_preserve_intervals_and_call_clobbers() {
     let [argument, result, copy] = [0, 1, 2].map(Temp);
     let entry = Label(19);
