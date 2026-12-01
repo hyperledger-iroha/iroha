@@ -25,7 +25,7 @@ public final class ClaimIdentifierWirePayloadEncoderTests {
       "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
   private static final String PARITY_SIGNATURE_HEX = "CD".repeat(64);
   private static final String PARITY_HASH_HEX =
-      "C6A23EC291940DF33EF948BCE1DF0FC42B8108661529A4E4CD6E084D3BD944C3";
+      "c6a23ec291940df33ef948bce1df0fc42b8108661529a4e4cd6e084d3bd944c3";
   private static final NetworkId NETWORK_ID =
       NetworkId.parse("hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0");
 
@@ -130,7 +130,7 @@ public final class ClaimIdentifierWirePayloadEncoderTests {
             parityOpening(),
             "opaque:" + PARITY_HASH_HEX,
             PARITY_HASH_HEX,
-            "uaid:" + PARITY_HASH_HEX.toLowerCase(Locale.ROOT),
+            "uaid:" + PARITY_HASH_HEX,
             liveAccountId);
     final IdentifierResolutionReceipt receipt =
         new IdentifierResolutionReceipt(
