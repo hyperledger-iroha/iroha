@@ -647,6 +647,9 @@ mod addition_tests {
         // The authority service adds only its exact compiled profile and native owners
         // composed with that profile; its declared interfaces/storage are counted above.
         for (id, descriptor) in &catalog.definitions {
+            if catalog.native_module(id) == Some(child_retirement::MODULE) {
+                continue;
+            }
             let profile = match descriptor {
                 DefinitionDescriptorV1::ServicesProfile(_) => *id,
                 DefinitionDescriptorV1::Implementation(implementation) => {
@@ -663,6 +666,12 @@ mod addition_tests {
                 expected.insert(*id);
             }
         }
+        // Derive the two private-root bindings from implementations already attributed above.
+        // An extra implementation with the same module name still needs its exact predecessor.
+        composed.definitions.retain(|id, _| expected.contains(id));
+        composed.compile_child_retirement().unwrap();
+        expected.extend(composed.definitions.into_keys());
+
         let actual = catalog.definitions.keys().copied().collect::<BTreeSet<_>>();
         assert!(
             actual == expected,

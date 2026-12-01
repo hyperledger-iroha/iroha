@@ -79,6 +79,13 @@ and validator membership never substitutes for administrator approval. The
 operator attestation route and CLI preserve the signed root in the instruction
 family they draft and relay. Upgrade drafts use the founded child's exact scope.
 
+A founded child can schedule `iroha.runtime.child_retirement.v1` to rebind its startup-floor
+and finalization instructions to their child-specific implementations. Both predecessors must
+be unrestricted. The new bindings require direct native instructions on the local root.
+Raising its floor requires every current validator's signature over the local network and
+committed block. Finalization checks the permanent governed exclusion, effective floor and
+remaining execution and obligation dependencies.
+
 ## Qualification
 
 The model, source-bound handlers, canonical State owner, genesis foundation,

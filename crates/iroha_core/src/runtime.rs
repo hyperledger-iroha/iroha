@@ -290,6 +290,7 @@ pub fn draftable_modules() -> Result<Vec<&'static str>, CatalogError> {
         .chain([
             iroha_data_model::runtime::keyed_state::PROFILE_NAME,
             catalog::parameters::MODULE,
+            catalog::child_retirement::MODULE,
             content_publish_permission::MODULE,
             state_scope_permission::MODULE,
         ])
@@ -314,10 +315,23 @@ pub fn draft_addition(
 ) -> Result<iroha_data_model::runtime::lifecycle::ChangeSetV1, CatalogError> {
     let change =
         draft_addition_for_selection(world, network, module, effective_height, qualification)?;
-    draft_scope::bind(world, network, change).map_err(|error| CatalogError::Addition {
-        module: module.into(),
-        reason: error.to_string(),
-    })
+    let change =
+        draft_scope::bind(world, network, change).map_err(|error| CatalogError::Addition {
+            module: module.into(),
+            reason: error.to_string(),
+        })?;
+    if module == catalog::child_retirement::MODULE
+        && !matches!(
+            change.root,
+            iroha_data_model::runtime::lifecycle::RootScopeV1::DataSpace(_)
+        )
+    {
+        return Err(CatalogError::Addition {
+            module: module.into(),
+            reason: "child retirement scope requires a founded private root".into(),
+        });
+    }
+    Ok(change)
 }
 
 fn draft_addition_for_selection(

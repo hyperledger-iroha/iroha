@@ -19,7 +19,7 @@
     "table_catalog_readers": 239,
     "commitments": 40,
     "application_accumulators": 6,
-    "classified_domain_literals": 1313,
+    "classified_domain_literals": 1315,
     "construction_users": 56,
     "state_hash_functions": 257,
     "protocol_carriers": 12,
@@ -102,7 +102,7 @@
       {"path":"crates/iroha_core/src/pipeline/zk_lane.rs","uses":{"MerkleTree":1},"use":"test","reason":"Root-typed fixture of the inline ZK-lane tests"},
       {"path":"crates/iroha_core/src/query/native_receipts.rs","uses":{"MerkleTree":2},"roots":["parliament_casting_snapshot_root"]},
       {"path":"crates/iroha_core/src/receiver_snapshot.rs","uses":{"MerkleTree":2,"smt::":5},"roots":["execution_witness_roots"]},
-      {"path":"crates/iroha_core/src/smartcontracts/isi/sccp/commitment.rs","uses":{"HistoryAccumulator":3},"application_accumulator":"sccp_message_accumulator"},
+      {"path":"crates/iroha_core/src/smartcontracts/isi/sccp/commitment.rs","uses":{"HistoryAccumulator":4},"application_accumulator":"sccp_message_accumulator"},
       {"path":"crates/iroha_core/src/smartcontracts/isi/sccp/forgery/keeper.rs","uses":{"anchor_node":2},"application_accumulator":"sccp_anchor_accumulator"},
       {"path":"crates/iroha_core/src/smartcontracts/isi/sccp/hook.rs","uses":{"HistoryAccumulator":2},"roots":["sccp_certified_history_root"]},
       {"path":"crates/iroha_core/src/smartcontracts/isi/sccp/read/history/funded.rs","uses":{"HistoryAccumulator":2},"application_accumulator":"sccp_message_accumulator"},
@@ -895,6 +895,7 @@
       {"literal":"iroha.runtime.child_admin.attest.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/isi/child_runtime.rs":1,"crates/iroha_data_model/src/isi/registry.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.runtime.child_admin.authorize.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/isi/child_runtime.rs":1,"crates/iroha_data_model/src/isi/registry.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.runtime.child_admin.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1}},
+      {"literal":"iroha.runtime.child_retirement.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/child_retirement.rs":1}},
       {"literal":"iroha.runtime.consent.multisig.current.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1,"crates/iroha_data_model/src/isi/runtime_deferred.rs":1}},
       {"literal":"iroha.runtime.consent.trigger.current.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1,"crates/iroha_data_model/src/isi/runtime_deferred.rs":1}},
       {"literal":"iroha.runtime.contain.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1,"crates/iroha_data_model/src/isi/runtime_upgrade.rs":1}},
@@ -1112,6 +1113,7 @@
       {"literal":"iroha:beacon-sortition:v1:parliament:review|","owner":"use:seed","sources":{"crates/iroha_core/src/governance/draw.rs":1}},
       {"literal":"iroha:beacon-sortition:v1:parliament:rules|","owner":"use:seed","sources":{"crates/iroha_core/src/governance/draw.rs":1}},
       {"literal":"iroha:bond:vault:v1","owner":"use:seed","sources":{"crates/iroha_data_model/src/bond.rs":1}},
+      {"literal":"iroha:child-retirement:v1:direct-local-floor-and-governed-exclusion:","owner":"use:record","sources":{"crates/iroha_core/src/runtime/catalog/child_retirement.rs":1}},
       {"literal":"iroha:conditional-escrow-evidence:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/escrow.rs":1}},
       {"literal":"iroha:confidential-policy:v1","owner":"root:confidential_feature_digest","sources":{"crates/iroha_core/src/state.rs":1}},
       {"literal":"iroha:contract-address:v1","owner":"use:seed","sources":{"crates/iroha_data_model/src/smart_contract.rs":1}},
@@ -1731,6 +1733,7 @@
         "iroha.kernel.generic_carriers.v1",
         "iroha.keyed-state.carrier-radix-blake3.v1",
         "iroha.runtime.child_admin.v1",
+        "iroha.runtime.child_retirement.v1",
         "iroha.runtime.generic_carrier_artifacts.v1",
         "iroha.runtime.generic_carriers.v1",
         "ivm.generic_carriers.v1"
@@ -1740,8 +1743,9 @@
         "iroha.runtime.child_admin.authorize.v1",
         "iroha.runtime.generic_carrier.stage_artifact.v1"
       ]},
-      {"use":"record","reason":"Immutable definition closures for carrier kernel execution, physical backing invariants, the selected keyed commitment profile and child administration.","literals":[
+      {"use":"record","reason":"Immutable definition closures for carrier kernel execution, physical backing invariants, the selected keyed commitment profile and private-root administration and retirement.","literals":[
         "iroha carrier keyed State commitment profile v1",
+        "iroha:child-retirement:v1:direct-local-floor-and-governed-exclusion:",
         "iroha:kernel:generic-carriers:v1:compact-schema-bound-record:strict-byte-key-order:descriptor-ivm:sole-original-external-instructions:public-methods-no-caller-identity:original-signed-fee-and-actual-gas-including-semantic-rejection:no-captured-deferred-reveal-or-contract-relay:capability-storage:existing-corehost-ordered-rollback:keyed-state",
         "iroha:runtime:carrier-backing:v1:definition-id:bare-key:canonical-record",
         "iroha:runtime:child-admin:v1:genesis-root-explicit-threshold-policy-nonce-sole-native-signed-source-schedule-cancel-rotate"

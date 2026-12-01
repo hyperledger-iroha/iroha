@@ -27,6 +27,7 @@
 
 pub(crate) mod additions;
 mod child_admin;
+pub(crate) mod child_retirement;
 mod contract_lifecycle;
 mod deferred_consent;
 pub(crate) mod generic_carriers;
@@ -926,6 +927,7 @@ impl ReleaseCatalog {
         // A signed child foundation must be able to add retirement after its
         // administrator service. Both orders retain the same immutable service family.
         catalog.compile_retirement()?;
+        catalog.compile_child_retirement()?;
         catalog.compile_generic_carriers()?;
         catalog.publish_migrations(migrations)?;
 
@@ -1347,6 +1349,15 @@ impl ReleaseCatalog {
     ) -> Result<ChangeSetV1, CatalogError> {
         if module == additions::CHILD_ADMIN.module {
             return self.draft_child_admin(
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
+        if module == child_retirement::MODULE {
+            return self.draft_child_retirement(
                 current,
                 published,
                 network,

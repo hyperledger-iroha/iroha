@@ -64,13 +64,13 @@ const REVIEWED: &[(&str, u64, &str)] = &[
     ),
     (
         CATALOG,
-        75802,
-        "8628f4705352dee7edd6abef1ccd505f9e00d9b87897849d2a2643afad676b67",
+        76184,
+        "394a4d037d7a08455e1b13b5386b67bb47541e8a0106fac7e838eae7fcb21efe",
     ),
     (
         SUPPORT,
-        11154,
-        "1bd39bd9eaeba43abd771cd12354ede85ebbe168ad8b9d7f8636b6cc23ee7378",
+        11152,
+        "52093681cff7243542797d49cfcf09b110bb37966b0a894af8a7969bc021a834",
     ),
 ];
 

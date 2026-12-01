@@ -62,6 +62,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.kernel.generic_carriers.v1",
             r"iroha.keyed-state.carrier-radix-blake3.v1",
             r"iroha.runtime.child_admin.v1",
+            r"iroha.runtime.child_retirement.v1",
             r"iroha.runtime.generic_carrier_artifacts.v1",
             r"iroha.runtime.generic_carriers.v1",
             r"ivm.generic_carriers.v1",
@@ -78,9 +79,10 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Immutable definition closures for carrier kernel execution, physical backing invariants, the selected keyed commitment profile and child administration.",
+        reason: "Immutable definition closures for carrier kernel execution, physical backing invariants, the selected keyed commitment profile and private-root administration and retirement.",
         literals: &[
             r"iroha carrier keyed State commitment profile v1",
+            r"iroha:child-retirement:v1:direct-local-floor-and-governed-exclusion:",
             r"iroha:kernel:generic-carriers:v1:compact-schema-bound-record:strict-byte-key-order:descriptor-ivm:sole-original-external-instructions:public-methods-no-caller-identity:original-signed-fee-and-actual-gas-including-semantic-rejection:no-captured-deferred-reveal-or-contract-relay:capability-storage:existing-corehost-ordered-rollback:keyed-state",
             r"iroha:runtime:carrier-backing:v1:definition-id:bare-key:canonical-record",
             r"iroha:runtime:child-admin:v1:genesis-root-explicit-threshold-policy-nonce-sole-native-signed-source-schedule-cancel-rotate",

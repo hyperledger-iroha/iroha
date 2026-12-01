@@ -1912,7 +1912,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_core/src/smartcontracts/isi/sccp/commitment.rs",
-        uses: &[("HistoryAccumulator", 3)],
+        uses: &[("HistoryAccumulator", 4)],
         owner: UseOwner::Accumulator("sccp_message_accumulator"),
     },
     ConstructionUse {

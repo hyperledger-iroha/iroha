@@ -178,13 +178,21 @@ pub(crate) fn action(
     chain: &CertifiedTestChain,
     action: ChildRuntimeAdminActionV1,
 ) -> InstructionBox {
+    action_with_nonce_offset(chain, action, 0)
+}
+
+fn action_with_nonce_offset(
+    chain: &CertifiedTestChain,
+    action: ChildRuntimeAdminActionV1,
+    offset: u64,
+) -> InstructionBox {
     let view = chain.state().view();
     let authority = view.world().runtime_child_admin_state().as_ref().unwrap();
     let plan = ChildRuntimeAdminPlanV1 {
         root: authority.root,
         policy_id: authority.policy.id().unwrap(),
         policy_revision: authority.policy.revision,
-        nonce: authority.next_nonce,
+        nonce: authority.next_nonce.checked_add(offset).unwrap(),
         valid_from: chain.height() + 1,
         valid_until: chain.height() + 20,
         action,
@@ -205,6 +213,118 @@ fn submit(chain: &mut CertifiedTestChain, instruction: InstructionBox) -> bool {
     let results = chain.commit_at(time, vec![signed]);
     assert_eq!(results.len(), 1);
     results[0]
+}
+
+/// Publish the original missing descriptors without changing the selected child service.
+/// Each change is individually authorized and unanimously supported on the certified chain.
+pub(crate) fn publish_descriptors(
+    chain: &mut CertifiedTestChain,
+    change: &mut ChangeSetV1,
+    payer: &KeyPair,
+) {
+    let descriptors = std::mem::take(&mut change.publish);
+    let committee: Vec<_> = chain
+        .validators()
+        .iter()
+        .map(|(peer, _)| peer.public_key().clone())
+        .collect();
+    let voters = fixture_keys();
+    let capacity = {
+        let view = chain.state().view();
+        let block = view.world().parameters().block();
+        let source = block
+            .fastpq_source()
+            .maximum_network_inputs(block.execution_output())
+            .unwrap();
+        usize::try_from(u64::from(source).min(block.max_transactions().get())).unwrap()
+    };
+    assert!(capacity > 0);
+    // Each descriptor needs one schedule and one vote per validator. Both types
+    // of proposal must fit the original signed source and transaction count.
+    for group in descriptors.chunks(capacity) {
+        let vote_blocks = (group.len() * voters.len()).div_ceil(capacity);
+        let effective_height = chain.height() + 2 + u64::try_from(vote_blocks).unwrap();
+        let mut ids = Vec::with_capacity(group.len());
+        let at = chain.committed(chain.height()).block_time_ms() + 100;
+        let schedules = group
+            .iter()
+            .enumerate()
+            .map(|(offset, descriptor)| {
+                let publication = ChangeSetV1 {
+                    network: change.network,
+                    root: change.root,
+                    predecessor: change.predecessor,
+                    successor: change.predecessor,
+                    publish: vec![descriptor.clone()],
+                    transitions: Vec::new(),
+                    effective_height,
+                    qualification: change.qualification,
+                };
+                ids.push(publication.id().unwrap());
+                let instruction = action_with_nonce_offset(
+                    chain,
+                    ChildRuntimeAdminActionV1::Schedule {
+                        change_set: publication,
+                        provenance: Vec::new(),
+                    },
+                    offset.try_into().unwrap(),
+                );
+                let signed = chain.sign(payer, [instruction], at - 1);
+                crate::query::signer_check::native_signed_transaction_frame_attempt_v1(&signed)
+                    .expect("published descriptor must fit the selected V1 signed relayer frame");
+                signed
+            })
+            .collect();
+        assert_eq!(chain.commit_at(at, schedules), vec![true; group.len()]);
+        let votes = ids
+            .iter()
+            .flat_map(|id| voters.iter().map(move |key| (*id, key)))
+            .collect::<Vec<_>>();
+        for batch in votes.chunks(capacity) {
+            let at = chain.committed(chain.height()).block_time_ms() + 100;
+            let signed = batch
+                .iter()
+                .map(|&(id, key)| {
+                    let attestation = crate::runtime::attestation::sign_support(
+                        chain.state().view().world(),
+                        &committee,
+                        chain.height(),
+                        id,
+                        key,
+                        [0x6C; 32],
+                    )
+                    .expect("the installed child release supports this unchanged selection");
+                    chain.sign(
+                        payer,
+                        [AttestChildRuntimeSupportV1 { attestation }.into()],
+                        at - 1,
+                    )
+                })
+                .collect();
+            assert_eq!(chain.commit_at(at, signed), vec![true; batch.len()]);
+        }
+        chain.commit_at(
+            chain.committed(chain.height()).block_time_ms() + 100,
+            Vec::new(),
+        );
+        let view = chain.state().view();
+        assert_eq!(
+            view.world().runtime_selection().id().unwrap(),
+            change.predecessor
+        );
+        for (descriptor, id) in group.iter().zip(ids) {
+            assert_eq!(
+                view.world().runtime_change_sets().get(&id).unwrap().status,
+                ChangeSetStatusV1::Activated(effective_height)
+            );
+            assert_eq!(
+                view.world()
+                    .runtime_definitions()
+                    .get(&descriptor.id().unwrap()),
+                Some(descriptor)
+            );
+        }
+    }
 }
 
 fn draft(chain: &CertifiedTestChain, height: u64, marker: u8) -> ChangeSetV1 {
