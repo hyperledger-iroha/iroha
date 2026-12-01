@@ -41188,7 +41188,7 @@ impl<'state> StateBlock<'state> {
         allow(dead_code, reason = "TODO: wire native state publication")
     )]
     /// Stage fixture metadata without publishing State or granting finality.
-    /// Production callers use [`Self::apply_without_execution_with_sumeragi_commit`].
+    /// The node applies committed blocks with their Sumeragi commit certificate and committee.
     #[cfg(any(test, feature = "iroha-core-tests"))]
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::needless_pass_by_value)]

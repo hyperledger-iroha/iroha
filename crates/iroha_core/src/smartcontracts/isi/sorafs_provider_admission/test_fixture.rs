@@ -6,6 +6,9 @@
 //! effects in production; this fixture enacts them directly (setup only, [`enact_for_test`]) in
 //! the World of the next block, which it then commits. Each commit is one second after the
 //! previous block: genesis at `now - 1`, the first commit at `now + 1`.
+//!
+//! [`CertifiedTestChain`]: crate::sumeragi::test_chain::CertifiedTestChain
+//! [`enact_for_test`]: crate::smartcontracts::isi::sorafs_provider_admission::test_fixture::enact_for_test
 
 use std::sync::Arc;
 

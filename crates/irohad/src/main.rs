@@ -6099,8 +6099,7 @@ fn sora_features_requiring_flag(config: &Config) -> Vec<&'static str> {
 }
 /// Read the configuration and then a genesis block if specified.
 ///
-/// The returned configuration is **not** validated; call [`validate_config`] after
-/// setting up logging to check for potential issues.
+/// Startup validates the returned configuration after it sets up logging.
 ///
 /// # Errors
 /// - If failed to read the config
