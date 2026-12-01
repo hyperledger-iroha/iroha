@@ -115,10 +115,19 @@ pub fn bounded_modern_jsonrpc_http_response(
     max_response_bytes: usize,
 ) -> Response {
     remap_modern_application_error(&mut payload);
-    let encoded = match json::to_json_bounded_boxed(&payload, max_response_bytes) {
+    bounded_jsonrpc_payload(&payload, payload.get("id"), max_response_bytes)
+}
+
+/// Encode the complete success or error envelope with the same bounded HTTP fallback.
+pub(super) fn bounded_jsonrpc_payload(
+    payload: &impl json::JsonSerialize,
+    id: Option<&Value>,
+    max_response_bytes: usize,
+) -> Response {
+    let encoded = match json::to_json_bounded_boxed(payload, max_response_bytes) {
         Ok(encoded) => encoded.into_vec(),
         Err(BoundedJsonError::BodyTooLarge) => {
-            let mut error = compact_jsonrpc_response_too_large(payload.get("id").cloned());
+            let mut error = compact_jsonrpc_response_too_large(id.cloned());
             remap_modern_application_error(&mut error);
             let Ok(encoded) = json::to_json_bounded_boxed(&error, max_response_bytes) else {
                 return private_no_store_response(StatusCode::INTERNAL_SERVER_ERROR);
@@ -131,7 +140,7 @@ pub fn bounded_modern_jsonrpc_http_response(
             | BoundedJsonError::ScopedDecodeResource(_),
         ) => {
             let error = jsonrpc_error_response(
-                payload.get("id").cloned(),
+                id.cloned(),
                 JSONRPC_INTERNAL_ERROR,
                 "failed to allocate MCP response storage",
                 Some(norito::json!({ "error_code": "allocation_failed" })),
@@ -140,7 +149,7 @@ pub fn bounded_modern_jsonrpc_http_response(
         }
         Err(BoundedJsonError::Unsupported | BoundedJsonError::LengthMismatch) => {
             let error = jsonrpc_error_response(
-                payload.get("id").cloned(),
+                id.cloned(),
                 JSONRPC_INTERNAL_ERROR,
                 "failed to serialize MCP response",
                 Some(norito::json!({ "error_code": "response_serialization_failed" })),

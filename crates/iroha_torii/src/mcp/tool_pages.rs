@@ -1,44 +1,84 @@
-//! Exact range sizes for the visible descriptors in a `tools/list` response.
+//! Index and emit contiguous ranges of canonical, visible MCP tool descriptors.
 
-use norito::json::{Value, bounded_json_value_len_at_depth};
+use norito::json::{
+    self, BoundedJsonError, FastJsonWrite, JsonWriteSink, Value, bounded_json_value_len_at_depth,
+};
 
 #[derive(Clone, Copy)]
 struct Offset {
     // One comma per descriptor makes the size of any range a subtraction.
-    bytes_with_commas: u128,
+    bytes_with_commas: usize,
     // A range is measurable exactly when its endpoints have the same count.
     unmeasurable: usize,
     cursor_bytes: usize,
 }
 
-pub(super) struct PageIndex {
+/// Canonical descriptors for one node's immutable tool registry and visibility policy.
+pub(crate) struct DiscoveryCatalog {
     offsets: Vec<Offset>,
+    wire: Box<str>,
+    // Only descriptors that cannot appear on the wire need a value for ordered error probes.
+    unmeasurable: Vec<Value>,
+    pub(super) toolset_version: String,
 }
 
-impl PageIndex {
-    pub(super) fn new(descriptors: &[Value]) -> Self {
-        let mut offset = Offset {
+impl DiscoveryCatalog {
+    pub(super) fn new(descriptors: impl IntoIterator<Item = Value>) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        let mut wire = String::new();
+        let mut unmeasurable = Vec::new();
+        let mut offsets = vec![Offset {
             bytes_with_commas: 0,
             unmeasurable: 0,
             cursor_bytes: 0,
-        };
-        let mut offsets = Vec::with_capacity(descriptors.len() + 1);
-        offsets.push(offset);
-        for (index, descriptor) in descriptors.iter().enumerate() {
-            // A descriptor is inside the JSON-RPC object, result object and tools array.
-            match bounded_json_value_len_at_depth(descriptor, usize::MAX, 3) {
-                Ok(size) => offset.bytes_with_commas += size as u128 + 1,
-                Err(_) => offset.unmeasurable += 1,
+        }];
+        for descriptor in descriptors {
+            let start = wire.len();
+            descriptor.write_json(&mut wire);
+            hasher.update(&wire.as_bytes()[start..]);
+            hasher.update(b"\n");
+            // Hash every descriptor. Only keep wire bytes that Norito admits inside
+            // the JSON-RPC object, result object and tools array at depth three.
+            match bounded_json_value_len_at_depth(&descriptor, usize::MAX, 3) {
+                Ok(size) => {
+                    debug_assert_eq!(size, wire.len() - start);
+                    wire.push(',');
+                }
+                Err(_) => {
+                    wire.truncate(start);
+                    unmeasurable.push(descriptor);
+                }
             }
-            let end = index + 1;
-            offset.cursor_bytes = if end == descriptors.len() {
-                0
-            } else {
-                br#","nextCursor":"""#.len() + end.ilog10() as usize + 1
-            };
-            offsets.push(offset);
+            let end = offsets.len();
+            offsets.push(Offset {
+                bytes_with_commas: wire.len(),
+                unmeasurable: unmeasurable.len(),
+                cursor_bytes: br#","nextCursor":"""#.len() + end.ilog10() as usize + 1,
+            });
         }
-        Self { offsets }
+        offsets.last_mut().expect("initial offset").cursor_bytes = 0;
+        Self {
+            offsets,
+            wire: wire.into_boxed_str(),
+            unmeasurable,
+            toolset_version: hasher.finalize().to_hex().to_string(),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    /// Slice between two admitted offsets, dropping the last stored comma.
+    pub(super) fn page(&self, envelope: Value, start: usize, end: usize) -> ToolPage<'_> {
+        let first = self.offsets[start];
+        let last = self.offsets[end];
+        assert_eq!(first.unmeasurable, last.unmeasurable);
+        let contents = &self.wire[first.bytes_with_commas..last.bytes_with_commas];
+        ToolPage {
+            envelope,
+            contents: contents.strip_suffix(',').unwrap_or(contents),
+        }
     }
 
     /// Last exclusive end admitted by greedy pagination, after subtracting the empty envelope.
@@ -49,7 +89,8 @@ impl PageIndex {
         let base = self.offsets[start];
         let fits = |end: &Offset| {
             end.unmeasurable == base.unmeasurable
-                && end.bytes_with_commas - base.bytes_with_commas - 1 + end.cursor_bytes as u128
+                && (end.bytes_with_commas - base.bytes_with_commas - 1) as u128
+                    + end.cursor_bytes as u128
                     <= available as u128
         };
         let ends = &self.offsets[start + 1..=limit];
@@ -61,21 +102,115 @@ impl PageIndex {
         start + count + usize::from(count == preceding.len() && fits(last))
     }
 
-    pub(super) fn is_unmeasurable(&self, index: usize) -> bool {
-        self.offsets[index + 1].unmeasurable != self.offsets[index].unmeasurable
+    pub(super) fn unmeasurable(&self, index: usize) -> Option<&Value> {
+        let prior = self.offsets[index].unmeasurable;
+        (prior != self.offsets[index + 1].unmeasurable).then(|| &self.unmeasurable[prior])
     }
 
     /// Bytes to subtract before probing one more descriptor, including its separator.
     pub(super) fn bytes_before_next(&self, start: usize, end: usize) -> usize {
-        usize::try_from(self.offsets[end].bytes_with_commas - self.offsets[start].bytes_with_commas)
-            .expect("admitted range fits the request budget including its envelope")
+        self.offsets[end].bytes_with_commas - self.offsets[start].bytes_with_commas
     }
+}
+
+/// A request-local, decorated envelope borrowing the admitted catalog range.
+pub(super) struct ToolPage<'a> {
+    pub(super) envelope: Value,
+    contents: &'a str,
+}
+
+impl FastJsonWrite for ToolPage<'_> {
+    fn write_json(&self, output: &mut String) {
+        json::write_json_unbounded(self, output);
+    }
+
+    fn write_json_to(&self, output: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+        write_object_with_field(output, &self.envelope, "result", |result, output| {
+            write_object_with_field(output, result, "tools", |_, output| {
+                json::write_json_container(output, '[', ']', |output| {
+                    output.push_str(self.contents)
+                })
+            })
+        })
+    }
+}
+
+/// Walk the ordinary envelope in canonical map order, replacing just the designated field.
+fn write_object_with_field(
+    output: &mut dyn JsonWriteSink,
+    object: &Value,
+    field: &str,
+    write: impl Fn(&Value, &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError>,
+) -> Result<(), BoundedJsonError> {
+    let map = object.as_object().expect("tools/list envelope object");
+    json::write_json_container(output, '{', '}', |output| {
+        for (i, (key, value)) in map.iter().enumerate() {
+            if i != 0 {
+                output.push(',')?;
+            }
+            json::write_json_string_to(key, output)?;
+            output.push(':')?;
+            if key == field {
+                write(value, output)?;
+            } else {
+                value.write_json_to(output)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use norito::json::{self, Map};
+
+    #[test]
+    fn cached_pages_match_bounded_value_bytes_for_every_range() {
+        let controls: String = (0..=31).map(char::from).collect();
+        let tools = vec![
+            Value::Object(Map::from([(
+                "key\"\\日本語".into(),
+                Value::String(format!("{controls}🦀,\"tools\":[]")),
+            )])),
+            Value::Array(vec![
+                Value::from(i64::MIN),
+                Value::Number(json::native::Number::U128(u128::MAX)),
+                Value::Number(json::native::Number::F64(-0.0)),
+                Value::Number(json::native::Number::F64(1.25e20)),
+                Value::Number(json::native::Number::F64(f64::INFINITY)),
+            ]),
+            Value::Object(Map::new()),
+        ];
+        let catalog = DiscoveryCatalog::new(tools.clone());
+        for start in 0..=tools.len() {
+            for end in start..=tools.len() {
+                let envelope = norito::json!({
+                    "id": "request with quotes \"tools\":[]",
+                    "jsonrpc": "2.0",
+                    "result": { "_meta": { "工具": true }, "tools": [], "ttlMs": 30000 }
+                });
+                let mut expected = envelope.clone();
+                expected
+                    .get_mut("result")
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("tools".into(), Value::Array(tools[start..end].to_vec()));
+                let bytes = json::to_json_bounded_boxed(&expected, usize::MAX).unwrap();
+                let page = catalog.page(envelope, start, end);
+                assert_eq!(
+                    json::to_json_bounded_boxed(&page, bytes.len()).unwrap(),
+                    bytes
+                );
+                assert_eq!(json::to_string(&page).unwrap().as_bytes(), &*bytes);
+                assert!(matches!(
+                    json::to_json_bounded_boxed(&page, bytes.len() - 1),
+                    Err(BoundedJsonError::BodyTooLarge)
+                ));
+            }
+        }
+    }
 
     #[test]
     fn indexed_page_ends_match_greedy_wire_sizes_at_cursor_and_byte_boundaries() {
@@ -86,7 +221,7 @@ mod tests {
                 _ => Value::Array(Vec::new()),
             })
             .collect();
-        let index = PageIndex::new(&tools);
+        let index = DiscoveryCatalog::new(tools.clone());
         // Include 9 -> 10, 99 -> 100, and a terminal cursor whose removal
         // makes the last candidate smaller than its predecessor.
         for start in [0, 7, 9, 97, 99, 102, 103] {
@@ -129,10 +264,14 @@ mod tests {
             let wire_size = json::to_json_bounded_boxed(&descriptor, usize::MAX)
                 .unwrap()
                 .len();
-            let index = PageIndex::new(std::slice::from_ref(&descriptor));
+            let index = DiscoveryCatalog::new([descriptor.clone()]);
             assert_eq!(index.fitting_end(0, 1, wire_size), 1);
             assert_eq!(index.fitting_end(0, 1, wire_size - 1), 0);
-            assert!(PageIndex::new(&[Value::Array(vec![descriptor])]).is_unmeasurable(0));
+            assert!(
+                DiscoveryCatalog::new([Value::Array(vec![descriptor])])
+                    .unmeasurable(0)
+                    .is_some()
+            );
         }
     }
 
@@ -143,9 +282,9 @@ mod tests {
             deep = Value::Array(vec![deep]);
         }
         assert!(json::to_json_bounded_boxed(&deep, usize::MAX).is_ok());
-        let index = PageIndex::new(&[Value::Bool(true), deep, Value::Bool(false)]);
-        assert!(index.is_unmeasurable(1));
-        assert!(!index.is_unmeasurable(2));
+        let index = DiscoveryCatalog::new([Value::Bool(true), deep, Value::Bool(false)]);
+        assert!(index.unmeasurable(1).is_some());
+        assert!(index.unmeasurable(2).is_none());
         assert_eq!(index.fitting_end(0, 3, usize::MAX), 1);
         assert_eq!(index.bytes_before_next(0, 1), b"true,".len());
         assert_eq!(index.fitting_end(1, 3, usize::MAX), 1);

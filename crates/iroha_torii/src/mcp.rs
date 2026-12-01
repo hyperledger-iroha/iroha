@@ -14,6 +14,7 @@ use crate::{
 };
 use axum::{
     body::Body,
+    extract::ConnectInfo,
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -274,6 +275,8 @@ impl Drop for McpInflightRegistration {
 pub enum JsonRpcRequestOutcome {
     /// A JSON-RPC response must be returned to the caller.
     Response(Value),
+    /// A completed bounded JSON response, ready for the stateless transport.
+    Encoded(Response),
     /// The exact authenticated request was cancelled; no JSON-RPC response is emitted.
     Cancelled,
 }
@@ -1400,33 +1403,11 @@ fn visible_tools_for_app(app: &SharedAppState) -> impl Iterator<Item = &ToolSpec
     })
 }
 
-/// Advertised descriptors for one node's immutable tool registry, policy and runtime configuration.
-pub(super) struct DiscoveryCatalog {
-    descriptors: Vec<Value>,
-    page_index: tool_pages::PageIndex,
-    toolset_version: String,
-}
+pub(super) use tool_pages::DiscoveryCatalog;
 
 fn discovery_catalog(app: &SharedAppState) -> &DiscoveryCatalog {
-    app.mcp_discovery_catalog.get_or_init(|| {
-        let mut hasher = Blake3Hasher::new();
-        let descriptors: Vec<_> = visible_tools_for_app(app)
-            .map(|tool| {
-                let descriptor = tool.descriptor();
-                match norito::json::to_string(&descriptor) {
-                    Ok(rendered) => hasher.update(rendered.as_bytes()),
-                    Err(_) => hasher.update(tool.name.as_bytes()),
-                };
-                hasher.update(b"\n");
-                descriptor
-            })
-            .collect();
-        DiscoveryCatalog {
-            page_index: tool_pages::PageIndex::new(&descriptors),
-            descriptors,
-            toolset_version: hasher.finalize().to_hex().to_string(),
-        }
-    })
+    app.mcp_discovery_catalog
+        .get_or_init(|| DiscoveryCatalog::new(visible_tools_for_app(app).map(ToolSpec::descriptor)))
 }
 
 fn server_info_payload() -> Map {
@@ -1977,11 +1958,16 @@ pub async fn handle_validated_jsonrpc_request(
                 ))
             }
         }
-        "tools/list" => JsonRpcRequestOutcome::Response(handle_tools_list(
-            id,
-            &app,
-            validated_modern_request_params(&request),
-        )),
+        "tools/list" => {
+            match tools_list_page(id, &app, validated_modern_request_params(&request)) {
+                Ok(page) => JsonRpcRequestOutcome::Encoded(response::bounded_jsonrpc_payload(
+                    &page,
+                    page.envelope.get("id"),
+                    app.mcp.max_request_bytes,
+                )),
+                Err(error) => JsonRpcRequestOutcome::Response(error),
+            }
+        }
         "tools/call" | "tools/call_batch" => {
             handle_tool_call_request(app, inbound_headers, request).await
         }
@@ -2209,9 +2195,12 @@ fn is_jsonrpc_id(id: &Value) -> bool {
         _ => false,
     }
 }
-fn handle_tools_list(id: Option<Value>, app: &SharedAppState, params: &Map) -> Value {
+fn tools_list_page<'a>(
+    id: Option<Value>,
+    app: &'a SharedAppState,
+    params: &Map,
+) -> Result<tool_pages::ToolPage<'a>, Value> {
     let catalog = discovery_catalog(app);
-    let visible_tools = &catalog.descriptors;
     let toolset_version = catalog.toolset_version.as_str();
     let list_changed = params
         .get("toolsetVersion")
@@ -2220,53 +2209,51 @@ fn handle_tools_list(id: Option<Value>, app: &SharedAppState, params: &Map) -> V
     let start = match params.get("cursor") {
         None => 0,
         Some(Value::String(cursor)) => match cursor.parse::<usize>() {
-            Ok(start) if start <= visible_tools.len() => start,
+            Ok(start) if start <= catalog.len() => start,
             _ => {
-                return jsonrpc_error_response(
+                return Err(jsonrpc_error_response(
                     id,
                     JSONRPC_INVALID_PARAMS,
                     "tools/list params.cursor is invalid or out of range",
                     Some(norito::json!({ "error_code": "invalid_cursor" })),
-                );
+                ));
             }
         },
         Some(_) => {
-            return jsonrpc_error_response(
+            return Err(jsonrpc_error_response(
                 id,
                 JSONRPC_INVALID_PARAMS,
                 "tools/list params.cursor must be a string",
                 Some(norito::json!({ "error_code": "invalid_cursor" })),
-            );
+            ));
         }
     };
     let mut response =
         tools_list_page_response(id.clone(), Vec::new(), None, toolset_version, list_changed);
-    if start == visible_tools.len() {
-        return response;
+    if start == catalog.len() {
+        return Ok(catalog.page(response, start, start));
     }
     let max_bytes = app.mcp.max_request_bytes;
     let limit = start
         .saturating_add(app.mcp.max_tools_per_list.max(1))
-        .min(visible_tools.len());
+        .min(catalog.len());
     let envelope_bytes = bounded_json_value_len(&response, usize::MAX)
         .expect("tools/list envelope contains only fixed metadata and a validated scalar id");
-    let end =
-        catalog
-            .page_index
-            .fitting_end(start, limit, max_bytes.saturating_sub(envelope_bytes));
+    let end = catalog.fitting_end(start, limit, max_bytes.saturating_sub(envelope_bytes));
 
-    if end < limit && catalog.page_index.is_unmeasurable(end) {
+    if end < limit
+        && let Some(descriptor) = catalog.unmeasurable(end)
+    {
         // Preserve the first refusal from the bounded writer: a small byte cap
         // can be reached before an unsupported nested value in the same tool.
-        let descriptor = &visible_tools[end];
         let candidate = tools_list_page_response(
             id.clone(),
             vec![descriptor.clone()],
-            (end + 1 < visible_tools.len()).then_some(end + 1),
+            (end + 1 < catalog.len()).then_some(end + 1),
             toolset_version,
             list_changed,
         );
-        let remaining = max_bytes - catalog.page_index.bytes_before_next(start, end);
+        let remaining = max_bytes - catalog.bytes_before_next(start, end);
         let error = bounded_json_value_len(&candidate, remaining)
             .expect_err("unmeasurable descriptor in its tools/list envelope");
         let error_class = match error {
@@ -2278,7 +2265,7 @@ fn handle_tools_list(id: Option<Value>, app: &SharedAppState, params: &Map) -> V
             | BoundedJsonError::ScopedDecodeResource(_) => Some("allocation_failed"),
         };
         if let Some(error_class) = error_class {
-            return jsonrpc_error_response(
+            return Err(jsonrpc_error_response(
                 id,
                 JSONRPC_INTERNAL_ERROR,
                 "MCP tool descriptor cannot be serialized within its response envelope",
@@ -2287,24 +2274,20 @@ fn handle_tools_list(id: Option<Value>, app: &SharedAppState, params: &Map) -> V
                     "tool": (descriptor["name"].as_str().expect("advertised tool name")),
                     "serialization_error": error_class
                 })),
-            );
+            ));
         }
     }
     if end == start {
-        return jsonrpc_response_too_large(id, max_bytes);
+        return Err(jsonrpc_response_too_large(id, max_bytes));
     }
-    let result = response
-        .get_mut("result")
-        .and_then(Value::as_object_mut)
-        .expect("tools/list result");
-    result.insert(
-        "tools".into(),
-        Value::Array(visible_tools[start..end].to_vec()),
-    );
-    if end < visible_tools.len() {
-        result.insert("nextCursor".into(), Value::String(end.to_string()));
+    if end < catalog.len() {
+        response
+            .get_mut("result")
+            .and_then(Value::as_object_mut)
+            .expect("tools/list result")
+            .insert("nextCursor".into(), Value::String(end.to_string()));
     }
-    response
+    Ok(catalog.page(response, start, end))
 }
 
 fn tools_list_page_response(
@@ -7629,13 +7612,16 @@ async fn dispatch_route_with_borrowed_headers(
         extra_header_policy
     };
     let dispatched_remote_ip = dispatched_remote_ip(inbound_headers);
-    let dispatched_connect_addr = dispatched_connect_addr(dispatched_remote_ip);
     let mut request = Request::builder()
         .method(method.clone())
         .uri(path_and_query)
         .body(Body::from(body))
         .map_err(|err| format!("build request: {err}"))?;
     request.extensions_mut().insert(InternalMcpDispatch);
+    // The installed router already owns its state. Only the peer address is per dispatch.
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(dispatched_connect_addr(dispatched_remote_ip)));
     {
         let headers = request.headers_mut();
         forward_dispatch_auth_headers(headers, inbound_headers, &method, path_and_query)?;
@@ -7669,12 +7655,7 @@ async fn dispatch_route_with_borrowed_headers(
         .mcp_dispatch_router
         .load()
         .ok_or_else(|| "mcp router unavailable".to_owned())?;
-    let service = router
-        .into_make_service_with_connect_info::<SocketAddr>()
-        .oneshot(dispatched_connect_addr)
-        .await
-        .map_err(|err| format!("dispatch connect-info failed: {err}"))?;
-    let response = service
+    let response = router
         .oneshot(request)
         .await
         .map_err(|err| format!("dispatch failed: {err}"))?;

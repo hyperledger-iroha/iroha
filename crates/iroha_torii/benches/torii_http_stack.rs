@@ -8,11 +8,18 @@
 //!
 //! `TORII_HTTP_STACK_MODE` selects what the binary does:
 //! - unset or `criterion`: Criterion benchmarks of one in-process request per probe.
+//! - `mcp`: sequential stateless MCP POSTs through the in-process router (select methods with
+//!   `TORII_HTTP_STACK_PROBES`). `mcp_socket` runs the health tool over loopback HTTP/1.1 by
+//!   default. Select `tools/list` for a catalog page. Run one probe per process to measure its
+//!   first request on a fresh fixture.
 //! - `profile`: sequential and parallel in-process loops reporting wall time, process CPU
 //!   time, retired instructions, CPU cycles and heap allocations per request.
 //! - `socket`: the real accept loop over loopback TCP with keep-alive connections.
 //! - `dump`: canonical responses for a fixed request matrix, for byte comparison of two
 //!   builds.
+//!
+//! Run one routed MCP probe with
+//! `TORII_HTTP_STACK_MODE=mcp TORII_HTTP_STACK_PROBES=tools/call cargo bench -p iroha_torii --bench torii_http_stack --features test-fixtures`.
 //!
 //! Tuning (all optional): `TORII_HTTP_STACK_PROBES` (comma-separated probe names),
 //! `TORII_HTTP_STACK_SECONDS` (measured seconds per phase, default 3),
@@ -60,6 +67,9 @@ use tokio::{
     net::TcpStream,
 };
 use tower::ServiceExt as _;
+
+#[path = "torii_http_stack/mcp.rs"]
+mod mcp;
 
 #[path = "../src/build_identity_test_fixture.rs"]
 mod build_identity_test_fixture;
@@ -543,6 +553,18 @@ fn build_fixture(address: Option<SocketAddr>) -> Fixture {
     cfg.torii.preauth_burst_per_ip =
         defaults::torii::PREAUTH_BURST_PER_IP.and_then(NonZeroU32::new);
     cfg.torii.preauth_temp_ban = Some(defaults::torii::PREAUTH_BAN_DURATION);
+    if matches!(
+        std::env::var("TORII_HTTP_STACK_MODE").as_deref(),
+        Ok("mcp" | "mcp_socket")
+    ) {
+        // Include the deployed admission paths in both in-process and loopback timings.
+        cfg.torii.mcp.enabled = true;
+        cfg.torii.query_rate_per_authority_per_sec =
+            defaults::torii::QUERY_RATE_PER_AUTHORITY_PER_SEC.and_then(NonZeroU32::new);
+        cfg.torii.query_burst_per_authority =
+            defaults::torii::QUERY_BURST_PER_AUTHORITY.and_then(NonZeroU32::new);
+        cfg.torii.mcp.max_tools_per_list = 16;
+    }
     if let Some(address) = address {
         cfg.torii.address = iroha_config::base::WithOrigin::inline(address.into());
     }
@@ -993,7 +1015,7 @@ fn run_new_connection_phase(
     std::thread::sleep(PHASE_SETTLE);
 }
 
-fn run_socket() {
+fn run_socket(mcp_mode: bool) {
     let threads = worker_threads();
     let connections = env_usize("TORII_HTTP_STACK_CONNECTIONS", 32).max(1);
     let nodelay = env_usize("TORII_HTTP_STACK_CLIENT_NODELAY", 1) != 0;
@@ -1010,7 +1032,13 @@ fn run_socket() {
         async move { Box::pin(torii.start(shutdown, Some(listener))).await }
     });
     let duration = measured_duration();
-    for probe in selected_probes(LOAD_PROBES) {
+    let probes = if mcp_mode {
+        client_runtime.block_on(mcp::run_socket(address));
+        Vec::new()
+    } else {
+        selected_probes(LOAD_PROBES)
+    };
+    for probe in probes {
         let request = Arc::new(socket_request(&probe));
         let (status, body_length) = client_runtime.block_on(async {
             let mut stream = connect(address, nodelay).await;
@@ -1142,7 +1170,9 @@ fn run_dump() {
 fn main() {
     match std::env::var("TORII_HTTP_STACK_MODE").as_deref() {
         Ok("profile") => run_profile(),
-        Ok("socket") => run_socket(),
+        Ok("mcp") => mcp::run(),
+        Ok("socket") => run_socket(false),
+        Ok("mcp_socket") => run_socket(true),
         Ok("dump") => run_dump(),
         Ok("criterion") | Err(_) => run_criterion(),
         Ok(other) => panic!("unknown TORII_HTTP_STACK_MODE `{other}`"),

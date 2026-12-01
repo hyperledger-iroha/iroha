@@ -5,10 +5,11 @@ route. It lets MCP clients discover tools and resources and call reviewed
 Torii/Connect endpoints through JSON-RPC.
 
 Torii itself is the only MCP server, process, and listener involved.
-Route-backed tool and resource dispatch re-enters Torii's existing
-authoritative router in-process and remains subject to the selected route's
-normal admission policy. Explicit Torii-local helpers execute inside the same
-MCP handler without fabricating another route. This design does not start or
+Route-backed tools and resource reads reuse the router Torii initialized at
+startup. Each internal request carries the normalized peer address as connection
+information and passes through the selected route's normal admission policy.
+Explicit Torii-local helpers execute inside the same MCP handler without
+fabricating another route. This design does not start or
 plan a gateway, sidecar, proxy server, second listener, or separate MCP
 deployment unit.
 
@@ -353,9 +354,10 @@ Notes:
   and must fit within `torii.mcp.max_request_bytes`, including the request
   ID, metadata and any continuation cursor. If the first descriptor at a
   cursor exceeds that budget, the request returns a response-size error.
-- Each Torii instance computes its visible descriptors and toolset hash on
-  first discovery or listing. Subsequent requests reuse them. Cumulative
-  encoded lengths let the server find a page boundary by binary search.
+- On first discovery or listing, Torii indexes the canonical JSON of its
+  visible tool descriptors and computes the toolset hash. For each listing,
+  it finds the page boundary by binary search and copies the selected
+  descriptor bytes into the bounded response with that request's ID and metadata.
 - `inputSchema` is sanitized before publication so clients always see a
   top-level object schema. Security-relevant `anyOf`, `oneOf`, `allOf`, and
   `not` constraints plus `if`/`then`/`else` branches are preserved and enforced

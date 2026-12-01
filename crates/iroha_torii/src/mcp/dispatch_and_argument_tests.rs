@@ -846,6 +846,86 @@ async fn dispatch_route_preserves_inbound_remote_addr_for_internal_allowlist_che
     );
 }
 #[tokio::test]
+async fn dispatch_route_reuses_unmatched_routes_and_scopes_connect_info_to_each_request() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{Extension, Router, extract::ConnectInfo, middleware, routing::get};
+
+    struct CloneProbe(Arc<AtomicUsize>);
+    impl Clone for CloneProbe {
+        fn clone(&self) -> Self {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Self(Arc::clone(&self.0))
+        }
+    }
+
+    let clones = Arc::new(AtomicUsize::new(0));
+    let nested = Router::new()
+        .route(
+            "/parameters",
+            get(
+                |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                 Extension(middleware_peer): Extension<SocketAddr>| async move {
+                    assert_eq!(peer, middleware_peer);
+                    peer.to_string()
+                },
+            ),
+        )
+        .layer(middleware::from_fn(
+            |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+             mut req: Request<Body>,
+             next: middleware::Next| async move {
+                assert!(req.extensions().get::<InternalMcpDispatch>().is_some());
+                let header_peer = req
+                    .headers()
+                    .get(limits::REMOTE_ADDR_HEADER)
+                    .map(|value| value.to_str().expect("normalized IP header").to_owned());
+                assert_eq!(
+                    header_peer,
+                    (!peer.ip().is_unspecified()).then(|| peer.ip().to_string())
+                );
+                req.extensions_mut().insert(peer);
+                next.run(req).await
+            },
+        ));
+    let router = Router::new()
+        .route("/unrelated", get(|| async {}))
+        .layer(Extension(CloneProbe(Arc::clone(&clones))))
+        .nest("/v1", nested);
+    let app = mk_app_state_for_tests();
+    let _owner = app.mcp_dispatch_router.install(router);
+    let setup_clones = clones.load(Ordering::Relaxed);
+    let extra_headers = Value::Object(Map::from([(
+        limits::REMOTE_ADDR_HEADER.into(),
+        Value::from("127.0.0.1"),
+    )]));
+    for (remote, expected) in [
+        (Some("198.51.100.2"), "198.51.100.2:0"),
+        (Some("2001:0db8:0:0:0:0:0:7"), "[2001:db8::7]:0"),
+        (None, "0.0.0.0:0"),
+        (Some("invalid"), "0.0.0.0:0"),
+    ] {
+        let mut headers = HeaderMap::new();
+        if let Some(remote) = remote {
+            headers.insert(limits::REMOTE_ADDR_HEADER, HeaderValue::from_static(remote));
+        }
+        let response = dispatch_route(
+            &app,
+            &headers,
+            Method::GET,
+            iroha_torii_shared::route_catalog::application_api::PARAMETERS_GET.path(),
+            Some(&extra_headers),
+            Vec::new(),
+            None,
+            None,
+        )
+        .await
+        .expect("dispatch to nested route");
+        assert_eq!(response["body"].as_str(), Some(expected));
+        assert_eq!(clones.load(Ordering::Relaxed), setup_clones);
+    }
+}
+#[tokio::test]
 async fn governance_mcp_rejects_noncanonical_ids_before_inner_dispatch() {
     let mut app = mk_app_state_for_tests();
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

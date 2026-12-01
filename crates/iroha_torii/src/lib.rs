@@ -44057,6 +44057,7 @@ async fn handler_mcp_jsonrpc(
                 )
             }
         }
+        mcp::JsonRpcRequestOutcome::Encoded(response) => response,
         mcp::JsonRpcRequestOutcome::Cancelled => {
             mcp::private_no_store_response(StatusCode::NO_CONTENT)
         }

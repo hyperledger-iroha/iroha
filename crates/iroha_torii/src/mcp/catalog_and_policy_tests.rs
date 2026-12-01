@@ -2132,6 +2132,16 @@ fn anonymous_or_invalid_tokens_have_no_cancellation_identity() {
         "the rejection control runs on an authenticated root with a configured token"
     );
 }
+fn handle_tools_list(id: Option<Value>, app: &SharedAppState, params: &Map) -> Value {
+    match tools_list_page(id, app, params) {
+        Ok(page) => {
+            let bytes = json::to_json_bounded_boxed(&page, usize::MAX).expect("admitted page");
+            json::from_slice(&bytes).expect("decode tools/list page")
+        }
+        Err(error) => error,
+    }
+}
+
 #[test]
 fn discovery_reuses_each_nodes_visible_descriptors_and_exact_version() {
     let tools = Arc::new(vec![iroha_health_tool(), iroha_parameters_get_tool()]);
@@ -2157,7 +2167,7 @@ fn discovery_reuses_each_nodes_visible_descriptors_and_exact_version() {
             .get()
             .expect("first list initialized catalog");
         assert!(std::ptr::eq(catalog, discovery_catalog(app)));
-        assert_eq!(catalog.descriptors, expected);
+        assert_eq!(catalog.len(), expected.len());
         assert_eq!(catalog.toolset_version, version);
         assert_eq!(page.pointer("/result/tools"), Some(&Value::Array(expected)));
         assert_eq!(
@@ -2838,8 +2848,9 @@ async fn disabled_faucet_tools_are_omitted_and_rejected_at_runtime() {
         iroha_health_tool(),
     ]);
     assert_eq!(
-        discovery_catalog(&app)
-            .descriptors
+        handle_tools_list(None, &app, &Map::new())["result"]["tools"]
+            .as_array()
+            .expect("listed tools")
             .iter()
             .map(|descriptor| descriptor["name"].as_str().unwrap())
             .collect::<Vec<_>>(),

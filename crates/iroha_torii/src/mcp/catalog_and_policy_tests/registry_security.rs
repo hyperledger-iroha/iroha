@@ -697,7 +697,7 @@ async fn tools_list_list_changed_tracks_toolset_version() {
             .and_then(Value::as_bool),
         Some(true)
     );
-    let terminal = norito::json!({ "cursor": (catalog.descriptors.len().to_string()) });
+    let terminal = norito::json!({ "cursor": (catalog.len().to_string()) });
     let terminal_response = handle_tools_list(None, &app, terminal.as_object().expect("map"));
     assert!(
         terminal_response

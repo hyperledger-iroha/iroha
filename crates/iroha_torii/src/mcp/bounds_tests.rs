@@ -121,12 +121,11 @@ async fn modern_doctor_tools_page(app: &SharedAppState, cursor: Option<&str>) ->
         norito::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": params });
     let validated =
         validate_protocol_request(&headers, &request).expect("actual doctor request metadata");
-    let JsonRpcRequestOutcome::Response(payload) =
+    let JsonRpcRequestOutcome::Encoded(response) =
         handle_validated_jsonrpc_request(app.clone(), &headers, request, &validated).await
     else {
         panic!("tools/list must respond")
     };
-    let response = bounded_modern_jsonrpc_http_response(payload, app.mcp.max_request_bytes);
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response
         .into_body()
@@ -426,7 +425,7 @@ fn tools_list_preserves_byte_and_depth_refusal_order_for_unmeasurable_descriptor
     let catalog = discovery_catalog(&app);
     let first = tools_list_page_response(
         None,
-        vec![catalog.descriptors[0].clone()],
+        vec![app.mcp_tools[0].descriptor()],
         Some(1),
         &catalog.toolset_version,
         false,
