@@ -75,7 +75,9 @@ hkdf = { version = "0.13.0", default-features = false, features = [] }
 arrayvec = { version = "0.7.6", optional = true }
 # Preserve the actual typed point-decoder diagnostic without formatting in the fixed core.
 ark-serialize = { version = "0.5.0", default-features = false, optional = true, features = ["std"] }
-w3f-bls = { version = "0.3.0", default-features = false, optional = true, features = ["std"] }
+# The signing API uses ark-serialize 0.5. Later w3f-bls 0.3 releases expose
+# incompatible arkworks types when consumers resolve outside the workspace lock.
+w3f-bls = { version = "=0.3.0", default-features = false, optional = true, features = ["std"] }
 rayon = { version = "1.11.0", optional = true }
 blst = { version = "=0.3.17", default-features = false, optional = true }
 blstrs = { version = "0.7.1", default-features = false, optional = true }

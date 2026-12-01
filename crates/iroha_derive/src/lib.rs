@@ -7,6 +7,7 @@ mod config_base;
 mod from_variant;
 mod futures;
 use manyhow::{Result, manyhow};
+use proc_macro::TokenStream as MacroTokenStream;
 use proc_macro2::TokenStream;
 use quote::quote;
 /// Define the private diagnostic-emitter convenience trait used by Iroha's
@@ -119,14 +120,12 @@ pub fn from_variant_derive(input: TokenStream) -> Result<TokenStream> {
 ///
 /// The expansion delegates to `iroha_futures`, whose `telemetry` feature decides
 /// whether the body is instrumented.
-#[manyhow]
 #[proc_macro_attribute]
-pub fn telemetry_future(args: TokenStream, input: TokenStream) -> TokenStream {
-    futures::telemetry_future_impl(&args, input)
+pub fn telemetry_future(args: MacroTokenStream, input: MacroTokenStream) -> MacroTokenStream {
+    futures::telemetry_future_impl(&args.into(), input.into()).into()
 }
 /// Derive `iroha_config_base::read::ReadConfig` trait.
-#[manyhow]
 #[proc_macro_derive(ReadConfig, attributes(config))]
-pub fn derive_read_config(input: TokenStream) -> TokenStream {
-    config_base::derive_read_config_impl(input)
+pub fn derive_read_config(input: MacroTokenStream) -> MacroTokenStream {
+    config_base::derive_read_config_impl(input.into()).into()
 }
