@@ -39,7 +39,7 @@ impl PreparedLcFrameV1<SccpLcBootstrapDataV1> {
                 (value.checkpoint_header.len() as u64)
                     .saturating_add(value.previous_checkpoint_header.len() as u64),
             ),
-            SccpLcBootstrapDataV1::Ton(value) => (
+            SccpLcBootstrapDataV1::Ton(value) | SccpLcBootstrapDataV1::TonTestnet(value) => (
                 2,
                 (value.header_proof.len() as u64).saturating_add(value.config_proof.len() as u64),
             ),
@@ -74,7 +74,7 @@ impl PreparedLcFrameV1<SccpLcBootstrapDataV1> {
             SccpLcDeltaCapacityV1 {
                 new_sets: 1,
                 superseded_sets: 1,
-                checkpoints: usize::from(network != SccpNetworkV1::TonMainnet),
+                checkpoints: usize::from(!network.is_ton()),
                 set_bytes: self.maximum,
             },
             &self.budget,
@@ -137,7 +137,9 @@ impl<'a> PreparedLcEvidencePairV1<'a> {
             match frame.get() {
                 SccpLcEvidenceV1::Ethereum(value) => ethereum::evidence_work(value),
                 SccpLcEvidenceV1::Bsc(value) => bsc::evidence_work(value),
-                SccpLcEvidenceV1::Ton(value) => ton::evidence_work(value),
+                SccpLcEvidenceV1::Ton(value) | SccpLcEvidenceV1::TonTestnet(value) => {
+                    ton::evidence_work(value)
+                }
             }
             .with_frame_bytes(frame.encoded_len)
         };
@@ -187,9 +189,12 @@ impl<'a> PreparedLcEvidencePairV1<'a> {
                     &memory,
                 )
             }
-            (SccpLcEvidenceV1::Ton(a), SccpLcEvidenceV1::Ton(b)) => {
+            (SccpLcEvidenceV1::Ton(a), SccpLcEvidenceV1::Ton(b))
+            | (SccpLcEvidenceV1::TonTestnet(a), SccpLcEvidenceV1::TonTestnet(b)) => {
                 ton::verify_equivocation_native(
-                    &profiles.ton,
+                    profiles
+                        .ton_for(network)
+                        .ok_or(SccpLcError::UnsupportedNetwork(network))?,
                     view,
                     (a, self.first_bytes),
                     (b, self.second_bytes),
@@ -214,7 +219,9 @@ impl PreparedLcFrameV1<SccpLcAdvanceV1> {
         match self.get() {
             SccpLcAdvanceV1::Ethereum(value) => ethereum::advance_work(value),
             SccpLcAdvanceV1::Bsc(value) => bsc::advance_work(value),
-            SccpLcAdvanceV1::Ton(value) => ton::advance_work(value),
+            SccpLcAdvanceV1::Ton(value) | SccpLcAdvanceV1::TonTestnet(value) => {
+                ton::advance_work(value)
+            }
             SccpLcAdvanceV1::Backfill {
                 segment: SccpLcSegmentV1::Ethereum(value),
             } => ethereum::segment_work(value),
@@ -254,7 +261,9 @@ impl PreparedLcFrameV1<SccpLcAdvanceV1> {
                 let count = value.steps.len().min(BSC_MAX_STEPS_PER_ADVANCE);
                 (count, 3 * count)
             }
-            SccpLcAdvanceV1::Ton(value) => (value.hops.len().min(TON_MAX_HOPS_PER_ADVANCE), 0),
+            SccpLcAdvanceV1::Ton(value) | SccpLcAdvanceV1::TonTestnet(value) => {
+                (value.hops.len().min(TON_MAX_HOPS_PER_ADVANCE), 0)
+            }
             SccpLcAdvanceV1::Backfill { .. } => (0, 1),
         };
         let mut output = SccpLcDeltaBuilderV1::new(
@@ -280,8 +289,18 @@ impl PreparedLcFrameV1<SccpLcAdvanceV1> {
             SccpLcAdvanceV1::Bsc(value) => {
                 bsc::apply_advance_into(&profiles.bsc, view, &lc, value, now, &memory, &mut output)?
             }
-            SccpLcAdvanceV1::Ton(value) => {
-                ton::apply_advance_into(&profiles.ton, view, &lc, value, now, &memory, &mut output)?
+            SccpLcAdvanceV1::Ton(value) | SccpLcAdvanceV1::TonTestnet(value) => {
+                ton::apply_advance_into(
+                    profiles
+                        .ton_for(network)
+                        .ok_or(SccpLcError::UnsupportedNetwork(network))?,
+                    view,
+                    &lc,
+                    value,
+                    now,
+                    &memory,
+                    &mut output,
+                )?
             }
             SccpLcAdvanceV1::Backfill {
                 segment: SccpLcSegmentV1::Ethereum(value),
@@ -324,7 +343,9 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
         match self.get() {
             SccpSourceProofV1::Ethereum(value) => ethereum::proof_work(value),
             SccpSourceProofV1::Bsc(value) => bsc::proof_work(value),
-            SccpSourceProofV1::Ton(value) => ton::proof_work(value),
+            SccpSourceProofV1::Ton(value) | SccpSourceProofV1::TonTestnet(value) => {
+                ton::proof_work(value)
+            }
         }
         .with_frame_bytes(self.encoded_len)
     }
@@ -353,7 +374,10 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
             SccpLcDeltaCapacityV1 {
                 new_sets: 0,
                 superseded_sets: 0,
-                checkpoints: if matches!(self.value, SccpSourceProofV1::Ton(_)) {
+                checkpoints: if matches!(
+                    self.value,
+                    SccpSourceProofV1::Ton(_) | SccpSourceProofV1::TonTestnet(_)
+                ) {
                     0
                 } else {
                     2
@@ -382,8 +406,16 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
                 &memory,
                 &mut output,
             )?,
-            SccpSourceProofV1::Ton(value) => {
-                ton::verify_proof_native(&profiles.ton, view, value, now, &memory)?
+            SccpSourceProofV1::Ton(value) | SccpSourceProofV1::TonTestnet(value) => {
+                ton::verify_proof_native(
+                    profiles
+                        .ton_for(network)
+                        .ok_or(SccpLcError::UnsupportedNetwork(network))?,
+                    view,
+                    value,
+                    now,
+                    &memory,
+                )?
             }
         };
         Ok(SccpAdmittedProofV1 {
