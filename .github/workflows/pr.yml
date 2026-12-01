@@ -59,8 +59,8 @@ jobs:
     if: needs.rust_changes.outputs.has_binaries == 'true'
     needs: [rust_changes, ci_image]
     runs-on: ubuntu-latest
-    # Build the shipping and private-settlement stacks in separate release directories.
-    timeout-minutes: 240
+    # Shipping and route-control took 156 minutes. The disposable broker needs a third isolated build.
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
