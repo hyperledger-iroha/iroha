@@ -2782,8 +2782,16 @@
    "reason": "FIPS 204 ML-DSA polynomial arithmetic modulo 8380417 with the standard's zeta table, Montgomery form and rounding decomposition. The signature algorithm specifies it; it keeps its algorithm-specific owner.",
    "symbols": [
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "montgomery_reduce"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "ntt"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "invntt_tomont"},
+    {
+     "path": "crates/soranet_pq/src/mldsa_primitives.rs",
+     "symbol": "scalar_ntt",
+     "cfg": ["any(test, not(all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")))"]
+    },
+    {
+     "path": "crates/soranet_pq/src/mldsa_primitives.rs",
+     "symbol": "scalar_invntt_tomont",
+     "cfg": ["any(test, not(all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")))"]
+    },
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_pointwise_montgomery"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_add"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_sub"},
@@ -12415,8 +12423,8 @@
     {"path": "crates/iroha_crypto/src/kex/x25519.rs", "purpose": "X25519 session key derivation."},
     {
      "path": "crates/iroha_crypto/src/lib.rs",
-     "purpose": "Documentation of ML-DSA seed expansion on KeyPair.",
-     "evidence": "domain-separated HKDF-SHA-512 expansion"
+     "purpose": "KeyPair delegates ML-DSA key generation from a seed to the ML-DSA seed expansion owner.",
+     "evidence": "mldsa_seed::derivation::keypair_from_seed("
     },
     {"path": "crates/iroha_crypto/src/mldsa_seed.rs", "purpose": "ML-DSA key-generation seed expansion."},
     {"path": "crates/iroha_crypto/src/signature/bls/implementation.rs", "purpose": "BLS key-generation seed extraction."},
@@ -15136,11 +15144,17 @@
    "component": "soranet_pq",
    "role": "distinct_arithmetic",
    "tasks": [],
-   "summary": "FIPS 204 ML-DSA polynomial arithmetic. The NEON source contains separate forward and inverse transforms. The crate currently calls the scalar module.",
+   "summary": "FIPS 204 ML-DSA polynomial arithmetic. With pqc enabled, simd selects the Arm NEON forward and inverse transforms on AArch64 targets with NEON. Other PQC builds use the scalar transforms. Verification supports streamed and caller-prepared public keys.",
    "files": [
     {"path": "crates/soranet_pq/src/mldsa_backend.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
-    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "patterns": ["ntt"]}
+    {
+     "path": "crates/soranet_pq/src/mldsa_ntt_neon.rs",
+     "patterns": ["ntt"],
+     "cfg": ["all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")", "feature = \"pqc\""]
+    },
+    {"path": "crates/soranet_pq/src/mldsa/prepared.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
+    {"path": "crates/soranet_pq/src/mldsa_verify.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]}
    ]
   },
   {
@@ -15962,8 +15976,7 @@
     {"path": "scripts/tests/soracloud_fhe_proof_validation_matrix_source_test.py", "patterns": ["bfv", "fhe"], "test_only": true},
     {"path": "scripts/tests/soracloud_full_bootstrap_proof_case_matrix_source_test.py", "patterns": ["bfv", "fhe"], "test_only": true},
     {"path": "scripts/zk_ams_prefix_nonzero_vectors_v1.py", "patterns": ["mkhe", "rns"]},
-    {"path": "scripts/zk_ams_security_estimator_v1.py", "patterns": ["mkhe"]},
-    {"path": "pytests/scripts/rust_ci_test.py", "patterns": ["fhe"], "test_only": true}
+    {"path": "scripts/zk_ams_security_estimator_v1.py", "patterns": ["mkhe"]}
    ]
   },
   {
