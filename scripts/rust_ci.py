@@ -134,13 +134,19 @@ class LaneManifest:
         }
 
 
-def _binary_free_jobs(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Route execution and Core to host-provisioned swap after binary routing."""
+def _binary_free_jobs(
+    rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Preserve the selected feature groups while assigning their hosted runners."""
     standard, swap = [], []
+    node_packages = ""
     for row in rows:
         packages = row["packages"].split(",")
+        if row["lane"] == "node" and "iroha_core" in packages:
+            node_packages = row["packages"]
+            continue
         if row["lane"] != "execution":
-            if "iroha_core" in packages:
+            if "iroha_core" in packages or (row["lane"] == "node" and "iroha_cli_lib" in packages):
                 swap.append({**row, "compile_unit_budget": False})
             else:
                 standard.append(row)
@@ -159,7 +165,7 @@ def _binary_free_jobs(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]],
                 "packages": ",".join(members), "package_count": len(members),
                 "compile_unit_budget": job == budget_job,
             })
-    return standard, swap
+    return standard, swap, node_packages
 
 
 @dataclass(frozen=True)
@@ -209,7 +215,7 @@ class Classification:
                         "packages": ",".join(selected),
                         "package_count": len(selected),
                     })
-        standard, swap = _binary_free_jobs(matrices["binary_free"])
+        standard, swap, node_packages = _binary_free_jobs(matrices["binary_free"])
         privacy = [row for row in swap if row["lane"] == "execution-privacy"]
         swap = [row for row in swap if row["lane"] != "execution-privacy"]
         return {
@@ -233,6 +239,8 @@ class Classification:
             "swap_matrix": {"include": swap},
             "has_standard_rust": bool(standard),
             "has_swap_rust": bool(swap),
+            "has_node_rust": bool(node_packages),
+            "node_packages": node_packages,
             "has_privacy_rust": bool(privacy),
             "privacy_packages": privacy[0]["packages"] if privacy else "",
             "privacy_compile_unit_budget": any(row["compile_unit_budget"] for row in privacy),
@@ -1098,11 +1106,12 @@ def _write_github_output(path: Path, result: Classification) -> None:
             f"matrix={json.dumps(document['matrix'], separators=(',', ':'))}\n"
             f"package_count={len(result.impacted_packages)}\n"
         )
-        for key in ("has_binary_free_rust", "has_standard_rust", "has_swap_rust", "has_privacy_rust",
+        for key in ("has_binary_free_rust", "has_standard_rust", "has_swap_rust", "has_node_rust", "has_privacy_rust",
                     "privacy_compile_unit_budget", "has_binary_rust", "has_binaries"):
             handle.write(f"{key}={str(document[key]).lower()}\n")
         for key in ("binary_free_matrix", "standard_matrix", "swap_matrix", "binary_matrix"):
             handle.write(f"{key}={json.dumps(document[key], separators=(',', ':'))}\n")
+        handle.write(f"node_packages={document['node_packages']}\n")
         handle.write(f"privacy_packages={document['privacy_packages']}\n")
         handle.write(f"binaries={','.join(result.binaries)}\n")
         for name, selected in result.consumers.items():

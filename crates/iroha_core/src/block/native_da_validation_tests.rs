@@ -595,8 +595,10 @@ fn native_validation_rejects_da_cursor_regression() {
             intent.storage_ticket,
             intent.manifest_hash,
         );
-        let mut proposal =
-            fixture.proposal(vec![fixture.transaction(created_ms, None)], fixture.cadence());
+        let mut proposal = fixture.proposal(
+            vec![fixture.transaction(created_ms, None)],
+            fixture.cadence(),
+        );
         proposal.set_da_commitments(Some(DaCommitmentBundle::new(vec![record])));
         proposal.set_da_pin_intents(Some(DaPinIntentBundle::new(vec![intent])));
         proposal

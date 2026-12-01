@@ -1,143 +1,95 @@
-name: Verify corrected CLI and Core node regressions
+name: Verify the signed complete node test graph
 
 on:
   push:
     branches: [codex/ci-5688-retirement-diagnostic]
-    paths: [.github/workflows/retirement_diagnostic.yml]
+    paths:
+      - .github/workflows/retirement_diagnostic.yml
+      - .github/workflows/node_signed_archive_diagnostic.yml
 
 permissions:
   contents: read
 
-env:
-  CANDIDATE: b6300244de30b65bb830c906e9c31816c199b3b9
-  CANDIDATE_TREE: 3c280e3b26bfa00aad775e20d57403f71c20a0d8
-  CARGO_TERM_COLOR: always
-  NEXTEST_PROFILE: ci
-  TEST_NETWORK_TMP_DIR: /tmp
-
 jobs:
   ci_image:
-    uses: ./.github/workflows/ci_image_preflight.yml
-
-  node_regressions:
-    name: Verify ${{ matrix.package }} (${{ matrix.count }} exact tests)
-    needs: ci_image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - package: iroha_cli_lib
-            count: 3
-            openssh: "true"
-            tests: |-
-              soracloud::tests::canonical_template_outputs_match_current_v1_manifest
-              taira_public_reset::host::tests::openssh_parent_pinned_inputs_survive_descriptor_sweep_without_network
-              tests::fallback_config_is_limited_to_local_commands
-          - package: iroha_core
-            count: 10
-            openssh: "false"
-            tests: |-
-              block::valid::tests::native_validation_tests::native_validation_rejects_da_cursor_regression
-              block::valid::tests::native_validation_tests::native_validation_rejects_committed_da_pin_intent_identity_reuse
-              block::valid::tests::native_validation_tests::native_da_relay_rejects_stale_cursors_and_reclaims_retired_epochs
-              smartcontracts::isi::musubi::tests::borrowed_attestation_complete_helper_has_no_cold_thread_heap_storage
-              smartcontracts::isi::musubi::tests::borrowed_attestations_keep_lock_agreement_and_reject_forged_signatures
-              smartcontracts::isi::musubi::tests::borrowed_attestations_preserve_multisig_controller_membership_and_threshold
-              smartcontracts::isi::musubi::tests::borrowed_attestations_reject_omitted_records_and_changed_set_digest
-              smartcontracts::isi::musubi::tests::borrowed_attestations_return_original_records_in_order_with_fixed_local_storage
-              smartcontracts::isi::musubi::tests::current_provider_complete_helper_has_no_cold_thread_heap_storage
-              smartcontracts::isi::musubi::tests::current_providers_keep_exact_order_without_result_or_completion_heap_storage
-    env:
-      IROHA_CLI_DIR: ${{ github.workspace }}/test
-      PACKAGE: ${{ matrix.package }}
-      EXPECTED_COUNT: ${{ matrix.count }}
-      EXPECTED_TESTS: ${{ matrix.tests }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.validate.outputs.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ env.CANDIDATE }}
+          ref: 9822c1e0686db97b4da26c123b9244b288cf693f
           persist-credentials: false
-
-      - name: Verify the tested commit and source tree
-        env:
-          QUALIFIED_IMAGE: ${{ needs.ci_image.outputs.image }}
+      - name: Verify the signed candidate commit and tree
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/node-results"
-          test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          test "$(git rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          test "$(git rev-parse HEAD)" = 9822c1e0686db97b4da26c123b9244b288cf693f
+          test "$(git rev-parse 'HEAD^{tree}')" = 514fd16744a8ff4f8c76c32c6d3f8fc74de3074d
           git diff --quiet HEAD --
-          {
-            git log -1 --format='Testing %H tree %T'
-            printf 'Qualified image %s\n' "$QUALIFIED_IMAGE"
-            printf 'Package %s, expected tests: %s\n%s\n' "$PACKAGE" "$EXPECTED_COUNT" "$EXPECTED_TESTS"
-          } | tee "$RUNNER_TEMP/node-results/source.txt"
+          git log -1 --format='Verified %H tree %T'
+      - name: Require a qualified image digest before starting any CI container
+        id: validate
+        shell: bash
+        env:
+          IROHA_CI_IMAGE: ${{ vars.IROHA_CI_IMAGE }}
+        run: |
+          python3 -I -S scripts/validate_release_image_bases.py \
+            --builder "$IROHA_CI_IMAGE" --runtime "$IROHA_CI_IMAGE"
+          printf 'image=%s\n' "$IROHA_CI_IMAGE" >> "$GITHUB_OUTPUT"
 
+  classify:
+    name: Select the complete original node package graph
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      packages: ${{ steps.packages.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9822c1e0686db97b4da26c123b9244b288cf693f
+          persist-credentials: false
+      - name: Verify the signed candidate commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 9822c1e0686db97b4da26c123b9244b288cf693f
+          test "$(git rev-parse 'HEAD^{tree}')" = 514fd16744a8ff4f8c76c32c6d3f8fc74de3074d
+          git diff --quiet HEAD --
+          git log -1 --format='Verified %H tree %T'
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
         with:
           cache: "false"
           toolchain: 1.99.1
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: matrix.package == 'iroha_cli_lib'
-        with:
-          cache-on-failure: "true"
-          shared-key: rust-lane-1.99.1-node
-
-      - uses: ./.github/actions/start-core-test-container
-        with:
-          image: ${{ needs.ci_image.outputs.image }}
-          openssh-client: ${{ matrix.openssh }}
-
-      - name: Run the original tests by exact identity
+      - name: Select the verified binary-free node row
+        id: packages
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t tests <<< "$EXPECTED_TESTS"
-          test "${#tests[@]}" -eq "$EXPECTED_COUNT"
-          docker exec --env CARGO_BUILD_WARNINGS=deny \
-            --env CI --env GITHUB_ACTIONS --env GITHUB_WORKSPACE \
-            --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS \
-            iroha-core-tests cargo test --locked --no-fail-fast \
-            --features iroha_core/dev-tools -p "$PACKAGE" --lib -- \
-            --exact --color never "${tests[@]}" 2>&1 | tee "$RUNNER_TEMP/node-results/cargo-test.log"
-
-      - name: Verify every expected result and exact summary
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -I -S - "$RUNNER_TEMP/node-results/cargo-test.log" <<'PY' | tee "$RUNNER_TEMP/node-results/verified.txt"
-          import os
-          import re
+          python3 scripts/rust_ci.py classify --all --json-out "$RUNNER_TEMP/node-classification.json" > "$RUNNER_TEMP/node-classification.log"
+          python3 -I -S - "$RUNNER_TEMP/node-classification.json" <<'PY' >> "$GITHUB_OUTPUT"
+          import json
           import sys
           from pathlib import Path
-
-          expected = os.environ["EXPECTED_TESTS"].splitlines()
-          count = int(os.environ["EXPECTED_COUNT"])
-          if len(expected) != count or len(set(expected)) != count:
-              raise SystemExit(f"invalid expected test inventory: {expected}")
-          log = Path(sys.argv[1]).read_text()
-          starts = re.findall(r"^running (\d+) tests?$", log, re.MULTILINE)
-          if starts != [str(count)]:
-              raise SystemExit(f"unexpected libtest harness counts: {starts}")
-          results = re.findall(r"^test (\S+) \.\.\. (.+)$", log, re.MULTILINE)
-          if sorted(results) != sorted((name, "ok") for name in expected):
-              raise SystemExit(f"unexpected libtest identities or verdicts: {results}")
-          summaries = re.findall(r"^test result: .+$", log, re.MULTILINE)
-          summary = rf"test result: ok\. {count} passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in [\d.]+s"
-          if len(summaries) != 1 or re.fullmatch(summary, summaries[0]) is None:
-              raise SystemExit(f"unexpected libtest summary: {summaries}")
-          print(summaries[0])
-          for name in sorted(expected):
-              print(f"PASS {name}")
+          result = json.loads(Path(sys.argv[1]).read_text())
+          [original] = [r for r in result["binary_free_matrix"]["include"] if r["lane"] == "node"]
+          [network] = [r for r in result["binary_matrix"]["include"] if r["lane"] == "node"]
+          packages = result["node_packages"]
+          names = packages.split(",")
+          if not (result["has_node_rust"] and packages == original["packages"]
+                  and len(set(names)) == len(names) == original["package_count"] == 24
+                  and {"iroha_core", "iroha_cli_lib", "iroha_torii"} <= set(names)
+                  and network["packages"] == "iroha_test_network" and "iroha_test_network" not in names):
+              raise SystemExit("unexpected complete node package selection")
+          print("packages=" + packages)
           PY
+          cat "$GITHUB_OUTPUT"
 
-      - name: Retain the source and test output
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: node-regressions-${{ matrix.package }}-${{ env.CANDIDATE }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/node-results/
-          if-no-files-found: error
+  node:
+    name: Complete signed node validation
+    needs: [ci_image, classify]
+    uses: ./.github/workflows/node_signed_archive_diagnostic.yml
+    with:
+      packages: ${{ needs.classify.outputs.packages }}
+      image: ${{ needs.ci_image.outputs.image }}

@@ -1,0 +1,185 @@
+name: Signed full node Rust checks
+on:
+  workflow_call:
+    inputs:
+      packages:
+        description: Complete selected node package group after routing network binaries.
+        type: string
+        required: true
+      image:
+        description: Immutable CI image qualified by the caller.
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_PACKAGES: ${{ inputs.packages }}
+  CARGO_TERM_COLOR: always
+  TEST_NETWORK_TMP_DIR: /tmp
+  NEXTEST_PROFILE: ci
+  IROHA_CLI_DIR: ${{ github.workspace }}/test
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9822c1e0686db97b4da26c123b9244b288cf693f
+          persist-credentials: false
+      - name: Verify the signed candidate commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 9822c1e0686db97b4da26c123b9244b288cf693f
+          test "$(git rev-parse 'HEAD^{tree}')" = 514fd16744a8ff4f8c76c32c6d3f8fc74de3074d
+          git diff --quiet HEAD --
+          git log -1 --format='Verified %H tree %T'
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: rust-lane-1.99.1-node
+      - uses: ./.github/actions/start-archived-test-container
+        with:
+          image: ${{ inputs.image }}
+          openssh-client: ${{ contains(format(',{0},', inputs.packages), ',iroha_cli_lib,') }}
+      - name: Check, build and document the complete selected feature group
+        run: >-
+          docker exec --env CARGO_BUILD_WARNINGS=deny --env CI --env GITHUB_ACTIONS
+          --env GITHUB_WORKSPACE --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS
+          iroha-core-tests python3 scripts/rust_ci.py run
+          --packages "$NODE_PACKAGES" --checks clippy,build,doc
+      - name: Capture native test harnesses and run the selected documentation tests
+        run: >-
+          docker exec --env CARGO_BUILD_WARNINGS=deny --env CI --env GITHUB_ACTIONS
+          --env GITHUB_WORKSPACE --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS
+          iroha-core-tests python3 -I -S ci/node_test_archives.py --build --packages "$NODE_PACKAGES"
+      - name: Select workers from Cargo's complete native test inventory
+        id: plan
+        run: >-
+          python3 -I -S ci/node_test_archives.py --plan target/ci/node/complete.json
+          >> "$GITHUB_OUTPUT"
+      - name: Upload the native test inventory
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: node-native-coverage-complete
+          path: target/ci/node/complete.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload the core native test archive
+        if: contains(fromJSON(steps.plan.outputs.matrix).include.*.group, 'core')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: node-native-archive-core
+          path: target/ci/node/core.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Upload the torii native test archive
+        if: contains(fromJSON(steps.plan.outputs.matrix).include.*.group, 'torii')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: node-native-archive-torii
+          path: target/ci/node/torii.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Upload the other native test archive
+        if: contains(fromJSON(steps.plan.outputs.matrix).include.*.group, 'other')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: node-native-archive-other
+          path: target/ci/node/other.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  tests:
+    name: Node tests (${{ matrix.group }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9822c1e0686db97b4da26c123b9244b288cf693f
+          persist-credentials: false
+      - name: Verify the signed candidate commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 9822c1e0686db97b4da26c123b9244b288cf693f
+          test "$(git rev-parse 'HEAD^{tree}')" = 514fd16744a8ff4f8c76c32c6d3f8fc74de3074d
+          git diff --quiet HEAD --
+          git log -1 --format='Verified %H tree %T'
+      - uses: ./.github/actions/start-archived-test-container
+        with:
+          image: ${{ inputs.image }}
+          openssh-client: ${{ matrix.group == 'other' && contains(format(',{0},', inputs.packages), ',iroha_cli_lib,') }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: node-native-coverage-complete
+          path: target/ci/node
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: node-native-archive-${{ matrix.group }}
+          path: target/ci/node
+      - name: Run whole native harnesses with their Cargo settings
+        env:
+          GROUP: ${{ matrix.group }}
+        run: >-
+          docker exec --env CARGO_BUILD_WARNINGS=deny --env CI --env GITHUB_ACTIONS
+          --env GITHUB_WORKSPACE --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS
+          iroha-core-tests python3 -I -S ci/node_test_archives.py --run "$GROUP"
+          --input target/ci/node --receipt "target/ci/node/receipt-$GROUP.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: node-native-coverage-${{ matrix.group }}
+          path: target/ci/node/receipt-${{ matrix.group }}.json
+          if-no-files-found: error
+          retention-days: 1
+
+  verify:
+    if: always()
+    needs: [build, tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require the build and every selected test worker to succeed
+        env:
+          BUILD: ${{ needs.build.result }}
+          TESTS: ${{ needs.tests.result }}
+        run: |
+          test "$BUILD" = success
+          test "$TESTS" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9822c1e0686db97b4da26c123b9244b288cf693f
+          persist-credentials: false
+      - name: Verify the signed candidate commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 9822c1e0686db97b4da26c123b9244b288cf693f
+          test "$(git rev-parse 'HEAD^{tree}')" = 514fd16744a8ff4f8c76c32c6d3f8fc74de3074d
+          git diff --quiet HEAD --
+          git log -1 --format='Verified %H tree %T'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: node-native-coverage-*
+          path: target/ci/node
+          merge-multiple: true
+      - name: Verify every recorded native harness was exercised exactly once
+        run: python3 -I -S ci/node_test_archives.py --verify target/ci/node

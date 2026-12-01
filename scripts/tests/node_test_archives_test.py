@@ -1,0 +1,182 @@
+"""Controls for exact, whole-binary node test execution and coverage receipts."""
+
+import contextlib
+import copy
+import importlib.util
+import io
+import os
+import shutil
+import subprocess
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+MODULE = Path(__file__).resolve().parents[2] / "ci" / "node_test_archives.py"
+SPEC = importlib.util.spec_from_file_location("node_archives", MODULE)
+ci = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(ci)
+
+
+class NodeTestArchives(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.helper = self.root / "fixture"
+        self.helper.write_text("original helper")
+        self.runnable = {"case": "ok", "later": "ignored"}
+        self.suites = {}
+        self.results = {}
+        for binary, package, kind, group, cases in [
+            ("iroha_core", "iroha_core", "lib", "core", self.runnable),
+            ("iroha_torii::endpoint", "iroha_torii", "test", "torii", {"endpoint": "ok"}),
+            ("cli::bin/tool", "cli", "bin", "other", {}),
+        ]:
+            path = self.root / binary.replace(":", "_").replace("/", "_")
+            env = {"CARGO_PKG_NAME": package, "CARGO_BIN_EXE_fixture": str(self.helper)}
+            self.suites[binary] = {"kind": kind, "package": package, "group": group,
+                                    "cwd": str(self.root), "path": str(path), "env": env, "build_env": {}, "cases": cases}
+            self.write_program(binary, cases)
+            self.results[binary] = {"binary": binary, "sha256": ci.digest(path), "cases": cases}
+
+    def write_program(self, binary, cases, *, status=0, summary=True, extra=""):
+        suite = self.suites[binary]
+        path = Path(suite["path"])
+        output = [f"test {name} ... {state}" for name, state in cases.items()]
+        if extra:
+            output.append(extra)
+        if summary:
+            ignored = sum(state == "ignored" for state in cases.values())
+            output.append(f"test result: ok. {len(cases)-ignored} passed; 0 failed; {ignored} ignored; "
+                          "0 measured; 0 filtered out; finished in 0.01s")
+        path.write_text(
+            "#!/usr/bin/env python3\nfrom pathlib import Path\nimport os, sys\n"
+            f"assert Path.cwd() == Path({str(self.root)!r})\n"
+            "if not Path(os.environ['CARGO_BIN_EXE_fixture']).is_file(): sys.exit(94)\n"
+            "assert Path(os.environ['CARGO_BIN_EXE_fixture']).read_text() == 'original helper'\n"
+            f"assert os.environ['CARGO_PKG_NAME'] == {suite['package']!r}\n"
+            f"print({chr(10).join(output)!r}); sys.exit({status})\n"
+        )
+        path.chmod(0o755)
+        suite["sha256"] = ci.digest(path)
+
+    def make_receipts(self):
+        manifest = {"suites": self.suites, "order": list(self.suites), "packages": ["iroha_core", "iroha_torii", "cli"],
+                    "archives": dict.fromkeys(ci.GROUPS, "a" * 64)}
+        complete = self.root / "complete.json"
+        ci.save(complete, manifest)
+        for binary, suite in self.suites.items():
+            g = suite["group"]
+            ci.save(self.root / f"receipt-{g}.json",
+                    {"group": g, "complete": ci.digest(complete), "results": [self.results[binary]]})
+
+    def test_native_results_preserve_working_directory_helper_and_ignored_cases(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            for binary, suite in self.suites.items():
+                self.assertEqual(ci.run_harness(binary, suite), self.results[binary])
+        self.helper.unlink()
+        with self.assertRaises(ValueError), contextlib.redirect_stdout(io.StringIO()):
+            ci.run_harness("iroha_core", self.suites["iroha_core"])
+
+    def test_failed_missing_duplicate_extra_ignored_and_zero_results(self):
+        for kwargs, cases in [
+            ({"status": 1}, self.runnable),
+            ({}, {"case": "ok"}),
+            ({}, {**self.runnable, "unplanned": "ok"}),
+            ({}, {**self.runnable, "later": "ok"}),
+            ({"extra": "test case ... ok"}, self.runnable),
+            ({"summary": False}, {}),
+        ]:
+            binary = "iroha_core" if cases else "cli::bin/tool"
+            with self.subTest(kwargs=kwargs, cases=cases):
+                self.write_program(binary, cases, **kwargs)
+                with self.assertRaises(ValueError), contextlib.redirect_stdout(io.StringIO()):
+                    ci.run_harness(binary, self.suites[binary])
+
+    def test_cargo_invocations_must_match_each_native_harness(self):
+        launches = [{key: suite[key] for key in ("path", "cwd", "env")} for suite in self.suites.values()]
+        self.assertEqual(ci.bind_invocations(self.suites, launches), list(self.suites))
+        for invalid in (launches[:-1], launches + launches[:1], [{**launches[0], "path": "/wrong"}] + launches[1:],
+                        [{**launches[0], "cwd": "/wrong"}] + launches[1:]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                ci.bind_invocations(copy.deepcopy(self.suites), invalid)
+
+    def test_coverage_rejects_missing_duplicate_extra_stale_and_unsuccessful_receipts(self):
+        self.make_receipts()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ci.verify(self.root)
+        path = self.root / "receipt-other.json"
+        good = ci.load(path)
+        for bad in (None, {**good, "results": []}, {**good, "results": good["results"] * 2},
+                    {**good, "results": [self.results["iroha_core"]]}, {**good, "complete": "stale"},
+                    {**good, "results": [{**good["results"][0], "cases": {"ghost": "FAILED"}}]}):
+            if bad is None:
+                path.unlink()
+            else:
+                ci.save(path, bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ci.verify(self.root)
+        ci.save(path, good)
+        ci.save(self.root / "receipt-extra.json", good)
+        with self.assertRaises(ValueError):
+            ci.verify(self.root)
+
+    def test_capture_preserves_package_build_environment_and_only_exported_runtime_values(self):
+        path = self.suites["iroha_core"]["path"]
+        record = self.root / "capture.jsonl"
+        ci.save(record.with_suffix(".env.json"), {path: {"DERIVED_VALUE": "from-build-script"}})
+        env = {"CARGO_PKG_NAME": "iroha_core", "DERIVED_VALUE": "from-build-script", "UNRELATED": "not exported"}
+        with patch.dict(os.environ, env, clear=True):
+            ci.capture(record, [path])
+        self.assertEqual(ci.load(record)["env"], {"CARGO_PKG_NAME": "iroha_core", "DERIVED_VALUE": "from-build-script"})
+        with patch.dict(os.environ, {**env, "DERIVED_VALUE": "stale"}, clear=True), self.assertRaises(ValueError):
+            ci.capture(record, [path])
+
+    @unittest.skipUnless(shutil.which("rustc"), "the native libtest control needs rustc")
+    def test_real_libtest_launches_its_original_cargo_helper(self):
+        # Compile the helper path into the harness, as Kagami and Torii do on Linux.
+        helper = self.root / "cargo_helper"
+        helper.write_text("#!/bin/sh\nprintf 'real helper'\n")
+        helper.chmod(0o755)
+        source = self.root / "case.rs"
+        source.write_text(
+            '#[test] fn case() {\n'
+            '  assert_eq!(std::env::current_dir().unwrap(), std::path::Path::new(env!("CARGO_MANIFEST_DIR")));\n'
+            '  let helper = env!("CARGO_BIN_EXE_fixture");\n'
+            '  assert_eq!(std::env::var("CARGO_BIN_EXE_fixture").unwrap(), helper);\n'
+            '  assert_eq!(std::process::Command::new(helper).output().unwrap().stdout, b"real helper");\n'
+            '}\n#[test] #[ignore] fn later() { panic!("not runnable"); }\n'
+            '#[test] #[should_panic(expected = "intentional")] fn expected_panic() { panic!("intentional"); }\n'
+        )
+        suite = self.suites["iroha_core"]
+        suite["cases"] = {**self.runnable, "expected_panic": "ok"}
+        suite["env"].update(CARGO_MANIFEST_DIR=str(self.root), CARGO_BIN_EXE_fixture=str(helper))
+        subprocess.run(["rustc", "--test", source, "-o", suite["path"]], env={**os.environ, **suite["env"]}, check=True)
+        suite["sha256"] = ci.digest(Path(suite["path"]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ci.run_harness("iroha_core", suite)["cases"], suite["cases"])
+        helper.unlink()
+        with self.assertRaises(ValueError), contextlib.redirect_stdout(io.StringIO()):
+            ci.run_harness("iroha_core", suite)
+
+    def test_inventory_and_executable_identity_fail_closed(self):
+        ci_suite = {"status": "listed", "kind": "lib", "package-name": "iroha_core", "binary-id": "iroha_core",
+                    "package-id": "pid", "binary-path": "/binary", "cwd": "/source", "testcases": {"case": {
+                        "ignored": False, "kind": "test", "filter-match": {"status": "matches"}}}}
+        data = {"test-count": 1, "rust-suites": {"iroha_core": ci_suite}, "rust-build-meta": {"build-script-info": {}}}
+        self.assertEqual(ci.inventory(data, ["iroha_core"])["iroha_core"]["cases"], {"case": "ok"})
+        ci_suite["testcases"]["case"]["filter-match"] = {"status": "mismatch", "reason": "partition"}
+        with self.assertRaises(ValueError):
+            ci.inventory(data, ["iroha_core"])
+        ci_suite["testcases"] = {}
+        with self.assertRaises(ValueError):
+            ci.inventory(data, ["iroha_core"])
+        suite = self.suites["iroha_core"]
+        Path(suite["path"]).write_text("#!/bin/sh\nexit 0\n")
+        with self.assertRaises(ValueError):
+            ci.run_harness("iroha_core", suite)
+
+
+if __name__ == "__main__":
+    unittest.main()
