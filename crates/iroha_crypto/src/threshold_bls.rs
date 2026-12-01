@@ -70,6 +70,8 @@ pub mod aggregate_checkpoint;
 /// Opaque authenticated local DKG secret checkpoints; no public plaintext codec.
 pub mod checkpoint;
 
+mod proof_msm;
+
 /// Version of the fixed threshold-BLS transcript profile.
 pub const THRESHOLD_BLS_PROTOCOL_VERSION_V1: u16 = 1;
 const SESSION_CANONICAL_BYTES_V1: usize = SESSION_DOMAIN_V1.len() + 2 + 1 + 32 * 3 + 2 * 2;
@@ -1559,7 +1561,7 @@ impl<P: ThresholdBlsPurpose> AdaptiveThresholdBlsPublicTranscript<P> {
         payload: &[u8],
         partial: &DasRenPartialSignature<P>,
     ) -> Result<(), ThresholdBlsError> {
-        self.partial_verifier(payload)(partial)
+        self.partial_verifier(payload)(partial).map(|_| ())
     }
 
     /// Bind a verifier to one immutable transcript and payload. Initialize shared
@@ -1568,7 +1570,7 @@ impl<P: ThresholdBlsPurpose> AdaptiveThresholdBlsPublicTranscript<P> {
     fn partial_verifier<'a>(
         &'a self,
         payload: &'a [u8],
-    ) -> impl Fn(&DasRenPartialSignature<P>) -> Result<(), ThresholdBlsError> + 'a {
+    ) -> impl Fn(&DasRenPartialSignature<P>) -> Result<G1Affine, ThresholdBlsError> + 'a {
         let message_points = LazyCell::new(move || -> Result<_, ThresholdBlsError> {
             let message = self.session().borrowed_signing_message(payload)?;
             Ok((message.h0(), message.h1()))
@@ -1600,22 +1602,19 @@ impl<P: ThresholdBlsPurpose> AdaptiveThresholdBlsPublicTranscript<P> {
             let challenge =
                 partial_proof_challenge(self, &message_h0, &message_h1, share, partial)?;
             let (h, v) = (*generators)?;
-            let lhs_g2 = (G2Projective::generator() * z_s
-                + G2Projective::from(h) * z_r
-                + G2Projective::from(v) * z_u)
-                .to_affine();
-            let rhs_g2 = (G2Projective::from(proof_x)
-                + G2Projective::from(share.point()?) * challenge)
-                .to_affine();
-            let lhs_g1 = (G1Projective::from(message_h0) * z_s
-                + G1Projective::from(message_h1) * z_r)
-                .to_affine();
-            let rhs_g1 =
-                (G1Projective::from(proof_y) + G1Projective::from(sigma) * challenge).to_affine();
-            if lhs_g2 != rhs_g2 || lhs_g1 != rhs_g1 {
+            // Move each public challenge term to the left so that all scalar
+            // multiples in the same group share their doublings.
+            let neg_challenge = -challenge;
+            let expected_x = proof_msm::g2(
+                [G2Affine::generator(), h, v, share.point()?],
+                [z_s, z_r, z_u, neg_challenge],
+            );
+            let expected_y =
+                proof_msm::g1([message_h0, message_h1, sigma], [z_s, z_r, neg_challenge]);
+            if expected_x != proof_x || expected_y != proof_y {
                 return Err(ThresholdBlsError::InvalidPartialSignatureProof);
             }
-            Ok(())
+            Ok(sigma)
         }
     }
 
@@ -1624,7 +1623,7 @@ impl<P: ThresholdBlsPurpose> AdaptiveThresholdBlsPublicTranscript<P> {
     /// The returned standard BLS signature carries no reconstruction bitmap;
     /// all valid threshold subsets interpolate to the same group signature.
     /// Each share verifies against the same message points and generators. Interpolation
-    /// computes all Lagrange weights with one scalar-field inversion and bounded stack scratch.
+    /// uses at most one scalar-field inversion and bounded stack scratch.
     ///
     /// # Errors
     ///
@@ -1642,17 +1641,25 @@ impl<P: ThresholdBlsPurpose> AdaptiveThresholdBlsPublicTranscript<P> {
         }
         let verify_partial = self.partial_verifier(payload);
         let mut previous = 0_u16;
-        for partial in partials {
+        let mut verify_next = |partial: &DasRenPartialSignature<P>| {
             if partial.index <= previous
                 || partial.index > self.session().committee_size()
                 || partial.session_id != *self.session().session_id()
             {
                 return Err(ThresholdBlsError::NonCanonicalPartialSignatureSet);
             }
-            verify_partial(partial)?;
+            let point = verify_partial(partial)?;
             previous = partial.index;
-        }
-        let combined = interpolate_partial_signatures(partials)?;
+            Ok((partial.index, point))
+        };
+        let combined = if let [first, second] = partials {
+            interpolate_two_points(verify_next(first)?, verify_next(second)?)?
+        } else {
+            for partial in partials {
+                verify_next(partial)?;
+            }
+            interpolate_partial_signatures(partials)?
+        };
         if bool::from(combined.is_identity()) {
             return Err(ThresholdBlsError::InvalidSignature);
         }
@@ -2078,6 +2085,33 @@ fn partial_proof_challenge<P: ThresholdBlsPurpose>(
     hasher.update(partial.index.to_be_bytes());
     hasher.update(share.participant_hash);
     scalar_from_transcript(&hasher)
+}
+
+/// Reconstruct a linear sharing from the two canonically ordered, proof-verified points.
+fn interpolate_two_points(
+    (first_index, first): (u16, G1Affine),
+    (second_index, second): (u16, G1Affine),
+) -> Result<G1Projective, ThresholdBlsError> {
+    // Linear interpolation gives P(0) = A + (a / (b - a)) · (A - B).
+    // In a four-seat committee the six possible ratios are 1, 1/2,
+    // 1/3, 2, 1 and 3. Integer ratios need only group additions.
+    let a = G1Projective::from(first);
+    let difference = a - second;
+    let gap = second_index - first_index;
+    let offset = match (first_index, gap) {
+        (index, gap) if index == gap => difference,
+        (2, 1) => difference.double(),
+        (3, 1) => difference.double() + difference,
+        (1, 2) => difference * <Scalar as group::ff::PrimeField>::TWO_INV,
+        (index, gap) => {
+            let inverse = Scalar::from(u64::from(gap))
+                .invert()
+                .into_option()
+                .ok_or(ThresholdBlsError::NonCanonicalPartialSignatureSet)?;
+            difference * (Scalar::from(u64::from(index)) * inverse)
+        }
+    };
+    Ok(a + offset)
 }
 
 /// Interpolate the same complete partial slice whose order, session and proofs

@@ -8,6 +8,7 @@
 //! `cargo bench -p iroha_crypto --bench parliament_crypto --no-default-features --features bls`.
 //! Append `-- parliament/threshold_bls` or `-- parliament/timed_ovn` to select
 //! one family and avoid constructing the unrelated fixture.
+//! Use `-- threshold_bls_two_of_four` to time each signer pair individually.
 //! Set `IROHA_PARLIAMENT_CRYPTO_ALLOCATION_EVIDENCE_V1` to a fresh output path
 //! to skip Criterion sampling and record the fixed workload matrix's scoped
 //! logical heap requests for the allocation-budget gate. The counter covers
@@ -411,6 +412,27 @@ fn bench_threshold_combine(c: &mut Criterion, fixtures: &[ThresholdFixture]) {
         );
     }
     combine.finish();
+}
+
+/// Time the complete combine operation for each spacing of two seats.
+fn bench_two_of_four(c: &mut Criterion) {
+    let fixture = threshold_fixture(4);
+    let mut group = c.benchmark_group("threshold_bls_two_of_four");
+    for (i, &first) in fixture.partials.iter().enumerate() {
+        for &second in &fixture.partials[i + 1..] {
+            let pair = [first, second];
+            let seats = format!("{}-{}", first.index(), second.index());
+            group.bench_function(seats, |b| {
+                b.iter(|| {
+                    fixture
+                        .transcript
+                        .combine_partial_signatures(black_box(&fixture.payload), black_box(&pair))
+                        .expect("valid two-share subset")
+                })
+            });
+        }
+    }
+    group.finish();
 }
 
 fn bench_threshold_invalid(c: &mut Criterion, fixtures: &[ThresholdFixture]) {
@@ -966,6 +988,16 @@ fn main() {
         .iter()
         .any(|argument| argument.contains("timed_ovn"));
     let mut criterion = Criterion::default().configure_from_args();
+    // The fixed Parliament evidence matrix and this per-pair diagnostic have
+    // separate workloads. Select the latter explicitly to build just its fixture.
+    if arguments
+        .iter()
+        .any(|argument| argument.contains("threshold_bls_two_of_four"))
+    {
+        bench_two_of_four(&mut criterion);
+        criterion.final_summary();
+        return;
+    }
     if threshold_selected || !timed_ovn_selected {
         bench_threshold_bls(&mut criterion);
     }

@@ -50,6 +50,22 @@ fn checked_interpolation_has_no_allocation_and_preserves_every_accepted_subset()
         }
         let point = without_allocations(|| interpolate_partial_signatures(&subset))
             .expect("borrowed original checked shares interpolate");
+        if let [first, second] = subset.as_slice() {
+            let indices = [first.index, second.index];
+            let direct = subset.iter().fold(G1Projective::identity(), |sum, share| {
+                sum + G1Projective::from(decode_g1(&share.sigma).unwrap())
+                    * direct_lagrange_weight(share.index, &indices)
+            });
+            let verify = fixture.transcript.partial_verifier(PAYLOAD);
+            let pair = without_allocations(|| {
+                interpolate_two_points(
+                    (first.index, verify(first)?),
+                    (second.index, verify(second)?),
+                )
+            })
+            .expect("interpolate both proof-verified points");
+            assert_eq!(pair, direct, "two-seat interpolation at {indices:?}");
+        }
         assert_eq!(point.to_affine().to_compressed(), *expected.as_bytes());
         let actual = fixture
             .transcript
