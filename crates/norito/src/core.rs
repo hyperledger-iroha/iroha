@@ -375,7 +375,7 @@ impl WireLayout {
     /// Layout code of this layout in decode and encode contexts.
     ///
     /// For minor-0 layouts the code equals the header flag byte. The dense
-    /// code is accepted by [`DecodeFlagsGuard`], [`PayloadCtxGuard`] and the
+    /// code is accepted by [`DecodeFlagsGuard`], `PayloadCtxGuard` and the
     /// explicit-flag readers, and it is never written to a header.
     #[must_use]
     pub const fn code(self) -> u8 {
@@ -491,7 +491,7 @@ where
     structural_schema_hash_from_bytes(out.as_bytes())
 }
 #[cfg(feature = "schema-structural")]
-/// Compute a structural schema hash from a pre-built Norito JSON [`Value`].
+/// Compute a structural schema hash from a pre-built Norito JSON [`json::Value`].
 ///
 /// The `Value` is serialized using Norito's canonical writer to guarantee the
 /// same byte representation as other language bindings (Python, Java).
