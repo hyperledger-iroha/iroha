@@ -946,49 +946,9 @@ where
             has_more: iter.nth(offset_usize).is_some(),
         };
     }
-    let retained_capacity = offset_usize.checked_add(take);
-    let mut matched = 0_usize;
-    let mut seq: usize = 0;
-    let mut heap: BinaryHeap<PageEntry<K, T>> = BinaryHeap::new();
-    let mut collected: Vec<PageEntry<K, T>> = Vec::new();
-    for (key, item) in iter {
-        matched = matched.saturating_add(1);
-        let entry = PageEntry { key, seq, item };
-        seq = seq.saturating_add(1);
-        if retained_capacity == Some(0) {
-            continue;
-        }
-        if let Some(capacity) = retained_capacity {
-            heap.push(entry);
-            if heap.len() > capacity {
-                heap.pop();
-            }
-        } else {
-            collected.push(entry);
-        }
-    }
-    let mut entries = if retained_capacity.is_some() {
-        heap.into_vec()
-    } else {
-        collected
-    };
-    entries.sort_by(|a, b| match a.key.cmp(&b.key) {
-        Ordering::Equal => a.seq.cmp(&b.seq),
-        ord => ord,
-    });
-    let skip = offset_usize.min(entries.len());
-    let items: Vec<T> = entries
-        .into_iter()
-        .skip(skip)
-        .take(take)
-        .map(|entry| entry.item)
-        .collect();
-    let returned_until = offset.saturating_add(u64::try_from(items.len()).unwrap_or(u64::MAX));
-    PageResult {
-        items,
-        total: (count_mode == AppCountMode::Exact).then_some(matched),
-        has_more: u64::try_from(matched).unwrap_or(u64::MAX) > returned_until,
-    }
+    let (items, matched) =
+        collect_bounded_ranked_page(iter, offset_usize, take, offset_usize.saturating_add(take));
+    page_result_from_counted_items(items, matched, offset, count_mode)
 }
 fn collect_exact_page_streaming<K, T, I>(
     iter: I,
@@ -5136,30 +5096,7 @@ pub async fn handle_list_vk(
     state: Arc<CoreState>,
     crate::NoritoQuery(q): crate::NoritoQuery<VkListQuery>,
 ) -> Result<impl IntoResponse> {
-use iroha_data_model::confidential::ConfidentialStatus;
-fn matches_vk_filters(
-        id: &VerifyingKeyId,
-        rec: &iroha_data_model::proof::VerifyingKeyRecord,
-        backend_filter: Option<&String>,
-        status_filter: Option<ConfidentialStatus>,
-        name_contains: Option<&String>,
-    ) -> bool {
-        if let Some(b) = backend_filter
-            && &id.backend != b {
-                return false;
-            }
-        if let Some(status) = status_filter
-            && rec.status != status
-        {
-            return false;
-        }
-        if let Some(sub) = name_contains
-            && !id.name.contains(sub) {
-                return false;
-            }
-        true
-    }
-
+    use iroha_data_model::proof::VerifyingKeyRecord;
     const ENDPOINT: &str = "/v1/zk/vk";
     let pagination = enforce_app_pagination(
         q.limit.map(u64::from),
@@ -5173,51 +5110,49 @@ fn matches_vk_filters(
         .map_err(|message| conversion_error(message.to_owned()))?;
     let world = state.world_view();
 
-    let offset = pagination.offset;
-    let limit = pagination.limit;
-    let backend_filter = q.backend.clone();
-    let name_contains = q.name_contains.clone();
-
-    let (page_items, _total) = if order_desc {
-        let iter = world
-            .verifying_keys()
-            .iter()
-            .filter(|(id, rec)| {
-                matches_vk_filters(
-                    id,
-                    rec,
-                    backend_filter.as_ref(),
-                    status_filter,
-                    name_contains.as_ref(),
-                )
-            })
-            .map(|(id, rec)| {
-                (
-                    Reverse((id.name.clone(), id.backend.clone())),
-                    (id.clone(), rec.clone()),
-                )
-            });
-        collect_exact_page_streaming(iter, offset, limit, Some(pagination.cap))
+    let keys = world.verifying_keys();
+    let matches = |(id, rec): &(&VerifyingKeyId, &VerifyingKeyRecord)| {
+        status_filter.is_none_or(|status| rec.status == status)
+            && q.name_contains
+                .as_deref()
+                .is_none_or(|sub| id.name.contains(sub))
+    };
+    let (offset, limit) = (pagination.offset, pagination.limit);
+    let page_items = if let Some(backend) = q.backend.as_deref() {
+        // VerifyingKeyId orders by (backend, name). Appending NUL gives the
+        // immediate successor of this exact backend in UTF-8 lexical order.
+        let same_backend = |(id, _): &(&VerifyingKeyId, &VerifyingKeyRecord)| id.backend == backend;
+        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+        let take = usize::try_from(limit.unwrap_or(pagination.cap)).unwrap_or(usize::MAX);
+        if order_desc {
+            let end = VerifyingKeyId::new(format!("{backend}\0"), "");
+            keys.range(..end)
+                .rev()
+                .take_while(same_backend)
+                .filter(matches)
+                .skip(skip)
+                .take(take)
+                .collect()
+        } else {
+            let start = VerifyingKeyId::new(backend, "");
+            keys.range(start..)
+                .take_while(same_backend)
+                .filter(matches)
+                .skip(skip)
+                .take(take)
+                .collect()
+        }
     } else {
-        let iter = world
-            .verifying_keys()
-            .iter()
-            .filter(|(id, rec)| {
-                matches_vk_filters(
-                    id,
-                    rec,
-                    backend_filter.as_ref(),
-                    status_filter,
-                    name_contains.as_ref(),
-                )
-            })
-            .map(|(id, rec)| {
-                (
-                    (id.name.clone(), id.backend.clone()),
-                    (id.clone(), rec.clone()),
-                )
-            });
-        collect_exact_page_streaming(iter, offset, limit, Some(pagination.cap))
+        // Rank references into this view. Only returned rows need to own
+        // response data, including when the stored key has a large payload.
+        let rows = keys.iter().filter(matches);
+        if order_desc {
+            let ranked = rows.map(|(id, rec)| (Reverse((&id.name, &id.backend)), (id, rec)));
+            collect_exact_page_streaming(ranked, offset, limit, Some(pagination.cap)).0
+        } else {
+            let ranked = rows.map(|(id, rec)| ((&id.name, &id.backend), (id, rec)));
+            collect_exact_page_streaming(ranked, offset, limit, Some(pagination.cap)).0
+        }
     };
     // Build JSON
     let body = if q.ids_only.unwrap_or(false) {

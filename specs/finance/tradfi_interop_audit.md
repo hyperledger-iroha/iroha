@@ -262,6 +262,10 @@ does not claim direct live SWIFT, Fedwire, SEPA, or CSD network connectivity.
   global read-only access. Outbound ISO documents are signed. Prunable record
   details are separated from durable replay tombstones, so message ID, payload
   hash, business message ID, and UETR remain reserved for the full dedupe TTL.
+  Torii writes message records, replay tombstones, and lifecycle journals as
+  compact Norito JSON. The digest covers the canonical body with its digest
+  field omitted. Storage quotas count the actual bytes of each retained file,
+  including whitespace in an existing record encountered during recovery.
 - The exact append-only `status_history` is bounded in V1 to 256 entries and
   256 KiB of canonical compact JSON. Live lifecycle updates build a bounded
   candidate and reject the whole transition before changing memory, indexes, or
