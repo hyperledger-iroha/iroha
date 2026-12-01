@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare and replay the exact Cargo launches for the three candidate performance benches."""
 
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -99,7 +100,11 @@ def artifact(records, root, target, package, name, features, fresh):
     # Cargo starts rustc at the workspace root and can use relative or absolute prerequisites.
     check(len(rules) == 1 and any(p in rules[0][len(str(path)) + 2:].split()
           for p in (str(src), str(src.relative_to(root)))), "bench dep-info lacks its source")
+    helpers = unique((row["target"]["name"], row["executable"]) for row in records
+                     if row["reason"] == "compiler-artifact" and row["package_id"] == r["package_id"]
+                     and row["target"]["kind"] == ["bin"])
     return {"executable": str(path), "executable_sha256": sha(path), "dep_info_sha256": sha(d),
+            "helper_executables": helpers,
             "source_sha256": sha(src), "package_id": r["package_id"], "features": r["features"],
             "profile": r["profile"], "build_env": dict(generated[0] if generated else [])}
 
@@ -129,14 +134,32 @@ def cargo_records(command):
 
 def needed_files(record, target):
     # External system/toolchain libraries stay on the host and are re-resolved and rehashed.
-    files = {row["path"]: row["sha256"] for row in record["libraries"].values()
+    objects = [record["libraries"], *record["helper_libraries"].values()]
+    files = {row["path"]: row["sha256"] for libraries in objects for row in libraries.values()
              if Path(row["path"]).is_relative_to(target)}
-    for name, value in record["launch"]["env"].items():
-        if name.startswith("CARGO_BIN_EXE_"):
-            check(value in record["helpers"] and Path(value).is_relative_to(target),
-                  "unexpected Cargo benchmark helper")
-            files[value] = record["helpers"][value]
+    files.update(record["helpers"])
     return files
+
+
+def active_helpers(target, artifact, environment):
+    # Cargo exposes CARGO_BIN_EXE paths even for targets whose required features are off.
+    # Authenticate the complete variable inventory and distinguish an unbuilt target from
+    # a missing compiler artifact using Cargo's source declarations and resolved features.
+    metadata = json.loads(output("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"))
+    packages = [p for p in metadata["packages"] if p["id"] == artifact["package_id"]]
+    check(len(packages) == 1, "missing candidate package in Cargo metadata")
+    declared = {t["name"]: set(t.get("required-features", [])).issubset(artifact["features"])
+                for t in packages[0]["targets"] if t["kind"] == ["bin"]}
+    paths = {name: str(target / "release" / name) for name in declared}
+    advertised = {k.removeprefix("CARGO_BIN_EXE_"): v for k, v in environment.items()
+                  if k.startswith("CARGO_BIN_EXE_")}
+    check(advertised == paths, "wrong advertised Cargo helper inventory")
+    built = {name: path for name, path in paths.items() if declared[name]}
+    check(artifact["helper_executables"] == built, "wrong Cargo helper compilation inventory")
+    for name, path in paths.items():
+        if not declared[name]:
+            check(not os.path.lexists(path), f"inactive Cargo helper exists: {path}")
+    return set(built.values())
 
 
 def verify_launch(root, target, lane, record):
@@ -155,8 +178,9 @@ def verify_launch(root, target, lane, record):
     generated = record["artifact"]["build_env"]
     check(all(k in CARGO_ENV or k in generated or k.startswith(("CARGO_PKG_", "CARGO_BIN_EXE_")) for k in env)
           and all(env.get(k) == v for k, v in generated.items()), "invalid Cargo environment")
-    check(set(record["helpers"]) == {v for k, v in env.items() if k.startswith("CARGO_BIN_EXE_")},
-          "wrong helper inventory")
+    check(set(record["helpers"]) == set(record["helper_libraries"])
+          == active_helpers(target, record["artifact"], env),
+          "wrong transferred helper inventory")
     return executable
 
 
@@ -180,10 +204,12 @@ def prepare(lane, directory, expected):
         check(fresh == built, "captured launch uses a different compiled artifact")
         launch = load(capture_path)
     exe = Path(built["executable"])
-    libraries = linked_files(exe, {**os.environ, **launch["env"]})
-    helpers = {v: sha(Path(v)) for k, v in launch["env"].items() if k.startswith("CARGO_BIN_EXE_")}
+    environment = {**os.environ, **launch["env"]}
+    libraries = linked_files(exe, environment)
+    helpers = {path: sha(Path(path)) for path in active_helpers(target, built, launch["env"])}
+    helper_libraries = {path: linked_files(Path(path), environment) for path in helpers}
     record = {"source": source, "build_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]), "lane": lane, "artifact": built, "launch": launch,
-              "libraries": libraries, "helpers": helpers}
+              "libraries": libraries, "helpers": helpers, "helper_libraries": helper_libraries}
     verify_launch(root, target, lane, record)
     shutil.copyfile(exe, directory / "executable")
     shutil.copyfile(exe.with_suffix(".d"), directory / "dep-info")
@@ -222,14 +248,27 @@ def measure(lane, directory, expected, manifest_hash):
           {"manifest.json", "executable", "dep-info", *("dep-" + d for d in files.values())},
           "unexpected or missing candidate artifact files")
     for path, digest in files.items():
-        install(Path(path), directory / ("dep-" + digest), digest, target)
+        if path not in r["helpers"]:
+            install(Path(path), directory / ("dep-" + digest), digest, target)
     artifact = r["artifact"]
     install(exe, directory / "executable", artifact["executable_sha256"], target)
     install(exe.with_suffix(".d"), directory / "dep-info", artifact["dep_info_sha256"], target)
     environment = {**os.environ, **r["launch"]["env"]}
-    check(linked_files(exe, environment) == r["libraries"], "native benchmark libraries changed")
-    subprocess.run(r["launch"]["argv"], cwd=r["launch"]["cwd"], env=environment, check=True)
-    check(sha(exe) == artifact["executable_sha256"], "measured executable changed")
+    # Package binaries have unhashed Cargo paths. Scope their installation to one replay
+    # so the next graph can use a different build of the same helper.
+    with ExitStack() as cleanup:
+        for path, digest in r["helpers"].items():
+            helper = Path(path)
+            check(not os.path.lexists(helper), f"candidate helper path already occupied: {path}")
+            install(helper, directory / ("dep-" + digest), digest, target)
+            cleanup.callback(helper.unlink)
+            check(linked_files(helper, environment) == r["helper_libraries"][path],
+                  f"native helper libraries changed: {path}")
+        check(linked_files(exe, environment) == r["libraries"], "native benchmark libraries changed")
+        subprocess.run(r["launch"]["argv"], cwd=r["launch"]["cwd"], env=environment, check=True)
+        check(sha(exe) == artifact["executable_sha256"], "measured executable changed")
+        for path, digest in r["helpers"].items():
+            check(sha(Path(path)) == digest, f"measured helper changed: {path}")
 
 
 if __name__ == "__main__":
