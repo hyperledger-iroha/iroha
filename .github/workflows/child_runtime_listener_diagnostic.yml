@@ -1,0 +1,188 @@
+name: Verify authenticated child runtime activation and restart
+on:
+  push:
+    branches: [codex/ci-5688-retirement-diagnostic]
+    paths: [.github/workflows/child_runtime_listener_diagnostic.yml]
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  IROHA_CLI_DIR: "/__w/${{ github.event.repository.name }}/${{ github.event.repository.name }}/test"
+  TEST_NETWORK_TMP_DIR: /tmp
+  NEXTEST_PROFILE: ci
+
+jobs:
+  ci_image:
+    uses: hyperledger-iroha/iroha/.github/workflows/ci_image_preflight.yml@60c694df9779f8bea41074717c33cdb28214ac85
+    permissions:
+      contents: read
+
+  rust_network:
+    name: Four-validator child runtime activation and restart
+    needs: ci_image
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: integration
+            packages: integration_tests
+            package_count: 1
+    env:
+      IROHA_TEST_REQUIRE_NETWORK: "1"
+      # These packages own real networks; parallel harness tests exhaust the
+      # bounded network-permit queue before queued scenarios can start.
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 38722512a67cb158737e4d0aa2c61f6cd7d46cd2
+          persist-credentials: false
+      - name: Verify the candidate commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = 38722512a67cb158737e4d0aa2c61f6cd7d46cd2
+          test "$(git rev-parse 'HEAD^{tree}')" = 96eba882c7abb5d1bf663fb5a01733991e7b986d
+          git diff --quiet HEAD
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: rust-network-1.99.1-${{ matrix.lane }}
+      - name: Check and unpack the original PR binary artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/network-bins.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --url https://api.github.com/repos/hyperledger-iroha/iroha/actions/artifacts/15511377013/zip \
+            --output "$archive"
+          echo "d3e1828b5372405f7f79adb676dcf37a90e97fbbd3503bd6b6842e8f247c39f5  $archive" | sha256sum --check
+          python3 -I -S -m zipfile -e "$archive" bins
+          rm "$archive"
+          echo 'Using original run 46646541782 binary artifact 15511377013 (PR head 60c694df9779f8bea41074717c33cdb28214ac85).'
+      - name: Prepare the network binaries and private test directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          binaries="$GITHUB_WORKSPACE/bins"
+          chmod +x "$binaries"/*
+          revision=$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+          test "$revision" = 38722512a67cb158737e4d0aa2c61f6cd7d46cd2
+          service_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+          test -n "$service_home"
+          network_root=$(mktemp -d "$service_home/iroha-net.XXXXXXXX")
+          mkdir -m 700 "$network_root/beacon"
+          {
+            printf 'VERGEN_GIT_SHA=%s\n' "$revision"
+            printf 'TEST_NETWORK_TMP_DIR=%s\n' "$network_root"
+            printf 'TAIRA_TESTNET_BEACON_FIXTURE_DIR=%s/beacon\n' "$network_root"
+            printf 'TMPDIR=%s\n' "$network_root"
+            printf 'TEST_NETWORK_BIN_IROHAD=%s/iroha3d\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_TAIRA=%s/iroha3d_taira\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER=%s/iroha_test_runtime_provider_broker\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHA=%s/iroha\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES=%s/iroha3d_private_settlement_routes\n' "$binaries"
+            printf 'KAGAMI_BIN=%s/kagami\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_SORAFS_CLI=%s/sorafs_cli\n' "$binaries"
+          } >> "$GITHUB_ENV"
+      - name: Exercise the four-validator child runtime and inspect its retained process logs
+        id: child
+        shell: bash
+        env:
+          IROHA_TEST_NETWORK_KEEP_DIRS: "1"
+          CHILD_CASE: child_runtime_admin::four_validators_authorize_support_activate_and_restart_child_runtime
+        run: |
+          set -euo pipefail
+          umask 077
+          log="$TEST_NETWORK_TMP_DIR/child-libtest.log"
+          rc=0
+          cargo test --locked --no-fail-fast -p integration_tests --test core_api "$CHILD_CASE" -- --exact --nocapture --test-threads=1 > "$log" 2>&1 || rc=$?
+          python3 -I -S - "$log" "$rc" <<'PY'
+          import os, re, sys, tomllib
+          from pathlib import Path
+          log, rc = Path(sys.argv[1]), int(sys.argv[2])
+          root, case = log.parent, os.environ["CHILD_CASE"]
+          credentials, tokens, owners = set(), set(), set()
+          def collect(table):
+              for key, value in table.items():
+                  if isinstance(value, dict):
+                      collect(value)
+                  elif key in ("api_token", "api_tokens") or "private_key" in key:
+                      for item in value if isinstance(value, list) else [value]:
+                          if isinstance(item, str) and item:
+                              credentials.add(item.encode())
+          for config in root.glob("irohad_test_network_*/*/*.toml"):
+              with config.open("rb") as stream:
+                  table = tomllib.load(stream)
+              collect(table)
+              values = table.get("torii", {}).get("api_tokens", [])
+              if values:
+                  owners.add(config.parent)
+                  tokens.update(value.encode() for value in values)
+          logs = sorted(path for stream in ("stdout", "stderr")
+                        for path in root.glob(f"irohad_test_network_*/*/run-*-{stream}.log"))
+          overlap = max([1, *map(len, credentials)]) - 1
+          for path in [log, *logs]:
+              with path.open("rb") as stream:
+                  tail = b""
+                  while chunk := stream.read(1 << 20):
+                      block = tail + chunk
+                      if any(secret in block for secret in credentials):
+                          raise SystemExit("A private fixture value appeared in diagnostic output; withholding logs")
+                      tail = block[-overlap:] if overlap else b""
+          seen = done = False
+          with log.open(errors="replace") as stream:
+              for line in stream:
+                  line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line).strip()
+                  if line.startswith(f"test {case} ..."):
+                      seen = True
+                  if match := re.fullmatch(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;.*", line):
+                      print("Libtest outcome", *match.groups())
+                      done = match.groups() == ("ok", "1", "0", "0")
+                  if "panicked at" in line:
+                      if place := re.search(r"\b([\w./-]+\.rs:\d+:\d+)", line):
+                          print("Rust panic source", place[1])
+                  elif line.startswith("Error:") and len(line) < 280 and not re.search(r"[\w/+==-]{32,}", line):
+                      print(line)
+          print("Exact child case observed", seen, "configured peers", len(owners),
+                "peer logs screened", len(logs), "listener credentials verified", len(tokens))
+          if tokens and logs:
+              with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+                  print("logs_checked=true", file=output)
+          if not (rc == 0 and seen and done and len(tokens) == 1 and len(owners) >= 4 and logs):
+              raise SystemExit(rc or 1)
+          PY
+      - name: Upload failed test-network artifacts
+        if: failure() && steps.child.outputs.logs_checked == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: test-network-${{ matrix.lane }}
+          # Peer configuration and custody files share the same directories as the logs.
+          path: |
+            ${{ env.TEST_NETWORK_TMP_DIR }}/irohad_test_network_*/*/run-*-stdout.log
+            ${{ env.TEST_NETWORK_TMP_DIR }}/irohad_test_network_*/*/run-*-stderr.log
+          if-no-files-found: ignore
+          retention-days: 3
+      - name: Remove the disposable test network
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          service_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+          case "${TEST_NETWORK_TMP_DIR:-}" in
+            "$service_home"/iroha-net.????????) rm -rf -- "$TEST_NETWORK_TMP_DIR" ;;
+          esac
