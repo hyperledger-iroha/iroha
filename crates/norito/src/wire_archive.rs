@@ -1,6 +1,6 @@
 //! Indexed storage of exact wire records with a bounded shared zstd prefix.
 //!
-//! Write complete canonical wire bytes with [`write`]. Open the resulting file
+//! Write complete canonical wire bytes with [`write()`]. Open the resulting file
 //! once with [`WireArchive::open`] and request individual records by ordinal.
 //! Records can be copied back to their original wire without deserializing a model.
 
