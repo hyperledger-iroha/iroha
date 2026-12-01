@@ -16,40 +16,58 @@ fn matrix_prefix(rho: &[u8; 32]) -> State1600 {
     state
 }
 
-/// Expand a full SHAKE128 block four coefficients at a time. One maximum
-/// check handles the common case where all 56 public samples are below q.
+/// Decode a multiple of eight 23-bit candidates at the start of a SHAKE128 rate.
+/// A single maximum verifies that the entire prefix survives rejection sampling.
+#[cfg(all(target_feature = "neon", target_endian = "little"))]
+#[inline]
+fn read_accepted_prefix<const COUNT: usize>(state: &State1600, out: &mut [i32; COUNT]) -> bool {
+    use core::arch::aarch64::{
+        vandq_u32, vdupq_n_u32, vld1q_u8, vmaxq_u32, vmaxvq_u32, vqtbl1q_u8, vreinterpretq_u32_u8,
+        vst1q_u32,
+    };
+    const { assert!(COUNT > 0 && COUNT <= 56 && COUNT.is_multiple_of(8)) };
+    const SHUFFLE: [u8; 16] = [0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16];
+    // SAFETY: the last 16-byte load ends at or before byte 172 of a 200-byte
+    // state. The shuffle uses only 12 bytes, all inside the 168-byte rate.
+    // Each destination holds four words. The cfg guarantees NEON and LE.
+    #[allow(unsafe_code)]
+    let largest = unsafe {
+        let shuffle = vld1q_u8(SHUFFLE.as_ptr());
+        let mut largest = vdupq_n_u32(0);
+        for (i, dst) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let raw = vld1q_u8(state.as_ptr().cast::<u8>().add(i * 12));
+            let lanes = vreinterpretq_u32_u8(vqtbl1q_u8(raw, shuffle));
+            let values = vandq_u32(lanes, vdupq_n_u32(0x7f_ffff));
+            vst1q_u32(dst.as_mut_ptr().cast(), values);
+            largest = vmaxq_u32(largest, values);
+        }
+        vmaxvq_u32(largest)
+    };
+    largest < super::Q as u32
+}
+
 #[inline]
 fn read_rate(state: &State1600, out: &mut [i32]) -> usize {
+    let words = state[..RATE_WORDS].as_chunks::<3>().0;
     #[cfg(all(target_feature = "neon", target_endian = "little"))]
     if let Some(block) = out.first_chunk_mut::<56>() {
-        use core::arch::aarch64::{
-            vandq_u32, vdupq_n_u32, vld1q_u8, vmaxq_u32, vmaxvq_u32, vqtbl1q_u8,
-            vreinterpretq_u32_u8, vst1q_u32,
-        };
-        const SHUFFLE: [u8; 16] = [0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16];
-        // SAFETY: the largest load spans bytes 156..172 of a 200-byte state.
-        // The shuffle reads only the first 12 bytes and inserts four zeros.
-        // Each destination holds four words. The cfg guarantees NEON and LE.
-        #[allow(unsafe_code)]
-        let largest = unsafe {
-            let shuffle = vld1q_u8(SHUFFLE.as_ptr());
-            let mut largest = vdupq_n_u32(0);
-            for (i, dst) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let raw = vld1q_u8(state.as_ptr().cast::<u8>().add(i * 12));
-                let lanes = vreinterpretq_u32_u8(vqtbl1q_u8(raw, shuffle));
-                let values = vandq_u32(lanes, vdupq_n_u32(0x7f_ffff));
-                vst1q_u32(dst.as_mut_ptr().cast(), values);
-                largest = vmaxq_u32(largest, values);
-            }
-            vmaxvq_u32(largest)
-        };
-        if largest < super::Q as u32 {
+        if read_accepted_prefix(state, block) {
             return 56;
         }
+    } else if let Some((prefix, tail)) = out.split_first_chunk_mut::<32>()
+        && read_accepted_prefix(state, prefix)
+    {
+        // The 32 accepted candidates occupy exactly four 24-byte groups.
+        // Rejections in earlier squeezes can leave additional output to fill.
+        return if tail.is_empty() {
+            32
+        } else {
+            32 + read_uniform_coefficients(words[4..].iter().copied(), tail)
+        };
     }
-    // On rejection the scalar reader overwrites the accepted prefix. Only
-    // its returned length advances this lane on the next squeeze.
-    read_uniform_coefficients(state[..RATE_WORDS].as_chunks::<3>().0.iter().copied(), out)
+    // A rejected prefix is replayed from the first candidate in stream order.
+    // Only the returned number of coefficients is consumed by the caller.
+    read_uniform_coefficients(words.iter().copied(), out)
 }
 
 /// Permute each full backend group and any remaining independent state.
@@ -441,6 +459,24 @@ mod tests {
                 assert_eq!(actual[len..], expected[len..]);
             }
         }
+    }
+
+    #[test]
+    fn short_output_continues_after_a_rate_with_too_few_accepted_values() {
+        let mut first = [0xffu8; 200];
+        for (i, slot) in first[..168].chunks_exact_mut(3).enumerate().take(31) {
+            slot.copy_from_slice(&(i as u32).to_le_bytes()[..3]);
+        }
+        let first = first.as_chunks::<8>().0;
+        let state = core::array::from_fn(|i| u64::from_le_bytes(first[i]));
+        let mut out = [-1; 35];
+        let count = read_rate(&state, &mut out);
+        assert_eq!(count, 31);
+        assert_eq!(read_rate(&[0; 25], &mut out[count..]), 4);
+        assert_eq!(
+            out,
+            core::array::from_fn(|i| if i < 31 { i as i32 } else { 0 })
+        );
     }
 
     #[test]

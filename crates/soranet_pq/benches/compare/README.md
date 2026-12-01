@@ -19,6 +19,12 @@ python3 "$bench" measure /tmp/mldsa-candidate /tmp/mldsa-buffered /tmp/mldsa-buf
   --driver-from /tmp/mldsa-control
 ```
 
+For the 32-coefficient NEON tail, build its parent as the control and the
+tail commit as the candidate. Measure the pair using the same prepared driver
+and corpus. This isolates the decoder from both earlier Keccak changes and
+from changes in other crates. The tail path requires little-endian AArch64
+with NEON, the `simd` feature and the paired SHA3 verifier.
+
 Run timing on an otherwise idle host. Each of seven runs rotates the three parameter sets. For each of the 64-, 128-, and 201-byte messages, `quartets.csv` records five alternating ABBA/BAAB quartets per suite, with 512 valid verifications cycling over 64 keys in each window. The reduction for each quartet is one minus the sum of candidate times divided by the sum of control times. The summary reports the median of the 35 paired reductions per size and suite. Times are thread CPU microseconds per verification.
 
 The separate `paired.csv` reproduces the historical 128-byte, 64-key comparison with nine alternating paired passes per suite and run. Its reported control and candidate times are the medians of seven within-run medians. `measurement.json` identifies both repository revisions, dirty paths, lockfile and image hashes, compiler settings, toolchain and measurement host. `summary.json` accompanies both CSVs. Use the image hashes to distinguish newly built controls from binaries retained during earlier measurements.

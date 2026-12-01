@@ -124,8 +124,11 @@ and [Lee et al., two-way Keccak on Arm, §3.9.2](https://www.mdpi.com/2079-9292/
 For full 168-byte SHAKE blocks on little-endian Arm with NEON, the paired
 sampler unpacks four 23-bit candidates per byte shuffle. If the largest of
 the 56 candidates is below the modulus, it accepts the entire block.
-Rejections and short tails use the portable decoder, which processes eight
-candidates from three 64-bit words and preserves stream order. The 10-bit
+After four full blocks at most 224 coefficients have been accepted. When
+32 to 55 places remain, the sampler tests the first 32 candidates together.
+If all pass, decoding resumes at byte 96 for any remaining places. A rejected
+prefix is replayed from byte zero by the portable decoder, which processes
+eight candidates from three 64-bit words and preserves stream order. The 10-bit
 public-key fields and 18- or 20-bit response fields use fixed-width
 little-endian decoding.
 
