@@ -1,0 +1,130 @@
+name: Verify the archived execution tests in auxiliary privacy partitions
+on:
+  push:
+    branches: [codex/ci-5688-retirement-diagnostic]
+    paths: [.github/workflows/privacy_auxiliary_diagnostic.yml]
+permissions:
+  contents: read
+  actions: read
+
+env:
+  ORIGINAL_RUN: '46715303701'
+  ORIGINAL_HEAD: ff77a8260466479f47e2a7aae93113ce92c2a253
+  SOURCE: 716dc3af7d96a5a21eefbeb1bd2e2e0e2852815e
+  SOURCE_TREE: f2cceaa8f776035745c0a1d25cd8e8a3bdad1645
+  BINARIES_ID: '15527605095'
+  BINARIES_SHA: 'efc9cc02bb384bdf8f7bb504a9f4e6c3b4056e582d77bb663850169760a77c67'
+  COMPLETE_ID: '15526484779'
+  COMPLETE_SHA: '07c6735db169570b2948950fcbeddb699b6e7de1f6e6f8d0becdce444417b3c9'
+  EXECUTION_PACKAGES: fastpq_isi,fastpq_prover,iroha_core_privacy,iroha_core_timed_ovn,iroha_core_zk,iroha_execution_stark,iroha_fold,iroha_parliament_ballot,iroha_parliament_ballot_proof,iroha_pasta,iroha_plonk,iroha_plonk_gadgets,iroha_plonk_recursion,iroha_zkp_halo2,iroha_zkp_poseidon,iroha_zkp_vole,kaigi_zk,zk_ace_prover
+  CARGO_TERM_COLOR: always
+  TEST_NETWORK_TMP_DIR: /tmp
+  IROHA_CLI_DIR: ${{ github.workspace }}/test
+
+jobs:
+  ci_image:
+    uses: hyperledger-iroha/iroha/.github/workflows/ci_image_preflight.yml@ff77a8260466479f47e2a7aae93113ce92c2a253
+    permissions:
+      contents: read
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.inventory.outputs.matrix }}
+    steps:
+      - &source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - &check-source
+        name: Verify the official archive builder's checkout
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          git diff --quiet HEAD
+      - &verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: diagnostic
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /ci/privacy_test_partitions.py
+            /.github/diagnostics/replay_privacy_auxiliary.py
+      - name: Plan the auxiliary slices from the original complete native inventory
+        id: inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -S diagnostic/.github/diagnostics/replay_privacy_auxiliary.py plan
+
+  replay:
+    needs: [ci_image, plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: Replay archived auxiliary execution tests (${{ matrix.index }})
+    steps:
+      - *source
+      - *check-source
+      - *verifier
+      - uses: ./.github/actions/start-archived-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
+      - name: Authenticate and unpack the original official archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -S diagnostic/.github/diagnostics/replay_privacy_auxiliary.py archive
+      - name: Execute the original selected partition and retain its identities
+        env:
+          INDEX: ${{ matrix.index }}
+          PARTITION: ${{ matrix.partition }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ci=(docker exec --env CI --env GITHUB_ACTIONS --env GITHUB_WORKSPACE
+              --env CARGO_BUILD_WARNINGS=deny --env IROHA_CLI_DIR --env RUSTDOCFLAGS
+              --env RAYON_NUM_THREADS=2 iroha-core-tests cargo nextest)
+          selection=(--profile default --ignore-default-filter --workspace-remap "$GITHUB_WORKSPACE"
+                     --archive-file privacy-ci-input/other.tar.zst --partition "$PARTITION")
+          "${ci[@]}" run "${selection[@]}" --extract-to "$GITHUB_WORKSPACE" --test-threads 2 --retries 0 --no-tests=fail --no-fail-fast
+          mkdir -p privacy-test-receipt
+          "${ci[@]}" list "${selection[@]}" --message-format json > "privacy-test-receipt/partition-$INDEX.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: auxiliary-coverage-${{ matrix.index }}
+          path: privacy-test-receipt/*.json
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    if: always()
+    needs: [plan, ci_image, replay]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require successful archive authentication and every execution worker
+        env:
+          PLAN: ${{ needs.plan.result }}
+          IMAGE: ${{ needs.ci_image.result }}
+          REPLAY: ${{ needs.replay.result }}
+        run: |
+          set -eu
+          test "$PLAN" = success
+          test "$IMAGE" = success
+          test "$REPLAY" = success
+      - *source
+      - *check-source
+      - *verifier
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: auxiliary-coverage-*
+          path: privacy-receipts
+          merge-multiple: true
+      - name: Verify all original auxiliary identities and declarations against the signed partition checker
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -S diagnostic/.github/diagnostics/replay_privacy_auxiliary.py verify
