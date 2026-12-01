@@ -840,7 +840,9 @@ impl<T: Copy> OwnedAllocation<T> {
             .capacity()
             .checked_mul(std::mem::size_of::<T>())
             .expect("allocated Vec fits host address space");
-        reservation.set_known_bytes(vec_bytes);
+        if vec_bytes != bytes {
+            reservation.set_known_bytes(vec_bytes);
+        }
         values.resize(len, value);
         // `into_boxed_slice` may hold the Vec and exact-sized Box at once.
         // Prepay that overlap, then reconcile the final owner's exact size.

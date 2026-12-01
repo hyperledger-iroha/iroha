@@ -1594,6 +1594,10 @@ impl Memory {
         if REFUSE_NEXT_READ_TRACKING.with(|refuse| refuse.replace(false)) {
             return Err(unavailable());
         }
+        let row = AccessRange { addr, len };
+        if recorder.is_none() && reads.try_append_reserved(row) {
+            return Ok(());
+        }
         let replacement = reads.prepare_growth()?;
         if let Some(recorder) = recorder {
             let start = usize::try_from(addr).map_err(|_| unavailable())?;
@@ -1603,7 +1607,7 @@ impl Memory {
             recorder.record_read(addr, bytes, kind)?;
         }
         // Both logs accept the complete access before caller output changes.
-        reads.record_prepared(replacement, AccessRange { addr, len });
+        reads.record_prepared(replacement, row);
         Ok(())
     }
     fn prepare_write_tracking(

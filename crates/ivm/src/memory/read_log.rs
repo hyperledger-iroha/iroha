@@ -72,6 +72,15 @@ impl ReadLog {
         }
     }
 
+    /// Record an access directly when its original row owner already has capacity.
+    pub(super) fn try_append_reserved(&mut self, row: AccessRange) -> bool {
+        if self.len() >= self.rows.capacity() {
+            return false;
+        }
+        self.rows.push_reserved(row);
+        true
+    }
+
     /// Prepare new backing without publishing it or changing existing rows.
     pub(super) fn prepare_growth(&self) -> Result<Option<Rows>, VMError> {
         if self.len() < self.rows.capacity() {
