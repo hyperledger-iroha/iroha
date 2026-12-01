@@ -459,7 +459,8 @@ fn collect_allocation_inputs(func: &Function) -> (Vec<Interval>, ArgumentRegiste
     let mut interval_list: Vec<Interval> = intervals.into_values().collect();
     let rematerialized = rematerialized::numeric_literal_homes(func);
     interval_list.retain(|interval| !rematerialized.contains(&interval.temp));
-    interval_list.sort_by_key(|iv| (iv.start, iv.temp.0));
+    // The map yields one interval per temporary, so this key is unique.
+    interval_list.sort_unstable_by_key(|iv| (iv.start, iv.temp.0));
     (interval_list, clobbers)
 }
 fn take_preferred_free_register(free: &mut u32, allowed: u32) -> Option<usize> {

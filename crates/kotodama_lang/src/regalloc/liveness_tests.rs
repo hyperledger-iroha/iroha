@@ -186,7 +186,8 @@ fn split_clusters_include_the_final_call_and_split_after_an_initial_call() {
 
 #[test]
 fn singleton_returns_and_self_loop_preserve_intervals_and_call_clobbers() {
-    let [argument, result, copy] = [0, 1, 2].map(Temp);
+    // At position zero the smaller result ID sorts before the first operand.
+    let [argument, result, copy] = [91, 37, 3].map(Temp);
     let entry = Label(19);
     for (terminator, ends) in [
         (Terminator::Return(None), [0, 1, 1]),
@@ -225,8 +226,8 @@ fn singleton_returns_and_self_loop_preserve_intervals_and_call_clobbers() {
         assert_eq!(
             spans,
             [
-                (argument, 0, ends[0]),
                 (result, 0, ends[1]),
+                (argument, 0, ends[0]),
                 (copy, 1, ends[2])
             ]
         );
