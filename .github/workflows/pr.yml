@@ -1152,7 +1152,8 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.ci_image.outputs.image }}
-    timeout-minutes: 120
+    # Allow a cold daemon and test build before the serial four-validator cases.
+    timeout-minutes: 150
     env:
       CARGO_TARGET_DIR: target/sora-parliament-lifecycle
       SORA_PARLIAMENT_ALERT_EVIDENCE_DIR: target/sora-parliament-alert-evidence
