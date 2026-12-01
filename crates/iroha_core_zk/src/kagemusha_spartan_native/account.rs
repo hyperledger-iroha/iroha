@@ -476,12 +476,35 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     ) -> Result<(Slot, KagemushaWalletMarkerRecordV1, Access), ProviderError> {
         let mut selected = None;
         for slot in self.provider.slots()? {
-            if let Some(intent) = self.provider.read_intent_for_enrollment_search(&slot)?
-                && intent.challenge.scheme_id != *self.provider.scheme_id()
-            {
+            let foreign = match self.provider.read_intent_for_enrollment_search(&slot)? {
+                Some(intent) => intent.challenge.scheme_id != *self.provider.scheme_id(),
+                None => self.provider.foreign_enrollment_without_intent(&slot)?,
+            };
+            if foreign {
                 continue;
             }
-            let status = self.provider.output_source(&slot)?;
+            let status = match self.provider.output_source(&slot) {
+                Ok(status) => status,
+                // A surviving platform key with no application file (for example after the
+                // application was removed and installed again) is no custody of this
+                // credential when it is positively another key; it stays lost custody
+                // otherwise and is never initialized, adopted or deleted here.
+                Err(
+                    error @ ProviderError::LostCustody(
+                        crate::kagemusha_wallet_advance_v1::KagemushaWalletLostCustodyV1::KeyWithoutMarker,
+                    ),
+                ) => {
+                    if self
+                        .provider
+                        .key_only_orphan(&slot)?
+                        .is_some_and(|key| key.as_ref() != &credential.body[130..195])
+                    {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
             if status
                 .marker()
                 .is_some_and(|m| m.marker().wallet_id == credential.body[66..98])

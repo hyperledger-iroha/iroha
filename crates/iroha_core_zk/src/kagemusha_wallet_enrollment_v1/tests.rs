@@ -9,6 +9,8 @@ use iroha_data_model::{account::AccountId, kagemusha::*};
 use sha2::Sha256;
 
 type Owner = EnrollmentOwnerV1<KagemushaWalletSimFsV1, FakePlatformV1>;
+#[path = "tests/generation_coexistence.rs"]
+mod generation_coexistence;
 #[path = "tests/multischeme_custody.rs"]
 mod multischeme_custody;
 #[path = "tests/native_exchange.rs"]

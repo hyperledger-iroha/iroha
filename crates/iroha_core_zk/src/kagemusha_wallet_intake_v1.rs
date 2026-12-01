@@ -500,9 +500,11 @@ pub(crate) fn select_enrolled_source<F: KagemushaWalletFsV1, P: KagemushaWalletP
     for slot in provider.slots()? {
         // Enrollment originals can identify retained custody of another scheme without
         // reconciling it as this provider's wallet. A pinned source may never be excluded.
-        if let Some(intent) = provider.read_intent_for_enrollment_search(&slot)?
-            && &intent.challenge.scheme_id != provider.scheme_id()
-        {
+        let foreign = match provider.read_intent_for_enrollment_search(&slot)? {
+            Some(intent) => &intent.challenge.scheme_id != provider.scheme_id(),
+            None => provider.foreign_enrollment_without_intent(&slot)?,
+        };
+        if foreign {
             if pinned.is_some_and(|(selected, _)| selected == slot) {
                 return Err(Error::SourceChanged);
             }

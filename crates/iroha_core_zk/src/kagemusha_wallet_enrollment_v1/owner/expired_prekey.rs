@@ -103,6 +103,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
                     return Err(Error::Original("selected pre-key slot lost"));
                 }
                 Some(_) => {}
+                None if self.provider.foreign_enrollment_without_intent(&slot)? => {}
                 None if self.provider.is_abandoned_without_marker(&slot)? => {}
                 None => return Err(Error::Original("unselected custody intent lost")),
             }
