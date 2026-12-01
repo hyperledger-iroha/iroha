@@ -39,6 +39,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[path = "listener_credential.rs"]
+mod listener_credential;
+pub use listener_credential::listener_credential;
+
 #[path = "../native_amx_network/fees.rs"]
 pub mod fees;
 #[path = "../native_amx_network/fixture.rs"]

@@ -56,6 +56,9 @@ use toml::{Table, Value};
 
 use crate::governed_activation::harness;
 
+#[path = "support/listener_credential.rs"]
+mod listener_credential;
+
 const LABEL: &str = "child-runtime-admin";
 const HEIGHT_TIMEOUT: Duration = Duration::from_secs(240);
 
@@ -216,6 +219,7 @@ fn builder() -> Result<NetworkBuilder> {
     let signed_chain = chain.clone();
     let signed_key = key.clone();
     Ok(NetworkBuilder::new()
+        .with_api_token(listener_credential::listener_credential()?)
         .with_base_seed(LABEL)
         .with_peers(4)
         .with_permissioned_consensus()

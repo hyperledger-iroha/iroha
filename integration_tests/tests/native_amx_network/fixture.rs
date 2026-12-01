@@ -807,15 +807,3 @@ pub fn service(directory: &Path, index: usize, routes: Vec<Table>) -> Table {
             routes.into_iter().map(Value::Table).collect::<Vec<_>>(),
         )
 }
-
-// Listener admission is runtime-only, independent of account and consensus keys.
-pub fn listener_credential() -> Result<iroha::secrecy::SecretString> {
-    Ok(iroha::secrecy::SecretString::new(hex::encode(
-        Sha256::digest(
-            KeyPair::try_random_with_algorithm(Algorithm::Ed25519)?
-                .public_key()
-                .to_string()
-                .as_bytes(),
-        ),
-    )))
-}

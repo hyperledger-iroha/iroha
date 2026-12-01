@@ -1543,6 +1543,48 @@ def test_pr_workflow_retains_locked_workspace_and_numeric_parity() -> None:
     assert _validate_pr_parity(workflow) == []
 
 
+def test_failed_network_upload_keeps_only_peer_process_logs(tmp_path: Path) -> None:
+    """A failed or interrupted peer can leave its private config beside every run log."""
+
+    job = _job_block(PR_WORKFLOW.read_text(encoding="utf-8"), "rust_network")
+    uploads = [s for s in job.split("\n      - ") if "uses: actions/upload-artifact@" in s]
+    assert len(uploads) == 1
+    upload = uploads[0]
+    assert "if: failure()" in upload
+    assert "retention-days: 3" in upload
+    assert re.findall(r"(?m)^          path:.*$", upload) == ["          path: |"]
+    paths = re.findall(r"(?ms)^          path: \|\n(.*?)(?=^ {0,10}\S|\Z)", upload)
+    assert len(paths) == 1
+    root = "${{ env.TEST_NETWORK_TMP_DIR }}/"
+    patterns = [line.strip().removeprefix(root) for line in paths[0].splitlines() if line.strip()]
+    assert paths[0].count(root) == len(patterns)
+    assert set(patterns) == {
+        "irohad_test_network_*/*/run-*-stdout.log",
+        "irohad_test_network_*/*/run-*-stderr.log",
+    }
+
+    logs = {
+        f"irohad_test_network_{network}/peer-{peer}/run-{run}-{stream}.log"
+        for network in ("one", "two") for peer in (0, 1)
+        for run in (1, 2) for stream in ("stdout", "stderr")
+    }
+    private = {
+        "irohad_test_network_one/peer-0/config.base.toml",
+        "irohad_test_network_one/peer-0/run-1-config.layer-4.toml",
+        "irohad_test_network_one/peer-0/run-2-config.toml",
+        "irohad_test_network_one/peer-0/custody/signer.key",
+        "irohad_test_network_one/peer-0/other.log",
+        "beacon/peer-0/run-1-stdout.log",
+    }
+    for name in logs | private:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("peer diagnostic" if name in logs else "private fixture sentinel")
+    selected = {path for pattern in patterns for path in tmp_path.glob(pattern)}
+    assert {path.relative_to(tmp_path).as_posix() for path in selected} == logs
+    assert all("private fixture sentinel" not in path.read_text() for path in selected)
+
+
 def test_compile_unit_baseline_pins_the_cross_platform_measurement_scope() -> None:
     """The checked-in ratchet describes exactly the graph enforced in CI."""
 
