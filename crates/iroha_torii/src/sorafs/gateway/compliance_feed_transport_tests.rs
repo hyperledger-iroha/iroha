@@ -1,8 +1,5 @@
 //! Governed compliance-feed transport boundary tests.
 
-// The parent imports `Write` only off Windows; these tests need it everywhere.
-use std::io::Write as _;
-
 use super::*;
 
 #[test]
@@ -71,7 +68,7 @@ fn feed_fetch_rejects_wrong_trust_pin_and_decompression_bomb() {
         Err(GatewayComplianceError::TrustPinMismatch)
     ));
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&vec![0x41; 4_096]).expect("gzip write");
+    std::io::Write::write_all(&mut encoder, &[0x41; 4_096]).expect("gzip write");
     let compressed = encoder.finish().expect("gzip finish");
     assert!(matches!(
         decompress_bounded(&compressed, GatewayComplianceContentEncoding::Gzip, 128),

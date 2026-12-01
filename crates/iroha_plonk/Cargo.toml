@@ -49,5 +49,7 @@ zeroize = { workspace = true }
 sha2 = { version = "0.11.1", features = ["alloc"] }
 
 [dev-dependencies]
+# Observe the real Pasta scratch reservations while cancelling partial MSM workers.
+iroha_pasta = { workspace = true, features = ["test-scratch-observation"] }
 # Fallible OS probes for isolated evaluator diagnostics, never protocol code.
 iroha_measurement = { workspace = true }

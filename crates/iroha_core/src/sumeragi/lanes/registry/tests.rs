@@ -2022,6 +2022,9 @@ fn retired_publication_continuation_control(step: crate::sumeragi::records::FsSt
         sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
     };
 
+    // The chain and the publication share a budget. Hold constructor-retired
+    // State generations through the exact publication custody and refund checks.
+    let state_retirement = crossbeam_epoch::pin();
     let chain = CertifiedTestChain::start(TestChainConfig::new(World::default(), 1)).unwrap();
     let state = chain.state();
     assert!(state.view().world().sumeragi_lanes().lanes.is_empty());
@@ -2138,6 +2141,7 @@ fn retired_publication_continuation_control(step: crate::sumeragi::records::FsSt
     }
     drop(occupied);
     assert_eq!(budget.reserved_bytes(), baseline);
+    drop(state_retirement);
     let replay = stores.store(LANE, &INCARNATION).unwrap();
     let (restored, certificate) = replay.committed_body(1).unwrap().unwrap();
     assert_eq!(restored, body);

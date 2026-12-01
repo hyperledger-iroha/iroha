@@ -392,12 +392,12 @@ def _canonical_zip_member_name(info: zipfile.ZipInfo) -> str:
 
     original = info.orig_filename
     name = info.filename
+    if "\\" in original:
+        _fail(f"wheel member is not a POSIX path: {original!r}")
     if original != name or "\x00" in original:
         _fail("wheel member name contains a NUL alias")
     if not name:
         _fail("wheel contains an empty member name")
-    if "\\" in name:
-        _fail(f"wheel member is not a POSIX path: {name!r}")
     if any(ord(character) < 0x20 or ord(character) == 0x7F for character in name):
         _fail(f"wheel member contains a control character: {name!r}")
     try:

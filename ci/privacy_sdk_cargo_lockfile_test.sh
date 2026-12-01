@@ -2445,6 +2445,8 @@ dependencies = verifier.authenticate_dependency_roots(
 
 def member(name, payload=b"fixture\n", mode=stat.S_IFREG | 0o644):
     info = zipfile.ZipInfo(name)
+    # ZipInfo converts backslashes on Windows. Write the exact fixture spelling.
+    info.filename = name
     info.create_system = 3
     info.external_attr = mode << 16
     info.compress_type = zipfile.ZIP_STORED
