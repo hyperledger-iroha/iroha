@@ -711,7 +711,10 @@ impl Ed25519Sha512 {
             feature = "ed25519-native",
             any(target_arch = "aarch64", target_arch = "x86_64")
         ))]
-        if native::available() {
+        // Graviola 0.4.5 formats environment keys in its debug CPU probes,
+        // including inside key parsing and verification. Borrowed admission
+        // must use fixed storage even on its first call.
+        if !cfg!(debug_assertions) && native::available() {
             return native::verify_borrowed(key_payload, signature, message);
         }
         let key = public_key::parse(key_payload).map_err(UncachedRejection::Key)?;

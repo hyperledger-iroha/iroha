@@ -161,6 +161,24 @@ fn baseline_batch(
 fn check(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let expected = baseline_admission(key, msg, sig);
 
+    // Exercise the release backend on supported CPUs even when the debug
+    // admission path uses the allocation-free portable equation.
+    #[cfg(all(
+        feature = "ed25519-native",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if super::super::native::available() {
+        let actual =
+            super::super::native::verify_borrowed(key, sig, msg).map_err(|err| match err {
+                super::super::UncachedRejection::Key(err) => err.into_parse_error().into(),
+                super::super::UncachedRejection::Signature => Error::BadSignature,
+            });
+        assert_eq!(
+            actual, expected,
+            "native admission key={key:02x?} sig={sig:02x?}"
+        );
+    }
+
     // The strict key relation, typed, through every key entrypoint.
     let reference_key = baseline_key(key);
     assert_eq!(
