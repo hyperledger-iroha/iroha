@@ -1,0 +1,71 @@
+name: Verify the Python suites against the four-peer release bundle
+on:
+  push:
+    branches: [codex/ci-5688-retirement-diagnostic]
+    paths: [.github/workflows/pytests_artifact_diagnostic.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  pytests:
+    runs-on: ubuntu-latest
+    env:
+      IROHA_CONTAINER: "defaults-irohad0-1"
+      BIN_IROHAD: bins/iroha3d
+      BIN_IROHA: bins/iroha
+      BIN_KAGAMI: bins/kagami
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b741d0d987d7ce353372f087355ad385d722c353
+          persist-credentials: false
+      - name: Verify the signed Python test source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = b741d0d987d7ce353372f087355ad385d722c353
+          test "$(git rev-parse 'HEAD^{tree}')" = 7f08010b582cfffcd0fb6c84f1aa28e2be8776bd
+          git diff --quiet HEAD
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: 3.11.18
+      - uses: abatilo/actions-poetry@3765cf608f2d4a72178a9fc5b918668e542b89b1
+      - name: Verify and unpack the original PR release binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/hyperledger-iroha/iroha/actions/artifacts/15511377013/zip > "$RUNNER_TEMP/bins.zip"
+          echo "d3e1828b5372405f7f79adb676dcf37a90e97fbbd3503bd6b6842e8f247c39f5  $RUNNER_TEMP/bins.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/bins.zip" -d bins
+      - name: Make binaries executable
+        run: chmod +x -R bins
+      - name: Install test_env deps globally
+        run: pip install tomli-w
+      - name: Run test env
+        run: ./scripts/test_env.py setup
+      - name: Install Torii pytest dependencies
+        working-directory: pytests/iroha_torii_tests
+        run: poetry install --no-root
+      - name: Run Torii pytests
+        working-directory: pytests/iroha_torii_tests
+        run: poetry run pytest
+      - name: Install client pytest dependencies
+        working-directory: pytests/iroha_cli_tests
+        run: poetry install --no-root
+      - name: Run client pytests
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60
+        env:
+          # created by test_env.py
+          TMP_DIR: ../../test
+          IROHA_CLI_BINARY: iroha
+          IROHA_CLI_CONFIG: client.toml
+        with:
+          timeout_minutes: 10
+          max_attempts: 5
+          command: |
+            cd pytests/iroha_cli_tests
+            poetry run pytest
+          on_retry_command: |
+            ./scripts/test_env.py cleanup
+            ./scripts/test_env.py setup
+      - name: Terminate test network
+        run: ./scripts/test_env.py cleanup
