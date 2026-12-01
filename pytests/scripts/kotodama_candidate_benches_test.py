@@ -31,8 +31,13 @@ class CandidateBenches(unittest.TestCase):
                 (crate / "benches").mkdir(parents=True)
                 (crate / "Cargo.toml").write_text(
                     f'[package]\nname="{package}"\nversion="0.1.0"\nedition="2021"\n'
-                    '[features]\nbench=[]\niroha-core-tests=[]\n' +
+                    '[features]\nbench=[]\niroha-core-tests=[]\ndev-tools=[]\n'
+                    '[[bin]]\nname="gas_probe"\npath="gas.rs"\nrequired-features=["dev-tools"]\n'
+                    + ('[[bin]]\nname="journal"\npath="journal.rs"\n' if package == "iroha_core" else '') +
                     ''.join(f'[[bench]]\nname="{n}"\nharness=false\n' for n in names))
+                (crate / "gas.rs").write_text('compile_error!("disabled helper was unexpectedly built");')
+                if package == "iroha_core":
+                    (crate / "journal.rs").write_text('fn main() { println!("{}", cfg!(feature="bench")); }')
                 (crate / "fixture.c").write_text("int original_library_value(void) { return 42; }")
                 (crate / "build.rs").write_text('''
 fn main() {
@@ -52,6 +57,19 @@ fn main() {
                     if package == "ivm":
                         feature_check += (' #[cfg(target_os="linux")] { unsafe extern "C" { fn original_library_value() -> i32; } '
                                           ' assert_eq!(unsafe { original_library_value() }, 42); }')
+                    feature_check += """
+                        let gas = env::var("CARGO_BIN_EXE_gas_probe").unwrap();
+                        assert_eq!(gas, env!("CARGO_BIN_EXE_gas_probe"));
+                        assert!(std::fs::symlink_metadata(gas).is_err());
+                    """
+                    if package == "iroha_core":
+                        feature_check += """
+                            let journal = env::var("CARGO_BIN_EXE_journal").unwrap();
+                            assert_eq!(journal, env!("CARGO_BIN_EXE_journal"));
+                            let output = std::process::Command::new(journal).output().unwrap();
+                            assert!(output.status.success());
+                            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), cfg!(feature="bench").to_string());
+                        """
                     (crate / "benches" / (name + ".rs")).write_text('''
 use std::{env,fs,io::Write};
 fn main() {
@@ -84,6 +102,23 @@ fn main() {
                         self.assertTrue(Path(library["path"]).is_relative_to(target))
                         self.assertEqual(B.sha(directory / ("dep-" + library["sha256"])), library["sha256"])
                     shutil.rmtree(target)  # Each matrix build has its own filesystem.
+                inactive = target / "release/gas_probe"
+                inactive.parent.mkdir(parents=True)
+                inactive.symlink_to(target / "dangling")
+                with self.assertRaisesRegex(ValueError, "inactive Cargo helper"):
+                    B.measure("ivm", records["ivm"][0], "fixture-head", records["ivm"][1])
+                inactive.unlink()
+                manifests = {lane: B.load(directory / "manifest.json") for lane, (directory, _) in records.items()}
+                enabled = str(target / "release/journal")
+                self.assertEqual(manifests["ivm"]["helpers"], {})
+                self.assertNotEqual(manifests["core"]["helpers"][enabled], manifests["queries"]["helpers"][enabled])
+                core_dir, core_digest = records["core"]
+                helper_blob = core_dir / ("dep-" + manifests["core"]["helpers"][enabled])
+                contents = helper_blob.read_bytes()
+                helper_blob.write_bytes(b"tampered")
+                with self.assertRaisesRegex(ValueError, "wrong transferred file"):
+                    B.measure("core", core_dir, "fixture-head", core_digest)
+                helper_blob.write_bytes(contents)
                 for lane, (directory, digest) in records.items():
                     B.measure(lane, directory, "fixture-head", digest)
                 self.assertEqual(results.read_text().splitlines(), [
@@ -94,6 +129,13 @@ fn main() {
                 directory, digest = records["queries"]
                 original = B.load(directory / "manifest.json")
                 for name, change in (
+                    ("missing helper library inventory", lambda r: r.update(helper_libraries={})),
+                    ("wrong helper library", lambda r: r["helper_libraries"][enabled].update(
+                        injected={"path": "/lib/unused.so", "sha256": "0"*64})),
+                    ("missing emitted helper", lambda r: r["artifact"].update(helper_executables={})),
+                    ("missing helper", lambda r: r.update(helpers={})),
+                    ("wrong helper path", lambda r: r["launch"]["env"].update(CARGO_BIN_EXE_journal=str(tmp / "other"))),
+                    ("missing unbuilt helper", lambda r: r["launch"]["env"].pop("CARGO_BIN_EXE_gas_probe")),
                     ("wrong executable", lambda r: r["artifact"].update(executable=str(tmp / "unrelated"))),
                     ("injected filter", lambda r: r["launch"]["argv"].insert(1, "different")),
                     ("relocated launch", lambda r: r["launch"].update(cwd=str(root))),
