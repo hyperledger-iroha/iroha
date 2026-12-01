@@ -99,6 +99,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     num::NonZeroU64,
+    sync::Arc,
 };
 const LITERAL_SHIFT_REG: u8 = 26;
 /// Default trace bound written into the header of a ZK-mode Kotodama V1 artifact.
@@ -207,27 +208,27 @@ struct CompilationArtifacts {
     contract_interface: EmbeddedContractInterfaceV1,
 }
 struct LoweredCompilation {
-    typed: TypedProgram,
+    typed: Arc<TypedProgram>,
     state_descriptors: Vec<EmbeddedStateDescriptor>,
     ir_program: ir::Program,
     executable_roots: BTreeSet<String>,
     source_name: Option<String>,
 }
 struct SsaCompilation {
-    typed: TypedProgram,
+    typed: Arc<TypedProgram>,
     state_descriptors: Vec<EmbeddedStateDescriptor>,
     ssa_program: crate::ssa::Program,
     executable_roots: BTreeSet<String>,
     source_name: Option<String>,
 }
 struct PreparedCompilation {
-    typed: TypedProgram,
+    typed: Arc<TypedProgram>,
     state_descriptors: Vec<EmbeddedStateDescriptor>,
     ssa_program: crate::ssa::Program,
     source_name: Option<String>,
 }
 struct CodegenCompilation {
-    typed: TypedProgram,
+    typed: Arc<TypedProgram>,
     state_descriptors: Vec<EmbeddedStateDescriptor>,
     ir_program: ir::Program,
     source_name: Option<String>,
@@ -3116,9 +3117,10 @@ impl Compiler {
     }
     fn lower_typed_program(
         &self,
-        typed: TypedProgram,
+        typed: impl Into<Arc<TypedProgram>>,
         source_name: Option<&str>,
     ) -> Result<LoweredCompilation, DiagnosticBundle> {
+        let typed = typed.into();
         if self.opts.mode == CompilerMode::Test
             && self.opts.host_policy != crate::SyscallPolicy::AbiV1
         {
@@ -9020,11 +9022,12 @@ impl Compiler {
         source_name: &str,
     ) -> Result<crate::session::CompileOutput, DiagnosticBundle> {
         let mut lowered = self.lower_typed_program(program, Some(source_name))?;
-        lowered.typed.items.retain(|item| {
+        let typed = Arc::make_mut(&mut lowered.typed);
+        typed.items.retain(|item| {
             let TypedItem::Function(function) = item;
             function.modifiers.kind == FunctionKind::Private
         });
-        lowered.typed.triggers.clear();
+        typed.triggers.clear();
         lowered.executable_roots = executable_ir_roots(&lowered.typed, true);
         self.compile_lowered_program(lowered, Some(source_name))
     }

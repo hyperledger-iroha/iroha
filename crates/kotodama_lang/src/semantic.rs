@@ -15809,23 +15809,23 @@ mod tests {
             })
             .collect();
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_expressions = expressions.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(expressions, cloned_expressions);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_expressions);
 
         let statements: Vec<_> = expressions.into_iter().map(TypedStatement::Expr).collect();
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_statements = statements.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(statements, cloned_statements);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_statements);
 
         let function = TypedFunction {
@@ -15840,23 +15840,23 @@ mod tests {
             name_source: None,
         };
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_function = function.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(function, cloned_function);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_function);
 
         let items = vec![TypedItem::Function(function)];
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_items = items.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(items, cloned_items);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_items);
 
         let program = TypedProgram {
@@ -15877,18 +15877,18 @@ mod tests {
             source_files: BTreeMap::new(),
             test_support_enabled: false,
         };
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_program = program.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(program, cloned_program);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_program);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert!(format!("{program:?}").contains("TypedProgram"));
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
     }
 
     #[test]
@@ -15943,7 +15943,7 @@ mod tests {
             };
         }
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let (cloned_type, cloned_expression) = std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .name("kotodama-small-typed-traits".to_owned())
@@ -15963,7 +15963,7 @@ mod tests {
         assert_eq!(expression, cloned_expression);
         assert!(format!("{ty:?}").starts_with("Option<"));
         assert!(format!("{:?}", expression.expr).starts_with("If("));
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
     }
 
     #[test]

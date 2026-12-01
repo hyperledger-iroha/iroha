@@ -6329,6 +6329,7 @@ dependencies = [
  "ivm_artifact_admission",
  "kotodama_surface",
  "norito",
+ "rayon",
 ]
 
 [[package]]
