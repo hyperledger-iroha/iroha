@@ -4216,7 +4216,7 @@ fn numeric_kind_to_type(kind: NumericKind) -> Type {
     }
 }
 fn typed_int_literal(value: &BigInt) -> Result<TypedExpr, SemanticError> {
-    if value.to_twos_bytes().len() > MAX_MANTISSA_BYTES {
+    if value.twos_byte_len() > MAX_MANTISSA_BYTES {
         return Err(SemanticError {
             code: "E_INT_LITERAL_OVERFLOW",
             message: "integer literal is outside the signed 512-bit Kotodama int domain".into(),
@@ -7082,7 +7082,7 @@ fn analyze_binding_pattern(
                 }]);
             }
             ensure_new_local_binding(context, name, vars)?;
-            // Bind the name and, if it's a tuple, also synthesize per-field bindings name#i.
+            // Named tuples and structs also expose their projected field bindings.
             let mut out = Vec::new();
             vars.insert(name.clone(), expr.ty.clone());
             if mutable {
@@ -7091,6 +7091,12 @@ fn analyze_binding_pattern(
                     .current_mutable_bindings
                     .borrow_mut()
                     .insert(name.clone());
+            }
+            if !matches!(expr.ty, Type::Tuple(_) | Type::Struct { .. }) {
+                return Ok(vec![TypedStatement::Let {
+                    name: name.clone(),
+                    value: expr,
+                }]);
             }
             out.push(TypedStatement::Let {
                 name: name.clone(),
@@ -16077,6 +16083,40 @@ mod tests {
         let error = json_from_expr(&Expr::IntLiteral(above_max))
             .expect_err("metadata integers above u128 must be rejected");
         assert_eq!(error.code, "E_TRIGGER_METADATA_VALUE");
+    }
+
+    #[test]
+    fn named_binding_moves_nonaggregate_initializer_into_its_statement() {
+        let context = SemanticContext::new();
+        let mut vars = HashMap::new();
+        let mut mutable_bindings = HashSet::new();
+        let text = String::from("initializer");
+        let allocation = text.as_ptr();
+        let initializer = TypedExpr {
+            expr: ExprKind::String(text),
+            ty: Type::String,
+        };
+        let statements = analyze_binding_pattern(
+            &context,
+            &Pattern::Name("bound".into()),
+            true,
+            initializer,
+            &mut vars,
+            &mut mutable_bindings,
+        )
+        .expect("fresh binding");
+        let [TypedStatement::Let { name, value }] = statements.as_slice() else {
+            panic!("expected a single binding")
+        };
+        let ExprKind::String(text) = &value.expr else {
+            panic!("expected the original initializer")
+        };
+        assert_eq!(name, "bound");
+        assert_eq!(text, "initializer");
+        assert_eq!(text.as_ptr(), allocation);
+        assert_eq!(vars.get(name), Some(&Type::String));
+        assert!(mutable_bindings.contains(name));
+        assert!(context.current_mutable_bindings.borrow().contains(name));
     }
 
     #[test]
