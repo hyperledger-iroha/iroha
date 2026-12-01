@@ -161,6 +161,21 @@ fn baseline_batch(
 fn check(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let expected = baseline_admission(key, msg, sig);
 
+    // Debug admission uses the stack-only equation. Exercise the native verifier
+    // on the same corpus, including the exact key and signature rejection types.
+    #[cfg(all(
+        debug_assertions,
+        feature = "ed25519-native",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if super::super::native::available() {
+        assert_eq!(
+            super::super::native::verify_borrowed(key, sig, msg),
+            Ed25519Sha512::verify_uncached_with_strict_key(msg, sig, key),
+            "native admission key={key:02x?} sig={sig:02x?}"
+        );
+    }
+
     // The strict key relation, typed, through every key entrypoint.
     let reference_key = baseline_key(key);
     assert_eq!(
