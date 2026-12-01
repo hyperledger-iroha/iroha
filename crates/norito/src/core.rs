@@ -1522,6 +1522,9 @@ fn reserve_decode_allocation_units(units: usize) -> Result<(), Error> {
 }
 fn reserve_decode_allocation_u64(length: u64) -> Result<(), Error> {
     budget_scope::with_active(|layers| {
+        if layers.is_empty() {
+            return Ok(());
+        }
         for (index, layer) in decode_attempt::layers_in_order(layers) {
             let limit = limit_to_u64(layer.budget.limits.max_total_allocated_bytes());
             if let Err(attempted) =
