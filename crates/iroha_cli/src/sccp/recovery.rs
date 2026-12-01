@@ -14,6 +14,9 @@ pub struct Args {
     /// Original native authority and registry snapshot.
     #[command(flatten)]
     origin: origin::OriginArgs,
+    /// TON profile of the original recovery operation.
+    #[arg(long, default_value = "ton-mainnet")]
+    network: String,
     /// Original TON route revision.
     #[arg(long)]
     revision: u32,
@@ -36,11 +39,21 @@ pub struct Args {
 
 pub(super) fn run(context: &mut impl RunContext, args: &Args) -> Result<()> {
     ensure!(args.operation_id > 0, "operation id must be nonzero");
+    let network = parse_network(&args.network)?;
+    ensure!(network.is_ton(), "recovery requires a TON network");
     let flow = flows::open(
         context,
         SccpFlowKindV1::TonRecovery,
         &args.flow,
-        flows::intent(format!("ton-recovery:{}:{}", args.revision, args.operation_id).as_bytes()),
+        flows::intent(
+            format!(
+                "ton-recovery:{}:{}:{}",
+                network.profile_key(),
+                args.revision,
+                args.operation_id
+            )
+            .as_bytes(),
+        ),
     )?;
     let client = blocking(context)?;
     let original = origin::authenticate_origin(context, &client, &args.origin)?;
@@ -48,7 +61,7 @@ pub(super) fn run(context: &mut impl RunContext, args: &Args) -> Result<()> {
         &context.sccp_config()?,
         &client,
         &original,
-        (SccpNetworkV1::TonMainnet, Some(args.revision)),
+        (network, Some(args.revision)),
         &args.rpc_url,
         Some(&args.ton_wallet),
         &args.key_file,

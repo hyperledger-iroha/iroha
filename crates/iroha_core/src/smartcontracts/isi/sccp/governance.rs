@@ -30,11 +30,14 @@ use super::{
 };
 use crate::state::{StateReadOnly, StateTransaction, WorldReadOnly};
 use iroha_data_model::{
+    account::AccountId,
+    block::consensus::SumeragiRootScope,
     bridge::SccpNetworkV1,
     governance::{
         GovernanceAnchorV1,
         types::{ProposalKind, SccpRouteGovernanceProposal},
     },
+    parameter::{CustomParameter, sccp_operator},
     sccp::{
         deployment::SccpDeploymentV1,
         events::{SccpEvent, SccpGovernanceEnactedV1, SccpStrandedReleasedV1},
@@ -196,16 +199,156 @@ pub fn enact(
     s0: GovernanceAnchorV1,
     proposal: &SccpGovernanceProposalV1,
 ) -> Result<(), Error> {
+    enact_as(
+        state_transaction,
+        Enactor::Parliament,
+        certificate_id,
+        effect_hash,
+        s0,
+        proposal,
+    )
+}
+
+/// The authority behind one enactment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Enactor {
+    /// A due Parliament certificate (§4.14.3). `RegisterRoute` needs the launch gate (§10.2).
+    Parliament,
+    /// The account fixed by test-network genesis (§4.14.8). Its route registration skips P0.
+    Operator,
+}
+
+/// Domain tag of the opaque control-cause id of an operator enactment (§4.14.8).
+const OPERATOR_ENACTMENT_TAG: &[u8] = b"iroha/sccp/operator-enactment/v1";
+
+fn operator_account(
+    stx: &StateTransaction<'_, '_>,
+    parameter: &CustomParameter,
+) -> Result<AccountId, Error> {
+    sccp_operator::account_id(parameter).map_err(|error| {
+        stx.world.attempt_error_to_instruction_error(
+            crate::execution_attempt::json_decode_attempt_error(error, |error| {
+                refuse(format_args!("invalid sccp_test_network_operator: {error}"))
+            }),
+        )
+    })
+}
+
+/// Admit the reserved custom parameter once, from an authenticated Global genesis input.
+pub(crate) fn admit_test_network_operator(
+    stx: &StateTransaction<'_, '_>,
+    parameter: &CustomParameter,
+) -> Result<(), Error> {
+    if stx
+        .genesis_execution_scope
+        .as_ref()
+        .and_then(|scope| scope.for_transaction(stx))
+        != Some(SumeragiRootScope::Global)
+        || stx
+            .world
+            .parameters
+            .get()
+            .custom()
+            .contains_key(parameter.id())
+    {
+        return Err(refuse(
+            "sccp_test_network_operator can only be set once in authenticated Global genesis",
+        ));
+    }
+    operator_account(stx, parameter)?;
+    Ok(())
+}
+
+/// Whether the initialized network's signed genesis selected this authority (§4.14.8).
+pub(crate) fn is_test_network_operator(
+    stx: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+) -> Result<bool, Error> {
+    if store::parameters::get(&*stx.world).is_none() {
+        return Ok(false);
+    }
+    let Some(parameter) = stx
+        .world
+        .parameters
+        .get()
+        .custom()
+        .get(sccp_operator::parameter_id())
+    else {
+        return Ok(false);
+    };
+    Ok(operator_account(stx, parameter)? == *authority)
+}
+
+/// Enact the test-network operator's `ProposeSccpRouteGovernance` at once (§4.14.8).
+///
+/// The caller has established that `authority` is the genesis-fixed test-network operator
+/// ([`is_test_network_operator`]). The proposal passes the same static validation and attempt
+/// preflight as a Parliament proposal and is then enacted through the same effect as a
+/// certificate, anchored after every earlier position of the current block. No Parliament
+/// proposal is recorded.
+///
+/// # Errors
+///
+/// Fails without any SCCP change when the proposal is invalid or stale, or any action's
+/// precondition does not hold.
+pub(in crate::smartcontracts::isi) fn enact_as_operator(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    authority: &iroha_data_model::account::AccountId,
+    proposal: &SccpGovernanceProposalV1,
+) -> Result<(), Error> {
+    use sha2::{Digest as _, Sha256};
+
+    proposal
+        .validate_static(state_transaction.network_id())
+        .map_err(|error| refuse(format_args!("invalid proposal: {error}")))?;
+    preflight_attempt(state_transaction, proposal)?;
+    let proposal_id = proposal_fingerprint(proposal);
+    // The operator's anchor follows every earlier position of this block, so an operator lift
+    // clears every fast pause enacted before it, as a later Parliament ballot would.
+    let s0 = GovernanceAnchorV1 {
+        height: state_transaction._curr_block.height().get(),
+        position: u32::MAX,
+        timestamp_ms: state_transaction.block_unix_timestamp_ms(),
+    };
+    let certificate_id: [u8; 32] = Sha256::new()
+        .chain_update(OPERATOR_ENACTMENT_TAG)
+        .chain_update(norito::codec::Encode::encode(authority))
+        .chain_update(s0.height.to_be_bytes())
+        .chain_update(proposal_id)
+        .finalize()
+        .into();
+    enact_as(
+        state_transaction,
+        Enactor::Operator,
+        certificate_id,
+        proposal_id,
+        s0,
+        proposal,
+    )
+}
+
+fn proposal_fingerprint(proposal: &SccpGovernanceProposalV1) -> [u8; 32] {
+    ProposalKind::SccpRouteGovernance(SccpRouteGovernanceProposal {
+        proposal: Box::new(proposal.clone()),
+    })
+    .fingerprint()
+}
+
+fn enact_as(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    enactor: Enactor,
+    certificate_id: [u8; 32],
+    effect_hash: [u8; 32],
+    s0: GovernanceAnchorV1,
+    proposal: &SccpGovernanceProposalV1,
+) -> Result<(), Error> {
     if proposal.network_id != *state_transaction.network_id() {
         return Err(refuse("the proposal belongs to a different NetworkId"));
     }
     if store::parameters::get(&*state_transaction.world).is_none() {
         return Err(refuse("SCCP does not exist on this network"));
     }
-    let proposal_id = ProposalKind::SccpRouteGovernance(SccpRouteGovernanceProposal {
-        proposal: Box::new(proposal.clone()),
-    })
-    .fingerprint();
+    let proposal_id = proposal_fingerprint(proposal);
     #[cfg(all(test, sumeragi_core_mutation = "HC237"))]
     let certificate_id = {
         let _ = certificate_id;
@@ -224,7 +367,7 @@ pub fn enact(
     // `ReleaseStranded` moves escrow value; every enactment must stay a balanced entry (§4.15).
     let guard = super::conservation::ValueGuard::capture(&*state_transaction.world)?;
     for (index, action) in proposal.actions.iter().enumerate() {
-        apply_action(state_transaction, action, proposal_id, cause, s0)
+        apply_action(state_transaction, enactor, action, proposal_id, cause, s0)
             .map_err(|error| refuse(format_args!("action {index}: {error}")))?;
     }
     guard.verify(&*state_transaction.world)?;
@@ -248,6 +391,7 @@ pub fn enact(
 
 fn apply_action(
     state_transaction: &mut StateTransaction<'_, '_>,
+    enactor: Enactor,
     action: &SccpGovernanceActionV1,
     proposal_id: [u8; 32],
     cause: controls::ControlCauseV1,
@@ -255,7 +399,7 @@ fn apply_action(
 ) -> Result<(), Error> {
     match action {
         SccpGovernanceActionV1::RegisterRoute(register) => {
-            register_route(state_transaction, register)
+            register_route(state_transaction, enactor, register)
         }
         SccpGovernanceActionV1::AttestSccpDeploymentProgress(action) => {
             holds::attest(state_transaction, action)
@@ -360,6 +504,7 @@ fn apply_action(
 
 fn register_route(
     state_transaction: &mut StateTransaction<'_, '_>,
+    enactor: Enactor,
     register: &SccpRegisterRouteActionV1,
 ) -> Result<(), Error> {
     let network = register.network;
@@ -390,7 +535,7 @@ fn register_route(
         return Err(refuse("the deployment does not fit the network"));
     }
     let cap = register.max_wrapped_supply;
-    if cap == 0 || (network == SccpNetworkV1::TonMainnet && cap >= TON_AMOUNT_BOUND) {
+    if cap == 0 || (network.is_ton() && cap >= TON_AMOUNT_BOUND) {
         return Err(refuse(format_args!("supply cap {cap} is out of bounds")));
     }
     ensure_word_unused(world, &register.deployment)?;
@@ -402,7 +547,12 @@ fn register_route(
     // Only module unit tests can exercise installation before the owners open P0.
     #[cfg(test)]
     let gates = tests::LAUNCH_GATES.with(|override_| override_.get().unwrap_or(gates));
-    if !(cfg!(all(test, sumeragi_core_mutation = "HC400")) || gates.0 && gates.1) {
+    // A test-network operator's enactment is the one installation path that does not wait for
+    // the Parliament launch gate (§4.14.8); only a genesis-selected operator can use it.
+    if !(cfg!(all(test, sumeragi_core_mutation = "HC400"))
+        || enactor == Enactor::Operator
+        || gates.0 && gates.1)
+    {
         return Err(refuse(
             "RegisterRoute launch/reconciliation authority is unavailable",
         ));
@@ -987,6 +1137,7 @@ mod tests {
         };
         apply_action(
             &mut stx,
+            Enactor::Parliament,
             &SccpGovernanceActionV1::SwitchRevision(SccpSwitchRevisionActionV1 {
                 network: NETWORK,
                 from: 1,
@@ -1009,6 +1160,7 @@ mod tests {
         store::set_pending_counts(&mut stx, (NETWORK, 1), (1, 0));
         apply_action(
             &mut stx,
+            Enactor::Parliament,
             &SccpGovernanceActionV1::RetireRevision(revision(1)),
             [3; 32],
             controls::ControlCauseV1::for_test([0x43; 32], [0x45; 32]),
@@ -1018,6 +1170,7 @@ mod tests {
         store::set_pending_counts(&mut stx, (NETWORK, 1), (0, 0));
         apply_action(
             &mut stx,
+            Enactor::Parliament,
             &SccpGovernanceActionV1::RetireRevision(revision(1)),
             [3; 32],
             controls::ControlCauseV1::for_test([0x43; 32], [0x45; 32]),
@@ -1028,6 +1181,7 @@ mod tests {
         // A control for a retired revision is a successful no-op.
         apply_action(
             &mut stx,
+            Enactor::Parliament,
             &SccpGovernanceActionV1::SetDestinationPaused(SccpSetDestinationPausedActionV1 {
                 network: NETWORK,
                 revision: 1,
@@ -1043,6 +1197,7 @@ mod tests {
         existing_staged(&mut stx, 3, 9);
         apply_action(
             &mut stx,
+            Enactor::Parliament,
             &SccpGovernanceActionV1::RemoveStaged(revision(3)),
             [6; 32],
             controls::ControlCauseV1::for_test([0x43; 32], [0x45; 32]),
@@ -1056,6 +1211,7 @@ mod tests {
         ));
         apply_action(
             &mut stx,
+            Enactor::Parliament,
             &SccpGovernanceActionV1::RemoveStaged(revision(2)),
             [7; 32],
             controls::ControlCauseV1::for_test([0x43; 32], [0x45; 32]),
@@ -1095,6 +1251,7 @@ mod tests {
         );
         let error = apply_action(
             &mut stx,
+            Enactor::Parliament,
             &remove,
             [6; 32],
             controls::ControlCauseV1::for_test([0x43; 32], [0x45; 32]),
@@ -1120,6 +1277,7 @@ mod tests {
         .expect("window");
         apply_action(
             &mut stx,
+            Enactor::Parliament,
             &remove,
             [6; 32],
             controls::ControlCauseV1::for_test([0x43; 32], [0x45; 32]),
@@ -1139,6 +1297,7 @@ mod tests {
         existing_staged(&mut stx, 2, 8);
         apply_action(
             &mut stx,
+            Enactor::Parliament,
             &SccpGovernanceActionV1::RemoveStaged(SccpRouteRevisionActionV1 {
                 network: NETWORK,
                 revision: 2,
@@ -1156,7 +1315,14 @@ mod tests {
         );
         let cause = controls::ControlCauseV1::for_test([0x43; 32], [0x45; 32]);
         let error = with_launch_gates((true, true), || {
-            apply_action(&mut stx, &register(2, 9), [7; 32], cause, S0)
+            apply_action(
+                &mut stx,
+                Enactor::Parliament,
+                &register(2, 9),
+                [7; 32],
+                cause,
+                S0,
+            )
         })
         .expect_err("the removed number stays retired");
         assert!(
@@ -1164,7 +1330,14 @@ mod tests {
             "{error}"
         );
         let error = with_launch_gates((true, true), || {
-            apply_action(&mut stx, &register(3, 9), [7; 32], cause, S0)
+            apply_action(
+                &mut stx,
+                Enactor::Parliament,
+                &register(3, 9),
+                [7; 32],
+                cause,
+                S0,
+            )
         })
         .expect_err("this fixture has no authenticated native pin");
         assert!(!error.to_string().contains("next revision"), "{error}");
@@ -1289,6 +1462,7 @@ mod tests {
         let events_before = stx.world.internal_event_buf.clone();
         let error = apply_action(
             &mut stx,
+            Enactor::Parliament,
             &action,
             [7; 32],
             controls::ControlCauseV1::for_test([0x43; 32], [0x45; 32]),
@@ -1313,6 +1487,7 @@ mod tests {
         stage_staking(&mut stx, delay);
         apply_action(
             &mut stx,
+            Enactor::Parliament,
             &action,
             [7; 32],
             controls::ControlCauseV1::for_test([0x43; 32], [0x45; 32]),
@@ -1338,6 +1513,7 @@ mod tests {
             let events_before = stx.world.internal_event_buf.clone();
             let error = apply_action(
                 &mut stx,
+                Enactor::Parliament,
                 &action,
                 [7; 32],
                 controls::ControlCauseV1::for_test([0x43; 32], [0x45; 32]),
@@ -1380,6 +1556,7 @@ mod tests {
                 let events_before = stx.world.internal_event_buf.clone();
                 let error = apply_action(
                     &mut stx,
+                    Enactor::Parliament,
                     &action,
                     [7; 32],
                     controls::ControlCauseV1::for_test([0x43; 32], [0x45; 32]),
@@ -1400,6 +1577,7 @@ mod tests {
             } else {
                 apply_action(
                     &mut stx,
+                    Enactor::Parliament,
                     &action,
                     [7; 32],
                     controls::ControlCauseV1::for_test([0x43; 32], [0x45; 32]),

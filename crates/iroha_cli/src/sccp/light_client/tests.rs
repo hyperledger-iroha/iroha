@@ -31,7 +31,7 @@ fn committed_profile_resolution_rejects_missing_duplicate_unknown_and_mismatched
         resolve_profiles(&rows, policy).unwrap(),
         iroha_sccp::light_client::profile::GENESIS_PROFILES
     );
-    assert!(resolve_profiles(&rows[..2], policy).is_err());
+    assert!(resolve_profiles(&rows[..rows.len() - 1], policy).is_err());
     let mut changed = rows.clone();
     changed[1] = changed[0];
     assert!(resolve_profiles(&changed, policy).is_err());
@@ -150,7 +150,7 @@ fn canonical_light_client_commands_require_exact_backfill_and_review_inputs() {
             "bootstrap",
             "build",
             "--network",
-            "ton-mainnet",
+            "ton-testnet",
             "--rpc-url",
             "https://rpc.invalid",
         ],

@@ -788,7 +788,14 @@ private key is published in `defaults/client.toml`, and the sample escrow in
 genesis-only `CanProposeSccpRouteGovernance` only to the account of
 `--sccp-proposer-public-key` (off by default for the public reset;
 `scripts/taira_devnet.py` grants it to its client account). Nobody receives
-`CanManageParliament`.
+`CanManageParliament`. A test-network reset that must run SCCP before the
+Parliament's binding ballot exists can add `--sccp-operator-public-key`: the
+command seats that registered account in the structured genesis parameters
+under `sccp_test_network_operator`. The payload is the canonical I105 account
+address as a JSON string. Core enacts that account's `iroha sccp governance
+propose` immediately (§4.14.8 of `specs/sccp.md`). The operator is fixed for
+the life of the network and visible in the `custom` map at `/v1/parameters`.
+Production genesis omits this parameter.
 
 The keys are runtime secrets: the command writes them to a fresh owner-only
 directory, by default `<network>/runtime/taira-parliament-citizens/`

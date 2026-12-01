@@ -442,8 +442,12 @@ def project_snapshot(project: Path) -> dict[str, str]:
 def replay(source_path: Path, output: Path, acton: Path) -> dict[str, Any]:
     """Run original replay and any labeled V1 latch test in a retained project."""
     source_path, output = source_path.resolve(), output.resolve()
-    require(output.is_relative_to(ROOT / "target"), "output must stay under repository target")
-    require(not output.exists(), "use a new output directory; prior receipts are immutable")
+    target_dir = ROOT / "target"
+    require(output.is_relative_to(target_dir), "output must stay under repository target")
+    require(
+        output != target_dir and not output.exists(),
+        "use a new output directory under target; prior receipts are immutable",
+    )
     raw = source_path.read_bytes()
     source = json.loads(raw)
     bundle = decode_bundle(source)

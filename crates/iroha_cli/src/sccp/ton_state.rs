@@ -103,7 +103,10 @@ fn observe(
         return Ok(None);
     };
     let state = verify_minter_state(
-        &source.profiles.ton,
+        source
+            .profiles
+            .ton_for(lite.network())
+            .ok_or_else(|| eyre!("missing TON profile"))?,
         source.replay.state(),
         &source.proof,
         minter,
@@ -145,7 +148,7 @@ fn registered(
         .map(|deadline| client.with_request_deadline(deadline))
         .transpose()?;
     let client = bounded_client.as_ref().unwrap_or(client);
-    let network = SccpNetworkV1::TonMainnet;
+    let network = lite.network();
     let route = client
         .sccp()
         .registry()?
