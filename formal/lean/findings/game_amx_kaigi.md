@@ -5,6 +5,16 @@ Rust handlers and the restore routine; no failing node start was reproduced.
 
 ## A relay of an expired route can retire or rotate its key, and the state no longer restores
 
+**Reproduced** on 2026-12-01 at 87642c4f2a, with this and the next two findings: the handlers accept the
+instructions and the restore decoder then refuses the state ("has no registered descriptor at
+restore"; "is later than its finalized end"; "has no registered relay descriptor"). Creating a call
+needs rights in its domain; an ordinary account gets them by leasing a domain of its own. The
+instructions of the second finding were also accepted on a four-validator network. The restore path is the limit on severity. A four-validator network ran the instructions, stopped and
+started again without trouble: a node without certified complete-State authority never loads a
+snapshot, it replays its blocks (`NativeExecutionReplayRequired`). The refusal bites where blocks are
+not replayed, that is below a runtime history boundary (`snapshot.upgrade_checkpoint`,
+`crates/irohad/src/startup_preparation.rs`), where a refused snapshot stops the start.
+
 `RegisterKaigiRelay` and `UnregisterKaigiRelay` are blocked by an active call only while its
 manifest is unexpired (`kaigi/relay_lifecycle_guard_v1.rs:49`). The call stays active with that
 manifest. Every state load rebuilds the Kaigi indexes

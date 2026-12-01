@@ -2,6 +2,11 @@
 
 ## Multisig registration rekeys an identity that nobody proved to control
 
+**Reproduced** on 2026-12-01 on a four-validator network (daemon b695c5c55d, same handler): the owner of
+the leased alias `victim@repro.universal` was unregistered; an account without any permission
+registered a multisig anchored at it. The lease owner became the attacker's multisig. The victim could
+register again, but binding the alias back was refused with `alias.owner.conflict`.
+
 `MultisigRegister` names an anchor account and a specification. When the anchor is unregistered,
 `execute_register` (`crates/iroha_core/src/smartcontracts/isi/multisig.rs:1702`) registers it for
 any signer and then calls `rekey_multisig_account` (`:454`), which moves everything keyed by the

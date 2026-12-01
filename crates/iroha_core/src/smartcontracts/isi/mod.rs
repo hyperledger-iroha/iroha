@@ -979,6 +979,17 @@ fn dispatch_restricted_dataspace_read_successor(
         .and_then(|native| (native.handler)(instruction, authority, state_transaction))
 }
 
+/// The instruction table has no handler for `iroha.custom`: the Initial executor executes the
+/// multisig instructions that envelope carries and selects their registration rules there
+/// ([`crate::runtime::multisig_registration`]). The successor keeps refusing the rest.
+fn dispatch_multisig_registration_successor(
+    _instruction: &InstructionBox,
+    _authority: &AccountId,
+    _state_transaction: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    None
+}
+
 /// Handlers of additions after the baseline that rebind an earlier wire ID to their own code
 /// (`specs/live_runtime_upgrades.md` §4, "Fix behaviour within an interface's contract"), by
 /// addition module and wire ID.
@@ -998,6 +1009,7 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     >;
     let restricted_read: InstructionHandler = dispatch_restricted_dataspace_read_successor;
     let spartan_ledger: InstructionHandler = kagemusha_wallet::dispatch_spartan_ledger;
+    let multisig_registration: InstructionHandler = dispatch_multisig_registration_successor;
     let native_amx_begin: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::sumeragi_amx::BeginAmxV1>;
     let native_amx_prepare: InstructionHandler =
@@ -1011,6 +1023,13 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     let native_game_import: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ImportGameUnitV1>;
     std::collections::BTreeMap::from([
+        (
+            crate::runtime::catalog::additions::MULTISIG_REGISTRATION.module,
+            std::collections::BTreeMap::from([(
+                CustomInstruction::WIRE_ID,
+                multisig_registration,
+            )]),
+        ),
         (
             crate::runtime::catalog::additions::KAGEMUSHA_SPARTAN.module,
             std::collections::BTreeMap::from([(

@@ -1711,6 +1711,24 @@ fn execute_register(
         uaid,
     } = instruction;
     validate_registration(state_transaction, &multisig_account_id, &spec)?;
+    let derived_only = crate::runtime::multisig_registration::selected(
+        state_transaction.world.runtime_selection.get(),
+    );
+    if derived_only {
+        // The anchor is an identity nobody has to control, and the rekey below would move
+        // everything recorded under it: only the identity the specification derives may be named.
+        let derived = AccountId::new_multisig(
+            multisig_policy_from_spec(&spec).map_err(ValidationFail::InstructionFailed)?,
+        );
+        if derived != multisig_account_id {
+            return Err(ValidationFail::NotPermitted(
+                crate::runtime::multisig_registration::foreign_anchor(
+                    &multisig_account_id,
+                    &derived,
+                ),
+            ));
+        }
+    }
     if account_exists(state_transaction, &multisig_account_id)? {
         let expected_account = AccountId::new_multisig(
             multisig_policy_from_spec(&spec).map_err(ValidationFail::InstructionFailed)?,
@@ -1750,6 +1768,14 @@ fn execute_register(
         {
             return Err(ValidationFail::NotPermitted(format!(
                 "multisig account `{multisig_account_id}` already exists with a different signatory policy"
+            )));
+        }
+        if derived_only
+            && previous_state.spec.transaction_ttl_ms != spec.transaction_ttl_ms
+            && authority.subject_id() != multisig_account_id.subject_id()
+        {
+            return Err(ValidationFail::NotPermitted(format!(
+                "multisig account `{multisig_account_id}` already exists with a different transaction TTL, which only the account itself may change"
             )));
         }
         let next_state = MultisigAccountState::new(multisig_account_id.clone(), home_domain, spec);
@@ -3186,6 +3212,7 @@ fn map_validation_fail(err: ValidationFail) -> InstructionExecutionError {
 mod tests {
     mod cancellation;
     mod proposal_attempt;
+    mod registration;
     mod sccp_record;
     use super::*;
     use crate::{

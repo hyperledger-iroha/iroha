@@ -1,7 +1,7 @@
 //! Constructor constness, field preservation, wire bytes and instruction conversions.
 
 use super::*;
-use iroha_crypto::{Algorithm, Hash};
+use iroha_crypto::{Algorithm, Hash, KeyPair};
 
 fn account(seed: u8) -> AccountId {
     AccountId::of(

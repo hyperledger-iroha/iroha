@@ -21,7 +21,8 @@
 //! Like the baseline bundle, an addition declares a conservative superset of dependencies: every
 //! storage definition and interface of the baseline and of the additions before it. Additions are
 //! therefore activated in declaration order, except the explicitly independent additions (the
-//! repair, authority, restricted-read, anonymous Parliament and runtime lifecycle additions)
+//! repair, authority, restricted-read, anonymous Parliament, runtime lifecycle and multisig
+//! registration additions)
 //! whose dependencies are exactly the baseline. Published dependency
 //! descriptors never change after a selection contains them.
 
@@ -102,7 +103,17 @@ pub const ADDITIONS: &[Addition] = &[
     KAGEMUSHA_SPARTAN,
     CHILD_ADMIN,
     GENERIC_CARRIER_ARTIFACTS,
+    MULTISIG_REGISTRATION,
 ];
+
+/// Multisig registration anchored at the identity its specification derives
+/// ([`crate::runtime::multisig_registration`]).
+pub const MULTISIG_REGISTRATION: Addition = Addition {
+    module: "iroha.multisig.derived_registration.v1",
+    instructions: &[],
+    rebinds: &[iroha_data_model::isi::CustomInstruction::WIRE_ID],
+    storage: &[],
+};
 
 /// Stage exact restricted-profile artifacts before a governed carrier-kernel transition.
 /// Its own retained artifact table never widens the installed contract artifact codecs.

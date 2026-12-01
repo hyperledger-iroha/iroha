@@ -151,6 +151,8 @@ pub struct ReleaseCatalog {
     migrations: BTreeMap<DefinitionId, MigrationAddition>,
     /// Exact compiled predecessor implementations and their restricted-read successors.
     pub(super) restricted_read_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Native bundles that answer `iroha.custom` and their multisig registration successors.
+    pub(super) multisig_registration_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Reviewed predecessor ledger owner to its unique compiled Spartan composition.
     pub(crate) spartan_predecessors: BTreeMap<DefinitionId, DefinitionId>,
     /// The kernel lifecycle addition composed over each compiled predecessor family, by the
@@ -604,6 +606,7 @@ impl ReleaseCatalog {
             cell_installers: BTreeMap::new(),
             migrations: BTreeMap::new(),
             restricted_read_compositions: BTreeMap::new(),
+            multisig_registration_compositions: BTreeMap::new(),
             spartan_predecessors: BTreeMap::new(),
             runtime_lifecycle_compositions: BTreeMap::new(),
             deferred_consent_compositions: BTreeMap::new(),
@@ -814,6 +817,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::KAGEMUSHA_SPARTAN.module
                 || addition.module == additions::CHILD_ADMIN.module
                 || addition.module == additions::GENERIC_CARRIER_ARTIFACTS.module
+                || addition.module == additions::MULTISIG_REGISTRATION.module
                 || addition.module == additions::CONTRACT_LIFECYCLE.module;
             let (storage_dependencies, interface_dependencies) = if addition.module
                 == additions::NATIVE_GAME_CAPTURE.module
@@ -886,6 +890,8 @@ impl ReleaseCatalog {
         catalog.compile_lifecycle_compositions()?;
         super::sorafs_authority::compile(&mut catalog)?;
         super::restricted_dataspace_read::compile(&mut catalog)?;
+        // Before the services additions, which compose every native implementation of a family.
+        super::multisig_registration::compile(&mut catalog)?;
         catalog.compile_runtime_lifecycle_compositions()?;
         let mut state_fields = Vec::new();
         flatten(
@@ -927,6 +933,8 @@ impl ReleaseCatalog {
         // administrator service. Both orders retain the same immutable service family.
         catalog.compile_retirement()?;
         catalog.compile_generic_carriers()?;
+        // Every native bundle of the release now exists.
+        super::multisig_registration::compile(&mut catalog)?;
         catalog.publish_migrations(migrations)?;
 
         Ok(catalog)
@@ -1451,6 +1459,9 @@ impl ReleaseCatalog {
         } else if module == additions::RESTRICTED_DATASPACE_READ.module {
             selected_addition = super::restricted_dataspace_read::for_selection(self, current)?;
             &selected_addition
+        } else if module == additions::MULTISIG_REGISTRATION.module {
+            selected_addition = super::multisig_registration::for_selection(self, current)?;
+            &selected_addition
         } else if module == additions::RUNTIME_LIFECYCLE.module {
             selected_addition = self.runtime_lifecycle_for(current)?;
             &selected_addition
@@ -1516,6 +1527,8 @@ impl ReleaseCatalog {
             Some("iroha.grant")
         } else if module == additions::KAGEMUSHA_SPARTAN.module {
             Some(iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID)
+        } else if module == additions::MULTISIG_REGISTRATION.module {
+            Some(iroha_data_model::isi::CustomInstruction::WIRE_ID)
         } else {
             None
         };

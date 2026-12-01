@@ -1,5 +1,14 @@
 # Soracloud findings
 
+**Reproduced** on 2026-12-01 at 87642c4f2a by decoding the state that existing handler tests commit:
+finding 3 (model-weight registration and rollback) and finding 4 (wallet request id). Deployment,
+lease, training and artifact registration decode without error in the same run. Findings 1, 2 and 5
+were not exercised. The restore path is the limit on severity. A four-validator network ran the instructions, stopped and
+started again without trouble: a node without certified complete-State authority never loads a
+snapshot, it replays its blocks (`NativeExecutionReplayRequired`). The refusal bites where blocks are
+not replayed, that is below a runtime history boundary (`snapshot.upgrade_checkpoint`,
+`crates/irohad/src/startup_preparation.rs`), where a refused snapshot stops the start.
+
 Findings 1 to 5 share one shape: an ordinary successful instruction leaves a state that
 `crates/iroha_core/src/state/deserialize_world.rs` refuses to restore (the soracloud validation
 runs in `decode_world_fields`, line 9029). They were found by comparing each handler with the

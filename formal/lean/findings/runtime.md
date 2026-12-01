@@ -4,6 +4,12 @@ The theorems named here are statements about the models in `Iroha/Isi/Runtime/`.
 
 ## A registered obligation over a retired implementation stops block production
 
+**Not reproduced.** It needs governance to disable and then retire an implementation that an active one
+may still invoke. Release additions do declare invocations (`runtime/catalog/service_addition.rs:168`),
+so the precondition is possible, but no certified chain was driven to it. The existing retirement test
+`governed_retirement_records_last_use_effective_floor_original_proof_and_permanent_exclusion` is the
+place to extend.
+
 `RegisterRuntimeObligationV1` checks restrictions only on the terminal interface and implementation (`CompletionCaptureV1::capture`, `crates/iroha_data_model/src/runtime/obligation.rs:291`). The captured closure may contain any other definition, including one with a permanent retirement receipt. At every block start `record_block` adds the closures of the live obligations to the needed set and returns an error if one of them has a receipt (`crates/iroha_core/src/runtime/retirement/producer.rs:296-307`, reached from `change_set::activate_due`, `crates/iroha_core/src/runtime/change_set.rs:843`). The error is a block-start refusal, so no block at all can be executed while the registration is live, which is up to 30 days.
 
 Triggering state: implementation 21 answers wire 200, governance restricted it to Disabled and kept the binding, its floor has passed and it was finalized with the permissionless `RetireRuntimeDefinitionV1`. Implementation 11 answers the unrestricted wire 100 and declares that it may invoke interface 20 (wire 200). Any account without permissions registers an obligation whose terminal effect is wire 100. Theorems `retire_halt_counterexample` and `register_halt_counterexample` in `RetirementHalt.lean`.

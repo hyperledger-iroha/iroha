@@ -4,6 +4,11 @@ The Lean witnesses below concern the SorafsMarket models. Each finding gives the
 
 ## One donated unit freezes an orderbook lock and the whole market
 
+**Reproduced** on 2026-12-01 at 87642c4f2a: the same cancellation succeeds without a donation and is
+refused after an unrelated account sends one unit to the lock ("native orderbook custody balance does
+not match its asset-lock record"). The market-wide refusal rests on the existing test
+`matching_rejects_divergent_parent_custody_before_any_multi_fill_mutation`.
+
 A bid is active and its custody account holds exactly the recorded remainder. Any account transfers one unit of the fee asset to that custody account. The address is derived from the order identifier, and the transfer kernel refuses credits only to SCCP, FX corridor and bond-vault accounts. Every reader of the lock then requires the balance to equal the remainder exactly. Cancellation, expiry and matching refuse. Matching validates every active bid before it plans, so no other pair of the market can match either. A channel lock in the same state refuses every settlement receipt. No instruction can remove the surplus, so the owner's funds, the provider's credit and the market stay blocked. [Lock witness](../Iroha/Isi/SorafsMarket/Book/Dust.lean#L9) · [Cancellation](../Iroha/Isi/SorafsMarket/Book/Dust.lean#L32) · [Matching](../Iroha/Isi/SorafsMarket/Book/Dust.lean#L42) · [Receipts](../Iroha/Isi/SorafsMarket/Book/Dust.lean#L56) · [Reaching the state](../Iroha/Isi/SorafsMarket/Book/Dust.lean#L67) · [Lock reader](../../../crates/iroha_core/src/smartcontracts/isi/escrow.rs#L549) · [Partition](../../../crates/iroha_core/src/smartcontracts/isi/escrow.rs#L856) · [Settlement](../../../crates/iroha_core/src/smartcontracts/isi/escrow.rs#L1126) · [Market-wide check](../../../crates/iroha_core/src/smartcontracts/isi/sorafs_orderbook.rs#L1755) · [Destination guards](../../../crates/iroha_core/src/smartcontracts/isi/asset.rs#L8646)
 
 **Proposed fix.** Require `custody balance >= remaining` in the three readers and pay only recorded amounts, or refuse user credits to native escrow custody. Either way, return any surplus at close. Test a one-unit donation before each of match, cancel, expire and receipt.

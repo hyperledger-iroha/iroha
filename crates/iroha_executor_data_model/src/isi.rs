@@ -42,7 +42,8 @@ pub mod multisig {
         JsonDeserialize as DeriveJsonDeserialize, JsonSerialize as DeriveJsonSerialize,
     };
     use core::num::{NonZeroU16, NonZeroU64};
-    use iroha_crypto::{HashOf, KeyPair};
+    use iroha_crypto::HashOf;
+    use iroha_data_model::account::{MultisigMember, MultisigPolicy, MultisigPolicyError};
     use iroha_model_base::domain::DomainId;
     use norito::json::{self, JsonDeserialize, JsonSerialize};
     use std::{borrow::ToOwned, collections::BTreeSet};
@@ -254,11 +255,11 @@ pub mod multisig {
     )]
     #[norito_schema(name = "iroha_executor_data_model::isi::multisig::MultisigRegister")]
     pub struct MultisigRegister {
-        /// Account backing the multisig controller.
+        /// Identity to register: the one [`MultisigSpec::account_id`] derives from `spec`.
         ///
-        /// The supplied id anchors the registration step, but the account is rekeyed to the
-        /// canonical multisig controller derived from the spec after registration, so the key is
-        /// never used for signing.
+        /// A root that has not activated `iroha.multisig.derived_registration.v1` also accepts
+        /// another unregistered identity, registers it and rekeys it to the derived one. Under
+        /// the addition any other identity is refused.
         pub account: AccountId,
         /// Optional home domain used for registration authorization, linking, and RBAC namespacing.
         pub home_domain: Option<DomainId>,
@@ -301,19 +302,16 @@ pub mod multisig {
         ) -> Self {
             Self::new(account, home_domain, spec)
         }
-        /// Construct a multisig registration using a freshly generated domainless account id.
-        /// The generated key is not meant for direct signing; it only anchors the registration
-        /// step before the account is rekeyed to the canonical controller derived from the spec.
+        /// Construct the registration of the identity `spec` derives.
         ///
         /// # Errors
         ///
-        /// Returns an error if fresh account key generation fails.
+        /// Returns an error if the specification derives no multisig identity.
         pub fn from_spec(
             home_domain: impl Into<Option<DomainId>>,
             spec: MultisigSpec,
-        ) -> Result<Self, iroha_crypto::Error> {
-            let key_pair = KeyPair::try_random()?;
-            let account = AccountId::new(key_pair.public_key().clone());
+        ) -> Result<Self, MultisigSpecAccountError> {
+            let account = spec.account_id()?;
             Ok(Self::new(account, home_domain, spec))
         }
     }
@@ -868,7 +866,54 @@ pub mod multisig {
                 transaction_ttl_ms,
             }
         }
+        /// The canonical identity of the multisig account this specification describes.
+        ///
+        /// The identity commits to the signatories, their weights and the quorum; the transaction
+        /// TTL is not part of it.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if a signatory is not controlled by a single key, or if the members
+        /// and the quorum do not form a multisig policy.
+        pub fn account_id(&self) -> Result<AccountId, MultisigSpecAccountError> {
+            let mut members = Vec::with_capacity(self.signatories.len());
+            for (account, weight) in &self.signatories {
+                let signatory = account
+                    .try_signatory()
+                    .ok_or_else(|| MultisigSpecAccountError::Signatory(Box::new(account.clone())))?;
+                members.push(MultisigMember::new(signatory.clone(), u16::from(*weight))?);
+            }
+            Ok(AccountId::new_multisig(MultisigPolicy::new(
+                self.quorum.get(),
+                members,
+            )?))
+        }
     }
+    /// Why a specification derives no multisig identity.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum MultisigSpecAccountError {
+        /// This signatory is not controlled by a single key.
+        Signatory(Box<AccountId>),
+        /// The members and the quorum do not form a multisig policy.
+        Policy(MultisigPolicyError),
+    }
+    impl From<MultisigPolicyError> for MultisigSpecAccountError {
+        fn from(error: MultisigPolicyError) -> Self {
+            Self::Policy(error)
+        }
+    }
+    impl core::fmt::Display for MultisigSpecAccountError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::Signatory(account) => write!(
+                    f,
+                    "multisig signatory `{account}` must be a single-key account"
+                ),
+                Self::Policy(error) => error.fmt(f),
+            }
+        }
+    }
+    impl core::error::Error for MultisigSpecAccountError {}
     /// Metadata value for a multisig transaction proposal.
     ///
     /// Construct with named fields to keep the original occurrence identity, TTL choice,
@@ -1491,23 +1536,51 @@ pub mod multisig {
             );
         }
         #[test]
-        fn multisig_register_from_spec_randomizes_controller() {
-            let domain: DomainId =
-                DomainId::try_new("non-derived", "universal").expect("valid domain");
+        fn multisig_register_from_spec_names_the_derived_identity() {
+            let domain: DomainId = DomainId::try_new("derived", "universal").expect("valid domain");
             let spec = sample_spec();
-            let first = MultisigRegister::from_spec(Some(domain.clone()), spec.clone())
-                .expect("checked multisig controller account generation");
-            let second = MultisigRegister::from_spec(Some(domain.clone()), spec.clone())
-                .expect("checked multisig controller account generation");
-            assert_eq!(
-                first.home_domain.as_ref(),
-                Some(&domain),
-                "generated controller must carry the explicit home domain"
+            let register = MultisigRegister::from_spec(Some(domain.clone()), spec.clone())
+                .expect("the sample specification derives an identity");
+            assert_eq!(register.home_domain.as_ref(), Some(&domain));
+            assert_eq!(register.account, spec.account_id().expect("identity"));
+            let policy = register
+                .account
+                .multisig_policy()
+                .expect("multisig controller");
+            assert_eq!(policy.threshold(), spec.quorum.get());
+            assert_eq!(policy.members().len(), spec.signatories.len());
+            // The TTL is not part of the identity; a signatory weight is.
+            let mut slower = spec.clone();
+            slower.transaction_ttl_ms = NonZeroU64::new(1).expect("nonzero TTL");
+            assert_eq!(slower.account_id(), spec.account_id());
+            let mut heavier = spec.clone();
+            *heavier.signatories.values_mut().next().expect("signatory") += 1;
+            assert_ne!(heavier.account_id(), spec.account_id());
+        }
+        #[test]
+        fn multisig_spec_without_a_policy_derives_no_identity() {
+            let spec = sample_spec();
+            let nested = MultisigSpec::new(
+                BTreeMap::from([(spec.account_id().expect("identity"), 1)]),
+                NonZeroU16::new(1).expect("nonzero quorum"),
+                spec.transaction_ttl_ms,
             );
-            assert_ne!(
-                first.account, second.account,
-                "from_spec should randomize the controller id for each call"
+            assert!(matches!(
+                nested.account_id(),
+                Err(MultisigSpecAccountError::Signatory(_))
+            ));
+            let unreachable = MultisigSpec::new(
+                spec.signatories.clone(),
+                NonZeroU16::MAX,
+                spec.transaction_ttl_ms,
             );
+            assert!(matches!(
+                unreachable.account_id(),
+                Err(MultisigSpecAccountError::Policy(
+                    MultisigPolicyError::ThresholdExceedsTotal { .. }
+                ))
+            ));
+            assert!(MultisigRegister::from_spec(None, unreachable).is_err());
         }
         #[test]
         fn multisig_register_json_defaults_home_domain_to_none() {

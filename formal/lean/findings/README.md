@@ -2,8 +2,8 @@
 
 Defects that the instruction models exhibit, one file per family. Each entry names the Rust location,
 a concrete triggering state, the theorem or counterexample that shows it and a proposed fix. The
-theorems are about the models; unless an entry says otherwise, nothing was reproduced on a node and
-nothing was changed in the handlers.
+theorems are about the models, and nothing was changed in the handlers. Entries marked **Reproduced**
+or **Not reproduced** were run against the Rust on 2026-12-01; the others were not run.
 
 ## [account](account.md)
 
