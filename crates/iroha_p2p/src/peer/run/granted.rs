@@ -33,53 +33,88 @@ pub(super) async fn next_post<T>(
     .await
 }
 
-async fn dispatch<T: Pload + ClassifyTopic>(
-    mut receiver: mpsc::UnboundedReceiver<PendingInbound<T>>,
-    senders: PeerMessageSenders<T>,
-    class: Class,
-) {
-    while let Some(mut pending) = receiver.recv().await {
-        // Only a real, authenticated, exactly classified grant can enter this
-        // path. No deferred acquisition or caller-priority fallback exists.
-        if pending.message.granted_admission_class() != Some(class)
-            || pending.message.payload.admission_class() != class
-        {
-            iroha_logger::error!(?class, "Granted semantic dispatch ownership mismatch");
-            break;
-        }
-        let admission = senders
-            .transfer_before_send(&mut pending.message, pending.topic, pending.priority, false)
-            .await;
-        match admission {
-            InboundDispatchAdmission::Admitted => {}
-            InboundDispatchAdmission::OverTopicCap { cap } => {
-                iroha_logger::error!(
-                    ?class,
-                    cap,
-                    "Granted semantic dispatch exceeded its topic cap"
-                );
-                break;
-            }
-            InboundDispatchAdmission::ByteBudgetFull => {
-                iroha_logger::error!(
-                    ?class,
-                    "Granted semantic dispatch violated admitted geometry"
-                );
-                break;
-            }
-        }
-        let sender = match class {
-            Class::Safety => &senders.safety,
-            Class::Lane => &senders.high,
-            Class::Payload => &senders.payload,
-            Class::BlockSync => &senders.block_sync,
-            Class::Control => &senders.control,
-            Class::Low => &senders.low,
-        };
-        if sender.send(pending.message).await.is_err() {
-            break;
+/// Deliver directly while the actor has space. Once a class encounters
+/// backpressure, its worker owns that class's FIFO until the connection exits.
+/// A blocked actor queue must neither stall the reader nor reorder deliveries.
+fn dispatch_or_queue<T: Send + 'static>(
+    actor: &mpsc::Sender<T>,
+    overflow: &mut Option<mpsc::UnboundedSender<T>>,
+    workers: &mut InboundDispatchWorkers,
+    message: T,
+) -> bool {
+    use mpsc::error::TrySendError;
+    if let Some(queue) = overflow {
+        return queue.send(message).is_ok();
+    }
+    match actor.try_send(message) {
+        Ok(()) => true,
+        Err(TrySendError::Closed(_)) => false,
+        Err(TrySendError::Full(message)) => {
+            // Every queued message already owns its grant's count and bytes.
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let actor = actor.clone();
+            workers.0.push(tokio::spawn(async move {
+                // The first blocked message is older than everything in rx.
+                if actor.send(message).await.is_err() {
+                    return;
+                }
+                while let Some(message) = rx.recv().await {
+                    if actor.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            }));
+            *overflow = Some(tx);
+            true
         }
     }
+}
+
+async fn dispatch<T: Pload + ClassifyTopic>(
+    mut message: PeerMessage<T>,
+    senders: &PeerMessageSenders<T>,
+    overflow: &mut [Option<mpsc::UnboundedSender<PeerMessage<T>>>; Class::COUNT],
+    workers: &mut InboundDispatchWorkers,
+) -> bool {
+    let class = message.payload.admission_class();
+    if message.granted_admission_class() != Some(class) {
+        iroha_logger::error!(?class, "Granted semantic dispatch ownership mismatch");
+        return false;
+    }
+    let topic = message.payload.topic();
+    let priority = message.payload.priority();
+    // A granted message already holds dispatch bytes and count. This path
+    // checks the topic cap and attaches the connection's delivery-drain guard.
+    match senders
+        .transfer_before_send(&mut message, topic, priority, false)
+        .await
+    {
+        InboundDispatchAdmission::Admitted => {}
+        InboundDispatchAdmission::OverTopicCap { cap } => {
+            iroha_logger::error!(
+                ?class,
+                cap,
+                "Granted semantic dispatch exceeded its topic cap"
+            );
+            return false;
+        }
+        InboundDispatchAdmission::ByteBudgetFull => {
+            iroha_logger::error!(
+                ?class,
+                "Granted semantic dispatch violated admitted geometry"
+            );
+            return false;
+        }
+    }
+    let actor = match class {
+        Class::Safety => &senders.safety,
+        Class::Lane => &senders.high,
+        Class::Payload => &senders.payload,
+        Class::BlockSync => &senders.block_sync,
+        Class::Control => &senders.control,
+        Class::Low => &senders.low,
+    };
+    dispatch_or_queue(actor, &mut overflow[class.index()], workers, message)
 }
 
 pub(super) async fn run<T: Pload + ClassifyTopic, E: Enc, P: Entrypoint<E>>(
@@ -248,16 +283,7 @@ pub(super) async fn run<T: Pload + ClassifyTopic, E: Enc, P: Entrypoint<E>>(
             Ok(stream) => stream, Err(error) => { iroha_logger::error!(?error, "Admitted credit writer geometry cannot be installed"); return; }
         };
         let _ = max_frame_bytes; // Geometry was capped before any listener/dialer started.
-        let mut producers = Vec::with_capacity(Class::COUNT);
-        let mut workers = Vec::with_capacity(Class::COUNT);
-        for class in Class::ALL {
-            let (tx, rx) = mpsc::unbounded_channel();
-            // Queue count and every resident byte are pre-reserved by grants;
-            // no allocation-sized object enters an uncharged unbounded queue.
-            producers.push(tx);
-            workers.push(tokio::spawn(dispatch(rx, peer_message_senders.clone(), class)));
-        }
-        termination_guard.set_dispatch_workers(producers.clone(), InboundDispatchWorkers(workers));
+        let mut overflow = std::array::from_fn(|_| None);
         let ping_period = (idle_timeout / 2).max(Duration::from_nanos(1));
         let mut ping = tokio::time::interval_at(Instant::now() + ping_period, ping_period);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -298,11 +324,10 @@ pub(super) async fn run<T: Pload + ClassifyTopic, E: Enc, P: Entrypoint<E>>(
                     match result {
                         Ok(message) => {
                             if stream.authenticated_records() != authenticated_before { idle.as_mut().reset(Instant::now() + idle_timeout); }
-                            if let Some(message) = message {
-                                let class = message.payload.admission_class();
-                                let topic = message.payload.topic();
-                                let priority = message.payload.priority();
-                                if producers[class.index()].send(PendingInbound { message, topic, priority }).is_err() { break; }
+                            if let Some(message) = message
+                                && !dispatch(message, &peer_message_senders, &mut overflow, &mut termination_guard.dispatch_workers).await
+                            {
+                                break;
                             }
                         }
                         Err(error) => { iroha_logger::warn!(?error, "Mandatory credit record stream failed"); break; }
@@ -315,7 +340,7 @@ pub(super) async fn run<T: Pload + ClassifyTopic, E: Enc, P: Entrypoint<E>>(
         // remain with workers and final consumers, sharing the strong PeerId owner.
         drop(stream);
         drop(post_receivers);
-        drop(producers);
+        drop(overflow);
         }).await;
     }.await;
     termination_guard.finish().await;
@@ -325,6 +350,45 @@ pub(super) async fn run<T: Pload + ClassifyTopic, E: Enc, P: Entrypoint<E>>(
 mod tests {
     use super::*;
     use crate::network::admission_class_tests::AdmissionFixture as Fixture;
+    #[tokio::test]
+    async fn overflow_is_lazy_and_preserves_fifo_while_other_classes_progress() {
+        let (actor, mut inbox) = mpsc::channel(1);
+        let (other, mut other_inbox) = mpsc::channel(1);
+        let mut workers = InboundDispatchWorkers::default();
+        let mut overflow = None;
+        let mut other_overflow = None;
+        assert!(dispatch_or_queue(&actor, &mut overflow, &mut workers, 1));
+        assert!(overflow.is_none() && workers.0.is_empty());
+        assert!(dispatch_or_queue(&actor, &mut overflow, &mut workers, 2));
+        assert!(overflow.is_some());
+        assert!(dispatch_or_queue(
+            &other,
+            &mut other_overflow,
+            &mut workers,
+            9
+        ));
+        assert_eq!(other_inbox.recv().await, Some(9));
+        assert!(other_overflow.is_none());
+        assert_eq!(inbox.recv().await, Some(1));
+        // The actor has spare capacity again, but the older blocked item
+        // still has precedence even if its worker has not been scheduled.
+        assert!(dispatch_or_queue(&actor, &mut overflow, &mut workers, 3));
+        assert_eq!(workers.0.len(), 1);
+        drop(overflow);
+        assert_eq!(inbox.recv().await, Some(2));
+        assert_eq!(inbox.recv().await, Some(3));
+        workers.shutdown().await.unwrap();
+        drop(other_inbox);
+        let mut workers = InboundDispatchWorkers::default();
+        assert!(!dispatch_or_queue(
+            &other,
+            &mut other_overflow,
+            &mut workers,
+            10
+        ));
+        assert!(workers.0.is_empty());
+    }
+
     fn post(payload: Fixture) -> RetainedPost<Fixture> {
         let bytes = SharedByteBudget::new(4096, 0).unwrap();
         RetainedPost::new(

@@ -69,6 +69,12 @@ after matching the Data header to its grant. Each read appends the bytes receive
 and stops at the current record boundary. A buffered record can complete in one
 scheduling turn. The parser retains at most 16 KiB of body storage between records.
 
+The reader sends admitted messages directly to the network actor while the
+class queue has space. On the first full queue it starts a FIFO worker for
+that class and directs its later messages through the same worker for the rest
+of the connection. Other classes can continue independently. Teardown joins
+the workers before closing the connection's delivery producer fence.
+
 Request/Grant/Ping/Pong use fixed, independently precharged transport cells,
 not application Control or Low grants. Remote Ping requests retain a two-token
 burst and one-token refill per half idle interval. An exact authenticated Pong
