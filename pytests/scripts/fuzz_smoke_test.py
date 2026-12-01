@@ -204,11 +204,27 @@ class FuzzSmokeTests(unittest.TestCase):
         self.assertIn("group: numeric-v1-fuzz-${{ github.sha }}", workflow)
         self.assertIn("cancel-in-progress: false", workflow)
 
+    def test_hosted_numeric_job_provisions_capacity_before_fuzzing(self) -> None:
+        """The hosted job must fit the sanitizer build and enforce its fuzz budget."""
+
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("runs-on: ubuntu-24.04", workflow)
+        self.assertIn("RUNNER_ENVIRONMENT: ${{ runner.environment }}", workflow)
+        self.assertLess(
+            workflow.index("python3 -I -S ci/provision_hosted_build_swap.py"),
+            workflow.index("scripts/fuzz_smoke.sh --strict --numeric-v1-only"),
+        )
+        for setting in ('RUNS: "10000"', 'FUZZ_MAX_TOTAL_TIME: "60"',
+                        'FUZZ_RSS_LIMIT_MB: "3072"', 'FUZZ_CODEGEN_UNITS: "16"'):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, workflow)
+
     def test_dedicated_workflow_covers_every_numeric_semantics_input(self) -> None:
         """Compiler, ABI, fixture, syscall-test, and spec edits all trigger fuzzing."""
 
         workflow = WORKFLOW.read_text(encoding="utf-8")
         required_paths = (
+            '"ci/provision_hosted_build_swap.py"',
             '"crates/kotodama_lang/src/**"',
             '"crates/kotodama_lang/tests/**"',
             '"crates/ivm/fuzz/**"',
