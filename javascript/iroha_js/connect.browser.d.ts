@@ -184,7 +184,8 @@ export interface BrowserConnectAppSession {
   ): Promise<Uint8Array>;
   /** The approved account's off-chain signing key; rejects with `SIGNING_KEY_REQUIRED` without one. */
   accountSigningKey(): Promise<AccountSigningKey>;
-  close(reason?: string): void;
+  /** Ends local use immediately. Resolves on peer transport teardown or after the bounded delivery wait. */
+  close(reason?: string): Promise<void>;
 }
 
 export interface BrowserConnectCanonicalRequestAuth {
