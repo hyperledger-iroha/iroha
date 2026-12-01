@@ -11658,6 +11658,23 @@ fn message_context_is_preserved_in_status() {
     assert_eq!(status.transaction_hash(), Some("hash-ctx"));
 }
 #[test]
+fn outbox_timestamp_preserves_utc_to_microsecond_precision() {
+    let epoch = SystemTime::UNIX_EPOCH;
+    for (time, expected) in [
+        (epoch, "1970-01-01T00:00:00Z"),
+        (
+            epoch + Duration::new(1_704_067_200, 123_456_789),
+            "2024-01-01T00:00:00.123456Z",
+        ),
+        (
+            epoch - Duration::from_nanos(1),
+            "1969-12-31T23:59:59.999999Z",
+        ),
+    ] {
+        assert_eq!(crate::xml_timestamp(time), expected);
+    }
+}
+#[test]
 fn payment_outbox_xml_uses_durable_amount_currency_and_escapes_reasons() {
     let (runtime, _reference_file) = payment_runtime_with_bic_reference(sample_config());
     let msg = native_payment_message(

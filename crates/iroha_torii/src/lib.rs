@@ -29358,7 +29358,10 @@ fn iso_outbox_validation_error(message: impl Into<String>) -> Error {
     ))
 }
 fn xml_timestamp(time: SystemTime) -> String {
-    OffsetDateTime::from(time)
+    // ISO 20022 messages carry at most six fractional second digits.
+    let timestamp = OffsetDateTime::from(time);
+    let submicrosecond = time::Duration::nanoseconds(i64::from(timestamp.nanosecond() % 1_000));
+    (timestamp - submicrosecond)
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
