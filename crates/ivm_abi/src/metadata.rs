@@ -1453,18 +1453,29 @@ impl EmbeddedContractDebugInfoV1 {
     }
 }
 impl EmbeddedContractInterfaceV1 {
+    /// Encode the complete canonical `CNTR` section.
     #[must_use]
     pub fn encode_section(&self) -> Vec<u8> {
-        let payload = norito::encode_canonical(self)
+        self.encode_section_with_prefix(Vec::new())
+    }
+
+    /// Encode the supplied prefix followed by `CNTR`, its frame length, and the canonical frame.
+    /// The length counts the complete Norito frame, whose bytes are independent of the prefix.
+    ///
+    /// # Panics
+    /// Panics if canonical encoding fails or the frame exceeds the section's `u32` length.
+    #[must_use]
+    pub fn encode_section_with_prefix(&self, mut prefix: Vec<u8>) -> Vec<u8> {
+        prefix.extend_from_slice(&CONTRACT_INTERFACE_SECTION_MAGIC);
+        let length_start = prefix.len();
+        prefix.extend_from_slice(&0_u32.to_le_bytes());
+        let frame_start = prefix.len();
+        let mut out = norito::encode_canonical_with_prefix(self, &prefix)
             .expect("embedded contract interface canonical encoding must succeed");
-        let payload_len =
-            u32::try_from(payload.len()).expect("embedded contract interface exceeds u32");
-        let mut section =
-            Vec::with_capacity(CONTRACT_INTERFACE_SECTION_HEADER_SIZE + payload.len());
-        section.extend_from_slice(&CONTRACT_INTERFACE_SECTION_MAGIC);
-        section.extend_from_slice(&payload_len.to_le_bytes());
-        section.extend_from_slice(&payload);
-        section
+        let frame_len = u32::try_from(out.len() - frame_start)
+            .expect("embedded contract interface exceeds u32");
+        out[length_start..frame_start].copy_from_slice(&frame_len.to_le_bytes());
+        out
     }
 }
 /// Execution mode flags used in the metadata header.
@@ -2507,6 +2518,10 @@ mod tests {
             }],
         };
         let section = interface.encode_section();
+        let frame =
+            norito::encode_canonical(&interface).expect("encode independent canonical frame");
+        let reference = test_section(CONTRACT_INTERFACE_SECTION_MAGIC, &frame);
+        assert_eq!(section, reference);
         let (decoded, next_offset) =
             parse_contract_interface_section(&section, 0).expect("parse CNTR section");
         assert_eq!(next_offset, section.len());
@@ -2516,6 +2531,20 @@ mod tests {
                 norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN,
             );
             assert_eq!(interface.encode_section(), section);
+            let metadata = ProgramMetadata::default();
+            for prefix in [
+                vec![0xca, 0xfe, 0x00],
+                metadata.encode(),
+                crate::baseline::encode_header(&metadata, 0),
+            ] {
+                let encoded = interface.encode_section_with_prefix(prefix.clone());
+                assert_eq!(&encoded[..prefix.len()], prefix.as_slice());
+                assert_eq!(&encoded[prefix.len()..], reference.as_slice());
+                let (decoded, end) = parse_contract_interface_section(&encoded, prefix.len())
+                    .expect("parse CNTR at its prefix offset");
+                assert_eq!(decoded, interface);
+                assert_eq!(end, encoded.len());
+            }
         }
         let alternate = test_section(
             CONTRACT_INTERFACE_SECTION_MAGIC,
