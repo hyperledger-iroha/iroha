@@ -1050,14 +1050,39 @@ mod tests {
             damaged,
             "a lost-custody refusal writes nothing"
         );
-        // The source root reads only its own retained objects.
+        // The repeated removal from the source root reads the successor descriptor already
+        // indexed under that root. With both of its copies lost it is custody loss, as in
+        // `repeated_removal_requires_readable_successor_custody`: never a fresh derivation,
+        // and nothing is written.
         let (expected, checkpoint) = selected(&mut provider, &slot, parameters, wallet);
         let source_again =
             stage_transfer_maps(&mut provider, &slot, expected, checkpoint, |maps| {
                 maps.remove(Role::Pending, full, word(9))
-            })
-            .unwrap();
-        assert_eq!(source_again, removed);
+            });
+        assert!(
+            matches!(
+                source_again,
+                Err(ProviderError::UnavailableCustodyData { .. })
+            ),
+            "{source_again:?}"
+        );
+        assert_eq!(
+            snapshot(&root),
+            damaged,
+            "the refused repeated removal writes nothing"
+        );
+        // The source root itself reads only its own retained objects: its member is still
+        // answered while the successor descriptor is lost.
+        let (expected, checkpoint) = selected(&mut provider, &slot, parameters, wallet);
+        stage_transfer_maps(&mut provider, &slot, expected, checkpoint, |maps| {
+            assert_eq!(
+                maps.member_or_low(Role::Pending, full, word(9))?.0.value,
+                word(90)
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(snapshot(&root), damaged, "reading the source root writes nothing");
     }
 
     /// Exact copy of a retained custody tree into an owner-only scratch root.
