@@ -2,8 +2,8 @@
 """Enforce the Kotodama V1 Criterion regression budget.
 
 The gate compares every current compiler/runtime workload against Criterion's
-runner-local ``base`` samples captured from the clean reset anchor. Missing or
-malformed samples fail closed. A workload fails when its median is more than
+runner-local samples from the reset anchor and the five-query reference.
+Missing or malformed samples fail closed. A workload fails when its median is more than
 five percent slower, and List sugar has an independent zero-slowdown check
 against its manual-loop counterpart. Candidate samples can never be captured
 as a portable or self baseline.
@@ -26,16 +26,21 @@ from typing import Mapping, Sequence
 
 MAX_REGRESSION = 0.05
 LIST_SUGAR_MAX_SLOWDOWN = 0.0
-# The user-selected reset anchor is the untouched comparison baseline. It
-# contains the complete current benchmark inventory and its original lockfile.
+# The original reset anchor supplies all compiler and runtime samples except
+# the five ledger queries, whose canonical predicates its decoder rejects.
 BASELINE_SHA = "fc09b635df385d0488067f09baaa92a8d16fa124"
 BASELINE_CARGO_LOCK_SHA256 = (
     "0ddb3f3938cf32035371317100674cd1601c3cb41232237f7a7d28b3aeab6222"
 )
+# The query reference includes both the short-predicate fix and its build repair.
+QUERY_BASELINE_SHA = "71ff9dce58863adc5f6a2278a53362c7ea437e37"
+QUERY_BASELINE_CARGO_LOCK_SHA256 = (
+    "71df4943f58ae56f1a6f5286962ed02ae21b5c1940ac8d3bede09dc10dd424d2"
+)
 CANDIDATE_CARGO_LOCK_SHA256 = (
     "ce91bd7a60bf2231777bb8114a43fcc28521d800eb09663963b24e833765cbad"
 )
-EVIDENCE_SCHEMA = "iroha.kotodama.performance.v1"
+EVIDENCE_SCHEMA = "iroha.kotodama.performance.v2"
 LIST_SUGAR_BENCHMARK = "kotodama_list_comprehension_runtime_64"
 LIST_MANUAL_BENCHMARK = "kotodama_list_manual_runtime_64"
 DECIMAL_BENCHMARKS = (
@@ -63,10 +68,11 @@ SOURCE_BOUND_BENCHMARKS = (
     + RUNTIME_PHASE_BENCHMARKS
 )
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+TYPED_QUERY_SOURCE_PATH = Path("crates/iroha_core/benches/queries.rs")
 BENCHMARK_SOURCE_PATHS = (
     Path("crates/ivm/benches/bench_kotodama.rs"),
     Path("crates/iroha_core/benches/kotodama_runtime_cache.rs"),
-    Path("crates/iroha_core/benches/queries.rs"),
+    TYPED_QUERY_SOURCE_PATH,
 )
 BENCHMARK_SOURCES = tuple(
     REPOSITORY_ROOT / relative for relative in BENCHMARK_SOURCE_PATHS
@@ -141,8 +147,7 @@ REPRESENTATIVE_BENCHMARKS = (
     "kotodama_core_runtime_warm_add",
 )
 
-# The clean anchor contains the complete current inventory, so every required
-# candidate identity has a native baseline sample.
+# Every required candidate identity needs a sample from its assigned reference.
 REGRESSION_BENCHMARKS = REPRESENTATIVE_BENCHMARKS
 QUANTITY_ROUND_BENCHMARKS = (
     "kotodama_quantity_div_round_floor",
@@ -313,17 +318,11 @@ def _sha256_regular_file(path: Path, label: str) -> str:
     return digest.hexdigest()
 
 
-def validate_baseline_provenance(
-    baseline_root: Path,
-    candidate_sources: Sequence[Path] = BENCHMARK_SOURCES,
-) -> None:
-    """Require an exact source and lockfile identity before median comparison.
+def _authenticated_baseline_root(
+    baseline_root: Path, expected_revision: str, expected_lock: str | None
+) -> Path:
+    """Authenticate a clean historical checkout and its own original lockfile."""
 
-    The selected baseline commit and its original ``Cargo.lock`` digest are
-    policy-pinned; both must match before runner-local timing evidence is read.
-    """
-
-    expected_lock = BASELINE_CARGO_LOCK_SHA256
     if expected_lock is None:
         raise GateError(
             "authenticated baseline Cargo.lock provenance is unavailable; "
@@ -343,10 +342,10 @@ def validate_baseline_provenance(
         raise GateError(f"baseline checkout is not a directory: {root}")
 
     revision = _git_head(root)
-    if revision != BASELINE_SHA:
+    if revision != expected_revision:
         raise GateError(
             "baseline checkout revision mismatch: "
-            f"expected {BASELINE_SHA}, got {revision}"
+            f"expected {expected_revision}, got {revision}"
         )
     _require_git_paths_clean(root, ())
 
@@ -359,10 +358,42 @@ def validate_baseline_provenance(
             f"expected {expected_lock}, got {actual_lock}"
         )
 
+    return root
+
+
+def validate_baseline_provenance(
+    baseline_root: Path, candidate_sources: Sequence[Path] = BENCHMARK_SOURCES
+) -> None:
+    """Authenticate the reset anchor and check its complete workload inventory."""
+
+    root = _authenticated_baseline_root(
+        baseline_root, BASELINE_SHA, BASELINE_CARGO_LOCK_SHA256
+    )
     validate_revision_inventories(
         base_sources=_benchmark_sources_at(root),
         candidate_sources=candidate_sources,
     )
+
+
+def validate_query_baseline_provenance(
+    query_baseline_root: Path, candidate_sources: Sequence[Path] = BENCHMARK_SOURCES
+) -> None:
+    """Authenticate the five query identities, their timed code and raw-query preflight."""
+
+    root = _authenticated_baseline_root(
+        query_baseline_root, QUERY_BASELINE_SHA, QUERY_BASELINE_CARGO_LOCK_SHA256
+    )
+    sources = (root / TYPED_QUERY_SOURCE_PATH,)
+    text = _read_sources(sources, "query baseline")
+    for name, body in _typed_query_bodies(text, "query baseline").items():
+        body_digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        if body_digest != BASELINE_TIMED_BODY_SHA256[name]:
+            raise GateError(f"query baseline timed-body drift for {name}")
+    validate_typed_query_raw_entity_contract(sources, candidate_sources)
+    if _typed_query_timed_body(sources, "query baseline") != _typed_query_timed_body(
+        candidate_sources, "candidate"
+    ):
+        raise GateError("query baseline and candidate timed workloads differ")
 
 
 def validate_candidate_provenance(
@@ -431,6 +462,12 @@ def validate_candidate_provenance(
     return revision, lock_digest
 
 
+def _baseline_slot(name: str) -> str:
+    """Return the Criterion slot that only this workload's historical revision writes."""
+
+    return "query-base" if name in TYPED_QUERY_BENCHMARKS else "base"
+
+
 def criterion_estimates_sha256(criterion_dir: Path) -> str:
     """Hash every required base/new estimate with its relative path."""
 
@@ -441,7 +478,7 @@ def criterion_estimates_sha256(criterion_dir: Path) -> str:
         )
     digest = hashlib.sha256()
     for name in sorted(REGRESSION_BENCHMARKS):
-        for sample in ("base", "new"):
+        for sample in (_baseline_slot(name), "new"):
             relative_path = Path(name, sample, "estimates.json")
             current = criterion_dir
             for component in relative_path.parts[:-1]:
@@ -492,9 +529,15 @@ def write_evidence_report(
         "threshold": threshold,
         "benchmark_count": len(comparisons),
         "criterion_estimates_sha256": criterion_estimates_sha256(criterion_dir),
-        "baseline": {
-            "revision": BASELINE_SHA,
-            "cargo_lock_sha256": BASELINE_CARGO_LOCK_SHA256,
+        "baselines": {
+            BASELINE_SHA: {
+                "criterion_slot": "base",
+                "cargo_lock_sha256": BASELINE_CARGO_LOCK_SHA256,
+            },
+            QUERY_BASELINE_SHA: {
+                "criterion_slot": "query-base",
+                "cargo_lock_sha256": QUERY_BASELINE_CARGO_LOCK_SHA256,
+            },
         },
         "candidate": {
             "revision": candidate_revision,
@@ -508,6 +551,9 @@ def write_evidence_report(
         "comparisons": [
             {
                 "name": row.name,
+                "baseline_revision": (
+                    QUERY_BASELINE_SHA if row.name in TYPED_QUERY_BENCHMARKS else BASELINE_SHA
+                ),
                 "baseline_ns": row.baseline_ns,
                 "measured_ns": row.measured_ns,
                 "change": row.change,
@@ -807,6 +853,24 @@ def _typed_query_identity_binding(text: str, name: str, revision: str) -> str:
     return " ".join(text[declaration : declaration_close + 1].split())
 
 
+def _typed_query_bodies(text: str, revision: str) -> dict[str, str]:
+    """Bind each of the five query identities to its actual Criterion closure."""
+
+    typed_invocation = _criterion_invocation(
+        text,
+        TYPED_QUERY_BENCHMARK_MARKER,
+        revision,
+        "typed-query family",
+    )
+    typed_body = _criterion_timed_closure(
+        typed_invocation, revision, "typed-query family"
+    )
+    return {
+        name: f"{_typed_query_identity_binding(text, name, revision)} => {typed_body}"
+        for name in TYPED_QUERY_BENCHMARKS
+    }
+
+
 def _benchmark_timed_bodies_from_text(text: str, revision: str) -> dict[str, str]:
     """Extract every baseline-comparable native Criterion timed closure."""
 
@@ -853,18 +917,7 @@ def _benchmark_timed_bodies_from_text(text: str, revision: str) -> dict[str, str
         binding = _quoted_identity_binding(text, name, revision)
         bodies[name] = f"{binding} => {quantity_body}"
 
-    typed_invocation = _criterion_invocation(
-        text,
-        TYPED_QUERY_BENCHMARK_MARKER,
-        revision,
-        "typed-query family",
-    )
-    typed_body = _criterion_timed_closure(
-        typed_invocation, revision, "typed-query family"
-    )
-    for name in TYPED_QUERY_BENCHMARKS:
-        binding = _typed_query_identity_binding(text, name, revision)
-        bodies[name] = f"{binding} => {typed_body}"
+    bodies.update(_typed_query_bodies(text, revision))
 
     if set(bodies) != set(REGRESSION_BENCHMARKS):
         missing = sorted(set(REGRESSION_BENCHMARKS) - set(bodies))
@@ -1159,14 +1212,16 @@ def read_current_samples(
 def read_criterion_base(
     criterion_dir: Path, benchmarks: Sequence[str]
 ) -> dict[str, float]:
-    """Read Criterion's previous-run ``base`` medians."""
+    """Read each assigned historical slot and reject samples in the other one."""
 
-    return {
-        name: read_criterion_median(
-            criterion_dir / name / "base" / "estimates.json"
-        )
-        for name in benchmarks
-    }
+    medians = {}
+    for name in benchmarks:
+        slot = _baseline_slot(name)
+        other = criterion_dir / name / ("base" if slot == "query-base" else "query-base")
+        if other.is_symlink() or other.exists():
+            raise GateError(f"{name} contains a sample from the wrong historical slot: {other}")
+        medians[name] = read_criterion_median(criterion_dir / name / slot / "estimates.json")
+    return medians
 
 
 def compare_samples(
@@ -1260,6 +1315,12 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
             "must match before comparison"
         ),
     )
+    parser.add_argument(
+        "--query-baseline-root",
+        type=Path,
+        required=True,
+        help="exact historical checkout used to measure the five typed ledger queries",
+    )
     parser.add_argument("--threshold", type=float, default=MAX_REGRESSION)
     parser.add_argument(
         "--candidate-root",
@@ -1304,6 +1365,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         validate_benchmark_policy()
         validate_baseline_provenance(args.baseline_root)
+        validate_query_baseline_provenance(args.query_baseline_root)
         current = read_current_samples(
             args.criterion_dir, REPRESENTATIVE_BENCHMARKS
         )

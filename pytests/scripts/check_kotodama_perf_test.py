@@ -62,9 +62,8 @@ def write_estimate(path: Path, median: float) -> None:
 
 def populate(root: Path, sample: str, multiplier: float = 1.0) -> None:
     for index, name in enumerate(PERF.REPRESENTATIVE_BENCHMARKS, start=1):
-        write_estimate(
-            root / name / sample / "estimates.json", index * 1000.0 * multiplier
-        )
+        slot = "query-base" if sample == "base" and name.startswith("typed_core_query_") else sample
+        write_estimate(root / name / slot / "estimates.json", index * 1000.0 * multiplier)
 
 
 class KotodamaPerfGateTests(unittest.TestCase):
@@ -81,18 +80,22 @@ class KotodamaPerfGateTests(unittest.TestCase):
         """Run sample checks with the provenance boundary mocked as satisfied."""
 
         baseline = self.root / "baseline"
-        with mock.patch.object(
-            PERF, "validate_baseline_provenance"
-        ) as validate:
+        with (
+            mock.patch.object(PERF, "validate_baseline_provenance") as validate,
+            mock.patch.object(PERF, "validate_query_baseline_provenance") as validate_queries,
+        ):
             result = PERF.main(
                 [
                     "--criterion-dir",
                     str(self.root),
                     "--baseline-root",
                     str(baseline),
+                    "--query-baseline-root",
+                    str(self.root / "query-baseline"),
                 ]
             )
         validate.assert_called_once_with(baseline)
+        validate_queries.assert_called_once_with(self.root / "query-baseline")
         return result
 
     def test_gate_accepts_five_percent_and_rejects_more(self) -> None:
@@ -119,7 +122,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         self.assertEqual(self.run_gate(), 1)
 
     def test_portable_and_self_baseline_cli_paths_are_rejected(self) -> None:
-        common = ["--baseline-root", str(self.root / "baseline")]
+        common = ["--baseline-root", str(self.root / "baseline"), "--query-baseline-root", str(self.root / "query-baseline")]
         for option in ("--baseline", "--write-baseline"):
             with self.subTest(option=option):
                 with (
@@ -155,6 +158,8 @@ class KotodamaPerfGateTests(unittest.TestCase):
                     str(self.root),
                     "--baseline-root",
                     str(self.root / "baseline"),
+                    "--query-baseline-root",
+                    str(self.root / "query-baseline"),
                 ]
             )
         self.assertEqual(result, 1)
@@ -805,11 +810,54 @@ class KotodamaPerfGateTests(unittest.TestCase):
         )
         for name in PERF.REGRESSION_BENCHMARKS:
             with self.subTest(name=name):
-                sample = self.root / name / "base" / "estimates.json"
+                slot = "query-base" if name.startswith("typed_core_query_") else "base"
+                sample = self.root / name / slot / "estimates.json"
                 baseline_median = PERF.read_criterion_median(sample)
                 sample.unlink()
                 self.assertEqual(self.run_gate(), 1)
                 write_estimate(sample, baseline_median)
+
+    def test_reference_slots_cannot_be_substituted_or_pooled(self) -> None:
+        populate(self.root, "base")
+        for name, slot, wrong in (
+            ("typed_core_query_nfts_page_64", "query-base", "base"),
+            ("kotodama_core_runtime_warm_add", "base", "query-base"),
+        ):
+            with self.subTest(name=name):
+                expected = self.root / name / slot / "estimates.json"
+                misplaced = self.root / name / wrong / "estimates.json"
+                write_estimate(misplaced, 1.0)
+                with self.assertRaisesRegex(PERF.GateError, "wrong historical slot"):
+                    PERF.read_criterion_base(self.root, [name])
+                expected.unlink()
+                with self.assertRaisesRegex(PERF.GateError, "wrong historical slot"):
+                    PERF.read_criterion_base(self.root, [name])
+
+    def test_query_reference_requires_its_revision_lock_and_five_workloads(self) -> None:
+        query_root = self.root / "query-reference"
+        query = query_root / PERF.BENCHMARK_SOURCE_PATHS[-1]
+        query.parent.mkdir(parents=True)
+        query.write_bytes(PERF.BENCHMARK_SOURCES[-1].read_bytes())
+        lock = query_root / "Cargo.lock"
+        lock.write_bytes(b"query fixture lock")
+        with (
+            mock.patch.object(PERF, "_require_git_paths_clean") as clean,
+            mock.patch.object(PERF, "_git_head", return_value=PERF.QUERY_BASELINE_SHA) as head,
+            mock.patch.object(PERF, "QUERY_BASELINE_CARGO_LOCK_SHA256", hashlib.sha256(lock.read_bytes()).hexdigest()),
+        ):
+            PERF.validate_query_baseline_provenance(query_root)
+            clean.assert_called_once_with(query_root.resolve(), ())
+            head.return_value = PERF.BASELINE_SHA
+            with self.assertRaisesRegex(PERF.GateError, "revision mismatch"):
+                PERF.validate_query_baseline_provenance(query_root)
+            head.return_value = PERF.QUERY_BASELINE_SHA
+            lock.write_bytes(b"substituted")
+            with self.assertRaisesRegex(PERF.GateError, "digest mismatch"):
+                PERF.validate_query_baseline_provenance(query_root)
+            lock.write_bytes(b"query fixture lock")
+            query.write_text(query.read_text().replace("typed_core_query_nfts_page_64", "missing_query"))
+            with self.assertRaisesRegex(PERF.GateError, "binding must be unique"):
+                PERF.validate_query_baseline_provenance(query_root)
 
     def test_baseline_root_is_required(self) -> None:
         with (
@@ -817,6 +865,9 @@ class KotodamaPerfGateTests(unittest.TestCase):
             self.assertRaises(SystemExit),
         ):
             PERF.parse_args([])
+        for provided in ("--query-baseline-root", "--baseline-root"):
+            with self.subTest(provided=provided), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                PERF.parse_args([provided, str(self.root)])
 
     def test_create_only_evidence_report_binds_candidate_and_estimates(
         self,
@@ -833,6 +884,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
 
         with (
             mock.patch.object(PERF, "validate_baseline_provenance"),
+            mock.patch.object(PERF, "validate_query_baseline_provenance"),
             mock.patch.object(
                 PERF,
                 "validate_candidate_provenance",
@@ -846,6 +898,8 @@ class KotodamaPerfGateTests(unittest.TestCase):
                     str(self.root),
                     "--baseline-root",
                     str(baseline),
+                    "--query-baseline-root",
+                    str(self.root / "query-baseline"),
                     "--candidate-root",
                     str(candidate),
                     "--expected-candidate-commit",
@@ -866,11 +920,16 @@ class KotodamaPerfGateTests(unittest.TestCase):
             report["criterion_estimates_sha256"],
             PERF.criterion_estimates_sha256(self.root),
         )
-        self.assertEqual(report["baseline"]["revision"], PERF.BASELINE_SHA)
-        self.assertEqual(
-            report["baseline"]["cargo_lock_sha256"],
-            PERF.BASELINE_CARGO_LOCK_SHA256,
-        )
+        self.assertEqual(set(report["baselines"]), {PERF.BASELINE_SHA, PERF.QUERY_BASELINE_SHA})
+        self.assertEqual(report["baselines"][PERF.BASELINE_SHA], {
+            "criterion_slot": "base", "cargo_lock_sha256": PERF.BASELINE_CARGO_LOCK_SHA256,
+        })
+        self.assertEqual(report["baselines"][PERF.QUERY_BASELINE_SHA], {
+            "criterion_slot": "query-base", "cargo_lock_sha256": PERF.QUERY_BASELINE_CARGO_LOCK_SHA256,
+        })
+        for row in report["comparisons"]:
+            expected = PERF.QUERY_BASELINE_SHA if row["name"].startswith("typed_core_query_") else PERF.BASELINE_SHA
+            self.assertEqual(row["baseline_revision"], expected)
         self.assertEqual(report["candidate"]["revision"], candidate_revision)
         self.assertEqual(
             report["candidate"]["cargo_lock_sha256"], candidate_lock
@@ -883,6 +942,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         original = report_path.read_bytes()
         with (
             mock.patch.object(PERF, "validate_baseline_provenance"),
+            mock.patch.object(PERF, "validate_query_baseline_provenance"),
             mock.patch.object(
                 PERF,
                 "validate_candidate_provenance",
@@ -898,6 +958,8 @@ class KotodamaPerfGateTests(unittest.TestCase):
                         str(self.root),
                         "--baseline-root",
                         str(baseline),
+                        "--query-baseline-root",
+                        str(self.root / "query-baseline"),
                         "--candidate-root",
                         str(candidate),
                         "--expected-candidate-commit",
@@ -915,6 +977,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         populate(self.root, "new")
         with (
             mock.patch.object(PERF, "validate_baseline_provenance"),
+            mock.patch.object(PERF, "validate_query_baseline_provenance"),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()) as stderr,
         ):
@@ -924,6 +987,8 @@ class KotodamaPerfGateTests(unittest.TestCase):
                     str(self.root),
                     "--baseline-root",
                     str(self.root / "baseline"),
+                    "--query-baseline-root",
+                    str(self.root / "query-baseline"),
                     "--json-output",
                     str(self.root / "report.json"),
                 ]
@@ -939,6 +1004,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         report = evidence / "report.json"
         with (
             mock.patch.object(PERF, "validate_baseline_provenance"),
+            mock.patch.object(PERF, "validate_query_baseline_provenance"),
             mock.patch.object(
                 PERF, "validate_candidate_provenance"
             ) as validate_candidate,
@@ -951,6 +1017,8 @@ class KotodamaPerfGateTests(unittest.TestCase):
                     str(self.root),
                     "--baseline-root",
                     str(self.root / "baseline"),
+                    "--query-baseline-root",
+                    str(self.root / "query-baseline"),
                     "--candidate-root",
                     str(self.root / "candidate"),
                     "--expected-candidate-commit",
@@ -1039,10 +1107,12 @@ class KotodamaPerfGateTests(unittest.TestCase):
         compiler_args = wrapper["compiler_args"]
         root = self.root / "baseline"
         source = root / wrapper["QUERY_SOURCE"]
-        fixture = self.root / "effective-queries.rs"
+        fixture = self.root.resolve() / "effective-queries.rs"
         for path in PERF.BENCHMARK_SOURCE_PATHS:
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_bytes((ROOT / path).read_bytes())
+        lock = root / "Cargo.lock"
+        lock.write_bytes(b"query fixture lock")
         authorized = wrapper["AUTHORIZED_SETUP"]
         candidate_setup = authorized.replace(b"State::try_new(", b"State::new(")
         self.assertEqual(source.read_bytes().count(candidate_setup), 1)
@@ -1054,8 +1124,9 @@ class KotodamaPerfGateTests(unittest.TestCase):
         with (
             mock.patch.dict(prepare.__globals__, ORIGINAL_QUERY_SHA256=hashlib.sha256(original).hexdigest(),
                             EFFECTIVE_QUERY_SHA256=hashlib.sha256(effective).hexdigest()),
-            mock.patch.object(PERF, "_git_head", return_value=PERF.BASELINE_SHA),
+            mock.patch.object(PERF, "_git_head", return_value=PERF.QUERY_BASELINE_SHA),
             mock.patch.object(PERF, "_require_git_paths_clean"),
+            mock.patch.object(PERF, "QUERY_BASELINE_CARGO_LOCK_SHA256", hashlib.sha256(lock.read_bytes()).hexdigest()),
             mock.patch.dict(os.environ, KOTODAMA_BASELINE_ROOT=str(root), CARGO_MANIFEST_DIR=str(package),
                             KOTODAMA_BASELINE_QUERY_FIXTURE=str(fixture)),
         ):
@@ -1092,6 +1163,9 @@ class KotodamaPerfGateTests(unittest.TestCase):
         fixture = self.root.resolve() / "effective queries.rs"
         fixture.write_text('fn main() { println!("measured effective query fixture"); }\n')
         expected = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        lock = base / "Cargo.lock"
+        lock.write_bytes(b"historical query fixture lock")
+        expected_lock = hashlib.sha256(lock.read_bytes()).hexdigest()
         # Fixture authentication is covered independently. Here real Cargo and rustc
         # supply the artifact messages, dep-info and the binary that Cargo actually runs.
         adapter = self.root / "rustc-fixture.py"
@@ -1109,7 +1183,11 @@ class KotodamaPerfGateTests(unittest.TestCase):
         command = ["cargo", "bench", "--offline", "--features", "bench,iroha-core-tests",
                    "--bench", "queries", "--message-format=json-render-diagnostics"]
         with (
-            mock.patch.dict(verify.__globals__, EFFECTIVE_QUERY_SHA256=expected),
+            mock.patch.dict(verify.__globals__, EFFECTIVE_QUERY_SHA256=expected,
+                            ORIGINAL_QUERY_SHA256=hashlib.sha256(original.read_bytes()).hexdigest()),
+            mock.patch.object(PERF, "_git_head", return_value=PERF.QUERY_BASELINE_SHA),
+            mock.patch.object(PERF, "_require_git_paths_clean"),
+            mock.patch.object(PERF, "QUERY_BASELINE_CARGO_LOCK_SHA256", expected_lock),
             mock.patch.dict(os.environ, {
                 "KOTODAMA_BASELINE_ROOT": str(base), "CARGO_TARGET_DIR": str(target),
                 "KOTODAMA_BASELINE_QUERY_FIXTURE": str(fixture), "RUSTC_WRAPPER": str(adapter),
@@ -1120,11 +1198,13 @@ class KotodamaPerfGateTests(unittest.TestCase):
             log.write_text(built)
             verify(log, receipt, measured=False)
             identity = json.loads(receipt.read_text())
+            self.assertEqual(identity["revision"], PERF.QUERY_BASELINE_SHA)
+            self.assertEqual(identity["cargo_lock_sha256"], expected_lock)
             binary = Path(identity["executable"])
             dep_info = binary.with_suffix(".d")
             self.assertEqual(identity["executable_sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
             self.assertEqual(identity["compiled_input_sha256"], expected)
-            measured = subprocess.run([*command, "--", "typed_core_query_", "--save-baseline", "base"],
+            measured = subprocess.run([*command, "--", "typed_core_query_", "--save-baseline", "query-base"],
                                       cwd=package, check=True, capture_output=True, text=True).stdout
             self.assertIn("measured effective query fixture", measured)
             log.write_text(measured)
@@ -1297,9 +1377,25 @@ class KotodamaPerfGateTests(unittest.TestCase):
         workflow = (
             ROOT / ".github" / "workflows" / "kotodama_perf.yml"
         ).read_text(encoding="utf-8")
-        representative_job = workflow.split(
+        representative_job, release_jobs = workflow.split(
             "  representative-regression:\n", 1
-        )[1]
+        )[1].split("  release-artifacts:\n", 1)
+        release_job, aggregate_job = release_jobs.split("  performance-and-release-gate:\n", 1)
+        self.assertIn("    name: Measure representative performance\n", representative_job)
+        self.assertIn("    needs: representative-regression\n", release_job)
+        self.assertIn("    name: representative-regression\n", aggregate_job)
+        self.assertIn("    needs: [representative-regression, release-artifacts]\n", aggregate_job)
+        self.assertIn("    if: ${{ always() }}\n", aggregate_job)
+        self.assertIn("MEASUREMENTS: ${{ needs.representative-regression.result }}", aggregate_job)
+        self.assertIn("RELEASE_ARTIFACTS: ${{ needs.release-artifacts.result }}", aggregate_job)
+        self.assertEqual(
+            aggregate_job.split("        run: |\n", 1)[1].strip(),
+            'test "$MEASUREMENTS" = success && test "$RELEASE_ARTIFACTS" = success',
+        )
+        for job in (representative_job, release_job, aggregate_job):
+            self.assertNotIn("continue-on-error:", job)
+        self.assertIn("- *checkout-candidate", release_job)
+        self.assertIn("- *benchmark-capacity", release_job)
         self.assertIn("      CRITERION_HOME: ${{ github.workspace }}/target-kotodama-perf/criterion", representative_job)
         self.assertIn("      CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-perf\n", representative_job)
         self.assertIn("            baseline -> ../target-kotodama-baseline", representative_job)
@@ -1307,8 +1403,8 @@ class KotodamaPerfGateTests(unittest.TestCase):
         self.assertIn("    runs-on: ubuntu-24.04", representative_job)
         self.assertNotIn("self-hosted", representative_job)
         self.assertIn("candidate/ci/provision_hosted_build_swap.py", representative_job)
-        self.assertIn('install -m 700 -- "$original" "$tool_dir/$tool"', representative_job)
-        self.assertIn('cmp -- "$original" "$tool_dir/$tool"', representative_job)
+        self.assertIn('install -m 700 -- "$original" "$tool_dir/$tool"', release_job)
+        self.assertIn('cmp -- "$original" "$tool_dir/$tool"', release_job)
         self.assertIn('      CARGO_BUILD_JOBS: "1"', representative_job)
         self.assertIn('      RUSTUP_TOOLCHAIN: "1.99.1"', representative_job)
 
@@ -1320,6 +1416,11 @@ class KotodamaPerfGateTests(unittest.TestCase):
         self.assertIn(
             f"          ref: {PERF.BASELINE_SHA}", comparison_step
         )
+        query_checkout = representative_job.split("      - name: Check out query comparison base\n", 1)[1].split("\n      - name:", 1)[0]
+        self.assertIn("path: query-baseline", query_checkout)
+        self.assertIn("ref: ${{ steps.query-reference.outputs.revision }}", query_checkout)
+        self.assertIn("policy['QUERY_BASELINE_SHA']", representative_job)
+        self.assertIn('query_baseline_root=Path("query-baseline")', workflow)
         self.assertNotIn("github.event.pull_request.base.sha", comparison_step)
         self.assertNotIn(
             "github.event.repository.default_branch", comparison_step
@@ -1331,7 +1432,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
             "\n      - name:", 1
         )[0]
         self.assertIn(
-            "for lock in candidate/Cargo.lock baseline/Cargo.lock; do",
+            "for lock in candidate/Cargo.lock baseline/Cargo.lock query-baseline/Cargo.lock; do",
             lock_step,
         )
         self.assertIn(
@@ -1422,22 +1523,32 @@ class KotodamaPerfGateTests(unittest.TestCase):
                 if line.strip().startswith("cargo bench ")
             )
         )
-        self.assertIn("--bench queries -- typed_core_query_", base_step)
+        self.assertNotIn("--bench queries", base_step)
+        query_marker = "      - name: Measure query base revision\n"
+        self.assertEqual(workflow.count(query_marker), 1)
+        query_step = workflow.split(query_marker, 1)[1].split("\n      - name:", 1)[0]
+        self.assertLess(workflow.index(base_marker), workflow.index(query_marker))
+        self.assertIn("working-directory: query-baseline", query_step)
+        self.assertIn("CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-query-baseline", query_step)
+        self.assertIn("KOTODAMA_BASELINE_ROOT: ${{ github.workspace }}/query-baseline", query_step)
+        self.assertIn("KOTODAMA_BASELINE_QUERY_FIXTURE: ${{ runner.temp }}/kotodama-baseline-queries.rs", query_step)
+        self.assertNotIn("KOTODAMA_BASELINE_QUERY_FIXTURE", base_step)
+        self.assertIn("query-baseline -> ../target-kotodama-query-baseline", representative_job)
+        self.assertIn("python3 pytests/scripts/kotodama_baseline_rustc_test.py", representative_job)
+        self.assertIn("--bench queries -- typed_core_query_", query_step)
         for marker in ("--record-query-artifact", "--verify-measured-query"):
-            self.assertEqual(base_step.count(marker), 1)
-        self.assertEqual(base_step.count("--message-format=json-render-diagnostics"), 2)
-        self.assertLess(base_step.index("--no-run"), base_step.index("--record-query-artifact"))
-        self.assertLess(base_step.index("--record-query-artifact"), base_step.index("--save-baseline base >"))
-        self.assertLess(base_step.index("--save-baseline base >"), base_step.index("--verify-measured-query"))
-
-        self.assertIn(
-            "-p iroha_core --features bench,iroha-core-tests --bench queries",
-            base_step,
-        )
+            self.assertEqual(query_step.count(marker), 1)
+        self.assertEqual(query_step.count("--message-format=json-render-diagnostics"), 2)
+        self.assertLess(query_step.index("--no-run"), query_step.index("--record-query-artifact"))
+        self.assertLess(query_step.index("--record-query-artifact"), query_step.index("--save-baseline query-base >"))
+        self.assertLess(query_step.index("--save-baseline query-base >"), query_step.index("--verify-measured-query"))
+        self.assertIn("-p iroha_core --features bench,iroha-core-tests --bench queries", query_step)
+        self.assertNotIn("--save-baseline base ", query_step)
+        self.assertNotIn("--save-baseline query-base", base_step)
 
         candidate_marker = "      - name: Measure candidate revision\n"
         self.assertIn("          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-baseline", base_step)
-        self.assertEqual(workflow.count("RUSTC_WRAPPER:"), 1)
+        self.assertEqual(workflow.count("RUSTC_WRAPPER:"), 2)
         self.assertIn(
             "RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py",
             base_step,
@@ -1475,6 +1586,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
             "\n      - name:", 1
         )[0]
         self.assertIn("--baseline-root ../baseline", enforcement_step)
+        self.assertIn("--query-baseline-root ../query-baseline", enforcement_step)
         self.assertIn("--candidate-root .", enforcement_step)
         self.assertIn(
             '--expected-candidate-commit "${{ github.sha }}"',
@@ -1499,6 +1611,8 @@ class KotodamaPerfGateTests(unittest.TestCase):
             '"schema": "iroha.kotodama.performance.workflow.v1"', seal_step
         )
         self.assertIn('manifest = evidence / "SHA256SUMS"', seal_step)
+        self.assertIn('git -C query-baseline rev-parse --verify HEAD', seal_step)
+        self.assertIn('cp -- query-baseline/crates/iroha_core/benches/queries.rs', seal_step)
         self.assertIn('("criterion", criterion)', seal_step)
         self.assertIn('("evidence", evidence)', seal_step)
         self.assertIn("non-regular evidence path", seal_step)
