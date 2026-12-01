@@ -76,23 +76,44 @@ def build(packages: list[str]) -> None:
         print(f"{path}: {path.stat().st_size:,} compressed bytes", flush=True)
 
 
+def workers_for(tests: set[tuple[str, str, str]]) -> list[dict]:
+    """Spread auxiliary runnable cases round-robin across the one prebuilt archive."""
+    workers = [{"index": i, "partition": f"hash:{i}/{PARTITIONS}"} for i in range(1, PARTITIONS + 1)]
+    # nextest slice partitions the matching tests across binaries. Even a one-test
+    # auxiliary selection gets a nonempty worker, so --no-tests=fail stays strict.
+    count = min(PARTITIONS, sum(package != PRIVACY for package, _, _ in tests))
+    workers.extend({"index": f"other-{i}", "partition": f"slice:{i}/{count}"} for i in range(1, count + 1))
+    return workers
+
+
+def suite_cases(report: dict, packages: set[str]) -> dict:
+    """Keep every binary and test identity, including ignored and empty harnesses."""
+    return {
+        (suite["package-name"], binary): {name: case["ignored"] for name, case in suite["testcases"].items()}
+        for binary, suite in report["rust-suites"].items() if suite["package-name"] in packages
+    }
+
+
 def verify(root: Path, packages: set[str]) -> None:
     """Require disjoint, successful receipts that cover the full resolved Cargo test suite."""
-    expected_files = {f"partition-{i}.json" for i in range(1, PARTITIONS + 1)}
-    if {path.name for path in root.glob("partition-*.json")} != expected_files:
-        raise ValueError("missing or unexpected privacy test partition")
-    expected = inventory(root / "complete.json", packages)
+    complete = json.loads((root / "complete.json").read_text(encoding="utf-8"))
+    expected = selected_tests(complete, packages, partition=False)
+    workers = workers_for(expected)
+    expected_files = {"complete.json", *(f"partition-{row['index']}.json" for row in workers)}
+    if {path.name for path in root.glob("*.json")} != expected_files:
+        raise ValueError("missing or unexpected test partition receipt")
     seen = set()
-    for name in sorted(expected_files):
-        tests = inventory(root / name, {PRIVACY}, partition=True)
+    for row in workers:
+        index = row["index"]
+        allowed = packages - {PRIVACY} if isinstance(index, str) else {PRIVACY}
+        name = f"partition-{index}.json"
+        report = json.loads((root / name).read_text(encoding="utf-8"))
+        tests = selected_tests(report, allowed, partition=True)
+        if suite_cases(report, allowed) != suite_cases(complete, allowed):
+            raise ValueError(f"test declarations differ in {name}")
         if seen.intersection(tests):
-            raise ValueError(f"duplicate privacy tests in {name}")
+            raise ValueError(f"duplicate tests in {name}")
         seen.update(tests)
-    other = root / "other.json"
-    if other.is_file() != any(package != PRIVACY for package, _, _ in expected):
-        raise ValueError("missing or unexpected auxiliary test receipt")
-    if other.is_file():
-        seen.update(inventory(other, packages - {PRIVACY}))
     if seen != expected:
         raise ValueError(f"test coverage differs: missing={sorted(expected - seen)}, extra={sorted(seen - expected)}")
     print(f"All {len(seen)} runnable tests covered once")
@@ -114,13 +135,10 @@ if __name__ == "__main__":
     elif args.verify:
         verify(args.verify, set(packages))
     else:
-        workers = [{"index": i, "partition": f"hash:{i}/{PARTITIONS}"} for i in range(1, PARTITIONS + 1)]
+        expected = inventory(args.plan, set(packages)) if args.plan else set()
+        workers = workers_for(expected)
         if args.plan:
-            expected = inventory(args.plan, set(packages))
-            other = any(package != PRIVACY for package, _, _ in expected)
-            if other:
-                workers.append({"index": "other", "partition": ""})
-            print(f"has_other={str(other).lower()}")
+            print(f"has_other={str(len(workers) > PARTITIONS).lower()}")
             print("matrix=" + json.dumps({"include": workers}))
         else:
             print(json.dumps({"include": workers}))

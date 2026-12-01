@@ -1532,7 +1532,9 @@ def test_privacy_only_keeps_its_original_compile_budget_and_binary_boundary() ->
 
 @pytest.mark.parametrize(
     "fault", ["none", "missing", "extra", "duplicate", "omitted", "filter", "wrong-package",
-              "with-auxiliary", "missing-auxiliary", "unexpected-auxiliary"],
+              "with-auxiliary", "missing-auxiliary", "unexpected-auxiliary",
+              "with-many-auxiliary", "duplicate-auxiliary", "omitted-auxiliary", "wrong-auxiliary-package",
+              "missing-ignored", "missing-empty-binary", "missing-filtered-case"],
 )
 def test_privacy_partitions_require_every_runnable_test_exactly_once(tmp_path: Path, fault: str) -> None:
     """Exercise the workflow's matrix producer and final gate against missing or narrowed workers."""
@@ -1561,27 +1563,57 @@ def test_privacy_partitions_require_every_runnable_test_exactly_once(tmp_path: P
                  "testcases": names}
         if fault == "wrong-package" and index == 1:
             suite["package-name"] = "iroha_core"
-        return json.dumps({"test-count": len(names), "rust-suites": {"unit": suite}})
+        empty = {"status": "listed", "binary-id": "empty", "package-name": "iroha_core_privacy", "testcases": {}}
+        suites = {"unit": suite, "empty": empty}
+        if fault == "missing-ignored" and index == 1:
+            del names["ignored"]
+        if fault == "missing-filtered-case" and index == 2:
+            del names["test_1"]
+        if fault == "missing-empty-binary" and index == 1:
+            del suites["empty"]
+        return json.dumps({"test-count": len(names), "rust-suites": suites})
 
     complete = json.loads(inventory(None))
     packages = "iroha_core_privacy"
+    auxiliary_count = (count + 3 if fault in ("with-many-auxiliary", "duplicate-auxiliary",
+                                               "omitted-auxiliary", "wrong-auxiliary-package") else 1)
     auxiliary = {"status": "listed", "binary-id": "integration", "package-name": "iroha_execution_stark",
-                 "testcases": {"proof": {"ignored": False, "filter-match": {"status": "matches"}}}}
-    if fault in ("with-auxiliary", "missing-auxiliary"):
+                 "testcases": {f"proof_{i}": {"ignored": False, "filter-match": {"status": "matches"}}
+                               for i in range(auxiliary_count)}}
+    has_auxiliary = fault in ("with-auxiliary", "missing-auxiliary") or auxiliary_count > 1
+    if has_auxiliary:
         packages += ",iroha_execution_stark"
         complete["rust-suites"]["integration"] = auxiliary
-        complete["test-count"] += 1
-    if fault in ("with-auxiliary", "unexpected-auxiliary"):
-        (tmp_path / "other.json").write_text(json.dumps({
-            "test-count": 1, "rust-suites": {"integration": auxiliary},
-        }), encoding="utf-8")
+        complete["test-count"] += auxiliary_count
+    shards = min(count, auxiliary_count)
+    if has_auxiliary or fault == "unexpected-auxiliary":
+        for shard in range(1, shards + 1):
+            if fault == "missing-auxiliary" and shard == 1:
+                continue
+            suite = json.loads(json.dumps(auxiliary))
+            for i, case in enumerate(suite["testcases"].values()):
+                matches = (i % shards) + 1 == shard
+                if fault == "duplicate-auxiliary" and i == 0 and shard == 2:
+                    matches = True
+                if fault == "omitted-auxiliary" and i == 0:
+                    matches = False
+                if not matches:
+                    case["filter-match"] = {"status": "mismatch", "reason": "partition"}
+            if fault == "wrong-auxiliary-package" and shard == 1:
+                suite["package-name"] = "iroha_core_privacy"
+            (tmp_path / f"partition-other-{shard}.json").write_text(json.dumps({
+                "test-count": auxiliary_count, "rust-suites": {"integration": suite},
+            }), encoding="utf-8")
     (tmp_path / "complete.json").write_text(json.dumps(complete), encoding="utf-8")
-    if fault in ("none", "with-auxiliary"):
+    valid = fault in ("none", "with-auxiliary", "with-many-auxiliary")
+    if valid:
         plan = subprocess.check_output([*tool, "--plan", str(tmp_path / "complete.json"),
                                         "--packages", packages], text=True).splitlines()
-        assert plan[0] == ("has_other=true" if fault == "with-auxiliary" else "has_other=false")
+        assert plan[0] == f"has_other={str(has_auxiliary).lower()}"
         matrix = json.loads(plan[1].removeprefix("matrix="))["include"]
-        assert matrix == (workers + [{"index": "other", "partition": ""}] if fault == "with-auxiliary" else workers)
+        auxiliary_workers = [{"index": f"other-{i}", "partition": f"slice:{i}/{shards}"}
+                             for i in range(1, shards + 1)] if has_auxiliary else []
+        assert matrix == workers + auxiliary_workers
     for worker in workers:
         index = worker["index"]
         if fault != "missing" or index != 1:
@@ -1589,7 +1621,7 @@ def test_privacy_partitions_require_every_runnable_test_exactly_once(tmp_path: P
     if fault == "extra":
         (tmp_path / f"partition-{count + 1}.json").write_text(inventory(1), encoding="utf-8")
     result = subprocess.run([*tool, "--verify", str(tmp_path), "--packages", packages], capture_output=True, text=True)
-    assert (result.returncode == 0) == (fault in ("none", "with-auxiliary")), result.stderr
+    assert (result.returncode == 0) == valid, result.stderr
 
 
 def test_privacy_workflow_keeps_cargo_targets_and_requires_successful_partitions() -> None:
@@ -1604,7 +1636,9 @@ def test_privacy_workflow_keeps_cargo_targets_and_requires_successful_partitions
     assert "name: execution-nextest-archive" in build and "name: privacy-nextest-archive" in build
     assert workers.count("needs: build") == 1 and "fail-fast: false" in workers
     assert 'execution-nextest-archive' in workers and 'privacy-nextest-archive' in workers
-    assert '--ignore-default-filter' in workers and '--partition "$PARTITION"' in workers
+    assert "startsWith(matrix.index, 'other-')" in workers and '[[ "$INDEX" == other-* ]]' in workers
+    assert 'fi\n          selection+=(--partition "$PARTITION")' in workers
+    assert '--ignore-default-filter' in workers
     assert '"${ci[@]}" run "${selection[@]}" --extract-to "$GITHUB_WORKSPACE"' in workers
     assert '--retries 0 --no-tests=fail --no-fail-fast' in workers
     assert workers.index('"${ci[@]}" run') < workers.index('"${ci[@]}" list') < workers.index('name: privacy-coverage-')
