@@ -34,24 +34,32 @@ mod tests {
     use super::*;
     use std::future::ready;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn contention_retries_until_a_fresh_response() {
-        let mut attempts = 0;
-        let actual = read(|| {
-            attempts += 1;
-            ready(if attempts == 1 {
-                Err(iroha::Error::StatusUnavailable {
-                    reason: Some(iroha::StatusFailureReason::StateBusy),
-                    retry_after: None,
-                }
-                .into())
-            } else {
-                Ok(7)
+        for (retry_after, expected_wait) in [
+            (None, Duration::from_millis(200)),
+            (Some(Duration::from_millis(75)), Duration::from_millis(200)),
+            (Some(Duration::from_secs(2)), Duration::from_secs(2)),
+        ] {
+            let start = tokio::time::Instant::now();
+            let mut attempts = 0;
+            let actual = read(|| {
+                attempts += 1;
+                ready(if attempts == 1 {
+                    Err(iroha::Error::StatusUnavailable {
+                        reason: Some(iroha::StatusFailureReason::StateBusy),
+                        retry_after,
+                    }
+                    .into())
+                } else {
+                    Ok(7)
+                })
             })
-        })
-        .await
-        .unwrap();
-        assert_eq!((attempts, actual), (2, 7));
+            .await
+            .unwrap();
+            assert_eq!((attempts, actual), (2, 7));
+            assert_eq!(start.elapsed(), expected_wait);
+        }
     }
 
     #[tokio::test]
