@@ -260,8 +260,7 @@ fn executor_applies_the_selected_rules_to_the_multisig_envelope() {
         let mut tx = block.transaction();
         let signer = new_account_id(&checked_keypair());
         let anchor = new_account_id(&checked_keypair());
-        let instruction: InstructionBox =
-            MultisigRegister::new(anchor, None, sole(&signer)).into();
+        let instruction: InstructionBox = MultisigRegister::new(anchor, None, sole(&signer)).into();
         let executor = tx.world.executor.clone();
         assert_eq!(
             executor

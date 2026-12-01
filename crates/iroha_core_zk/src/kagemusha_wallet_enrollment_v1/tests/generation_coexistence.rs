@@ -558,7 +558,11 @@ fn disk_snapshot(root: &Path) -> BTreeMap<String, DiskFile> {
                 assert!(meta.is_file(), "only files and directories: {path:?}");
                 let bytes = std::fs::read(&path).unwrap();
                 files.insert(
-                    path.strip_prefix(root).unwrap().to_str().unwrap().to_owned(),
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned(),
                     DiskFile {
                         sha256: sha2::Sha256::digest(&bytes).into(),
                         len: meta.len(),
@@ -698,23 +702,28 @@ fn classic_view<R: Root>(root: &R, scheme: [u8; 32], slot: &Slot) -> Res<Classic
                 KagemushaWalletLookupV1::DeliveryDataLoss => "DeliveryDataLoss",
                 KagemushaWalletLookupV1::Unknown => "Unknown",
             };
-            (
-                Some(sha2::Sha256::digest(&bytes).into()),
-                lookup.to_owned(),
-            )
+            (Some(sha2::Sha256::digest(&bytes).into()), lookup.to_owned())
         }
         None => (None, "no head".to_owned()),
     };
     // The opening selector of the retained generation, after its credential authentication.
-    let selected_source = match credential
-        .as_deref()
-        .map(|bytes| (bytes, KagemushaWalletCredentialV1::decode_canonical(bytes, &scheme)))
-    {
+    let selected_source = match credential.as_deref().map(|bytes| {
+        (
+            bytes,
+            KagemushaWalletCredentialV1::decode_canonical(bytes, &scheme),
+        )
+    }) {
         Some((bytes, Ok(decoded))) => {
             match select_enrolled_source(&mut provider, &decoded, bytes, None) {
                 Ok(pinned) => {
-                    let again = select_enrolled_source(&mut provider, &decoded, bytes, Some(pinned));
-                    format!("{}:{} pinned {}", hex8(&pinned.0.0), hex8(&pinned.1), again.is_ok())
+                    let again =
+                        select_enrolled_source(&mut provider, &decoded, bytes, Some(pinned));
+                    format!(
+                        "{}:{} pinned {}",
+                        hex8(&pinned.0.0),
+                        hex8(&pinned.1),
+                        again.is_ok()
+                    )
                 }
                 Err(error) => format!("refused: {error:?}"),
             }
@@ -744,15 +753,18 @@ fn classic_owner_view<R: Root>(
     account: &AccountId,
     asset: &KagemushaWalletAssetScopeV1,
 ) -> Res<(bool, Option<Vec<u8>>, [Vec<u8>; 4])> {
-    let mut owner = EnrollmentOwnerV1::new(provider(root, config.scheme.scheme_id())?, config.clone())
-        .map_err(|(_, error)| format!("classic owner: {error:?}"))?;
+    let mut owner =
+        EnrollmentOwnerV1::new(provider(root, config.scheme.scheme_id())?, config.clone())
+            .map_err(|(_, error)| format!("classic owner: {error:?}"))?;
     let dispatch = PreKeyDispatchV1::decode(
         &owner
             .begin(&OLD_ID, &enc(account), &enc(asset))
             .map_err(fail("classic begin"))?,
     )
     .map_err(fail("classic dispatch"))?;
-    let result = owner.retained_result().map_err(fail("classic retained E6"))?;
+    let result = owner
+        .retained_result()
+        .map_err(fail("classic retained E6"))?;
     let originals = owner.open_originals().map_err(fail("classic originals"))?;
     Ok((dispatch.previous_permit.is_some(), result, originals))
 }
@@ -1052,17 +1064,26 @@ fn spartan_wallet_enrolls_and_opens_beside_a_funded_retained_wallet() {
         let (slot, e6) = spartan_wallet(&old.d, &g, &NEW_ID)
             .unwrap_or_else(|error| panic!("{family:?}: {error}"));
         assert_ne!(slot, old_slot);
-        assert_ne!(old.d.platform.key_of(&slot), Some(old_key), "{family:?}: distinct keys");
+        assert_ne!(
+            old.d.platform.key_of(&slot),
+            Some(old_key),
+            "{family:?}: distinct keys"
+        );
         let after = sim_snapshot(&old.d);
         assert_eq!(
             sim_changes(&before, &after),
             Vec::<String>::new(),
             "{family:?}: retained files changed or were rewritten"
         );
-        let added: Vec<_> = after.keys().filter(|path| !before.contains_key(*path)).collect();
+        let added: Vec<_> = after
+            .keys()
+            .filter(|path| !before.contains_key(*path))
+            .collect();
         assert!(
-            added.iter().all(|path| path.contains(&hex::encode(slot.0))
-                || path.contains(&hex::encode(NEW_ID))),
+            added
+                .iter()
+                .all(|path| path.contains(&hex::encode(slot.0))
+                    || path.contains(&hex::encode(NEW_ID))),
             "{family:?}: new files outside the new attempt and slot: {added:?}"
         );
         assert_eq!(old.d.platform.key_of(&old_slot), Some(old_key));
@@ -1157,7 +1178,10 @@ fn spartan_wallet_enrolls_beside_every_residue_of_the_retained_generation() {
             if !rewritten.is_empty() {
                 touched.push(format!("{family:?}/{residue:?}: {rewritten:?}"));
             }
-            assert!(different.is_empty(), "{family:?}/{residue:?}: {different:?}");
+            assert!(
+                different.is_empty(),
+                "{family:?}/{residue:?}: {different:?}"
+            );
             if let Some(slot) = old.slot {
                 // No retained key is removed or replaced, whatever was answered.
                 assert_eq!(
@@ -1213,46 +1237,69 @@ fn damaged_retained_custody_without_intent_still_refuses_spartan_enrollment() {
             6 => Residue::IntentUnwritten,
             _ => Residue::MarkerOnly,
         };
-        let old = build_old(residue, Family::Android, 0x50 + u8::try_from(index).unwrap());
+        let old = build_old(
+            residue,
+            Family::Android,
+            0x50 + u8::try_from(index).unwrap(),
+        );
         let slot = old.slot.unwrap();
         let directory = kagemusha_wallet_slot_dir_v1(&slot);
         match index {
-            0 => old.d.fs.place_unsynced(&directory, "abandoned.norito", b"corrupt record"),
-            1 => old.d.fs.place_unsynced(&directory, "enrollment.norito", b"stray request"),
+            0 => old
+                .d
+                .fs
+                .place_unsynced(&directory, "abandoned.norito", b"corrupt record"),
+            1 => old
+                .d
+                .fs
+                .place_unsynced(&directory, "enrollment.norito", b"stray request"),
             2 => old.d.fs.place_unsynced(
                 &kagemusha_wallet_markers_dir_v1(&slot),
                 kagemusha_wallet_marker_name_v1(0).as_str(),
                 b"stray marker",
             ),
-            3 => old.d.fs.place_unsynced(&directory, "key-generation.norito", b"stray"),
+            3 => old
+                .d
+                .fs
+                .place_unsynced(&directory, "key-generation.norito", b"stray"),
             4 => {
                 // Coherently rebind the phase and Slot selection to a permit whose issuer
                 // signature is invalid: self-consistency never replaces authentication.
                 let mut accepted = old.d.fs.visible_file(&root, &prekey("accepted")).unwrap();
                 *accepted.last_mut().unwrap() ^= 1;
                 let digest = kagemusha_wallet_prekey_permit_digest_v1(&accepted);
-                let mut phase =
-                    test_decode_phase_record(&old.d.fs.visible_file(&root, &prekey("phase")).unwrap());
+                let mut phase = test_decode_phase_record(
+                    &old.d.fs.visible_file(&root, &prekey("phase")).unwrap(),
+                );
                 phase.binding.permit_digest = digest;
                 let mut selected: PreKeySlotSelectionV1 = norito::decode_canonical(
                     &old.d.fs.visible_file(&root, &prekey("slot")).unwrap(),
                 )
                 .unwrap();
                 selected.permit_digest = digest;
-                old.d.fs.place_unsynced(&root, &prekey("accepted"), &accepted);
-                old.d.fs.place_unsynced(&root, &prekey("phase"), &test_phase_record(&phase));
-                old.d.fs.place_unsynced(&root, &prekey("slot"), &enc(&selected));
+                old.d
+                    .fs
+                    .place_unsynced(&root, &prekey("accepted"), &accepted);
+                old.d
+                    .fs
+                    .place_unsynced(&root, &prekey("phase"), &test_phase_record(&phase));
+                old.d
+                    .fs
+                    .place_unsynced(&root, &prekey("slot"), &enc(&selected));
             }
             5 => {
-                let mut phase =
-                    test_decode_phase_record(&old.d.fs.visible_file(&root, &prekey("phase")).unwrap());
+                let mut phase = test_decode_phase_record(
+                    &old.d.fs.visible_file(&root, &prekey("phase")).unwrap(),
+                );
                 phase.phase = KagemushaWalletEnrollmentPhaseV1::MarkerCommitted {
                     intent_digest: [1; 32],
                     marker_digest: [2; 32],
                     payment_key: public_key(&signing_key(0x5e)),
                     marker_file_digest: [3; 32],
                 };
-                old.d.fs.place_unsynced(&root, &prekey("phase"), &test_phase_record(&phase));
+                old.d
+                    .fs
+                    .place_unsynced(&root, &prekey("phase"), &test_phase_record(&phase));
             }
             6 => {
                 // A holder-abandoned record of another slot of the same scheme.
@@ -1265,7 +1312,9 @@ fn damaged_retained_custody_without_intent_still_refuses_spartan_enrollment() {
                         "abandoned.norito",
                     )
                     .unwrap();
-                old.d.fs.place_unsynced(&directory, "abandoned.norito", &record);
+                old.d
+                    .fs
+                    .place_unsynced(&directory, "abandoned.norito", &record);
             }
             _ => {
                 old.d.fs.unlink(&directory, "intent.norito").unwrap();
@@ -1287,7 +1336,10 @@ fn damaged_retained_custody_without_intent_still_refuses_spartan_enrollment() {
         eprintln!("coexist damaged | {}", answers.last().unwrap());
         assert!(different.is_empty(), "{case}: {different:?}");
         old.d.platform.with(|s| {
-            assert_eq!(s.generate_calls, generated, "{case}: no key for a refused enrollment");
+            assert_eq!(
+                s.generate_calls, generated,
+                "{case}: no key for a refused enrollment"
+            );
             assert_eq!(s.delete_calls, 0, "{case}");
         });
     }
@@ -1316,7 +1368,11 @@ fn spartan_abandonment_restart_and_deletion_never_reach_the_retained_wallet() {
         let old_scheme = old.f.config.scheme.scheme_id();
         let view = classic_view(&old.d, old_scheme, &old_slot).unwrap();
         if residue == Residue::Enrolled {
-            assert!(view.selected_source.contains("pinned true"), "{}", view.selected_source);
+            assert!(
+                view.selected_source.contains("pinned true"),
+                "{}",
+                view.selected_source
+            );
         }
         old.d.fs.restart();
         let before = sim_snapshot(&old.d);
@@ -1336,7 +1392,10 @@ fn spartan_abandonment_restart_and_deletion_never_reach_the_retained_wallet() {
         owner
             .begin(&[0x70; 32], &enc(&first.f.account), &enc(&first.f.asset))
             .unwrap();
-        assert_eq!(owner.abandon().unwrap(), EnrollmentAbandonmentV1::LocalAbandoned);
+        assert_eq!(
+            owner.abandon().unwrap(),
+            EnrollmentAbandonmentV1::LocalAbandoned
+        );
         drop(owner);
         old.d.fs.restart();
         unchanged("cancelled Client");
@@ -1357,7 +1416,10 @@ fn spartan_abandonment_restart_and_deletion_never_reach_the_retained_wallet() {
         });
         assert!(owner.authorize(&sign(&first.f, &message)).is_err());
         old.d.platform.with(|state| state.monotonic_script.clear());
-        assert_eq!(owner.abandon().unwrap(), EnrollmentAbandonmentV1::LocalAbandoned);
+        assert_eq!(
+            owner.abandon().unwrap(),
+            EnrollmentAbandonmentV1::LocalAbandoned
+        );
         drop(owner);
         old.d.fs.restart();
         unchanged("abandoned selected slot");
@@ -1365,14 +1427,18 @@ fn spartan_abandonment_restart_and_deletion_never_reach_the_retained_wallet() {
         // 3. An enrolled marker abandoned in the signed marker form, and its ledger frame.
         let second = spartan_gen(None, 0x64);
         let mut owner = spartan_owner(&old.d, &second).unwrap();
-        let EnrollmentProgressV1::Evidence { slot: abandoned, .. } =
-            e1_e4(&mut owner, &second.f, &[0x72; 32]).unwrap()
+        let EnrollmentProgressV1::Evidence {
+            slot: abandoned, ..
+        } = e1_e4(&mut owner, &second.f, &[0x72; 32]).unwrap()
         else {
             panic!("{family:?}: second attempt reaches its marker")
         };
         let abandoned = KagemushaWalletSlotIdV1(abandoned);
         assert!(owner.abandonment_ledger_instruction().unwrap().is_some());
-        assert!(matches!(owner.progress().unwrap(), EnrollmentProgressV1::Abandoned));
+        assert!(matches!(
+            owner.progress().unwrap(),
+            EnrollmentProgressV1::Abandoned
+        ));
         drop(owner);
         old.d.fs.restart();
         unchanged("abandoned enrolled marker");
@@ -1404,8 +1470,7 @@ fn spartan_abandonment_restart_and_deletion_never_reach_the_retained_wallet() {
         assert!(refusals.iter().all(|answer| answer.starts_with("Err(")));
         // 6. Deliberate deletion of the Spartan wallet's own custody.
         let status = spartan.status(&slot).unwrap();
-        let confirmation =
-            KagemushaWalletDestructiveConfirmationV1::for_status(slot, &status);
+        let confirmation = KagemushaWalletDestructiveConfirmationV1::for_status(slot, &status);
         match confirmation {
             Some(confirmation) => {
                 assert!(matches!(
@@ -1496,7 +1561,10 @@ fn retained_generation_originals_offered_to_spartan_are_refused_and_change_nothi
     assert!(runtime.authorize_account(&[0; 64]).is_err());
     drop(runtime);
     old.d.fs.restart();
-    assert_eq!(sim_changes(&before, &sim_snapshot(&old.d)), Vec::<String>::new());
+    assert_eq!(
+        sim_changes(&before, &sim_snapshot(&old.d)),
+        Vec::<String>::new()
+    );
 
     // The retained request identity offered to a Spartan enrollment.
     let mut owner = spartan_owner(&old.d, &g).unwrap();
@@ -1505,7 +1573,10 @@ fn retained_generation_originals_offered_to_spartan_are_refused_and_change_nothi
         format!("{:?}", owner.begin(&OLD_ID, &account, &asset).map(drop)),
     ));
     assert!(owner.retained_result().is_err());
-    assert!(owner.abandon().is_err(), "nothing of the retained attempt is abandoned");
+    assert!(
+        owner.abandon().is_err(),
+        "nothing of the retained attempt is abandoned"
+    );
     // The old E6 offered as the result of a real Spartan E5.
     let EnrollmentProgressV1::Evidence { .. } = e1_e4(&mut owner, &g.f, &NEW_ID).unwrap() else {
         panic!("Spartan attempt reaches its marker")
@@ -1552,11 +1623,17 @@ fn retained_generation_originals_offered_to_spartan_are_refused_and_change_nothi
         eprintln!("coexist refusal | {offer} | {answer}");
         assert!(answer.starts_with("Err("), "{offer}: {answer}");
     }
-    assert_eq!(sim_changes(&before, &sim_snapshot(&old.d)), Vec::<String>::new());
+    assert_eq!(
+        sim_changes(&before, &sim_snapshot(&old.d)),
+        Vec::<String>::new()
+    );
     let mut expected = view;
     expected.slots = classic_view(&old.d, old_scheme, &old_slot).unwrap().slots;
     old.d.fs.restart();
-    assert_eq!(classic_view(&old.d, old_scheme, &old_slot).unwrap(), expected);
+    assert_eq!(
+        classic_view(&old.d, old_scheme, &old_slot).unwrap(),
+        expected
+    );
 }
 
 /// The Spartan flow of the crash schedule: enrollment E1–E6, admission and authorization.
@@ -1633,7 +1710,11 @@ fn interrupted_spartan_enrollment_leaves_the_retained_wallet_identical_and_reope
         let old_scheme = old.f.config.scheme.scheme_id();
         let view = classic_view(&old.d, old_scheme, &old_slot).unwrap();
         if residue == Residue::Enrolled {
-            assert!(view.selected_source.contains("pinned true"), "{}", view.selected_source);
+            assert!(
+                view.selected_source.contains("pinned true"),
+                "{}",
+                view.selected_source
+            );
         }
         old.d.fs.restart();
         let before = bytes_only(&sim_snapshot(&old.d));
@@ -1699,7 +1780,8 @@ fn interrupted_spartan_enrollment_leaves_the_retained_wallet_identical_and_reope
                     "{label} after recovery"
                 );
                 assert_eq!(d.platform.key_of(&old_slot), Some(old_key), "{label}");
-                d.platform.with(|s| assert_eq!(s.delete_calls, 0, "{label}"));
+                d.platform
+                    .with(|s| assert_eq!(s.delete_calls, 0, "{label}"));
             }
         }
         eprintln!(
@@ -1754,7 +1836,10 @@ fn spartan_bootstrap_beside_a_funded_retained_wallet_changes_nothing_of_it() {
     );
     drop(runtime);
     old.d.fs.restart();
-    assert_eq!(sim_changes(&before, &sim_snapshot(&old.d)), Vec::<String>::new());
+    assert_eq!(
+        sim_changes(&before, &sim_snapshot(&old.d)),
+        Vec::<String>::new()
+    );
     // Cold open from the released head, twice.
     for _ in 0..2 {
         let (runtime, reopened) = admit(&old.d, &g, &e6).unwrap();
@@ -1763,14 +1848,20 @@ fn spartan_bootstrap_beside_a_funded_retained_wallet_changes_nothing_of_it() {
         drop(runtime);
         old.d.fs.restart();
     }
-    assert_eq!(sim_changes(&before, &sim_snapshot(&old.d)), Vec::<String>::new());
+    assert_eq!(
+        sim_changes(&before, &sim_snapshot(&old.d)),
+        Vec::<String>::new()
+    );
     let mut expected = view;
     expected.slots = {
         let mut slots = vec![old_slot, slot];
         slots.sort_unstable();
         slots
     };
-    assert_eq!(classic_view(&old.d, old_scheme, &old_slot).unwrap(), expected);
+    assert_eq!(
+        classic_view(&old.d, old_scheme, &old_slot).unwrap(),
+        expected
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1821,8 +1912,9 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
         .unwrap();
 
     // The retained originals, decoded by this build.
-    let client = std::fs::read(source.join(format!("prekey-{}-client.norito", hex::encode(OLD_ID))))
-        .unwrap();
+    let client =
+        std::fs::read(source.join(format!("prekey-{}-client.norito", hex::encode(OLD_ID))))
+            .unwrap();
     let dispatch: PreKeyDispatchV1 = {
         // The pre-key record is the provider's envelope of the exact Client original.
         let pristine = work.path().join("decode");
@@ -1897,7 +1989,11 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
     assert_eq!(view.status, "Released");
     assert_eq!(view.head_lookup, "Retained");
     assert_eq!(view.payment_key, public_key(&signing_key(key_seed)));
-    assert!(!view.selected_source.starts_with("refused"), "{}", view.selected_source);
+    assert!(
+        !view.selected_source.starts_with("refused"),
+        "{}",
+        view.selected_source
+    );
     let owner_view = classic_owner_view(&pristine, &old_config, &dispatch.account, &dispatch.asset);
     eprintln!(
         "coexist real: retained enrollment owner reopens: {}",
@@ -1977,7 +2073,10 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
         );
         answers.push((
             "retained E6 to Spartan account admission",
-            format!("{:?}", runtime.begin_account_result(&old_e6, &account, &asset, &issuer)),
+            format!(
+                "{:?}",
+                runtime.begin_account_result(&old_e6, &account, &asset, &issuer)
+            ),
         ));
         answers.push((
             "retained credential (split form) to Spartan account admission",
@@ -2005,8 +2104,8 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
     // (a) Enrollment, step by step.
     let mut owner = spartan_owner(&host, &g).unwrap();
     unchanged("Spartan provider and enrollment owner opened", true);
-    let dispatch_new = PreKeyDispatchV1::decode(&owner.begin(&NEW_ID, &account, &asset).unwrap())
-        .unwrap();
+    let dispatch_new =
+        PreKeyDispatchV1::decode(&owner.begin(&NEW_ID, &account, &asset).unwrap()).unwrap();
     unchanged("E1 Client retained", true);
     let message = owner
         .accept_permit(&permit(&g.f, &dispatch_new).encode_canonical().unwrap())
@@ -2047,7 +2146,10 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
     assert_eq!(reopened, slot);
     answers.push((
         "retained E6 to an admitted Spartan session",
-        format!("{:?}", runtime.begin_account_result(&old_e6, &account, &asset, &issuer)),
+        format!(
+            "{:?}",
+            runtime.begin_account_result(&old_e6, &account, &asset, &issuer)
+        ),
     ));
     unchanged("cold open", true);
     if prove {
@@ -2071,8 +2173,9 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
     // retained slot.
     let second = spartan_gen(identity(), 0x6b);
     let mut owner = spartan_owner(&host, &second).unwrap();
-    let EnrollmentProgressV1::Evidence { slot: abandoned, .. } =
-        e1_e4(&mut owner, &second.f, &NEXT_ID).unwrap()
+    let EnrollmentProgressV1::Evidence {
+        slot: abandoned, ..
+    } = e1_e4(&mut owner, &second.f, &NEXT_ID).unwrap()
     else {
         panic!("second attempt reaches its marker")
     };
@@ -2096,7 +2199,10 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
         ));
         answers.push((
             "Spartan local abandonment aimed at the retained slot",
-            format!("{:?}", spartan.abandon_unmarked_enrollment(&old_slot, &OLD_ID)),
+            format!(
+                "{:?}",
+                spartan.abandon_unmarked_enrollment(&old_slot, &OLD_ID)
+            ),
         ));
     }
     let now = unchanged("terminal actions aimed at the retained slot", true);
@@ -2107,7 +2213,10 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
     for line in rewritten.borrow().iter() {
         eprintln!("coexist real REWRITTEN | {line}");
     }
-    let added: Vec<_> = now.keys().filter(|path| !before.contains_key(*path)).collect();
+    let added: Vec<_> = now
+        .keys()
+        .filter(|path| !before.contains_key(*path))
+        .collect();
     eprintln!(
         "coexist real: {} new files; top-level additions: {:?}",
         added.len(),
@@ -2116,21 +2225,24 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
             .filter(|path| !path.starts_with("slots/"))
             .collect::<Vec<_>>()
     );
-    assert!(
-        added
-            .iter()
-            .all(|path| !path.contains(&hex::encode(old_slot.0))
-                && !path.contains(&hex::encode(OLD_ID)))
-    );
+    assert!(added.iter().all(
+        |path| !path.contains(&hex::encode(old_slot.0)) && !path.contains(&hex::encode(OLD_ID))
+    ));
     let (signs, generated) = host.platform.with(|s| (s.sign_calls, s.generate_calls));
-    assert_eq!(generated, 2, "one key per Spartan attempt, none for the retained slot");
+    assert_eq!(
+        generated, 2,
+        "one key per Spartan attempt, none for the retained slot"
+    );
 
     // (c) The retained generation's own owner over the shared root.
     let mut expected = view.clone();
     let after = classic_view(&host, old_scheme, &old_slot).unwrap();
     expected.slots.clone_from(&after.slots);
     assert!(after.slots.contains(&old_slot) && after.slots.contains(&slot));
-    assert_eq!(after, expected, "the retained owner reads its wallet as before");
+    assert_eq!(
+        after, expected,
+        "the retained owner reads its wallet as before"
+    );
     let owner_after = classic_owner_view(&host, &old_config, &dispatch.account, &dispatch.asset);
     assert_eq!(
         owner_after.as_ref().map_err(Clone::clone),

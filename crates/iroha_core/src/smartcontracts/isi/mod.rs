@@ -1025,10 +1025,7 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     std::collections::BTreeMap::from([
         (
             crate::runtime::catalog::additions::MULTISIG_REGISTRATION.module,
-            std::collections::BTreeMap::from([(
-                CustomInstruction::WIRE_ID,
-                multisig_registration,
-            )]),
+            std::collections::BTreeMap::from([(CustomInstruction::WIRE_ID, multisig_registration)]),
         ),
         (
             crate::runtime::catalog::additions::KAGEMUSHA_SPARTAN.module,
