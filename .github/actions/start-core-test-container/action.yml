@@ -4,12 +4,16 @@ inputs:
   image:
     description: Immutable image validated by the ci_image preflight.
     required: true
+  openssh-client:
+    description: Mount the OpenSSH client for the Linux CLI descriptor test.
+    default: 'false'
 runs:
   using: composite
   steps:
     - name: Prepare the hosted VM and start the build container
       shell: bash
       env:
+        OPENSSH_CLIENT: ${{ inputs.openssh-client }}
         CI_IMAGE: ${{ inputs.image }}
         RUNNER_ENVIRONMENT: ${{ runner.environment }}
       run: |
@@ -17,7 +21,12 @@ runs:
         docker pull "$CI_IMAGE"
         python3 -I -S ci/provision_hosted_build_swap.py
         mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git"
-        docker run --detach --name iroha-core-tests \
+        mounts=()
+        if [[ "$OPENSSH_CLIENT" == true ]]; then
+          client="$(bash ci/stage_arch_openssh_client.sh "$CI_IMAGE")"
+          mounts+=(--mount "type=bind,src=$client,dst=/usr/bin/ssh,readonly")
+        fi
+        docker run "${mounts[@]}" --detach --name iroha-core-tests \
           --user "$(id -u):$(id -g)" \
           --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" --workdir "$GITHUB_WORKSPACE" \
           --volume "$HOME/.cargo/registry:/usr/local/cargo/registry" \
