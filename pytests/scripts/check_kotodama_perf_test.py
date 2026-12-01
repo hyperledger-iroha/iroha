@@ -1360,10 +1360,11 @@ class KotodamaPerfGateTests(unittest.TestCase):
             # and older inputs let Cargo incorrectly hit a shared build unit.
             os.utime(source, (1_700_000_000, 1_700_000_000))
 
-        for revision, step_name in (("baseline", "Measure base revision"),
-                                     ("candidate", "Measure candidate revision")):
-            step = job.split(f"      - name: {step_name}\n", 1)[1].split("      - name:", 1)[0]
-            target_dir = self.root / (target.search(step) or default_target).group(1)
+        base_step = job.split("      - name: Measure base revision\n", 1)[1].split("      - name:", 1)[0]
+        preparation = workflow.split("  prepare-candidate:\n", 1)[1].split("    steps:", 1)[0]
+        self.assertEqual(target.search(preparation).group(1), default_target.group(1))
+        for revision, block in (("baseline", base_step), ("candidate", preparation)):
+            target_dir = self.root / target.search(block).group(1)
             result = subprocess.run(
                 ["cargo", "run", "--quiet", "--offline", "--target-dir", str(target_dir)],
                 cwd=self.root / revision,
@@ -1380,6 +1381,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         representative_job, release_jobs = workflow.split(
             "  representative-regression:\n", 1
         )[1].split("  release-artifacts:\n", 1)
+        representative_job = representative_job.split("  prepare-candidate:\n", 1)[0]
         release_job, aggregate_job = release_jobs.split("  performance-and-release-gate:\n", 1)
         self.assertIn("    name: Measure representative performance\n", representative_job)
         self.assertIn("    needs: representative-regression\n", release_job)
@@ -1566,18 +1568,30 @@ class KotodamaPerfGateTests(unittest.TestCase):
         candidate_step = workflow.split(candidate_marker, 1)[1].split(
             "\n      - name:", 1
         )[0]
-        self.assertTrue(
-            all(
-                line.strip().startswith("cargo bench --locked --jobs 1 ")
-                for line in candidate_step.splitlines()
-                if line.strip().startswith("cargo bench ")
-            )
-        )
-        self.assertIn("--bench queries -- typed_core_query_", candidate_step)
-        self.assertIn(
-            "-p iroha_core --features bench,iroha-core-tests --bench queries",
-            candidate_step,
-        )
+        builds = workflow.split("  prepare-candidate:\n", 1)[1].split("  release-artifacts:\n", 1)[0]
+        self.assertIn("    needs: prepare-candidate", representative_job)
+        self.assertIn("        lane: [ivm, core, queries]", builds)
+        self.assertIn("    runs-on: ubuntu-24.04", builds)
+        self.assertIn("    timeout-minutes: 360", builds)
+        self.assertIn("      - *checkout-candidate", builds)
+        self.assertIn("      - *benchmark-capacity", builds)
+        self.assertIn("prepare \"$LANE\" \"$RUNNER_TEMP/prepared-bench\" \"$GITHUB_SHA\"", builds)
+        self.assertNotIn("cargo bench", candidate_step)
+        self.assertNotIn("continue-on-error:", builds)
+        references = ("ivm", "core", "queries")
+        for lane, digest in zip(references, ("IVM_MANIFEST", "CORE_MANIFEST", "QUERY_MANIFEST"), strict=True):
+            self.assertIn(f"artifact-ids: ${{{{ needs.prepare-candidate.outputs.{lane}_id }}}}", representative_job)
+            self.assertIn(f"${{{{ needs.prepare-candidate.outputs.{lane}_sha256 }}}}", candidate_step)
+            self.assertIn(f'measure {lane} "$prepared/{lane}" "$GITHUB_SHA" "${digest}"', candidate_step)
+        self.assertEqual(sorted(references, key=lambda lane: candidate_step.index(f"measure {lane} ")), list(references))
+        self.assertIn("candidate-$lane-build.json", representative_job)
+        self.assertIn("pytests/scripts/kotodama_candidate_benches_test.py", representative_job)
+        producer = runpy.run_path(str(ROOT / "scripts/kotodama_candidate_benches.py"))
+        self.assertEqual(producer["SPECS"], {
+            "ivm": ("ivm", "bench_kotodama", (), ()),
+            "core": ("iroha_core", "kotodama_runtime_cache", (), ()),
+            "queries": ("iroha_core", "queries", ("bench", "iroha-core-tests"), ("typed_core_query_",)),
+        })
         self.assertNotIn("KOTODAMA_BASE_FILTER", workflow)
 
         enforcement_marker = "      - name: Enforce five-percent ceiling\n"

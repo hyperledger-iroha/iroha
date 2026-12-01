@@ -33,6 +33,8 @@ on:
       - "crates/irohad/src/soracloud_runtime.rs"
       - "scripts/check_kotodama_perf.py"
       - "scripts/kotodama_baseline_rustc.py"
+      - "scripts/kotodama_candidate_benches.py"
+      - "pytests/scripts/kotodama_candidate_benches_test.py"
       - "ci/provision_hosted_build_swap.py"
       - "scripts/check_kotodama_docs.py"
       - "scripts/regenerate_kotodama_goldens.py"
@@ -118,8 +120,8 @@ jobs:
 
   representative-regression:
     name: Measure representative performance
-    # Build and time both historical references and the candidate sequentially
-    # on one VM. Each reference writes its own named Criterion sample slot.
+    needs: prepare-candidate
+    # Both authenticated references and all candidate samples run on this one VM.
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
@@ -195,7 +197,6 @@ jobs:
         with:
           cache-workspace-crates: "false"
           workspaces: |
-            candidate -> ../target-kotodama-perf
             baseline -> ../target-kotodama-baseline
             query-baseline -> ../target-kotodama-query-baseline
 
@@ -204,6 +205,7 @@ jobs:
         run: |
           python3 pytests/scripts/check_kotodama_perf_test.py
           python3 pytests/scripts/kotodama_baseline_rustc_test.py
+          python3 pytests/scripts/kotodama_candidate_benches_test.py
 
       # Rust build caches may retain Criterion output from an older workflow
       # run. Performance evidence must be produced by this exact base/candidate
@@ -322,12 +324,41 @@ jobs:
                   shutil.rmtree(current)
           PY
 
+      - name: Download candidate ivm bench
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.prepare-candidate.outputs.ivm_id }}
+          path: ${{ runner.temp }}/kotodama-candidate/ivm
+          merge-multiple: true
+
+      - name: Download candidate core bench
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.prepare-candidate.outputs.core_id }}
+          path: ${{ runner.temp }}/kotodama-candidate/core
+          merge-multiple: true
+
+      - name: Download candidate queries bench
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.prepare-candidate.outputs.queries_id }}
+          path: ${{ runner.temp }}/kotodama-candidate/queries
+          merge-multiple: true
+
       - name: Measure candidate revision
         working-directory: candidate
+        shell: bash
+        env:
+          IVM_MANIFEST: ${{ needs.prepare-candidate.outputs.ivm_sha256 }}
+          CORE_MANIFEST: ${{ needs.prepare-candidate.outputs.core_sha256 }}
+          QUERY_MANIFEST: ${{ needs.prepare-candidate.outputs.queries_sha256 }}
         run: |
-          cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama -- --save-baseline candidate
-          cargo bench --locked --jobs 1 -p iroha_core --bench kotodama_runtime_cache -- --save-baseline candidate
-          cargo bench --locked --jobs 1 -p iroha_core --features bench,iroha-core-tests --bench queries -- typed_core_query_ --save-baseline candidate
+          set -euo pipefail
+          test ! -e "$CARGO_TARGET_DIR/release"
+          prepared="$RUNNER_TEMP/kotodama-candidate"
+          python3 -I -S scripts/kotodama_candidate_benches.py measure ivm "$prepared/ivm" "$GITHUB_SHA" "$IVM_MANIFEST"
+          python3 -I -S scripts/kotodama_candidate_benches.py measure core "$prepared/core" "$GITHUB_SHA" "$CORE_MANIFEST"
+          python3 -I -S scripts/kotodama_candidate_benches.py measure queries "$prepared/queries" "$GITHUB_SHA" "$QUERY_MANIFEST"
 
       - name: Enforce five-percent ceiling
         working-directory: candidate
@@ -373,6 +404,10 @@ jobs:
           git -C candidate rev-parse --verify HEAD > "$evidence/candidate-head.txt"
           git -C baseline rev-parse --verify HEAD > "$evidence/baseline-head.txt"
           cp -- "$RUNNER_TEMP/frozen-query-artifact.json" "$evidence/frozen-query-artifact.json"
+          for lane in ivm core queries; do
+            cp -- "$RUNNER_TEMP/kotodama-candidate/$lane/manifest.json" "$evidence/candidate-$lane-build.json"
+            cp -- "$RUNNER_TEMP/kotodama-candidate/$lane/dep-info" "$evidence/candidate-$lane.d"
+          done
           git -C query-baseline rev-parse --verify HEAD > "$evidence/query-baseline-head.txt"
           cp -- query-baseline/crates/iroha_core/benches/queries.rs "$evidence/baseline-queries-original.rs"
           cp -- "$RUNNER_TEMP/kotodama-baseline-queries.rs" "$evidence/baseline-queries-effective.rs"
@@ -454,6 +489,57 @@ jobs:
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 90
+
+  prepare-candidate:
+    name: Prepare candidate benchmark (${{ matrix.lane }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [ivm, core, queries]
+    outputs:
+      ivm_id: ${{ steps.publish.outputs.ivm_id }}
+      ivm_sha256: ${{ steps.build.outputs.ivm_sha256 }}
+      core_id: ${{ steps.publish.outputs.core_id }}
+      core_sha256: ${{ steps.build.outputs.core_sha256 }}
+      queries_id: ${{ steps.publish.outputs.queries_id }}
+      queries_sha256: ${{ steps.build.outputs.queries_sha256 }}
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-perf
+      CRITERION_HOME: ${{ github.workspace }}/target-kotodama-perf/criterion
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - *checkout-candidate
+      - *benchmark-capacity
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - name: Compile the locked candidate bench and capture its Cargo launch
+        id: build
+        working-directory: candidate
+        env:
+          LANE: ${{ matrix.lane }}
+        run: python3 -I -S scripts/kotodama_candidate_benches.py prepare "$LANE" "$RUNNER_TEMP/prepared-bench" "$GITHUB_SHA"
+      - name: Upload the compiled candidate bench
+        id: archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: kotodama-candidate-${{ matrix.lane }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/prepared-bench
+          if-no-files-found: error
+          retention-days: 7
+      - name: Record the immutable artifact ID for this matrix lane
+        id: publish
+        env:
+          LANE: ${{ matrix.lane }}
+          ARTIFACT_ID: ${{ steps.archive.outputs.artifact-id }}
+        run: echo "${LANE}_id=$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
 
   release-artifacts:
     needs: representative-regression
