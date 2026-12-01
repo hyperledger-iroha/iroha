@@ -57,7 +57,7 @@ fn take_byte(body: &[u8], off: &mut usize) -> Result<u8, Error> {
     Ok(b)
 }
 #[inline]
-fn read_len_prefix(body: &[u8], off: &mut usize) -> Result<usize, Error> {
+fn read_len_prefix(body: &[u8], off: &mut usize, flags: u8) -> Result<usize, Error> {
     let tail = body.get(*off..).ok_or_else(|| {
         Error::length_mismatch_detail(
             "taking AoS length prefix tail",
@@ -66,7 +66,7 @@ fn read_len_prefix(body: &[u8], off: &mut usize) -> Result<usize, Error> {
             body.len().saturating_sub(*off),
         )
     })?;
-    let (len, used) = core::read_len_from_slice(tail)?;
+    let (len, used) = core::read_len_from_slice_with_flags(tail, flags)?;
     *off = (*off).checked_add(used).ok_or_else(|| {
         Error::length_mismatch_detail(
             "advancing AoS length prefix cursor",
@@ -180,7 +180,8 @@ pub fn decode_rows_u64_u32_bool(body: &[u8]) -> Result<Vec<(u64, u32, bool)>, Er
 fn encode_byte_rows<'a, const SUFFIX_BYTES: usize>(
     rows: impl ExactSizeIterator<Item = (u64, &'a [u8], [u8; SUFFIX_BYTES], bool)> + Clone,
 ) -> Vec<u8> {
-    let flags = core::effective_decode_flags().unwrap_or_else(core::default_encode_flags);
+    let flags = core::effective_layout_flags();
+    let compact = core::compact_len_enabled_for_flags(flags);
     let count = rows.len();
     let header_bytes = core::len_prefix_len_with_flags(count, flags) + 1;
     let capacity = rows
@@ -195,7 +196,12 @@ fn encode_byte_rows<'a, const SUFFIX_BYTES: usize>(
     out.push(AOS_FORMAT_VERSION);
     for (id, bytes, suffix, flag) in rows {
         out.extend_from_slice(&id.to_le_bytes());
-        core::write_len_to_vec_with_flags(&mut out, bytes.len() as u64, flags);
+        // The count prefix already recorded compact-length use for this body.
+        if compact {
+            core::write_varint_len_to_vec(&mut out, bytes.len() as u64);
+        } else {
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        }
         out.extend_from_slice(bytes);
         out.extend_from_slice(&suffix);
         out.push(u8::from(flag));
@@ -211,12 +217,13 @@ pub fn encode_rows_u64_bytes_bool(rows: &[(u64, &[u8], bool)]) -> Vec<u8> {
 /// Decode AoS rows `(u64, Vec<u8>, bool)` from an ad-hoc body.
 pub fn decode_rows_u64_bytes_bool(body: &[u8]) -> Result<Vec<(u64, Vec<u8>, bool)>, Error> {
     let (n, mut off) = read_len_and_ver(body)?;
+    let flags = core::effective_layout_flags();
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let mut idb = [0u8; 8];
         idb.copy_from_slice(take_bytes(body, &mut off, 8)?);
         let id = u64::from_le_bytes(idb);
-        let blen = read_len_prefix(body, &mut off)?;
+        let blen = read_len_prefix(body, &mut off, flags)?;
         let bytes = take_bytes(body, &mut off, blen)?.to_vec();
         let flag = take_byte(body, &mut off)? != 0;
         out.push((id, bytes, flag));
@@ -255,12 +262,13 @@ pub fn decode_rows_u64_bytes_u32_bool(
     body: &[u8],
 ) -> Result<Vec<(u64, Vec<u8>, u32, bool)>, Error> {
     let (n, mut off) = read_len_and_ver(body)?;
+    let flags = core::effective_layout_flags();
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let mut idb = [0u8; 8];
         idb.copy_from_slice(take_bytes(body, &mut off, 8)?);
         let id = u64::from_le_bytes(idb);
-        let blen = read_len_prefix(body, &mut off)?;
+        let blen = read_len_prefix(body, &mut off, flags)?;
         let bytes = take_bytes(body, &mut off, blen)?.to_vec();
         let mut vb = [0u8; 4];
         vb.copy_from_slice(take_bytes(body, &mut off, 4)?);
@@ -309,6 +317,7 @@ pub fn encode_rows_u64_optstr_bool(rows: &[(u64, Option<&str>, bool)]) -> Vec<u8
 /// Decode AoS rows `(u64, Option<String>, bool)` from the ad‑hoc body.
 pub fn decode_rows_u64_optstr_bool(body: &[u8]) -> Result<Vec<(u64, Option<String>, bool)>, Error> {
     let (n, mut off) = read_len_and_ver(body)?;
+    let flags = core::effective_layout_flags();
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let mut idb = [0u8; 8];
@@ -318,7 +327,7 @@ pub fn decode_rows_u64_optstr_bool(body: &[u8]) -> Result<Vec<(u64, Option<Strin
         let opt = match tag {
             0 => None,
             1 => {
-                let slen = read_len_prefix(body, &mut off)?;
+                let slen = read_len_prefix(body, &mut off, flags)?;
                 let bytes = take_bytes(body, &mut off, slen)?;
                 let s = std::str::from_utf8(bytes)
                     .map_err(|_| Error::InvalidUtf8)?
@@ -403,6 +412,7 @@ pub fn encode_rows_u64_enum_bool(rows: &[(u64, EnumBorrow<'_>, bool)]) -> Vec<u8
 }
 /// Decode AoS rows `(u64, RowEnumOwned, bool)` from the ad-hoc body.
 pub fn decode_rows_u64_enum_bool(body: &[u8]) -> Result<Vec<(u64, RowEnumOwned, bool)>, Error> {
+    let flags = core::effective_layout_flags();
     // Read length without version byte for enum AoS
     let mut off = 0usize;
     let n = read_sequence_len_prefix(body, &mut off)?;
@@ -422,7 +432,7 @@ pub fn decode_rows_u64_enum_bool(body: &[u8]) -> Result<Vec<(u64, RowEnumOwned, 
         let id = u64::from_le_bytes(idb);
         let tag = take_byte(body, &mut off)?;
         let en = if tag == 0 {
-            let slen = read_len_prefix(body, &mut off)?;
+            let slen = read_len_prefix(body, &mut off, flags)?;
             let bytes = take_bytes(body, &mut off, slen)?;
             let name = std::str::from_utf8(bytes)
                 .map_err(|_| Error::InvalidUtf8)?

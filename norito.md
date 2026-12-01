@@ -1840,6 +1840,8 @@ For three- and four-column string or byte rows, the Rust writer sums the active
 length-prefix widths and field sizes before allocating the body. The string
 decoder checks the complete byte-row structure, then validates UTF-8 while
 reusing each name's allocation.
+Compact field lengths below 128 occupy one byte, which the row writer appends
+directly. The count prefix already records the body's compact-length use.
 
 ## Derived Record Layout
 
