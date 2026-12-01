@@ -219,6 +219,11 @@ jobs:
           )
           PY
 
+      - name: Prepare the authorized reader for the five frozen query workloads
+        run: |
+          python3 -B candidate/scripts/kotodama_baseline_rustc.py --prepare-query-fixture \
+            baseline "$RUNNER_TEMP/kotodama-baseline-queries.rs"
+
       - name: Measure base revision
         working-directory: baseline
         # Cargo can reuse workspace executables from another checkout with
@@ -226,11 +231,17 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-baseline
           KOTODAMA_BASELINE_ROOT: ${{ github.workspace }}/baseline
+          KOTODAMA_BASELINE_QUERY_FIXTURE: ${{ runner.temp }}/kotodama-baseline-queries.rs
           RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py
         run: |
           cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama -- --save-baseline base
           cargo bench --locked --jobs 1 -p iroha_core --bench kotodama_runtime_cache -- --save-baseline base
-          cargo bench --locked --jobs 1 -p iroha_core --features bench,iroha-core-tests --bench queries -- typed_core_query_ --save-baseline base
+          cargo bench --locked --jobs 1 -p iroha_core --features bench,iroha-core-tests --bench queries --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/frozen-query-build.jsonl"
+          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --record-query-artifact \
+            "$RUNNER_TEMP/frozen-query-build.jsonl" "$RUNNER_TEMP/frozen-query-artifact.json"
+          cargo bench --locked --jobs 1 --message-format=json-render-diagnostics -p iroha_core --features bench,iroha-core-tests --bench queries -- typed_core_query_ --save-baseline base > "$RUNNER_TEMP/frozen-query-measurement.log"
+          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --verify-measured-query \
+            "$RUNNER_TEMP/frozen-query-measurement.log" "$RUNNER_TEMP/frozen-query-artifact.json"
 
       # Criterion writes a `new` sample even while saving the named `base`.
       # Delete those current slots so a benchmark omitted by the candidate
@@ -297,6 +308,9 @@ jobs:
           } > "$evidence/toolchain-and-host.txt"
           git -C candidate rev-parse --verify HEAD > "$evidence/candidate-head.txt"
           git -C baseline rev-parse --verify HEAD > "$evidence/baseline-head.txt"
+          cp -- "$RUNNER_TEMP/frozen-query-artifact.json" "$evidence/frozen-query-artifact.json"
+          cp -- baseline/crates/iroha_core/benches/queries.rs "$evidence/baseline-queries-original.rs"
+          cp -- "$RUNNER_TEMP/kotodama-baseline-queries.rs" "$evidence/baseline-queries-effective.rs"
           python3 - <<'PY'
           import hashlib
           import json
@@ -329,6 +343,7 @@ jobs:
                   "target_dir": os.environ["CARGO_TARGET_DIR"],
                   "baseline_target_dir": str(Path(os.environ["GITHUB_WORKSPACE"]) / "target-kotodama-baseline"),
                   "criterion_home": os.environ["CRITERION_HOME"],
+                  "baseline_query_fixture": json.loads((evidence / "frozen-query-artifact.json").read_text()),
                   "baseline_rustc_warnings": {
                       "iroha_telemetry_derive": "-Wsemicolon-in-expressions-from-non-local-macros",
                       "iroha_version_derive": "-Wsemicolon-in-expressions-from-non-local-macros",
