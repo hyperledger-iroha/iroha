@@ -166,6 +166,8 @@ pub enum Item {
     State(StateDecl),
     /// Seiyaku-level trigger declaration (manifest-only metadata).
     Trigger(TriggerDecl),
+    /// Seiyaku-level durable-state invariant, read only by the verifier.
+    Invariant(InvariantDecl),
 }
 /// A syntactic type expression as written by the user.
 pub enum TypeExpr {
@@ -263,8 +265,115 @@ pub struct Function {
     pub params: Vec<Param>,
     pub ret_ty: Option<TypeExpr>,
     pub body: Block,
+    /// Specification clauses and the `#[verified]` marker of this function.
+    pub spec: FunctionSpec,
     pub modifiers: FunctionModifiers,
     pub location: SourceLocation,
+}
+/// Specification attached to one function declaration.
+///
+/// Only public `requires` clauses produce executable code; every other clause exists for the
+/// verifier alone.
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct FunctionSpec {
+    /// Whether the declaration carries `#[verified]`.
+    pub verified: bool,
+    /// `requires(...)` clauses in source order.
+    pub requires: Vec<RequiresClause>,
+    /// `ensures(...)` clauses in source order.
+    pub ensures: Vec<EnsuresClause>,
+}
+impl FunctionSpec {
+    /// Whether the declaration carries no specification at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.verified && self.requires.is_empty() && self.ensures.is_empty()
+    }
+    /// Every clause expression in declaration order, nominal errors included.
+    pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        self.requires
+            .iter()
+            .flat_map(|clause| std::iter::once(&clause.condition).chain(&clause.error))
+            .chain(self.ensures.iter().map(|clause| &clause.condition))
+    }
+    /// Mutably view every clause expression in declaration order.
+    pub fn expressions_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        self.requires
+            .iter_mut()
+            .flat_map(|clause| std::iter::once(&mut clause.condition).chain(&mut clause.error))
+            .chain(self.ensures.iter_mut().map(|clause| &mut clause.condition))
+    }
+    /// Consume the specification and return its clause expressions.
+    pub(crate) fn into_expressions(self) -> impl Iterator<Item = Expr> {
+        self.requires
+            .into_iter()
+            .flat_map(|clause| std::iter::once(clause.condition).chain(clause.error))
+            .chain(self.ensures.into_iter().map(|clause| clause.condition))
+    }
+}
+/// One `requires(condition[, error])` clause.
+#[derive(Debug, PartialEq, Clone)]
+pub struct RequiresClause {
+    /// Boolean precondition.
+    pub condition: Expr,
+    /// Nominal error raised by a public entry; absent on private functions.
+    pub error: Option<Expr>,
+}
+/// One `ensures(condition)` clause.
+#[derive(Debug, PartialEq, Clone)]
+pub struct EnsuresClause {
+    /// Boolean postcondition.
+    pub condition: Expr,
+}
+/// A seiyaku-level `invariant name(condition);` declaration.
+#[derive(Debug, PartialEq, Clone)]
+pub struct InvariantDecl {
+    /// Declared invariant name.
+    pub name: String,
+    /// Boolean condition over durable state and constants.
+    pub condition: Expr,
+}
+/// Operation available only inside a specification.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
+pub enum SpecOp {
+    /// `implies(a, b)`: `b` whenever `a`.
+    Implies,
+    /// `sum(map)`: the sum of every value of a numeric `StateMap`.
+    Sum,
+    /// `ledger::asset::balance(...)` over the effect ledger.
+    LedgerBalance,
+    /// `ledger::asset::total_supply(...)` over the effect ledger.
+    LedgerTotalSupply,
+    /// `ledger::nft::owner(...)` over the effect ledger.
+    LedgerNftOwner,
+}
+impl SpecOp {
+    /// Every specification operation in declaration order.
+    pub const ALL: [Self; 5] = [
+        Self::Implies,
+        Self::Sum,
+        Self::LedgerBalance,
+        Self::LedgerTotalSupply,
+        Self::LedgerNftOwner,
+    ];
+    /// Canonical source spelling.
+    #[must_use]
+    pub const fn source_name(self) -> &'static str {
+        match self {
+            Self::Implies => "implies",
+            Self::Sum => "sum",
+            Self::LedgerBalance => "ledger::asset::balance",
+            Self::LedgerTotalSupply => "ledger::asset::total_supply",
+            Self::LedgerNftOwner => "ledger::nft::owner",
+        }
+    }
+    /// Resolve a source spelling used inside a specification.
+    #[must_use]
+    pub fn from_source_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|operation| operation.source_name() == name)
+    }
 }
 #[derive(Debug, PartialEq, Clone)]
 pub struct Block {
@@ -592,14 +701,20 @@ pub enum Statement {
         init: Option<Box<Statement>>,
         cond: Option<Expr>,
         step: Option<Box<Statement>>,
+        /// `invariant(...)` clauses written between the loop header and the body.
+        invariants: Vec<Expr>,
         body: Block,
     },
     /// Iteration over a bounded list, with the same flat binding patterns as `let`.
     ForEachMap {
         pat: Pattern,
         map: Expr,
+        /// `invariant(...)` clauses written between the loop header and the body.
+        invariants: Vec<Expr>,
         body: Block,
     },
+    /// `prove(condition);`, an obligation that emits no code.
+    Prove(Expr),
 }
 impl std::fmt::Debug for Statement {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -619,6 +734,7 @@ impl std::fmt::Debug for Statement {
             Self::While { .. } => "While(..)",
             Self::For { .. } => "For(..)",
             Self::ForEachMap { .. } => "ForEachMap(..)",
+            Self::Prove(_) => "Prove(..)",
         })
     }
 }
@@ -748,6 +864,34 @@ pub enum Expr {
     String(String),
     Bytes(Vec<u8>),
     Ident(String),
+    /// `old(e)` in a specification: `e` in the entry state.
+    Old(Box<Expr>),
+    /// `result` in a specification: the returned value.
+    SpecResult,
+    /// `forall(T x, ...: p)` or `exists(T x, ...: p)` in a specification.
+    Quantified {
+        /// Whether the quantifier is `forall`.
+        universal: bool,
+        /// Typed variables in source order.
+        binders: Vec<QuantifierBinder>,
+        /// Quantified predicate.
+        body: Box<Expr>,
+    },
+    /// Specification-only operation.
+    SpecCall {
+        op: SpecOp,
+        args: Vec<Expr>,
+        /// Source labels, with the same shape as [`Expr::Call`].
+        argument_names: Option<Vec<Option<String>>>,
+    },
+}
+/// One `Type name` variable bound by a quantifier.
+#[derive(Debug, PartialEq, Clone)]
+pub struct QuantifierBinder {
+    /// Source type of the variable.
+    pub ty: TypeExpr,
+    /// Variable name.
+    pub name: String,
 }
 impl std::fmt::Debug for Expr {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -785,6 +929,10 @@ impl std::fmt::Debug for Expr {
                 Self::ListComprehension { .. } => "ListComprehension(..)",
                 Self::JsonObject(_) => "JsonObject(..)",
                 Self::JsonArray(_) => "JsonArray(..)",
+                Self::Old(_) => "Old(..)",
+                Self::SpecResult => "SpecResult",
+                Self::Quantified { .. } => "Quantified(..)",
+                Self::SpecCall { .. } => "SpecCall(..)",
                 Self::Bool(_)
                 | Self::IntLiteral(_)
                 | Self::DecimalLiteral(_)
@@ -840,6 +988,7 @@ enum WrappedExpr {
     ResultOk,
     ResultErr,
     Propagate,
+    Old,
 }
 
 #[derive(Clone, Copy)]
@@ -890,6 +1039,15 @@ enum CloneExpr<'a> {
         has_condition: bool,
     },
     JsonObject(&'a [JsonObjectEntry]),
+    Quantified {
+        universal: bool,
+        binders: &'a [QuantifierBinder],
+    },
+    SpecCall {
+        op: SpecOp,
+        argument_names: &'a Option<Vec<Option<String>>>,
+        argument_count: usize,
+    },
 }
 
 enum CloneStatement<'a> {
@@ -918,10 +1076,13 @@ enum CloneStatement<'a> {
         has_init: bool,
         has_cond: bool,
         has_step: bool,
+        invariant_count: usize,
     },
     ForEachMap {
         pat: &'a Pattern,
+        invariant_count: usize,
     },
+    Prove,
 }
 
 enum CloneValue {
@@ -1147,6 +1308,44 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                     )));
                     tasks.push(CloneTask::Visit(CloneNode::Expr(value)));
                 }
+                Expr::Old(value) => {
+                    tasks.push(CloneTask::BuildExpr(CloneExpr::Wrapped(WrappedExpr::Old)));
+                    tasks.push(CloneTask::Visit(CloneNode::Expr(value)));
+                }
+                Expr::Quantified {
+                    universal,
+                    binders,
+                    body,
+                } => {
+                    tasks.push(CloneTask::BuildExpr(CloneExpr::Quantified {
+                        universal: *universal,
+                        binders,
+                    }));
+                    tasks.push(CloneTask::Visit(CloneNode::Expr(body)));
+                    tasks.extend(
+                        binders
+                            .iter()
+                            .rev()
+                            .map(|binder| CloneTask::Visit(CloneNode::Type(&binder.ty))),
+                    );
+                }
+                Expr::SpecCall {
+                    op,
+                    args,
+                    argument_names,
+                } => {
+                    tasks.push(CloneTask::BuildExpr(CloneExpr::SpecCall {
+                        op: *op,
+                        argument_names,
+                        argument_count: args.len(),
+                    }));
+                    tasks.extend(
+                        args.iter()
+                            .rev()
+                            .map(|argument| CloneTask::Visit(CloneNode::Expr(argument))),
+                    );
+                }
+                Expr::SpecResult => values.push(CloneValue::Expr(Expr::SpecResult)),
                 Expr::Call {
                     name,
                     args,
@@ -1317,6 +1516,10 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                 Statement::Return(None) => {
                     values.push(CloneValue::Statement(Statement::Return(None)));
                 }
+                Statement::Prove(expression) => {
+                    tasks.push(CloneTask::BuildStatement(CloneStatement::Prove));
+                    tasks.push(CloneTask::Visit(CloneNode::Expr(expression)));
+                }
                 Statement::Break => values.push(CloneValue::Statement(Statement::Break)),
                 Statement::Continue => values.push(CloneValue::Statement(Statement::Continue)),
                 Statement::If {
@@ -1359,6 +1562,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                     init,
                     cond,
                     step,
+                    invariants,
                     body,
                 } => {
                     tasks.push(CloneTask::BuildStatement(CloneStatement::For {
@@ -1366,8 +1570,15 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                         has_init: init.is_some(),
                         has_cond: cond.is_some(),
                         has_step: step.is_some(),
+                        invariant_count: invariants.len(),
                     }));
                     tasks.push(CloneTask::Visit(CloneNode::Block(body)));
+                    tasks.extend(
+                        invariants
+                            .iter()
+                            .rev()
+                            .map(|invariant| CloneTask::Visit(CloneNode::Expr(invariant))),
+                    );
                     if let Some(step) = step {
                         tasks.push(CloneTask::Visit(CloneNode::Statement(step)));
                     }
@@ -1378,11 +1589,23 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                         tasks.push(CloneTask::Visit(CloneNode::Statement(init)));
                     }
                 }
-                Statement::ForEachMap { pat, map, body } => {
+                Statement::ForEachMap {
+                    pat,
+                    map,
+                    invariants,
+                    body,
+                } => {
                     tasks.push(CloneTask::BuildStatement(CloneStatement::ForEachMap {
                         pat,
+                        invariant_count: invariants.len(),
                     }));
                     tasks.push(CloneTask::Visit(CloneNode::Block(body)));
+                    tasks.extend(
+                        invariants
+                            .iter()
+                            .rev()
+                            .map(|invariant| CloneTask::Visit(CloneNode::Expr(invariant))),
+                    );
                     tasks.push(CloneTask::Visit(CloneNode::Expr(map)));
                 }
             },
@@ -1422,6 +1645,8 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                         2 + usize::from(*has_condition)
                     }
                     CloneExpr::JsonObject(entries) => entries.len(),
+                    CloneExpr::Quantified { binders, .. } => 1 + binders.len(),
+                    CloneExpr::SpecCall { argument_count, .. } => *argument_count,
                 };
                 let mut children = take_clone_children(&mut values, child_count).into_iter();
                 let expression = match builder {
@@ -1477,6 +1702,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                             WrappedExpr::ResultOk => Expr::ResultOk(child),
                             WrappedExpr::ResultErr => Expr::ResultErr(child),
                             WrappedExpr::Propagate => Expr::Propagate(child),
+                            WrappedExpr::Old => Expr::Old(child),
                         }
                     }
                     CloneExpr::Call {
@@ -1544,6 +1770,24 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                             })
                             .collect(),
                     ),
+                    CloneExpr::Quantified { universal, binders } => Expr::Quantified {
+                        universal,
+                        binders: binders
+                            .iter()
+                            .map(|binder| QuantifierBinder {
+                                ty: children.next().unwrap().into_type(),
+                                name: binder.name.clone(),
+                            })
+                            .collect(),
+                        body: Box::new(children.next().unwrap().into_expr()),
+                    },
+                    CloneExpr::SpecCall {
+                        op, argument_names, ..
+                    } => Expr::SpecCall {
+                        op,
+                        args: children.by_ref().map(CloneValue::into_expr).collect(),
+                        argument_names: argument_names.clone(),
+                    },
                 };
                 debug_assert!(children.next().is_none());
                 values.push(CloneValue::Expr(expression));
@@ -1555,6 +1799,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                     | CloneStatement::Assign(..)
                     | CloneStatement::Expr
                     | CloneStatement::Emit
+                    | CloneStatement::Prove
                     | CloneStatement::Return => 1,
                     CloneStatement::Let { has_type, .. } => 1 + usize::from(*has_type),
                     CloneStatement::AssignExpr(..) | CloneStatement::While => 2,
@@ -1565,11 +1810,18 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                         has_init,
                         has_cond,
                         has_step,
+                        invariant_count,
                         ..
                     } => {
-                        usize::from(*has_init) + usize::from(*has_cond) + usize::from(*has_step) + 1
+                        usize::from(*has_init)
+                            + usize::from(*has_cond)
+                            + usize::from(*has_step)
+                            + invariant_count
+                            + 1
                     }
-                    CloneStatement::ForEachMap { .. } => 2,
+                    CloneStatement::ForEachMap {
+                        invariant_count, ..
+                    } => 2 + invariant_count,
                 };
                 let mut children = take_clone_children(&mut values, child_count).into_iter();
                 let statement = match builder {
@@ -1627,18 +1879,33 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                         has_init,
                         has_cond,
                         has_step,
+                        invariant_count,
                     } => Statement::For {
                         line,
                         init: has_init.then(|| Box::new(children.next().unwrap().into_statement())),
                         cond: has_cond.then(|| children.next().unwrap().into_expr()),
                         step: has_step.then(|| Box::new(children.next().unwrap().into_statement())),
+                        invariants: children
+                            .by_ref()
+                            .take(invariant_count)
+                            .map(CloneValue::into_expr)
+                            .collect(),
                         body: children.next().unwrap().into_block(),
                     },
-                    CloneStatement::ForEachMap { pat } => Statement::ForEachMap {
+                    CloneStatement::ForEachMap {
+                        pat,
+                        invariant_count,
+                    } => Statement::ForEachMap {
                         pat: pat.clone(),
                         map: children.next().unwrap().into_expr(),
+                        invariants: children
+                            .by_ref()
+                            .take(invariant_count)
+                            .map(CloneValue::into_expr)
+                            .collect(),
                         body: children.next().unwrap().into_block(),
                     },
+                    CloneStatement::Prove => Statement::Prove(children.next().unwrap().into_expr()),
                 };
                 debug_assert!(children.next().is_none());
                 values.push(CloneValue::Statement(statement));
@@ -1964,6 +2231,7 @@ fn ast_nodes_equal(root: CompareNode<'_>) -> bool {
                         init: left_init,
                         cond: left_cond,
                         step: left_step,
+                        invariants: left_invariants,
                         body: left_body,
                     },
                     Statement::For {
@@ -1971,10 +2239,12 @@ fn ast_nodes_equal(root: CompareNode<'_>) -> bool {
                         init: right_init,
                         cond: right_cond,
                         step: right_step,
+                        invariants: right_invariants,
                         body: right_body,
                     },
                 ) => {
                     if left_line != right_line
+                        || left_invariants.len() != right_invariants.len()
                         || left_init.is_some() != right_init.is_some()
                         || left_cond.is_some() != right_cond.is_some()
                         || left_step.is_some() != right_step.is_some()
@@ -1982,6 +2252,13 @@ fn ast_nodes_equal(root: CompareNode<'_>) -> bool {
                         return false;
                     }
                     pending.push(CompareNode::Block(left_body, right_body));
+                    pending.extend(
+                        left_invariants
+                            .iter()
+                            .zip(right_invariants)
+                            .rev()
+                            .map(|(left, right)| CompareNode::Expr(left, right)),
+                    );
                     if let (Some(left), Some(right)) = (left_step, right_step) {
                         pending.push(CompareNode::Statement(left, right));
                     }
@@ -1996,19 +2273,31 @@ fn ast_nodes_equal(root: CompareNode<'_>) -> bool {
                     Statement::ForEachMap {
                         pat: left_pat,
                         map: left_map,
+                        invariants: left_invariants,
                         body: left_body,
                     },
                     Statement::ForEachMap {
                         pat: right_pat,
                         map: right_map,
+                        invariants: right_invariants,
                         body: right_body,
                     },
                 ) => {
-                    if left_pat != right_pat {
+                    if left_pat != right_pat || left_invariants.len() != right_invariants.len() {
                         return false;
                     }
                     pending.push(CompareNode::Block(left_body, right_body));
+                    pending.extend(
+                        left_invariants
+                            .iter()
+                            .zip(right_invariants)
+                            .rev()
+                            .map(|(left, right)| CompareNode::Expr(left, right)),
+                    );
                     pending.push(CompareNode::Expr(left_map, right_map));
+                }
+                (Statement::Prove(left), Statement::Prove(right)) => {
+                    pending.push(CompareNode::Expr(left, right));
                 }
                 _ => return false,
             },
@@ -2357,6 +2646,66 @@ fn ast_nodes_equal(root: CompareNode<'_>) -> bool {
                     if left != right {
                         return false;
                     }
+                }
+                (Expr::SpecResult, Expr::SpecResult) => {}
+                (Expr::Old(left), Expr::Old(right)) => {
+                    pending.push(CompareNode::Expr(left, right));
+                }
+                (
+                    Expr::Quantified {
+                        universal: left_universal,
+                        binders: left_binders,
+                        body: left_body,
+                    },
+                    Expr::Quantified {
+                        universal: right_universal,
+                        binders: right_binders,
+                        body: right_body,
+                    },
+                ) => {
+                    if left_universal != right_universal
+                        || left_binders.len() != right_binders.len()
+                        || left_binders
+                            .iter()
+                            .zip(right_binders)
+                            .any(|(left, right)| left.name != right.name)
+                    {
+                        return false;
+                    }
+                    pending.push(CompareNode::Expr(left_body, right_body));
+                    pending.extend(
+                        left_binders
+                            .iter()
+                            .zip(right_binders)
+                            .rev()
+                            .map(|(left, right)| CompareNode::Type(&left.ty, &right.ty)),
+                    );
+                }
+                (
+                    Expr::SpecCall {
+                        op: left_op,
+                        args: left_args,
+                        argument_names: left_names,
+                    },
+                    Expr::SpecCall {
+                        op: right_op,
+                        args: right_args,
+                        argument_names: right_names,
+                    },
+                ) => {
+                    if left_op != right_op
+                        || left_names != right_names
+                        || left_args.len() != right_args.len()
+                    {
+                        return false;
+                    }
+                    pending.extend(
+                        left_args
+                            .iter()
+                            .zip(right_args)
+                            .rev()
+                            .map(|(left, right)| CompareNode::Expr(left, right)),
+                    );
                 }
                 _ => return false,
             },
@@ -2744,6 +3093,7 @@ fn transform_program_provenance(program: &mut Program, action: ProvenanceAction)
                 if let Some(ret_ty) = &mut function.ret_ty {
                     pending.push(Pending::Type(ret_ty));
                 }
+                pending.extend(function.spec.expressions_mut().map(Pending::Expr));
                 push_block(&mut function.body, &mut pending);
             }
             Item::Struct(definition) | Item::Event(definition) => {
@@ -2761,6 +3111,9 @@ fn transform_program_provenance(program: &mut Program, action: ProvenanceAction)
                 pending.push(Pending::Expr(&mut declaration.value));
             }
             Item::State(declaration) => pending.push(Pending::Type(&mut declaration.ty)),
+            Item::Invariant(declaration) => {
+                pending.push(Pending::Expr(&mut declaration.condition));
+            }
             Item::Trigger(declaration) => {
                 pending.extend(
                     declaration
@@ -2819,6 +3172,7 @@ fn transform_program_provenance(program: &mut Program, action: ProvenanceAction)
                     }
                     Statement::Assign { value, .. }
                     | Statement::Expr(value)
+                    | Statement::Prove(value)
                     | Statement::Emit(value) => {
                         pending.push(Pending::Expr(value));
                     }
@@ -2856,9 +3210,11 @@ fn transform_program_provenance(program: &mut Program, action: ProvenanceAction)
                         init,
                         cond,
                         step,
+                        invariants,
                         body,
                         ..
                     } => {
+                        pending.extend(invariants.iter_mut().map(Pending::Expr));
                         if let Some(init) = init {
                             pending.push(Pending::Statement(init));
                         }
@@ -2870,7 +3226,13 @@ fn transform_program_provenance(program: &mut Program, action: ProvenanceAction)
                         }
                         push_block(body, &mut pending);
                     }
-                    Statement::ForEachMap { pat, map, body } => {
+                    Statement::ForEachMap {
+                        pat,
+                        map,
+                        invariants,
+                        body,
+                    } => {
+                        pending.extend(invariants.iter_mut().map(Pending::Expr));
                         if let Pattern::Struct { fields, .. } = pat {
                             for field in fields {
                                 match action {
@@ -2906,7 +3268,16 @@ fn transform_program_provenance(program: &mut Program, action: ProvenanceAction)
                 | Expr::OptionSome(expr)
                 | Expr::ResultOk(expr)
                 | Expr::ResultErr(expr)
+                | Expr::Old(expr)
                 | Expr::Propagate(expr) => pending.push(Pending::Expr(expr)),
+                Expr::Quantified { binders, body, .. } => {
+                    pending.extend(
+                        binders
+                            .iter_mut()
+                            .map(|binder| Pending::Type(&mut binder.ty)),
+                    );
+                    pending.push(Pending::Expr(body));
+                }
                 Expr::Conditional {
                     cond,
                     then_expr,
@@ -2940,6 +3311,7 @@ fn transform_program_provenance(program: &mut Program, action: ProvenanceAction)
                     }
                 }
                 Expr::Call { args, .. }
+                | Expr::SpecCall { args, .. }
                 | Expr::Tuple(args)
                 | Expr::List(args)
                 | Expr::JsonArray(args) => {
@@ -2974,6 +3346,7 @@ fn transform_program_provenance(program: &mut Program, action: ProvenanceAction)
                 | Expr::Bool(_)
                 | Expr::String(_)
                 | Expr::Bytes(_)
+                | Expr::SpecResult
                 | Expr::Ident(_) => {}
                 Expr::Source { .. } | Expr::Resolved { .. } => {
                     unreachable!("provenance normalization returns the semantic node")
@@ -3043,8 +3416,23 @@ fn expression_depth_violation_impl(
         let source_unit_depth = usize::from(program.unit.kind != SourceUnitKind::Fragment);
         for item in &program.items {
             match item {
-                Item::Function(function) => push_block(
-                    &function.body,
+                Item::Function(function) => {
+                    push_block(
+                        &function.body,
+                        source_unit_depth.saturating_add(1),
+                        &mut pending,
+                    );
+                    // Clause arguments sit inside the clause parentheses.
+                    for expression in function.spec.expressions() {
+                        push_expression(
+                            expression,
+                            source_unit_depth.saturating_add(1),
+                            &mut pending,
+                        );
+                    }
+                }
+                Item::Invariant(declaration) => push_expression(
+                    &declaration.condition,
                     source_unit_depth.saturating_add(1),
                     &mut pending,
                 ),
@@ -3130,6 +3518,9 @@ fn expression_depth_violation_impl(
                 | Statement::Emit(value) => {
                     push_expression(value, block_depth, &mut pending);
                 }
+                Statement::Prove(condition) => {
+                    push_expression(condition, block_depth.saturating_add(1), &mut pending);
+                }
                 Statement::AssignExpr { target, value, .. } => {
                     push_expression(target, block_depth, &mut pending);
                     push_expression(value, block_depth, &mut pending);
@@ -3172,9 +3563,13 @@ fn expression_depth_violation_impl(
                     init,
                     cond,
                     step,
+                    invariants,
                     body,
                     ..
                 } => {
+                    for invariant in invariants {
+                        push_expression(invariant, block_depth.saturating_add(1), &mut pending);
+                    }
                     if let Some(init) = init {
                         pending.push(Pending::Statement {
                             statement: init,
@@ -3192,7 +3587,15 @@ fn expression_depth_violation_impl(
                     }
                     push_block(body, block_depth.saturating_add(1), &mut pending);
                 }
-                Statement::ForEachMap { map, body, .. } => {
+                Statement::ForEachMap {
+                    map,
+                    invariants,
+                    body,
+                    ..
+                } => {
+                    for invariant in invariants {
+                        push_expression(invariant, block_depth.saturating_add(1), &mut pending);
+                    }
                     push_expression(map, block_depth, &mut pending);
                     push_block(body, block_depth.saturating_add(1), &mut pending);
                 }
@@ -3241,6 +3644,8 @@ fn expression_depth_violation_impl(
                 | Expr::OptionSome(expr)
                 | Expr::ResultOk(expr)
                 | Expr::ResultErr(expr)
+                | Expr::Old(expr)
+                | Expr::Quantified { body: expr, .. }
                 | Expr::Propagate(expr) => {
                     push_expression(expr, depth.saturating_add(1), &mut pending);
                 }
@@ -3286,7 +3691,10 @@ fn expression_depth_violation_impl(
                         push_block(&arm.body, child_depth, &mut pending);
                     }
                 }
-                Expr::Call { args, .. } | Expr::Tuple(args) | Expr::List(args) => {
+                Expr::Call { args, .. }
+                | Expr::SpecCall { args, .. }
+                | Expr::Tuple(args)
+                | Expr::List(args) => {
                     let child_depth = depth.saturating_add(1);
                     for argument in args {
                         push_expression(argument, child_depth, &mut pending);
@@ -3329,6 +3737,7 @@ fn expression_depth_violation_impl(
                 | Expr::Bool(_)
                 | Expr::String(_)
                 | Expr::Bytes(_)
+                | Expr::SpecResult
                 | Expr::Ident(_) => {}
             },
         }
@@ -3400,6 +3809,7 @@ pub(crate) fn drop_program_iterative(program: Program) {
                         .map(Pending::Type),
                 );
                 pending.extend(function.ret_ty.into_iter().map(Pending::Type));
+                pending.extend(function.spec.into_expressions().map(Pending::Expr));
                 push_block(function.body, &mut pending);
             }
             Item::Struct(definition) | Item::Event(definition) => pending.extend(
@@ -3413,6 +3823,7 @@ pub(crate) fn drop_program_iterative(program: Program) {
                 pending.push(Pending::Expr(declaration.value));
             }
             Item::State(declaration) => pending.push(Pending::Type(declaration.ty)),
+            Item::Invariant(declaration) => pending.push(Pending::Expr(declaration.condition)),
             Item::Trigger(declaration) => {
                 pending.extend(
                     declaration
@@ -3458,6 +3869,7 @@ pub(crate) fn drop_program_iterative(program: Program) {
                 }
                 Statement::Assign { value, .. }
                 | Statement::Expr(value)
+                | Statement::Prove(value)
                 | Statement::Emit(value) => {
                     pending.push(Pending::Expr(value));
                 }
@@ -3499,9 +3911,11 @@ pub(crate) fn drop_program_iterative(program: Program) {
                     init,
                     cond,
                     step,
+                    invariants,
                     body,
                     ..
                 } => {
+                    pending.extend(invariants.into_iter().map(Pending::Expr));
                     pending.extend(
                         init.into_iter()
                             .map(|statement| Pending::Statement(*statement)),
@@ -3513,7 +3927,13 @@ pub(crate) fn drop_program_iterative(program: Program) {
                     );
                     push_block(body, &mut pending);
                 }
-                Statement::ForEachMap { map, body, .. } => {
+                Statement::ForEachMap {
+                    map,
+                    invariants,
+                    body,
+                    ..
+                } => {
+                    pending.extend(invariants.into_iter().map(Pending::Expr));
                     pending.push(Pending::Expr(map));
                     push_block(body, &mut pending);
                 }
@@ -3536,8 +3956,13 @@ pub(crate) fn drop_program_iterative(program: Program) {
                 | Expr::OptionSome(expr)
                 | Expr::ResultOk(expr)
                 | Expr::ResultErr(expr)
+                | Expr::Old(expr)
                 | Expr::Propagate(expr) => {
                     pending.push(Pending::Expr(*expr));
+                }
+                Expr::Quantified { binders, body, .. } => {
+                    pending.extend(binders.into_iter().map(|binder| Pending::Type(binder.ty)));
+                    pending.push(Pending::Expr(*body));
                 }
                 Expr::Conditional {
                     cond,
@@ -3577,7 +4002,10 @@ pub(crate) fn drop_program_iterative(program: Program) {
                         push_block(arm.body, &mut pending);
                     }
                 }
-                Expr::Call { args, .. } | Expr::Tuple(args) | Expr::List(args) => {
+                Expr::Call { args, .. }
+                | Expr::SpecCall { args, .. }
+                | Expr::Tuple(args)
+                | Expr::List(args) => {
                     pending.extend(args.into_iter().map(Pending::Expr));
                 }
                 Expr::JsonObject(entries) => {
@@ -3605,6 +4033,7 @@ pub(crate) fn drop_program_iterative(program: Program) {
                 | Expr::OptionNone
                 | Expr::String(_)
                 | Expr::Bytes(_)
+                | Expr::SpecResult
                 | Expr::Ident(_) => {}
             },
         }
@@ -3667,6 +4096,7 @@ pub(crate) fn drop_block_iterative(block: Block) {
             params: Vec::new(),
             ret_ty: None,
             body: block,
+            spec: FunctionSpec::default(),
             modifiers: FunctionModifiers::default(),
             location: SourceLocation { line: 0, column: 0 },
         })],
@@ -3727,6 +4157,27 @@ mod provenance_tests {
             body: Block {
                 statements,
                 tail: None,
+            },
+            spec: FunctionSpec {
+                verified: true,
+                requires: vec![RequiresClause {
+                    condition: Expr::SpecCall {
+                        op: SpecOp::Implies,
+                        args: vec![Expr::Bool(true), Expr::Bool(false)],
+                        argument_names: None,
+                    },
+                    error: Some(Expr::Ident("Wide::Error".to_owned())),
+                }],
+                ensures: vec![EnsuresClause {
+                    condition: Expr::Quantified {
+                        universal: true,
+                        binders: vec![QuantifierBinder {
+                            ty: TypeExpr::Path("int".to_owned()),
+                            name: "x".to_owned(),
+                        }],
+                        body: Box::new(Expr::Old(Box::new(Expr::SpecResult))),
+                    },
+                }],
             },
             modifiers: FunctionModifiers::default(),
             location: SourceLocation { line: 1, column: 1 },
@@ -3818,6 +4269,7 @@ mod provenance_tests {
                         init: Some(Box::new(statement)),
                         cond: Some(Expr::Bool(true)),
                         step: None,
+                        invariants: vec![Expr::Old(Box::new(Expr::SpecResult))],
                         body: Block {
                             statements: Vec::new(),
                             tail: None,
@@ -3855,6 +4307,7 @@ mod provenance_tests {
                                     statements: vec![statement],
                                     tail: None,
                                 },
+                                spec: FunctionSpec::default(),
                                 modifiers: FunctionModifiers::default(),
                                 location: SourceLocation { line: 1, column: 1 },
                             }),

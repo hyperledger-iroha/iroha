@@ -141,8 +141,10 @@ test("attributes highlight the real attribute names", async () => {
     "}",
     "#[test(fixture = alice)]",
     "fn checks() {}",
+    "#[verified]",
+    "fn proved() {}",
   ].join("\n"));
-  for (const name of ["message", "test", "fixture"]) {
+  for (const name of ["message", "test", "fixture", "verified"]) {
     assert.match(scopeOf(tokens, name), /keyword\.annotation\.kotodama$/);
   }
 });

@@ -1489,3 +1489,126 @@ fn reversed_named_helpers_preserve_noncommutative_results_and_odd_signed_means()
         ArithmeticOutcome::MantissaOverflow
     );
 }
+fn run_body(body: &str, left: &str, right: &str) -> String {
+    let program = compile(&format!(
+        "seiyaku Blocks {{
+            error enum E {{ Bad = 1 }}
+            struct Pair {{ int first, int second }}
+            fn pick(int value) -> Option<int> {{
+                return value > 0 ? Option::some(value) : Option::none;
+            }}
+            view fn run(int left, int right) authorize(anyone) -> int {{ {body} }}
+        }}"
+    ));
+    run_binary(&program, left, right)
+        .unwrap_or_else(|error| panic!("{body} ({left}, {right}): {error:?}"))
+        .to_string()
+}
+/// A block in expression position may assign a variable declared outside it, on every path, inside
+/// loops, in loop conditions and in operands that are not always evaluated.
+#[test]
+fn assignments_in_expression_blocks_reach_the_outer_variable() {
+    for (body, cases) in [
+        // A `match` statement and a `match` value.
+        (
+            "var y = 0; match pick(left) { Option::some(v) => { y = v; }, Option::none => {} } return y + right;",
+            &[("5", "1", "6"), ("0", "1", "1")][..],
+        ),
+        (
+            "var y = 10; let z = match pick(left) { Option::some(v) => { y = v; 1 }, Option::none => { y = y + 1; 2 } }; return y * 100 + z + right;",
+            &[("5", "0", "501"), ("0", "0", "1102")][..],
+        ),
+        // `if` and `if let` values, with a product variable.
+        (
+            "var p = Pair { first: 1, second: 2 }; let z = if left > 0 { p = Pair { first: left, second: right }; 7 } else { 8 }; return p.first * 10000 + p.second * 100 + z;",
+            &[("3", "4", "30407"), ("0", "4", "10208")][..],
+        ),
+        (
+            "var y = 1; let z = if let Option::some(v) = pick(left) { y = v + 1; v } else { y = right; 0 }; return y * 100 + z;",
+            &[("5", "9", "605"), ("0", "9", "900")][..],
+        ),
+        // One arm leaves the function.
+        (
+            "var y = 1; let z = if left > 0 { y = 2; 3 } else { return 99; }; return y * 10 + z + right;",
+            &[("1", "0", "23"), ("0", "0", "99")][..],
+        ),
+        // Lazily evaluated operands.
+        (
+            "var y = 0; let b = left > 0 && (if right > 0 { y = 5; true } else { y = 6; false }); return b ? y + 100 : y;",
+            &[("1", "1", "105"), ("1", "0", "6"), ("0", "1", "0")][..],
+        ),
+        (
+            "var y = 0; let z = left > 0 ? (if right > 0 { y = 1; 10 } else { 20 }) : (if right > 0 { y = 2; 30 } else { 40 }); return y + z;",
+            &[
+                ("1", "1", "11"),
+                ("1", "0", "20"),
+                ("0", "1", "32"),
+                ("0", "0", "40"),
+            ][..],
+        ),
+        (
+            "var y = 0; let r = pick(left).ok_or(if right > 0 { y = 3; E::Bad } else { E::Bad }); return y * 10 + (r.is_ok() ? 1 : 0);",
+            &[("1", "1", "1"), ("0", "1", "30"), ("0", "0", "0")][..],
+        ),
+        // Assignments carried by loops.
+        (
+            "var y = 0; for i in range(4) { let z = if i % 2 == 0 { y = y + left; 1 } else { 2 }; y = y + z; } return y + right;",
+            &[("10", "0", "26")][..],
+        ),
+        (
+            "var y = 0; for i in range(4) { match pick(i - 1) { Option::some(v) => { y = y + v * left; }, Option::none => {} } } return y + right;",
+            &[("10", "0", "30")][..],
+        ),
+        (
+            "var y = 0; let z = if left > 0 { for i in range(3) { y = y + left; } 1 } else { 2 }; return y * 10 + z + right;",
+            &[("5", "0", "151"), ("0", "0", "2")][..],
+        ),
+        (
+            "var y = 0; for i in range(5) { let more = match pick(left - i) { Option::some(v) => { y = y + v; true }, Option::none => { false } }; if !more { break; } } return y + right;",
+            &[("2", "0", "3"), ("9", "0", "35")][..],
+        ),
+        // Assignments inside a comprehension.
+        (
+            "var y = 0; let items = [1, 2, 3]; let doubled = [if item > left { y = y + item; item } else { 0 } for item in items]; return y * 100 + doubled.get(1).unwrap_or(0) + right;",
+            &[("1", "0", "502"), ("3", "0", "0")][..],
+        ),
+    ] {
+        for (left, right, expected) in cases {
+            assert_eq!(
+                run_body(body, left, right),
+                *expected,
+                "{body} ({left}, {right})"
+            );
+        }
+    }
+}
+/// The wrapping operations work on whole `int` values, also on one value used twice.
+#[test]
+fn wrapping_operations_accept_one_value_twice() {
+    for (body, expected) in [
+        ("return math::wrapping_sub(left, left) + right;", "9"),
+        ("let x = left; return math::wrapping_sub(x, x);", "0"),
+        ("return math::wrapping_add(left, left);", "14"),
+        ("return math::wrapping_mul(left, left);", "49"),
+        ("return math::wrapping_sub(left, 0);", "7"),
+        (
+            "return math::wrapping_mul(left, 0) + math::wrapping_mul(1, right);",
+            "9",
+        ),
+        (
+            "return math::wrapping_neg(left) + math::wrapping_neg(math::wrapping_neg(right));",
+            "2",
+        ),
+    ] {
+        assert_eq!(run_body(body, "7", "9"), expected, "{body}");
+    }
+}
+/// A parenthesized operand can start a larger parenthesized expression.
+#[test]
+fn parenthesized_operands_continue_the_enclosing_group() {
+    assert_eq!(run_body("return ((left + 5) * right);", "1", "3"), "18");
+    assert_eq!(
+        run_body("return (((left) + 5) - (right * 2));", "1", "3"),
+        "0"
+    );
+}

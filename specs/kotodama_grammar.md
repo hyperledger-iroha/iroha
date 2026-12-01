@@ -211,8 +211,8 @@ seiyaku         = seiyaku-keyword identifier "{" seiyaku-item* "}" ;
 seiyaku-keyword = "seiyaku" | "誓約" ;
 module          = "module" identifier "{" module-item* "}" ;
 
-seiyaku-item    = struct | data-enum | error-enum | event | constant | state | function | kotoage
-                | view | hajimari | kaizen | trigger | include | import ;
+seiyaku-item    = struct | data-enum | error-enum | event | constant | state | invariant | function
+                | kotoage | view | hajimari | kaizen | trigger | include | import ;
 module-item     = exported-item | include | import ;
 exported-item   = "export"? (struct | data-enum | error-enum | constant | function) ;
 include         = "include" string-literal ";" ;
@@ -337,14 +337,21 @@ error-message   = "#[" "message" "(" string-literal ")" "]" ;
 constant        = "const" type identifier "=" expression ";" ;
 state           = "state" type identifier ";" ;
 
-function        = "fn" identifier parameters return-type? block ;
-kotoage         = kotoage-keyword "fn" identifier parameters authorization return-type? block ;
+function        = attribute* "fn" identifier parameters return-type? clause* block ;
+kotoage         = attribute* kotoage-keyword "fn" identifier parameters authorization
+                  return-type? clause* block ;
 kotoage-keyword = "kotoage" | "言挙げ" ;
-view            = "view" "fn" identifier parameters authorization return-type? block ;
-hajimari        = hajimari-keyword parameters block ;
+view            = attribute* "view" "fn" identifier parameters authorization
+                  return-type? clause* block ;
+hajimari        = attribute* hajimari-keyword parameters clause* block ;
 hajimari-keyword = "hajimari" | "始まり" ;
-kaizen          = kaizen-keyword parameters block ;
+kaizen          = attribute* kaizen-keyword parameters clause* block ;
 kaizen-keyword  = "kaizen" | "改善" ;
+attribute       = "#[" ("verified" | "test" test-options?) "]" ;
+test-options    = "(" ("fixture" "=" (identifier | string-literal) ","?)? ")" ;
+clause          = "requires" "(" specification ("," expression)? ","? ")"
+                | "ensures" "(" specification ","? ")" ;
+invariant       = "invariant" identifier "(" specification ","? ")" ";" ;
 authorization   = "authorize" "(" ("anyone" | identifier) ")" ;
 permission      = "permission" identifier ";" ;
 shared-permission = "import" "permission" string-literal "as" identifier ";" ;
@@ -742,7 +749,9 @@ the work bound. A continuation may therefore lead to an empty page; continue
 until `next` is `Option::none`. A cursor is opaque and binds the contract
 instance, declared map, value schema, and key type. Page items are materialized
 before the loop body executes. `break` and `continue` are valid only inside an
-accepted bounded loop. `#[test]` is the only source attribute.
+accepted bounded loop. The source attributes are `#[test]`, for local test
+functions, and `#[verified]`, for production functions whose implicit faults
+the verifier rules out; `#[message("...")]` belongs to error variants.
 
 `&&` and `||` short-circuit. The right operand is evaluated only when required.
 
@@ -750,14 +759,19 @@ accepted bounded loop. `#[test]` is the only source attribute.
 block           = "{" statement* tail-expression? "}" ;
 tail-expression = expression ;
 statement       = binding | assignment | expression ";" | return-statement
-                | if-statement | if-let-statement | for-statement
+                | if-statement | if-let-statement | for-statement | prove-statement
                 | "break" ";" | "continue" ";" ;
 return-statement = "return" expression? ";" ;
 if-statement    = "if" expression block ("else" (block | if-statement))? ;
 if-let-statement = "if" "let" sum-pattern "=" expression block
                    ("else" block)? ;
-for-statement   = "for" identifier "in" "range" "(" expression ")" block
-                | "for" binding-pattern "in" expression block ;
+for-statement   = "for" identifier "in" "range" "(" expression ")" loop-invariant* block
+                | "for" binding-pattern "in" expression loop-invariant* block ;
+loop-invariant  = "invariant" "(" specification ","? ")" ;
+prove-statement = "prove" "(" specification ","? ")" ";" ;
+specification   = expression | quantified ;
+quantified      = ("forall" | "exists") "(" type identifier ("," type identifier)*
+                  ":" specification ")" ;
 
 expression      = conditional ;
 conditional     = logical-or ("?" expression ":" expression)? ;
@@ -1321,6 +1335,92 @@ seiyaku Vault {
 
 Assertions intended only for local tests or diagnostics must not replace public seiyaku errors.
 
+## Specifications
+
+A source unit states what it guarantees with `requires` and `ensures` clauses,
+seiyaku `invariant` declarations, loop `invariant` clauses, `prove` statements
+and `#[verified]`. [Kotodama native verification](kotodama_verification.md) is
+normative for their meaning, for the obligations the compiler generates and for
+the trust boundary. This section fixes where they may be written.
+
+```kotodama
+seiyaku Savings {
+    permission Operator;
+    error enum SavingsError {
+        NotPositive = 1,
+    }
+
+    state quantity total;
+
+    invariant positive(total >= 0);
+
+    hajimari() {
+        total = 0;
+    }
+
+    kotoage fn deposit(quantity amount) authorize(Operator)
+        requires(amount > 0, SavingsError::NotPositive)
+        ensures(total == old(total) + amount)
+    {
+        total = total + amount;
+    }
+
+    view fn held() authorize(anyone) -> quantity
+        ensures(result == total)
+    {
+        return total;
+    }
+}
+```
+
+Clauses follow the complete signature, that is the parameters, the
+authorization and the return type, and precede the body. They may be written on
+every function form, including functions a module exports; they are not part of
+a signature or of an exported interface. Conditions are `bool` and use the
+ordinary operator and type rules. A clause on a public function is checked
+against its parameters and durable state before the body; `prove` and loop
+invariants see the locals in scope, and the invariant of a collection loop
+cannot name the element, because it also holds before the first one.
+
+A public `requires` (`kotoage`/`言挙げ` fn, `view fn`, `hajimari`/`始まり`,
+`kaizen`/`改善`) names a nominal error (`E_REQUIRES_ERROR_MISSING`) and compiles
+to `require(condition, error)` at entry, in clause order. Its condition is
+executed code: `old`, quantifiers, `sum`, `implies`, `ledger::asset::total_supply`
+and `ledger::nft::owner` are rejected there, and `ledger::asset::balance` is the
+ordinary ledger read. A private `requires` takes the condition alone
+(`E_REQUIRES_ERROR_PRIVATE`). Every other specification emits no code and no
+access metadata: the artifact is identical to the artifact of the same source
+without it.
+
+A specification is pure (`E_SPEC_IMPURE`). It cannot assign, write durable
+state, queue a ledger instruction, emit an event, call another seiyaku or an
+effectful function, mention a `Secret<T>`, use `expect` or postfix `?`; a block
+inside a `match` or `if` expression may bind immutable `let` locals. Division,
+remainder and the rounding methods are unavailable (`E_SPEC_TYPE`). A
+specification may call effect-free private functions, and its calls together
+with ordinary calls form no cycle (`K2006`).
+
+`result` is available in `ensures` of a function that returns a value
+(`E_RESULT_OUTSIDE_ENSURES`); inside a specification the name never refers to a
+binding. `old(e)` is available in `ensures`, loop invariants and `prove`
+(`E_OLD_OUTSIDE_POST`); it reads durable state and the ledger at entry, while
+parameters, locals and quantified variables keep their value, so `old` takes a
+value and never a whole `StateMap`. Quantified variables have a value type with
+equality. `sum`, `implies`, `forall`, `exists` and `old` are specification forms
+when called inside a specification, and the ledger forms take the labels
+`account:`, `asset_definition:`, `dataspace:` and `nft:` under the rule of
+[argument labels](#argument-labels).
+
+An `invariant` declaration belongs to a seiyaku, directly or through an included
+fragment. Its name shares the seiyaku's declaration namespace. It may mention
+durable state and constants only, including through the functions it calls:
+`context::` values and ledger reads describe one invocation
+(`E_SPEC_POSITION`). Modules declare no invariants, and test code carries no
+specification.
+
+A `prove(...)` statement is a specification unless the source declares a
+function named `prove`, in which case it is a call to that function.
+
 ## Local test mode
 
 `#[test]` functions, `fixture` declarations, `koto_test` targets, and the
@@ -1789,6 +1889,11 @@ deterministically.
 
 ### Reserved names
 
+`requires`, `ensures`, `invariant`, `prove`, `verified`, `forall`, `exists`,
+`old`, `result`, `sum` and `implies` are not reserved. They have their
+specification meaning only in the positions of
+[Specifications](#specifications) and are ordinary identifiers everywhere else.
+
 Only names that source can refer to are reserved for declarations. Compiler
 lowering names such as `min`, `authority`, `chain_id` or `mint_asset` are not
 source names. Private helpers and public selectors may use them. Typed calls
@@ -1973,7 +2078,10 @@ item or error variant it annotates. Formatting canonicalizes four-space
 indentation, declaration spacing, operators, and block layout with a
 100-display-cell target (wide Japanese characters occupy two cells): an argument list, parameter list, tuple or list literal
 that does not fit is laid out one item per line, a declaration head breaks its
-parameter list first and keeps `authorize(Role) -> T` together, and a
+parameter list first and keeps `authorize(Role) -> T` together, each
+specification clause of a function or loop takes its own line one level below
+the signature or loop header and puts the opening brace of the body on its own
+line, and a
 statement or condition that still does not fit breaks before its
 lowest-precedence top-level operators, or, when it has none, before each call
 of a method chain with two or more calls; a continuation line that still does

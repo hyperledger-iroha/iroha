@@ -2813,6 +2813,7 @@ fn link_resolved_packages(
             program.enum_types.extend(typed.enum_types);
             program.error_messages.extend(typed.error_messages);
             program.triggers.extend(typed.triggers);
+            program.invariants.extend(typed.invariants);
             program.message_entries.extend(typed.message_entries);
             program.test_support_enabled |= typed.test_support_enabled;
         } else {
@@ -2953,6 +2954,7 @@ fn validate_program_symbols(module: &ModuleUnit) -> Result<(), LinkError> {
             Item::Const(constant) => (Some(constant.name.as_str()), false, false),
             Item::State(state) => (Some(state.name.as_str()), false, false),
             Item::Trigger(trigger) => (Some(trigger.name.as_str()), false, false),
+            Item::Invariant(invariant) => (Some(invariant.name.as_str()), false, false),
         };
         let Some(name) = name else { continue };
         validate_identifier("source declaration", name)?;
@@ -2981,6 +2983,7 @@ fn validate_module_items(module: &ModuleUnit) -> Result<(), LinkError> {
         let invalid = match item {
             Item::State(_) => Some("state declaration"),
             Item::Trigger(_) => Some("trigger declaration"),
+            Item::Invariant(_) => Some("invariant declaration"),
             Item::Function(function) => match function.modifiers.kind {
                 crate::ast::FunctionKind::Private => None,
                 crate::ast::FunctionKind::Kotoage => Some("kotoage declaration"),
@@ -3088,9 +3091,15 @@ fn rename_program_calls(
         let TypedItem::Function(function) = item;
         let original = function.name.clone();
         rename_block_calls(&mut function.body, local_names, external_names);
+        for clause in function.spec.clauses_mut() {
+            rename_expr_calls(&mut clause.condition, local_names, external_names);
+        }
         if let Some(linked) = local_names.get(&original) {
             function.name = linked.clone();
         }
+    }
+    for invariant in &mut program.invariants {
+        rename_expr_calls(&mut invariant.clause.condition, local_names, external_names);
     }
 }
 fn rename_block_calls(
@@ -3148,9 +3157,13 @@ fn rename_statement_calls(
             init,
             cond,
             step,
+            invariants,
             body,
             ..
         } => {
+            for invariant in invariants {
+                rename_expr_calls(&mut invariant.condition, local_names, external_names);
+            }
             if let Some(init) = init {
                 rename_statement_calls(init, local_names, external_names);
             }
@@ -3162,7 +3175,15 @@ fn rename_statement_calls(
             }
             rename_block_calls(body, local_names, external_names);
         }
-        TypedStatement::ForEachMap { map, body, .. } => {
+        TypedStatement::ForEachMap {
+            map,
+            invariants,
+            body,
+            ..
+        } => {
+            for invariant in invariants {
+                rename_expr_calls(&mut invariant.condition, local_names, external_names);
+            }
             rename_expr_calls(map, local_names, external_names);
             rename_block_calls(body, local_names, external_names);
         }
@@ -3170,6 +3191,9 @@ fn rename_statement_calls(
             rename_expr_calls(map, local_names, external_names);
             rename_expr_calls(key, local_names, external_names);
             rename_expr_calls(value, local_names, external_names);
+        }
+        TypedStatement::Prove(clause) => {
+            rename_expr_calls(&mut clause.condition, local_names, external_names);
         }
         TypedStatement::Return(None) | TypedStatement::Break | TypedStatement::Continue => {}
     }
@@ -3203,6 +3227,8 @@ fn rename_expr_calls(
         | ExprKind::OptionSome { value: expr }
         | ExprKind::ResultOk { value: expr }
         | ExprKind::ResultErr { error: expr }
+        | ExprKind::Old(expr)
+        | ExprKind::Quantified { body: expr, .. }
         | ExprKind::Propagate { value: expr } => {
             rename_expr_calls(expr, local_names, external_names)
         }
@@ -3240,7 +3266,7 @@ fn rename_expr_calls(
                 rename_block_calls(&mut arm.body, local_names, external_names);
             }
         }
-        ExprKind::Tuple(items) | ExprKind::List(items) => {
+        ExprKind::Tuple(items) | ExprKind::List(items) | ExprKind::Spec { args: items, .. } => {
             for item in items {
                 rename_expr_calls(item, local_names, external_names);
             }
@@ -3284,6 +3310,7 @@ fn rename_expr_calls(
         | ExprKind::VariantCode(_)
         | ExprKind::String(_)
         | ExprKind::Bytes(_)
+        | ExprKind::SpecResult
         | ExprKind::Ident(_) => {}
     }
 }

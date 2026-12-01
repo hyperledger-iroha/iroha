@@ -1,0 +1,1264 @@
+//! Meaning of the host calls that compiled functions make.
+//!
+//! Numeric, state and ledger calls have exactly the meaning the source executor gives to the
+//! operations they implement: the same functions compute both sides. A call that is not listed here
+//! stops the function.
+
+use super::{
+    super::{
+        builtins,
+        state::declared_state,
+        value::{Unsupported, Value},
+    },
+    executor::{End, Executor, Path, Stepped, Stop, trap, unsupported},
+    layout::Layout,
+    word::{Access, Handle, Space, WORD, Word},
+};
+use crate::{
+    ast::BinaryOp,
+    semantic::{CompilerIntrinsic, Type},
+};
+use iroha_data_model::smart_contract::manifest::ContractErrorTypeDescriptor;
+use iroha_model_base::{name::Name, state_path::StatePath};
+use iroha_primitives::numeric_abi::{DecimalValueV1, IntValueV1, QuantityValueV1};
+use ivm_abi::{
+    codec::{decode_canonical_norito, encode_canonical_norito},
+    json::{JsonConstructionNodeV1, JsonConstructionSchemaV1},
+    pointer_abi::PointerType,
+    state_value::{
+        StateValueAtomV1, StateValueKindV1, StateValueNodeV1, StateValueRecordV1,
+        StateValueSchemaV1, state_value_schema_hash_v1,
+    },
+    syscalls,
+};
+use kotodama_surface::builtins::Builtin;
+use kotodama_verify::{
+    rational::{BigInt, Rational},
+    term::Poly,
+};
+
+/// One numeric host call.
+enum Numeric {
+    /// Checked arithmetic on two operands of these types, with this result.
+    Arithmetic(BinaryOp, Type, Type, Type),
+    Compare(BinaryOp, Type),
+    Negate(Type),
+    Convert(Type, Type),
+    /// `int` operations that wrap modulo `2^512`.
+    Wrap(BinaryOp),
+    WrapNegate,
+    Choose {
+        smaller: bool,
+    },
+    Absolute,
+    Mean,
+    /// A named function of `int`s.
+    Function(Builtin),
+    DivCeil,
+    /// Rounded division.
+    Round(CompilerIntrinsic, Type, Type, Type),
+    /// Rounded division of a product.
+    MultiplyRound(CompilerIntrinsic, Type),
+    FromWord {
+        signed: bool,
+    },
+    ToWord {
+        signed: bool,
+    },
+}
+
+fn numeric(number: u32) -> Option<Numeric> {
+    use BinaryOp as O;
+    use Numeric as N;
+    use Type as T;
+    Some(match number {
+        syscalls::SYSCALL_INT_ADD => N::Arithmetic(O::Add, T::Int, T::Int, T::Int),
+        syscalls::SYSCALL_INT_SUB => N::Arithmetic(O::Sub, T::Int, T::Int, T::Int),
+        syscalls::SYSCALL_INT_MUL => N::Arithmetic(O::Mul, T::Int, T::Int, T::Int),
+        syscalls::SYSCALL_INT_DIV => N::Arithmetic(O::Div, T::Int, T::Int, T::Int),
+        syscalls::SYSCALL_INT_REM => N::Arithmetic(O::Mod, T::Int, T::Int, T::Int),
+        syscalls::SYSCALL_INT_EQ => N::Compare(O::Eq, T::Int),
+        syscalls::SYSCALL_INT_NE => N::Compare(O::Ne, T::Int),
+        syscalls::SYSCALL_INT_LT => N::Compare(O::Lt, T::Int),
+        syscalls::SYSCALL_INT_LE => N::Compare(O::Le, T::Int),
+        syscalls::SYSCALL_INT_GT => N::Compare(O::Gt, T::Int),
+        syscalls::SYSCALL_INT_GE => N::Compare(O::Ge, T::Int),
+        syscalls::SYSCALL_INT_NEG => N::Negate(T::Int),
+        syscalls::SYSCALL_INT_WRAP_ADD => N::Wrap(O::Add),
+        syscalls::SYSCALL_INT_WRAP_SUB => N::Wrap(O::Sub),
+        syscalls::SYSCALL_INT_WRAP_MUL => N::Wrap(O::Mul),
+        syscalls::SYSCALL_INT_WRAP_NEG => N::WrapNegate,
+        syscalls::SYSCALL_INT_MIN => N::Choose { smaller: true },
+        syscalls::SYSCALL_INT_MAX => N::Choose { smaller: false },
+        syscalls::SYSCALL_INT_ABS => N::Absolute,
+        syscalls::SYSCALL_INT_MEAN => N::Mean,
+        syscalls::SYSCALL_INT_ISQRT => N::Function(Builtin::Isqrt),
+        syscalls::SYSCALL_INT_GCD => N::Function(Builtin::Gcd),
+        syscalls::SYSCALL_INT_DIV_CEIL => N::DivCeil,
+        syscalls::SYSCALL_INT_FROM_I64 => N::FromWord { signed: true },
+        syscalls::SYSCALL_INT_FROM_U64 => N::FromWord { signed: false },
+        syscalls::SYSCALL_INT_TO_I64 => N::ToWord { signed: true },
+        syscalls::SYSCALL_INT_TO_U64 => N::ToWord { signed: false },
+        syscalls::SYSCALL_DECIMAL_ADD => N::Arithmetic(O::Add, T::Decimal, T::Decimal, T::Decimal),
+        syscalls::SYSCALL_DECIMAL_SUB => N::Arithmetic(O::Sub, T::Decimal, T::Decimal, T::Decimal),
+        syscalls::SYSCALL_DECIMAL_MUL => N::Arithmetic(O::Mul, T::Decimal, T::Decimal, T::Decimal),
+        syscalls::SYSCALL_DECIMAL_DIV_EXACT => {
+            N::Arithmetic(O::Div, T::Decimal, T::Decimal, T::Decimal)
+        }
+        syscalls::SYSCALL_DECIMAL_EQ => N::Compare(O::Eq, T::Decimal),
+        syscalls::SYSCALL_DECIMAL_NE => N::Compare(O::Ne, T::Decimal),
+        syscalls::SYSCALL_DECIMAL_LT => N::Compare(O::Lt, T::Decimal),
+        syscalls::SYSCALL_DECIMAL_LE => N::Compare(O::Le, T::Decimal),
+        syscalls::SYSCALL_DECIMAL_GT => N::Compare(O::Gt, T::Decimal),
+        syscalls::SYSCALL_DECIMAL_GE => N::Compare(O::Ge, T::Decimal),
+        syscalls::SYSCALL_DECIMAL_NEG => N::Negate(T::Decimal),
+        syscalls::SYSCALL_DECIMAL_FROM_INT => N::Convert(T::Int, T::Decimal),
+        syscalls::SYSCALL_DECIMAL_TO_INT_EXACT => N::Convert(T::Decimal, T::Int),
+        syscalls::SYSCALL_DECIMAL_DIV_ROUND => N::Round(
+            CompilerIntrinsic::DecimalDivRound,
+            T::Decimal,
+            T::Decimal,
+            T::Decimal,
+        ),
+        syscalls::SYSCALL_DECIMAL_MUL_DIV_ROUND => {
+            N::MultiplyRound(CompilerIntrinsic::DecimalMulDivRound, T::Decimal)
+        }
+        syscalls::SYSCALL_QUANTITY_MUL_DIV_ROUND => {
+            N::MultiplyRound(CompilerIntrinsic::QuantityMulDivRound, T::Quantity)
+        }
+        syscalls::SYSCALL_QUANTITY_ADD => {
+            N::Arithmetic(O::Add, T::Quantity, T::Quantity, T::Quantity)
+        }
+        syscalls::SYSCALL_QUANTITY_SUB => {
+            N::Arithmetic(O::Sub, T::Quantity, T::Quantity, T::Quantity)
+        }
+        syscalls::SYSCALL_QUANTITY_MUL_DECIMAL => {
+            N::Arithmetic(O::Mul, T::Quantity, T::Decimal, T::Quantity)
+        }
+        syscalls::SYSCALL_QUANTITY_DIV_DECIMAL_EXACT => {
+            N::Arithmetic(O::Div, T::Quantity, T::Decimal, T::Quantity)
+        }
+        syscalls::SYSCALL_QUANTITY_RATIO_EXACT => {
+            N::Arithmetic(O::Div, T::Quantity, T::Quantity, T::Decimal)
+        }
+        syscalls::SYSCALL_QUANTITY_EQ => N::Compare(O::Eq, T::Quantity),
+        syscalls::SYSCALL_QUANTITY_NE => N::Compare(O::Ne, T::Quantity),
+        syscalls::SYSCALL_QUANTITY_LT => N::Compare(O::Lt, T::Quantity),
+        syscalls::SYSCALL_QUANTITY_LE => N::Compare(O::Le, T::Quantity),
+        syscalls::SYSCALL_QUANTITY_GT => N::Compare(O::Gt, T::Quantity),
+        syscalls::SYSCALL_QUANTITY_GE => N::Compare(O::Ge, T::Quantity),
+        syscalls::SYSCALL_QUANTITY_FROM_INT => N::Convert(T::Int, T::Quantity),
+        syscalls::SYSCALL_QUANTITY_FROM_DECIMAL => N::Convert(T::Decimal, T::Quantity),
+        syscalls::SYSCALL_QUANTITY_TO_DECIMAL => N::Convert(T::Quantity, T::Decimal),
+        syscalls::SYSCALL_QUANTITY_DIV_DECIMAL_ROUND => N::Round(
+            CompilerIntrinsic::QuantityDivRound,
+            T::Quantity,
+            T::Decimal,
+            T::Quantity,
+        ),
+        syscalls::SYSCALL_QUANTITY_RATIO_ROUND => N::Round(
+            CompilerIntrinsic::QuantityRatioRound,
+            T::Quantity,
+            T::Quantity,
+            T::Decimal,
+        ),
+        _ => return None,
+    })
+}
+
+/// Host values that are fixed for the invocation: the builtin that reads them and its result type.
+fn context(number: u32) -> Option<(Builtin, Type)> {
+    Some(match number {
+        syscalls::SYSCALL_GET_AUTHORITY => (Builtin::Authority, Type::AccountId),
+        syscalls::SYSCALL_SYSVAR_AUTHORITY => (Builtin::SysvarAuthority, Type::AccountId),
+        syscalls::SYSCALL_SYSVAR_CONTRACT_SUBJECT => (Builtin::ContractSubject, Type::AccountId),
+        syscalls::SYSCALL_CURRENT_TIME_MS => (Builtin::TransactionTimeMs, Type::Int),
+        syscalls::SYSCALL_SYSVAR_BLOCK_HEIGHT => (Builtin::BlockHeight, Type::Int),
+        syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS => (Builtin::BlockTimeMs, Type::Int),
+        syscalls::SYSCALL_SYSVAR_CHAIN_ID => (Builtin::ChainId, Type::Bytes),
+        syscalls::SYSCALL_SYSVAR_CONTRACT_ADDRESS => (Builtin::ContractAddress, Type::Bytes),
+        syscalls::SYSCALL_SYSVAR_ENTRYPOINT => (Builtin::Entrypoint, Type::Bytes),
+        _ => return None,
+    })
+}
+
+/// Host calls that only queue one instruction: the builtin they implement and its arguments.
+fn queued(number: u32) -> Option<(Builtin, &'static [PointerType])> {
+    use PointerType as P;
+    Some(match number {
+        syscalls::SYSCALL_SET_ACCOUNT_DETAIL => (
+            Builtin::SetAccountMetadata,
+            &[P::AccountId, P::Name, P::Json],
+        ),
+        syscalls::SYSCALL_NFT_SET_METADATA => {
+            (Builtin::NftSetMetadata, &[P::NftId, P::Name, P::Json])
+        }
+        syscalls::SYSCALL_NFT_BURN_ASSET => (Builtin::NftBurnAsset, &[P::NftId]),
+        syscalls::SYSCALL_REGISTER_DOMAIN => (Builtin::RegisterDomain, &[P::DomainId]),
+        syscalls::SYSCALL_UNREGISTER_DOMAIN => (Builtin::UnregisterDomain, &[P::DomainId]),
+        syscalls::SYSCALL_GRANT_ROLE => (Builtin::GrantRole, &[P::AccountId, P::Name]),
+        syscalls::SYSCALL_REVOKE_ROLE => (Builtin::RevokeRole, &[P::AccountId, P::Name]),
+        _ => return None,
+    })
+}
+
+/// Functions from one byte string to another.
+fn hash(number: u32) -> Option<Builtin> {
+    Some(match number {
+        syscalls::SYSCALL_SM3_HASH => Builtin::Sm3Hash,
+        syscalls::SYSCALL_SHA256_HASH => Builtin::Sha256Hash,
+        syscalls::SYSCALL_SHA3_HASH => Builtin::Sha3Hash,
+        syscalls::SYSCALL_BLAKE2B256_HASH => Builtin::Blake2b256Hash,
+        syscalls::SYSCALL_KECCAK256_HASH => Builtin::Keccak256Hash,
+        syscalls::SYSCALL_IROHA_HASH => Builtin::IrohaHash,
+        _ => return None,
+    })
+}
+
+fn kind_of(ty: &Type) -> Stepped<PointerType> {
+    super::layout::pointer_type(ty)
+        .ok_or_else(|| Stop::Unsupported("a numeric type has no pointer".to_owned()))
+}
+
+impl Executor<'_, '_> {
+    /// Execute one host call; `Some` ends the path.
+    pub(super) fn syscall(&mut self, path: &mut Path, number: u32) -> Stepped<Option<End>> {
+        if let Some(operation) = numeric(number) {
+            self.numeric(path, operation)?;
+            return Ok(None);
+        }
+        if let Some((builtin, ty)) = context(number) {
+            self.context(path, builtin, &ty)?;
+            return Ok(None);
+        }
+        if let Some(builtin) = hash(number) {
+            let input = Value::Scalar(self.typed(path, 10, PointerType::Blob)?);
+            let value = builtins::function(
+                self.machine,
+                &mut path.state,
+                builtin,
+                &[input],
+                &Type::Bytes,
+            )?;
+            self.publish(path, PointerType::Blob, value.scalar()?.clone());
+            return Ok(None);
+        }
+        if let Some((builtin, kinds)) = queued(number) {
+            let values = self.scalars(path, kinds)?;
+            builtins::queue_instruction(self.machine, &mut path.state, builtin, &values)?;
+            return Ok(None);
+        }
+        match number {
+            syscalls::SYSCALL_STATE_GET => self.state_get(path)?,
+            syscalls::SYSCALL_STATE_SET => self.state_set(path)?,
+            syscalls::SYSCALL_STATE_DEL => self.state_del(path)?,
+            syscalls::SYSCALL_STATE_HAS => self.state_has(path)?,
+            syscalls::SYSCALL_STATE_VALUE_ENCODE => self.value_encode(path)?,
+            syscalls::SYSCALL_STATE_VALUE_DECODE => self.value_decode(path)?,
+            syscalls::SYSCALL_BUILD_PATH_KEY_NORITO => self.map_path(path)?,
+            syscalls::SYSCALL_STATE_PATH_FROM_NAME => {
+                let name = self.name(path, 10)?;
+                path.set(
+                    10,
+                    Word::handle(Handle::Path {
+                        state: name,
+                        key: None,
+                    }),
+                );
+            }
+            syscalls::SYSCALL_INPUT_PUBLISH_TLV => match path.get(10) {
+                // The published copy denotes the same value.
+                Word::Const(0) | Word::Handle(_) => {}
+                _ => return unsupported("something that is not a typed pointer is published"),
+            },
+            syscalls::SYSCALL_TLV_EQ => self.envelope_equality(path)?,
+            syscalls::SYSCALL_ALLOC => {
+                let Word::Const(bytes) = *path.get(10) else {
+                    return unsupported("an allocation of unknown size");
+                };
+                let Ok(bytes) = i64::try_from(bytes) else {
+                    return trap("an allocation is too large");
+                };
+                let bytes = (bytes + WORD - 1) / WORD * WORD;
+                let region = path.allocate(Access::Heap, bytes);
+                path.set(10, Word::Address(Space::Region(region), 0));
+            }
+            // Diagnostics have no effect on the invocation.
+            syscalls::SYSCALL_DEBUG_LOG => match path.get(10) {
+                Word::Const(0) | Word::Handle(_) => {}
+                _ => return unsupported("a diagnostic that is not a typed pointer"),
+            },
+            syscalls::SYSCALL_DEBUG_PRINT => {}
+            syscalls::SYSCALL_EMIT_CONTRACT_EVENT => self.event(path)?,
+            syscalls::SYSCALL_JSON_BUILD => self.json(path)?,
+            syscalls::SYSCALL_TLV_LEN => {
+                // The length of every envelope can be read; only that of bytes has a model.
+                let input = match path.get(10).clone() {
+                    Word::Handle(handle) => match self.scalar(&handle, PointerType::Blob)? {
+                        Some(value) => Value::Scalar(value),
+                        None => return unsupported("the length of another envelope"),
+                    },
+                    _ => return unsupported("the length of something that is not an envelope"),
+                };
+                let length = builtins::function(
+                    self.machine,
+                    &mut path.state,
+                    Builtin::BytesLen,
+                    &[input],
+                    &Type::Int,
+                )?;
+                path.set(10, Word::Number(length.scalar()?.clone()));
+            }
+            syscalls::SYSCALL_CONTRACT_ABORT => return Ok(Some(self.abort(path)?)),
+            syscalls::SYSCALL_ABORT => return trap("the contract aborts"),
+            syscalls::SYSCALL_TRANSFER_ASSET_SCOPED => {
+                let mut values = self.scalars(
+                    path,
+                    &[
+                        PointerType::AccountId,
+                        PointerType::AccountId,
+                        PointerType::AssetDefinitionId,
+                        PointerType::Quantity,
+                    ],
+                )?;
+                if *path.get(14) != Word::Const(0) {
+                    let space = self.typed(path, 14, PointerType::DataSpaceId)?;
+                    values.push(Value::Scalar(space));
+                }
+                builtins::transfer(self.machine, &mut path.state, &values)?;
+            }
+            syscalls::SYSCALL_MINT_ASSET | syscalls::SYSCALL_BURN_ASSET => {
+                let values = self.scalars(
+                    path,
+                    &[
+                        PointerType::AccountId,
+                        PointerType::AssetDefinitionId,
+                        PointerType::Quantity,
+                    ],
+                )?;
+                let mint = number == syscalls::SYSCALL_MINT_ASSET;
+                builtins::supply(self.machine, &mut path.state, &values, mint)?;
+            }
+            syscalls::SYSCALL_NFT_TRANSFER_ASSET => {
+                let values = self.scalars(
+                    path,
+                    &[
+                        PointerType::AccountId,
+                        PointerType::NftId,
+                        PointerType::AccountId,
+                    ],
+                )?;
+                builtins::nft_transfer(self.machine, &mut path.state, &values)?;
+            }
+            syscalls::SYSCALL_NFT_MINT_ASSET => {
+                let values = self.scalars(path, &[PointerType::NftId, PointerType::AccountId])?;
+                builtins::nft_mint(self.machine, &mut path.state, &values)?;
+            }
+            syscalls::SYSCALL_GET_ACCOUNT_BALANCE => {
+                let values = self.scalars(
+                    path,
+                    &[PointerType::AccountId, PointerType::AssetDefinitionId],
+                )?;
+                let value = builtins::account_balance(
+                    self.machine,
+                    &mut path.state,
+                    &values,
+                    &Type::Quantity,
+                )?;
+                self.publish(path, PointerType::Quantity, value.scalar()?.clone());
+            }
+            _ => {
+                let name = syscalls::syscall_name(number).unwrap_or("unknown");
+                return unsupported(format!("host call {name} ({number:#x})"));
+            }
+        }
+        Ok(None)
+    }
+
+    // ----- typed pointers -----------------------------------------------------------------------
+
+    /// Value of a scalar handle of the expected type; `None` when its type is certainly refused.
+    pub(super) fn scalar(&mut self, handle: &Handle, kind: PointerType) -> Stepped<Option<Poly>> {
+        let bytes = |kind| matches!(kind, PointerType::Blob | PointerType::NoritoBytes);
+        if let Some(found) = envelope_kind(handle)
+            && found != kind
+            && bytes(found)
+            && bytes(kind)
+        {
+            // Both hold bytes, and some host calls accept either.
+            return unsupported("one kind of byte envelope is used as the other");
+        }
+        Ok(match handle {
+            Handle::Scalar { kind: found, value } => (*found == kind).then(|| value.clone()),
+            Handle::Literal {
+                kind: found,
+                payload,
+            } if *found == kind => Some(self.literal(kind, payload)?),
+            Handle::Literal { .. } => None,
+            Handle::Record { .. } | Handle::Path { .. } => {
+                if kind == PointerType::NoritoBytes || kind == PointerType::Blob {
+                    return unsupported("the bytes of a state record or path are used as a value");
+                }
+                None
+            }
+        })
+    }
+
+    /// Value of a literal envelope.
+    fn literal(&mut self, kind: PointerType, payload: &[u8]) -> Stepped<Poly> {
+        let whole = |text: String| {
+            text.parse::<BigInt>()
+                .map(|value| Poly::constant(Rational::from(value)))
+                .map_err(|_| Stop::Unsupported("a numeric literal".to_owned()))
+        };
+        match kind {
+            PointerType::Int => match IntValueV1::decode_frame(payload) {
+                Ok(value) => whole(value.as_int().to_string()),
+                Err(_) => trap("an integer literal is not canonical"),
+            },
+            PointerType::Decimal => match DecimalValueV1::decode_frame(payload) {
+                Ok(value) => Ok(Poly::constant(builtins::decimal_units(
+                    &value.as_numeric().to_string(),
+                )?)),
+                Err(_) => trap("a decimal literal is not canonical"),
+            },
+            PointerType::Quantity => match QuantityValueV1::decode_frame(payload) {
+                Ok(value) => Ok(Poly::constant(builtins::decimal_units(
+                    &value.as_quantity().to_string(),
+                )?)),
+                Err(_) => trap("a quantity literal is not canonical"),
+            },
+            PointerType::Blob => Ok(builtins::content_code(payload)),
+            PointerType::Name => match decode_canonical_norito::<Name>(payload) {
+                Ok(name) if name.as_ref().is_ascii() => {
+                    Ok(builtins::content_code(name.as_ref().as_bytes()))
+                }
+                Ok(_) => self.identifier(kind, payload),
+                Err(_) => trap("a name literal is not canonical"),
+            },
+            _ => self.identifier(kind, payload),
+        }
+    }
+
+    /// An identifier literal that the source also contains.
+    fn identifier(&self, kind: PointerType, payload: &[u8]) -> Stepped<Poly> {
+        self.identifiers
+            .iter()
+            .find(|(found, bytes, _)| *found == kind && bytes == payload)
+            .map(|(_, _, value)| value.clone())
+            .ok_or_else(|| {
+                Stop::Unsupported(
+                    "an identifier literal that the source does not contain".to_owned(),
+                )
+            })
+    }
+
+    /// Value of the typed pointer in a register.
+    fn typed(&mut self, path: &Path, register: usize, kind: PointerType) -> Stepped<Poly> {
+        match path.get(register).clone() {
+            Word::Handle(handle) => match self.scalar(&handle, kind)? {
+                Some(value) => Ok(value),
+                None => trap("a pointer has another type"),
+            },
+            word => not_a_pointer(&word, "a typed pointer"),
+        }
+    }
+
+    /// Values of the typed pointers in the argument registers.
+    fn scalars(&mut self, path: &Path, kinds: &[PointerType]) -> Stepped<Vec<Value>> {
+        kinds
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| Ok(Value::Scalar(self.typed(path, 10 + index, *kind)?)))
+            .collect()
+    }
+
+    fn publish(&self, path: &mut Path, kind: PointerType, value: Poly) {
+        path.set(10, Word::scalar(kind, value));
+    }
+
+    /// Payload of the literal envelope in a register.
+    fn literal_payload(&self, path: &Path, register: usize, kind: PointerType) -> Stepped<Vec<u8>> {
+        match path.get(register) {
+            Word::Handle(handle) => match handle.as_ref() {
+                Handle::Literal {
+                    kind: found,
+                    payload,
+                } if *found == kind => Ok(payload.clone()),
+                Handle::Literal { .. } | Handle::Scalar { .. } => {
+                    trap("a pointer has another type")
+                }
+                _ => unsupported("a state record or path is used as a schema"),
+            },
+            word => not_a_pointer(word, "a typed pointer"),
+        }
+    }
+
+    fn name(&self, path: &Path, register: usize) -> Stepped<String> {
+        let payload = self.literal_payload(path, register, PointerType::Name)?;
+        match decode_canonical_norito::<Name>(&payload) {
+            Ok(name) => Ok(name.as_ref().to_owned()),
+            Err(_) => trap("a name is not canonical"),
+        }
+    }
+
+    fn schema(&self, path: &Path, register: usize) -> Stepped<StateValueSchemaV1> {
+        let payload = self.literal_payload(path, register, PointerType::NoritoBytes)?;
+        match norito::decode_canonical::<StateValueSchemaV1>(&payload) {
+            Ok(schema) if schema.validate() => Ok(schema),
+            _ => trap("a state schema is not canonical"),
+        }
+    }
+
+    /// Require registers to be zero.
+    fn zeros(&self, path: &Path, registers: &[usize]) -> Stepped<()> {
+        for register in registers {
+            match path.get(*register) {
+                Word::Const(0) => {}
+                Word::Const(_) | Word::Address(..) | Word::Handle(_) => {
+                    return trap("a reserved register is not zero");
+                }
+                _ => return unsupported("a reserved register is not known"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Require the arithmetic failure mode that traps.
+    fn trapping(&self, path: &Path, reserved: &[usize]) -> Stepped<()> {
+        self.zeros(path, reserved)?;
+        match path.get(14) {
+            Word::Const(0) => Ok(()),
+            Word::Const(1) => unsupported("a recoverable numeric operation"),
+            Word::Const(_) => trap("an unknown numeric failure mode"),
+            _ => unsupported("the numeric failure mode is not known"),
+        }
+    }
+
+    // ----- numbers ------------------------------------------------------------------------------
+
+    fn number_result(&self, path: &mut Path, ty: &Type, value: Poly) -> Stepped<()> {
+        self.publish(path, kind_of(ty)?, value);
+        // The status register reports success.
+        path.set(11, Word::Const(0));
+        Ok(())
+    }
+
+    fn numeric(&mut self, path: &mut Path, operation: Numeric) -> Stepped<()> {
+        match operation {
+            Numeric::Arithmetic(op, left, right, result) => {
+                let a = self.typed(path, 10, kind_of(&left)?)?;
+                let b = self.typed(path, 11, kind_of(&right)?)?;
+                self.trapping(path, &[12, 13])?;
+                let value = self.machine.arithmetic(
+                    &mut path.state,
+                    op,
+                    (&left, a),
+                    (&right, b),
+                    &result,
+                )?;
+                self.number_result(path, &result, value)
+            }
+            Numeric::Compare(op, ty) => {
+                let a = self.typed(path, 10, kind_of(&ty)?)?;
+                let b = self.typed(path, 11, kind_of(&ty)?)?;
+                let arena = &mut self.machine.arena;
+                let formula = match op {
+                    BinaryOp::Eq => arena.eq(&a, &b),
+                    BinaryOp::Ne => {
+                        let same = arena.eq(&a, &b);
+                        arena.not(same)
+                    }
+                    BinaryOp::Lt => arena.lt(&a, &b),
+                    BinaryOp::Le => arena.le(&a, &b),
+                    BinaryOp::Gt => arena.lt(&b, &a),
+                    _ => arena.le(&b, &a),
+                };
+                let word = self.truth(formula);
+                path.set(10, word);
+                Ok(())
+            }
+            Numeric::Negate(ty) => {
+                let value = self.typed(path, 10, kind_of(&ty)?)?.neg();
+                self.trapping(path, &[11, 12, 13])?;
+                self.machine
+                    .domain(&mut path.state, &ty, &value, "negation");
+                self.number_result(path, &ty, value)
+            }
+            Numeric::Convert(from, to) => {
+                let value = Value::Scalar(self.typed(path, 10, kind_of(&from)?)?);
+                // Conversions that cannot fail take no failure mode.
+                if !matches!(
+                    (&from, &to),
+                    (Type::Int, Type::Decimal) | (Type::Quantity, Type::Decimal)
+                ) {
+                    self.trapping(path, &[11, 12, 13])?;
+                }
+                let value = self.machine.cast(&mut path.state, &from, &to, &value)?;
+                self.number_result(path, &to, value.scalar()?.clone())
+            }
+            Numeric::Wrap(op) => {
+                let a = self.typed(path, 10, PointerType::Int)?;
+                let b = self.typed(path, 11, PointerType::Int)?;
+                let exact = match op {
+                    BinaryOp::Add => a.add(&b),
+                    BinaryOp::Sub => a.sub(&b),
+                    _ => a.mul(&b),
+                };
+                let value = builtins::wrap(self.machine, &mut path.state, exact);
+                self.number_result(path, &Type::Int, value.scalar()?.clone())
+            }
+            Numeric::WrapNegate => {
+                let exact = self.typed(path, 10, PointerType::Int)?.neg();
+                let value = builtins::wrap(self.machine, &mut path.state, exact);
+                self.number_result(path, &Type::Int, value.scalar()?.clone())
+            }
+            Numeric::Choose { smaller } => {
+                let a = self.typed(path, 10, PointerType::Int)?;
+                let b = self.typed(path, 11, PointerType::Int)?;
+                self.trapping(path, &[12, 13])?;
+                let value = builtins::select(self.machine, &a, &b, smaller);
+                self.number_result(path, &Type::Int, value)
+            }
+            Numeric::Absolute => {
+                let a = self.typed(path, 10, PointerType::Int)?;
+                self.trapping(path, &[11, 12, 13])?;
+                let value = builtins::select(self.machine, &a, &a.neg(), false);
+                self.machine
+                    .domain(&mut path.state, &Type::Int, &value, "absolute value");
+                self.number_result(path, &Type::Int, value)
+            }
+            Numeric::Mean => {
+                let a = self.typed(path, 10, PointerType::Int)?;
+                let b = self.typed(path, 11, PointerType::Int)?;
+                self.trapping(path, &[12, 13])?;
+                let half = self.machine.arena.div(a.add(&b), Poly::int(2));
+                self.number_result(path, &Type::Int, Poly::term(half))
+            }
+            Numeric::DivCeil => {
+                let a = self.typed(path, 10, PointerType::Int)?;
+                let b = self.typed(path, 11, PointerType::Int)?;
+                self.trapping(path, &[12, 13])?;
+                builtins::nonzero(self.machine, &mut path.state, &b);
+                let values = [Value::Scalar(a), Value::Scalar(b)];
+                let value =
+                    self.machine
+                        .opaque(&mut path.state, "div_ceil", &values, &Type::Int)?;
+                self.number_result(path, &Type::Int, value.scalar()?.clone())
+            }
+            Numeric::Function(builtin) => {
+                let mut values = vec![Value::Scalar(self.typed(path, 10, PointerType::Int)?)];
+                if builtin == Builtin::Isqrt {
+                    self.trapping(path, &[11, 12, 13])?;
+                } else {
+                    values.push(Value::Scalar(self.typed(path, 11, PointerType::Int)?));
+                    self.trapping(path, &[12, 13])?;
+                }
+                let value = builtins::function(
+                    self.machine,
+                    &mut path.state,
+                    builtin,
+                    &values,
+                    &Type::Int,
+                )?;
+                self.number_result(path, &Type::Int, value.scalar()?.clone())
+            }
+            Numeric::Round(intrinsic, left, right, result) => {
+                let a = self.typed(path, 10, kind_of(&left)?)?;
+                let b = self.typed(path, 11, kind_of(&right)?)?;
+                let scale = self.typed(path, 12, PointerType::Int)?;
+                let mode = rounding_mode(path, 13)?;
+                self.trapping(path, &[])?;
+                let values = [a, b, scale, mode].map(Value::Scalar);
+                let value =
+                    builtins::rounded(self.machine, &mut path.state, intrinsic, &values, &result)?;
+                self.number_result(path, &result, value.scalar()?.clone())
+            }
+            Numeric::MultiplyRound(intrinsic, ty) => {
+                let value = self.typed(path, 10, kind_of(&ty)?)?;
+                let multiplier = self.typed(path, 11, PointerType::Decimal)?;
+                let divisor = self.typed(path, 12, PointerType::Decimal)?;
+                let scale = self.typed(path, 13, PointerType::Int)?;
+                let mode = rounding_mode(path, 14)?;
+                self.zeros(path, &[15])?;
+                let values = [value, multiplier, divisor, scale, mode].map(Value::Scalar);
+                let value =
+                    builtins::rounded(self.machine, &mut path.state, intrinsic, &values, &ty)?;
+                self.number_result(path, &ty, value.scalar()?.clone())
+            }
+            Numeric::FromWord { signed } => {
+                let value = match path.get(10) {
+                    Word::Const(word) if signed => Poly::int(word.cast_signed()),
+                    Word::Const(word) => Poly::constant(Rational::from(BigInt::from(*word))),
+                    Word::Number(value) => value.clone(),
+                    Word::Unsigned(value) if !signed => value.clone(),
+                    Word::Bool(formula) => {
+                        let formula = *formula;
+                        self.machine.arena.ite(formula, Poly::int(1), Poly::zero())
+                    }
+                    _ => return unsupported("an address is converted to a number"),
+                };
+                self.number_result(path, &Type::Int, value)
+            }
+            Numeric::ToWord { signed } => {
+                let value = self.typed(path, 10, PointerType::Int)?;
+                self.trapping(path, &[11, 12, 13])?;
+                let Some(constant) = value.as_constant().map(|value| value.numer().clone()) else {
+                    return unsupported("a number that is not constant becomes a machine word");
+                };
+                let word = if signed {
+                    i64::try_from(&constant).map(i64::cast_unsigned).ok()
+                } else {
+                    u64::try_from(&constant).ok()
+                };
+                let Some(word) = word else {
+                    return trap("a number does not fit a machine word");
+                };
+                path.set(10, Word::Const(word));
+                path.set(11, Word::Const(0));
+                Ok(())
+            }
+        }
+    }
+
+    fn context(&mut self, path: &mut Path, builtin: Builtin, ty: &Type) -> Stepped<()> {
+        let label = builtin.source_name();
+        let value = self.machine.opaque(&mut path.state, label, &[], ty)?;
+        let value = value.scalar()?.clone();
+        if *ty == Type::Int {
+            let nonnegative = self.machine.arena.le(&Poly::zero(), &value);
+            path.state.path.push(nonnegative);
+            path.set(10, Word::Unsigned(value));
+        } else {
+            self.publish(path, kind_of(ty)?, value);
+        }
+        Ok(())
+    }
+
+    // ----- durable state ------------------------------------------------------------------------
+
+    /// Durable path in a register: a declared scalar, or a key of a declared map.
+    fn durable(&mut self, path: &Path, register: usize) -> Stepped<(String, Option<Vec<Poly>>)> {
+        let (state, key) = match path.get(register) {
+            Word::Handle(handle) => match handle.as_ref() {
+                Handle::Path { state, key } => (state.clone(), key.clone()),
+                Handle::Literal {
+                    kind: PointerType::NoritoBytes,
+                    payload,
+                } => match decode_canonical_norito::<StatePath>(payload) {
+                    Ok(literal) if literal.as_ref().contains('/') => {
+                        return unsupported("a literal path of a map entry");
+                    }
+                    Ok(literal) => (literal.as_ref().to_owned(), None),
+                    Err(_) => return trap("a state path is not canonical"),
+                },
+                Handle::Literal { .. } | Handle::Scalar { .. } => {
+                    return trap("a state path has another type");
+                }
+                Handle::Record { .. } => return unsupported("a state record is used as a path"),
+            },
+            word => return not_a_pointer(word, "a state path"),
+        };
+        let declared = path.state.durable.maps.contains_key(&state);
+        let scalar = path.state.durable.scalars.contains_key(&state);
+        match (declared, scalar, &key) {
+            (true, _, Some(_)) | (false, true, None) => Ok((state, key)),
+            (true, _, None) | (false, true, Some(_)) => trap("a path does not fit its declaration"),
+            (false, false, _) => trap("a path names no declared state"),
+        }
+    }
+
+    /// Source type of a durable value.
+    fn declared(&self, state: &str) -> Stepped<Type> {
+        let mut found = None;
+        declared_state(self.machine.program, &mut |name, ty| {
+            if name == state {
+                found = Some(match ty {
+                    Type::StateMap(_, value) => (**value).clone(),
+                    ty => ty.clone(),
+                });
+            }
+            Ok(())
+        })?;
+        found.ok_or_else(|| Stop::Unsupported(format!("`{state}` is not declared")))
+    }
+
+    fn declared_schema(&self, state: &str) -> Stepped<StateValueSchemaV1> {
+        let ty = self.declared(state)?;
+        crate::abi_schema::state_value_schema(&ty)
+            .ok_or_else(|| Stop::Unsupported(format!("`{state}` has no state schema")))
+    }
+
+    fn state_get(&mut self, path: &mut Path) -> Stepped<()> {
+        let (state, key) = self.durable(path, 10)?;
+        let schema = self.declared_schema(&state)?;
+        let value = match key {
+            None => path
+                .present
+                .get(&state)
+                .copied()
+                .unwrap_or(false)
+                .then(|| path.state.durable.scalars[&state].clone()),
+            Some(key) => {
+                let mut facts = Vec::new();
+                let map = path.state.durable.maps[&state].clone();
+                let (present, value) = map.get(&mut self.machine.arena, &key, &mut facts)?;
+                remember(path, facts);
+                self.decide(path, present)?.then_some(value)
+            }
+        };
+        let word = match value {
+            Some(value) => Word::handle(Handle::Record { schema, value }),
+            None => Word::Const(0),
+        };
+        path.set(10, word);
+        Ok(())
+    }
+
+    fn state_set(&mut self, path: &mut Path) -> Stepped<()> {
+        let (state, key) = self.durable(path, 10)?;
+        let schema = self.declared_schema(&state)?;
+        let value = self.record(path, 11, &schema)?;
+        match key {
+            None => {
+                path.present.insert(state.clone(), true);
+                path.state.durable.scalars.insert(state, value);
+            }
+            Some(key) => {
+                let updated =
+                    path.state.durable.maps[&state].set(&mut self.machine.arena, &key, &value)?;
+                path.state.durable.maps.insert(state, updated);
+            }
+        }
+        Ok(())
+    }
+
+    fn state_del(&mut self, path: &mut Path) -> Stepped<()> {
+        let (state, key) = self.durable(path, 10)?;
+        match key {
+            None => {
+                path.present.insert(state, false);
+            }
+            Some(key) => {
+                let removed = path.state.durable.maps[&state].remove(&mut self.machine.arena, &key);
+                path.state.durable.maps.insert(state, removed);
+            }
+        }
+        Ok(())
+    }
+
+    fn state_has(&mut self, path: &mut Path) -> Stepped<()> {
+        let (state, key) = self.durable(path, 10)?;
+        let word = match key {
+            None => Word::Const(u64::from(
+                path.present.get(&state).copied().unwrap_or(false),
+            )),
+            Some(key) => {
+                let mut facts = Vec::new();
+                let present = path.state.durable.maps[&state].contains(
+                    &mut self.machine.arena,
+                    &key,
+                    &mut facts,
+                );
+                remember(path, facts);
+                self.truth(present)
+            }
+        };
+        path.set(10, word);
+        Ok(())
+    }
+
+    /// The state record in a register, which must have this schema.
+    fn record(
+        &mut self,
+        path: &Path,
+        register: usize,
+        expected: &StateValueSchemaV1,
+    ) -> Stepped<Value> {
+        match path.get(register) {
+            Word::Handle(handle) => match handle.as_ref() {
+                Handle::Record { schema, value } => {
+                    if schema == expected {
+                        Ok(value.clone())
+                    } else {
+                        trap("a state record has another schema")
+                    }
+                }
+                Handle::Literal {
+                    kind: PointerType::NoritoBytes,
+                    payload,
+                } => self.literal_record(&payload.clone(), expected),
+                Handle::Scalar { .. } | Handle::Literal { .. } => {
+                    trap("a state record has another type")
+                }
+                Handle::Path { .. } => unsupported("a state path is used as a record"),
+            },
+            word => not_a_pointer(word, "a state record"),
+        }
+    }
+
+    /// Value of a literal state record.
+    fn literal_record(&mut self, payload: &[u8], expected: &StateValueSchemaV1) -> Stepped<Value> {
+        let Ok(schema) = encode_canonical_norito(expected) else {
+            return unsupported("a state schema has no canonical encoding");
+        };
+        let record = match norito::decode_canonical::<StateValueRecordV1>(payload) {
+            Ok(record) if record.schema_hash == state_value_schema_hash_v1(&schema) => record,
+            _ => return trap("a state record is not canonical or has another schema"),
+        };
+        if !expected.validate_atoms(&record.atoms) {
+            return trap("a state record does not fit its schema");
+        }
+        let layout = Layout::of_state(&expected.nodes)?;
+        let mut atoms = record.atoms.iter();
+        let value = self.atoms(&layout, &mut atoms)?;
+        if atoms.next().is_some() {
+            return unsupported("a state record has trailing values");
+        }
+        Ok(value)
+    }
+
+    /// Value of the next atoms of a literal record.
+    fn atoms(
+        &mut self,
+        layout: &Layout,
+        atoms: &mut dyn Iterator<Item = &StateValueAtomV1>,
+    ) -> Stepped<Value> {
+        if let Layout::Product(fields) = layout {
+            return Ok(Value::Product(
+                fields
+                    .iter()
+                    .map(|field| self.atoms(field, atoms))
+                    .collect::<Stepped<_>>()?,
+            ));
+        }
+        if *layout == (Layout::Unit { product: true }) {
+            return Ok(Value::Product(Vec::new()));
+        }
+        Ok(match (layout, atoms.next()) {
+            (Layout::Unit { .. }, Some(StateValueAtomV1::Unit)) => Value::Unit,
+            (Layout::Bool, Some(StateValueAtomV1::Bool(value))) => {
+                Value::Bool(self.machine.arena.boolean(*value))
+            }
+            (
+                Layout::Code(_),
+                Some(StateValueAtomV1::ErrorCode(code) | StateValueAtomV1::EnumCode(code)),
+            ) => Value::Scalar(Poly::int(i64::from(*code))),
+            (Layout::Pointer(kind), Some(StateValueAtomV1::Pointer(envelope))) => {
+                let Ok(envelope) = ivm_abi::pointer_abi::validate_tlv_bytes(envelope) else {
+                    return trap("a stored pointer is not canonical");
+                };
+                if envelope.type_id != *kind {
+                    return trap("a stored pointer has another type");
+                }
+                Value::Scalar(self.literal(*kind, envelope.payload)?)
+            }
+            (Layout::Option(some), Some(StateValueAtomV1::Tag(tag))) => Value::Option {
+                some: self.machine.arena.boolean(*tag),
+                payload: Box::new(if *tag {
+                    self.atoms(some, atoms)?
+                } else {
+                    some.placeholder(&mut self.machine.arena)
+                }),
+            },
+            (Layout::Result(ok, error), Some(StateValueAtomV1::Tag(tag))) => {
+                let (value, error) = if *tag {
+                    (
+                        self.atoms(ok, atoms)?,
+                        error.placeholder(&mut self.machine.arena),
+                    )
+                } else {
+                    (
+                        ok.placeholder(&mut self.machine.arena),
+                        self.atoms(error, atoms)?,
+                    )
+                };
+                Value::Result {
+                    ok: self.machine.arena.boolean(*tag),
+                    value: Box::new(value),
+                    error: Box::new(error),
+                }
+            }
+            _ => return unsupported("a state record of unknown shape"),
+        })
+    }
+
+    fn value_encode(&mut self, path: &mut Path) -> Stepped<()> {
+        let schema = self.schema(path, 10)?;
+        let layout = Layout::of_state(&schema.nodes)?;
+        let Word::Const(count) = *path.get(12) else {
+            return unsupported("the width of a state value is not constant");
+        };
+        let width = layout.width();
+        if usize::try_from(count).ok() != Some(width) {
+            return trap("a state value has another width");
+        }
+        let Word::Address(space, start) = *path.get(11) else {
+            return unsupported("a value table is not an address");
+        };
+        let words = self.table(path, space, start, width)?;
+        let value = self.decode(path, &layout, &mut words.into_iter())?;
+        path.set(10, Word::handle(Handle::Record { schema, value }));
+        Ok(())
+    }
+
+    fn value_decode(&mut self, path: &mut Path) -> Stepped<()> {
+        let schema = self.schema(path, 10)?;
+        let layout = Layout::of_state(&schema.nodes)?;
+        let value = self.record(path, 11, &schema)?;
+        let mut words = Vec::new();
+        self.encode(path, &layout, &value, &mut words)?;
+        // The table is the payload of a host-owned envelope whose first word is its header.
+        let bytes = i64::try_from(words.len() + 1)
+            .map_err(|_| Stop::Unsupported("a value table is too large".to_owned()))?
+            * WORD;
+        let region = path.allocate(Access::ReadOnly, bytes);
+        for (index, word) in (1_i64..).zip(words) {
+            path.regions[region].words.insert(index * WORD, word);
+        }
+        path.set(10, Word::Address(Space::Region(region), 0));
+        Ok(())
+    }
+
+    fn map_path(&mut self, path: &mut Path) -> Stepped<()> {
+        let state = self.name(path, 10)?;
+        let Some(map) = path.state.durable.maps.get(&state) else {
+            return trap("a map path names no declared map");
+        };
+        let Some(schema) = crate::abi_schema::state_value_schema(&map.key) else {
+            return unsupported("a map key has no schema");
+        };
+        let value = self.record(path, 11, &schema)?;
+        let mut key = Vec::new();
+        value
+            .key(&mut self.machine.arena, &mut key)
+            .map_err(|Unsupported(reason)| Stop::Unsupported(reason))?;
+        path.set(
+            10,
+            Word::handle(Handle::Path {
+                state,
+                key: Some(key),
+            }),
+        );
+        Ok(())
+    }
+
+    // ----- other --------------------------------------------------------------------------------
+
+    /// Equality of two envelopes.
+    fn envelope_equality(&mut self, path: &mut Path) -> Stepped<()> {
+        let word = match (path.get(10).clone(), path.get(11).clone()) {
+            (Word::Const(0), Word::Const(0)) => Word::Const(1),
+            (Word::Const(0), Word::Handle(_)) | (Word::Handle(_), Word::Const(0)) => Word::Const(0),
+            (Word::Handle(a), Word::Handle(b)) => {
+                let (Some(left), Some(right)) = (envelope_kind(&a), envelope_kind(&b)) else {
+                    return unsupported("the bytes of a state record or path are compared");
+                };
+                if left == right {
+                    let (Some(a), Some(b)) = (self.scalar(&a, left)?, self.scalar(&b, right)?)
+                    else {
+                        return unsupported("envelopes without a value are compared");
+                    };
+                    let same = self.machine.arena.eq(&a, &b);
+                    self.truth(same)
+                } else {
+                    Word::Const(0)
+                }
+            }
+            _ => return unsupported("something that is not a typed pointer is compared"),
+        };
+        path.set(10, word);
+        Ok(())
+    }
+
+    /// Emission of a declared event, queued with the instructions.
+    fn event(&mut self, path: &mut Path) -> Stepped<()> {
+        let Word::Const(ordinal) = *path.get(10) else {
+            return unsupported("the event is not constant");
+        };
+        let event = usize::try_from(ordinal)
+            .ok()
+            .and_then(|ordinal| self.image.interface.events.get(ordinal));
+        let Some(event) = event else {
+            return trap("the event is not declared");
+        };
+        let layout = Layout::of_entry(&event.payload_type.nodes)?;
+        let (Word::Address(space, start), Word::Const(count)) = (path.get(11), path.get(12)) else {
+            return unsupported("an event record is not a table");
+        };
+        let (space, start) = (*space, *start);
+        if usize::try_from(*count).ok() != Some(layout.width()) {
+            return trap("an event record has another width");
+        }
+        let words = self.table(path, space, start, layout.width())?;
+        let value = self.decode(path, &layout, &mut words.into_iter())?;
+        let Ok(ordinal) = i64::try_from(ordinal) else {
+            return trap("the event is not declared");
+        };
+        let mut leaves = vec![Poly::int(ordinal)];
+        value.leaves(&mut self.machine.arena, &mut leaves)?;
+        path.state
+            .durable
+            .ledger
+            .queue(&mut self.machine.arena, "event", &leaves);
+        Ok(())
+    }
+
+    /// Construction of a JSON value.
+    fn json(&mut self, path: &mut Path) -> Stepped<()> {
+        let payload = self.literal_payload(path, 10, PointerType::NoritoBytes)?;
+        let schema = match decode_canonical_norito::<JsonConstructionSchemaV1>(&payload) {
+            Ok(schema) if schema.validate() => schema,
+            _ => return trap("a JSON schema is not canonical"),
+        };
+        let (Word::Address(space, start), Word::Const(count)) = (path.get(11), path.get(12)) else {
+            return unsupported("a JSON record is not a table");
+        };
+        let (space, start) = (*space, *start);
+        let width = schema.word_count().unwrap_or(0);
+        if usize::try_from(*count).ok() != Some(width) {
+            return trap("a JSON record has another width");
+        }
+        let words = self.table(path, space, start, width)?;
+        let mut nodes = schema.nodes.iter();
+        let (value, _) = self.json_node(path, &mut nodes, &mut words.into_iter())?;
+        self.publish(path, PointerType::Json, value.scalar()?.clone());
+        Ok(())
+    }
+
+    /// Value and shape of one node of a JSON construction.
+    fn json_node(
+        &mut self,
+        path: &mut Path,
+        nodes: &mut dyn Iterator<Item = &JsonConstructionNodeV1>,
+        words: &mut dyn Iterator<Item = Word>,
+    ) -> Stepped<(Value, String)> {
+        let (kind, count) = match nodes.next() {
+            Some(JsonConstructionNodeV1::Value { schema }) => {
+                let layout = Layout::of_state(&schema.nodes)?;
+                let value = self.decode(path, &layout, words)?;
+                return Ok((value, builtins::schema_label(&schema.nodes)));
+            }
+            Some(JsonConstructionNodeV1::Object { keys }) => {
+                (format!("json_object:{}", keys.join("\u{1f}")), keys.len())
+            }
+            Some(JsonConstructionNodeV1::Array { arity }) => {
+                ("json_array".to_owned(), usize::from(*arity))
+            }
+            None => return unsupported("a JSON schema is incomplete"),
+        };
+        let mut values = Vec::new();
+        let mut shapes = Vec::new();
+        for _ in 0..count {
+            let (value, shape) = self.json_node(path, nodes, words)?;
+            values.push(value);
+            shapes.push(shape);
+        }
+        let label = builtins::with_types(&kind, &shapes);
+        let value = builtins::json(self.machine, &mut path.state, &label, &values)?;
+        let shape = builtins::schema_label(&[StateValueNodeV1::Leaf(StateValueKindV1::Json)]);
+        Ok((value, shape))
+    }
+
+    /// Consecutive words of a guest table.
+    fn table(&self, path: &Path, space: Space, start: i64, width: usize) -> Stepped<Vec<Word>> {
+        (0..width)
+            .map(|index| {
+                let offset = i64::try_from(index)
+                    .map_err(|_| Stop::Unsupported("a value table is too large".to_owned()))?;
+                self.load(path, space, start + offset * WORD)
+            })
+            .collect()
+    }
+
+    /// Rejection with a nominal error.
+    fn abort(&mut self, path: &mut Path) -> Stepped<End> {
+        self.zeros(path, &[12, 13, 14, 15])?;
+        let payload = self.literal_payload(path, 10, PointerType::NoritoBytes)?;
+        let Ok(descriptor) = decode_canonical_norito::<ContractErrorTypeDescriptor>(&payload)
+        else {
+            return trap("an error descriptor is not canonical");
+        };
+        if !descriptor.validate() || !self.image.interface.error_types.contains(&descriptor) {
+            return trap("an error type is not declared");
+        }
+        let code = match path.get(11) {
+            Word::Const(code) => Poly::constant(Rational::from(BigInt::from(*code))),
+            Word::Number(code) => code.clone(),
+            _ => return unsupported("the error code is not a number"),
+        };
+        let cases = descriptor
+            .variants
+            .iter()
+            .map(|variant| {
+                self.machine
+                    .arena
+                    .eq(&code, &Poly::int(i64::from(variant.code)))
+            })
+            .collect();
+        let known = self.machine.arena.or(cases);
+        if !self.decide(path, known)? {
+            return trap("an error code is not declared");
+        }
+        Ok(End::Reject {
+            path: path.state.path.clone(),
+            identity: descriptor.identity,
+            code,
+            at: path.at,
+        })
+    }
+}
+
+/// Code of a rounding mode.
+fn rounding_mode(path: &Path, register: usize) -> Stepped<Poly> {
+    match path.get(register) {
+        Word::Const(mode @ 0..=6) => Ok(Poly::int(mode.cast_signed())),
+        Word::Const(_) => trap("an unknown rounding mode"),
+        Word::Number(mode) => Ok(mode.clone()),
+        _ => unsupported("the rounding mode is not a number"),
+    }
+}
+
+/// A word that should be a typed pointer and is not. Only zero is certainly no pointer.
+fn not_a_pointer<T>(word: &Word, what: &str) -> Stepped<T> {
+    match word {
+        Word::Const(0) => trap(format!("{what} is null")),
+        Word::Const(_) => unsupported(format!("{what} is a constant address")),
+        _ => unsupported(format!("{what} is not known")),
+    }
+}
+
+/// Pointer type of an envelope with a scalar value.
+fn envelope_kind(handle: &Handle) -> Option<PointerType> {
+    match handle {
+        Handle::Scalar { kind, .. } | Handle::Literal { kind, .. } => Some(*kind),
+        Handle::Record { .. } | Handle::Path { .. } => None,
+    }
+}
+
+/// Add facts a path does not have yet.
+fn remember(path: &mut Path, facts: Vec<kotodama_verify::term::FormulaId>) {
+    for fact in facts {
+        if !path.state.path.contains(&fact) {
+            path.state.path.push(fact);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_modelled_number_is_a_registered_host_call() {
+        for number in 0..=0x0001_0200 {
+            let modelled =
+                numeric(number).is_some() || context(number).is_some() || hash(number).is_some();
+            if modelled {
+                assert!(syscalls::syscall_name(number).is_some(), "{number:#x}");
+            }
+        }
+        assert!(numeric(syscalls::SYSCALL_INT_ADD).is_some());
+        assert!(numeric(syscalls::SYSCALL_STATE_GET).is_none());
+    }
+}

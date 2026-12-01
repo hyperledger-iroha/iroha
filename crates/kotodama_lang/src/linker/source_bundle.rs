@@ -908,7 +908,7 @@ impl Scope<'_> {
                     Item::Const(constant) => {
                         external.consts.insert(constant.name.clone());
                     }
-                    Item::Trigger(_) => {}
+                    Item::Trigger(_) | Item::Invariant(_) => {}
                 }
             }
         }

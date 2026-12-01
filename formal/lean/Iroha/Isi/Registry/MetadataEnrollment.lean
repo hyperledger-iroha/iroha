@@ -1,0 +1,234 @@
+import Iroha.Isi.Registry.MetadataAccount
+import Iroha.Isi.Registry.MetadataFeePolicy
+import Iroha.Isi.Registry.MetadataReceiptTree
+
+/-! The retail enrollment branch of SetKeyValue<Account>. Protected tables below are disjoint
+key ranges of smart_contract_state. Account-specific keys include the digest of the displayed ID,
+including in the frontier pair (billing month, digest). Existing decodable enrollment is accepted
+without consulting the policy, the balance or the receipt head. -/
+namespace Iroha.Isi.Registry.Metadata.Retail
+
+def Cell.read : Cell α → Option α | .value x => some x | _ => none
+def Cell.decodable : Cell α → Bool | .malformed => false | _ => true
+
+structure Record where
+  account : AccountId
+  startMs : Nat
+  endMs : Nat
+  activeFrom : UInt64
+  lastAccrual : UInt64
+  balanceTime : Nat
+  activeTime : UInt64
+  minor : Nat
+  payments : UInt64
+  enrolledAt : UInt64
+  closedAt : Option UInt64
+  /-- Canonical remainder of the optional maintenance receipt, never inspected here. -/
+  lastMaintenance : Option Nat
+
+structure Alias where
+  domain : Option String
+  space : DataSpaceId
+
+structure Codec where
+  classifiers : Classifiers
+  tree : TreeCodec
+  /-- Canonical UTS-46 domain encoding of the alias domain and catalog data space alias. -/
+  domain : String → String → Option Nat
+  /-- Typed decode of the domain argument of CanRegisterAccount. -/
+  permissionDomain : Perm → Option Nat
+  boolValue : String → Option Bool
+  accountDigest : AccountId → Nat
+  encodeOne : Bool
+  encodeRecord : Record → Bool
+  encodeHead : Head → Bool
+
+structure Tables where
+  time : UInt64
+  captureHeight : UInt64
+  codec : Codec
+  labels : AccountId → Option Alias
+  catalog : DataSpaceId → Option String
+  /-- Row at the registry parameter key, retaining the embedded parameter ID. -/
+  pricing : Option (String × Cell Registry)
+  retired : Nat → Bool
+  records : Nat → Cell Record
+  closedThrough : Cell UInt64
+  frontier : Nat × Nat → Cell UInt64
+  walletOf : Nat → Cell AccountId
+  heads : Nat → Cell Head
+  headTree : Tree
+
+structure State where
+  base : Account.State
+  retail : Tables
+
+def project (w : World State) : World Account.State := ⟨w.ledger,w.authz,w.fam.base⟩
+
+def isIssuer (s : Tables) (authz : Authz) (a : AccountId) (domain : Nat) : Bool :=
+  let matchesDomain := fun (p : Perm) => p.name == "CanRegisterAccount" &&
+    (match p.scope with | [d] => d == domain | _ => s.codec.permissionDomain p == some domain)
+  (authz.direct a).any matchesDomain || (authz.roles a).any (fun r => ((authz.rolePerms r).getD []).any matchesDomain)
+
+def issuerDomain (s : Tables) (d : AccountId) : Option Nat := do
+  let label ← s.labels d
+  let name ← label.domain
+  let space ← s.catalog label.space
+  s.codec.domain name space
+
+/-- Errors from a missing primary alias or a domainless label are authority denials;
+an absent catalog entry or a malformed canonical label is an invalid read. -/
+def issuerGuards (w : World State) (a d : AccountId) : Guards :=
+  let s := w.fam.retail
+  let dom := issuerDomain s d
+  [(a != d, .unauthorized), (w.ledger.account d, .notFound),
+   ((s.labels d).bind Alias.domain |>.isSome, .unauthorized), (dom.isSome, .malformed),
+   (w.ledger.account a, .notFound), (dom.any (isIssuer s w.authz a), .unauthorized),
+   (w.ledger.account d, .notFound)]
+
+def saved (s : Tables) (d : AccountId) : Cell Record := s.records (s.codec.accountDigest d)
+
+def initGuards (w : World State) (a d : AccountId) (v : String) : Guards :=
+  let s := w.fam.retail
+  [(s.codec.boolValue v == some true, .policy),
+   (!s.retired (s.codec.accountDigest d), .policy)] ++ issuerGuards w a d ++
+   [((saved s d).decodable, .malformed)]
+
+def selected (w : World State) : Option Policy := do
+  let p ← w.fam.retail.pricing
+  let r ← p.2.read
+  r.effective w.fam.base.ctx.height w.fam.retail.time.toNat
+
+def record (w : World State) (d : AccountId) (p : Policy) : Record :=
+  let time := w.fam.retail.time
+  let bounds := (monthBounds time.toNat).getD (0,0)
+  let q := w.ledger.amount ⟨d,p.asset,.global⟩
+  ⟨d,bounds.1,bounds.2,time,time,0,0,q/10^26,0,time,none,none⟩
+
+def wallet (s : Tables) (d : AccountId) : AccountId :=
+  ((s.walletOf (s.codec.accountDigest d)).read).getD d
+
+def head (s : Tables) (d : AccountId) : Head := ⟨wallet s d,d,0,none,s.captureHeight⟩
+
+def walletKey (s : Tables) (d : AccountId) : Nat := s.codec.accountDigest (wallet s d)
+
+def headChecks (s : Tables) (d : AccountId) : Guards :=
+  let current := s.heads (walletKey s d)
+  [((s.walletOf (s.codec.accountDigest d)).decodable, .malformed), (current.decodable, .malformed)] ++
+    (if current.present then [] else
+      [(s.codec.encodeHead (head s d), .malformed),
+       ((updateTree s.codec.tree s.headTree (head s d)).isSome, .policy)])
+
+def enrollChecks (w : World State) (d : AccountId) : Guards :=
+  let s := w.fam.retail
+  if (saved s d).read.isSome then [] else
+  let parameter := s.pricing
+  let decoded := parameter.bind (fun x => x.2.read)
+  [(parameter.isSome, .policy),
+   (parameter.any (fun x => x.1 == "iroha:validation_fee_policy_registry_v1"), .malformed),
+   (decoded.isSome, .malformed), (decoded.any (Registry.valid s.codec.classifiers), .policy),
+   ((selected w).isSome, .policy)] ++
+  (match selected w with
+  | none => []
+  | some p =>
+    let q := w.ledger.amount ⟨d,p.asset,.global⟩
+    let r := record w d p
+    [(d != p.treasury, .policy), (decide (q % 10^26 = 0 ∧ q/10^26 ≤ u64Max), .arithmetic),
+     ((monthBounds s.time.toNat).isSome, .arithmetic),
+     (s.closedThrough.decodable, .malformed), (s.closedThrough.read.all (fun closed => closed.toNat < r.startMs), .policy),
+     (!(s.frontier (r.startMs,s.codec.accountDigest d)).present, .alreadyExists),
+     (s.codec.encodeOne, .malformed), (s.codec.encodeRecord r, .malformed)] ++ headChecks s d)
+
+def afterNew (w : World State) (d : AccountId) (p : Policy) : Tables :=
+  let s := w.fam.retail
+  let r := record w d p
+  let hash := s.codec.accountDigest d
+  let newTables := {s with records := put s.records hash (.value r),
+                           frontier := put s.frontier (r.startMs,hash) (.value 1)}
+  if (s.heads (walletKey s d)).present then newTables else
+    {newTables with heads := put s.heads (walletKey s d) (.value (head s d)),
+                    headTree := (updateTree s.codec.tree s.headTree (head s d)).getD s.headTree}
+
+def afterEnroll (w : World State) (d : AccountId) : State :=
+  if (saved w.fam.retail d).read.isSome then w.fam else
+  match selected w with
+  | none => w.fam
+  | some p => {w.fam with retail := afterNew w d p}
+
+def guards (w : World State) (a d : AccountId) (k v : String) : Guards :=
+  if k = Account.enrollment then
+    Account.admission (project w) a d k true ++ initGuards w a d v ++ enrollChecks w d
+  else Account.ordinaryGuards (project w) a d k (some v)
+
+def successor (w : World State) (d : AccountId) (k v : String) : State :=
+  if k = Account.enrollment then afterEnroll w d
+  else {w.fam with base := Account.after w.fam.base d k (some v)}
+
+def exec (a d : AccountId) (k v : String) : Prog State Unit :=
+  update (fun w => guards w a d k v) (fun w => successor w d k v)
+
+theorem ok_iff (a d k v) (w w' : World State) :
+    (exec a d k v).run w = .ok ((), w') ↔ (∀ g ∈ guards w a d k v, g.1 = true) ∧
+      w' = {w with fam := successor w d k v} := update_ok _ _ _ _
+
+theorem within (a d k v) : (exec a d k v).Within Effects.tables := update_within _ _
+
+theorem authority (a d k v) {w w' : World State} (h : (exec a d k v).run w = .ok ((),w')) :
+    (w.fam.base.ctx.genesis = true ∨ a = d ∨
+      w.ledger.account a = true ∧ w.authz.holds a ⟨"CanModifyAccountMetadata", [d.id]⟩ = true) ∧
+    (k = Account.enrollment → a ≠ d ∧ ∃ domain, issuerDomain w.fam.retail d = some domain ∧
+      isIssuer w.fam.retail w.authz a domain = true) := by
+  have g := ((ok_iff _ _ _ _ _ _).1 h).1
+  constructor
+  · apply Account.admission_authority (project w) a d k true
+    intro p hp
+    apply g
+    by_cases he : k = Account.enrollment
+    · simp [guards, he, List.mem_append] at hp ⊢; grind
+    · simp only [guards, if_neg he, Account.ordinaryGuards, List.mem_append]; grind
+  · rintro rfl
+    have hi : ∀ p ∈ issuerGuards w a d, p.1 = true := fun p hp => g p (by simp [guards, initGuards, hp])
+    have hs := hi (a != d, .unauthorized) (by simp [issuerGuards])
+    have hp := hi ((issuerDomain w.fam.retail d).any (isIssuer w.fam.retail w.authz a), .unauthorized)
+      (by simp [issuerGuards])
+    refine ⟨by simpa using hs, ?_⟩
+    cases hh : issuerDomain w.fam.retail d with
+    | none => simp [hh] at hp
+    | some domain => exact ⟨domain, rfl, by simpa [hh] using hp⟩
+
+theorem already_enrolled (a d v) {w w' : World State} (existsRow : (saved w.fam.retail d).read.isSome)
+    (h : (exec a d Account.enrollment v).run w = .ok ((),w')) : w' = w := by
+  obtain ⟨_, rfl⟩ := (ok_iff _ _ _ _ _ _).1 h
+  simp [successor, afterEnroll, existsRow]
+
+/-- New enrollment records only pre-existing global units, skipping closed months and installing
+one unsettled-month frontier marker for this account. -/
+theorem first_enrollment (a d v) {w w' : World State} (missing : saved w.fam.retail d = .absent)
+    (h : (exec a d Account.enrollment v).run w = .ok ((),w')) :
+    ∃ p, selected w = some p ∧
+      let r := record w d p
+      let hash := w.fam.retail.codec.accountDigest d
+      w'.fam.retail.records hash = .value r ∧ w'.fam.retail.frontier (r.startMs,hash) = .value 1 ∧
+      r.minor * 10^26 = w.ledger.amount ⟨d,p.asset,.global⟩ := by
+  obtain ⟨g, rfl⟩ := (ok_iff _ _ _ _ _ _).1 h
+  have selectedOK := g ((selected w).isSome,.policy) (by simp [guards, enrollChecks, missing, Cell.read])
+  cases hs : selected w with
+  | none => simp [hs] at selectedOK
+  | some p =>
+    refine ⟨p,rfl,?_⟩
+    let q := w.ledger.amount ⟨d,p.asset,.global⟩
+    have amt := g (decide (q % 10^26 = 0 ∧ q/10^26 ≤ u64Max), .arithmetic)
+      (by simp [guards, enrollChecks, missing, Cell.read, hs, q])
+    have hd : q % 10^26 = 0 := (of_decide_eq_true amt).1
+    have eq := Nat.mod_add_div q (10^26)
+    rw [hd, Nat.zero_add, Nat.mul_comm] at eq
+    have changeState : successor w d Account.enrollment v =
+        {w.fam with retail := afterNew w d p} := by
+      simp [successor, afterEnroll, missing, Cell.read, hs]
+    rw [changeState]
+    change (afterNew w d p).records _ = _ ∧ (afterNew w d p).frontier _ = _ ∧ _
+    refine ⟨?_, ?_, eq⟩ <;>
+      by_cases held : (w.fam.retail.heads (walletKey w.fam.retail d)).present = true <;>
+      simp only [afterNew, held, Bool.false_eq_true, put, ↓reduceIte]
+
+end Iroha.Isi.Registry.Metadata.Retail

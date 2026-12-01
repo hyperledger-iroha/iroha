@@ -37,7 +37,7 @@ fn shared_program(root: &str, fragment: &str) -> ResolvedProgram {
                         .map(|variant| (format!("{}::{}", value.name, variant.name), variant.code)),
                 );
             }
-            Item::Trigger(_) => {}
+            Item::Trigger(_) | Item::Invariant(_) => {}
         }
     }
     let order = (0..fragment.program.items.len())

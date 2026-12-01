@@ -299,7 +299,11 @@ fn validate_statement(
             }
             Ok(())
         }
-        TypedStatement::Return(None) | TypedStatement::Break | TypedStatement::Continue => Ok(()),
+        // Specifications mention no secret value: semantic analysis rejects them.
+        TypedStatement::Return(None)
+        | TypedStatement::Break
+        | TypedStatement::Continue
+        | TypedStatement::Prove(_) => Ok(()),
         TypedStatement::If {
             cond,
             then_branch,
@@ -504,7 +508,14 @@ fn validate_expr(expr: &TypedExpr, functions: &HashSet<String>) -> Result<(), Se
         | ExprKind::Bool(_)
         | ExprKind::String(_)
         | ExprKind::Bytes(_)
+        | ExprKind::SpecResult
         | ExprKind::Ident(_) => Ok(()),
+        ExprKind::Old(value) | ExprKind::Quantified { body: value, .. } => {
+            validate_expr(value, functions)
+        }
+        ExprKind::Spec { args, .. } => args
+            .iter()
+            .try_for_each(|argument| validate_expr(argument, functions)),
     }
 }
 fn expression_contains_secret(expr: &TypedExpr) -> bool {
@@ -521,6 +532,8 @@ fn expression_contains_secret(expr: &TypedExpr) -> bool {
         | ExprKind::OptionSome { value: expr }
         | ExprKind::ResultOk { value: expr }
         | ExprKind::ResultErr { error: expr }
+        | ExprKind::Old(expr)
+        | ExprKind::Quantified { body: expr, .. }
         | ExprKind::Propagate { value: expr } => expression_contains_secret(expr),
         ExprKind::Conditional {
             cond,
@@ -571,7 +584,7 @@ fn expression_contains_secret(expr: &TypedExpr) -> bool {
                 None => false,
             }
         }
-        ExprKind::Tuple(items) | ExprKind::List(items) => {
+        ExprKind::Tuple(items) | ExprKind::List(items) | ExprKind::Spec { args: items, .. } => {
             items.iter().any(expression_contains_secret)
         }
         ExprKind::ListComprehension {
@@ -602,6 +615,7 @@ fn expression_contains_secret(expr: &TypedExpr) -> bool {
         | ExprKind::Bool(_)
         | ExprKind::String(_)
         | ExprKind::Bytes(_)
+        | ExprKind::SpecResult
         | ExprKind::Ident(_) => false,
     }
 }
@@ -626,7 +640,8 @@ fn statement_contains_secret(statement: &TypedStatement) -> bool {
             expression_contains_secret(value)
         }
         TypedStatement::Return(value) => value.as_ref().is_some_and(expression_contains_secret),
-        TypedStatement::Break | TypedStatement::Continue => false,
+        // Specifications mention no secret value: semantic analysis rejects them.
+        TypedStatement::Break | TypedStatement::Continue | TypedStatement::Prove(_) => false,
         TypedStatement::If {
             cond,
             then_branch,

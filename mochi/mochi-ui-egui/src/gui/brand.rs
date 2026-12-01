@@ -132,6 +132,17 @@ pub(crate) fn pose(mood: Mood, size: f32, time: f64, poked_at: Option<f64>) -> P
 
 /// Paint the mascot in a `size` square. Clicking it gives it a squishy poke.
 pub(crate) fn mascot(ui: &mut Ui, brand: Option<&Brand>, size: f32, mood: Mood) -> Response {
+    mascot_saying(ui, brand, size, mood, mood.caption())
+}
+
+/// Paint the mascot with its own words on hover, for views whose mood is not the network's.
+pub(crate) fn mascot_saying(
+    ui: &mut Ui,
+    brand: Option<&Brand>,
+    size: f32,
+    mood: Mood,
+    words: &str,
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let time = ui.input(|input| input.time);
     let poke = response.id.with("poke");
@@ -147,7 +158,7 @@ pub(crate) fn mascot(ui: &mut Ui, brand: Option<&Brand>, size: f32, mood: Mood) 
         paint_mascot(ui.painter(), rect, brand, mood, pose, time);
     }
     response
-        .on_hover_text(mood.caption())
+        .on_hover_text(words)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

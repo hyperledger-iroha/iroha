@@ -1,0 +1,112 @@
+# Registry findings
+
+## Multisig registration rekeys an identity that nobody proved to control
+
+`MultisigRegister` names an anchor account and a specification. When the anchor is unregistered,
+`execute_register` (`crates/iroha_core/src/smartcontracts/isi/multisig.rs:1702`) registers it for
+any signer and then calls `rekey_multisig_account` (`:454`), which moves everything keyed by the
+anchor to the identity derived from the specification. No signature, lease or permission of the
+anchor is required, and the two identities may differ. Account removal keeps alias leases and
+unclaimed bond entitlements of the removed identity by design
+(`crates/iroha_core/src/smartcontracts/isi/bond.rs:1503`), and a labelled registration needs a
+lease that the identity owns before it is registered, so unregistered identities do hold state.
+
+State: identity V is not registered; a coupon entitlement of 50 units is unclaimed under V, and V
+owns an active alias lease that is not bound yet. Mallory signs `MultisigRegister` with anchor V
+and a one-of-one specification of her own key. V is registered and rekeyed in one step; the
+entitlement and the lease now belong to Mallory's multisig, and V can be registered again only if
+no alias continuity was recorded. `MultisigRegister.fresh_permissionless` proves that a fresh
+registration never consults its signer, and `MultisigRegister.takeover_counterexample` that every
+successful one with a different derived identity applies the entitlement, ownership and lease
+migrations of the anchor. Success in a running node was not reproduced.
+
+Require the anchor to equal the identity derived from the specification, and remove the rekey from
+registration. If a distinct anchor must stay possible, require its signature and refuse it when any
+table still names it.
+
+## Initial executor denies issuer-only retail enrollment
+
+The Initial executor applies two admission checks to a boxed account metadata write.
+The first check admits the `retail_fee_enrollment` key for native issuer validation.
+The second requires account ownership or an exact `CanModifyAccountMetadata` token
+on every account metadata write. The native enrollment handler specifically requires
+the issuer and wallet to be distinct accounts. See
+`crates/iroha_core/src/executor_initial_permission_authority.rs:2477`,
+`crates/iroha_core/src/executor.rs:9426` and `crates/iroha_core/src/retail_fee.rs:885`.
+
+For example, take block height 2 with committed genesis history. Account 1 is an issuer
+with exactly `CanRegisterAccount` for domain 7 and no assigned roles. Existing account 2
+has its primary alias in domain 7. On a boxed write of `retail_fee_enrollment = true`
+for account 2, the second check refuses account 1 before the native handler can read
+the enrollment record or fee policy. The theorem `issuer_enrollment_counterexample` in
+`Iroha/Isi/Registry/MetadataAccount.lean` proves this refusal of the model's admission
+checks for every ledger satisfying the stated permission conditions.
+
+Apply the same key-specific set exception in the second check, or route the boxed write
+through one shared admission decision. Keep the native issuer, retirement, treasury and
+policy checks. Keep removals of the enrollment key prohibited. A regression test should
+exercise the full Initial executor with the issuer capability alone.
+
+## First direct permission insertion reports pre-existing membership
+
+The return contract on `WorldTransaction::add_account_permission` says that the Boolean
+records whether the account already had the token. With no permission row for an account,
+adding its first token returns `true`. With an existing empty row, adding the same token
+returns `false`. Both calls store the same singleton set. See
+`crates/iroha_core/src/state.rs:26934` through line 26948 and the theorem
+`Permissions.first_grant_return_counterexample` in `Iroha/Isi/Registry/PermissionTables.lean`.
+
+Return `false` when creating the first row. Test the absent row, existing empty row, and
+existing row containing the requested token. The direct grant handler discards this flag,
+so this discrepancy concerns the helper’s API contract.
+
+## Domain retirement retains asset-definition aliases
+
+Take one definition in the domain with an alias recorded in both indexes. The domain's
+per-definition loop removes the definition and leaves both alias entries. The resolver checks the
+binding and its expiry without checking that the definition still exists.
+`LifecycleUnregisterDomain.dangling_alias_counterexample` proves for the complete instruction
+model that every successful teardown keeps both directions of the alias of each definition it
+deletes. `LifecycleDomainRetirement.alias_integrity_counterexample` exhibits a concrete state for
+the loop.
+
+See `crates/iroha_core/src/smartcontracts/isi/world.rs:17668`,
+`crates/iroha_core/src/state.rs:8802` and `crates/iroha_core/src/state.rs:23416`.
+Call `clear_asset_definition_alias` for each definition in the same transaction, as the
+individual retirement does in `crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs:2754`.
+
+## Account removal keeps escrow parties and native multisig rows
+
+`Unregister<Account>` (`domain/asset_alias_scope.rs:1408`) refuses escrow custody accounts and
+active VPN clients. It neither checks nor rewrites the seller and buyer of a live native escrow,
+the native multisig state, the signatory index or live proposals, and it deletes the transaction
+sequence (`:2251`). `AccountRemoval.retained_rows_counterexample` proves for the complete model
+that a successful removal leaves the seller and buyer indexes and the multisig and proposal rows
+of the account exactly as they were, and its sequence absent.
+
+State: account A is the seller of an open escrow and unregisters itself. Cancellation and expiry
+then credit an absent account and are refused until somebody registers A again, which any signer
+may do. A multisig account with an unexpired proposal that has one of two approvals can be removed
+through its quorum and registered again as a bare account; the old approval still counts. After
+the same steps the per-account sequence accepts a signed transaction with a lower sequence number
+that the old account had already passed, when the transaction itself was never committed.
+
+Refuse removal while the account is a party of a live escrow or has a live proposal, remove the
+native multisig rows with the account, and keep the sequence row, or refuse re-registration.
+
+## A universal identity belongs to whoever registers it first
+
+`Register<Account>` (`domain/asset_alias_scope.rs:1268`) accepts any UAID that no account holds.
+Nothing ties the UAID to the registered controller, and any signer may register any identity.
+Publishing a data space manifest does not require the UAID to be bound
+(`crates/iroha_core/src/smartcontracts/isi/space_directory.rs:24`). The insertion rebuilds the
+memberships of the UAID.
+
+State: the publisher of data space 7 has an active manifest for UAID u and no account holds u. A
+signer registers a fresh account of its own with UAID u. That account becomes the member of data
+space 7, and the intended holder can no longer bind u.
+`AccountCreation.uaid_claim_counterexample` proves the membership for every successful
+registration with such a UAID.
+
+Require proof of UAID control at registration (for example a signature of the manifest issuer or
+an authenticated claim), or require a bound UAID before a manifest can become active.

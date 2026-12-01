@@ -344,6 +344,7 @@ impl HirLowerer<'_> {
             }
             Statement::Expr(expression)
             | Statement::Emit(expression)
+            | Statement::Prove(expression)
             | Statement::Return(Some(expression)) => {
                 work.push(Work::Expression(expression, lexical));
             }
@@ -378,12 +379,19 @@ impl HirLowerer<'_> {
                 init,
                 cond,
                 step,
+                invariants,
                 body,
                 ..
             } => {
                 let child = environments.child(self, lexical);
                 work.push(Work::Release(child));
                 work.push(Work::Block(body, child));
+                work.extend(
+                    invariants
+                        .iter_mut()
+                        .rev()
+                        .map(|invariant| Work::Expression(invariant, child)),
+                );
                 if let Some(step) = step {
                     work.push(Work::Statement(step, child));
                 }
@@ -394,13 +402,25 @@ impl HirLowerer<'_> {
                     work.push(Work::Statement(init, child));
                 }
             }
-            Statement::ForEachMap { pat, map, body } => {
+            Statement::ForEachMap {
+                pat,
+                map,
+                invariants,
+                body,
+            } => {
                 work.push(Work::IteratorBlock {
                     pattern: pat,
                     block: body,
                     lexical,
                     node,
                 });
+                // Invariants also hold before the first element, so they cannot name it.
+                work.extend(
+                    invariants
+                        .iter_mut()
+                        .rev()
+                        .map(|invariant| Work::Expression(invariant, lexical)),
+                );
                 work.push(Work::Expression(map, lexical));
             }
             Statement::Break | Statement::Continue | Statement::Return(None) => {}
@@ -488,8 +508,51 @@ impl HirLowerer<'_> {
                 work.push(Work::Expression(source, lexical));
                 work.push(Work::Expression(expression, child));
             }
+            Expr::Quantified { binders, body, .. } => {
+                let child = self.quantifier_context(binders, lexical, node, environments);
+                work.push(Work::Release(child));
+                work.push(Work::Expression(body, child));
+                work.extend(
+                    binders
+                        .iter_mut()
+                        .rev()
+                        .map(|binder| Work::Type(&mut binder.ty, lexical.scope)),
+                );
+            }
             _ => schedule_expression_children(expression, lexical, work),
         }
+    }
+
+    fn quantifier_context(
+        &mut self,
+        binders: &[crate::ast::QuantifierBinder],
+        lexical: LexicalContext,
+        node: NodeContext,
+        environments: &mut Environments<'_>,
+    ) -> LexicalContext {
+        let child = environments.child(self, lexical);
+        let mut bindings = Vec::with_capacity(binders.len());
+        for (ordinal, binder) in binders.iter().enumerate() {
+            let (name_node, name_source) = self.consume_binding_fact(
+                node.source_node,
+                ordinal,
+                &binder.name,
+                ResolvedBindingKind::Quantifier,
+            );
+            bindings.push(self.declare_binding(
+                child.scope,
+                environments.get_mut(child),
+                &binder.name,
+                BindingProperties {
+                    kind: ResolvedBindingKind::Quantifier,
+                    mutable: false,
+                },
+                name_node,
+                name_source.or(node.source),
+            ));
+        }
+        self.node_mut(node.id).bindings = bindings;
+        child
     }
 
     fn comprehension_context(
@@ -626,7 +689,11 @@ fn schedule_expression_children<'tree>(
     work: &mut Vec<Work<'tree>>,
 ) {
     match expression {
-        Expr::Call { args, .. } | Expr::Tuple(args) | Expr::List(args) | Expr::JsonArray(args) => {
+        Expr::Call { args, .. }
+        | Expr::SpecCall { args, .. }
+        | Expr::Tuple(args)
+        | Expr::List(args)
+        | Expr::JsonArray(args) => {
             work.extend(
                 args.iter_mut()
                     .rev()
@@ -662,6 +729,7 @@ fn schedule_expression_children<'tree>(
         | Expr::OptionSome(expr)
         | Expr::ResultOk(expr)
         | Expr::ResultErr(expr)
+        | Expr::Old(expr)
         | Expr::Propagate(expr) => {
             work.push(Work::Expression(expr, lexical));
         }
@@ -680,8 +748,10 @@ fn schedule_expression_children<'tree>(
         | Expr::OptionNone
         | Expr::Bool(_)
         | Expr::String(_)
+        | Expr::SpecResult
         | Expr::Bytes(_) => {}
-        Expr::If { .. }
+        Expr::Quantified { .. }
+        | Expr::If { .. }
         | Expr::IfLet { .. }
         | Expr::Match { .. }
         | Expr::ListComprehension { .. }

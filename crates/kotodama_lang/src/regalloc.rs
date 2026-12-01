@@ -128,6 +128,7 @@ struct Interval {
     end: usize,
 }
 fn instruction_preserves_argument_registers(instruction: &Instr) -> bool {
+    // The wrapping operations work on whole `int` values and are host calls.
     matches!(
         instruction,
         Instr::Const { .. }
@@ -138,9 +139,7 @@ fn instruction_preserves_argument_registers(instruction: &Instr) -> bool {
             | Instr::TuplePack { .. }
             | Instr::TupleGet { .. }
             | Instr::Binary { .. }
-            | Instr::WrappingBinary { .. }
             | Instr::Unary { .. }
-            | Instr::WrappingNeg { .. }
             | Instr::Min { .. }
             | Instr::Max { .. }
             | Instr::Abs { .. }
@@ -2235,6 +2234,57 @@ mod tests {
         assert!(CALLER_CLOBBERED_REGS.contains(&allocation.regs[&argument]));
         assert!(CALLER_CLOBBERED_REGS.contains(&allocation.regs[&call_result]));
         assert!(allocation.stack.is_empty());
+    }
+    /// The wrapping operations are host calls, so nothing live across one may stay in a register
+    /// that a host call overwrites.
+    #[test]
+    fn values_live_across_a_wrapping_operation_use_preserved_registers() {
+        let carried = Temp(0);
+        let operand = Temp(1);
+        let wrapped = Temp(2);
+        let result = Temp(3);
+        for wrapping in [
+            Instr::WrappingBinary {
+                dest: wrapped,
+                op: crate::ast::BinaryOp::Sub,
+                left: operand,
+                right: operand,
+            },
+            Instr::WrappingNeg {
+                dest: wrapped,
+                operand,
+            },
+        ] {
+            let function = Function {
+                name: "wrapping_aware".into(),
+                params: Vec::new(),
+                blocks: vec![BasicBlock {
+                    label: Label(0),
+                    instrs: vec![
+                        Instr::Const {
+                            dest: carried,
+                            value: 7,
+                        },
+                        Instr::Const {
+                            dest: operand,
+                            value: 11,
+                        },
+                        wrapping,
+                        Instr::Binary {
+                            dest: result,
+                            op: crate::ast::BinaryOp::Add,
+                            left: carried,
+                            right: wrapped,
+                        },
+                    ],
+                    terminator: Terminator::Return(Some(result)),
+                }],
+                entry: Label(0),
+                location: crate::ast::SourceLocation { line: 1, column: 1 },
+            };
+            let allocation = allocate(&function);
+            assert!(ALLOC_POOL.contains(&allocation.regs[&carried]));
+        }
     }
     #[test]
     fn table_parameters_use_preserved_registers_only_when_live_across_a_call() {

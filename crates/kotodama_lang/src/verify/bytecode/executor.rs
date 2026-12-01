@@ -1,0 +1,1272 @@
+//! Symbolic execution of one public entry of an admitted artifact.
+//!
+//! Every path of the entry is followed to its end: a return, an application rejection or a trap. A
+//! conditional fault is recorded as a check, exactly like in the source executor. An instruction,
+//! access or host call outside the model stops the whole function; a path is never dropped.
+
+use super::{
+    super::{
+        exec::{Check, Failure, Machine, decided},
+        state::State,
+        value::{Modelled, Unsupported, Value},
+    },
+    image::{Image, Op, Rrr, arithmetic, control},
+    layout::Layout,
+    word::{Access, Frame, Handle, REGISTERS, Region, Space, Table, WORD, Word},
+};
+use ivm_abi::pointer_abi::PointerType;
+use kotodama_verify::term::{FormulaId, Poly};
+use std::collections::{BTreeMap, HashMap};
+
+/// Paths of one function.
+const MAX_PATHS: usize = 1_024;
+/// Instructions executed for one function over all paths.
+const MAX_STEPS: usize = 2_000_000;
+
+/// Why an instruction did not complete.
+pub(super) enum Stop {
+    /// The model does not cover it.
+    Unsupported(String),
+    /// The machine traps here on every continuation of this path.
+    Trap(String),
+    /// The path must be split on this formula first; the instruction has had no effect.
+    Fork(FormulaId),
+}
+
+impl From<Unsupported> for Stop {
+    fn from(reason: Unsupported) -> Self {
+        Self::Unsupported(reason.0)
+    }
+}
+
+pub(super) type Stepped<T> = Result<T, Stop>;
+
+pub(super) fn unsupported<T>(reason: impl Into<String>) -> Stepped<T> {
+    Err(Stop::Unsupported(reason.into()))
+}
+
+pub(super) fn trap<T>(reason: impl Into<String>) -> Stepped<T> {
+    Err(Stop::Trap(reason.into()))
+}
+
+/// How one path ends.
+#[derive(Clone, Debug)]
+pub(super) enum End {
+    /// The root invocation returned this value.
+    Return {
+        state: Box<State>,
+        present: BTreeMap<String, bool>,
+        value: Value,
+    },
+    /// The contract rejected with a nominal error.
+    Reject {
+        path: Vec<FormulaId>,
+        identity: String,
+        code: Poly,
+        at: usize,
+    },
+    /// The machine trapped.
+    Trap {
+        path: Vec<FormulaId>,
+        reason: String,
+        at: usize,
+    },
+}
+
+/// One execution state.
+#[derive(Clone, Debug)]
+pub(super) struct Path {
+    pub(super) state: State,
+    /// Declared scalars that exist.
+    pub(super) present: BTreeMap<String, bool>,
+    pub(super) registers: Vec<Word>,
+    pub(super) regions: Vec<Region>,
+    pub(super) frames: Vec<Frame>,
+    pub(super) at: usize,
+    /// Decisions this path has taken.
+    forks: Vec<FormulaId>,
+}
+
+impl Path {
+    pub(super) fn get(&self, register: usize) -> &Word {
+        &self.registers[register]
+    }
+
+    pub(super) fn set(&mut self, register: usize, word: Word) {
+        // Register zero is wired to zero.
+        if register != 0 {
+            self.registers[register] = word;
+        }
+    }
+
+    pub(super) fn allocate(&mut self, access: Access, bytes: i64) -> usize {
+        self.regions.push(Region {
+            access,
+            bytes,
+            words: BTreeMap::new(),
+        });
+        self.regions.len() - 1
+    }
+}
+
+/// What an instruction did.
+enum Flow {
+    Next,
+    Jump(usize),
+    End(Box<End>),
+}
+
+/// Something a path meets, with the decisions that lead there.
+pub(super) struct Reached<T> {
+    pub(super) forks: Vec<FormulaId>,
+    pub(super) what: T,
+}
+
+/// Result of executing one entry.
+pub(super) struct Run {
+    pub(super) ends: Vec<Reached<End>>,
+    pub(super) checks: Vec<Reached<Check>>,
+}
+
+/// Executor of one entry.
+pub(super) struct Executor<'m, 'p> {
+    pub(super) machine: &'m mut Machine<'p>,
+    pub(super) image: &'m Image,
+    /// Layouts of the arguments and the result of every callable, as far as they are modelled.
+    callables: Vec<Modelled<(Vec<Layout>, Layout)>>,
+    by_entry: HashMap<usize, usize>,
+    /// Identifier literals of the source: pointer type, canonical payload, value.
+    pub(super) identifiers: Vec<(PointerType, Vec<u8>, Poly)>,
+}
+
+/// Conversion of a table length.
+fn signed(value: usize) -> Stepped<i64> {
+    i64::try_from(value).map_err(|_| Stop::Unsupported("a table is too large".to_owned()))
+}
+
+impl<'m, 'p> Executor<'m, 'p> {
+    pub(super) fn new(machine: &'m mut Machine<'p>, image: &'m Image) -> Self {
+        let mut callables = Vec::new();
+        let mut by_entry = HashMap::new();
+        for (position, callable) in image.interface.callables.iter().enumerate() {
+            let layouts = Layout::of_call(&callable.arguments.nodes).and_then(|arguments| {
+                let mut results = Layout::of_call(&callable.results.nodes)?;
+                match (results.pop(), results.is_empty()) {
+                    (Some(result), true) => Ok((arguments, result)),
+                    _ => Err(Unsupported::new("a callable has no single result")),
+                }
+            });
+            callables.push(layouts);
+            if let Some(index) = image.index(callable.entry_pc) {
+                by_entry.insert(index, position);
+            }
+        }
+        Self {
+            machine,
+            image,
+            callables,
+            by_entry,
+            identifiers: Vec::new(),
+        }
+    }
+
+    /// Execute the entry at `pc` from the source's entry state.
+    pub(super) fn run(
+        mut self,
+        pc: u64,
+        entry: &State,
+        arguments: &[Value],
+        present: BTreeMap<String, bool>,
+    ) -> Modelled<Run> {
+        let start = self
+            .image
+            .index(pc)
+            .ok_or_else(|| Unsupported::new("the entry is outside the instruction stream"))?;
+        let mut state = entry.clone();
+        state.locals.clear();
+        state.handles.clear();
+        let path = Path {
+            state,
+            present,
+            registers: {
+                let mut registers = vec![Word::Unspecified; REGISTERS];
+                registers[0] = Word::Const(0);
+                registers
+            },
+            regions: Vec::new(),
+            frames: Vec::new(),
+            at: start,
+            forks: Vec::new(),
+        };
+        let mut checks = Vec::new();
+        let mut waiting = vec![(path, true)];
+        let mut ends = Vec::new();
+        let mut steps = 0_usize;
+        while let Some((mut path, root)) = waiting.pop() {
+            if waiting.len() + ends.len() > MAX_PATHS {
+                return Err(Unsupported::new(format!(
+                    "the bytecode has more than {MAX_PATHS} paths"
+                )));
+            }
+            if root {
+                match self.enter_root(&mut path, arguments) {
+                    Ok(()) => {}
+                    Err(Stop::Fork(formula)) => {
+                        self.split(&path, formula, &mut |path| waiting.push((path, true)));
+                        continue;
+                    }
+                    Err(Stop::Unsupported(reason)) => return Err(Unsupported::new(reason)),
+                    Err(Stop::Trap(reason)) => {
+                        ends.push(Reached {
+                            forks: path.forks,
+                            what: End::Trap {
+                                path: path.state.path,
+                                reason,
+                                at: start,
+                            },
+                        });
+                        continue;
+                    }
+                }
+            }
+            loop {
+                steps += 1;
+                if steps > MAX_STEPS {
+                    return Err(Unsupported::new(format!(
+                        "the bytecode executes more than {MAX_STEPS} instructions"
+                    )));
+                }
+                let at = path.at;
+                let known = self.machine.checks.len();
+                let flow = match self.image.code.get(at).copied() {
+                    Some(op) => self.step(&mut path, op),
+                    None => trap("execution leaves the instruction stream"),
+                };
+                for mut check in self.machine.checks.split_off(known) {
+                    check.site = Some(format!("instruction {at}"));
+                    checks.push(Reached {
+                        forks: path.forks.clone(),
+                        what: check,
+                    });
+                }
+                match flow {
+                    Ok(Flow::Next) => path.at = at + 1,
+                    Ok(Flow::Jump(target)) => path.at = target,
+                    Ok(Flow::End(end)) => {
+                        ends.push(Reached {
+                            forks: path.forks,
+                            what: *end,
+                        });
+                        break;
+                    }
+                    Err(Stop::Fork(formula)) => {
+                        self.split(&path, formula, &mut |path| waiting.push((path, false)));
+                        break;
+                    }
+                    Err(Stop::Trap(reason)) => {
+                        ends.push(Reached {
+                            forks: path.forks,
+                            what: End::Trap {
+                                path: path.state.path,
+                                reason,
+                                at,
+                            },
+                        });
+                        break;
+                    }
+                    Err(Stop::Unsupported(reason)) => {
+                        return Err(Unsupported::new(format!("instruction {at}: {reason}")));
+                    }
+                }
+            }
+        }
+        Ok(Run { ends, checks })
+    }
+
+    fn split(&mut self, path: &Path, formula: FormulaId, push: &mut dyn FnMut(Path)) {
+        let negated = self.machine.arena.not(formula);
+        for fact in [negated, formula] {
+            let mut next = path.clone();
+            next.state.path.push(fact);
+            next.forks.push(fact);
+            push(next);
+        }
+    }
+
+    // ----- formulas -----------------------------------------------------------------------------
+
+    /// Truth of a formula on this path, if the path decides it.
+    pub(super) fn decided(&self, path: &Path, formula: FormulaId) -> Option<bool> {
+        decided(&self.machine.arena, &path.state.path, formula)
+    }
+
+    /// Truth of a formula; splits the path when it does not decide it.
+    pub(super) fn decide(&self, path: &Path, formula: FormulaId) -> Stepped<bool> {
+        self.decided(path, formula).ok_or(Stop::Fork(formula))
+    }
+
+    /// A word that holds a truth value.
+    pub(super) fn truth(&mut self, formula: FormulaId) -> Word {
+        if formula == self.machine.arena.truth() {
+            Word::Const(1)
+        } else if formula == self.machine.arena.falsity() {
+            Word::Const(0)
+        } else {
+            Word::Bool(formula)
+        }
+    }
+
+    /// The number a word holds, when it is an unsigned number.
+    fn number(&mut self, word: &Word) -> Option<Poly> {
+        match word {
+            Word::Const(value) => i64::try_from(*value).ok().map(Poly::int),
+            Word::Bool(formula) => {
+                Some(self.machine.arena.ite(*formula, Poly::int(1), Poly::zero()))
+            }
+            Word::Number(poly) => Some(poly.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether two words are equal.
+    fn same(&mut self, a: &Word, b: &Word) -> Stepped<FormulaId> {
+        Ok(match (a, b) {
+            (Word::Const(a), Word::Const(b)) => self.machine.arena.boolean(a == b),
+            (Word::Bool(f), Word::Const(c)) | (Word::Const(c), Word::Bool(f)) => match c {
+                0 => self.machine.arena.not(*f),
+                1 => *f,
+                _ => self.machine.arena.falsity(),
+            },
+            (Word::Bool(a), Word::Bool(b)) => self.machine.arena.iff(*a, *b),
+            (Word::Number(_), Word::Number(_) | Word::Const(_) | Word::Bool(_))
+            | (Word::Const(_) | Word::Bool(_), Word::Number(_)) => {
+                match (self.number(a), self.number(b)) {
+                    (Some(a), Some(b)) => self.machine.arena.eq(&a, &b),
+                    // A number below `2^63` is not a larger constant.
+                    _ => self.machine.arena.falsity(),
+                }
+            }
+            (pointer, Word::Const(0)) | (Word::Const(0), pointer) if pointer.is_pointer() => {
+                self.machine.arena.falsity()
+            }
+            (Word::Address(a, x), Word::Address(b, y)) if a == b => {
+                self.machine.arena.boolean(x == y)
+            }
+            _ => return unsupported("the addresses of two objects are compared"),
+        })
+    }
+
+    /// Whether a word is below another.
+    fn below(&mut self, a: &Word, b: &Word, signed: bool) -> Stepped<FormulaId> {
+        if let (Word::Const(a), Word::Const(b)) = (a, b) {
+            let below = if signed {
+                a.cast_signed() < b.cast_signed()
+            } else {
+                a < b
+            };
+            return Ok(self.machine.arena.boolean(below));
+        }
+        // Numbers and truth values are below `2^63`, where both orders agree.
+        match (self.number(a), self.number(b)) {
+            (Some(a), Some(b)) => Ok(self.machine.arena.lt(&a, &b)),
+            _ => unsupported("the order of two addresses is used"),
+        }
+    }
+
+    // ----- memory -------------------------------------------------------------------------------
+
+    /// Load one word with the checks the machine makes.
+    pub(super) fn load(&self, path: &Path, space: Space, offset: i64) -> Stepped<Word> {
+        if offset % WORD != 0 {
+            return trap("a load is not aligned");
+        }
+        let Some(frame) = path.frames.last() else {
+            return unsupported("memory is read outside a call");
+        };
+        if space == Space::Stack && (frame.base..frame.top).contains(&offset) {
+            return match frame.words.get(&offset) {
+                Some(word) => Ok(word.clone()),
+                None => trap("an uninitialized stack word is read"),
+            };
+        }
+        if let Some(table) = frame.arguments
+            && table.index(space, offset).is_some()
+        {
+            return self.table_word(path, path.frames.len() - 1, space, offset);
+        }
+        if path
+            .frames
+            .iter()
+            .any(|frame| reserved(frame, space, offset))
+        {
+            return trap("a call table or a foreign frame is read");
+        }
+        match space {
+            Space::Stack => trap("memory outside the frame is read"),
+            Space::Region(region) => {
+                let region = &path.regions[region];
+                if !(0..region.bytes).contains(&offset) {
+                    return unsupported("a load outside its allocation");
+                }
+                match region.words.get(&offset) {
+                    Some(word) => Ok(word.clone()),
+                    None => unsupported("heap memory that was never written is read"),
+                }
+            }
+        }
+    }
+
+    /// A word of an argument table that belongs to the callers of frame `below`.
+    fn table_word(&self, path: &Path, below: usize, space: Space, offset: i64) -> Stepped<Word> {
+        let word = match space {
+            Space::Stack => path.frames[..below]
+                .iter()
+                .rev()
+                .find(|frame| (frame.base..frame.top).contains(&offset))
+                .and_then(|frame| frame.words.get(&offset)),
+            Space::Region(region) => path.regions[region].words.get(&offset),
+        };
+        match word {
+            Some(word) => Ok(word.clone()),
+            None => trap("an uninitialized argument word is read"),
+        }
+    }
+
+    fn store(&self, path: &mut Path, space: Space, offset: i64, word: Word) -> Stepped<()> {
+        if offset % WORD != 0 {
+            return trap("a store is not aligned");
+        }
+        let Some(frame) = path.frames.last_mut() else {
+            return unsupported("memory is written outside a call");
+        };
+        if space == Space::Stack && (frame.base..frame.top).contains(&offset) {
+            frame.words.insert(offset, word);
+            return Ok(());
+        }
+        if let Some(index) = frame.results.index(space, offset) {
+            frame.written.insert(index, word);
+            return Ok(());
+        }
+        if path
+            .frames
+            .iter()
+            .any(|frame| reserved(frame, space, offset))
+        {
+            return trap("a call table or a foreign frame is written");
+        }
+        match space {
+            Space::Stack => trap("memory outside the frame is written"),
+            Space::Region(region) => {
+                let region = &mut path.regions[region];
+                if region.access != Access::Heap {
+                    return unsupported("host memory is written");
+                }
+                if !(0..region.bytes).contains(&offset) {
+                    return unsupported("a store outside its allocation");
+                }
+                region.words.insert(offset, word);
+                Ok(())
+            }
+        }
+    }
+
+    // ----- values -------------------------------------------------------------------------------
+
+    /// The first undecided sum tag of a value, which must be decided before it is laid out.
+    fn undecided(&self, path: &Path, layout: &Layout, value: &Value) -> Option<FormulaId> {
+        let sum = |tag: FormulaId, branches: [(bool, &Value); 2]| match self.decided(path, tag) {
+            None => Some(tag),
+            Some(tag) => branches
+                .into_iter()
+                .filter(|(branch, _)| *branch == tag)
+                .find_map(|(branch, value)| self.undecided(path, layout.branch(branch)?, value)),
+        };
+        match (layout, value) {
+            (Layout::Product(layouts), Value::Product(fields)) => layouts
+                .iter()
+                .zip(fields)
+                .find_map(|(layout, field)| self.undecided(path, layout, field)),
+            (Layout::Option(_), Value::Option { some, payload }) => {
+                sum(*some, [(true, payload), (true, payload)])
+            }
+            (Layout::Result(..), Value::Result { ok, value, error }) => {
+                sum(*ok, [(true, value), (false, error)])
+            }
+            _ => None,
+        }
+    }
+
+    /// Lay a value out, allocating its sums.
+    pub(super) fn encode(
+        &mut self,
+        path: &mut Path,
+        layout: &Layout,
+        value: &Value,
+        out: &mut Vec<Word>,
+    ) -> Stepped<()> {
+        if let Some(tag) = self.undecided(path, layout, value) {
+            return Err(Stop::Fork(tag));
+        }
+        self.encode_decided(path, layout, value, out)
+    }
+
+    fn encode_decided(
+        &mut self,
+        path: &mut Path,
+        layout: &Layout,
+        value: &Value,
+        out: &mut Vec<Word>,
+    ) -> Stepped<()> {
+        match (layout, value) {
+            (Layout::Unit { .. }, Value::Unit) => out.push(Word::Const(0)),
+            (Layout::Unit { .. }, Value::Product(fields)) if fields.is_empty() => {
+                out.push(Word::Const(0));
+            }
+            (Layout::Bool, Value::Bool(formula)) => {
+                let word = match self.decided(path, *formula) {
+                    Some(value) => Word::Const(u64::from(value)),
+                    None => self.truth(*formula),
+                };
+                out.push(word);
+            }
+            (Layout::Code(_), Value::Scalar(code)) => out.push(number_word(code)),
+            (Layout::Pointer(kind), Value::Scalar(value)) => {
+                out.push(Word::scalar(*kind, value.clone()));
+            }
+            (Layout::Product(layouts), Value::Product(fields)) if layouts.len() == fields.len() => {
+                for (layout, field) in layouts.iter().zip(fields) {
+                    self.encode_decided(path, layout, field, out)?;
+                }
+            }
+            (Layout::Option(_), Value::Option { some, payload }) => {
+                let tag = self.decide(path, *some)?;
+                let payload = tag.then_some(payload.as_ref());
+                out.push(self.sum(path, layout, tag, payload)?);
+            }
+            (Layout::Result(..), Value::Result { ok, value, error }) => {
+                let tag = self.decide(path, *ok)?;
+                let payload = if tag { value } else { error };
+                out.push(self.sum(path, layout, tag, Some(payload.as_ref()))?);
+            }
+            _ => return unsupported("a value does not fit its layout"),
+        }
+        Ok(())
+    }
+
+    /// Allocate one sum.
+    fn sum(
+        &mut self,
+        path: &mut Path,
+        layout: &Layout,
+        tag: bool,
+        payload: Option<&Value>,
+    ) -> Stepped<Word> {
+        let mut words = vec![Word::Const(u64::from(tag))];
+        if let (Some(layout), Some(payload)) = (layout.branch(tag), payload) {
+            self.encode_decided(path, layout, payload, &mut words)?;
+        }
+        let bytes = (1 + signed(layout.payload_capacity())?) * WORD;
+        let region = path.allocate(Access::Heap, bytes);
+        for (index, word) in words.into_iter().enumerate() {
+            let offset = signed(index)? * WORD;
+            path.regions[region].words.insert(offset, word);
+        }
+        Ok(Word::Address(Space::Region(region), 0))
+    }
+
+    /// Read a value back, with the checks the machine makes at a typed boundary.
+    pub(super) fn decode(
+        &mut self,
+        path: &mut Path,
+        layout: &Layout,
+        words: &mut dyn Iterator<Item = Word>,
+    ) -> Stepped<Value> {
+        if let Layout::Product(fields) = layout {
+            return Ok(Value::Product(
+                fields
+                    .iter()
+                    .map(|field| self.decode(path, field, words))
+                    .collect::<Stepped<_>>()?,
+            ));
+        }
+        let Some(word) = words.next() else {
+            return unsupported("a value has too few words");
+        };
+        if word == Word::Unspecified {
+            return unsupported("an unspecified word is used as a value");
+        }
+        Ok(match layout {
+            Layout::Unit { product } => match word {
+                Word::Const(0) if *product => Value::Product(Vec::new()),
+                Word::Const(0) => Value::Unit,
+                Word::Const(_) => return trap("a unit word is not zero"),
+                _ => return unsupported("a unit word is an address"),
+            },
+            Layout::Bool => match word {
+                Word::Const(value @ (0 | 1)) => Value::Bool(self.machine.arena.boolean(value == 1)),
+                Word::Bool(formula) => Value::Bool(formula),
+                Word::Const(_) => return trap("a Boolean word is neither zero nor one"),
+                _ => return unsupported("a Boolean word is an address"),
+            },
+            Layout::Code(codes) => {
+                let Some(code) = self.number(&word) else {
+                    return unsupported("a code word is not a number");
+                };
+                let cases = codes
+                    .iter()
+                    .map(|known| self.machine.arena.eq(&code, &Poly::int(i64::from(*known))))
+                    .collect();
+                let known = self.machine.arena.or(cases);
+                if known == self.machine.arena.falsity() {
+                    return trap("a code is not declared");
+                }
+                if known != self.machine.arena.truth() && self.decided(path, known).is_none() {
+                    let fault = Failure::Fault("a code is declared".to_owned());
+                    self.machine.condition(&mut path.state, known, fault);
+                }
+                Value::Scalar(code)
+            }
+            Layout::Pointer(kind) => match word {
+                Word::Handle(handle) => match self.scalar(&handle, *kind)? {
+                    Some(value) => Value::Scalar(value),
+                    None => return trap("a pointer has another type"),
+                },
+                Word::Address(..) => {
+                    return unsupported("a raw address is used as a typed pointer");
+                }
+                Word::Const(0) => return trap("a typed pointer is null"),
+                _ => return unsupported("a typed pointer is not a pointer"),
+            },
+            Layout::Option(some) => {
+                let (tag, words) = self.read_sum(path, layout, &word)?;
+                let payload = if tag {
+                    self.decode(path, some, &mut words.into_iter())?
+                } else {
+                    some.placeholder(&mut self.machine.arena)
+                };
+                Value::Option {
+                    some: self.machine.arena.boolean(tag),
+                    payload: Box::new(payload),
+                }
+            }
+            Layout::Result(ok, error) => {
+                let (tag, words) = self.read_sum(path, layout, &word)?;
+                let (value, error) = if tag {
+                    (
+                        self.decode(path, ok, &mut words.into_iter())?,
+                        error.placeholder(&mut self.machine.arena),
+                    )
+                } else {
+                    (
+                        ok.placeholder(&mut self.machine.arena),
+                        self.decode(path, error, &mut words.into_iter())?,
+                    )
+                };
+                Value::Result {
+                    ok: self.machine.arena.boolean(tag),
+                    value: Box::new(value),
+                    error: Box::new(error),
+                }
+            }
+            Layout::Product(_) => return unsupported("a nested product"),
+        })
+    }
+
+    /// Tag and active payload words of a sum.
+    fn read_sum(&self, path: &Path, layout: &Layout, word: &Word) -> Stepped<(bool, Vec<Word>)> {
+        let Word::Address(Space::Region(region), 0) = word else {
+            return match word {
+                Word::Address(..) => unsupported("a sum does not start at its allocation"),
+                Word::Const(0) => trap("a sum is null"),
+                _ => unsupported("a sum is not a heap allocation"),
+            };
+        };
+        let allocation = &path.regions[*region];
+        if allocation.access != Access::Heap {
+            return unsupported("a sum outside the heap");
+        }
+        let capacity = signed(layout.payload_capacity())?;
+        if allocation.bytes < (1 + capacity) * WORD {
+            return unsupported("a sum reaches past its allocation");
+        }
+        // The heap is zero where nothing was written.
+        let at = |index: i64| {
+            allocation
+                .words
+                .get(&(index * WORD))
+                .cloned()
+                .unwrap_or(Word::Const(0))
+        };
+        let tag = match at(0) {
+            Word::Const(0) => false,
+            Word::Const(1) => true,
+            Word::Bool(formula) => self.decide(path, formula)?,
+            Word::Const(_) => return trap("a sum tag is neither zero nor one"),
+            _ => return unsupported("a sum tag is not a truth value"),
+        };
+        let active = signed(layout.branch(tag).map_or(0, Layout::width))?;
+        for index in active..capacity {
+            match at(1 + index) {
+                Word::Const(0) => {}
+                Word::Const(_) => return trap("an inactive payload word is not zero"),
+                word if word.is_pointer() => return trap("an inactive payload word is not zero"),
+                _ => return unsupported("an inactive payload word is not constant"),
+            }
+        }
+        Ok((tag, (0..active).map(|index| at(1 + index)).collect()))
+    }
+
+    // ----- calls --------------------------------------------------------------------------------
+
+    fn callable(&self, position: usize) -> Stepped<(Vec<Layout>, Layout)> {
+        match &self.callables[position] {
+            Ok(layouts) => Ok(layouts.clone()),
+            Err(reason) => unsupported(reason.0.clone()),
+        }
+    }
+
+    /// Install the argument and result tables and enter the root activation.
+    fn enter_root(&mut self, path: &mut Path, arguments: &[Value]) -> Stepped<()> {
+        let Some(position) = self.by_entry.get(&path.at).copied() else {
+            return unsupported("the entry is not a callable");
+        };
+        let (layouts, result) = self.callable(position)?;
+        if layouts.len() != arguments.len() {
+            return unsupported("the entry takes another number of arguments");
+        }
+        for (layout, value) in layouts.iter().zip(arguments) {
+            if let Some(tag) = self.undecided(path, layout, value) {
+                return Err(Stop::Fork(tag));
+            }
+        }
+        let mut words = Vec::new();
+        for (layout, value) in layouts.iter().zip(arguments) {
+            self.encode(path, layout, value, &mut words)?;
+        }
+        let count = signed(words.len())?;
+        let arguments = (count != 0).then(|| {
+            let region = path.allocate(Access::Arguments, count * WORD);
+            Table {
+                space: Space::Region(region),
+                start: 0,
+                words: count,
+            }
+        });
+        if let Some(Table {
+            space: Space::Region(region),
+            ..
+        }) = arguments
+        {
+            for (index, word) in words.into_iter().enumerate() {
+                let offset = signed(index)? * WORD;
+                path.regions[region].words.insert(offset, word);
+            }
+        }
+        let width = signed(result.width())?;
+        let region = path.allocate(Access::Results, width * WORD);
+        let results = Table {
+            space: Space::Region(region),
+            start: 0,
+            words: width,
+        };
+        path.set(
+            10,
+            arguments.map_or(Word::Const(0), |table| Word::Address(table.space, 0)),
+        );
+        path.set(11, Word::Const(count.unsigned_abs()));
+        path.set(12, Word::Address(results.space, 0));
+        path.set(13, Word::Const(width.unsigned_abs()));
+        path.set(31, Word::Address(Space::Stack, 0));
+        path.set(1, Word::Return(None));
+        let frame_bytes = i64::from(self.image.interface.callables[position].frame_bytes);
+        path.frames.push(Frame {
+            callable: position,
+            top: 0,
+            base: -frame_bytes,
+            words: BTreeMap::new(),
+            arguments,
+            results,
+            written: BTreeMap::new(),
+            return_to: None,
+        });
+        Ok(())
+    }
+
+    /// Enter a private callable.
+    fn call(&mut self, path: &mut Path, target: usize) -> Stepped<()> {
+        let Some(position) = self.by_entry.get(&target).copied() else {
+            return trap("a call to something that is not callable");
+        };
+        let (layouts, result) = self.callable(position)?;
+        let Some(parent) = path.frames.last().cloned() else {
+            return unsupported("a call outside a call");
+        };
+        let frame_bytes = i64::from(self.image.interface.callables[position].frame_bytes);
+        let count = signed(layouts.iter().map(Layout::width).sum())?;
+        let width = signed(result.width())?;
+        let (Word::Const(given), Word::Const(capacity)) = (path.get(11), path.get(13)) else {
+            return unsupported("the size of a call table is not constant");
+        };
+        if *given != count.unsigned_abs() || *capacity != width.unsigned_abs() {
+            return trap("a call table has another size");
+        }
+        let Word::Address(Space::Stack, top) = *path.get(31) else {
+            return unsupported("the stack pointer is not a stack address");
+        };
+        if top != parent.base {
+            return trap("the stack pointer is not at the frame boundary");
+        }
+        let Word::Address(result_space, result_start) = *path.get(12) else {
+            return unsupported("a result table is not an address");
+        };
+        let results = Table {
+            space: result_space,
+            start: result_start,
+            words: width,
+        };
+        let arguments = match (count, path.get(10)) {
+            (0, Word::Const(0)) => None,
+            (0, Word::Address(..)) => return trap("an empty argument table has an address"),
+            (_, Word::Address(space, start)) => Some(Table {
+                space: *space,
+                start: *start,
+                words: count,
+            }),
+            _ => return unsupported("an argument table is not an address"),
+        };
+        let inside = |table: &Table| {
+            table.space == Space::Stack
+                && table.start % WORD == 0
+                && table.start >= parent.base
+                && table.start + table.words * WORD <= parent.top
+        };
+        if !inside(&results)
+            || arguments.is_some_and(|table| !inside(&table) || table.overlaps(&results))
+        {
+            return trap("a call table is not inside the calling frame");
+        }
+        let mut words = Vec::new();
+        if let Some(table) = arguments {
+            for index in 0..table.words {
+                match parent.words.get(&(table.start + index * WORD)) {
+                    Some(word) => words.push(word.clone()),
+                    None => return trap("an argument word is not initialized"),
+                }
+            }
+        }
+        // The machine checks the type of every argument word.
+        let mut words = words.into_iter();
+        for layout in &layouts {
+            self.decode(path, layout, &mut words)?;
+        }
+        path.frames.push(Frame {
+            callable: position,
+            top,
+            base: top - frame_bytes,
+            words: BTreeMap::new(),
+            arguments,
+            results,
+            written: BTreeMap::new(),
+            return_to: Some(path.at + 1),
+        });
+        path.set(1, Word::Return(Some(path.at + 1)));
+        Ok(())
+    }
+
+    /// Leave the active call.
+    fn leave(&mut self, path: &mut Path) -> Stepped<Flow> {
+        let Some(frame) = path.frames.last().cloned() else {
+            return unsupported("a return outside a call");
+        };
+        match path.get(1) {
+            Word::Return(target) if *target == frame.return_to => {}
+            Word::Return(_) => return trap("a return to another address"),
+            _ => return unsupported("the return address is not known"),
+        }
+        let (_, result) = self.callable(frame.callable)?;
+        let Word::Const(count) = *path.get(11) else {
+            return unsupported("the result count is not constant");
+        };
+        if count != frame.results.words.unsigned_abs() {
+            return trap("the result table has another size");
+        }
+        match *path.get(10) {
+            Word::Address(space, start) if space == frame.results.space => {
+                if start != frame.results.start {
+                    return trap("the result table has moved");
+                }
+            }
+            _ => return unsupported("the result table is not known"),
+        }
+        match *path.get(31) {
+            Word::Address(Space::Stack, top) if top == frame.top => {}
+            Word::Address(Space::Stack, _) => return trap("the stack pointer is not restored"),
+            _ => return unsupported("the stack pointer is not known"),
+        }
+        let mut words = Vec::new();
+        for index in 0..frame.results.words {
+            match frame.written.get(&index) {
+                Some(word) => words.push(word.clone()),
+                None => return trap("a result word is not written"),
+            }
+        }
+        let value = self.decode(path, &result, &mut words.clone().into_iter())?;
+        path.frames.pop();
+        match path.frames.last_mut() {
+            None => Ok(Flow::End(Box::new(End::Return {
+                state: Box::new(path.state.clone()),
+                present: path.present.clone(),
+                value,
+            }))),
+            Some(parent) => {
+                for (index, word) in words.into_iter().enumerate() {
+                    let offset = frame.results.start + signed(index)? * WORD;
+                    parent.words.insert(offset, word);
+                }
+                match frame.return_to {
+                    Some(target) => Ok(Flow::Jump(target)),
+                    None => unsupported("a nested call has no return address"),
+                }
+            }
+        }
+    }
+
+    // ----- instructions -------------------------------------------------------------------------
+
+    fn step(&mut self, path: &mut Path, op: Op) -> Stepped<Flow> {
+        match op {
+            Op::Register(op) => {
+                self.register(path, op)?;
+                Ok(Flow::Next)
+            }
+            Op::Immediate { op, rd, rs1, imm } => {
+                self.immediate(path, op, rd, rs1, imm)?;
+                Ok(Flow::Next)
+            }
+            Op::Load { rd, base, offset } => {
+                let Word::Address(space, start) = *path.get(base) else {
+                    return not_an_address(path.get(base));
+                };
+                let word = self.load(path, space, start + offset)?;
+                path.set(rd, word);
+                Ok(Flow::Next)
+            }
+            Op::Store {
+                value,
+                base,
+                offset,
+            } => {
+                let Word::Address(space, start) = *path.get(base) else {
+                    return not_an_address(path.get(base));
+                };
+                let word = path.get(value).clone();
+                self.store(path, space, start + offset, word)?;
+                Ok(Flow::Next)
+            }
+            Op::LiteralPointer { rd, index } => match self.image.literals.get(index) {
+                Some(super::image::Literal::Pointer { kind, payload }) => {
+                    let handle = Handle::Literal {
+                        kind: *kind,
+                        payload: payload.clone(),
+                    };
+                    path.set(rd, Word::handle(handle));
+                    Ok(Flow::Next)
+                }
+                _ => trap("a literal index is invalid"),
+            },
+            Op::LiteralWord { rd, index } => match self.image.literals.get(index) {
+                Some(super::image::Literal::Word(word)) => {
+                    path.set(rd, Word::Const(*word));
+                    Ok(Flow::Next)
+                }
+                _ => trap("a literal index is invalid"),
+            },
+            Op::Branch {
+                op,
+                lhs,
+                rhs,
+                target,
+            } => {
+                let (a, b) = (path.get(lhs).clone(), path.get(rhs).clone());
+                let condition = match op {
+                    control::BEQ | control::BNE => self.same(&a, &b)?,
+                    control::BLT | control::BGE => self.below(&a, &b, true)?,
+                    control::BLTU | control::BGEU => self.below(&a, &b, false)?,
+                    _ => return unsupported("an unknown branch"),
+                };
+                let holds = self.decide(path, condition)?;
+                let taken = match op {
+                    control::BEQ | control::BLT | control::BLTU => holds,
+                    _ => !holds,
+                };
+                if taken {
+                    self.jump(target)
+                } else {
+                    Ok(Flow::Next)
+                }
+            }
+            Op::Jump { link, target } => {
+                match link {
+                    0 => {}
+                    1 => match target {
+                        Some(target) => self.call(path, target)?,
+                        None => return trap("a call leaves the instruction stream"),
+                    },
+                    _ => return trap("a call links through another register"),
+                }
+                self.jump(target)
+            }
+            Op::JumpRegister { link, base, offset } => {
+                if (link, base, offset) == (0, 1, 0) {
+                    self.leave(path)
+                } else {
+                    trap("an indirect jump that is not a return")
+                }
+            }
+            Op::Syscall(number) => match self.syscall(path, number)? {
+                None => Ok(Flow::Next),
+                Some(end) => Ok(Flow::End(Box::new(end))),
+            },
+            Op::Halt => trap("execution reaches a halt instruction"),
+            Op::Other { word } => unsupported(format!("instruction word {word:#010x}")),
+        }
+    }
+
+    fn jump(&self, target: Option<usize>) -> Stepped<Flow> {
+        match target {
+            Some(target) if target < self.image.code.len() => Ok(Flow::Jump(target)),
+            _ => trap("a jump leaves the instruction stream"),
+        }
+    }
+
+    fn register(&mut self, path: &mut Path, op: Rrr) -> Stepped<()> {
+        use arithmetic as a;
+        let Rrr { op, rd, rs1, rs2 } = op;
+        let (x, y) = (path.get(rs1).clone(), path.get(rs2).clone());
+        let word = match op {
+            a::SEQ | a::SNE => {
+                let same = self.same(&x, &y)?;
+                let formula = if op == a::SEQ {
+                    same
+                } else {
+                    self.machine.arena.not(same)
+                };
+                self.truth(formula)
+            }
+            a::SLT | a::SLTU => {
+                let below = self.below(&x, &y, op == a::SLT)?;
+                self.truth(below)
+            }
+            a::CMOV => {
+                let zero = self.same(&y, &Word::Const(0))?;
+                if self.decide(path, zero)? {
+                    return Ok(());
+                }
+                x
+            }
+            a::AND | a::OR | a::XOR if !matches!((&x, &y), (Word::Const(_), Word::Const(_))) => {
+                self.logic(op, &x, &y)?
+            }
+            a::ADD => self.add(&x, &y)?,
+            _ => match (&x, &y) {
+                (Word::Const(x), Word::Const(y)) => Word::Const(compute(op, *x, *y)?),
+                _ => return unsupported("arithmetic on a word that is not constant"),
+            },
+        };
+        path.set(rd, word);
+        Ok(())
+    }
+
+    fn immediate(
+        &mut self,
+        path: &mut Path,
+        op: u8,
+        rd: usize,
+        rs1: usize,
+        imm: i64,
+    ) -> Stepped<()> {
+        use arithmetic as a;
+        let x = path.get(rs1).clone();
+        let imm = Word::Const(imm.cast_unsigned());
+        let word = match op {
+            a::ADDI => self.add(&x, &imm)?,
+            a::ANDI | a::ORI | a::XORI => {
+                let op = match op {
+                    a::ANDI => a::AND,
+                    a::ORI => a::OR,
+                    _ => a::XOR,
+                };
+                match (&x, &imm) {
+                    (Word::Const(x), Word::Const(y)) => Word::Const(compute(op, *x, *y)?),
+                    _ => self.logic(op, &x, &imm)?,
+                }
+            }
+            a::CMOVI => {
+                let zero = self.same(&x, &Word::Const(0))?;
+                if self.decide(path, zero)? {
+                    return Ok(());
+                }
+                imm
+            }
+            _ => return unsupported("an immediate operation"),
+        };
+        path.set(rd, word);
+        Ok(())
+    }
+
+    /// Wrapping addition.
+    fn add(&self, x: &Word, y: &Word) -> Stepped<Word> {
+        Ok(match (x, y) {
+            (Word::Const(x), Word::Const(y)) => Word::Const(x.wrapping_add(*y)),
+            (word, Word::Const(0)) | (Word::Const(0), word) => word.clone(),
+            (Word::Address(space, start), Word::Const(offset))
+            | (Word::Const(offset), Word::Address(space, start)) => {
+                match start.checked_add(offset.cast_signed()) {
+                    Some(offset) => Word::Address(*space, offset),
+                    None => return unsupported("an address overflows"),
+                }
+            }
+            _ => return unsupported("addition of words that are not constant"),
+        })
+    }
+
+    /// Bitwise operations on truth values.
+    fn logic(&mut self, op: u8, x: &Word, y: &Word) -> Stepped<Word> {
+        use arithmetic as a;
+        let bit = |word: &Word| match word {
+            Word::Const(0) => Some(false),
+            Word::Const(1) => Some(true),
+            _ => None,
+        };
+        let formula = match (x, y) {
+            (Word::Bool(x), Word::Bool(y)) => match op {
+                a::AND => self.machine.arena.and(vec![*x, *y]),
+                a::OR => self.machine.arena.or(vec![*x, *y]),
+                _ => {
+                    let same = self.machine.arena.iff(*x, *y);
+                    self.machine.arena.not(same)
+                }
+            },
+            (Word::Bool(x), constant) | (constant, Word::Bool(x)) => {
+                let Some(bit) = bit(constant) else {
+                    return unsupported("a bitwise operation on a truth value");
+                };
+                match (op, bit) {
+                    (a::AND, true) | (a::OR | a::XOR, false) => *x,
+                    (a::AND, false) => self.machine.arena.falsity(),
+                    (a::OR, true) => self.machine.arena.truth(),
+                    _ => self.machine.arena.not(*x),
+                }
+            }
+            _ => return unsupported("a bitwise operation on a word that is not constant"),
+        };
+        Ok(self.truth(formula))
+    }
+}
+
+/// A load or store through something that is not a heap or stack address.
+fn not_an_address<T>(word: &Word) -> Stepped<T> {
+    match word {
+        Word::Const(_) => unsupported("a constant is used as an address"),
+        Word::Handle(_) => unsupported("the bytes of a typed envelope are accessed"),
+        _ => unsupported("a word that is not an address is dereferenced"),
+    }
+}
+
+/// A word that holds an unsigned number.
+pub(super) fn number_word(value: &Poly) -> Word {
+    match value
+        .as_constant()
+        .filter(|value| value.is_integer())
+        .and_then(|value| u64::try_from(value.numer()).ok())
+    {
+        Some(constant) => Word::Const(constant),
+        None => Word::Number(value.clone()),
+    }
+}
+
+/// Whether an address belongs to a call table or stack frame of the activation.
+fn reserved(frame: &Frame, space: Space, offset: i64) -> bool {
+    (space == Space::Stack && (frame.base..frame.top).contains(&offset))
+        || frame
+            .arguments
+            .is_some_and(|table| table.index(space, offset).is_some())
+        || frame.results.index(space, offset).is_some()
+}
+
+/// Concrete semantics of the register operations.
+fn compute(op: u8, x: u64, y: u64) -> Stepped<u64> {
+    use arithmetic as a;
+    let (sx, sy) = (x.cast_signed(), y.cast_signed());
+    let shift = u32::try_from(y & 0x3f).unwrap_or(0);
+    let wide = |value: i128| u64::try_from(value & i128::from(u64::MAX)).unwrap_or(0);
+    Ok(match op {
+        a::ADD => x.wrapping_add(y),
+        a::SUB => x.wrapping_sub(y),
+        a::AND => x & y,
+        a::OR => x | y,
+        a::XOR => x ^ y,
+        a::SLL => x << shift,
+        a::SRL => x >> shift,
+        a::SRA => (sx >> shift).cast_unsigned(),
+        a::NOT => !x,
+        a::NEG => x.wrapping_neg(),
+        a::MUL => x.wrapping_mul(y),
+        a::MULH => wide((i128::from(sx) * i128::from(sy)) >> 64),
+        a::MULHU => u64::try_from((u128::from(x) * u128::from(y)) >> 64).unwrap_or(0),
+        a::DIV => match sx.checked_div(sy) {
+            Some(value) => value.cast_unsigned(),
+            None => return trap("division of register words"),
+        },
+        a::REM => match sx.checked_rem(sy) {
+            Some(value) => value.cast_unsigned(),
+            None => return trap("remainder of register words"),
+        },
+        a::DIVU => match x.checked_div(y) {
+            Some(value) => value,
+            None => return trap("division of register words"),
+        },
+        a::REMU => match x.checked_rem(y) {
+            Some(value) => value,
+            None => return trap("remainder of register words"),
+        },
+        a::MIN => sx.min(sy).cast_unsigned(),
+        a::MAX => sx.max(sy).cast_unsigned(),
+        _ => return unsupported(format!("register operation {op:#04x}")),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_operations_follow_the_machine() {
+        let value = |op, x: u64, y: u64| match compute(op, x, y) {
+            Ok(value) => Some(value),
+            Err(Stop::Trap(_)) => None,
+            Err(_) => panic!("modelled"),
+        };
+        use arithmetic as a;
+        assert_eq!(value(a::ADD, u64::MAX, 2), Some(1));
+        assert_eq!(value(a::SUB, 0, 1), Some(u64::MAX));
+        assert_eq!(value(a::SLL, 1, 65), Some(2));
+        assert_eq!(value(a::SRA, u64::MAX, 5), Some(u64::MAX));
+        assert_eq!(value(a::MULHU, u64::MAX, u64::MAX), Some(u64::MAX - 1));
+        assert_eq!(value(a::MULH, u64::MAX, u64::MAX), Some(0));
+        assert_eq!(value(a::MULH, 1 << 63, 2), Some(u64::MAX));
+        assert_eq!(
+            value(a::DIV, 7_u64.wrapping_neg(), 2),
+            Some(3_u64.wrapping_neg())
+        );
+        assert_eq!(value(a::DIV, 1, 0), None);
+        assert_eq!(value(a::DIV, 1 << 63, u64::MAX), None);
+        assert_eq!(value(a::MIN, u64::MAX, 1), Some(u64::MAX));
+    }
+
+    #[test]
+    fn numbers_stay_constants_when_they_are() {
+        assert_eq!(number_word(&Poly::int(3)), Word::Const(3));
+        assert!(matches!(number_word(&Poly::int(-1)), Word::Number(_)));
+    }
+}

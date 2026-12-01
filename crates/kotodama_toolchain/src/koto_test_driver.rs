@@ -1750,6 +1750,12 @@ fn validate_standalone_test_items(test_path: &Path, program: &Program) -> Result
                     test_path.display()
                 ));
             }
+            Item::Invariant(_) => {
+                return Err(format!(
+                    "{} may not declare invariants; they belong to the seiyaku under test",
+                    test_path.display()
+                ));
+            }
             Item::Struct(_) | Item::Enum(_) | Item::Const(_) => {}
         }
     }

@@ -1,0 +1,87 @@
+seiyaku SakuraAuction {
+    permission Seller;
+    error enum AuctionError { Closed = 1, TooLow = 2, Leading = 3, Empty = 4 }
+
+    state AccountId seller;
+    state AccountId vault;
+    state AssetDefinitionId currency;
+    state StateMap<AccountId, quantity> escrowed;
+    state quantity highest;
+    state AccountId leader;
+    state bool closed;
+
+    invariant covered(sum(escrowed) >= highest);
+    invariant leading(implies(highest > 0, escrowed.get(leader).unwrap_or(0) == highest));
+
+    hajimari(AccountId owner, AccountId custody, AssetDefinitionId asset) {
+        seller = owner;
+        leader = owner;
+        vault = custody;
+        currency = asset;
+        highest = 0;
+        closed = false;
+    }
+
+    kotoage fn bid(quantity amount) authorize(anyone)
+        requires(!closed, AuctionError::Closed)
+        requires(amount > highest, AuctionError::TooLow)
+        ensures(highest == amount)
+        ensures(leader == context::authority())
+        ensures(sum(escrowed) == old(sum(escrowed)) + amount)
+    {
+        let bidder = context::authority();
+        ledger::asset::transfer(source: bidder, destination: vault, asset_definition: currency, amount: amount);
+        escrowed[bidder] = amount;
+        highest = amount;
+        leader = bidder;
+    }
+
+    kotoage fn refund() authorize(anyone)
+        requires(context::authority() != leader, AuctionError::Leading)
+        requires(escrowed.get(context::authority()).unwrap_or(0) > 0, AuctionError::Empty)
+        ensures(escrowed.get(context::authority()).unwrap_or(0) == 0)
+        ensures(highest == old(highest))
+    {
+        let bidder = context::authority();
+        let owed = escrowed.get(bidder).unwrap_or(0);
+        escrowed[bidder] = 0;
+        ledger::asset::transfer(source: vault, destination: bidder, asset_definition: currency, amount: owed);
+    }
+
+    kotoage fn close() authorize(Seller)
+        requires(!closed, AuctionError::Closed)
+        requires(highest > 0, AuctionError::Empty)
+        ensures(closed)
+        ensures(ledger::asset::balance(account: seller, asset_definition: currency) ==
+            old(ledger::asset::balance(account: seller, asset_definition: currency)) + old(highest))
+    {
+        closed = true;
+        escrowed[leader] = 0;
+        ledger::asset::transfer(source: vault, destination: seller, asset_definition: currency, amount: highest);
+        highest = 0;
+    }
+
+    #[verified]
+    kotoage fn extend(int blocks) authorize(Seller) -> int
+        requires(blocks > 0 && blocks < 1000, AuctionError::TooLow)
+        ensures(result > blocks)
+    {
+        return blocks * 2;
+    }
+
+    view fn weight(int size, int days) authorize(anyone) -> int
+        ensures(implies(size > 0 && days > 0, result >= size))
+    {
+        return size * days * days;
+    }
+
+    view fn countdown() authorize(anyone) -> int
+        ensures(result >= 0)
+    {
+        var ticks = 0;
+        for second in range(86400) {
+            ticks += second;
+        }
+        ticks
+    }
+}

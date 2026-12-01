@@ -50,7 +50,7 @@ EXECUTION_JOB_GROUPS = {
     "execution-model": {"iroha_data_model", "iroha_data_model_derive",
                         "iroha_executor_data_model", "iroha_executor_data_model_derive"},
     "execution-vm": {"ivm", "ivm_abi", "ivm_artifact_admission", "kotodama_lang",
-                     "kotodama_surface", "kotodama_toolchain"},
+                     "kotodama_surface", "kotodama_toolchain", "kotodama_verify"},
     "execution-kagemusha": {"iroha_kagemusha_proof"},
 }
 

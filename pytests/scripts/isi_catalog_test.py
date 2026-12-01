@@ -1,0 +1,125 @@
+"""Tests of the Lean instruction catalog checker."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location(
+    "isi_catalog", ROOT / "scripts" / "formal" / "isi_catalog.py"
+)
+assert SPEC is not None and SPEC.loader is not None
+isi_catalog = importlib.util.module_from_spec(SPEC)
+sys.modules["isi_catalog"] = isi_catalog
+SPEC.loader.exec_module(isi_catalog)
+
+
+def entry(wire: str, variant: str = "", kinds=("characterization", "effects", "authority", "witness"), axioms=()):
+    """Build one catalog entry."""
+    return {
+        "wire": wire,
+        "variant": variant,
+        "model": "M.exec",
+        "module": "Iroha.Isi.Family.File",
+        "rust": ["path::item"],
+        "facts": [
+            {"kind": kind, "theorem": f"M.{kind}", "statement": "s", "axioms": list(axioms)}
+            for kind in kinds
+        ],
+    }
+
+
+def test_the_registry_is_read_without_its_test_entries():
+    wires = isi_catalog.registered_wire_ids()
+    assert "iroha.transfer" in wires
+    assert not any(wire.startswith("test.") for wire in wires)
+
+
+def test_boxed_variants_come_from_the_declarations():
+    variants = isi_catalog.boxed_variants()
+    assert variants["iroha.mint"] == ["Asset", "TriggerRepetitions"]
+    assert "ClaimFee" in variants["iroha.kagemusha.wallet.ledger.v1"]
+    assert set(variants) == {*isi_catalog.BOXES, *isi_catalog.OPERATIONS}
+    assert all(variants.values())
+
+
+def test_enum_variants_ignore_fields_attributes_and_comments():
+    body = """
+    /// First, { not a variant }.
+    #[codec(index = 1)] A { x: Vec<(u8, B)>, y: C },
+    #[cfg_attr(feature = "f", doc = "D, E")]
+    F(G, H),
+    J = 3,
+}
+enum Other { K }
+"""
+    assert isi_catalog.enum_variants(body) == ["A", "F", "J"]
+
+
+def test_complete_coverage_has_no_problem():
+    entries = [entry("a"), entry("b", "X"), entry("b", "Y")]
+    assert isi_catalog.coverage_problems(entries, {"a": "A", "b": "B"}, {"b": ["X", "Y"]}) == []
+
+
+def test_a_refused_instruction_needs_no_authority_or_witness():
+    entries = [entry("a", kinds=("refusal", "effects"))]
+    assert isi_catalog.coverage_problems(entries, {"a": "A"}, {}) == []
+
+
+def test_missing_wrong_and_incomplete_entries_are_reported():
+    entries = [
+        entry("a", kinds=("characterization",)),
+        entry("ghost"),
+        entry("b", "X"),
+        entry("c", kinds=("effects", "authority")),
+        entry("d", kinds=("characterization", "effects")),
+        entry("e", axioms=("sorryAx",)),
+    ]
+    registered = {name: name for name in "abcdef"}
+    text = "\n".join(isi_catalog.coverage_problems(entries, registered, {"b": ["X", "Y"]}))
+    assert "a: no effect class" in text
+    assert "ghost: not a registered instruction" in text
+    assert "b/Y: variant is not in the catalog" in text
+    assert "c: no characterization or refusal" in text
+    assert "d: no authority theorem" in text
+    assert "d: no success witness" in text
+    assert "e: M.characterization uses sorryAx" in text
+    assert "f: not in the catalog" in text
+
+
+def test_comments_do_not_hide_or_fake_forbidden_words():
+    text = isi_catalog.strip_comments("/- sorry /- nested sorry -/ -/ theorem a := by\n  sorry -- sorry\n")
+    assert len(isi_catalog.FORBIDDEN.findall(text)) == 1
+    assert text.count("\n") == 2
+
+
+def test_rust_items_end_at_their_closing_brace(tmp_path, monkeypatch):
+    source = "fn other() {}\nimpl Execute for Log {\n    fn execute() { \"}\" }\n}\nfn after() {}\n"
+    (tmp_path / "file.rs").write_text(source, encoding="utf-8")
+    monkeypatch.setattr(isi_catalog, "ROOT", tmp_path)
+    path, line, text = isi_catalog.rust_item("file.rs::impl Execute for Log")
+    assert (path, line) == ("file.rs", 2)
+    assert text.startswith("impl Execute for Log") and text.rstrip().endswith("}")
+    assert "after" not in text
+
+
+def test_layout_does_not_change_a_digest():
+    assert isi_catalog.digest("fn a() {\n    b();\n}") == isi_catalog.digest("fn a() { b(); }")
+    assert isi_catalog.digest("fn a() { b(); }") != isi_catalog.digest("fn a() { c(); }")
+
+
+def test_test_items_are_not_production_writes():
+    source = "#[cfg(test)]\nmod tests {\n    fn f(w: W) { w.assets.insert(1, 2); }\n}\nfn g(w: W) { w.assets.remove(1); }\n"
+    text = isi_catalog.cut_tests(source)
+    assert len(isi_catalog.WRITE_PATTERNS["balance"].findall(text)) == 1
+
+
+def test_the_report_counts_theorems_and_groups_families():
+    report = isi_catalog.build_report([entry("a"), entry("b", "X")], {"a": "A", "b": "B", "c": "C"})
+    assert report["schema"] == "iroha.proof_report.v1"
+    assert report["subject"]["covered"] == 2
+    assert report["totals"]["proved"] == 8
+    assert [unit["name"] for unit in report["units"]] == ["a", "b/X"]
+    assert all(unit["kind"] == "Family" for unit in report["units"])

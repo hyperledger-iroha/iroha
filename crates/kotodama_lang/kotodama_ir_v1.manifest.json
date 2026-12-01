@@ -305,6 +305,7 @@
     "\"internal error: List.take result lost List type\"",
     "\"internal error: List.try_push receiver lost List type\"",
     "\"internal error: List.try_set receiver lost List type\"",
+    "\"internal error: a specification expression reached code generation\"",
     "\"internal error: aggregate equality expected Option or Result\"",
     "\"internal error: aggregate parameter `{}` ABI word count mismatch\"",
     "\"internal error: bounded iteration requires a List\"",
@@ -1949,7 +1950,7 @@
   "map_fallback_routes": [],
   "take2_routing_sha256": "b1650954f4a7561a74585cf95f8896cbf504b7a828e957ddb4caaf2cc2d06c11",
   "source": {
-    "bytes": 427171,
-    "sha256": "e52507fde689db774bebae25aa6b75516d4bd0ef21467adfc20e961d93ea4800"
+    "bytes": 428012,
+    "sha256": "d0f5aefb5f3387c1a004e1a1e6855a58cf0bdd3811efbd627d27be0b11d7b696"
   }
 }

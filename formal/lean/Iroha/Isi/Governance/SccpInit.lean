@@ -1,0 +1,192 @@
+import Iroha.Isi.Governance.SccpVoidCatalog
+
+/-! `InitializeSccpV1` and `ProveSccpForgedMintV1`. -/
+
+namespace Iroha.Isi.Governance.Sccp
+variable {P : Type}
+
+/-- Genesis facts next to the route state. Policy validation, the epoch bound and the genesis
+generation preparation are checks of other families' committed parameters. -/
+structure GState (P : Type) where
+  base : State P
+  genesis : Bool
+  /-- `sumeragi_npos_parameters().max_validators()`. -/
+  maxValidators : Option Nat
+  paramsOk : Params → Bool
+  epochOk : Bool
+  generationOk : Params → Bool
+  resetNonce : Option Nat
+  generation : Option Params
+
+namespace Initialize
+
+/-- `networks` with their derived escrow accounts (`SCCP_ROUTE_NETWORKS_V1`). -/
+def checks (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) (w : World (GState P)) : List (Bool × Err) :=
+  let s := w.fam
+  [(s.genesis, .policy), (s.base.params.isNone, .alreadyExists), (s.maxValidators.isSome, .notFound),
+   (s.maxValidators.all (fun m => decide (4 ≤ m ∧ m ≤ 31)), .policy), (s.paramsOk p, .policy),
+   (nonce != 0, .malformed), (s.epochOk, .policy), (s.generationOk p, .policy),
+   (nets.all (fun n => (s.base.routes.get n.1).isNone && !w.ledger.account n.2), .alreadyExists),
+   (decide ((nets.map (·.1)).Nodup ∧ (nets.map (·.2)).Nodup), .malformed)]
+
+def routes (nets : List (Nat × AccountId)) (t : Table Nat Route) : Table Nat Route :=
+  nets.foldl (fun t n => t.set n.1 ⟨n.2, 0, []⟩) t
+
+def after (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) (s : GState P) : GState P :=
+  { s with base := { s.base with params := some p, routes := routes nets s.base.routes }
+           resetNonce := some nonce, generation := some p }
+
+def createAll : List AccountId → Prog (GState P) Unit
+  | [] => pure ()
+  | a :: as => do
+    ledger (.account a true)
+    createAll as
+
+def exec (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) : Prog (GState P) Unit := do
+  let w ← view
+  checkAll (checks nets p nonce w)
+  createAll (nets.map (·.2))
+  modifyFam (after nets p nonce)
+
+theorem createAll_ok (as : List AccountId) (w w' : World (GState P)) (u : Unit) :
+    (createAll as).run w = .ok (u, w') ↔ w' = { w with ledger := withAccounts w.ledger as } := by
+  induction as generalizing w with
+  | nil => cases u; simp only [createAll, pure_ok_iff, true_and, withAccounts]
+  | cons a as ih =>
+    simp only [createAll, bind_ok_iff, ledger_ok_iff, LedgerEvent.apply, Except.ok.injEq,
+      exists_eq_left', withAccounts]
+    constructor
+    · rintro ⟨_, m, rfl, h⟩; exact (ih _).1 h
+    · intro h; exact ⟨(), _, rfl, (ih _).2 h⟩
+
+theorem createAll_within (as : List AccountId) :
+    (createAll as : Prog (GState P) Unit).Within { fam := true, registers := true } := by
+  induction as with
+  | nil => exact Prog.Within.pure _
+  | cons a as ih => exact Prog.Within.bind (Prog.Within.ledger _ rfl) (fun _ => ih)
+
+theorem ok_iff (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) (w w' : World (GState P)) :
+    (exec nets p nonce).run w = .ok ((), w') ↔ (∀ g ∈ checks nets p nonce w, g.1 = true) ∧
+      w' = ⟨withAccounts w.ledger (nets.map (·.2)), w.authz, after nets p nonce w.fam⟩ := by
+  unfold exec
+  simp only [bind_ok_iff, view_ok_iff, checkAll_ok, createAll_ok, modifyFam_ok_iff]
+  constructor
+  · rintro ⟨_, _, ⟨rfl, rfl⟩, _, _, ⟨hc, rfl⟩, _, _, rfl, rfl⟩; exact ⟨hc, rfl⟩
+  · rintro ⟨hc, rfl⟩; exact ⟨_, _, ⟨rfl, rfl⟩, (), _, ⟨hc, rfl⟩, (), _, rfl, rfl⟩
+
+theorem within (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) :
+    (exec nets p nonce : Prog (GState P) Unit).Within { fam := true, registers := true } := by
+  unfold exec; effects [checkAll_within, createAll_within]
+
+/-- The signed genesis block is the only authority, and SCCP is initialized once. -/
+theorem genesis_once {nets p nonce} {w w' : World (GState P)} (h : (exec nets p nonce).run w = .ok ((), w')) :
+    w.fam.genesis = true ∧ w.fam.base.params = none ∧ w'.fam.base.params = some p ∧
+      ∀ nets' p' nonce' v, (exec nets' p' nonce').run w' ≠ .ok ((), v) := by
+  obtain ⟨hc, rfl⟩ := (ok_iff ..).1 h
+  have h₁ := hc (w.fam.genesis, .policy) (by simp [checks])
+  have h₂ := hc (w.fam.base.params.isNone, .alreadyExists) (by simp [checks])
+  refine ⟨h₁, by simpa using h₂, rfl, fun nets' p' nonce' v hv => ?_⟩
+  have := ((ok_iff ..).1 hv).1 ((after nets p nonce w.fam).base.params.isNone, .alreadyExists) (by simp [checks])
+  simp [after] at this
+
+/-- No value moves: balances and totals are untouched. -/
+theorem no_value {nets p nonce} {w w' : World (GState P)} (h : (exec nets p nonce).run w = .ok ((), w')) :
+    w'.ledger.bal = w.ledger.bal ∧ w'.ledger.supply = w.ledger.supply :=
+  (within nets p nonce).ledger_eq rfl rfl rfl rfl h
+
+isi "iroha.instruction.v1::sccp::InitializeSccpV1" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    InitializeSccpV1 => init::execute_initialize,", "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn execute_initialize(", "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn check_parameters(", "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn create_route_escrows("]
+  model := exec
+  characterization := [ok_iff]
+  effects := [within]
+  authority := [genesis_once]
+  conservation := [no_value]
+  invariant := [genesis_once]
+
+end Initialize
+
+namespace ProveForgedMint
+
+/-- A decoded outbound payload of this lane. -/
+structure Mint where
+  id : Nat
+  nonce : Nat
+  amount : Nat
+  /-- `is_outbound`, target and revision match. -/
+  bound : Bool
+
+def finalizes (deployment : Nat) (m : Mint) : Option Event → Bool
+  | some (.finalized d i k q) => d == deployment && i == m.id && k == m.nonce && q.all (· == m.amount)
+  | _ => false
+
+def checks (m : Option Mint) (n r proof : Nat) (w : World (State P)) : List (Bool × Err) :=
+  let s := w.fam
+  let c := s.recon (n, r)
+  let x := rev s n r
+  let d := m.getD ⟨0, 0, 0, false⟩
+  [(c.isSome, .notFound), (c.all (fun c => c.rate.isNone && decide (s.now < c.closesAt)), .policy),
+   (x.any Rev.quarantine, .policy), (m.isSome, .malformed), (d.bound, .malformed),
+   ((s.outbound d.id).all (fun o => !(o.network == n && o.revision == r)), .policy),
+   (!s.forgedMints (n, r, d.id), .alreadyExists),
+   (c.all (fun c => decide (c.forged + d.amount ≤ u128Max ∧
+      ((x.map Rev.liability).getD 0) + (c.forged + d.amount) ≤ u128Max)), .arithmetic),
+   (finalizes ((x.map Rev.deployment).getD 0) d (s.event n proof), .verification)]
+
+def after (m : Option Mint) (n r proof : Nat) (s : State P) : State P :=
+  let d := m.getD ⟨0, 0, 0, false⟩
+  { learn n proof s with
+    forgedMints := put s.forgedMints (n, r, d.id) true
+    recon := put s.recon (n, r) ((s.recon (n, r)).map (fun c => { c with forged := c.forged + d.amount })) }
+
+def exec (m : Option Mint) (n r proof : Nat) : Prog (State P) Unit :=
+  writes (checks m n r proof) (fun w => after m n r proof w.fam)
+
+theorem ok_iff (m : Option Mint) (n r proof : Nat) (w w' : World (State P)) :
+    (exec m n r proof).run w = .ok ((), w') ↔
+      (∀ g ∈ checks m n r proof w, g.1 = true) ∧ w' = { w with fam := after m n r proof w.fam } := writes_ok ..
+
+theorem within (m : Option Mint) (n r proof : Nat) :
+    (exec m n r proof : Prog (State P) Unit).Within Effects.tables := writes_within _ _
+
+/-- A verified finalization of the quarantined deployment, inside the open window, of a message
+Taira never recorded on this revision. -/
+theorem proof_required {m n r proof} {w w' : World (State P)} (h : (exec m n r proof).run w = .ok ((), w')) :
+    ∃ d x c, m = some d ∧ rev w.fam n r = some x ∧ x.quarantine = true ∧ w.fam.recon (n, r) = some c ∧
+      c.rate = none ∧ w.fam.now < c.closesAt ∧ finalizes x.deployment d (w.fam.event n proof) = true ∧
+      ∀ o, w.fam.outbound d.id = some o → ¬ (o.network = n ∧ o.revision = r) := by
+  have hc := ((ok_iff ..).1 h).1
+  have h₁ := hc ((w.fam.recon (n, r)).isSome, .notFound) (by simp [checks])
+  have h₂ := hc ((w.fam.recon (n, r)).all (fun c => c.rate.isNone && decide (w.fam.now < c.closesAt)), .policy)
+    (by simp [checks])
+  have h₃ := hc ((rev w.fam n r).any Rev.quarantine, .policy) (by simp [checks])
+  have h₄ := hc (m.isSome, .malformed) (by simp [checks])
+  obtain ⟨c, hcc⟩ := Option.isSome_iff_exists.1 h₁
+  obtain ⟨x, hx, hq⟩ := (Option.any_eq_true ..).1 h₃
+  obtain ⟨d, rfl⟩ := Option.isSome_iff_exists.1 h₄
+  have h₅ := hc (finalizes (((rev w.fam n r).map Rev.deployment).getD 0) d (w.fam.event n proof), .verification)
+    (by simp [checks])
+  have h₆ := hc ((w.fam.outbound d.id).all (fun o => !(o.network == n && o.revision == r)), .policy)
+    (by simp [checks])
+  simp only [hcc, Option.all_some, Bool.and_eq_true, Option.isNone_iff_eq_none, decide_eq_true_eq] at h₂
+  refine ⟨d, x, c, rfl, hx, hq, hcc, h₂.1, h₂.2, by simpa [hx] using h₅, fun o ho hb => ?_⟩
+  simp [ho, hb.1, hb.2] at h₆
+
+/-- A forged mint counts once. -/
+theorem once {m n r proof} {w w' : World (State P)} (h : (exec m n r proof).run w = .ok ((), w')) :
+    ∀ p v, (exec m n r p).run w' ≠ .ok ((), v) := by
+  intro p v hv
+  obtain ⟨_, rfl⟩ := (ok_iff ..).1 h
+  have := ((ok_iff ..).1 hv).1 (!(after m n r proof w.fam).forgedMints (n, r, (m.getD ⟨0, 0, 0, false⟩).id), .alreadyExists)
+    (by simp [checks])
+  simp [after, learn] at this
+
+isi "iroha.instruction.v1::sccp::ProveSccpForgedMintV1" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    ProveSccpForgedMintV1 => |instruction, authority, state| reconciliation::execute_prove(&instruction, authority, state),", "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub fn execute_prove(", "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::fn bind_finalization("]
+  model := exec
+  characterization := [ok_iff]
+  effects := [within]
+  authority := [proof_required]
+  invariant := [once]
+
+end ProveForgedMint
+end Iroha.Isi.Governance.Sccp

@@ -147,6 +147,7 @@ fn test_function(name: &str, fixture: Option<&str>) -> Item {
             statements: Vec::new(),
             tail: None,
         },
+        spec: kotodama_lang::ast::FunctionSpec::default(),
         modifiers: kotodama_lang::ast::FunctionModifiers {
             is_test: true,
             test_fixture: fixture.map(str::to_string),
@@ -1824,6 +1825,7 @@ fn finalize_suite_rejects_program_without_tests() {
                 statements: Vec::new(),
                 tail: None,
             },
+            spec: kotodama_lang::ast::FunctionSpec::default(),
             modifiers: kotodama_lang::ast::FunctionModifiers::default(),
             location: kotodama_lang::ast::SourceLocation { line: 1, column: 1 },
         })],

@@ -21,6 +21,8 @@ These guidelines apply to the entire repository, which is organised as a Cargo w
 - Check this machine's tools: `make doctor`.
 - Scripts dependencies (Python 3.11+): `python3 -m pip install -r scripts/requirements.txt`.
 - Script tests: `pytest pytests/scripts`.
+- Kotodama proof kernel: `cargo test -p kotodama_verify`; prove a contract with `koto verify <source>` (`specs/kotodama_verification.md`). A specified seiyaku never builds unproved.
+- Lean models of every instruction (`formal/lean`, pinned Lean): `cd formal/lean && lake build`, then `python3 scripts/formal/isi_catalog.py --check`. A changed handler makes its catalog entry stale: re-review the model, then `--refresh`.
 - Sumeragi core and simulator: `cargo test -p iroha_sumeragi --features sim`; mutation gate: `python3 scripts/sumeragi_mutation_gate.py --jobs 4`.
 
 ## Overview

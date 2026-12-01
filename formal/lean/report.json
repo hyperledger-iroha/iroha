@@ -1,0 +1,18 @@
+{
+ "schema": "iroha.proof_report.v1",
+ "subject": {
+  "kind": "isi_catalog",
+  "name": "Iroha Special Instructions",
+  "registered": 0,
+  "covered": 0
+ },
+ "checkers": [],
+ "totals": {
+  "proved": 0,
+  "refuted": 0,
+  "unknown": 0,
+  "unsupported": 0
+ },
+ "units": [],
+ "assumptions": []
+}

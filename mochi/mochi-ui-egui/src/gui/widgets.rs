@@ -18,6 +18,7 @@ pub(crate) mod icon {
     pub(crate) const STATE: &str = "🔍";
     pub(crate) const COMPOSE: &str = "✉";
     pub(crate) const CONTRACTS: &str = "📜";
+    pub(crate) const PROOFS: &str = "🌸";
     pub(crate) const PACKAGES: &str = "📦";
     pub(crate) const ENDPOINTS: &str = "🔌";
     pub(crate) const LOGS: &str = "📄";
@@ -46,9 +47,9 @@ pub(crate) mod icon {
     /// Every glyph, for the bundled-font coverage test.
     #[cfg(test)]
     pub(crate) const ALL: &[&str] = &[
-        HOME, ACCOUNTS, BLOCKS, ACTIVITY, STATE, COMPOSE, CONTRACTS, PACKAGES, ENDPOINTS, LOGS,
-        START, STOP, REFRESH, RESET, NEW, PRIVATE, FOLDER, LIGHT, DARK, QUICKSTART, OK, WARNING,
-        ERROR, INFO, KEY, MINT, SEND, BURN, COINS, DROP, MENU,
+        HOME, ACCOUNTS, BLOCKS, ACTIVITY, STATE, COMPOSE, CONTRACTS, PROOFS, PACKAGES, ENDPOINTS,
+        LOGS, START, STOP, REFRESH, RESET, NEW, PRIVATE, FOLDER, LIGHT, DARK, QUICKSTART, OK,
+        WARNING, ERROR, INFO, KEY, MINT, SEND, BURN, COINS, DROP, MENU,
     ];
 }
 

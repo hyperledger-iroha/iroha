@@ -88,7 +88,11 @@ impl Checker {
                 let origin = format!("return in `{func_name}`");
                 self.visit_expr(expr, &origin);
             }
-            TypedStatement::Return(None) | TypedStatement::Break | TypedStatement::Continue => {}
+            // A specification is not part of the on-chain program.
+            TypedStatement::Return(None)
+            | TypedStatement::Break
+            | TypedStatement::Continue
+            | TypedStatement::Prove(_) => {}
             TypedStatement::If {
                 cond,
                 then_branch,
@@ -124,6 +128,7 @@ impl Checker {
                 init,
                 cond,
                 step,
+                invariants: _,
                 body,
             } => {
                 if let Some(init_stmt) = init.as_deref() {
@@ -202,10 +207,14 @@ impl Checker {
             ExprKind::Call { args, .. }
             | ExprKind::NamedCall { args, .. }
             | ExprKind::Tuple(args)
+            | ExprKind::Spec { args, .. }
             | ExprKind::List(args) => {
                 for arg in args {
                     self.visit_expr(arg, origin);
                 }
+            }
+            ExprKind::Old(value) | ExprKind::Quantified { body: value, .. } => {
+                self.visit_expr(value, origin);
             }
             ExprKind::JsonObject(entries) => {
                 for (_, value) in entries {
@@ -246,6 +255,7 @@ impl Checker {
             | ExprKind::Bool(_)
             | ExprKind::String(_)
             | ExprKind::Bytes(_)
+            | ExprKind::SpecResult
             | ExprKind::Ident(_) => {}
         }
     }

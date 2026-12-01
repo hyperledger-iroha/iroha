@@ -158,7 +158,7 @@
           },
           "patterns": [
             {
-              "match": "\\b(?:fixture|message|test)\\b",
+              "match": "\\b(?:fixture|message|test|verified)\\b",
               "name": "keyword.annotation.kotodama"
             },
             {

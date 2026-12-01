@@ -1,11 +1,13 @@
 //! Unified Kotodama V1 developer command.
 //!
-//! Kotodama compiles to IVM bytecode (`.to`). `koto` checks, builds, tests, formats, documents and
-//! explains Kotodama sources, and serves the language server.
+//! Kotodama compiles to IVM bytecode (`.to`). `koto` checks, proves, builds, tests, formats,
+//! documents and explains Kotodama sources, and serves the language server.
 #[path = "koto/doc_builtins.rs"]
 mod doc_builtins;
 #[path = "koto/explain.rs"]
 mod explain;
+#[path = "koto/verify.rs"]
+mod verify;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use kotodama_lang::{
     compiler::CompilerOptions,
@@ -98,8 +100,8 @@ fn hex_lower(bytes: &[u8]) -> String {
         out
     })
 }
-/// Kotodama V1 toolchain: check, build, test, format, document, and explain seiyaku compiled to
-/// IVM bytecode.
+/// Kotodama V1 toolchain: check, prove, build, test, format, document, and explain seiyaku compiled
+/// to IVM bytecode.
 #[derive(Parser, Debug)]
 #[command(
     name = "koto",
@@ -116,6 +118,8 @@ struct Cli {
 enum KotoCommand {
     /// Type-check sources and report diagnostics without writing artifacts.
     Check(CheckArgs),
+    /// Prove the specification of a seiyaku with the built-in proof kernel.
+    Verify(verify::VerifyArgs),
     /// Compile seiyaku into IVM `.to` artifacts and their interface manifests.
     Build(BuildArgs),
     /// Discover and run `#[test]` functions against the seiyaku under test.
@@ -613,6 +617,7 @@ fn report_clap_error(error: &clap::Error) -> ExitStatus {
 fn run(cli: Cli) -> Result<(), KotoError> {
     match cli.command {
         KotoCommand::Check(args) => check(args),
+        KotoCommand::Verify(args) => verify::run(args),
         KotoCommand::Build(args) => build(args),
         KotoCommand::Test(args) => run_tests(args),
         KotoCommand::Fmt(args) => format_sources(args),

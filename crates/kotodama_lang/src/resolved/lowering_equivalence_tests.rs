@@ -137,6 +137,7 @@ impl<'a> RecursiveLowerer<'a> {
             ResolvedBindingKind::Pattern => Some(BindingFactKind::Pattern),
             ResolvedBindingKind::Iterator => Some(BindingFactKind::Iterator),
             ResolvedBindingKind::Comprehension => Some(BindingFactKind::Comprehension),
+            ResolvedBindingKind::Quantifier => Some(BindingFactKind::Quantifier),
         }
     }
     fn consume_binding_fact(
@@ -190,6 +191,7 @@ impl<'a> RecursiveLowerer<'a> {
                 matches!(node.kind, AstNodeKind::Statement | AstNodeKind::Expression)
             }
             BindingFactKind::Comprehension => node.kind == AstNodeKind::ListComprehension,
+            BindingFactKind::Quantifier => node.kind == AstNodeKind::Expression,
         });
         let valid_name_node = name_node.is_some_and(|node| {
             node.kind == AstNodeKind::Name
@@ -611,7 +613,9 @@ impl<'a> RecursiveLowerer<'a> {
                 let current = std::mem::replace(value, Expr::IntLiteral(BigInt::zero()));
                 *value = self.wrap_expr(current, scope, visible);
             }
-            Statement::Expr(expression) | Statement::Emit(expression) => {
+            Statement::Expr(expression)
+            | Statement::Emit(expression)
+            | Statement::Prove(expression) => {
                 let current = std::mem::replace(expression, Expr::IntLiteral(BigInt::zero()));
                 *expression = self.wrap_expr(current, scope, visible);
             }
@@ -664,6 +668,7 @@ impl<'a> RecursiveLowerer<'a> {
                 init,
                 cond,
                 step,
+                invariants,
                 body,
                 ..
             } => {
@@ -686,11 +691,24 @@ impl<'a> RecursiveLowerer<'a> {
                         &mut loop_visible,
                     )));
                 }
+                for invariant in invariants {
+                    let current = std::mem::replace(invariant, Expr::Bool(false));
+                    *invariant = self.wrap_expr(current, loop_scope, &loop_visible);
+                }
                 self.wrap_block(body, loop_scope, &mut loop_visible);
             }
-            Statement::ForEachMap { pat, map, body } => {
+            Statement::ForEachMap {
+                pat,
+                map,
+                invariants,
+                body,
+            } => {
                 let current = std::mem::replace(map, Expr::Bool(false));
                 *map = self.wrap_expr(current, scope, visible);
+                for invariant in invariants {
+                    let current = std::mem::replace(invariant, Expr::Bool(false));
+                    *invariant = self.wrap_expr(current, scope, visible);
+                }
                 let loop_scope = self.new_scope(scope);
                 let mut loop_visible = visible.clone();
                 let bindings = self.declare_pattern(
@@ -836,9 +854,41 @@ impl<'a> RecursiveLowerer<'a> {
             | Expr::OptionSome(expr)
             | Expr::ResultOk(expr)
             | Expr::ResultErr(expr)
+            | Expr::Old(expr)
             | Expr::Propagate(expr) => {
                 let current = std::mem::replace(&mut **expr, Expr::IntLiteral(BigInt::zero()));
                 **expr = self.wrap_expr(current, scope, visible);
+            }
+            Expr::Quantified { binders, body, .. } => {
+                let child = self.new_scope(scope);
+                let mut child_visible = visible.clone();
+                let mut bindings = Vec::new();
+                for (ordinal, binder) in binders.iter().enumerate() {
+                    let (name_node, name_source) = self.consume_binding_fact(
+                        source_node,
+                        ordinal,
+                        &binder.name,
+                        ResolvedBindingKind::Quantifier,
+                    );
+                    bindings.push(self.declare_binding(
+                        child,
+                        &mut child_visible,
+                        &binder.name,
+                        BindingProperties {
+                            kind: ResolvedBindingKind::Quantifier,
+                            mutable: false,
+                        },
+                        name_node,
+                        name_source.or(source),
+                    ));
+                }
+                self.node_mut(id).bindings = bindings;
+                for binder in binders {
+                    let current = std::mem::replace(&mut binder.ty, TypeExpr::Const(0));
+                    binder.ty = self.wrap_type(current, scope);
+                }
+                let current = std::mem::replace(&mut **body, Expr::Bool(false));
+                **body = self.wrap_expr(current, child, &child_visible);
             }
             Expr::Conditional {
                 cond,
@@ -909,7 +959,10 @@ impl<'a> RecursiveLowerer<'a> {
                 }
                 self.node_mut(id).bindings = bindings;
             }
-            Expr::Tuple(elements) | Expr::List(elements) | Expr::JsonArray(elements) => {
+            Expr::Tuple(elements)
+            | Expr::List(elements)
+            | Expr::JsonArray(elements)
+            | Expr::SpecCall { args: elements, .. } => {
                 for element in elements {
                     let current = std::mem::replace(element, Expr::IntLiteral(BigInt::zero()));
                     *element = self.wrap_expr(current, scope, visible);
@@ -967,6 +1020,7 @@ impl<'a> RecursiveLowerer<'a> {
             | Expr::OptionNone
             | Expr::Bool(_)
             | Expr::String(_)
+            | Expr::SpecResult
             | Expr::Bytes(_) => {}
             Expr::Source { .. } | Expr::Resolved { .. } => {
                 self.diagnostics.push(Diagnostic::error(
@@ -1019,6 +1073,10 @@ impl<'a> RecursiveLowerer<'a> {
                     if let Some(current) = function.ret_ty.take() {
                         function.ret_ty = Some(self.wrap_type(current, scope));
                     }
+                    for expression in function.spec.expressions_mut() {
+                        let current = std::mem::replace(expression, Expr::Bool(false));
+                        *expression = self.wrap_expr(current, scope, &visible);
+                    }
                     self.wrap_block(&mut function.body, scope, &mut visible);
                 }
                 Item::Struct(definition) | Item::Event(definition) => {
@@ -1059,6 +1117,10 @@ impl<'a> RecursiveLowerer<'a> {
                             std::mem::replace(&mut entry.value, Expr::IntLiteral(BigInt::zero()));
                         entry.value = self.wrap_expr(current, root, &root_visible);
                     }
+                }
+                Item::Invariant(declaration) => {
+                    let current = std::mem::replace(&mut declaration.condition, Expr::Bool(false));
+                    declaration.condition = self.wrap_expr(current, root, &root_visible);
                 }
                 Item::Enum(_) => {}
             }

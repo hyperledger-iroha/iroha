@@ -1035,7 +1035,8 @@ fn lint_state_path_stmt(stmt: &Statement, warnings: &mut Vec<LintWarning>) {
         }
         Statement::Expr(expr) | Statement::Emit(expr) => lint_state_path_expr(expr, warnings),
         Statement::Return(Some(expr)) => lint_state_path_expr(expr, warnings),
-        Statement::Return(None) | Statement::Break | Statement::Continue => {}
+        // Specifications perform no access.
+        Statement::Return(None) | Statement::Break | Statement::Continue | Statement::Prove(_) => {}
         Statement::If {
             cond,
             then_branch,
@@ -1196,6 +1197,8 @@ fn lint_state_path_expr(expr: &Expr, warnings: &mut Vec<LintWarning>) {
             lint_state_path_expr(target, warnings);
             lint_state_path_expr(index, warnings);
         }
+        // Specifications are not executed.
+        Expr::Old(_) | Expr::SpecResult | Expr::Quantified { .. } | Expr::SpecCall { .. } => {}
         Expr::IntLiteral(_)
         | Expr::DecimalLiteral(_)
         | Expr::OptionNone
@@ -1233,7 +1236,7 @@ fn lint_opaque_access_stmt(stmt: &Statement, warnings: &mut Vec<LintWarning>) {
         }
         Statement::Expr(expr) | Statement::Emit(expr) => lint_opaque_access_expr(expr, warnings),
         Statement::Return(Some(expr)) => lint_opaque_access_expr(expr, warnings),
-        Statement::Return(None) | Statement::Break | Statement::Continue => {}
+        Statement::Return(None) | Statement::Break | Statement::Continue | Statement::Prove(_) => {}
         Statement::If {
             cond,
             then_branch,
@@ -1404,6 +1407,8 @@ fn lint_opaque_access_expr(expr: &Expr, warnings: &mut Vec<LintWarning>) {
             lint_opaque_access_expr(target, warnings);
             lint_opaque_access_expr(index, warnings);
         }
+        // Specifications are not executed.
+        Expr::Old(_) | Expr::SpecResult | Expr::Quantified { .. } | Expr::SpecCall { .. } => {}
         Expr::IntLiteral(_)
         | Expr::DecimalLiteral(_)
         | Expr::OptionNone
@@ -1516,7 +1521,13 @@ fn lint_unused_state(program: &Program, warnings: &mut Vec<LintWarning>) {
     let mut used: HashSet<String> = HashSet::new();
     let mut stmt_stack: Vec<&Statement> = Vec::new();
     for item in &program.items {
+        if let Item::Invariant(invariant) = item {
+            record_expr_idents(&invariant.condition, &state_lookup, &mut used);
+        }
         if let Item::Function(func) = item {
+            for expression in func.spec.expressions() {
+                record_expr_idents(expression, &state_lookup, &mut used);
+            }
             if let Some(tail) = &func.body.tail {
                 record_expr_idents(tail, &state_lookup, &mut used);
             }
@@ -1543,7 +1554,7 @@ fn lint_unused_state(program: &Program, warnings: &mut Vec<LintWarning>) {
                 record_expr_idents(target, &state_lookup, &mut used);
                 record_expr_idents(value, &state_lookup, &mut used);
             }
-            Statement::Expr(expr) | Statement::Emit(expr) => {
+            Statement::Expr(expr) | Statement::Emit(expr) | Statement::Prove(expr) => {
                 record_expr_idents(expr, &state_lookup, &mut used);
             }
             Statement::Return(Some(expr)) => {
@@ -1607,8 +1618,12 @@ fn lint_unused_state(program: &Program, warnings: &mut Vec<LintWarning>) {
                 init,
                 cond,
                 step,
+                invariants,
                 body,
             } => {
+                for invariant in invariants {
+                    record_expr_idents(invariant, &state_lookup, &mut used);
+                }
                 if let Some(init_stmt) = init {
                     stmt_stack.push(&**init_stmt);
                 }
@@ -1625,7 +1640,15 @@ fn lint_unused_state(program: &Program, warnings: &mut Vec<LintWarning>) {
                     stmt_stack.push(stmt);
                 }
             }
-            Statement::ForEachMap { map, body, .. } => {
+            Statement::ForEachMap {
+                map,
+                invariants,
+                body,
+                ..
+            } => {
+                for invariant in invariants {
+                    record_expr_idents(invariant, &state_lookup, &mut used);
+                }
                 record_expr_idents(map, &state_lookup, &mut used);
                 if let Some(tail) = &body.tail {
                     record_expr_idents(tail, &state_lookup, &mut used);
@@ -1733,7 +1756,8 @@ fn lint_statement_state_shadowing(
         | Statement::Emit(_)
         | Statement::Return(_)
         | Statement::Break
-        | Statement::Continue => {}
+        | Statement::Continue
+        | Statement::Prove(_) => {}
         Statement::If {
             then_branch,
             else_branch,
@@ -1829,6 +1853,9 @@ fn lint_unused_parameters(program: &Program, warnings: &mut Vec<LintWarning>) {
             let lookup: HashSet<String> = param_names.iter().cloned().collect();
             let mut used: HashSet<String> = HashSet::new();
             let mut stmt_stack: Vec<&Statement> = Vec::new();
+            for expression in func.spec.expressions() {
+                record_expr_idents(expression, &lookup, &mut used);
+            }
             if let Some(tail) = &func.body.tail {
                 record_expr_idents(tail, &lookup, &mut used);
             }
@@ -1853,7 +1880,7 @@ fn lint_unused_parameters(program: &Program, warnings: &mut Vec<LintWarning>) {
                         record_expr_idents(target, &lookup, &mut used);
                         record_expr_idents(value, &lookup, &mut used);
                     }
-                    Statement::Expr(expr) | Statement::Emit(expr) => {
+                    Statement::Expr(expr) | Statement::Emit(expr) | Statement::Prove(expr) => {
                         record_expr_idents(expr, &lookup, &mut used);
                     }
                     Statement::Return(Some(expr)) => {
@@ -1916,9 +1943,13 @@ fn lint_unused_parameters(program: &Program, warnings: &mut Vec<LintWarning>) {
                         init,
                         cond,
                         step,
+                        invariants,
                         body,
                         ..
                     } => {
+                        for invariant in invariants {
+                            record_expr_idents(invariant, &lookup, &mut used);
+                        }
                         if let Some(init_stmt) = init {
                             stmt_stack.push(&**init_stmt);
                         }
@@ -1935,7 +1966,15 @@ fn lint_unused_parameters(program: &Program, warnings: &mut Vec<LintWarning>) {
                             stmt_stack.push(stmt);
                         }
                     }
-                    Statement::ForEachMap { map, body, .. } => {
+                    Statement::ForEachMap {
+                        map,
+                        invariants,
+                        body,
+                        ..
+                    } => {
+                        for invariant in invariants {
+                            record_expr_idents(invariant, &lookup, &mut used);
+                        }
                         record_expr_idents(map, &lookup, &mut used);
                         if let Some(tail) = &body.tail {
                             record_expr_idents(tail, &lookup, &mut used);
@@ -2022,7 +2061,8 @@ fn lint_unreachable_after_return(program: &Program, warnings: &mut Vec<LintWarni
                         | Statement::Expr(_)
                         | Statement::Emit(_)
                         | Statement::Break
-                        | Statement::Continue => {}
+                        | Statement::Continue
+                        | Statement::Prove(_) => {}
                     }
                 }
             }
@@ -2103,7 +2143,8 @@ fn record_expr_idents(expr: &Expr, state_lookup: &HashSet<String>, hits: &mut Ha
                     record_block_idents(&arm.body, state_lookup, hits);
                 }
             }
-            Expr::Call { args, .. } => {
+            Expr::Old(value) | Expr::Quantified { body: value, .. } => stack.push(value),
+            Expr::Call { args, .. } | Expr::SpecCall { args, .. } => {
                 for arg in args {
                     stack.push(arg);
                 }
@@ -2152,6 +2193,7 @@ fn record_expr_idents(expr: &Expr, state_lookup: &HashSet<String>, hits: &mut Ha
             | Expr::DecimalLiteral(_)
             | Expr::OptionNone
             | Expr::String(_)
+            | Expr::SpecResult
             | Expr::Bytes(_) => {}
         }
     }
@@ -2177,6 +2219,7 @@ fn record_statement_idents(
         | Statement::Assign { value, .. }
         | Statement::Expr(value)
         | Statement::Emit(value)
+        | Statement::Prove(value)
         | Statement::Return(Some(value)) => record_expr_idents(value, lookup, hits),
         Statement::AssignExpr { target, value, .. } => {
             record_expr_idents(target, lookup, hits);
@@ -2213,9 +2256,13 @@ fn record_statement_idents(
             init,
             cond,
             step,
+            invariants,
             body,
             ..
         } => {
+            for invariant in invariants {
+                record_expr_idents(invariant, lookup, hits);
+            }
             if let Some(statement) = init {
                 record_statement_idents(statement, lookup, hits);
             }
@@ -2227,7 +2274,15 @@ fn record_statement_idents(
             }
             record_block_idents(body, lookup, hits);
         }
-        Statement::ForEachMap { map, body, .. } => {
+        Statement::ForEachMap {
+            map,
+            invariants,
+            body,
+            ..
+        } => {
+            for invariant in invariants {
+                record_expr_idents(invariant, lookup, hits);
+            }
             record_expr_idents(map, lookup, hits);
             record_block_idents(body, lookup, hits);
         }
@@ -2412,7 +2467,7 @@ fn lint_trigger_specs_in_stmt(stmt: &Statement, func_name: &str, warnings: &mut 
             lint_trigger_specs_in_expr(map, func_name, warnings);
             lint_trigger_specs_in_block(body, func_name, warnings);
         }
-        Statement::Return(None) | Statement::Break | Statement::Continue => {}
+        Statement::Return(None) | Statement::Break | Statement::Continue | Statement::Prove(_) => {}
     }
 }
 fn lint_trigger_specs_in_expr(expr: &Expr, func_name: &str, warnings: &mut Vec<LintWarning>) {
@@ -2524,6 +2579,8 @@ fn lint_trigger_specs_in_expr(expr: &Expr, func_name: &str, warnings: &mut Vec<L
             lint_trigger_specs_in_expr(target, func_name, warnings);
             lint_trigger_specs_in_expr(index, func_name, warnings);
         }
+        // Specifications are not executed.
+        Expr::Old(_) | Expr::SpecResult | Expr::Quantified { .. } | Expr::SpecCall { .. } => {}
         Expr::Bool(_)
         | Expr::IntLiteral(_)
         | Expr::DecimalLiteral(_)
@@ -2572,7 +2629,7 @@ fn collect_pointer_literals_from_stmt(
         Statement::Return(Some(expr)) => {
             collect_pointer_literals_from_expr(expr, constructors, counts);
         }
-        Statement::Return(None) | Statement::Break | Statement::Continue => {}
+        Statement::Return(None) | Statement::Break | Statement::Continue | Statement::Prove(_) => {}
         Statement::If {
             cond,
             then_branch,
@@ -2756,6 +2813,8 @@ fn collect_pointer_literals_from_expr(
                 collect_pointer_literals_from_expr(item, constructors, counts);
             }
         }
+        // Specifications are not executed.
+        Expr::Old(_) | Expr::SpecResult | Expr::Quantified { .. } | Expr::SpecCall { .. } => {}
         Expr::Bool(_)
         | Expr::IntLiteral(_)
         | Expr::DecimalLiteral(_)
@@ -2821,7 +2880,8 @@ fn lint_unused_pointer_constructor(
         | Statement::Assign { .. }
         | Statement::AssignExpr { .. }
         | Statement::Break
-        | Statement::Continue => {}
+        | Statement::Continue
+        | Statement::Prove(_) => {}
     }
 }
 fn lint_unused_pointer_constructor_block(
@@ -2883,6 +2943,7 @@ fn walk_statement<'a>(statement: &'a Statement, visit: &mut dyn FnMut(Visit<'a>)
         | Statement::Assign { value, .. }
         | Statement::Expr(value)
         | Statement::Emit(value)
+        | Statement::Prove(value)
         | Statement::Return(Some(value)) => walk_expr(value, visit),
         Statement::AssignExpr { target, value, .. } => {
             walk_expr(target, visit);
@@ -2920,6 +2981,7 @@ fn walk_statement<'a>(statement: &'a Statement, visit: &mut dyn FnMut(Visit<'a>)
             init,
             cond,
             step,
+            invariants,
             body,
             ..
         } => {
@@ -2929,13 +2991,24 @@ fn walk_statement<'a>(statement: &'a Statement, visit: &mut dyn FnMut(Visit<'a>)
             if let Some(cond) = cond {
                 walk_expr(cond, visit);
             }
+            for invariant in invariants {
+                walk_expr(invariant, visit);
+            }
             if let Some(step) = step {
                 walk_statement(step, visit);
             }
             walk_block(body, visit);
         }
-        Statement::ForEachMap { map, body, .. } => {
+        Statement::ForEachMap {
+            map,
+            invariants,
+            body,
+            ..
+        } => {
             walk_expr(map, visit);
+            for invariant in invariants {
+                walk_expr(invariant, visit);
+            }
             walk_block(body, visit);
         }
     }
@@ -2954,6 +3027,8 @@ fn walk_expr<'a>(expr: &'a Expr, visit: &mut dyn FnMut(Visit<'a>)) {
         | Expr::OptionSome(expr)
         | Expr::ResultOk(expr)
         | Expr::ResultErr(expr)
+        | Expr::Old(expr)
+        | Expr::Quantified { body: expr, .. }
         | Expr::Propagate(expr) => walk_expr(expr, visit),
         Expr::Conditional {
             cond,
@@ -2993,7 +3068,7 @@ fn walk_expr<'a>(expr: &'a Expr, visit: &mut dyn FnMut(Visit<'a>)) {
                 walk_block(&arm.body, visit);
             }
         }
-        Expr::Call { args, .. } => {
+        Expr::Call { args, .. } | Expr::SpecCall { args, .. } => {
             for arg in args {
                 walk_expr(arg, visit);
             }
@@ -3036,6 +3111,7 @@ fn walk_expr<'a>(expr: &'a Expr, visit: &mut dyn FnMut(Visit<'a>)) {
         | Expr::OptionNone
         | Expr::String(_)
         | Expr::Bytes(_)
+        | Expr::SpecResult
         | Expr::Ident(_) => {}
     }
 }
@@ -3210,7 +3286,7 @@ impl<'a> ProgramFacts<'a> {
                         .trigger_targets
                         .insert(trigger.call.entrypoint.as_str());
                 }
-                Item::Enum(_) => {}
+                Item::Enum(_) | Item::Invariant(_) => {}
             }
         }
         facts
@@ -4123,10 +4199,16 @@ fn lint_unused_private_functions(
     let mut called = std::collections::BTreeSet::<String>::new();
     for item in &program.items {
         match item {
-            Item::Function(function) => walk_block(
-                &function.body,
-                &mut call_recorder(&mut called, Some(function.name.as_str())),
-            ),
+            Item::Function(function) => {
+                let mut recorder = call_recorder(&mut called, Some(function.name.as_str()));
+                walk_block(&function.body, &mut recorder);
+                for expression in function.spec.expressions() {
+                    walk_expr(expression, &mut recorder);
+                }
+            }
+            Item::Invariant(invariant) => {
+                walk_expr(&invariant.condition, &mut call_recorder(&mut called, None));
+            }
             Item::Const(constant) => {
                 walk_expr(&constant.value, &mut call_recorder(&mut called, None));
             }
