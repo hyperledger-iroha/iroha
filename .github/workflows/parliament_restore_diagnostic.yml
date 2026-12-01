@@ -1,0 +1,173 @@
+name: Observe the height-339 Parliament restore
+
+"on":
+  push:
+    branches: [codex/ci-5688-retirement-diagnostic]
+    paths: [.github/workflows/parliament_restore_diagnostic.yml]
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE: "b741d0d987d7ce353372f087355ad385d722c353"
+  CANDIDATE_TREE: "7f08010b582cfffcd0fb6c84f1aa28e2be8776bd"
+  CARGO_TERM_COLOR: always
+  IROHA_CLI_DIR: "/__w/${{ github.event.repository.name }}/${{ github.event.repository.name }}/test"
+  TEST_NETWORK_TMP_DIR: /tmp
+  NEXTEST_PROFILE: ci
+
+jobs:
+  ci_image:
+    uses: ./.github/workflows/ci_image_preflight.yml
+
+  parliament:
+    name: Measure genuine live Torii readiness at height 339
+    needs: ci_image
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    timeout-minutes: 150
+    env:
+      CARGO_TARGET_DIR: target/sora-parliament-lifecycle
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - name: Verify the candidate commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ && "$CANDIDATE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse --verify HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse --verify 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          git diff --quiet HEAD --
+          git log -1 --format='Testing %H tree %T'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: sora-parliament-lifecycle
+          workspaces: ". -> ${{ env.CARGO_TARGET_DIR }}"
+      - name: Verify isolated Parliament corridor source contract
+        run: python3 -I -S scripts/tests/sora_parliament_lifecycle_corridor_source_test.py
+      - name: Prepare authenticated diagnostic test overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -S - <<'PYTHON'
+          from pathlib import Path
+          import hashlib
+          def change(path, expected, before, after, result):
+              text = path.read_text()
+              assert hashlib.sha256(text.encode()).hexdigest() == expected
+              for a, b in zip(before, after, strict=True):
+                  assert text.count(a) == 1
+                  text = text.replace(a, b)
+              assert hashlib.sha256(text.encode()).hexdigest() == result
+              return text
+          fixture = Path('integration_tests/tests/sora_parliament_no_result_paths.rs')
+          old = """    let startup_timeout = network.peer_startup_timeout();
+              tokio::time::timeout(
+                  startup_timeout,
+                  restart_peer.start_checked(config_layers.iter(), None),
+              )
+              .await
+              .map_err(|_| {
+                  eyre!("public-finding restore at height {second_retry_height} exceeded {startup_timeout:?}")
+              })??;
+          """
+          new = """    let startup_timeout = network.peer_startup_timeout();
+              assert_eq!(second_retry_height, 339, "diagnostic requires the observed finalized retry height");
+              assert_eq!(startup_timeout, Duration::from_secs(240), "diagnostic requires the original bound");
+              let diagnostic_checkpoint = std::env::var_os("PARLIAMENT_DIAGNOSTIC_PEER")
+                  .expect("private diagnostic marker");
+              let restore_dir = network.env_dir().join(restart_peer.mnemonic());
+              std::fs::write(diagnostic_checkpoint, restore_dir.as_os_str().as_encoded_bytes())?;
+              let restore_started = tokio::time::Instant::now();
+              let ordinary_deadline = restore_started + startup_timeout;
+              let observation_deadline = ordinary_deadline + Duration::from_secs(360);
+              let checked = restart_peer.start_checked(config_layers.iter(), None);
+              tokio::pin!(checked);
+              eprintln!("PARLIAMENT_RESTORE phase=start height={second_retry_height} ordinary_ms=240000 observation_limit_ms=600000");
+              let missed_ordinary_bound = match tokio::time::timeout_at(ordinary_deadline, checked.as_mut()).await {
+                  Ok(ready) => {
+                      ready?;
+                      false
+                  }
+                  Err(_) => {
+                      eprintln!("PARLIAMENT_RESTORE phase=ordinary_deadline elapsed_ms={} original_bound=missed", restore_started.elapsed().as_millis());
+                      tokio::time::timeout_at(observation_deadline, checked.as_mut()).await
+                          .map_err(|_| eyre!("diagnostic restore did not reach live Torii startup within 600 seconds"))??;
+                      true
+                  }
+              };
+              eprintln!("PARLIAMENT_RESTORE phase=live_torii_ready elapsed_ms={}", restore_started.elapsed().as_millis());
+          """
+          end = """    assert!(restored_status.applied_height <= restored_status.committed_height);
+              Ok(())
+          """
+          tail = """    assert!(restored_status.applied_height <= restored_status.committed_height);
+              eprintln!("PARLIAMENT_RESTORE phase=all_original_assertions_passed elapsed_ms={}", restore_started.elapsed().as_millis());
+              eyre::ensure!(!missed_ordinary_bound, "all restored assertions passed after the original 240s startup deadline");
+              Ok(())
+          """
+          fixture.write_text(change(fixture, "c0945f42a504af50e1e4b96cd77ed348bd46d2d68f89d63f78d2678eef304d9e", [old, end], [new, tail], "a14952510bfd148e2767e4b14a900acc4fc65cc258bf85025f248283212da029"))
+          original = Path('ci/check_sora_parliament_lifecycle.sh')
+          diagnostic = Path('ci/.parliament-restore-diagnostic.sh')
+          assert not diagnostic.exists()
+          diagnostic.write_text(change(original, "dd987d2ca8a031a0433d231d22cad6970297effb44d5f012d33bf12ebcc2e4a3", ['  -- \\\n  --nocapture \\\n  --test-threads=1\n'], ['  -- four_validator_public_finding_no_result_retries_take_later_native_slots --exact --nocapture --test-threads=1\n'], "95f3deb122804a5cc3e076242cfd29877a11a5683180c6338fae9acf98ee1a2c"))
+          print("Verified fixture source c0945f42a504af50e1e4b96cd77ed348bd46d2d68f89d63f78d2678eef304d9e diagnostic a14952510bfd148e2767e4b14a900acc4fc65cc258bf85025f248283212da029")
+          print("Verified CI script source dd987d2ca8a031a0433d231d22cad6970297effb44d5f012d33bf12ebcc2e4a3 filtered single test 95f3deb122804a5cc3e076242cfd29877a11a5683180c6338fae9acf98ee1a2c")
+          PYTHON
+          [[ "$(git diff --name-only HEAD --)" == "integration_tests/tests/sora_parliament_no_result_paths.rs" ]]
+          git diff --check HEAD --
+      - name: Run the original height-339 state assertions
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/parliament-restore-339"
+          export PARLIAMENT_DIAGNOSTIC_PEER="$RUNNER_TEMP/parliament-restore-339/subject"
+          export IROHA_TEST_NETWORK_KEEP_DIRS=1
+          bash ci/.parliament-restore-diagnostic.sh
+      - name: Report only the selected restore daemon phases
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -S - <<'PYTHON'
+          from pathlib import Path
+          import os, re, stat
+          marker = Path(os.environ["RUNNER_TEMP"], "parliament-restore-339", "subject")
+          if not marker.is_file():
+              raise SystemExit("The tested fixture did not reach the height-339 restart")
+          temp = Path(os.environ["TEST_NETWORK_TMP_DIR"]).resolve(strict=True)
+          peer = Path(marker.read_bytes().decode()).resolve(strict=True)
+          if peer.parent.parent != temp or not re.fullmatch(r"irohad_test_network_[-A-Za-z0-9]+", peer.parent.name) or not re.fullmatch(r"[a-z]+_[a-z]+", peer.name):
+              raise SystemExit("Unexpected restore subject")
+          markers = {
+            "compiled privacy profile catalog initialized before Torii startup": "compiled_privacy_catalog",
+            "Snapshot restore is disabled by configuration": "snapshot_disabled",
+            "Successfully loaded the state from a snapshot": "authenticated_snapshot_loaded",
+            "Didn't find a state snapshot; creating an empty state": "snapshot_absent",
+            "Failed to load state snapshot; checking whether Kura can rebuild from an empty state": "snapshot_load_failed",
+            "Kura retains the configured-primary replay floor; rebuilding state from blocks": "rebuild_started",
+            "Sumeragi rebuilt the state from genesis and Kura": "sumeragi_state_rebuilt",
+            "starting Torii HTTP server": "torii_listening",
+          }
+          ts = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)")
+          flags = os.O_RDONLY | os.O_NOFOLLOW
+          fd = os.open(peer / "run-2-stdout.log", flags)
+          seen = set()
+          with os.fdopen(fd, "r", errors="replace") as lines:
+              if not stat.S_ISREG(os.fstat(fd).st_mode):
+                  raise SystemExit("Restart stdout is not a regular file")
+              for line in lines:
+                  for needle, phase in markers.items():
+                      if phase in seen or needle not in line:
+                          continue
+                      seen.add(phase)
+                      stamp = ts.search(line)
+                      print("PARLIAMENT_DAEMON_PHASE", phase, stamp[1] if stamp else "timestamp_unavailable")
+          print("PARLIAMENT_DAEMON_PHASES_OBSERVED", len(seen))
+          PYTHON
