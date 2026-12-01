@@ -336,8 +336,9 @@ input occupies two SHAKE256 blocks can share permutation calls with matrix
 expansion. The input is `tr || 0x00 || ctx_len || ctx || message`.
 With the five-byte benchmark context, messages of 64, 128 and 201 bytes
 exercise one, two and three blocks respectively. The 128-byte workload takes
-the new path. The M3 Max timings in the preceding table were measured before
-this change. Its separate native comparison is pending.
+the new path. In a subsequent shared M3 Max run, median paired verification latency
+at 128 bytes fell by 0.88%, 0.41% and 0.48% for ML-DSA-44, -65 and -87.
+[Paired timing results and method](benches/results/mldsa-distinct-shared-m3-max.md)
 
 For the 64 distinct keys and 128-byte messages in that comparison, the
 scheduled verifier takes 53, 90 and 158 Keccak kernel calls for ML-DSA-44,
@@ -371,9 +372,11 @@ The retained loop executes 74 instructions per round. The proposed loop
 executes 404 per six rounds, including constant loads and loop control.
 This removes 160 executed instructions from the 24-round loop and adds
 1,320 bytes to its static instruction footprint on AArch64. The counts
-exclude both kernels’ setup and return paths. Verification latency, linked
-image size and native correctness still require the separate M3 comparison
-with the 32-coefficient decoder control.
+exclude both kernels’ setup and return paths. On the shared M3 Max the six-round kernel increased median paired
+verification latency across all nine suite and message-length combinations.
+The linked verifier grew by 48 bytes. Both images returned all 801 expected
+signature verdicts, including 36 rejections.
+[Timing, stack and profile results](benches/results/mldsa-distinct-shared-m3-max.md)
 
 ### Reading the challenge sampler in SHAKE256 blocks
 
@@ -381,8 +384,9 @@ The FIPS 204 `SampleInBall` implementation reads one 136-byte SHAKE256 rate
 block, takes the first eight bytes for signs, then consumes rejection samples
 in order. It refills the block on demand. The unit tests compare against a
 bytewise reader for all three parameter sets and force rejections across
-block boundaries. The separate native comparison measures the incremental
-effect against the two-block scheduling implementation above.
+block boundaries. Against the two-block scheduling implementation, the shared M3 Max
+comparison found changes between a 0.19% latency increase and a 0.45%
+reduction across the nine suite and length combinations.
 [Reproduce both distinct-key comparisons](benches/compare/README.md)
 
 ## Independent known-answer coverage
