@@ -4819,6 +4819,7 @@
         "direct_syscall_lowering_is_exhaustively_registry_driven_and_fail_closed",
         "lower_simple_function",
         "mixed_calls_evaluate_in_source_order_and_permute_only_temp_references",
+        "nested_named_calls_keep_their_captured_operands_in_separate_scopes",
         "named_list_intrinsic_evaluates_source_order_before_abi_slots",
         "named_quantity_intrinsic_evaluates_dynamic_arguments_in_source_order",
         "require_lowers_declared_error_code_into_abort_ir",
@@ -4920,8 +4921,8 @@
         "rounded_numeric_division_is_constant_folded_or_one_numeric_round_instruction",
         "wrapping_builtins_have_distinct_ir"
       ],
-      "test_names_sha256": "cb555c333d8754cf1079a9f7b9c0a2b5085c27876cd79e8241e94f3ba79c86bd"
+      "test_names_sha256": "45aadbb785e1fa38b52ee622f803ba9335775376f26b5a3970042c2981779eae"
     }
   ],
-  "test_inventory_sha256": "e681b87604d57e2c5d0a002a867cb1a5a11c987e4df72cbdddca7ba6ec483f78"
+  "test_inventory_sha256": "4099efc8782d7277f26df30c424b0176cc4b0787ef792fe88289c02534208f1d"
 }

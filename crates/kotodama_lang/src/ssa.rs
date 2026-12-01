@@ -734,39 +734,36 @@ impl Function {
         Ok(changed)
     }
     fn into_ir(self) -> Result<ir::Function, String> {
-        let mut values = BTreeSet::new();
+        // Verification establishes a unique definition for every use, including
+        // Phi inputs and terminators. Sorted definitions give exactly the same
+        // deterministic dense indices for sparse and already-dense SSA values.
+        let mut value_temps = Vec::new();
         for block in &self.blocks {
-            for phi in &block.phis {
-                values.insert(phi.destination);
-                values.extend(phi.inputs.iter().map(|input| input.value));
-            }
+            value_temps.extend(block.phis.iter().map(|phi| phi.destination));
             for instruction in &block.instructions {
-                visit_instr_uses(instruction.as_ir(), |encoded| {
-                    values.insert(Value::decode(encoded));
-                });
                 visit_instr_defs(instruction.as_ir(), |encoded| {
-                    values.insert(Value::decode(encoded));
+                    value_temps.push(Value::decode(encoded))
                 });
             }
-            visit_terminator_uses(block.terminator.as_ir(), |encoded| {
-                values.insert(Value::decode(encoded));
-            });
         }
-        let value_temps = values
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| (value, Temp(index)))
-            .collect::<BTreeMap<_, _>>();
+        value_temps.sort_unstable();
+        let lookup = |value: Value| {
+            if value_temps.get(value.0) == Some(&value) {
+                Some(value.encoded())
+            } else {
+                value_temps.binary_search(&value).ok().map(Temp)
+            }
+        };
         let mut next_temp = value_temps.len();
         let mut edge_copies = BTreeMap::<(usize, usize), Vec<(Temp, Temp)>>::new();
         for block in &self.blocks {
             for phi in &block.phis {
-                let destination = value_temp(&value_temps, phi.destination)?;
+                let destination = value_temp(lookup, phi.destination)?;
                 for input in &phi.inputs {
                     edge_copies
                         .entry((input.predecessor.0, block.label.0))
                         .or_default()
-                        .push((destination, value_temp(&value_temps, input.value)?));
+                        .push((destination, value_temp(lookup, input.value)?));
                 }
             }
         }
@@ -784,13 +781,13 @@ impl Function {
                     instructions.push(instruction.into_ir());
                 }
                 for instruction in &mut instructions {
-                    rewrite_instruction_values(instruction, &value_temps)?;
+                    rewrite_instruction_values(instruction, lookup)?;
                 }
                 if source != block.terminator.1 {
                     instructions.push(ir::Instr::Source(block.terminator.1));
                 }
                 let mut terminator = block.terminator.into_ir();
-                rewrite_terminator_values(&mut terminator, &value_temps)?;
+                rewrite_terminator_values(&mut terminator, lookup)?;
                 Ok(ir::BasicBlock {
                     label: block.label,
                     instrs: instructions,
@@ -1944,15 +1941,12 @@ fn ensure_entry_preheader(function: &mut ir::Function) -> Result<(), String> {
     function.entry = label;
     Ok(())
 }
-fn value_temp(values: &BTreeMap<Value, Temp>, value: Value) -> Result<Temp, String> {
-    values
-        .get(&value)
-        .copied()
-        .ok_or_else(|| format!("missing lowering temporary for SSA value {value:?}"))
+fn value_temp(lookup: impl Fn(Value) -> Option<Temp>, value: Value) -> Result<Temp, String> {
+    lookup(value).ok_or_else(|| format!("missing lowering temporary for SSA value {value:?}"))
 }
 fn rewrite_instruction_values(
     instruction: &mut ir::Instr,
-    values: &BTreeMap<Value, Temp>,
+    lookup: impl Fn(Value) -> Option<Temp>,
 ) -> Result<(), String> {
     let mut expected_uses = 0usize;
     let mut expected_definitions = 0usize;
@@ -1963,7 +1957,7 @@ fn rewrite_instruction_values(
         if failure.is_some() {
             return;
         }
-        match value_temp(values, Value::decode(*encoded)) {
+        match value_temp(&lookup, Value::decode(*encoded)) {
             Ok(temp) => *encoded = temp,
             Err(error) => failure = Some(error),
         }
@@ -1988,7 +1982,7 @@ fn rewrite_instruction_values(
 }
 fn rewrite_terminator_values(
     terminator: &mut ir::Terminator,
-    values: &BTreeMap<Value, Temp>,
+    lookup: impl Fn(Value) -> Option<Temp>,
 ) -> Result<(), String> {
     let mut expected = 0usize;
     visit_terminator_uses(terminator, |_| expected += 1);
@@ -1999,7 +1993,7 @@ fn rewrite_terminator_values(
         if failure.is_some() {
             return;
         }
-        match value_temp(values, Value::decode(*encoded)) {
+        match value_temp(&lookup, Value::decode(*encoded)) {
             Ok(temp) => *encoded = temp,
             Err(error) => failure = Some(error),
         }
@@ -3610,6 +3604,50 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn sparse_ssa_definitions_use_sorted_dense_indices_for_every_operand() {
+        let high = Value(usize::MAX).encoded();
+        let low = Value(0).encoded();
+        let program = Program {
+            functions: vec![SsaFunction {
+                name: "sparse".to_owned(),
+                params: Vec::new(),
+                entry: Label(0),
+                location: SourceLocation { line: 1, column: 1 },
+                blocks: vec![SsaBlock {
+                    label: Label(0),
+                    phis: Vec::new(),
+                    instructions: vec![
+                        ValueInstruction::new(Instr::Const {
+                            dest: high,
+                            value: 1,
+                        }),
+                        ValueInstruction::new(Instr::Const {
+                            dest: low,
+                            value: 2,
+                        }),
+                    ],
+                    terminator: ValueTerminator::new(Terminator::Return2(high, low)),
+                }],
+            }],
+        };
+        let block = &program.into_ir().unwrap().functions[0].blocks[0];
+        assert_eq!(
+            block.instrs,
+            [
+                Instr::Const {
+                    dest: Temp(1),
+                    value: 1
+                },
+                Instr::Const {
+                    dest: Temp(0),
+                    value: 2
+                }
+            ]
+        );
+        assert_eq!(block.terminator, Terminator::Return2(Temp(1), Temp(0)));
+    }
+
     fn named_function(name: &str, blocks: Vec<BasicBlock>) -> Function {
         let mut function = function(blocks);
         function.name = name.to_owned();
