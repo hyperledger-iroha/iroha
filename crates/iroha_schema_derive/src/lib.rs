@@ -9,6 +9,7 @@ mod trait_bounds;
 use crate::rename::RenameRule;
 use darling::{FromAttributes, FromDeriveInput, FromField, FromMeta, FromVariant, ast::Style};
 use manyhow::{Emitter, Result, ToTokensError, emit, manyhow};
+use proc_macro::TokenStream as MacroTokenStream;
 use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens, quote};
 use syn::parse_quote;
@@ -438,17 +439,16 @@ struct CodegenField {
 ///
 /// - If found invalid `transparent` attribute
 /// - If it's impossible to infer the type for transparent attribute
-#[manyhow]
 #[proc_macro_derive(IntoSchema, attributes(schema, codec, norito))]
-pub fn schema_derive(input: TokenStream) -> TokenStream {
+pub fn schema_derive(input: MacroTokenStream) -> MacroTokenStream {
     let mut emitter = Emitter::new();
-    let Some(mut declaration) = emitter.handle(syn::parse2::<syn::DeriveInput>(input)) else {
-        return emitter.finish_token_stream();
+    let Some(mut declaration) = emitter.handle(syn::parse::<syn::DeriveInput>(input)) else {
+        return emitter.finish_token_stream().into();
     };
     let Some(mut input) = emitter.handle(darling_result(IntoSchemaInput::from_derive_input(
         &declaration,
     ))) else {
-        return emitter.finish_token_stream();
+        return emitter.finish_token_stream().into();
     };
     // first of all, `IntoSchema` impls are required for all generic type parameters to be able to call `type_name` on them
     add_bounds_to_all_generic_parameters(
@@ -482,10 +482,12 @@ pub fn schema_derive(input: TokenStream) -> TokenStream {
             )
         }
     };
-    emitter.finish_token_stream_with(quote! {
-        #impl_type_id
-        #impl_schema
-    })
+    emitter
+        .finish_token_stream_with(quote! {
+            #impl_type_id
+            #impl_schema
+        })
+        .into()
 }
 fn impl_transparent_into_schema(
     emitter: &mut Emitter,
