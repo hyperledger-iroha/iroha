@@ -267,15 +267,25 @@ fn literal_homes_remain_for_scalar_aliases_virtual_tuples_and_unrecognized_uses(
 
 #[test]
 fn redefined_numeric_literals_keep_homes_across_control_flow_and_multiple_definitions() {
+    let t = Temp(0);
+    let assert_keeps_home = |f: &Function| {
+        assert!(numeric_literal_homes(f).is_empty(), "{f:?}");
+        let allocation = allocate_with_splitting(f);
+        assert!(allocation.regs.contains_key(&t) || allocation.stack.contains_key(&t));
+    };
     for replacement in [
         literal(DataRefKind::Int),
-        Instr::Const {
-            dest: Temp(0),
-            value: 9,
-        },
+        literal(DataRefKind::Quantity),
+        literal(DataRefKind::Name),
+        Instr::Const { dest: t, value: 9 },
         Instr::Copy {
-            dest: Temp(0),
+            dest: t,
             src: Temp(1),
+        },
+        Instr::CallMulti {
+            dests: vec![t, t],
+            callee: "pair".into(),
+            args: Vec::new(),
         },
     ] {
         let mut f = function(vec![literal(DataRefKind::Int)], Terminator::Jump(Label(1)));
@@ -284,9 +294,18 @@ fn redefined_numeric_literals_keep_homes_across_control_flow_and_multiple_defini
             instrs: vec![replacement],
             terminator: Terminator::Return(Some(Temp(0))),
         });
-        assert!(numeric_literal_homes(&f).is_empty(), "{f:?}");
-        let allocation = allocate_with_splitting(&f);
-        assert!(allocation.regs.contains_key(&Temp(0)) || allocation.stack.contains_key(&Temp(0)));
+        assert_keeps_home(&f);
+        // The same CFG can store either defining block first.
+        f.blocks.reverse();
+        assert_keeps_home(&f);
+        let independent = Temp(usize::MAX - 1);
+        f.blocks[0].instrs.push(Instr::DataRef {
+            dest: independent,
+            kind: DataRefKind::Decimal,
+            value: "2.5".into(),
+        });
+        f.blocks[0].terminator = Terminator::Return2(t, independent);
+        assert_eq!(numeric_literal_homes(&f), HashSet::from([independent]));
     }
 }
 
