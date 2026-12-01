@@ -1,4 +1,4 @@
-name: Verify child governance and raw status
+name: Verify bounded child governance and restart
 on:
   push:
     branches: [codex/ci-5688-child-status-diagnostic]
@@ -49,8 +49,8 @@ jobs:
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git cat-file commit HEAD | sed -n "s/^parent //p")" = de13e3be43480f919256930420972f677a0e8e61
-          echo 'a149327bca8c718781ca23785ddec103ecf75b4e3ecfe2e27b40ee69d4ea973d  integration_tests/tests/child_runtime_admin.rs' | sha256sum --check
+          test "$(git cat-file commit HEAD | sed -n "s/^parent //p")" = 86b3505ffb45acea5d38bfe4a0dcd8a66fa34673
+          echo 'ff0bfb46039357e5ec6ab391a595188492896782ba09fd57b0b12da5bc415792  integration_tests/tests/child_runtime_admin.rs' | sha256sum --check
           echo 'be92dd85c6d3a8b83e4c7e9bc7df4b1c8e263a2b610315cec483a97c4a1d1f22  integration_tests/tests/misc.rs' | sha256sum --check
           git diff --quiet HEAD
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
@@ -122,25 +122,10 @@ jobs:
           seen=bool(re.search(r"^test "+re.escape(case)+r" \.\.\.",text,re.M))
           passed=bool(re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;",text,re.M))
           print("Exact test",case,"observed",seen,"passed",passed)
-          for location in re.findall(r"panicked at ([\w./-]+\.rs:\d+:\d+)",text):
-              print("Panic source",location)
-          codes=re.findall(r'Norito status returned HTTP ([1-5]\d{2})[^\n]{0,48}?with reject code (None|Some\("[a-z0-9_]{1,60}"\))',text)
-          for status,code in codes: print("Norito status HTTP",status,"reject code",code)
-          for known in ["restricted-read predecessor composition is not compiled","missing child","action names another root","nonce is not the next consumable nonce","failed to deserialize","failed to decode","status snapshot","Invalid signature","timed out","assertion failed"]:
-              count=text.lower().count(known.lower())
-              if count: print("Observed diagnostic",repr(known),"count",count)
-          # Export only source locations and static vocabulary; peer configuration stays private.
+          # Limit network diagnostics to existing repository Rust source locations.
           locs=set(re.findall(r'((?:crates|integration_tests)/[a-zA-Z0-9_./-]+\.rs:\d+(?::\d+)?)',text))
           for loc in sorted(locs):
               path=pathlib.Path(loc.split(':')[0])
               if '..' not in path.parts and path.is_file(): print("Source location",loc)
-          vocabulary=set("error failed invalid cannot missing unknown not expected found root data space expiry expired external command status network peer refused permission denied rejected child height committed transaction cannot unsupported timed out request refused produced returned valid must activation requested authority storage state certificate floor retire retirement canceled cancelled administrator forbidden governance catalog checkpoint snapshot parameter selection queries conflict failed next nonce HTTP Bad Request Unprocessable Entity assertion condition left right bytes cutoff expected funding predecessor".lower().split())
-          owner=pathlib.Path('integration_tests/tests/child_runtime_admin.rs').read_text()
-          for literal in re.findall(r'"([^"\n]{4,200})"',owner):
-              vocabulary.update(re.findall(r'\b[a-zA-Z_]{2,50}\b', literal.lower()))
-          for line in text.splitlines():
-              if len(line)>1400 or not re.match(r'^\s*(Error:|Caused by:|\d+:|Reason:|Condition failed:|Location:)',line): continue
-              tokens=[w for w in re.findall(r'[a-z_]{2,50}',line.lower()) if w in vocabulary]
-              if tokens: print("Error vocabulary"," ".join(tokens[:40]))
           if rc or not seen or not passed: raise SystemExit(rc or 1)
           PYTHON
