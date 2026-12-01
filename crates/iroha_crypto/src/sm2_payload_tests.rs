@@ -129,3 +129,42 @@ fn private_payload_retains_owned_identity_after_borrowed_envelope_drops() {
         ParseError::Invalid("SM2 private key material must not be all zero".into())
     );
 }
+
+#[test]
+fn sm2_raw_hex_matches_the_binary_key_and_checked_signature_diagnostics() {
+    let id = "id";
+    let private = Sm2PrivateKey::from_seed(id, b"raw hex scopes").unwrap();
+    let public = private.public_key();
+    let mut bad_point = payload(id, &[0; 65]);
+    bad_point[2] = 0xff;
+    for raw in [
+        vec![],
+        vec![0],
+        bad_point,
+        payload(id, &public.to_sec1_bytes(true)),
+        payload(id, &public.to_sec1_bytes(false)),
+    ] {
+        let expected = crate::PublicKey::from_bytes(Algorithm::Sm2, &raw);
+        for prefix in ["", "0x", "0X"] {
+            let text = format!("{prefix}{}", hex::encode_upper(&raw));
+            assert_eq!(crate::PublicKey::from_hex(Algorithm::Sm2, &text), expected);
+        }
+    }
+    for malformed in ["f", "é", "fG", "00?0", "00a"] {
+        let error = ParseError::Invalid(hex::decode(malformed).unwrap_err().to_string());
+        let text = format!("0X{malformed}");
+        assert_eq!(
+            crate::PublicKey::from_hex(Algorithm::Sm2, &text),
+            Err(error.clone())
+        );
+        assert_eq!(crate::Signature::try_from_hex(&text), Err(error));
+    }
+    for bytes in [&[][..], &[0; 64], &[1; 64]] {
+        let text = hex::encode(bytes);
+        assert_eq!(crate::Signature::from_hex(&text).unwrap().payload(), bytes);
+        assert_eq!(
+            crate::Signature::try_from_hex(&text),
+            crate::Signature::try_from_bytes(bytes)
+        );
+    }
+}

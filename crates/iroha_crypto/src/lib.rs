@@ -2172,6 +2172,20 @@ impl PublicKey {
     /// - If the given payload is not hex encoded
     /// - If the given payload is not a valid private key
     pub fn from_hex(algorithm: Algorithm, payload: impl AsRef<str>) -> Result<Self, ParseError> {
+        #[cfg(feature = "sm")]
+        if algorithm == Algorithm::Sm2 {
+            let pairs = raw_hex_pairs(payload.as_ref().as_bytes())?;
+            // Decode the envelope directly behind its retained algorithm tag.
+            // A failed point or identifier check still wipes the decoded buffer.
+            let mut bytes = Zeroizing::new(vec![0; 1 + pairs.len()]);
+            let (tag, envelope) = bytes.split_first_mut().expect("allocated algorithm tag");
+            *tag = PublicKeyCompact::algorithm_tag(algorithm);
+            multihash::decode_hex_pairs(pairs, envelope);
+            parse_public_key_material(algorithm, envelope)?;
+            return Ok(Self(PublicKeyCompact {
+                algorithm_and_payload: ConstVec::new(core::mem::take(&mut *bytes)),
+            }));
+        }
         let payload = Zeroizing::new(hex_decode(payload.as_ref())?);
         Self::from_bytes(algorithm, payload.as_slice())
     }
@@ -2818,8 +2832,18 @@ impl PrivateKey {
     /// - If the given payload is not hex encoded
     /// - If the given payload is not a valid private key
     pub fn from_hex(algorithm: Algorithm, payload: impl AsRef<str>) -> Result<Self, ParseError> {
-        let payload = Zeroizing::new(hex_decode(payload.as_ref())?);
-        Self::from_bytes(algorithm, payload.as_slice())
+        let pairs = raw_hex_pairs(payload.as_ref().as_bytes())?;
+        let decode = |buffer: &mut [u8]| {
+            multihash::decode_hex_pairs(pairs, buffer);
+            Self::from_bytes(algorithm, buffer)
+        };
+        // A 64-byte buffer covers a standard SM2 envelope and the common raw scalars.
+        if pairs.len() <= 64 {
+            let mut buffer = Zeroizing::new([0; 64]);
+            decode(&mut buffer[..pairs.len()])
+        } else {
+            decode(&mut Zeroizing::new(vec![0; pairs.len()])[..])
+        }
     }
     /// Get the digital signature algorithm of the private key
     pub fn algorithm(&self) -> Algorithm {
@@ -3222,15 +3246,20 @@ impl From<Vec<u8>> for SessionKey {
         Self::new(payload)
     }
 }
-/// Shim for decoding hexadecimal strings
+/// Decode optional 0x-prefixed raw payloads into one exactly sized buffer.
 pub(crate) fn hex_decode<T: AsRef<[u8]> + ?Sized>(payload: &T) -> Result<Vec<u8>, ParseError> {
-    let bytes = payload.as_ref();
-    let trimmed = if bytes.len() >= 2 && bytes[0] == b'0' && matches!(bytes[1], b'x' | b'X') {
-        &bytes[2..]
-    } else {
-        bytes
+    let pairs = raw_hex_pairs(payload.as_ref())?;
+    let mut bytes = vec![0; pairs.len()];
+    multihash::decode_hex_pairs(pairs, &mut bytes);
+    Ok(bytes)
+}
+
+fn raw_hex_pairs(bytes: &[u8]) -> Result<&[[u8; 2]], ParseError> {
+    let digits = match bytes {
+        [b'0', b'x' | b'X', digits @ ..] => digits,
+        _ => bytes,
     };
-    hex::decode(trimmed).map_err(|err| ParseError::Invalid(err.to_string()))
+    multihash::checked_hex_pairs(digits).map_err(|err| ParseError::Invalid(err.to_string()))
 }
 pub mod error {
     //! Module containing errors
