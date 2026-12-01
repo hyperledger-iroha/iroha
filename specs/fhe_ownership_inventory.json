@@ -12321,7 +12321,17 @@
      "kind": "test",
      "literals": ["registered_hkdf_identifier_app"],
      "test_only": true
-    }
+    },
+    {"path": "formal/lean/Iroha/Isi/Identity/Claim.lean", "kind": "source_anchor", "literals": ["hkdf_identifier_execution_metadata_v1"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/Policy.lean", "kind": "source_anchor", "literals": ["g.backend == .hkdf"]},
+    {
+     "path": "formal/lean/Iroha/Isi/Identity/State.lean",
+     "kind": "source_anchor",
+     "literals": ["inductive Backend where | hkdf | bfvAffine | bfvProgrammed"]
+    },
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "kind": "source_anchor", "literals": ["def prog : Program := ⟨5, alice, .hkdf"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "kind": "source_anchor", "literals": ["⟨5, alice, .hkdf, false, .hkdf"]},
+    {"path": "formal/lean/report.json", "kind": "source_anchor", "literals": ["Iroha.Isi.Identity.Backend.hkdf"]}
    ],
    "consumer_evidence": [
     {
@@ -13071,6 +13081,16 @@
    "registered": false,
    "purpose": "Vendored upstream source metadata or generated table; preserved transport dependency, not a RAM-LFE artifact.",
    "evidence": {"path": "vendor/nearby/verify_source.py", "literal": "UPSTREAM.json"}
+  },
+  {
+   "path": "formal/lean/anchors.json",
+   "kind": "source_checked_inventory",
+   "evidence": {"path": "scripts/formal/isi_catalog.py", "literal": "ANCHORS = LEAN / \"anchors.json\""}
+  },
+  {
+   "path": "formal/lean/report.json",
+   "kind": "source_checked_inventory",
+   "evidence": {"path": "scripts/formal/isi_catalog.py", "literal": "REPORT = LEAN / \"report.json\""}
   }
  ],
  "generated_sdk_code": {
@@ -16279,6 +16299,98 @@
    "tasks": ["C.8", "B.2"],
    "summary": "Ordinary acyclic FastPQ to iroha_fhe dependency and explicit integration-test registration for the canonical RNS relation.",
    "files": [{"path": "crates/fastpq_prover/Cargo.toml", "patterns": ["fhe", "rns"]}]
+  },
+  {
+   "id": "formal.lean.root",
+   "component": "formal/lean",
+   "role": "tooling",
+   "tasks": ["V.1"],
+   "summary": "The Lean build root imports the SoraCloud FHE instruction model.",
+   "files": [{"path": "formal/lean/Iroha.lean", "patterns": ["fhe"]}]
+  },
+  {
+   "id": "formal.lean.identity",
+   "component": "formal/lean",
+   "role": "tooling",
+   "tasks": ["R.6", "R.4"],
+   "summary": "Identity instruction models and their witnesses specify RAM-LFE program policy, plaintext HKDF selection and refusal of unsupported backends.",
+   "files": [
+    {"path": "formal/lean/Iroha/Isi/Identity/Catalog.lean", "patterns": ["ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/Claim.lean", "patterns": ["hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/Policy.lean", "patterns": ["hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/State.lean", "patterns": ["bfv", "hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "patterns": ["hkdf"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "patterns": ["hkdf", "ram_lfe"]}
+   ]
+  },
+  {
+   "id": "formal.lean.privacy_keys",
+   "component": "formal/lean",
+   "role": "tooling",
+   "tasks": ["C.5", "V.1"],
+   "summary": "Privacy registry and world-key models describe supported proof systems and the FHE/BFV key policy.",
+   "files": [
+    {"path": "formal/lean/Iroha/Isi/Privacy/Registry.lean", "patterns": ["mkhe"]},
+    {"path": "formal/lean/Iroha/Isi/Privacy/WorldKeyValidation.lean", "patterns": ["bfv", "fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Privacy/WorldKeys.lean", "patterns": ["fhe"]}
+   ]
+  },
+  {
+   "id": "formal.lean.bootle_witness",
+   "component": "formal/lean",
+   "role": "tooling",
+   "tasks": ["C.2", "P.13"],
+   "summary": "The issuer-policy witness uses the Bootle-Lantern negacyclic matrix convention.",
+   "files": [{"path": "formal/lean/Iroha/Isi/Witness/PrivacyBootle.lean", "patterns": ["negacyclic"]}]
+  },
+  {
+   "id": "formal.lean.registry_permissions",
+   "component": "formal/lean",
+   "role": "tooling",
+   "tasks": ["C.6", "C.7"],
+   "summary": "Registry models specify issuance, delegation and role membership for the SoraCloud FHE governance permission.",
+   "files": [
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionBuiltins.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionGrants.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionPolicy.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionRoles.lean", "patterns": ["fhe"]}
+   ]
+  },
+  {
+   "id": "formal.lean.soracloud",
+   "component": "formal/lean",
+   "role": "tooling",
+   "tasks": ["C.6", "C.7", "C.9"],
+   "summary": "The SoraCloud models and service witness specify service state, decryption policy and the first-release refusal of FHE registration, rotation and execution.",
+   "files": [
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Admit.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Base.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Decryption.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Deploy.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Family.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/FamilyReach.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Fhe.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/HostingTypes.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/LeaseRules.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Materials.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Reach.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/ServiceTypes.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/StateMutation.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Upgrade.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Witness.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/SoracloudService.lean", "patterns": ["fhe"]}
+   ]
+  },
+  {
+   "id": "formal.lean.corpus",
+   "component": "formal/lean",
+   "role": "inventory",
+   "tasks": ["V.1"],
+   "summary": "The Lean corpus records Rust source anchors and generated theorem, definition and witness names for the audited instruction models.",
+   "files": [
+    {"path": "formal/lean/anchors.json", "patterns": ["fhe", "mkhe", "ram_lfe"]},
+    {"path": "formal/lean/report.json", "patterns": ["fhe", "hkdf", "mkhe", "ram_lfe"]}
+   ]
   }
  ]
 }

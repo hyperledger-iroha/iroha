@@ -7339,7 +7339,7 @@
    "owner": ["P.2", "T.1"],
    "path": "crates/iroha_core_privacy/src/privacy_verifier.rs",
    "symbol": "validate_compiled_privacy_profile_v1(context.profile).map_err(|source| {",
-   "line": 615,
+   "line": 612,
    "summary": "A pool is bound to the exact compiled semantic parameter, verifier, statement schema and engine-manifest identities. Correcting a relation can change those identities. No instruction migrates the notes of an existing pool or releases its reserve under the replaced relation.",
    "required": "State the correction path per pool with T.1's cutover: either a fresh-genesis cutover that says what happens to pool reserves, or a governed exit instruction with an independent ledger invariant."
   },
@@ -7361,7 +7361,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
    "symbol": "} else if let Some(commitments) = self.bootstrap.initial_note_commitments() {",
    "within": "impl Execute for BootstrapPrivacyProofManagedPoolV1 {",
-   "line": 1374,
+   "line": 1378,
    "summary": "A private-IVM pool is bootstrapped with a non-empty set of genesis note commitments chosen by governance. Their hidden value is matched by no reserve deposit and consumes no committed issuance allowance, although the pool has a transparent exit. Bootstrap starts the reserve's funded allowance at zero, so a genesis note can be withdrawn only from allowance that verified deposits funded: it is paid by other depositors.",
    "required": "Shielded value seeded at bootstrap is matched by an equal reserve deposit when the pool is admitted, or the genesis set carries a committed public amount (finding R6-22, item 2)."
   },
@@ -7372,7 +7372,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
    "symbol": "if let Some(outputs) = self.bootstrap.initial_fcmp_outputs() {",
    "within": "impl Execute for BootstrapPrivacyProofManagedPoolV1 {",
-   "line": 1348,
+   "line": 1352,
    "summary": "The whole supply of an FCMP++ pool is the hidden value of the genesis outputs governance supplies at bootstrap. No public figure, committed allowance or backing asset movement bounds it.",
    "required": "State the issuance source of the pool: a committed public supply figure the bootstrap is checked against, or a funded bridge with its own invariant (plan: an added bridge requires explicit economics)."
   },
@@ -7393,7 +7393,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
    "symbol": "bootstrap.total_supply,",
    "within": "pub(crate) fn execute_pgc_bootstrap(",
-   "line": 1812,
+   "line": 1816,
    "summary": "The total supply of an Anonymous PGC pool is a public number governance chooses at bootstrap. It is bound to no asset definition and consumes no committed issuance allowance; the bootstrap proof is the only check that the encrypted balances sum to it.",
    "required": "Name what a PGC unit is: bind the pool to an asset and a committed allowance, or state that the units are pool-local with no claim on any asset."
   },
@@ -7414,7 +7414,7 @@
    "path": "crates/iroha_core/src/private_settlement/global_state.rs",
    "symbol": "verify_private_settlement_receipt_v1(receipt)",
    "within": "pub fn plan_private_settlement_receipt_v1(",
-   "line": 790,
+   "line": 803,
    "summary": "The ledger finalizes a settlement from committee certificates. The leg proofs, and with them conservation inside a leg and across the legs of a bundle, are checked only by the committee validators off the instruction path; the carrier omits the proofs. Nothing on the ledger relates the value leaving one pool to the value entering another.",
    "required": "P.20 puts spend authorization and conservation in a relation the ledger verifies, or P.2 names the public quantity that is conserved across legs."
   },
@@ -7445,7 +7445,7 @@
    "owner": ["P.9"],
    "path": "crates/iroha_core/src/state/zk_asset_state.rs",
    "symbol": "pub fn push_commitments(",
-   "line": 264,
+   "line": 273,
    "summary": "Confidential assets have committed pool state (commitments, nullifiers, root history, an unshield key binding) and policy modes, and no shield, transfer or unshield instruction: nothing in the tree appends a commitment or consumes a nullifier of this pool outside tests.",
    "required": "P.9 delivers the three instructions with amount, authority and conservation effects, and a per-asset public reserve or supply ledger so that cumulative unshields cannot exceed shields (finding R6-22, item 1)."
   },
@@ -7476,7 +7476,7 @@
    "owner": ["P.8"],
    "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
    "symbol": "fn ensure_qualified_standalone_zk_relation_v1() -> Result<(), Error> {",
-   "line": 1263,
+   "line": 1351,
    "summary": "A ZK ballot is refused before any proof is dispatched, so its bond lock cannot run.",
    "required": "P.8 delivers the ballot relation; the bond lock stays the exact transfer into escrow the plain ballot uses."
   },
