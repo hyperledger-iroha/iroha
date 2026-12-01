@@ -52,7 +52,7 @@ fn server(owner: &ReservedHttpListeners, endpoints: &[url::Url]) -> UnavailableP
         .iter()
         .map(|loan| loan.clone_listener().unwrap())
         .collect();
-    UnavailablePeers::from_listeners(listeners, loans)
+    UnavailablePeers::from_listeners(listeners, loans, Default::default())
 }
 
 fn assert_reserved(endpoints: &[url::Url]) {

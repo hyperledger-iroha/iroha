@@ -441,15 +441,36 @@ fn peer_start_reuses_checkpoint_imports_across_six_material_reads() {
     let _guard = crate::managed::native_test_guard();
     let fixture = Genuine::new("six-peer-start-checks", false, false);
     let mut reads = fixture.owner.catalog_launch_reads();
-    let mut counts = Vec::new();
+    // A cold concurrent insert may legitimately lose a try_write race. Import each
+    // original in order so the six parallel validations start from a known warm cache.
+    for plan in &fixture.selection.plans {
+        let provider = plan.provider_id();
+        let custody = ManagedStreamTokenCustody::open_existing_from_original(
+            &fixture.owner.authority,
+            provider,
+            reads.imports.as_ref(),
+        )
+        .unwrap()
+        .unwrap();
+        let policy = fixture.selection.policies.provider(provider).unwrap();
+        assert!(
+            custody
+                .inspect_local_initial_interval_if_present(&policy.custody)
+                .unwrap()
+                .is_some()
+        );
+    }
+    let cold_imports = reads.imports.as_ref().unwrap().test_import_attempts();
+    assert!(cold_imports > 0);
     for _ in 0..6 {
         fixture
             .owner
             .validate_catalog_launch(&fixture.prepared, &fixture.catalog, Some(&mut reads))
             .unwrap();
-        counts.push(reads.imports.as_ref().unwrap().test_import_attempts());
+        assert_eq!(
+            reads.imports.as_ref().unwrap().test_import_attempts(),
+            cold_imports
+        );
     }
-    assert!(counts[0] > 0);
-    assert_eq!(counts, [counts[0]; 6]);
     no_http(&fixture.peers());
 }

@@ -61,7 +61,7 @@ impl SignerOperationStateSourceV1 for CountedSource {
         &self,
         request: &SignerOperationReservationRequestV1<'_>,
         review: &SignerStreamTokenReservationReviewV1<'_>,
-    ) -> Result<SignerOperationReservationV1, SignerOperationErrorV1> {
+    ) -> Result<SignerStreamTokenReservedV1, SignerOperationErrorV1> {
         self.entering(None);
         self.inner.reserve_stream_token(request, review)
     }

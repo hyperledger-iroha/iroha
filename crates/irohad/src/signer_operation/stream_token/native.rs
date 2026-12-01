@@ -206,7 +206,7 @@ impl SignerOperationStateSourceV1 for NativeStreamTokenSourceV1 {
         &self,
         request: &SignerOperationReservationRequestV1<'_>,
         review: &SignerStreamTokenReservationReviewV1<'_>,
-    ) -> Result<SignerOperationReservationV1, SignerOperationErrorV1> {
+    ) -> Result<SignerStreamTokenReservedV1, SignerOperationErrorV1> {
         let (body, expected) =
             prepare_stream_token_signing_payload_v1(review.signing_payload(), &self.binding)
                 .map_err(|_| SignerOperationErrorV1::InvalidOperation)?;
@@ -234,8 +234,10 @@ impl SignerOperationStateSourceV1 for NativeStreamTokenSourceV1 {
         }
         let reservation = row.operation.reservation;
         let reviewed = row.operation.reviewed;
-        self.checked_context(&self.checked(&reviewed, Phase::BeforeProvider(row))?)?;
-        Ok(reservation)
+        let recorded_at = row.reserved_execution.recorded_at_unix_ms;
+        let custody =
+            self.checked_context(&self.checked(&reviewed, Phase::BeforeProvider(row))?)?;
+        SignerStreamTokenReservedV1::from_finalized(reservation, recorded_at, custody)
     }
     fn observe_reserved(
         &self,

@@ -10,12 +10,15 @@ use crate::{
         },
         service_authority::{NetworkPurpose, ServiceAuthority},
         service_policies::GeneratedProviderPolicies,
-        stream_token_custody::{ManagedStreamTokenCustody, RetainedCustodyEnrollment},
+        stream_token_custody::{
+            DiscoveryCustody, ManagedStreamTokenCustody, RetainedCustodyEnrollment,
+        },
     },
 };
 use iroha_data_model::sorafs::{
     capacity::ProviderId,
     provider_admission::discovery::account_read::VerifiedAccountReadProviderV1,
+    stream_token_custody::proof::StreamTokenCustodyProofV1,
 };
 use iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock;
 use iroha_storage_client::musubi_archive_fetch::GeneratedLocalProviderTransportV1;
@@ -124,7 +127,12 @@ fn observe_generated_service(
     let (current, block) = discover(&mut owner, provider, deadline)
         .map_err(|_| invalid("fresh native generated provider discovery is unavailable"))?;
     request
-        .verify_custody(&owner, policies, &block, deadline)?
+        .verify_custody(
+            &open_observation_custody(&owner, provider)?,
+            policies,
+            &block,
+            deadline,
+        )?
         .ok_or_else(|| invalid("current generated provider custody is unavailable"))?;
     request.bind(&owner, policies, current, &block, deadline)
 }
@@ -163,22 +171,43 @@ impl ServiceRead<'_> {
 
     fn verify_custody(
         self,
-        owner: &ServiceAuthority,
+        custody: &ManagedStreamTokenCustody,
         policies: &GeneratedProviderPolicies,
         block: &VerifiedSumeragiBlock,
         deadline: Instant,
     ) -> Result<Option<()>> {
         // Only the custody owner qualifies the retained enrollment at the certified Global cut.
-        ManagedStreamTokenCustody::open_existing_from_original(owner, self.provider, None)?
-            .ok_or_else(|| invalid("original provider custody is absent"))?
-            .verify_current_enrollment_at(
-                self.enrollment,
-                &policies.custody,
-                self.required.height,
-                *self.required.block_hash.as_ref(),
-                block,
-                deadline,
-            )
+        custody.verify_current_enrollment_at(
+            self.enrollment,
+            &policies.custody,
+            self.required.height,
+            *self.required.block_hash.as_ref(),
+            block,
+            deadline,
+        )
+    }
+
+    fn read_discovery_and_custody(
+        self,
+        owner: &ServiceAuthority,
+        custody: &DiscoveryCustody<'_>,
+        block: &VerifiedSumeragiBlock,
+        deadline: Instant,
+    ) -> Result<Option<VerifiedAccountReadProviderV1>> {
+        custody.verify_enrollment(
+            self.enrollment,
+            crate::managed::stream_token_custody::EnrollmentFloor {
+                height: self.required.height,
+                block_hash: *self.required.block_hash.as_ref(),
+            },
+            block,
+            deadline,
+            || {
+                read_discovery_at(owner, self.provider, block, deadline).map_err(|_| {
+                    invalid("fresh native generated provider discovery is unavailable")
+                })
+            },
+        )
     }
 
     fn bind(
@@ -268,6 +297,14 @@ impl ServiceRead<'_> {
     }
 }
 
+fn open_observation_custody(
+    owner: &ServiceAuthority,
+    provider: ProviderId,
+) -> Result<ManagedStreamTokenCustody> {
+    ManagedStreamTokenCustody::open_existing_from_original(owner, provider, None)?
+        .ok_or_else(|| invalid("original provider custody is absent"))
+}
+
 /// The original three storage seats read the same freshly authenticated Global block. Each
 /// worker still verifies the complete provider row and signer custody independently. The
 /// network journal has one owner, and all workers join before its final source check.
@@ -321,33 +358,42 @@ pub(in crate::managed) fn observe_generated_service_set(
         Some(renderer) => renderer.open_observation(prepared)?,
         None => ServiceAuthority::open_network(prepared, NetworkPurpose::ServiceObservation)?,
     };
-    owner.validate_profile()?;
     let result = read_current_service_rows(
         &mut owner,
         deadline,
         |owner| {
+            // Validate the common network profile once per round and open all three original
+            // custody locks before choosing the live height. Successful rows recheck the profile
+            // and their independent custody owners before the final joined revalidation.
+            owner.validate_profile()?;
+            crate::managed::provider_round::run(
+                [0, 1, 2],
+                true,
+                |slot| {
+                    let provider = requests[slot].provider;
+                    owner.provider_inventory(provider)?;
+                    let custody = open_observation_custody(owner, provider)?
+                        .prepare_discovery(&policies.providers[slot].custody, deadline)?;
+                    Ok((slot, custody))
+                },
+                || invalid("generated provider custody worker failed"),
+            )
+        },
+        |owner| {
             discovery_cut(owner, deadline)
                 .map_err(|_| invalid("fresh native generated provider discovery is unavailable"))
         },
-        |owner, block| {
-            let read = |slot: usize| {
+        |owner, block, custody| {
+            let read = |(slot, custody): (usize, DiscoveryCustody<'_>)| {
                 let request = requests[slot];
-                owner.provider_inventory(request.provider)?;
-                owner.validate_profile()?;
                 let policies = &policies.providers[slot];
-                let current = read_service_proofs(
-                    || {
-                        read_discovery_at(owner, request.provider, block, deadline).map_err(|_| {
-                            invalid("fresh native generated provider discovery is unavailable")
-                        })
-                    },
-                    || request.verify_custody(owner, policies, block, deadline),
-                )?;
+                let current =
+                    request.read_discovery_and_custody(owner, &custody, block, deadline)?;
                 current
                     .map(|value| request.bind(owner, policies, value, block, deadline))
                     .transpose()
             };
-            crate::managed::provider_round::run([0, 1, 2], true, read, || {
+            crate::managed::provider_round::run(custody, true, read, || {
                 invalid("generated provider proof worker failed")
             })
         },
@@ -357,40 +403,14 @@ pub(in crate::managed) fn observe_generated_service_set(
     result
 }
 
-// Both endpoints serve only their live height. Start the independent custody proof while
-// obtaining discovery at the same immutable cut. Every worker is joined, including on a
-// refusal. Exact current-proof unavailability from either endpoint permits one whole-set
-// re-read at a newer certified cut. Any verification, transport or local refusal ends the turn.
-fn read_service_proofs<T>(
-    discovery: impl FnOnce() -> Result<Option<T>>,
-    custody: impl FnOnce() -> Result<Option<()>> + Send,
-) -> Result<Option<T>> {
-    if norito::core::decode_limits_active() {
-        return match discovery()? {
-            Some(current) => Ok(custody()?.map(|()| current)),
-            None => Ok(None),
-        };
-    }
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .spawn_scoped(scope, custody)
-            .map_err(|_| invalid("generated provider custody worker unavailable"))?;
-        let current = discovery();
-        let verified = worker
-            .join()
-            .map_err(|_| invalid("generated provider custody worker failed"))?;
-        let current = current?;
-        Ok(verified?.and(current))
-    })
-}
-
-// Each round reads every provider at one certified height. A typed current-height
-// refusal can race successive commits, so retry only on a strictly advancing cut.
-fn read_current_service_rows<T>(
+// Each fresh quorum may select the same decision while a validator catches up or a
+// snapshot becomes available. Discard all partial rows before retrying that decision.
+fn read_current_service_rows<T, C>(
     owner: &mut ServiceAuthority,
     deadline: Instant,
+    mut prepare_custody: impl FnMut(&ServiceAuthority) -> Result<C>,
     mut cut: impl FnMut(&mut ServiceAuthority) -> Result<VerifiedSumeragiBlock>,
-    mut read: impl FnMut(&ServiceAuthority, &VerifiedSumeragiBlock) -> Result<[Option<T>; 3]>,
+    mut read: impl FnMut(&ServiceAuthority, &VerifiedSumeragiBlock, C) -> Result<[Option<T>; 3]>,
 ) -> Result<[T; 3]> {
     use std::io::Write as _;
 
@@ -398,27 +418,34 @@ fn read_current_service_rows<T>(
     let mut previous = None;
     for _ in 0..MAX_ROUNDS {
         require_deadline(deadline)?;
+        let custody_started = Instant::now();
+        let custody = prepare_custody(owner)?;
+        require_deadline(deadline)?;
         let started = Instant::now();
         let block = cut(owner)?;
         let height = block.height();
-        if previous.is_some_and(|last| height <= last) {
+        let decision = (height, block.header().hash(), block.context_id());
+        if let Some((last_height, _, _)) = previous
+            && (height < last_height || (height == last_height && Some(decision) != previous))
+        {
             break;
         }
         require_deadline(deadline)?;
         let rows_started = Instant::now();
-        let rows = read(owner, &block)?;
+        let rows = read(owner, &block, custody)?;
         require_deadline(deadline)?;
         if let [Some(a), Some(b), Some(c)] = rows {
             return Ok([a, b, c]);
         }
         let _ = writeln!(
             std::io::stderr().lock(),
-            "generated discovery current rows unavailable height={} cut_ms={} rows_ms={}",
+            "generated discovery current rows unavailable height={} cut_ms={} rows_ms={} custody_ms={}",
             height,
             rows_started.duration_since(started).as_millis(),
             rows_started.elapsed().as_millis(),
+            started.duration_since(custody_started).as_millis(),
         );
-        previous = Some(height);
+        previous = Some(decision);
     }
     Err(invalid(
         "fresh native generated provider discovery is unavailable",
@@ -450,7 +477,7 @@ fn discover(
         .validate_profile()
         .map_err(|_| MusubiArchiveDiscoveryErrorV1::Rejected)?;
     let block = discovery_cut(owner, deadline)?;
-    let verified = read_discovery_at(owner, provider, &block, deadline)?
+    let (verified, _) = read_discovery_at(owner, provider, &block, deadline)?
         .ok_or(MusubiArchiveDiscoveryErrorV1::Unavailable)?;
     Ok((verified, block))
 }
@@ -481,7 +508,10 @@ fn read_discovery_at(
     provider: ProviderId,
     block: &VerifiedSumeragiBlock,
     deadline: Instant,
-) -> std::result::Result<Option<VerifiedAccountReadProviderV1>, MusubiArchiveDiscoveryErrorV1> {
+) -> std::result::Result<
+    Option<(VerifiedAccountReadProviderV1, StreamTokenCustodyProofV1)>,
+    MusubiArchiveDiscoveryErrorV1,
+> {
     check_deadline(deadline)?;
     let schema = iroha_core::state::State::native_world_schema_hashes_v1()
         .map_err(|_| MusubiArchiveDiscoveryErrorV1::Unavailable)?;
@@ -501,7 +531,12 @@ fn read_discovery_at(
         let now = now_ms().inspect_err(|_| only_current_unavailable = false)?;
         client
             .with_request_deadline(selected_deadline)
-            .get_account_read_provider_discovery(provider, schema.as_slice(), block, now)
+            .get_account_read_provider_discovery_with_custody_originals(
+                provider,
+                schema.as_slice(),
+                block,
+                now,
+            )
             .map_err(|error| {
                 only_current_unavailable &= error
                     .downcast_ref::<iroha::client::ProviderDiscoveryUnavailable>()
@@ -510,7 +545,7 @@ fn read_discovery_at(
             })
     });
     check_deadline(deadline)?;
-    let verified = match result {
+    let (verified, originals) = match result {
         Ok(verified) => verified,
         Err(_) if only_current_unavailable => return Ok(None),
         Err(_) => return Err(MusubiArchiveDiscoveryErrorV1::Unavailable),
@@ -532,7 +567,7 @@ fn read_discovery_at(
         .validate_profile()
         .map_err(|_| MusubiArchiveDiscoveryErrorV1::Rejected)?;
     check_deadline(deadline)?;
-    Ok(Some(verified))
+    Ok(Some((verified, originals)))
 }
 
 #[cfg(test)]

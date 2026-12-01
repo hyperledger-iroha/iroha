@@ -129,11 +129,13 @@ impl StreamTokenGatewayAdmissionProviderV1 for ProbeProvider {
         &self,
         max_items: u32,
         deadline: Instant,
+        foreground_digest: &dyn Fn() -> Option<[u8; 32]>,
     ) -> Result<
         crate::sorafs::StreamTokenGatewayReconciliationReadV1,
         StreamTokenGatewayAdmissionErrorV1,
     > {
-        self.inner.pending_for_background(max_items, deadline)
+        self.inner
+            .pending_for_background(max_items, deadline, foreground_digest)
     }
     fn acknowledge(
         &self,

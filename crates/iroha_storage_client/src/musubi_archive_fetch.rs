@@ -139,6 +139,7 @@ pub struct MusubiArchiveRuntimeErrorV1 {
     code: &'static str,
     integrity_surface: Option<MusubiArchiveRuntimeIntegritySurfaceV1>,
     account_token_pending: bool,
+    request_timed_out: bool,
 }
 impl MusubiArchiveRuntimeErrorV1 {
     const fn new(
@@ -151,12 +152,27 @@ impl MusubiArchiveRuntimeErrorV1 {
             code,
             integrity_surface,
             account_token_pending: false,
+            request_timed_out: false,
         }
     }
     /// The authenticated account-token endpoint acknowledged this exact paid operation.
     #[must_use]
     pub const fn is_account_token_pending(&self) -> bool {
         self.account_token_pending
+    }
+
+    /// A local HTTP deadline elapsed or the upstream returned HTTP 408 or 504.
+    #[must_use]
+    pub const fn request_timed_out(self) -> bool {
+        self.request_timed_out
+    }
+
+    fn with_http_status(mut self, status: StatusCode) -> Self {
+        self.request_timed_out |= matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
+        );
+        self
     }
 
     /// Return the stable retry/integrity classification.
@@ -827,7 +843,9 @@ fn fetch_and_validate_manifest(
         .header("accept", APPLICATION_JSON)
         .header("accept-encoding", "identity")
         .send()
-        .map_err(|_| retryable("MUSUBI_ARCHIVE_MANIFEST_REQUEST_FAILED"))?;
+        .map_err(|error| {
+            http_transport_failure("MUSUBI_ARCHIVE_MANIFEST_REQUEST_FAILED", &error)
+        })?;
     let body = read_json_response(
         response,
         MAX_MANIFEST_RESPONSE_BYTES,
@@ -948,7 +966,9 @@ fn fetch_and_validate_plan(
             .header("accept", APPLICATION_JSON)
             .header("accept-encoding", "identity")
             .send()
-            .map_err(|_| retryable("MUSUBI_ARCHIVE_PLAN_REQUEST_FAILED"))?;
+            .map_err(|error| {
+                http_transport_failure("MUSUBI_ARCHIVE_PLAN_REQUEST_FAILED", &error)
+            })?;
         let body = read_json_response(
             response,
             MAX_PLAN_PAGE_BYTES,
@@ -1328,7 +1348,7 @@ fn mint_stream_token_for_operation(
         .header("accept-encoding", "identity")
         .body(body)
         .send()
-        .map_err(|_| retryable("MUSUBI_ARCHIVE_TOKEN_REQUEST_FAILED"))?;
+        .map_err(|error| http_transport_failure("MUSUBI_ARCHIVE_TOKEN_REQUEST_FAILED", &error))?;
     let accepted = response.status() == reqwest::StatusCode::ACCEPTED;
     let response_headers = response.headers().clone();
     let body = read_json_response(
@@ -1626,14 +1646,20 @@ impl Read for GatewayPayloadReaderV1 {
 }
 fn classify_gateway_fetch_error(error: &GatewayFetchError) -> MusubiArchiveRuntimeErrorV1 {
     match error {
-        GatewayFetchError::Request { .. } | GatewayFetchError::RequestBody { .. } => {
-            retryable("MUSUBI_ARCHIVE_CHUNK_REQUEST_FAILED")
+        GatewayFetchError::Request { source, .. } => {
+            http_transport_failure("MUSUBI_ARCHIVE_CHUNK_REQUEST_FAILED", source)
+        }
+        GatewayFetchError::RequestBody { status, source, .. } => {
+            http_transport_failure("MUSUBI_ARCHIVE_CHUNK_REQUEST_FAILED", source)
+                .with_http_status(*status)
         }
         GatewayFetchError::ExpiredStreamToken { .. } => {
             retryable("MUSUBI_ARCHIVE_STREAM_TOKEN_EXPIRED")
         }
-        GatewayFetchError::ResponseTooLarge { .. }
-        | GatewayFetchError::CacheVersionMismatch { .. } => {
+        GatewayFetchError::ResponseTooLarge { status, .. } => {
+            integrity("MUSUBI_ARCHIVE_CHUNK_RESPONSE_INVALID").with_http_status(*status)
+        }
+        GatewayFetchError::CacheVersionMismatch { .. } => {
             integrity("MUSUBI_ARCHIVE_CHUNK_RESPONSE_INVALID")
         }
         GatewayFetchError::PolicyBlocked { .. } => {
@@ -1643,16 +1669,21 @@ fn classify_gateway_fetch_error(error: &GatewayFetchError) -> MusubiArchiveRunti
             status: StatusCode::NOT_FOUND | StatusCode::GONE,
             ..
         } => unavailable("MUSUBI_ARCHIVE_CHUNK_UNAVAILABLE"),
+        GatewayFetchError::UnexpectedStatus {
+            status: StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT,
+            ..
+        } => MusubiArchiveRuntimeErrorV1 {
+            request_timed_out: true,
+            ..retryable("MUSUBI_ARCHIVE_CHUNK_RETRYABLE")
+        },
         GatewayFetchError::RateLimited { .. }
         | GatewayFetchError::UnexpectedStatus {
             status:
-                StatusCode::REQUEST_TIMEOUT
-                | StatusCode::TOO_EARLY
+                StatusCode::TOO_EARLY
                 | StatusCode::TOO_MANY_REQUESTS
                 | StatusCode::INTERNAL_SERVER_ERROR
                 | StatusCode::BAD_GATEWAY
-                | StatusCode::SERVICE_UNAVAILABLE
-                | StatusCode::GATEWAY_TIMEOUT,
+                | StatusCode::SERVICE_UNAVAILABLE,
             ..
         } => retryable("MUSUBI_ARCHIVE_CHUNK_RETRYABLE"),
         GatewayFetchError::UnexpectedStatus {
@@ -2109,6 +2140,14 @@ fn read_json_response(
             integrity_surface,
         ));
     }
+    read_bounded_json_body(response, maximum, integrity_surface)
+}
+
+fn read_bounded_json_body(
+    response: impl Read,
+    maximum: u64,
+    integrity_surface: MusubiArchiveRuntimeIntegritySurfaceV1,
+) -> Result<Vec<u8>, MusubiArchiveRuntimeErrorV1> {
     let maximum_usize =
         usize::try_from(maximum).map_err(|_| permanent("MUSUBI_ARCHIVE_RESPONSE_LIMIT_INVALID"))?;
     let mut body = Vec::new();
@@ -2117,7 +2156,7 @@ fn read_json_response(
     response
         .take(maximum.saturating_add(1))
         .read_to_end(&mut body)
-        .map_err(|_| retryable("MUSUBI_ARCHIVE_RESPONSE_READ_FAILED"))?;
+        .map_err(|error| http_transport_failure("MUSUBI_ARCHIVE_RESPONSE_READ_FAILED", &error))?;
     if body.is_empty() || body.len() > maximum_usize {
         return Err(surfaced_integrity(
             "MUSUBI_ARCHIVE_RESPONSE_TOO_LARGE",
@@ -2126,6 +2165,41 @@ fn read_json_response(
     }
     Ok(body)
 }
+
+fn http_transport_failure(
+    code: &'static str,
+    mut cause: &(dyn std::error::Error + 'static),
+) -> MusubiArchiveRuntimeErrorV1 {
+    loop {
+        let next = if let Some(error) = cause.downcast_ref::<io::Error>() {
+            if error.kind() == io::ErrorKind::TimedOut {
+                break;
+            }
+            // reqwest's blocking Read wraps body deadlines in io::Error::other.
+            // get_ref() retains the wrapped error itself for typed inspection.
+            error
+                .get_ref()
+                .map(|inner| inner as &(dyn std::error::Error + 'static))
+        } else {
+            if cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+            {
+                break;
+            }
+            cause.source()
+        };
+        let Some(next) = next else {
+            return retryable(code);
+        };
+        cause = next;
+    }
+    MusubiArchiveRuntimeErrorV1 {
+        request_timed_out: true,
+        ..retryable(code)
+    }
+}
+
 fn http_status_error(status: StatusCode, prefix: &'static str) -> MusubiArchiveRuntimeErrorV1 {
     if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
         return unavailable(match prefix {
@@ -2150,7 +2224,8 @@ fn http_status_error(status: StatusCode, prefix: &'static str) -> MusubiArchiveR
             "MUSUBI_ARCHIVE_PLAN" => "MUSUBI_ARCHIVE_PLAN_RETRYABLE",
             "MUSUBI_ARCHIVE_TOKEN" => "MUSUBI_ARCHIVE_TOKEN_RETRYABLE",
             _ => "MUSUBI_ARCHIVE_PROVIDER_RETRYABLE",
-        });
+        })
+        .with_http_status(status);
     }
     permanent(match prefix {
         "MUSUBI_ARCHIVE_MANIFEST" => "MUSUBI_ARCHIVE_MANIFEST_REJECTED",
@@ -3045,6 +3120,7 @@ operator_private_key_file = "provider.key"
         );
         let integrity_error = classify_gateway_fetch_error(&GatewayFetchError::ResponseTooLarge {
             provider: "redacted-provider".to_owned(),
+            status: StatusCode::OK,
             limit: 4 * 1024 * 1024,
         });
         assert_eq!(
@@ -3057,6 +3133,204 @@ operator_private_key_file = "provider.key"
         );
         assert!(!format!("{integrity_error:?}").contains("redacted-provider"));
     }
+    #[test]
+    fn chunk_body_timeout_evidence_preserves_read_and_size_failure_classes() {
+        struct FailedRead(io::ErrorKind);
+        impl Read for FailedRead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+
+        for (status, upstream_timed_out) in [
+            (StatusCode::REQUEST_TIMEOUT, true),
+            (StatusCode::GATEWAY_TIMEOUT, true),
+            (StatusCode::BAD_GATEWAY, false),
+            (StatusCode::OK, false),
+        ] {
+            for kind in [io::ErrorKind::UnexpectedEof, io::ErrorKind::TimedOut] {
+                let source = reqwest::blocking::Body::new(FailedRead(kind))
+                    .buffer()
+                    .unwrap_err();
+                let error = classify_gateway_fetch_error(&GatewayFetchError::RequestBody {
+                    provider: "test".into(),
+                    status,
+                    source,
+                });
+                assert_eq!(error.class(), MusubiArchiveRuntimeFailureClassV1::Retryable);
+                assert_eq!(error.code(), "MUSUBI_ARCHIVE_CHUNK_REQUEST_FAILED");
+                assert_eq!(
+                    error.request_timed_out(),
+                    upstream_timed_out || kind == io::ErrorKind::TimedOut
+                );
+            }
+            let error = classify_gateway_fetch_error(&GatewayFetchError::ResponseTooLarge {
+                provider: "test".into(),
+                status,
+                limit: 4,
+            });
+            assert_eq!(error.class(), MusubiArchiveRuntimeFailureClassV1::Integrity);
+            assert_eq!(error.code(), "MUSUBI_ARCHIVE_CHUNK_RESPONSE_INVALID");
+            assert_eq!(
+                error.integrity_surface(),
+                Some(MusubiArchiveRuntimeIntegritySurfaceV1::ArchiveCommitment)
+            );
+            assert_eq!(error.request_timed_out(), upstream_timed_out);
+        }
+    }
+
+    #[test]
+    fn manifest_and_plan_requests_preserve_transport_deadlines() {
+        // Both genuine GETs reach this listener, which sends no response headers.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let runtime = ProviderRuntimeV1 {
+            local_transport: None,
+            provider: ProviderId::new([0x11; 32]),
+            base_url: Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap(),
+            credential: ProviderCredentialV1::Operator(KeyPair::try_random().unwrap()),
+            http: HttpClient::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(100))
+                .build()
+                .unwrap(),
+        };
+        let fixture: norito::json::Value =
+            norito::json::from_str(include_str!("../../../fixtures/musubi/sdk_v1.json")).unwrap();
+        let route = fixture["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|route| route["id"].as_str() == Some("archive-locations"))
+            .unwrap();
+        let commitment: MusubiArchiveCommitmentV1 =
+            norito::json::from_value(route["response"]["archive"]["commitment"].clone()).unwrap();
+        let manifest = VerifiedManifestV1 {
+            manifest: norito::decode_from_bytes(include_bytes!(
+                "../../../fixtures/sorafs_gateway/1.0.0/manifest_v1.to"
+            ))
+            .unwrap(),
+            payload_digest: [0; 32],
+            chunker_handle: String::new(),
+            chunk_count: 1,
+            file_count: 1,
+        };
+        let pin = ManifestDigest::new([1; 32]);
+        let manifest_error = fetch_and_validate_manifest(&runtime, &pin, &commitment).unwrap_err();
+        let plan_error =
+            fetch_and_validate_plan(&runtime, &pin, &commitment, &manifest).unwrap_err();
+        for (error, code) in [
+            (manifest_error, "MUSUBI_ARCHIVE_MANIFEST_REQUEST_FAILED"),
+            (plan_error, "MUSUBI_ARCHIVE_PLAN_REQUEST_FAILED"),
+        ] {
+            assert_eq!(error.code(), code);
+            assert_eq!(error.class(), MusubiArchiveRuntimeFailureClassV1::Retryable);
+            assert!(error.request_timed_out());
+        }
+    }
+
+    #[test]
+    fn partial_json_response_preserves_a_real_blocking_body_timeout() {
+        use std::{net::TcpListener, sync::mpsc};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let client = HttpClient::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let (finished, keep_open) = mpsc::channel();
+        let peer = thread::spawn(move || {
+            let limit = Duration::from_secs(10);
+            let until = Instant::now() + limit;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < until =>
+                    {
+                        thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(error) => panic!("loopback accept failed: {error}"),
+                }
+            };
+            stream.set_write_timeout(Some(limit)).unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n{").unwrap();
+            keep_open.recv_timeout(limit).unwrap();
+        });
+        let response = client.get(url).send().unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(response.content_length(), Some(3));
+        let error =
+            read_bounded_json_body(response, 64, MusubiArchiveRuntimeIntegritySurfaceV1::Other)
+                .unwrap_err();
+        finished.send(()).unwrap();
+        peer.join().unwrap();
+        assert_eq!(error.code(), "MUSUBI_ARCHIVE_RESPONSE_READ_FAILED");
+        assert_eq!(error.class(), MusubiArchiveRuntimeFailureClassV1::Retryable);
+        assert!(error.request_timed_out());
+        let reset = http_transport_failure(
+            "MUSUBI_ARCHIVE_RESPONSE_READ_FAILED",
+            &io::Error::new(io::ErrorKind::ConnectionReset, "timeout"),
+        );
+        assert!(!reset.request_timed_out());
+    }
+
+    #[test]
+    fn provider_readback_preserves_token_refusal_chunk_timeout_and_denial() {
+        let token = http_status_error(StatusCode::SERVICE_UNAVAILABLE, "MUSUBI_ARCHIVE_TOKEN");
+        assert_eq!(token.code(), "MUSUBI_ARCHIVE_TOKEN_RETRYABLE");
+        assert!(!token.request_timed_out());
+        // The listener holds the connection without sending response headers.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let transport = HttpClient::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap()
+            .get(format!("http://{}/", listener.local_addr().unwrap()))
+            .send()
+            .unwrap_err();
+        let timeout = classify_gateway_fetch_error(&GatewayFetchError::Request {
+            provider: "private-provider".into(),
+            source: transport,
+        });
+        assert_eq!(timeout.code(), "MUSUBI_ARCHIVE_CHUNK_REQUEST_FAILED");
+        assert!(timeout.request_timed_out());
+        for (status, code, timed_out) in [
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                "MUSUBI_ARCHIVE_CHUNK_RETRYABLE",
+                true,
+            ),
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                "MUSUBI_ARCHIVE_CHUNK_RETRYABLE",
+                true,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "MUSUBI_ARCHIVE_CHUNK_RETRYABLE",
+                false,
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                "MUSUBI_ARCHIVE_CHUNK_REQUEST_REJECTED",
+                false,
+            ),
+        ] {
+            let error = classify_gateway_fetch_error(&GatewayFetchError::UnexpectedStatus {
+                provider: "private-provider".into(),
+                status,
+                body: Some("private response".into()),
+            });
+            assert_eq!(error.code(), code);
+            assert_eq!(error.request_timed_out(), timed_out);
+            assert!(!format!("{error:?}").contains("private"));
+        }
+    }
+
     #[test]
     fn integrity_errors_bind_closed_metric_surface_without_string_classification() {
         assert_eq!(

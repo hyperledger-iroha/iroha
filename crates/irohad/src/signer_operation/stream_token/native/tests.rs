@@ -628,6 +628,15 @@ fn commit_native_with_timing(
 
 #[test]
 fn native_software_issue_and_recovery_execute_exact_signed_queue_operations() {
+    issue_and_recover(61);
+}
+
+#[test]
+fn long_lived_token_uses_one_execution_bounded_reservation() {
+    issue_and_recover(900);
+}
+
+fn issue_and_recover(token_lifetime_secs: u64) {
     let mut fixture = Fixture::new_at(now_ms() - 5_000);
     let (_directory, storage) = config(&fixture);
     let state = fixture.state.clone();
@@ -678,7 +687,7 @@ fn native_software_issue_and_recovery_execute_exact_signed_queue_operations() {
         },
         profile_handle: "sorafs.sf1@1.0.0".into(),
         max_streams: 2,
-        ttl_epoch: now + 60,
+        ttl_epoch: now - 1 + token_lifetime_secs,
         rate_limit_bytes: 1024,
         issued_at: now - 1,
         requests_per_minute: 60,

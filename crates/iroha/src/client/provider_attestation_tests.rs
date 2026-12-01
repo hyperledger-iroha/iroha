@@ -134,7 +134,11 @@ fn provider_attestation_missing_endpoint_is_not_native_absence_and_statuses_do_n
                 .with_test_http_transport(http)
                 .get_sorafs_provider_attestation(key)
         });
-        assert!(read.is_err());
+        let error = read.expect_err("failed inventory reads carry the exact HTTP status");
+        assert_eq!(
+            error.downcast_ref::<crate::Error>().unwrap().http_status(),
+            Some(status.as_u16())
+        );
         assert_eq!(calls.len(), 1);
     }
     let malformed = crate::http::Response::builder()

@@ -179,7 +179,7 @@ fn renewal_record_attempt(delay_before_provider: bool) {
              before_commit={before_commit}, before_finalized={before_finalized}, \
              returned_at={returned_at}, result={result:?}"
         );
-        assert_eq!(result.unwrap(), row.operation.reservation);
+        assert_eq!(result.unwrap().reservation, row.operation.reservation);
     }
     let retained = capture_stream_token_authority_v1(
         &fixture.state.view(),

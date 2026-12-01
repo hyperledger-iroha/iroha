@@ -12341,6 +12341,7 @@ dependencies = [
  "rand 0.10.3",
  "rand_chacha 0.10.0",
  "rand_distr",
+ "rayon",
  "reqwest",
  "sha2 0.11.1",
  "sorafs_car",
@@ -12357,6 +12358,7 @@ dependencies = [
  "tower",
  "walkdir",
  "zeroize",
+ "zlib-rs",
 ]
 
 [[package]]

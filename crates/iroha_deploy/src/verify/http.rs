@@ -204,25 +204,32 @@ impl FinalitySource for HttpFinalitySource {
             .get(peer)
             .ok_or(HttpFinalityError::MissingPeer)?
             .with_request_deadline(deadline);
-        let Some(initial_height) = self.initial_height else {
-            let result =
-                client.get_latest_sumeragi_finality_attestation(*challenge, peer, self.root_scope);
-            ensure_deadline(deadline)?;
-            return result
-                .map(FinalityAttestation::Authenticated)
-                .map_err(|_| HttpFinalityError::Read);
-        };
-        read_tip(initial_height, deadline, |height| {
-            client
-                .get_sumeragi_finality_attestation(height, *challenge, peer, self.root_scope)
-                .map(FinalityAttestation::Authenticated)
-                .map_err(|error| {
-                    error
-                        .downcast_ref::<BridgeFinalityAttestationTipMismatch>()
-                        .map_or(TipRead::Failed, |progress| {
-                            TipRead::Progress(progress.response().applied_height)
-                        })
-                })
+        read_tip(self.initial_height, deadline, |height| {
+            match height {
+                Some(height) => client.get_sumeragi_finality_attestation(
+                    height,
+                    *challenge,
+                    peer,
+                    self.root_scope,
+                ),
+                None => client.get_latest_sumeragi_finality_attestation(
+                    *challenge,
+                    peer,
+                    self.root_scope,
+                ),
+            }
+            .map(FinalityAttestation::Authenticated)
+            .map_err(|error| {
+                error
+                    .downcast_ref::<BridgeFinalityAttestationTipMismatch>()
+                    .map_or(TipRead::Failed, |progress| {
+                        let report = progress.response();
+                        TipRead::Progress {
+                            applied: report.applied_height,
+                            status: report.status_height,
+                        }
+                    })
+            })
         })
     }
 
@@ -279,23 +286,42 @@ fn ensure_deadline(deadline: Instant) -> Result<(), HttpFinalityError> {
 }
 
 enum TipRead {
-    Progress(u64),
+    Progress { applied: u64, status: u64 },
     Failed,
 }
 
 fn read_tip<T>(
-    mut height: NonZeroU64,
+    mut height: Option<NonZeroU64>,
     deadline: Instant,
-    mut read: impl FnMut(NonZeroU64) -> Result<T, TipRead>,
+    mut read: impl FnMut(Option<NonZeroU64>) -> Result<T, TipRead>,
 ) -> Result<T, HttpFinalityError> {
-    for _ in 0..MAX_TIP_ATTEMPTS {
+    let mut previous = None;
+    for attempt in 0..MAX_TIP_ATTEMPTS {
         ensure_deadline(deadline)?;
+        let sent = Instant::now();
         let result = read(height);
         ensure_deadline(deadline)?;
         match result {
             Ok(value) => return Ok(value),
-            Err(TipRead::Progress(applied)) => {
-                height = NonZeroU64::new(applied).ok_or(HttpFinalityError::Read)?;
+            Err(TipRead::Progress { applied, status }) => {
+                let applied = NonZeroU64::new(applied).ok_or(HttpFinalityError::Read)?;
+                // A latest request always selects the actual durable tip at the peer.
+                // Never promote its unsigned mismatch height to a fixed selector.
+                if height.is_none()
+                    && previous == Some((applied, status))
+                    && attempt + 1 < MAX_TIP_ATTEMPTS
+                {
+                    // If the peer is still publishing exactly the same decision, give it one
+                    // bounded round-trip before spending another of the original four reads.
+                    let delay = sent
+                        .elapsed()
+                        .clamp(Duration::from_millis(1), Duration::from_millis(100));
+                    std::thread::sleep(
+                        delay.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                previous = Some((applied, status));
+                height = height.map(|_| applied);
             }
             Err(TipRead::Failed) => return Err(HttpFinalityError::Read),
         }

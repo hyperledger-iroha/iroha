@@ -193,13 +193,17 @@ fn constructor_binds_network_and_distinct_bls_peers_without_dispatch() {
 
 #[test]
 fn only_typed_progress_retries_and_every_attempt_shares_one_deadline() {
-    let start = NonZeroU64::new(2).unwrap();
+    let start = NonZeroU64::new(2);
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut heights = vec![];
     let result = read_tip(start, deadline, |height| {
+        let height = height.expect("fixed height");
         heights.push(height.get());
         if height.get() == 2 {
-            Err(TipRead::Progress(8))
+            Err(TipRead::Progress {
+                applied: 8,
+                status: 7,
+            })
         } else {
             Ok(8)
         }
@@ -217,14 +221,20 @@ fn only_typed_progress_retries_and_every_attempt_shares_one_deadline() {
     );
     assert_eq!(calls, 1);
     assert_eq!(
-        read_tip::<()>(start, deadline, |_| Err(TipRead::Progress(0))),
+        read_tip::<()>(start, deadline, |_| Err(TipRead::Progress {
+            applied: 0,
+            status: 1
+        })),
         Err(HttpFinalityError::Read)
     );
     calls = 0;
     assert_eq!(
         read_tip::<()>(start, deadline, |height| {
             calls += 1;
-            Err(TipRead::Progress(height.get() + 1))
+            Err(TipRead::Progress {
+                applied: height.expect("fixed height").get() + 1,
+                status: 2,
+            })
         }),
         Err(HttpFinalityError::MovingTip)
     );
@@ -243,6 +253,64 @@ fn only_typed_progress_retries_and_every_attempt_shares_one_deadline() {
         }),
         Err(HttpFinalityError::Deadline)
     );
+}
+
+#[test]
+fn latest_retries_keep_the_durable_selector_and_original_attempt_limit() {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut reads = 0;
+    let result = read_tip(None, deadline, |height| {
+        assert_eq!(height, None);
+        reads += 1;
+        if reads == 1 {
+            Err(TipRead::Progress {
+                applied: 40,
+                status: 41,
+            })
+        } else {
+            Ok(41)
+        }
+    });
+    assert_eq!(result, Ok(41));
+    assert_eq!(reads, 2);
+    reads = 0;
+    assert_eq!(
+        read_tip::<()>(None, deadline, |height| {
+            assert_eq!(height, None);
+            reads += 1;
+            Err(TipRead::Progress {
+                applied: 40,
+                status: 41,
+            })
+        }),
+        Err(HttpFinalityError::MovingTip)
+    );
+    assert_eq!(reads, MAX_TIP_ATTEMPTS);
+}
+
+#[test]
+fn unchanged_latest_mismatch_waits_one_round_trip_before_trying_again() {
+    let mut reads = 0;
+    let mut second_response = None;
+    let result = read_tip(None, Instant::now() + Duration::from_secs(5), |height| {
+        assert!(height.is_none());
+        reads += 1;
+        if reads == 3 {
+            let returned: Instant = second_response.unwrap();
+            assert!(returned.elapsed() >= Duration::from_millis(8));
+            return Ok(42);
+        }
+        if reads == 2 {
+            std::thread::sleep(Duration::from_millis(8));
+            second_response = Some(Instant::now());
+        }
+        Err(TipRead::Progress {
+            applied: 41,
+            status: 42,
+        })
+    });
+    assert_eq!(result, Ok(42));
+    assert_eq!(reads, 3);
 }
 
 #[test]

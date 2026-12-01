@@ -44,6 +44,9 @@ pub struct Request {
     pub(crate) path: String,
 }
 
+pub(in crate::managed) type ProofResponses =
+    std::collections::BTreeMap<String, (&'static str, &'static str, Vec<u8>)>;
+
 pub struct UnavailablePeers {
     stop: Arc<AtomicBool>,
     pub(crate) requests: Arc<Mutex<Vec<Request>>>,
@@ -66,12 +69,20 @@ impl UnavailablePeers {
                 listener
             })
             .collect();
-        Self::from_listeners(listeners, Vec::new())
+        Self::from_listeners(listeners, Vec::new(), Default::default())
     }
 
     pub(in crate::managed) fn start_owned(
         prepared: &PreparedLocalnet,
         owner: &owned_listeners::ReservedHttpListeners,
+    ) -> Self {
+        Self::with_owned_responses(prepared, owner, Default::default())
+    }
+
+    pub(in crate::managed) fn with_owned_responses(
+        prepared: &PreparedLocalnet,
+        owner: &owned_listeners::ReservedHttpListeners,
+        responses: ProofResponses,
     ) -> Self {
         let endpoints: Vec<url::Url> = prepared
             .peers
@@ -84,13 +95,15 @@ impl UnavailablePeers {
             .iter()
             .map(|loan| loan.clone_listener().unwrap())
             .collect();
-        Self::from_listeners(listeners, loans)
+        Self::from_listeners(listeners, loans, responses)
     }
 
     fn from_listeners(
         listeners: Vec<TcpListener>,
         loans: Vec<owned_listeners::ListenerLoan>,
+        responses: ProofResponses,
     ) -> Self {
+        let responses = Arc::new(responses);
         // All listeners, including peers not used in native preparation, must be
         // nonblocking before the first worker can run or require a natural join.
         for listener in &listeners {
@@ -114,6 +127,7 @@ impl UnavailablePeers {
             let stop = Arc::clone(&server.stop);
             let requests = Arc::clone(&server.requests);
             let capabilities = capabilities.clone();
+            let responses = Arc::clone(&responses);
             let worker = thread::Builder::new().spawn(move || {
                     while !stop.load(Ordering::SeqCst) {
                         match listener.accept() {
@@ -122,21 +136,22 @@ impl UnavailablePeers {
                                 // request_line retains bounded blocking reads/writes.
                                 socket.set_nonblocking(false)?;
                                 let (method, path) = request_line(&mut socket)?;
-                                let success = method == "GET" && path == "/v1/node/capabilities";
+                                let (status, media, body): (&str, &str, &[u8]) = if method == "GET" && path == "/v1/node/capabilities" {
+                                    ("200 OK", "application/json", &capabilities)
+                                } else if method == "GET" && let Some((status, media, body)) = responses.get(&path) {
+                                    (*status, *media, body)
+                                } else {
+                                    ("503 Service Unavailable", "application/json", b"unavailable")
+                                };
                                 let mut seen = requests.lock().unwrap();
                                 if seen.len() >= 32 {
                                     return Err(io::Error::other("HTTP fixture request cap exceeded"));
                                 }
                                 seen.push(Request { peer, method, path });
                                 drop(seen);
-                                let (status, body): (&str, &[u8]) = if success {
-                                    ("200 OK", &capabilities)
-                                } else {
-                                    ("503 Service Unavailable", b"unavailable")
-                                };
                                 write!(
                                     socket,
-                                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                     body.len()
                                 )?;
                                 socket.write_all(body)?;

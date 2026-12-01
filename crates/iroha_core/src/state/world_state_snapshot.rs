@@ -868,7 +868,7 @@ impl State {
         authority: &'a AccountId,
         budget: &'a AllocationBudget,
     ) -> Result<NativeResourceNamesSnapshotV1<'a>, WorldStateSnapshotError> {
-        let (view, snapshot) = self.capture_original_snapshot(None, Some(authority), budget)?;
+        let (view, snapshot, _) = self.capture_original_snapshot(None, Some(authority), budget)?;
         Ok(NativeResourceNamesSnapshotV1 {
             snapshot,
             view,
@@ -883,7 +883,7 @@ impl State {
         height: Option<u64>,
         authority: Option<&AccountId>,
         budget: &AllocationBudget,
-    ) -> Result<(StateView<'a>, CapturedSnapshot), WorldStateSnapshotError> {
+    ) -> Result<(StateView<'a>, CapturedSnapshot, Hash), WorldStateSnapshotError> {
         let view = self.try_view_once()?;
         let observed_height = view.native_world_snapshot_height_v1()?;
         if let Some(requested_height) = height
@@ -928,7 +928,8 @@ impl State {
             reconstruct(&captured, &cut, budget)?
         };
         require_same_names_capture(&view, &self.try_view_once()?)?;
-        Ok((view, snapshot))
+        // Reconstruction compared the complete original rows to this same immutable cut.
+        Ok((view, snapshot, cut.root))
     }
 
     /// Schema commitment `S` of the baseline selection a World of this release is founded on

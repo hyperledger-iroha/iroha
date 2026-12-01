@@ -33,6 +33,7 @@ use iroha_data_model::{
         StreamTokenGatewayAdmissionResultV1 as AdmissionResult,
         native::{
             STREAM_TOKEN_GATEWAY_MAX_EXPIRY_ITEMS_V1, StreamTokenGatewayActionV1 as Action,
+            StreamTokenGatewayCheckSubjectV1 as Subject,
             StreamTokenGatewayRequestV1 as NativeRequest,
         },
     },
@@ -248,6 +249,7 @@ impl StreamTokenGatewayAdmissionProviderV1 for NativeGateway {
         &self,
         max_items: u32,
         deadline: Instant,
+        foreground_digest: &dyn Fn() -> Option<[u8; 32]>,
     ) -> Result<StreamTokenGatewayReconciliationReadV1, Error> {
         let prepared = self.prepare_check(Selector::Pending { max_items }, deadline)?;
         match prepared.pending_is_empty().map_err(observation_error)? {
@@ -259,6 +261,23 @@ impl StreamTokenGatewayAdmissionProviderV1 for NativeGateway {
                 Ok(StreamTokenGatewayReconciliationReadV1::Idle)
             }
             Some(false) => {
+                let Action::Check(check) = &prepared.instruction().request.action else {
+                    return Err(Error::SubstitutedOutcome);
+                };
+                let Subject::Pending {
+                    readback_digest, ..
+                } = &check.subject
+                else {
+                    return Err(Error::SubstitutedOutcome);
+                };
+                // The native preparation covered the complete metadata, including the high-water
+                // mark beyond a truncated page. This decision never grants serving authority.
+                if !norito::core::decode_limits_active()
+                    && foreground_digest() == Some(*readback_digest)
+                {
+                    self.check_deadline(deadline)?;
+                    return Ok(StreamTokenGatewayReconciliationReadV1::ForegroundInProgress);
+                }
                 let proof = self.complete_prepared_check(prepared)?;
                 match proof.readback() {
                     VerifiedReadback::Pending(value) => Ok(

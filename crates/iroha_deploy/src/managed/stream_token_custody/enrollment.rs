@@ -2,7 +2,72 @@
 
 use super::*;
 use crate::managed::service_authority::CheckpointImports;
-use iroha_data_model::sumeragi_finality::EpochValidationScope;
+use iroha_data_model::{
+    sorafs::stream_token_custody::proof::StreamTokenCustodyProofV1,
+    sumeragi_finality::EpochValidationScope,
+};
+
+/// Provider-local inputs for one joined discovery round. Owns the original operation lock.
+pub(in crate::managed) struct DiscoveryCustody<'a> {
+    custody: ManagedStreamTokenCustody,
+    policy: &'a SignerCustodyPolicyV1,
+    owner: iroha_data_model::account::AccountId,
+    provider: iroha_data_model::sorafs::capacity::ProviderId,
+    schemas: Vec<Hash>,
+}
+
+impl DiscoveryCustody<'_> {
+    /// Authenticate the exact captured account and custody proof before releasing either.
+    pub(in crate::managed) fn verify_enrollment<T>(
+        &self,
+        enrollment: &RetainedCustodyEnrollment,
+        floor: EnrollmentFloor,
+        block: &VerifiedSumeragiBlock,
+        deadline: Instant,
+        read: impl FnOnce() -> Result<Option<(T, StreamTokenCustodyProofV1)>>,
+    ) -> Result<Option<T>> {
+        require_deadline(deadline)?;
+        if norito::core::decode_limits_active() {
+            return Err(invalid(
+                "finite provider observation requires independent physical reads",
+            ));
+        }
+        let authority = &self.custody.authority;
+        // The profile files and the operation lock can change while the cut is authenticated.
+        authority.validate_profile()?;
+        let network = authority.config.network_id;
+        block
+            .verify_global_scope(network, authority.config.chain.as_str())
+            .map_err(|_| invalid("current custody cut differs from original Global scope"))?;
+        let response = read()?;
+        require_deadline(deadline)?;
+        let Some((account, proof)) = response else {
+            authority.validate_profile()?;
+            return Ok(None);
+        };
+        let current = proof
+            .verify(
+                network,
+                self.provider,
+                &self.owner,
+                &self.policy.binding,
+                &self.schemas,
+                block,
+            )
+            .map_err(|_| {
+                invalid("discovery custody originals differ from independent native scope")
+            })?;
+        self.custody.verify_enrollment_at(
+            enrollment,
+            self.policy,
+            floor,
+            &current,
+            now_ms()?,
+            deadline,
+        )?;
+        Ok(Some(account))
+    }
+}
 
 #[derive(Clone, Copy)]
 struct EnrollmentVerification<'a> {
@@ -287,7 +352,7 @@ impl ManagedStreamTokenCustody {
         let first = if norito::core::decode_limits_active() {
             0
         } else {
-            // Offset the custody read from this provider's simultaneous discovery read.
+            // Start a separate unmetered custody read at the next original validator.
             let provider = self.authority.provider_id()?;
             usize::from(self.authority.provider_inventory(provider)?.slot) + 1
         };
@@ -308,6 +373,37 @@ impl ManagedStreamTokenCustody {
             deadline,
         )?;
         Ok(Some(()))
+    }
+
+    /// Bind the original provider, policy and schema before selecting a live discovery height.
+    pub(in crate::managed) fn prepare_discovery(
+        self,
+        policy: &SignerCustodyPolicyV1,
+        deadline: Instant,
+    ) -> Result<DiscoveryCustody<'_>> {
+        require_deadline(deadline)?;
+        if norito::core::decode_limits_active() {
+            return Err(invalid(
+                "finite provider observation requires independent physical reads",
+            ));
+        }
+        self.authority.validate_profile()?;
+        self.validate_policy(policy)?;
+        let owner = self
+            .authority
+            .provider_role(StreamTokenAuthorityRole::IssuerOperator)?
+            .clone();
+        let provider = self.authority.provider_id()?;
+        let schemas = iroha_core::state::State::native_world_schema_hashes_v1()
+            .map_err(|_| invalid("native custody schema is unavailable"))?;
+        require_deadline(deadline)?;
+        Ok(DiscoveryCustody {
+            custody: self,
+            policy,
+            owner,
+            provider,
+            schemas,
+        })
     }
 
     /// Check historical enrollment against a separately authenticated same-cut current proof.

@@ -82,10 +82,16 @@ Prepared archive clients retain their exclusive build-registry discovery journal
 lifetime. Startup and Ready maintenance use an independent service-observation journal and lock;
 both authenticate the original profile and fresh native finality. A build holding its archive
 client therefore does not block the worker's bounded freshness observations.
+Before challenging the validators, the worker opens all three original custody locks and
+validates each provider's signing policy and identity. Each provider rechecks its complete
+original profile, operation lock and certified Global scope before its first request. It validates the original profile again
+before returning either an authenticated row or an unavailable result.
 Each provider starts discovery at its own original validator and can use the remaining three.
-If a row receives only explicit current-proof unavailability responses, the worker may
-authenticate one strictly newer height and repeat all three reads within the original deadline.
-It accepts the three providers together at the same certified height.
+If a row receives only explicit current-proof unavailability responses, the worker can
+collect a fresh quorum and reread all three providers, for up to four rounds under the
+original deadline. A validator can catch up while the quorum still certifies the same
+block. The worker rejects a lower height or a different decision at the same height
+and accepts only three complete rows from a single round.
 Generation leaves token services disabled. The startup worker composes one reserve activation,
 three independent funded provider/custody/gateway histories and one reputation policy through
 their native owners. It promotes each signed compliance catalog and restarts all four owned peers
@@ -430,8 +436,18 @@ replacing its finite readiness observation. The worker services the longest-over
 on either clock first. A failed turn delays only the attempted provider. All three original
 expiries still bound every turn. After the three catalog and advertisement publications,
 startup verifies the three provider discoveries and custody records against one freshly
-authenticated Global decision. One cursor owns finality and each provider retains its own
-custody lock. A shared renderer supplies the immutable input for opening that cursor, Bootstrap
+authenticated Global decision. One cursor owns finality. In each unmetered read round,
+the cursor validates the common network profile and the three providers open their original
+custody locks and bind the original signer policy, owner and schema before it selects the
+block. A local refusal ends the round before the quorum read. Each provider revalidates
+its complete original profile and operation lock after block selection and before its GET.
+Each provider's authenticated discovery response also carries its original World, owner and
+custody record. The custody owner verifies those bytes against its independently selected
+signer binding, native schema and certified block, then checks the retained enrollment.
+Only a complete set of three rows at one decision can refresh readiness. A repeated
+decision consumes one of the four cut acquisitions. At the same decision or a newer height, all three rows are read again. A height regression
+or a different decision at the same height ends the attempt. The locks are released within that round.
+A shared renderer supplies the immutable input for opening that cursor, Bootstrap
 and the existing promoted catalog journals. Each purpose reacquires its own physical lock and
 revalidates the source. Concurrent read-only verifiers join before the aggregate accepts any row.
 The common UTC and monotonic clocks start before the first proof. An active decode owner
@@ -665,6 +681,9 @@ provider-discovery reader authenticates current token custody against an indepen
 binding and certified native State, including configured-but-unenrolled controls.
 That evidence supplies enrollment inputs; current signer eligibility and download
 admission still require their separate checks.
+New local provider profiles advertise the issuer's default 900-second account-read lifetime.
+Paid issuance and gateway readback consume the same signed interval. The gateway also
+enforces the shorter of the original token expiry and its governed serving lease.
 The first release removes external broker gateway authority; bare gateway DTOs and
 test providers cannot supply the native deployment authority.
 
@@ -810,6 +829,11 @@ and rejects injected gateway providers. Startup performs live qualification; per
 pins cannot replace each purpose-specific current proof. One absolute operation deadline,
 default 30 seconds and configurable within 1..=60,000 milliseconds, starts before the worker
 queue and covers admission, callback reconciliation, acknowledgement and final Serving.
+Background recovery can defer a poll when native preparation selects exactly the one
+pending callback that a live foreground request is delivering. A longer pending suffix
+or an expired foreground request requires the ordinary signed check. If another
+publication interrupts reputation verification, the daemon re-verifies the same signed
+check under its original deadline before signing the retained append.
 The bounded native expiry action never renews leases. Permanent acknowledgement and terminal
 provenance distinguishes exact replay without local rollback authority. Disabling admission
 in governed policy still permits authenticated callback and lease draining.

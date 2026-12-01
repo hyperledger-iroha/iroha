@@ -772,6 +772,101 @@ fn publication_during_pending_verification_retries_the_original_signed_check() {
 }
 
 #[test]
+fn reputation_delivery_reverifies_the_same_signed_check_after_pending_poll_publication() {
+    let mut fixture = Fixture::ready();
+    let request = fixture.request("reputation-foreground");
+    let record = fixture.admit(&request);
+    let pending = fixture.bind(fixture.prepare(Selector::Admission(request)));
+    let signed = pending.signed_transaction().encode_wire_v1().unwrap();
+    let deadline = pending.deadline();
+    fixture.publish(&pending);
+    let proof = pending.verify_finalized(|| Ok(fixture.clock())).unwrap();
+
+    // A background poll observes the same pending record while its foreground consumer runs.
+    let poll = fixture.verify(Selector::Pending { max_items: 4 });
+    assert!(matches!(
+        poll.readback(),
+        StreamTokenGatewayCheckReadbackV1::Pending(prefix) if prefix.records.as_slice() == std::slice::from_ref(&record)
+    ));
+    let refusal = proof
+        .consume_for_reputation_delivery(
+            &record,
+            || panic!("the superseded view cannot supply current time"),
+            |_| panic!("the superseded view cannot authorize a reputation append"),
+        )
+        .unwrap_err();
+    assert!(refusal.is_retryable());
+    assert_eq!(refusal.rejection(), None);
+    assert_eq!(refusal.deadline(), deadline);
+    assert_eq!(
+        refusal.signed_transaction().encode_wire_v1().unwrap(),
+        signed
+    );
+    let proof = refusal
+        .into_pending()
+        .verify_finalized(|| Ok(fixture.clock()))
+        .unwrap();
+    assert_eq!(proof.deadline(), deadline);
+    proof
+        .consume_for_reputation_delivery(
+            &record,
+            || Ok(fixture.clock()),
+            |delivery| {
+                assert!(delivery.append_intent().is_some());
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn reputation_delivery_publication_retry_preserves_clock_and_recorder_authority() {
+    for revoke in [false, true] {
+        let mut fixture = Fixture::ready();
+        let request = fixture.request("reputation-reverify");
+        let record = fixture.admit(&request);
+        let verified = fixture.verify(Selector::Admission(request));
+        let old_time = verified.time_interval();
+        if revoke {
+            let revoke = Revoke::account_permission(
+                Permission::from(CanRecordSorafsReputationJournal),
+                account(4),
+            );
+            assert!(fixture.commit(4, vec![revoke.into()]));
+        } else {
+            drop(fixture.verify(Selector::Pending { max_items: 4 }));
+        }
+        let refusal = verified
+            .consume_for_reputation_delivery(
+                &record,
+                || panic!("an intervening publication requires full re-verification"),
+                |_| panic!("an old view cannot authorize delivery"),
+            )
+            .unwrap_err();
+        assert!(refusal.is_retryable());
+        let fresh = refusal
+            .into_pending()
+            .verify_finalized(|| Ok(fixture.clock()))
+            .unwrap();
+        let refusal = fresh
+            .consume_for_reputation_delivery(
+                &record,
+                || Ok(if revoke { fixture.clock() } else { old_time }),
+                |_| panic!("a revoked recorder or regressed clock cannot authorize delivery"),
+            )
+            .unwrap_err();
+        assert!(!refusal.is_retryable());
+        assert_eq!(
+            refusal.rejection(),
+            Some(if revoke {
+                Error::Authority
+            } else {
+                Error::Clock
+            })
+        );
+    }
+}
+
+#[test]
 fn serving_consumption_rejects_every_intervening_state_publication() {
     for change in 0..5 {
         let mut fixture = Fixture::ready();

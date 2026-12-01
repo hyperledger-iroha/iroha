@@ -3,7 +3,7 @@
 use crate::{
     kagami_bundle::{
         CopiedProgram, PublicationHook, admit_published_output, collect_native_programs,
-        copy_program, digest, retain_created_output, retain_output,
+        copy_program, digest, retain_created_output, retain_output, spawn_native_build,
     },
     network_profiles, workspace_root,
 };
@@ -30,6 +30,7 @@ use std::{
 };
 use walkdir::WalkDir;
 mod developer_smoke;
+mod gzip;
 #[cfg(test)]
 mod network_profile_tests;
 #[cfg(test)]
@@ -1068,11 +1069,11 @@ fn archive_digest_retained(file: &mut RetainedFile) -> Result<String, Box<dyn Er
 
 fn build_runtime(profile: &str) -> Result<BTreeMap<String, PathBuf>, Box<dyn Error>> {
     validate_bundle_profile(profile)?;
-    let mut child = Command::new("cargo")
-        .args(runtime_build_args(profile))
-        .current_dir(workspace_root())
-        .stdout(Stdio::piped())
-        .spawn()?;
+    let mut child = spawn_native_build(
+        &mut Command::new("cargo"),
+        &workspace_root(),
+        runtime_build_args(profile),
+    )?;
     let stream = child
         .stdout
         .take()
@@ -1261,26 +1262,31 @@ fn create_archive(
         return Err("bundle root must be the requested direct child of the output root".into());
     }
     let parent = OwnerDirectory::open(output_root)?;
-    // Tar writes only the exclusively created inherited descriptor. It cannot truncate an
-    // existing archive or race a pathname substitution. Failed output remains private for
-    // diagnosis; neither a partial archive nor an already complete bundle is reported success.
+    // The compressor writes through the exclusively created descriptor. Failed output
+    // remains private for diagnosis.
     let file = RetainedFile::create_new_private(&archive_path)?;
     // Capture the output namespace after this expected new entry. Tar creates no more names;
     // moving the original output root away and back must not authenticate a different tree.
     let namespace = ReaderDirectory::open(parent.path())?;
     let namespace_snapshot = namespace.snapshot()?;
     let mut tar = Command::new("tar");
-    tar.arg("-czf").arg("-");
+    tar.arg("-cf").arg("-");
     // macOS copyfile metadata creates extra AppleDouble members outside the inventory.
     // Preserve the packaged file bytes without importing host-only extended attributes.
     #[cfg(target_os = "macos")]
     tar.args(["--no-mac-metadata", "--no-xattrs"]);
-    let status = tar
+    let mut child = tar
         .arg("-C")
         .arg(output_root)
         .arg(bundle_name)
-        .stdout(Stdio::from(file.file().try_clone()?))
-        .status()?;
+        .stdout(Stdio::piped())
+        .spawn()?;
+    // Close the pipe on a write error before reaping tar, including when it is still
+    // producing a large member. Both compression and tar must finish successfully.
+    let stream = child.stdout.take().expect("tar stdout was piped");
+    let compressed = gzip::write_archive(stream, file.file());
+    let status = child.wait()?;
+    compressed?;
     if !status.success() {
         return Err(format!("tar archive creation exited with status {status:?}").into());
     }
@@ -2490,6 +2496,18 @@ mod tests {
         let error = validate_mochi_help_output("MOCHI usage:\nmochi sandbox serve [options]")
             .expect_err("retired supervisor CLI must not pass bundle smoke");
         assert_eq!(error, format!("missing `{MOCHI_HELP_HEADER}`"));
+    }
+    #[test]
+    fn failed_tar_refuses_archive_even_after_gzip_finishes() {
+        let root = tempdir().unwrap();
+        let output = root.path().canonicalize().unwrap();
+        let error = create_archive(&output, "missing", &output.join("missing"))
+            .err()
+            .expect("missing input must fail publication");
+        assert!(
+            error.to_string().contains("tar archive creation exited"),
+            "{error}"
+        );
     }
     #[test]
     fn create_archive_packages_bundle_directory() {
