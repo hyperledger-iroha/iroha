@@ -57,6 +57,9 @@ zeroize.workspace = true
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
 [dev-dependencies]
+iroha_deploy.workspace = true
+rcgen = "0.14.5"
+tokio-rustls = { workspace = true, features = ["ring"] }
 base64 = { workspace = true, features = ["alloc"] }
 iroha_sumeragi = { workspace = true }
 iroha_core = { workspace = true, default-features = false, features = ["iroha-core-tests"] }

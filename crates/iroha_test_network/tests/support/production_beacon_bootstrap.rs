@@ -55,6 +55,8 @@ mod epoch_retention;
 mod prepare;
 #[path = "public_transaction_sequence.rs"]
 mod public_sequence;
+#[path = "production_beacon_readiness.rs"]
+mod readiness;
 
 const CHAIN: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
 const PHASE_BUDGET: Duration = Duration::from_secs(180);
@@ -434,19 +436,77 @@ async fn wait_for_exact_height(
 }
 
 async fn ready(port: u16, expected: u16, deadline: Instant) -> Result<()> {
+    let mut last = None;
     timeout_at(deadline, async {
         loop {
             let address = format!("127.0.0.1:{port}");
             if let Ok(mut stream) = tokio::net::TcpStream::connect(&address).await {
-                stream.write_all(format!("GET /readyz HTTP/1.1\r\nHost: {address}\r\nAccept: */*\r\nConnection: close\r\n\r\n").as_bytes()).await?;
-                let mut line = String::new();
-                tokio::io::BufReader::new(stream).read_line(&mut line).await?;
-                if line.starts_with(&format!("HTTP/1.1 {expected} ")) { return Ok::<_, eyre::Report>(()); }
-                ensure!(!line.starts_with("HTTP/1.1 200 ") || expected == 200, "validator readiness disagrees with the expected admission state");
+                // HTTP/1.0 uses connection-close framing for this small, bounded response.
+                stream.write_all(format!("GET /readyz HTTP/1.0\r\nHost: {address}\r\nAccept: text/plain, application/json\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+                let mut reply = String::new();
+                stream.take(8193).read_to_string(&mut reply).await?;
+                ensure!(reply.len() <= 8192, "oversized readiness response");
+                let (headers, body) = reply.split_once("\r\n\r\n").ok_or_else(|| eyre!("incomplete readiness response"))?;
+                let status: u16 = headers.lines().next().and_then(|line| line.split_whitespace().nth(1))
+                    .ok_or_else(|| eyre!("readiness response has no HTTP status"))?.parse()?;
+                last = Some(status);
+                if status == 503 {
+                    let error: Value = json::from_str(body)?;
+                    ensure!(text(&error, "code")? == "service_unavailable", "unexpected readiness refusal");
+                } else {
+                    ensure!(status == 200 && body == "Ready", "unexpected readiness response: HTTP {status}");
+                }
+                if status == expected { return Ok::<_, eyre::Report>(()); }
+                ensure!(status != 200, "validator reported ready without required beacon custody");
             }
             sleep(Duration::from_millis(200)).await;
         }
-    }).await.wrap_err("native admission readiness did not reach the expected state")?
+    }).await.wrap_err_with(|| format!("validator on port {port} did not reach readiness HTTP {expected}; last status {last:?}"))?
+}
+
+#[tokio::test]
+async fn readiness_checks_the_public_status_and_typed_response_body() {
+    async fn probe(expected: u16, reply: &'static str) -> Result<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let (result, served) = tokio::join!(
+            ready(port, expected, Instant::now() + Duration::from_secs(3)),
+            async {
+                let (socket, _) = listener.accept().await?;
+                let mut socket = tokio::io::BufReader::new(socket);
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    let read = socket.read_line(&mut line).await?;
+                    ensure!(read != 0 && request.len() < 1024, "incomplete test request");
+                    if line == "\r\n" {
+                        break;
+                    }
+                    request.push_str(&line);
+                }
+                ensure!(request.starts_with("GET /readyz HTTP/1.0\r\n"));
+                ensure!(request.contains("Accept: text/plain, application/json\r\n"));
+                socket.get_mut().write_all(reply.as_bytes()).await?;
+                Ok::<_, eyre::Report>(())
+            }
+        );
+        served?;
+        result
+    }
+    const UNAVAILABLE: &str =
+        "HTTP/1.0 503 Service Unavailable\r\n\r\n{\"code\":\"service_unavailable\"}";
+    const READY: &str = "HTTP/1.0 200 OK\r\n\r\nReady";
+    probe(503, UNAVAILABLE).await.unwrap();
+    probe(200, READY).await.unwrap();
+    assert!(probe(503, READY).await.is_err());
+    assert!(
+        probe(
+            503,
+            "HTTP/1.0 503 Service Unavailable\r\n\r\n{\"code\":\"api_token_unavailable\"}"
+        )
+        .await
+        .is_err()
+    );
 }
 
 async fn listeners_started(peers: &mut Peers, api: u16, deadline: Instant) -> Result<()> {
@@ -1358,7 +1418,7 @@ fn verify_pulse(
     let epoch_length = parameters.sumeragi().epoch_length_blocks.get();
     ensure!(
         epoch_length == epoch_retention::EPOCH_LENGTH,
-        "fixture must exercise the native catalog decision at mandatory height 6"
+        "fixture must exercise the native catalog at the signed first mandatory pulse"
     );
     let pulse_height = epoch_length
         .checked_sub(1)
@@ -2061,10 +2121,18 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
     let mut outcome: Result<()> = async {
         listeners_started(&mut peers, api, startup).await?;
         wait_for_exact_height(&clients, 1, startup).await?;
-        for offset in 0..4 { ready(api + offset, 200, startup).await?; }
+        let signed_genesis = native_genesis_bundle(&prepared)?;
+        let (_, genesis_epoch) = iroha_core::sumeragi::native_journal::authenticate_signed_genesis(
+            &signed_genesis.signed_wire, prepared.network_id, native_finality_limits(),
+        ).map_err(|error| eyre!(error))?;
+        ensure!(genesis_epoch.mode == iroha_data_model::parameter::system::ConsensusMode::Npos,
+            "the first mandatory pulse requires the signed NPoS epoch");
+        let first_pulse = genesis_epoch.authorization.last_height.checked_sub(1)
+            .filter(|height| *height > 1).ok_or_else(|| eyre!("signed genesis has no future first mandatory pulse"))?;
+        let custody = readiness::Validators::new(directory, &clients, api, first_pulse)?;
+        custody.await_phase(None, false, startup).await?;
         eprintln!("beacon fixture initial startup complete: elapsed={:.3}s", startup_started.elapsed().as_secs_f64());
         let ceremony_deadline = Instant::now() + PHASE_BUDGET;
-        let signed_genesis = native_genesis_bundle(&prepared)?;
         let chain_id = config(&directory.join("peer0.toml"))?.common.chain;
         let seats = prepared
             .roster
@@ -2167,32 +2235,37 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
         let restart = Instant::now() + PHASE_BUDGET;
         let install_height = submit_install(&clients[0], instruction, &certificate, restart).await?;
         wait_for_exact_height(&clients, install_height, restart).await?;
-        for offset in 0..4 { ready(api + offset, 200, restart).await?; }
-        // Admission is available without beacon custody. The paid catalog operation below
-        // independently proves that a required pulse cannot be omitted.
+        let installed: beacon::FinalizedGlobalThresholdBeaconKeySessionRecordV1 =
+            json::from_value(field(&bundle, "record")?.clone())?;
+        let session = Some(installed.session.session_id);
+        custody.await_phase(session, false, restart).await?;
         wait_for_exact_meshed_height(&clients, install_height, restart).await?;
+        let mut tip = install_height;
+        let anchor = first_pulse.checked_sub(1).ok_or_else(|| eyre!("missing pulse anchor"))?;
+        ensure!(tip <= anchor, "installed after the first pulse anchor");
+        while tip < anchor {
+            let next = tip + 1;
+            let applied = timeout_at(restart, public_sequence::submit_log_and_observe(
+                &clients[0], &clients, format!("funded beacon bootstrap carrier at height {next}"), tip,
+            )).await??;
+            ensure!(applied == next, "bootstrap carrier applied at {applied}, expected {next}");
+            wait_for_exact_meshed_height(&clients, next, restart).await?;
+            tip = applied;
+        }
         let peer_configs = (0..4).map(|index| directory.join(format!("peer{index}.toml"))).collect::<Vec<_>>();
-        let mut doctor = command(&cli, directory)?;
-        doctor.args(["--machine", "taira", "doctor", "--scope", "basic", "--public-root", &format!("http://127.0.0.1:{api}"), "--json"]);
-        let doctor_deadline = (Instant::now() + Duration::from_secs(60)).min(restart);
-        let doctor_report: Value = json::from_slice(&run(doctor, doctor_deadline).await?)
-            .wrap_err("basic public doctor returned invalid JSON")?;
-        ensure!(doctor_report.get("status").and_then(Value::as_str) == Some("ok")
-            && doctor_report.get("scope").and_then(Value::as_str) == Some("basic"),
-            "basic public doctor omitted its successful scope");
         // The complete prior clean-client assertions run on real custody.
         // Their genuine operations cross the signed genesis's mandatory pulse.
         let genesis_wire = fs::read(prepared.genesis_directory.join("genesis.signed.nrt"))?;
         // Deployment uses the generated genesis-authorized client. The fresh
         // public account remains the onboarding/faucet/canary actor and receives
         // no deployment administration permissions.
-        // The first genuine paid catalog transaction executes at required pulse height 6.
+        // The first paid catalog transaction is the sole entry at the signed first pulse.
         // Its bounded initial observation must remain pending without providers; recovery
         // resumes the same signed transaction and native dispatch claim.
         let catalog_entrypoint_hash = super::dataspace_deploy_cli::run_paid_deployment(super::dataspace_deploy_cli::PaidDeploymentFixture {
             binary: &cli, build_identity, config: &directory.join("client.toml"), operator: &directory.join("runtime/operator-signer.key"),
             root: &directory.join("paid-deployment"), genesis_wire: &genesis_wire,
-            genesis_public_key: &prepared.genesis_public_key, peer_configs: &peer_configs, clients: &clients,
+            genesis_public_key: &prepared.genesis_public_key, peer_configs: &peer_configs, clients: &clients, first_mandatory_pulse: first_pulse,
         }, || async {
             let recovery = Instant::now() + PHASE_BUDGET;
             peers.stop(recovery).await?;
@@ -2205,8 +2278,16 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
             brokers = active_brokers;
             peers = spawn_peers(directory, &daemon, &prepared.roster, 2)?;
             listeners_started(&mut peers, api, recovery).await?;
-            for offset in 0..4 { ready(api + offset, 200, recovery).await?; }
-            // The retained real catalog may now commit immediately; do not demand idle h5.
+            custody.await_phase(session, true, recovery).await?;
+            let mut doctor = command(&cli, directory)?;
+            doctor.args(["--machine", "taira", "doctor", "--scope", "basic", "--public-root", &format!("http://127.0.0.1:{api}"), "--json"]);
+            let doctor_deadline = (Instant::now() + Duration::from_secs(60)).min(recovery);
+            let doctor_report: Value = json::from_slice(&run(doctor, doctor_deadline).await?)
+                .wrap_err("basic public doctor returned invalid JSON")?;
+            ensure!(doctor_report.get("status").and_then(Value::as_str) == Some("ok")
+                && doctor_report.get("scope").and_then(Value::as_str) == Some("basic"),
+                "basic public doctor omitted its successful scope");
+            // The retained catalog can now commit at the first mandatory pulse.
             Ok(())
         }).await?;
         {
@@ -2215,8 +2296,6 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
             retained_catalog_recovery(&mut runtime, &prepared, &peer_configs).await?;
             both_public_sequences(&mut runtime, &peer_configs, &prepared.routed_client).await?;
         }
-        let installed: beacon::FinalizedGlobalThresholdBeaconKeySessionRecordV1 =
-            json::from_value(field(&bundle, "record")?.clone())?;
         epoch_retention::verify_boundary_chain(
             &prepared, &clients, &installed, Instant::now() + PHASE_BUDGET,
         ).await?;
