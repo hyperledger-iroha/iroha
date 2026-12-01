@@ -1827,7 +1827,10 @@ the size probe chooses AoS on ties. Above 64 rows the encoder calculates
 the sizes before writing and keeps NCB on ties. If the count or concatenated
 byte blob exceeds the NCB `u32` limit, the adaptive encoder uses AoS.
 For a byte field of length `L`, the AoS body pays its active length prefix
-in addition to the payload. The NCB body aligns the ID column to eight bytes and the offsets
+in addition to the payload. When AoS wins above 64 rows, its tag and body share
+one allocation. The encoder reuses the size comparison's upper bound, counting
+exact field-prefix widths only when that bound reaches the NCB size.
+The NCB body aligns the ID column to eight bytes and the offsets
 and values to four bytes. It packs the flags into bits and writes offsets and
 borrowed payloads directly into the sized output buffer.
 

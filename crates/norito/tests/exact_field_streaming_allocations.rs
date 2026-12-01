@@ -95,6 +95,41 @@ fn allocations_during(operation: impl FnOnce()) -> usize {
     TRACKING.with(|tracking| tracking.set(false));
     ALLOCATIONS.with(Cell::get)
 }
+
+#[test]
+fn large_adaptive_byte_rows_write_tag_and_aos_body_in_one_allocation() {
+    use norito::{
+        aos, columnar,
+        core::{WireLayout, WireLayoutGuard},
+    };
+
+    let fields = [0x81; 128];
+    let rows: Vec<_> = (0..1024)
+        .map(|i| {
+            let len = if i % 3 == 0 { 128 } else { 4 };
+            (
+                [0, u64::MAX][i % 2],
+                &fields[..len],
+                [0, u32::MAX][i % 2],
+                i % 3 == 0,
+            )
+        })
+        .collect();
+    for layout in [WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        let expected = aos::encode_rows_u64_bytes_u32_bool(&rows);
+        let mut actual = columnar::encode_rows_u64_bytes_u32_bool_adaptive(&rows);
+        let allocations = allocations_during(|| {
+            actual = columnar::encode_rows_u64_bytes_u32_bool_adaptive(&rows);
+        });
+        assert_eq!(
+            actual.split_first(),
+            Some((&columnar::ADAPTIVE_TAG_AOS, expected.as_slice()))
+        );
+        assert_eq!(allocations, 1);
+    }
+}
+
 fn large_allocations_during(threshold: usize, operation: impl FnOnce()) -> usize {
     TRACKING.with(|tracking| tracking.set(false));
     LARGE_ALLOCATION_THRESHOLD.with(|current| current.set(threshold));

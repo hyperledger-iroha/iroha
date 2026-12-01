@@ -181,7 +181,6 @@ fn encode_byte_rows<'a, const SUFFIX_BYTES: usize>(
     rows: impl ExactSizeIterator<Item = (u64, &'a [u8], [u8; SUFFIX_BYTES], bool)> + Clone,
 ) -> Vec<u8> {
     let flags = core::effective_layout_flags();
-    let compact = core::compact_len_enabled_for_flags(flags);
     let count = rows.len();
     let header_bytes = core::len_prefix_len_with_flags(count, flags) + 1;
     let capacity = rows
@@ -192,13 +191,24 @@ fn encode_byte_rows<'a, const SUFFIX_BYTES: usize>(
         })
         .expect("AoS row body exceeds addressable length");
     let mut out = Vec::with_capacity(capacity);
-    core::write_len_to_vec_with_flags(&mut out, count as u64, flags);
+    write_byte_rows(&mut out, rows, flags);
+    debug_assert_eq!(out.len(), capacity);
+    out
+}
+
+fn write_byte_rows<'a, const SUFFIX_BYTES: usize>(
+    out: &mut Vec<u8>,
+    rows: impl ExactSizeIterator<Item = (u64, &'a [u8], [u8; SUFFIX_BYTES], bool)>,
+    flags: u8,
+) {
+    let compact = core::compact_len_enabled_for_flags(flags);
+    core::write_len_to_vec_with_flags(out, rows.len() as u64, flags);
     out.push(AOS_FORMAT_VERSION);
     for (id, bytes, suffix, flag) in rows {
         out.extend_from_slice(&id.to_le_bytes());
         // The count prefix already recorded compact-length use for this body.
         if compact {
-            core::write_varint_len_to_vec(&mut out, bytes.len() as u64);
+            core::write_varint_len_to_vec(out, bytes.len() as u64);
         } else {
             out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         }
@@ -206,8 +216,6 @@ fn encode_byte_rows<'a, const SUFFIX_BYTES: usize>(
         out.extend_from_slice(&suffix);
         out.push(u8::from(flag));
     }
-    debug_assert_eq!(out.len(), capacity);
-    out
 }
 
 /// Encode AoS rows shaped as `(u64, &[u8], bool)` into an ad-hoc body.
@@ -255,6 +263,25 @@ pub fn encode_rows_u64_bytes_u32_bool(rows: &[(u64, &[u8], u32, bool)]) -> Vec<u
         rows.iter()
             .map(|&(id, bytes, value, flag)| (id, bytes, value.to_le_bytes(), flag)),
     )
+}
+
+/// Write the selected AoS body after its adaptive tag into the planned allocation.
+pub(crate) fn encode_tagged_rows_u64_bytes_u32_bool(
+    rows: &[(u64, &[u8], u32, bool)],
+    flags: u8,
+    tag: u8,
+    body_capacity: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + body_capacity);
+    out.push(tag);
+    write_byte_rows(
+        &mut out,
+        rows.iter()
+            .map(|&(id, bytes, value, flag)| (id, bytes, value.to_le_bytes(), flag)),
+        flags,
+    );
+    debug_assert!(out.len() - 1 <= body_capacity);
+    out
 }
 /// Decode AoS rows `(u64, Vec<u8>, u32, bool)` from an ad-hoc body.
 #[allow(clippy::type_complexity)]

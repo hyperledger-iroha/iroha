@@ -2281,7 +2281,7 @@ impl BytesU32Columns {
         })
     }
 
-    fn aos_is_smaller(&self, rows: &[(u64, &[u8], u32, bool)], flags: u8) -> bool {
+    fn smaller_aos_capacity(&self, rows: &[(u64, &[u8], u32, bool)], flags: u8) -> Option<usize> {
         let minimum_prefix = core::len_prefix_len_with_flags(0, flags) as u64;
         let minimum = core::len_prefix_len_with_flags(rows.len(), flags) as u64
             + 1
@@ -2289,22 +2289,27 @@ impl BytesU32Columns {
             + u64::from(self.blob_len);
         let ncb_len = self.body_len as u64;
         if minimum >= ncb_len {
-            return false;
+            return None;
         }
-        // Each extra compact prefix byte requires at least another 128 payload bytes.
-        // This bounds their total even when many rows borrow the same slice.
+        // Each extra prefix byte requires at least another 128 payload bytes, and a
+        // field bounded by the u32 blob limit has at most four extra prefix bytes.
         let slack = ncb_len - minimum;
-        if !core::compact_len_enabled_for_flags(flags) || u64::from(self.blob_len) / 128 < slack {
-            return true;
+        let upper_extra = if core::compact_len_enabled_for_flags(flags) {
+            (u64::from(self.blob_len) / 128).min(4 * u64::from(self.count))
+        } else {
+            0
+        };
+        if upper_extra < slack {
+            return Some((minimum + upper_extra) as usize);
         }
         let mut extra = 0;
         for row in rows {
             extra += core::len_prefix_len_with_flags(row.1.len(), flags) as u64 - 1;
             if extra >= slack {
-                return false;
+                return None;
             }
         }
-        true
+        Some((minimum + extra) as usize)
     }
 
     fn encode(self, rows: &[(u64, &[u8], u32, bool)]) -> Vec<u8> {
@@ -2426,8 +2431,11 @@ pub fn encode_rows_u64_bytes_u32_bool_adaptive(rows: &[(u64, &[u8], u32, bool)])
         return finish_two_pass("u64_bytes_u32_bool", aos, ncb, aos_ns, ncb_ns);
     }
     let flags = core::effective_decode_flags().unwrap_or_else(core::default_encode_flags);
-    if columns.aos_is_smaller(rows, flags) {
-        finish_selection(ADAPTIVE_TAG_AOS, aos::encode_rows_u64_bytes_u32_bool(rows))
+    if let Some(capacity) = columns.smaller_aos_capacity(rows, flags) {
+        let result =
+            aos::encode_tagged_rows_u64_bytes_u32_bool(rows, flags, ADAPTIVE_TAG_AOS, capacity);
+        telemetry::record_selection_only(ADAPTIVE_TAG_AOS);
+        result
     } else {
         finish_selection(ADAPTIVE_TAG_NCB, columns.encode(rows))
     }
