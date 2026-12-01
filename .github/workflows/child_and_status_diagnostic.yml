@@ -1,0 +1,326 @@
+name: Verify governed ML-DSA-87 enrollment on four validators
+on:
+  push:
+    branches: [codex/ci-5688-child-status-diagnostic]
+    paths: [.github/workflows/child_and_status_diagnostic.yml]
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  IROHA_CLI_DIR: "/__w/${{ github.event.repository.name }}/${{ github.event.repository.name }}/test"
+  TEST_NETWORK_TMP_DIR: /tmp
+  NEXTEST_PROFILE: ci
+
+jobs:
+  ci_image:
+    uses: hyperledger-iroha/iroha/.github/workflows/ci_image_preflight.yml@611ef59baa8f4ffdf5c9c3249e1807009fc0cf99
+    permissions:
+      contents: read
+
+  pre_build:
+    needs: ci_image
+    runs-on: ubuntu-latest
+    # Shipping and route-control took 156 minutes. The disposable broker needs a third isolated build.
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 611ef59baa8f4ffdf5c9c3249e1807009fc0cf99
+          persist-credentials: false
+      - name: Verify release binary source
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "611ef59baa8f4ffdf5c9c3249e1807009fc0cf99"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
+      - name: Build selected release binaries
+        env:
+          REQUIRED_BINARIES: iroha3d,iroha,iroha3d_private_settlement_routes,iroha_test_runtime_provider_broker,kagami,sorafs_cli
+        run: |
+          docker exec --env CARGO_BUILD_WARNINGS=deny iroha-core-tests \
+            python3 scripts/rust_ci.py build-binaries \
+            --binaries "$REQUIRED_BINARIES" \
+            --output-dir prebuilt-binaries
+      - name: Upload binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: bins
+          path: prebuilt-binaries
+          if-no-files-found: error
+          retention-days: 1
+
+  rust_network:
+    name: Four-validator enrollment, signed transaction, and revocation
+    needs: [ci_image, pre_build]
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: integration
+            packages: integration_tests
+            package_count: 1
+    env:
+      IROHA_TEST_REQUIRE_NETWORK: "1"
+      # These packages own real networks; parallel harness tests exhaust the
+      # bounded network-permit queue before queued scenarios can start.
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 611ef59baa8f4ffdf5c9c3249e1807009fc0cf99
+          persist-credentials: false
+      - name: Verify the candidate commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "611ef59baa8f4ffdf5c9c3249e1807009fc0cf99"
+          git diff --quiet HEAD
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: rust-network-1.99.1-${{ matrix.lane }}
+      - name: Download test-network binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: bins
+          path: bins
+      - name: Prepare the network binaries and private test directories
+        id: programs
+        shell: bash
+        run: |
+          set -euo pipefail
+          binaries="$GITHUB_WORKSPACE/bins"
+          chmod +x "$binaries"/*
+          revision=$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+          test "$revision" = "611ef59baa8f4ffdf5c9c3249e1807009fc0cf99"
+          service_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+          test -n "$service_home"
+          network_root=$(mktemp -d "$service_home/iroha-net.XXXXXXXX")
+          mkdir -m 700 "$network_root/beacon"
+          {
+            printf 'VERGEN_GIT_SHA=%s\n' "$revision"
+            printf 'TEST_NETWORK_TMP_DIR=%s\n' "$network_root"
+            printf 'TAIRA_TESTNET_BEACON_FIXTURE_DIR=%s/beacon\n' "$network_root"
+            printf 'TMPDIR=%s\n' "$network_root"
+            printf 'TEST_NETWORK_BIN_IROHAD=%s/iroha3d\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_TAIRA=%s/iroha3d_taira\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER=%s/iroha_test_runtime_provider_broker\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHA=%s/iroha\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES=%s/iroha3d_private_settlement_routes\n' "$binaries"
+            printf 'KAGAMI_BIN=%s/kagami\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_SORAFS_CLI=%s/sorafs_cli\n' "$binaries"
+          } >> "$GITHUB_ENV"
+      - name: Exercise the enrolled authorization and final revocation refusal
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 160
+        env:
+          CASE: child_runtime_admin::mldsa87::four_validators_apply_enrolled_signature_and_refuse_it_after_revocation
+        run: |
+          set -euo pipefail
+          umask 077
+          log="$RUNNER_TEMP/${CASE##*::}.log"
+          rc=0
+          cargo test --locked -p integration_tests --test core_api "$CASE" -- --exact --nocapture --test-threads=1 > "$log" 2>&1 || rc=$?
+          python3 - "$log" "$rc" "$CASE" <<'PYTHON'
+          import pathlib,re,sys
+          rc=int(sys.argv[2])
+          case=sys.argv[3]
+          text=re.sub(r"\x1b\[[0-9;]*[A-Za-z]","",pathlib.Path(sys.argv[1]).read_text(errors="replace"))
+          seen=bool(re.search(r"^test "+re.escape(case)+r" \.\.\.",text,re.M))
+          passed=bool(re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;",text,re.M))
+          print("Exact test",case,"observed",seen,"passed",passed)
+          # Limit network diagnostics to existing repository Rust source locations.
+          locs=set(re.findall(r'((?:crates|integration_tests)/[a-zA-Z0-9_./-]+\.rs:\d+(?::\d+)?)',text))
+          for loc in sorted(locs):
+              path=pathlib.Path(loc.split(':')[0])
+              if '..' not in path.parts and path.is_file(): print("Source location",loc)
+          if rc or not seen or not passed: raise SystemExit(rc or 1)
+          PYTHON
+
+  governed_87_core:
+    name: Governed ML-DSA-87 Core, restore and inventory
+    needs: ci_image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      SOURCE: 611ef59baa8f4ffdf5c9c3249e1807009fc0cf99
+      TEST_NETWORK_TMP_DIR: /tmp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 611ef59baa8f4ffdf5c9c3249e1807009fc0cf99
+          persist-credentials: false
+      - name: Verify the immutable source before building
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          git diff --exit-code HEAD
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: rust-lane-1.99.1-node
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
+      - name: Build the signed Core telemetry libtest
+        run: |
+          set -euo pipefail
+          mkdir -p target/ci/governed-87-core
+          docker exec --env CARGO_BUILD_WARNINGS=deny --env CI --env GITHUB_ACTIONS iroha-core-tests \
+            cargo test --locked --target-dir target -p iroha_core --lib --features telemetry --no-run \
+            --message-format=json-render-diagnostics > target/ci/governed-87-core/cargo.jsonl
+      - name: Run selected Core tests and reproduce the state table inventory
+        run: |
+          set -euo pipefail
+          docker exec -i --env CI --env GITHUB_ACTIONS --env SOURCE iroha-core-tests python3 -I -S - <<'PYTHON'
+          """Verify one signed Core executable and publish two independently generated inventories."""
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+        
+          root = Path.cwd().resolve()
+          out = root / "target/ci/governed-87-core"
+          out.mkdir(parents=True, exist_ok=True)
+          inventory = root / "specs/state_table_inventory.json"
+          layouts = root / "specs/runtime_baseline_storage_layouts.tsv"
+          frozen = "f3c776c622a205bb01128bb9e141bf03bebc91b5cc93a517bfd67272f6aecc52"
+          source = os.environ["SOURCE"]
+          def digest(path):
+              with path.open("rb") as handle:
+                  return hashlib.file_digest(handle, "sha256").hexdigest()
+          def output(*args):
+              return subprocess.check_output(args, text=True).strip()
+        
+          assert output("git", "rev-parse", "HEAD") == source
+          tree = output("git", "rev-parse", "HEAD^{tree}")
+          initial = subprocess.check_output(["git", "show", "HEAD:specs/state_table_inventory.json"])
+          assert initial == inventory.read_bytes()
+          assert digest(layouts) == frozen
+          assert sum(not line.startswith("#") for line in layouts.read_text().splitlines()) == 458
+          rustc = output("rustc", "-Vv")
+          assert rustc.splitlines()[0].startswith("rustc 1.99.1 ")
+          artifacts = []
+          with (out / "cargo.jsonl").open() as stream:
+              for line in stream:
+                  message = json.loads(line)
+                  if message.get("reason") != "compiler-artifact":
+                      continue
+                  target = message["target"]
+                  if target["name"] == "iroha_core" and target["kind"] == ["lib"] and message["profile"]["test"] and message.get("executable"):
+                      assert Path(target["src_path"]).resolve(strict=True) == root / "crates/iroha_core/src/lib.rs"
+                      assert "telemetry" in message["features"]
+                      artifacts.append(message)
+          assert len(artifacts) == 1, "Cargo must emit one telemetry Core library test executable"
+          artifact, = artifacts
+          binary = Path(artifact["executable"]).resolve(strict=True)
+          assert binary.parent == root / "target/debug/deps"
+          assert os.access(binary, os.X_OK)
+          available = [line.removesuffix(": test") for line in output(binary, "--list").splitlines() if line.endswith(": test")]
+          (out / "compiler-artifact.json").write_text(json.dumps(artifact, indent=2) + "\n")
+          gen = "regenerate_state_table_inventory"
+          check = "tracked_inventory_matches_the_source"
+          printed = "print_qualified_native_world_schema_family_v1"
+          ordered = [
+              gen, check, gen, check,
+              "source_scan_classifies_every_domain_literal_and_construction_use",
+              "inventory_lists_every_registry_field_and_every_catalog_table",
+              "baseline_storage_layouts_stay_frozen",
+              "every_canonical_world_schema_has_closed_structural_evidence",
+              "closed_enrollment_preserves_exact_original_controller_revocation_and_generation",
+              "signed_enrollment_requires_exact_governed_service_storage_and_bindings",
+              "ordered_policy_changes_cannot_strand_original_mldsa87_revocation",
+              "mldsa87_key_snapshot_requires_selected_originals_and_validates_both_cuts",
+              "account_departure_retains_mldsa87_controller_and_replay_generation",
+              "selected_bls_controller_and_ordinary_bls_batch_use_their_own_verifiers",
+              "governed_signatures_bind_the_live_original_and_resist_stale_batch_prechecks",
+              "governed_mldsa87_activation_and_restore_require_the_selected_action_geometry",
+              "native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_exact",
+              printed,
+              "a_world_without_its_uninstalled_members_restores_them_empty",
+              "a_serving_baseline_snapshot_restores_uninstalled_authority_tables_empty",
+              "all_native_world_readers_match_default_state_and_retry_during_publication",
+              "authority_schema_family_verifies_original_certified_cuts_for_each_supported_prefix",
+          ]
+          carrier_prefix = "private_settlement::carrier::tests::"
+          carriers = sorted(t for t in available if t.startswith(carrier_prefix))
+          assert len(carriers) >= 10 and any(t.endswith("::signed_prepare_registration_binds_barrier_fee_and_complete_transaction") for t in carriers)
+          def identity(name):
+              matches = [test for test in available if test.split("::")[-1] == name]
+              assert len(matches) == 1, (name, matches)
+              return matches[0]
+          plan = [(identity(name), name) for name in ordered] + [(test, test.split("::")[-1]) for test in carriers]
+          receipts = []
+          failures = []
+          generated = []
+          for index, (test, name) in enumerate(plan, 1):
+              # Restore the signed inventory before the second generation. Comparing two
+              # outputs from the same preimage also exercises the actual write twice.
+              if name == gen and generated:
+                  inventory.write_bytes(initial)
+              args = [str(binary), test, "--exact", "--test-threads=1"]
+              if name in (gen, printed):
+                  args.append("--ignored")
+              if name == printed:
+                  args.append("--nocapture")
+              log = out / f"{index:02d}-{name}.log"
+              with log.open("wb") as f:
+                  rc = subprocess.run(args, stdout=f, stderr=subprocess.STDOUT).returncode
+              result = log.read_text(errors="replace")
+              ok = rc == 0 and "test result: ok. 1 passed; 0 failed; 0 ignored;" in result
+              receipts.append({"test": test, "argv": args[1:], "status": rc, "verified": ok, "log_sha256": digest(log)})
+              print(f"{'PASS' if ok else 'FAIL'} {test}", flush=True)
+              if not ok:
+                  failures.append(test)
+                  print("\n".join(result.splitlines()[-15:]), flush=True)
+              elif name == gen:
+                  copy = out / f"generated-{len(generated) + 1}.json"
+                  shutil.copyfile(inventory, copy)
+                  generated.append(copy)
+          assert len(generated) == 2 and generated[0].read_bytes() == generated[1].read_bytes(), "inventory reproduction failed"
+          shutil.copyfile(generated[0], out / "state_table_inventory.json")
+          assert digest(layouts) == frozen and inventory.read_bytes() == generated[0].read_bytes()
+          changed = set(output("git", "diff", "--name-only", "HEAD").splitlines())
+          assert changed <= {"specs/state_table_inventory.json"}, changed
+          record = {"commit": source, "tree": tree, "rustc": rustc, "package_id": artifact["package_id"], "features": artifact["features"],
+                    "sha256": {"libtest": digest(binary), "Cargo.lock": digest(root / "Cargo.lock"), "frozen_storage": frozen,
+                               "source_inventory": hashlib.sha256(initial).hexdigest(), "generated_inventory": digest(generated[0])},
+                    "frozen_storage_positions": 458, "tests": receipts}
+          (out / "verified-coverage.json").write_text(json.dumps(record, indent=2) + "\n")
+          if failures:
+              sys.exit(f"Failed exact tests: {failures}")
+          PYTHON
+      - name: Retain native inventory, test receipts and source identity
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: governed-87-core-inventory
+          path: target/ci/governed-87-core/
+          if-no-files-found: error
+          retention-days: 7
