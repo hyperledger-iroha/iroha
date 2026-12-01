@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1 } from "./canonicalLimits.js";
 
 import {
   HASH_HEX_PATTERN,
@@ -21,7 +22,7 @@ export { SorafsOrderbookSubmissionAmbiguousError } from "./sorafsOrderbookAmbigu
 export const SORAFS_ORDERBOOK_RECEIPT_MAX_BYTES_V1 = 1024 * 1024;
 
 const RECEIPT_HASH_LITERAL_PATTERN = /^hash:[0-9A-F]{63}[13579BDF]#[0-9A-F]{4}$/u;
-const MAX_SIGNATURE_HEX_LENGTH = 2 * 3_309;
+const MAX_SIGNATURE_HEX_LENGTH = 2 * CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1;
 const RECEIPT_KEYS = ["payload", "signature"];
 const RECEIPT_PAYLOAD_KEYS = [
   "entrypoint_hash",

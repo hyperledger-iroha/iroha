@@ -86,7 +86,7 @@ impl Algorithm {
     ) -> Result<(), UnsupportedImplementation> {
         let available = match self {
             Self::Ed25519 | Self::Secp256k1 => true,
-            Self::MlDsa => {
+            Self::MlDsa | Self::MlDsa87 => {
                 matches!(operation, CryptoOperation::ParsePublicKey) || cfg!(feature = "pqc")
             }
             Self::BlsNormal | Self::BlsSmall => cfg!(feature = "bls"),

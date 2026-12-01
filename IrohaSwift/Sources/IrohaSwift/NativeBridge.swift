@@ -3317,7 +3317,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             return isSm2Available && hasAlgorithmEncoders && canParseSm2TransactionAuthority()
         case .secp256k1:
             return secp256k1Supported && hasAlgorithmEncoders
-        case .mlDsa:
+        case .mlDsa, .mlDsa87:
             return mldsaSupported && hasAlgorithmEncoders
         case .blsNormal, .blsSmall,
              .gost2012_256A, .gost2012_256B, .gost2012_256C,

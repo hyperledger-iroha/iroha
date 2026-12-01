@@ -45,7 +45,7 @@ use iroha_crypto::{
     Algorithm, ExposedPrivateKey, Hash, HashOf, KeyPair, LaneCommitmentId, PrivateKey, PublicKey,
     Signature, derive_keyset_from_slice, ed25519_parse_signature,
     error::ParseError,
-    mldsa65_parse_signature,
+    mldsa_parse_signature,
     sm::{Sm2PrivateKey, Sm2PublicKey, Sm2Signature, encode_sm2_public_key_payload},
 };
 use iroha_data_model::{
@@ -297,7 +297,7 @@ fn supported_crypto_algorithms() -> Vec<Algorithm> {
         Algorithm::Gost3410_2012_512ParamSetB,
     ]);
     algorithms.extend([Algorithm::BlsNormal, Algorithm::BlsSmall]);
-    algorithms.push(Algorithm::Sm2);
+    algorithms.extend([Algorithm::Sm2, Algorithm::MlDsa87]);
     algorithms
 }
 fn parse_algorithm_arg(algorithm: &str) -> PyResult<Algorithm> {
@@ -924,7 +924,7 @@ fn checked_signature_from_bytes_for_algorithm(
 ) -> PyResult<Signature> {
     let signature = match algorithm {
         Algorithm::Ed25519 => ed25519_parse_signature(bytes),
-        Algorithm::MlDsa => mldsa65_parse_signature(bytes),
+        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => mldsa_parse_signature(suite, bytes),
         _ => Signature::try_from_bytes(bytes).map_err(iroha_crypto::Error::from),
     };
     signature.map_err(|err| PyValueError::new_err(format!("{context} is malformed: {err}")))
@@ -13053,7 +13053,7 @@ fn verify_py(
     let public_key = parse_public_key_for_algorithm(algorithm, public_key)?;
     let signature = match match algorithm {
         Algorithm::Ed25519 => ed25519_parse_signature(signature),
-        Algorithm::MlDsa => mldsa65_parse_signature(signature),
+        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => mldsa_parse_signature(suite, signature),
         _ => Signature::try_from_bytes(signature).map_err(Into::into),
     } {
         Ok(signature) => signature,

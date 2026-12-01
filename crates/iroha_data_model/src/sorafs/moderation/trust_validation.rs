@@ -491,6 +491,8 @@ fn validate_typed_signature_payload(
             .map_err(iroha_crypto::SignatureEncodingError::into_error),
         Ok(Algorithm::MlDsa) => iroha_crypto::mldsa65_validate_signature_encoding(payload)
             .map_err(iroha_crypto::SignatureEncodingError::into_error),
+        Ok(Algorithm::MlDsa87) => iroha_crypto::mldsa87_validate_signature_encoding(payload)
+            .map_err(iroha_crypto::SignatureEncodingError::into_error),
         _ => Ok(()),
     }
 }

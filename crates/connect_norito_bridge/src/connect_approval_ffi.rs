@@ -30,7 +30,9 @@ pub(super) fn connect_signature_from_algorithm_bytes(
 ) -> Option<Signature> {
     match algorithm {
         Algorithm::Ed25519 => iroha_crypto::ed25519_parse_signature(signature).ok(),
-        Algorithm::MlDsa => iroha_crypto::mldsa65_parse_signature(signature).ok(),
+        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => {
+            iroha_crypto::mldsa_parse_signature(suite, signature).ok()
+        }
         _ => Signature::try_from_bytes(signature).ok(),
     }
 }

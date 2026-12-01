@@ -1,5 +1,7 @@
 package org.hyperledger.iroha.sdk.address
 
+import java.io.File
+import org.hyperledger.iroha.sdk.client.JsonParser
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -21,11 +23,12 @@ class PublicKeyAlgorithmIdentityTest {
         13 to "gost3410-2012-512-paramset-a",
         14 to "gost3410-2012-512-paramset-b",
         15 to "sm2",
+        16 to "ml-dsa-87",
     )
 
     @Test
     fun everyPublishedCurveHasExactlyItsCanonicalSigningAlgorithmName() {
-        assertEquals(11, algorithms.size)
+        assertEquals(12, algorithms.size)
         for ((curve, algorithm) in algorithms) {
             assertEquals(algorithm, algorithmForCurveId(curve), "curve $curve")
             assertEquals(curve, curveIdForAlgorithm(algorithm).toInt() and 0xff, algorithm)
@@ -38,12 +41,29 @@ class PublicKeyAlgorithmIdentityTest {
     @Test
     fun canonicalPrefixesAdmitEveryRustSingleKeyFixtureAndRejectDifferentAlgorithms() {
         for ((curve, algorithm) in algorithms) {
-            val vector = NativeAccountFixtures.positives.single { it["name"] == algorithm }
-            val canonical = NativeAccountFixtures.bytes(vector["canonical_address_hex"] as String)
+            val canonical = if (curve == 16) {
+                // Curve 16 uses the FIPS 204 fixture and the canonical extended-length single-key header.
+                val file = generateSequence(File(".").canonicalFile) { it.parentFile }
+                    .map { File(it, "crates/soranet_pq/tests/fixtures/pq_vectors.json") }.first(File::isFile)
+                val corpus = JsonParser.parse(file.readText(Charsets.UTF_8)) as Map<*, *>
+                val vector = (corpus["mldsa"] as List<*>).map { it as Map<*, *> }.single { it["suite"] == "mldsa87" }
+                val key = NativeAccountFixtures.bytes(vector["public_key"] as String)
+                assertEquals(2_592, key.size)
+                byteArrayOf(2, 2, 16, 0x0a, 0x20) + key
+            } else {
+                val vector = NativeAccountFixtures.positives.single { it["name"] == algorithm }
+                NativeAccountFixtures.bytes(vector["canonical_address_hex"] as String)
+            }
             // Successful fixture admission requires the real native owner; missing JNI must fail.
             val single = assertNotNull(AccountAddress.fromCanonicalBytes(canonical).singleKeyPayload(), algorithm)
             assertEquals(curve, single.curveId, algorithm)
             val encoded = encodePublicKeyMultihash(curve, single.publicKey)
+            if (curve == 16) {
+                assertEquals("9224a014", encoded.take(8))
+                val compact = compactPublicKeyPayload(curve, single.publicKey)
+                assertEquals(11, compact.first().toInt())
+                assertEquals(16, assertNotNull(decodeCompactPublicKeyPayload(compact)).curveId)
+            }
             for (literal in listOf(encoded, "$algorithm:$encoded")) {
                 val decoded = assertNotNull(decodePublicKeyLiteral(literal), algorithm)
                 assertEquals(curve, decoded.curveId, algorithm)

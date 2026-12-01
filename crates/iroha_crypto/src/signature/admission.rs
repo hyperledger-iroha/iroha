@@ -179,7 +179,7 @@ fn verify(proof: &Signature, public_key: &PublicKey, message: &[u8]) -> Result<(
     // Use the canonical capability owner before non-ML-DSA dispatch. Its missing
     // backend branches already refused before key parsing. ML-DSA keeps its
     // available key-geometry check before reporting an unavailable verifier.
-    if algorithm != Algorithm::MlDsa {
+    if !matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
         algorithm
             .require_implementation(crate::CryptoOperation::VerifySignature)
             .map_err(Failure::UnsupportedImplementation)?;
@@ -201,18 +201,22 @@ fn verify(proof: &Signature, public_key: &PublicKey, message: &[u8]) -> Result<(
             secp256k1::EcdsaSecp256k1Sha256::verify(message, proof.payload(), &key)
                 .map_err(|_| Failure::Signature)
         }
-        Algorithm::MlDsa => {
+        Algorithm::MlDsa | Algorithm::MlDsa87 => {
+            let parameters =
+                mldsa::Parameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm");
             // Actual invalid key/signature relations retain their existing rejection;
             // a missing local verifier is never evidence that this signature is invalid.
-            mldsa::verify(payload, proof.payload(), message).map_err(|error| match error {
-                #[cfg(not(feature = "pqc"))]
-                mldsa::Rejection::UnsupportedImplementation(original) => {
-                    Failure::UnsupportedImplementation(original)
-                }
-                mldsa::Rejection::Key(_) => Failure::Signature,
-                #[cfg(any(feature = "pqc", test))]
-                mldsa::Rejection::Signature => Failure::Signature,
-            })
+            mldsa::verify(parameters, payload, proof.payload(), message).map_err(
+                |error| match error {
+                    #[cfg(not(feature = "pqc"))]
+                    mldsa::Rejection::UnsupportedImplementation(original) => {
+                        Failure::UnsupportedImplementation(original)
+                    }
+                    mldsa::Rejection::Key(_) => Failure::Signature,
+                    #[cfg(any(feature = "pqc", test))]
+                    mldsa::Rejection::Signature => Failure::Signature,
+                },
+            )
         }
         #[cfg(feature = "gost")]
         Algorithm::Gost3410_2012_256ParamSetA

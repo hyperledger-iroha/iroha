@@ -251,6 +251,10 @@
       {
         "discriminant": 10,
         "tag": "Sm2"
+      },
+      {
+        "discriminant": 11,
+        "tag": "MlDsa87"
       }
     ]
   },
