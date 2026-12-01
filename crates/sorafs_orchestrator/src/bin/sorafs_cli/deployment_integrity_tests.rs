@@ -86,11 +86,13 @@ fn car_pack_directory_emits_exact_archive_plan_and_summary() {
     }
 }
 
+type SourcePayload = (Vec<u8>, Option<Vec<StorageFileEntryOwned>>, &'static str);
+
 /// Read a source that matches the manifest, as `storage prepare` admits it.
 pub(super) fn load_prepared_storage_payload(
     input: &Path,
     manifest: &ManifestV1,
-) -> Result<(Vec<u8>, Option<Vec<StorageFileEntryOwned>>, &'static str), String> {
+) -> Result<SourcePayload, String> {
     let mut source = source_payload::open_for_manifest(input, manifest)?;
     let mut payload = Vec::new();
     source
