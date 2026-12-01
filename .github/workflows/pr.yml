@@ -336,6 +336,9 @@ jobs:
       binary_free_matrix: ${{ steps.classify.outputs.binary_free_matrix }}
       has_standard_rust: ${{ steps.classify.outputs.has_standard_rust }}
       has_swap_rust: ${{ steps.classify.outputs.has_swap_rust }}
+      has_privacy_rust: ${{ steps.classify.outputs.has_privacy_rust }}
+      privacy_packages: ${{ steps.classify.outputs.privacy_packages }}
+      privacy_compile_unit_budget: ${{ steps.classify.outputs.privacy_compile_unit_budget }}
       standard_matrix: ${{ steps.classify.outputs.standard_matrix }}
       swap_matrix: ${{ steps.classify.outputs.swap_matrix }}
       binary_matrix: ${{ steps.classify.outputs.binary_matrix }}
@@ -629,6 +632,15 @@ jobs:
           --packages "${{ matrix.packages }}"
           --checks clippy,build,test,doc
 
+  rust_privacy:
+    if: needs.rust_changes.outputs.has_privacy_rust == 'true'
+    needs: [rust_changes, ci_image]
+    uses: ./.github/workflows/rust_privacy_tests.yml
+    with:
+      packages: ${{ needs.rust_changes.outputs.privacy_packages }}
+      image: ${{ needs.ci_image.outputs.image }}
+      compile_unit_budget: ${{ needs.rust_changes.outputs.privacy_compile_unit_budget == 'true' }}
+
   rust_network:
     name: Rust network ${{ matrix.lane }} (${{ matrix.package_count }} packages)
     if: needs.rust_changes.outputs.has_binary_rust == 'true'
@@ -642,11 +654,6 @@ jobs:
       matrix: ${{ fromJSON(needs.rust_changes.outputs.binary_matrix) }}
     env:
       IROHA_TEST_REQUIRE_NETWORK: "1"
-      TEST_NETWORK_BIN_IROHAD: bins/iroha3d
-      TEST_NETWORK_BIN_IROHA: bins/iroha
-      TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES: bins/iroha3d_private_settlement_routes
-      KAGAMI_BIN: ${{ github.workspace }}/bins/kagami
-      TEST_NETWORK_BIN_SORAFS_CLI: ${{ github.workspace }}/bins/sorafs_cli
       # These packages own real networks; parallel harness tests exhaust the
       # bounded network-permit queue before queued scenarios can start.
       RUST_TEST_THREADS: "1"
@@ -667,8 +674,31 @@ jobs:
         with:
           name: bins
           path: bins
-      - name: Make test-network binaries executable
-        run: chmod +x -R bins
+      - name: Prepare the network binaries and private test directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          binaries="$GITHUB_WORKSPACE/bins"
+          chmod +x "$binaries"/*
+          revision=$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+          test "$revision" = "$GITHUB_SHA"
+          service_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+          test -n "$service_home"
+          network_root=$(mktemp -d "$service_home/iroha-net.XXXXXXXX")
+          mkdir -m 700 "$network_root/beacon"
+          {
+            printf 'VERGEN_GIT_SHA=%s\n' "$revision"
+            printf 'TEST_NETWORK_TMP_DIR=%s\n' "$network_root"
+            printf 'TAIRA_TESTNET_BEACON_FIXTURE_DIR=%s/beacon\n' "$network_root"
+            printf 'TMPDIR=%s\n' "$network_root"
+            printf 'TEST_NETWORK_BIN_IROHAD=%s/iroha3d\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_TAIRA=%s/iroha3d_taira\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER=%s/iroha_test_runtime_provider_broker\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHA=%s/iroha\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES=%s/iroha3d_private_settlement_routes\n' "$binaries"
+            printf 'KAGAMI_BIN=%s/kagami\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_SORAFS_CLI=%s/sorafs_cli\n' "$binaries"
+          } >> "$GITHUB_ENV"
       - name: Run locked affected checks
         run: >
           python3 scripts/rust_ci.py run
@@ -686,7 +716,7 @@ jobs:
   rust_required:
     name: Required affected Rust validation
     if: always()
-    needs: [rust_changes, rust_source_guards, rust_affected, rust_affected_swap, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]
+    needs: [rust_changes, rust_source_guards, rust_affected, rust_affected_swap, rust_privacy, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate dynamic Rust lane results
@@ -698,6 +728,8 @@ jobs:
           STANDARD_SELECTED: ${{ needs.rust_changes.outputs.has_standard_rust }}
           SWAP_RESULT: ${{ needs.rust_affected_swap.result }}
           SWAP_SELECTED: ${{ needs.rust_changes.outputs.has_swap_rust }}
+          PRIVACY_RESULT: ${{ needs.rust_privacy.result }}
+          PRIVACY_SELECTED: ${{ needs.rust_changes.outputs.has_privacy_rust }}
           NETWORK_RESULT: ${{ needs.rust_network.result }}
           NETWORK_SELECTED: ${{ needs.rust_changes.outputs.has_binary_rust }}
           BUILD_RESULT: ${{ needs.pre_build.result }}
@@ -721,12 +753,13 @@ jobs:
             esac
           }
           pool_selected=false
-          if [[ "$STANDARD_SELECTED" == true || "$SWAP_SELECTED" == true ]]; then
+          if [[ "$STANDARD_SELECTED" == true || "$SWAP_SELECTED" == true || "$PRIVACY_SELECTED" == true ]]; then
             pool_selected=true
           fi
           test "$BINARY_FREE_SELECTED" = "$pool_selected"
           check_result "$STANDARD_SELECTED" "$STANDARD_RESULT"
           check_result "$SWAP_SELECTED" "$SWAP_RESULT"
+          check_result "$PRIVACY_SELECTED" "$PRIVACY_RESULT"
           check_result "$NETWORK_SELECTED" "$NETWORK_RESULT"
           check_result "$BUILD_SELECTED" "$BUILD_RESULT"
           check_result "$CONSISTENCY_SELECTED" "$CONSISTENCY_RESULT"
@@ -747,7 +780,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: 3.11.12
+          python-version: 3.11.18
       - uses: abatilo/actions-poetry@3765cf608f2d4a72178a9fc5b918668e542b89b1
       - name: Download binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333

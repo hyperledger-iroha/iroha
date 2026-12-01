@@ -13,7 +13,7 @@
 //!
 //! The catalog publishes one migration definition per declaration and execution services
 //! profile it compiles, so a root running any of them can activate the migration. The successor
-//! storage is storage an addition adds ([`super::additions`]); this release declares none.
+//! storage is storage an addition adds (`super::additions`); this release declares none.
 //! Callbacks receive only pre-bound storage capabilities from an engine-owned typed adapter
 //! ([`crate::runtime::migration::storage`]). The first adapter supports one source and one
 //! successor table. Declaring another field or shape fails before the code can run; no callback

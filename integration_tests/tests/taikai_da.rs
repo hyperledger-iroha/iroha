@@ -66,7 +66,7 @@ async fn taikai_video_segments_require_resolution_metadata() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    crate::da::admission::install(&network, 7).await?;
+    crate::da::install(&network, 7).await?;
     let mut metadata = base_taikai_metadata();
     metadata.retain(|entry| entry.key != META_TRACK_RESOLUTION);
     let request = build_taikai_request(&network, metadata);
@@ -100,7 +100,7 @@ async fn taikai_segments_require_signing_manifest_metadata() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    crate::da::admission::install(&network, 7).await?;
+    crate::da::install(&network, 7).await?;
     let metadata = base_taikai_metadata();
     let request = build_taikai_request(&network, metadata);
     let response = post_ingest(&network, &request).await?;
@@ -134,7 +134,7 @@ async fn taikai_audio_segments_require_audio_layout_metadata() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    crate::da::admission::install(&network, 7).await?;
+    crate::da::install(&network, 7).await?;
     let mut metadata = base_audio_metadata();
     metadata.retain(|entry| entry.key != META_TRACK_AUDIO_LAYOUT);
     metadata.retain(|entry| entry.key != META_TRACK_RESOLUTION);
@@ -170,7 +170,7 @@ async fn taikai_ingest_latency_metadata_requires_integer() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    crate::da::admission::install(&network, 7).await?;
+    crate::da::install(&network, 7).await?;
     let mut metadata = base_taikai_metadata();
     metadata.push(metadata_utf8(META_TAIKAI_INGEST_LATENCY_MS, "not-a-number"));
     let request = build_taikai_request(&network, metadata);
@@ -204,7 +204,7 @@ async fn taikai_live_edge_drift_metadata_requires_integer() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    crate::da::admission::install(&network, 7).await?;
+    crate::da::install(&network, 7).await?;
     let mut metadata = base_taikai_metadata();
     metadata.push(metadata_utf8(META_TAIKAI_LIVE_EDGE_DRIFT_MS, "invalid"));
     let request = build_taikai_request(&network, metadata);
@@ -239,7 +239,7 @@ async fn taikai_ingest_node_id_metadata_requires_utf8() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    crate::da::admission::install(&network, 7).await?;
+    crate::da::install(&network, 7).await?;
     let mut metadata = base_taikai_metadata();
     metadata.push(metadata_bytes(META_TAIKAI_INGEST_NODE_ID, vec![0xFF]));
     let request = build_taikai_request(&network, metadata);
@@ -273,7 +273,7 @@ async fn taikai_ssm_payload_requires_caller_manifest() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    crate::da::admission::install(&network, 7).await?;
+    crate::da::install(&network, 7).await?;
     let mut metadata = base_taikai_metadata();
     metadata.push(metadata_bytes(META_SSM, vec![0xDE, 0xAD, 0xBE, 0xEF]));
     let request = build_taikai_request(&network, metadata);

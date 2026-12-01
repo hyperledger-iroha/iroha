@@ -7,9 +7,9 @@
 //! 1. **Start.** A change set installs the successor storage and activates the migration
 //!    definition. Its record in `world.runtime_migrations` starts `Running`. At the start of
 //!    every block one stage copies a bounded number of old rows after the committed cursor into
-//!    the successor ([`run_stages`]). The old storage stays authoritative. At the end of every
+//!    the successor (`run_stages`). The old storage stays authoritative. At the end of every
 //!    block the write barrier mirrors the old rows that block touched at or before the cursor
-//!    ([`barrier`]), whichever code wrote them, so the staged part of the successor is exact.
+//!    (`resume_barrier`), whichever code wrote them, so the staged part of the successor is exact.
 //!    When no old row lies after the cursor the record is `Complete`; the barrier keeps holding.
 //! 2. **Cutover.** A change set restricts the migration to completion only, together with the
 //!    transitions that move the release's readers and writers to the successor. It activates

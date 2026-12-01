@@ -10,7 +10,7 @@
 //! attestations; merely constructing a verifier does not authenticate genesis execution.
 //!
 //! Certificates, committees and epoch handoffs are checked by the data model's contiguous
-//! [`SumeragiFinalityVerifier`]: each successor must carry an exact `2f + 1` commit certificate
+//! [`SumeragiFinalityVerifier`](iroha_data_model::sumeragi_finality::SumeragiFinalityVerifier). Each successor must carry an exact `2f + 1` commit certificate
 //! of the committee that its authenticated predecessor scheduled, and an epoch boundary's
 //! certified result is the only source of the next committee. Work is proportional to new
 //! blocks rather than new epochs: parent-result, schedule and beacon-seed bindings are checked
@@ -21,8 +21,8 @@
 //! member's claimed tip on it. A claim that fails verification or exceeds the budget is reported
 //! for that member alone, so a Byzantine member cannot abort the observation or spend the budget
 //! that honest tips need. A checkpoint lagging by more than one observation budget is caught up
-//! across observations ([`FinalityError::CatchingUp`]) or explicitly in pages
-//! ([`FinalityVerifier::catch_up`]).
+//! across observations ([`FinalityError::CatchingUp`](crate::verify::finality::FinalityError::CatchingUp)) or explicitly in pages
+//! ([`FinalityVerifier::catch_up`](crate::verify::finality::FinalityVerifier::catch_up)).
 
 use iroha_crypto::HashOf;
 use iroha_data_model::{

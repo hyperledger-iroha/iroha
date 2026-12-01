@@ -27,24 +27,24 @@
 //! bounded by their existing decoders) and is cancellable. A step either verifies completely
 //! and advances the cursor or leaves it unchanged; no partial result is acceptance.
 //!
-//! Two routes reach the only capability, [`VerifiedSuffixUnloadV1`]:
+//! Two routes reach the only capability, [`crate::kagemusha_wallet_suffix_unload_v1::VerifiedSuffixUnloadV1`]:
 //!
-//! - sequential (Native): [`SuffixVerifierV1::verify_anchor`], a cursor at that anchor, every
-//!   step, [`SuffixVerificationCursorV1::into_tip`], [`SuffixVerifierV1::finish`];
+//! - sequential (Native): [`crate::kagemusha_wallet_suffix_unload_v1::SuffixVerifierV1::verify_anchor`], a cursor at that anchor, every
+//!   step, [`crate::kagemusha_wallet_suffix_unload_v1::SuffixVerificationCursorV1::into_tip`], [`crate::kagemusha_wallet_suffix_unload_v1::SuffixVerifierV1::finish`];
 //! - segmented (ledger stages): Begin verifies the anchor; each Append verifies one segment
-//!   from its claimed start ([`SuffixVerifierV1::cursor_at_claim`]) and records the
-//!   [`SuffixSegmentV1`] DATA in consensus state; Finalize re-verifies the anchor, links every
-//!   committed segment from it ([`SuffixVerifierV1::link`]) and calls `finish`. A segment's
+//!   from its claimed start ([`crate::kagemusha_wallet_suffix_unload_v1::SuffixVerifierV1::cursor_at_claim`]) and records the
+//!   [`crate::kagemusha_wallet_suffix_unload_v1::SuffixSegmentV1`] DATA in consensus state; Finalize re-verifies the anchor, links every
+//!   committed segment from it ([`crate::kagemusha_wallet_suffix_unload_v1::SuffixVerifierV1::link`]) and calls `finish`. A segment's
 //!   claimed start is authority only after linking proves it equals the previous verified end.
 //!
-//! Ledger mode ([`SuffixVerifierV1::ledger`]) verifies with the installed verifier set alone.
-//! Native mode ([`SuffixVerifierV1::native`]) additionally runs, for every Receive, the exact
+//! Ledger mode ([`crate::kagemusha_wallet_suffix_unload_v1::SuffixVerifierV1::ledger`]) verifies with the installed verifier set alone.
+//! Native mode ([`crate::kagemusha_wallet_suffix_unload_v1::SuffixVerifierV1::native`]) additionally runs, for every Receive, the exact
 //! strict circuit predicate assignments of Receive admission under the qualified source grant
 //! and refuses any Payment the later fold would burn.
 //!
-//! A batched verifier ([`SuffixVerifierV1::batched`]) defers each step's final proof work
+//! A batched verifier ([`crate::kagemusha_wallet_suffix_unload_v1::SuffixVerifierV1::batched`]) defers each step's final proof work
 //! (every σ verification and every Omega's three generator decisions) and decides it in one
-//! deterministic batch at [`SuffixVerificationCursorV1::settle`]; every other check of the
+//! deterministic batch at [`crate::kagemusha_wallet_suffix_unload_v1::SuffixVerificationCursorV1::settle`]; every other check of the
 //! step still runs before the step is provisionally accepted. A failed settle discards the
 //! whole unsettled run, so a segment or tip is only ever built from settled steps.
 

@@ -1038,8 +1038,8 @@ where
 ///
 /// # Errors
 ///
-/// `DomainNotPermitted` for any other signing domain, including receipts; otherwise as
-/// [`kagemusha_wallet_sign_receipt_body_v1`].
+/// Returns [`KagemushaWalletSignErrorV1::DomainNotPermitted`] for other domains, including
+/// receipts. Signing errors report an invalid transcript, unavailable custody, or unusable key.
 pub fn kagemusha_wallet_sign_domain_v1<P: KagemushaWalletPlatformV1 + ?Sized>(
     platform: &P,
     slot: &KagemushaWalletSlotIdV1,

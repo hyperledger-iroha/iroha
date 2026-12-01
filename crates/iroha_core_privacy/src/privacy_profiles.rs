@@ -366,7 +366,7 @@ impl CompiledPrivacyProfileV1 {
 
     /// Whether a canonically bound envelope carries exactly this profile's identities.
     ///
-    /// [`PrivacyProofEnvelopeV1::bind_v1`] derives every envelope identity from
+    /// [`PrivacyRuntimeProofEnvelopeV1::bind_v1`] derives every envelope identity from
     /// the typed statement. A builder that selected this compiled profile uses
     /// this to refuse a statement whose context was not built from it.
     #[must_use]

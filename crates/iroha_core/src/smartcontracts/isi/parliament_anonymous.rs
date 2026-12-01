@@ -1,18 +1,18 @@
 //! The interfaces of the anonymous Parliament family, the
 //! `iroha.governance.parliament.anonymous.v1` addition (design §3.2, §8.1, §9 and §12.3).
 //!
-//! - [`CreateAnonymousParliamentAttemptV1`] creates an attempt for exact proposal content.
+//! - [`CreateAnonymousParliamentAttemptV1`](iroha_data_model::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1) creates an attempt for exact proposal content.
 //!   Any signer may submit it while fewer than `K` anonymous attempts are nonterminal (the
 //!   admission cap of design §9). Core selects the purpose, freezes the policy from committed
 //!   parameters, and derives every identifier, binding and the compare-and-set head; the
 //!   caller chooses none of them. Excess admission is refused before any State is written.
-//! - [`SubmitAnonymousParliamentTransitionV1`] records one account-signed fact or intent of
+//! - [`SubmitAnonymousParliamentTransitionV1`](iroha_data_model::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1) records one account-signed fact or intent of
 //!   design §8.1. Risk escalation and the two early-close intents need `CanManageParliament`;
 //!   the sortition registrations are permissionless and derive their snapshot from committed
 //!   State and the containing height; a response, an absence or an endorsement is the signing
 //!   authority's own. No transaction applies a lifecycle transition: the positioned
 //!   block-start pass does (`governance::parliament_anonymous::world_pass`).
-//! - [`RegisterParliamentCredentialV1`] executes only as the sole instruction of a direct
+//! - [`RegisterParliamentCredentialV1`](iroha_data_model::governance::anonymous_ballot::RegisterParliamentCredentialV1) executes only as the sole instruction of a direct
 //!   signed input under the network's candidate-testing selection. The handler takes the
 //!   input's one-use original, which locates the proof the credential record names, and lets
 //!   the attempt's reducer accept the authority's binding seat with its verified credential.

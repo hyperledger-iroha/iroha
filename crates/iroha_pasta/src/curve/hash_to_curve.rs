@@ -19,7 +19,7 @@
 //!
 //! Failure posture: fail closed. If the isogeny output ever failed the curve
 //! check (an arithmetic or constant error),
-//! [`PastaCurve::hash_to_curve`](crate::curve::PastaCurve::hash_to_curve)
+//! [`PastaCurve::hash_to_curve`]
 //! returns [`HashToCurveError::OffCurve`] instead of a point, and [`hasher`]
 //! panics, as the reference `iso_map` does.
 #![allow(clippy::many_single_char_names, clippy::similar_names)]

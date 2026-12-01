@@ -1200,13 +1200,13 @@ pub fn classify_alias_intent_with_planned_parents(
 }
 /// Classify an ordered intent while enforcing the live domain-endorsement policy.
 ///
-/// This is the policy-aware form of [`classify_alias_intent_with_planned_parents`]. Per-domain
+/// Classify an ordered intent against the planned parent resources and endorsement policy. Per-domain
 /// policy stored in `world` overrides `default_domain_endorsement_required`, exactly as it does
 /// during consensus domain registration.
 ///
 /// # Errors
 ///
-/// Returns the same coded failures as [`classify_alias_intent_with_planned_parents`],
+/// Returns the coded drift errors from [`classify_alias_intent`],
 /// and `alias.domain.endorsement_required` when an absent domain cannot be
 /// represented by the declarative setup intent under the active policy.
 #[expect(

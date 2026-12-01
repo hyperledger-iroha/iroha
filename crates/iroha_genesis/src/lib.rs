@@ -483,7 +483,7 @@ fn validate_signed_manifest_binding(
 }
 /// Genesis block, represented as a thin wrapper around a signed block.
 ///
-/// If an executor upgrade is specified (see [`RawGenesisTransaction::executor`]), the first transaction
+/// If the [`RawGenesisTransaction`] specifies an executor upgrade, the first transaction
 /// must contain a single [`Upgrade`] instruction; otherwise it may contain parameters or other instructions.
 /// Subsequent transactions can contain parameter settings, instructions, topology change, and IVM triggers.
 /// Callers can access the wrapped [`SignedBlock`] via tuple struct syntax (`GenesisBlock.0`).

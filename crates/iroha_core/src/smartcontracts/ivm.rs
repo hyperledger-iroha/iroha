@@ -698,7 +698,7 @@ mod tests {
 /// This is a profile choice, not header admission: the explicit parser still authenticates every
 /// header field in its original order. Unselected/unknown hashes retain baseline rejection.
 ///
-/// [`profile::resolve_artifact`] decides; this accessor returns the compiled identity of its
+/// `profile::resolve_artifact` decides; this accessor returns the compiled identity of its
 /// result, engine included. Readers outside Core (Torii) parse, verify and prepare stored
 /// artifacts under this profile. A named policy alone does not name a profile: C10's own ABI V1
 /// surface and the frozen baseline share `SyscallPolicy::AbiV1`.

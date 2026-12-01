@@ -12,7 +12,7 @@
 //! sponsorship, alias setup, VPN operator or peer telemetry polling is generated.
 //!
 //! [`generate_localnet`] writes a bundle with `start.sh` and `stop.sh` launchers for
-//! `kagami localnet generate`. [`prepare_localnet_at`] prepares the same network for the
+//! `kagami localnet generate`. [`prepare_localnet`] prepares the same network for the
 //! managed `kagami localnet up` engine, which owns the validator processes itself. Storage is
 //! an opt-in layer of managed networks: [`LocalnetServiceProfile::StreamTokenAuthorities`]
 //! (`kagami localnet up --with-storage`) adds the [`service_authorities`] (three storage

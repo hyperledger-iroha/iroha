@@ -40,7 +40,7 @@ BUILD_EFFICIENCY_PROVENANCE_TEST = (
     "scripts/tests/check_build_efficiency_provenance_test.py"
 )
 RESULT_CONSUMERS = (
-    "STANDARD", "SWAP", "NETWORK", "BUILD", "CONSISTENCY", "KOTODAMA", "PYTESTS",
+    "STANDARD", "SWAP", "PRIVACY", "NETWORK", "BUILD", "CONSISTENCY", "KOTODAMA", "PYTESTS",
     "PARLIAMENT",
 )
 REQUIRED_NUMERIC_TEST_COMMANDS = (
@@ -444,7 +444,7 @@ def _aggregate_results(environment: dict[str, str]) -> subprocess.CompletedProce
 
     job = _job_block(PR_WORKFLOW.read_text(encoding="utf-8"), "rust_required")
     script = textwrap.dedent(job.split("        run: |\n", 1)[1])
-    selections = (environment.get("STANDARD_SELECTED"), environment.get("SWAP_SELECTED"))
+    selections = [environment.get(f"{pool}_SELECTED") for pool in ("STANDARD", "SWAP", "PRIVACY")]
     environment = {"BINARY_FREE_SELECTED": str("true" in selections).lower(), **environment}
     return subprocess.run(
         ["bash", "-c", script], env={**os.environ, **environment},
@@ -463,17 +463,19 @@ def test_required_aggregate_accepts_only_explicit_success_or_skip(selected: bool
     assert _aggregate_results(environment).returncode == 0
 
 
-@pytest.mark.parametrize("standard,swap", [(False, False), (False, True), (True, False), (True, True)])
-def test_required_aggregate_matches_original_binary_free_selection(standard, swap) -> None:
-    """The two resource pools must cover the independently selected binary-free work."""
+@pytest.mark.parametrize("standard", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("privacy", [False, True])
+def test_required_aggregate_matches_original_binary_free_selection(standard, swap, privacy) -> None:
+    """All resource pools must cover the independently selected binary-free work."""
     environment = {"CLASSIFIER_RESULT": "success", "SOURCE_GUARDS_RESULT": "success"}
     for name in RESULT_CONSUMERS:
-        selected = {"STANDARD": standard, "SWAP": swap}.get(name, False)
+        selected = {"STANDARD": standard, "SWAP": swap, "PRIVACY": privacy}.get(name, False)
         environment[f"{name}_SELECTED"] = str(selected).lower()
         environment[f"{name}_RESULT"] = "success" if selected else "skipped"
-    environment["BINARY_FREE_SELECTED"] = str(standard or swap).lower()
+    environment["BINARY_FREE_SELECTED"] = str(standard or swap or privacy).lower()
     assert _aggregate_results(environment).returncode == 0
-    environment["BINARY_FREE_SELECTED"] = str(not (standard or swap)).lower()
+    environment["BINARY_FREE_SELECTED"] = str(not (standard or swap or privacy)).lower()
     assert _aggregate_results(environment).returncode != 0
     environment["BINARY_FREE_SELECTED"] = ""
     assert _aggregate_results(environment).returncode != 0
@@ -945,11 +947,21 @@ def _validate_pr_parity(workflow: str) -> list[str]:
             "needs: [rust_changes, pre_build, ci_image]",
             "if: needs.rust_changes.outputs.has_binary_rust == 'true'",
             "matrix: ${{ fromJSON(needs.rust_changes.outputs.binary_matrix) }}",
-            "TEST_NETWORK_BIN_IROHAD: bins/iroha3d",
-            "TEST_NETWORK_BIN_IROHA: bins/iroha",
-            "TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES: bins/iroha3d_private_settlement_routes",
-            "KAGAMI_BIN: ${{ github.workspace }}/bins/kagami",
-            "TEST_NETWORK_BIN_SORAFS_CLI: ${{ github.workspace }}/bins/sorafs_cli",
+            'binaries="$GITHUB_WORKSPACE/bins"',
+            'test "$revision" = "$GITHUB_SHA"',
+            'network_root=$(mktemp -d "$service_home/iroha-net.XXXXXXXX")',
+            'printf \'VERGEN_GIT_SHA=%s\\n\' "$revision"',
+            'mkdir -m 700 "$network_root/beacon"',
+            'printf \'TEST_NETWORK_TMP_DIR=%s\\n\' "$network_root"',
+            'printf \'TAIRA_TESTNET_BEACON_FIXTURE_DIR=%s/beacon\\n\' "$network_root"',
+            'printf \'TMPDIR=%s\\n\' "$network_root"',
+            'printf \'TEST_NETWORK_BIN_IROHAD=%s/iroha3d\\n\' "$binaries"',
+            'printf \'TEST_NETWORK_BIN_IROHAD_TAIRA=%s/iroha3d_taira\\n\' "$binaries"',
+            'printf \'TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER=%s/iroha_test_runtime_provider_broker\\n\' "$binaries"',
+            'printf \'TEST_NETWORK_BIN_IROHA=%s/iroha\\n\' "$binaries"',
+            'printf \'TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES=%s/iroha3d_private_settlement_routes\\n\' "$binaries"',
+            'printf \'KAGAMI_BIN=%s/kagami\\n\' "$binaries"',
+            'printf \'TEST_NETWORK_BIN_SORAFS_CLI=%s/sorafs_cli\\n\' "$binaries"',
             'RUST_TEST_THREADS: "1"',
             'IROHA_TEST_REQUIRE_NETWORK: "1"',
             'python3 scripts/rust_ci.py run --packages "${{ matrix.packages }}" --checks clippy,build,test,doc',
@@ -989,7 +1001,7 @@ def _validate_pr_parity(workflow: str) -> list[str]:
         normalized_required = _normalized(required_job)
         for requirement in (
             "if: always()",
-            "needs: [rust_changes, rust_source_guards, rust_affected, rust_affected_swap, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]",
+            "needs: [rust_changes, rust_source_guards, rust_affected, rust_affected_swap, rust_privacy, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]",
             "SOURCE_GUARDS_RESULT: ${{ needs.rust_source_guards.result }}",
             "BINARY_FREE_SELECTED: ${{ needs.rust_changes.outputs.has_binary_free_rust }}",
             'test "$BINARY_FREE_SELECTED" = "$pool_selected"',
@@ -997,6 +1009,8 @@ def _validate_pr_parity(workflow: str) -> list[str]:
             "STANDARD_SELECTED: ${{ needs.rust_changes.outputs.has_standard_rust }}",
             "SWAP_RESULT: ${{ needs.rust_affected_swap.result }}",
             "SWAP_SELECTED: ${{ needs.rust_changes.outputs.has_swap_rust }}",
+            "PRIVACY_RESULT: ${{ needs.rust_privacy.result }}",
+            "PRIVACY_SELECTED: ${{ needs.rust_changes.outputs.has_privacy_rust }}",
             'test "$SOURCE_GUARDS_RESULT" = success',
             'test "$CLASSIFIER_RESULT" = success',
             "true:success|false:skipped) return 0",

@@ -108,7 +108,7 @@ impl Seat {
                 .map_err(|_| eyre!("invalid test-client identity"))?;
             let mut builder = iroha::client::Client::builder(conf);
             builder.operator_key_pair = Some(validator.clone());
-            Ok(Client::from_client(builder.build()?)?)
+            Client::from_client(builder.build()?)
         };
         let client = new_client(&iroha_test_samples::ALICE_KEYPAIR)?;
         let reader = new_client(&key(1))?;
@@ -435,10 +435,10 @@ fn resume(store: &Path, daemon: &Path) -> Result<(Vec<Seat>, PeerProcesses)> {
                 }
                 let ready = match seat.state() {
                     Ok(route) => {
-                        observed = route["selection_id_hex"]
+                        route["selection_id_hex"]
                             .as_str()
                             .unwrap_or("missing")
-                            .to_owned();
+                            .clone_into(&mut observed);
                         observed == KEYED_PREDECESSOR.to_string()
                     }
                     Err(error) => {

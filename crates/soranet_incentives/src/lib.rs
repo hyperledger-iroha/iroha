@@ -53,7 +53,7 @@ impl RewardWeights {
     /// # Errors
     ///
     /// Returns [`RelayIncentiveError::InvalidWeights`] when the sum is zero or exceeds
-    /// [`Self::MAX_TOTAL`].
+    /// 10,000 basis points.
     pub fn validate(self) -> Result<(), RelayIncentiveError> {
         let total = self.total();
         if total == 0 || total > Self::MAX_TOTAL {

@@ -40,6 +40,9 @@
 //! `COORDINATE_DOMAIN`, the public nonsecret context digest, exact layout, and slot. The context
 //! digest must bind the protocol/version/role and complete canonical slot-to-application-coordinate
 //! mapping; reusing it after a mapping, order, or interpretation change is a caller error.
+//!
+//! [`ConfidentialSpoolWriterV1`]: crate::confidential_spool::ConfidentialSpoolWriterV1
+//! [`ConfidentialSpoolSnapshotV1`]: crate::confidential_spool::ConfidentialSpoolSnapshotV1
 
 #[cfg(unix)]
 use std::fs::{self, Metadata};

@@ -379,7 +379,10 @@ fn bfv_native_stark_binding_hash_v1(
     Ok(bfv_native_stark_digest_binding_hash_v1(digest))
 }
 macro_rules! define_release_audit_projection_v1 {
+    (@source_doc $source:ident) => { concat!("[`", stringify!($source), "`]") };
+    (@source_doc $source:ident, $description:literal) => { $description };
     (
+        $(@source_doc: $description:literal;)?
         $(#[$meta:meta])*
         $name:ident($($arg:ident: $arg_ty:ty),* $(,)?) -> $output:ty {
             let $pattern:pat = $source:ident($($call:expr),* $(,)?);
@@ -387,9 +390,9 @@ macro_rules! define_release_audit_projection_v1 {
         }
     ) => {
         #[doc = concat!(
-            "Return a canonical BFV full-bootstrap release-audit projection from [`",
-            stringify!($source),
-            "`].\n\n# Errors\nReturns [`BfvError`] when canonical release-audit admission or digesting fails."
+            "Return a canonical BFV full-bootstrap release-audit projection from ",
+            define_release_audit_projection_v1!(@source_doc $source $(, $description)?),
+            ".\n\n# Errors\nReturns [`BfvError`] when canonical release-audit admission or digesting fails."
         )]
         $(#[$meta])*
         pub fn $name($($arg: $arg_ty),*) -> Result<$output, BfvError> {
@@ -17813,6 +17816,7 @@ pub fn bfv_full_bootstrap_release_audit_external_review_package_and_digest_v1(
     Ok((package, package_digest))
 }
 define_release_audit_projection_v1! {
+    @source_doc: "the admitted record, manifest, report, and evidence archive";
     bfv_full_bootstrap_release_audit_package_for_record_and_manifest_bytes_v1(
         record_bytes: &[u8],
         manifest_bytes: &[u8],
@@ -18122,6 +18126,7 @@ pub fn bfv_full_bootstrap_release_audit_external_review_package_and_all_digests_
     ))
 }
 define_release_audit_projection_v1! {
+    @source_doc: "the admitted artifact bundle and external review evidence";
     bfv_full_bootstrap_release_audit_external_review_package_for_artifact_bundle_bytes_v1(
         params: &BfvParameters,
         material: &BfvFullBootstrapCircuitMaterialV1,
@@ -18375,6 +18380,7 @@ pub fn bfv_full_bootstrap_release_audit_package_and_digest_for_artifacts_v1(
     Ok((package, package_digest))
 }
 define_release_audit_projection_v1! {
+    @source_doc: "the admitted artifact bundle";
     bfv_full_bootstrap_release_audit_package_for_artifact_bundle_bytes_v1(
         params: &BfvParameters,
         material: &BfvFullBootstrapCircuitMaterialV1,

@@ -1,6 +1,6 @@
 //! HTTP gateway integration for the multi-source orchestrator.
 //!
-//! This module bridges the generic scheduling logic in [`multi_fetch`] with the
+//! This module bridges the generic scheduling logic in [`crate::multi_fetch`] with the
 //! chunk-range endpoints served by Torii gateways. Callers provide the manifest
 //! context together with per-provider connection details (base URL + stream
 //! token) and receive a ready-to-use set of [`FetchProvider`] definitions plus
@@ -556,7 +556,7 @@ impl GatewayFetcher {
     pub async fn fetch(&self, request: FetchRequest) -> Result<ChunkResponse, GatewayFetchError> {
         self.inner.fetch(request).await
     }
-    /// Expose the fetcher as a closure compatible with [`fetch_plan_parallel`].
+    /// Expose the fetcher as a closure compatible with [`crate::multi_fetch::fetch_plan_parallel`].
     pub fn as_closure(
         &self,
     ) -> impl Fn(FetchRequest) -> GatewayFetchFuture + Send + Sync + Clone + 'static {

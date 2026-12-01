@@ -145,7 +145,7 @@ pub struct KaigiUsagePublicInputsV1 {
     pub outputs: KaigiUsageOutputsV1,
 }
 impl KaigiUsagePublicInputsV1 {
-    /// Encode network[4], call[4], host[4], root[4], segment, duration, gas, C, U.
+    /// Encode `network[4]`, `call[4]`, `host[4]`, `root[4]`, segment, duration, gas, C, U.
     #[must_use]
     pub fn instance(&self) -> [Scalar; KAIGI_USAGE_INSTANCE_ROWS_V1] {
         let mut instance = [Scalar::ZERO; KAIGI_USAGE_INSTANCE_ROWS_V1];

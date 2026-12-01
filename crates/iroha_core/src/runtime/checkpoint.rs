@@ -9,7 +9,7 @@
 //! executes was checked by the rules below. The checkpoint policy is the custom parameter
 //! `runtime_checkpoint_policy_v1`, which governance sets like the other runtime policies.
 //!
-//! - **Commitment.** [`ratify_anchor`] and [`raise_floor`] check what committed State decides:
+//! - **Commitment.** `ratify_anchor` and `raise_floor` check what committed State decides:
 //!   the committed block hash at the record's height, the transition rules and the statement of
 //!   every validator of the current committee. Those statements are the authority, so any
 //!   account relays a record.

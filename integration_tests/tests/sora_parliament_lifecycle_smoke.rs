@@ -1478,7 +1478,13 @@ async fn four_validator_public_finding_no_result_retries_take_later_native_slots
     let builder = enactment::builder(
         NetworkBuilder::new()
             .with_peers(VALIDATOR_COUNT)
-            .with_auto_populated_trusted_peers(),
+            .with_auto_populated_trusted_peers()
+            .with_config_layer(|layer| {
+                // This corridor restores hundreds of finalized blocks on a real peer.
+                layer
+                    .write(["snapshot", "mode"], "read_write")
+                    .write(["snapshot", "create_every_ms"], 60_000_i64);
+            }),
     )
     .with_genesis_instruction(Grant::account_permission(
         Permission::from(CanManageSmartContractCode),

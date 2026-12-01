@@ -20,7 +20,7 @@
 //! storage or host-profile definition. Every identity depends only on declared schemas and fixed
 //! labels, never on the build, so every build of the same source produces the same catalog.
 //!
-//! Its second part is what the release adds after the baseline ([`additions`]): instructions and
+//! Its second part is what the release adds after the baseline (`additions`): instructions and
 //! World fields compiled into this release but not into the baseline, each addition published as
 //! its own native implementation, interfaces and storage. They are neither installed nor active
 //! until a governed change set ([`ReleaseCatalog::activation`]) moves the root to them.
@@ -179,7 +179,7 @@ pub struct ReleaseCatalog {
     pub ironwood: Option<super::ironwood::IronwoodCatalog>,
 }
 
-/// The definitions one addition after the baseline publishes ([`additions`]).
+/// The definitions one addition after the baseline publishes (`additions`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdditionDefinitions {
     /// Native module of its implementation.

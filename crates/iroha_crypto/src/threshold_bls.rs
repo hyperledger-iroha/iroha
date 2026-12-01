@@ -39,6 +39,9 @@
 //! rotation. [`AdaptiveThresholdBlsPublicTranscript::ensure_adaptive_protocol_ready`]
 //! attests only that these public cryptographic checks ran; it is not a theorem
 //! certificate or an operational release approval.
+//!
+//! [`AdaptiveThresholdBlsPublicTranscript`]: crate::threshold_bls::AdaptiveThresholdBlsPublicTranscript
+//! [`AdaptiveThresholdBlsPublicTranscript::ensure_adaptive_protocol_ready`]: crate::threshold_bls::AdaptiveThresholdBlsPublicTranscript::ensure_adaptive_protocol_ready
 
 use core::{fmt, marker::PhantomData};
 use std::vec::Vec;

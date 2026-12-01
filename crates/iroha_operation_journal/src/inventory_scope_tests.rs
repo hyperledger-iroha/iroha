@@ -355,24 +355,17 @@ fn original_child_records(
     child_records(journal.as_ref().map(Journal::native_inspection))
 }
 
-fn private_parent_fixture() -> tempfile::TempDir {
+fn private_parent_fixture() -> (tempfile::TempDir, PrivateDirectory) {
     let root = tempfile::tempdir().unwrap();
-    // A generic tempdir follows the caller's umask. These tests explicitly
-    // admit the parent itself, so establish the required private fixture mode.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    root
+    let parent = PrivateDirectory::open_or_create(root.path().join("attempt")).unwrap();
+    (root, parent)
 }
 
 #[test]
 fn optional_child_scope_reduces_ancestry_and_keeps_actual_records_locks_and_decoder_work() {
-    let root = private_parent_fixture();
-    let parent = PrivateDirectory::open(root.path()).unwrap();
+    let (_root, parent) = private_parent_fixture();
     let value = norito::json!({"request": 71});
-    let journal = Journal::create_preparation(&root.path().join("journal"), &value).unwrap();
+    let journal = Journal::create_preparation(&parent.path().join("journal"), &value).unwrap();
     journal.write_native(NativeRecord::Retired, &value).unwrap();
     drop(journal);
     let old = measured(|| outcome(original_child_records(&parent, "journal")));
@@ -447,19 +440,18 @@ fn optional_child_scope_reduces_ancestry_and_keeps_actual_records_locks_and_deco
 
 #[test]
 fn optional_child_scope_preserves_absence_admission_and_exclusive_lock_lifetime() {
-    let root = private_parent_fixture();
-    let parent = PrivateDirectory::open(root.path()).unwrap();
+    let (_root, parent) = private_parent_fixture();
     assert!(
         Journal::read_optional_child(&parent, "absent", child_records)
             .unwrap()
             .is_none()
     );
-    assert!(!root.path().join("absent").exists());
+    assert!(!parent.path().join("absent").exists());
     assert!(Journal::read_optional_child(&parent, "../journal", child_records).is_err());
     let incomplete = parent.ensure_child("incomplete").unwrap();
     assert!(Journal::read_optional_child(&parent, "incomplete", child_records).is_err());
     assert!(!incomplete.path().join("lock").exists());
-    let path = root.path().join("journal");
+    let path = parent.path().join("journal");
     let original = Journal::create_preparation(&path, &norito::json!({"request": 71})).unwrap();
     let directory_id = original.directory.identity().unwrap();
     let lock_id = FileIdentity::of(&original.lock).unwrap();
@@ -501,21 +493,20 @@ fn optional_child_scope_preserves_absence_admission_and_exclusive_lock_lifetime(
 #[test]
 fn optional_child_scope_closes_some_none_and_lock_errors_before_returning() {
     use std::{fs, os::unix::fs::PermissionsExt as _};
-    let root = private_parent_fixture();
-    let parent = PrivateDirectory::open(root.path()).unwrap();
+    let (_root, parent) = private_parent_fixture();
     for name in ["journal", "unsafe-lock"] {
         drop(
-            Journal::create_preparation(&root.path().join(name), &norito::json!({"request": 71}))
+            Journal::create_preparation(&parent.path().join(name), &norito::json!({"request": 71}))
                 .unwrap(),
         );
     }
-    let unsafe_lock = root.path().join("unsafe-lock/lock");
+    let unsafe_lock = parent.path().join("unsafe-lock/lock");
     let permissions = fs::metadata(&unsafe_lock).unwrap().permissions();
     fs::set_permissions(&unsafe_lock, fs::Permissions::from_mode(0o666)).unwrap();
     for name in ["journal", "absent", "unsafe-lock"] {
         for ordinary_error in [false, true] {
-            let original = root.path().to_owned();
-            let displaced = root.path().with_extension("displaced");
+            let original = parent.path().to_owned();
+            let displaced = parent.path().with_extension("displaced");
             let moved = displaced.clone();
             let called = Cell::new(false);
             let result = with_child_exit(
@@ -538,7 +529,7 @@ fn optional_child_scope_closes_some_none_and_lock_errors_before_returning() {
                 std::io::ErrorKind::NotFound
             );
             assert_eq!(called.get(), name != "unsafe-lock");
-            fs::rename(&displaced, root.path()).unwrap();
+            fs::rename(&displaced, parent.path()).unwrap();
             if name != "unsafe-lock" {
                 Journal::read_optional_child(&parent, name, child_records).unwrap();
             }
@@ -548,7 +539,7 @@ fn optional_child_scope_closes_some_none_and_lock_errors_before_returning() {
     Journal::read_optional_child(&parent, "unsafe-lock", child_records).unwrap();
     // The child remains owned at the final fence even after the callback has returned.
     for ordinary_error in [false, true] {
-        let path = root.path().join("journal");
+        let path = parent.path().join("journal");
         let changed = path.clone();
         let (result, _, work) = measured(|| {
             with_child_exit(
@@ -579,17 +570,15 @@ fn optional_child_scope_closes_some_none_and_lock_errors_before_returning() {
 #[test]
 fn optional_child_scope_closes_nested_and_unrelated_roots_at_both_fences() {
     use std::{fs, os::unix::fs::PermissionsExt as _};
-    let root = private_parent_fixture();
-    let parent = PrivateDirectory::open(root.path()).unwrap();
+    let (_root, parent) = private_parent_fixture();
     drop(
         Journal::create_preparation(
-            &root.path().join("journal"),
+            &parent.path().join("journal"),
             &norito::json!({"request": 71}),
         )
         .unwrap(),
     );
-    let other_root = private_parent_fixture();
-    let other = PrivateDirectory::open(other_root.path()).unwrap();
+    let (_other_root, other) = private_parent_fixture();
     for same_parent in [false, true] {
         let joined = if same_parent { &parent } else { &other };
         iroha_fs::custody_transaction(|| -> Result<()> {

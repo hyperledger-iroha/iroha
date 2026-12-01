@@ -1,7 +1,7 @@
 //! Intermediate representation for Kotodama programs.
 //!
 //! This lowering IR is three-address code with explicit basic-block jumps. It retains deterministic
-//! edge assignments as the compiler's de-SSA transport form. Before code generation, [`crate::ssa`]
+//! edge assignments as the compiler's de-SSA transport form. Before code generation, `ssa`
 //! converts it to strict SSA MIR with explicit Phi nodes, verifies dominance and definition
 //! uniqueness, and deterministically lowers it back for register allocation.
 use super::{
@@ -539,7 +539,7 @@ pub enum Instr {
         kind: DataRefKind,
         src: Temp,
     },
-    /// Get from map: dest = map[key]
+    /// Get from map: `dest = map[key]`
     MapGet {
         dest: Temp,
         map: Temp,
@@ -553,7 +553,7 @@ pub enum Instr {
         map: Temp,
         offset: i16,
     },
-    /// Set map[key] = value
+    /// Set `map[key] = value`
     MapSet {
         map: Temp,
         key: Temp,

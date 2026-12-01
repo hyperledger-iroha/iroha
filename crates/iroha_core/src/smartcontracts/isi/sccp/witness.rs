@@ -32,7 +32,7 @@ const _: () = assert!(
 /// when the block changed no SCCP field.
 ///
 /// The value is the headered Norito frame of `(height, digest)`, where `digest` is the Iroha
-/// [`Hash`] of the canonical delta bytes.
+/// [`struct@Hash`] of the canonical delta bytes.
 #[must_use]
 pub fn state_delta_witness_write(height: u64, delta: &[u8]) -> Option<ExecKv> {
     if delta.is_empty() {

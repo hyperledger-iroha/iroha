@@ -12,7 +12,7 @@
 //! A trailing radix-2 stage runs when `k` is odd. The final pass restores
 //! natural order. In a prime field a radix-4 butterfly needs the same number of
 //! multiplications as two radix-2 stages, so the gain is memory traffic only.
-//! Once the blocks of the remaining stages fit [`DEPTH_FIRST_ELEMENTS`], each
+//! Once the blocks of the remaining stages fit `DEPTH_FIRST_ELEMENTS`, each
 //! block finishes all of them before the next block starts, so a large
 //! transform reads main memory for its first passes only.
 //!
@@ -23,7 +23,7 @@
 //!
 //! # Scheduling
 //!
-//! A transform offers each pass over the whole array as [`TASKS_PER_WORKER`]
+//! A transform offers each pass over the whole array as `TASKS_PER_WORKER`
 //! tasks per worker, and a block that finishes depth first offers its quarters
 //! once it is larger than that share, so a worker on a slow core never holds
 //! more than a small part of a transform. A batch runs one claiming loop per

@@ -46,7 +46,7 @@
 //!   the pass applies, and the restore check binds the stored credentials and boards to
 //!   the State.
 //!
-//! - **Ballots** ([`ballot_input`]). A signerless anonymous-ballot input is decided against
+//! - **Ballots** (`ballot_input`). A signerless anonymous-ballot input is decided against
 //!   the board World keeps for its scope: an invalid one makes its block invalid, a valid one
 //!   outside its window or under a taken nullifier is recorded as rejected, and an accepted
 //!   one joins the board's corpus, which the closure counts.
@@ -57,7 +57,7 @@
 //! creates an attempt, `SubmitAnonymousParliamentTransitionV1` records its facts and intents,
 //! `RegisterParliamentCredentialV1` drives
 //! [`AnonymousParliamentAttemptStateV1::register_credential`], and the positioned block-start
-//! pass ([`world_pass`]) applies the scheduled items, the ballot openings and the closures
+//! pass (`world_pass`) applies the scheduled items, the ballot openings and the closures
 //! ([`AnonymousParliamentAttemptStateV1::close_ballot`]). No selection activates the addition
 //! on a live network: binding production use stays disabled until the owner records the
 //! proof profile's qualification.

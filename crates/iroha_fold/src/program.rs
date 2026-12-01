@@ -1,8 +1,8 @@
 //! Compiled expressions and their row evaluators.
 //!
 //! An `iroha_plonk` [`Expression`] is compiled once into a postfix [`Program`]. A
-//! program is evaluated either at one witness ([`Program::eval`]) or at several
-//! points of the line `acc + X (new - acc)` in one walk ([`Program::eval_line`]),
+//! program is evaluated either at one witness (`Program::eval`) or at several
+//! points of the line `acc + X (new - acc)` in one walk (`Program::eval_line`),
 //! which is what the `ProtoGalaxy` prover needs for `G(2..d)`. Rotations wrap modulo
 //! the domain size and an instance cell beyond its column's length reads zero, as
 //! in the `iroha_plonk` checker.

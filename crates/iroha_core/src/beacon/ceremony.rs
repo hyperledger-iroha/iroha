@@ -7,18 +7,20 @@
 //! validator's BLS key. The ceremony relays public frames through the Core
 //! reducer and never sees another seat's private contribution.
 //!
-//! 1. [`global_beacon_genesis_dkg_session_v1`] builds a fresh network's
+//! The test harness drives the complete ceremony in four steps.
+//!
+//! 1. `global_beacon_genesis_dkg_session_v1` builds a fresh network's
 //!    bootstrap session with the network's canonical genesis session and
 //!    attempt identities and the nominal phase windows
-//!    [`GLOBAL_BEACON_GENESIS_DKG_WINDOWS_V1`].
-//! 2. [`GlobalBeaconCeremonyPlanV1`] validates a session, its ordered seat
+//!    `GLOBAL_BEACON_GENESIS_DKG_WINDOWS_V1`.
+//! 2. `GlobalBeaconCeremonyPlanV1` validates a session, its ordered seat
 //!    roster, and one production provider handle per seat.
-//! 3. [`deal_global_beacon_at_logical_clock_v1`] runs every seat in one process
+//! 3. `deal_global_beacon_at_logical_clock_v1` runs every seat in one process
 //!    only in explicit test fixtures. It returns one retained, finalized, not yet
 //!    active public graph and one runtime credential per seat. Production seats prepare credential output through
 //!    [`super::credential::PreparedGlobalBeaconCredentialV1`] before extracting
 //!    their private share; the daemon retains failed export custody for retry.
-//! 4. [`GlobalBeaconInstallContextV1`] drafts the `FinalizeGlobalBeaconKey`
+//! 4. `GlobalBeaconInstallContextV1` drafts the `FinalizeGlobalBeaconKey`
 //!    lifecycle certificate, signs its preimage for one effective height or a
 //!    contiguous range of heights with a validator's own BLS key, and
 //!    assembles exactly `2f + 1` signatures that Core's lifecycle verifier

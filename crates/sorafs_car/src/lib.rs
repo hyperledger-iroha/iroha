@@ -6245,7 +6245,7 @@ impl CarBuildPlan {
     pub fn single_file(payload: &[u8]) -> Result<Self, CarPlanError> {
         Self::single_file_with_profile(payload, ChunkProfile::DEFAULT)
     }
-    /// Same as [`single_file`] but uses a custom chunking profile.
+    /// Same as [`Self::single_file`] but uses a custom chunking profile.
     pub fn single_file_with_profile(
         payload: &[u8],
         profile: ChunkProfile,
@@ -6306,7 +6306,7 @@ impl CarBuildPlan {
     pub fn from_directory(root: &Path) -> Result<(Self, Vec<u8>), CarPlanError> {
         Self::from_directory_with_profile(root, ChunkProfile::DEFAULT)
     }
-    /// Same as [`from_directory`] but uses a custom chunking profile.
+    /// Same as [`Self::from_directory`] but uses a custom chunking profile.
     ///
     /// # Errors
     ///

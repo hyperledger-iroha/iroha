@@ -5,8 +5,8 @@
 //! canonical JSON strings from `iroha_primitives::json::Json` for metadata maps.
 //!
 //! This module is internal and accessed from execution/merge paths and the actor.
-//! The sparse Merkle tree ([`smt`]) and the witness-to-root projections
-//! ([`roots`]) that turn a drained witness into state roots live alongside it.
+//! The sparse Merkle tree (`smt`) and the witness-to-root projections
+//! (`roots`) that turn a drained witness into state roots live alongside it.
 #[cfg(test)]
 use crate::state::{StateBlock, WorldReadOnly};
 #[cfg(test)]

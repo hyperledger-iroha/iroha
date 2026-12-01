@@ -1,7 +1,7 @@
 //! The folded lineage's segment rebase ([`AKind::Rebase`], DESIGN.md §8): a
 //! segment's first A step. It folds the segment's first Q instance (a Frame
 //! step without predecessor), requires the segment base state
-//! ([`segment_base`]) and hard-verifies the wallet's last published Omega as
+//! ([`crate::fold_lineage::segment_base`]) and hard-verifies the wallet's last published Omega as
 //! today's stage A1 verifies its predecessor (`verify_predecessor`: `D_A` over
 //! the lineage fields and the transported `acc_P`, the instance
 //! `[D_A, acc_V]`, the Omega key digest bound to the lineage's). The segment

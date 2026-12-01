@@ -23,7 +23,7 @@
 //! ### Scenario: a block ordered by the Sumeragi core
 //!
 //! Flow: the leader builds the payload with [`BlockBuilder`] (`sumeragi::payload`); every node
-//! executes the ordered payload with [`ValidBlock::validate_sumeragi_block`] against its
+//! executes the ordered payload with `ValidBlock::validate_sumeragi_block` against its
 //! committed parent and commits it with [`ValidBlock::commit_unchecked`] after the core's
 //! `CommitBlock` (`sumeragi::executor`).
 //!
@@ -32,10 +32,10 @@
 //! Flow: authenticate the signed genesis handshake mode, call
 //! [`ValidBlock::validate_signed_genesis`], then [`ValidBlock::commit`].
 //!
-//! ### Scenario: plain block execution
+//! ### Component fixture execution
 //!
-//! Flow: Having [`SignedBlock`], [`ValidBlock::validate_unchecked`] (infallible),
-//! [`ValidBlock::commit_unchecked`] (infallible)
+//! The fixture supplies an admitted [`SignedBlock`] and recorder to
+//! `ValidBlock::validate_unchecked`, then calls [`ValidBlock::commit_unchecked`].
 
 use core::fmt;
 use iroha_crypto::{Hash, HashOf, KeyPair, MerkleTree, PublicKey};

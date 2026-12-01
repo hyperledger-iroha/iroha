@@ -1,6 +1,6 @@
 //! Wallet-facing confidential proving with canonical relation and key selection.
 //!
-//! Construct one [`ConfidentialProver`] for an exact network and canonical asset,
+//! Construct one [`crate::confidential::ConfidentialProver`] for an exact network and canonical asset,
 //! then supply owned note openings and an authenticated tree snapshot. The
 //! prover selects the circuit, checks input shape before key preparation, uses
 //! operating-system proof randomness, and verifies its output before returning.

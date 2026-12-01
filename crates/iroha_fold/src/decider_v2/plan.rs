@@ -803,7 +803,7 @@ impl<C: PastaCurve> DeciderV2Plan<C> {
     }
 
     /// Copy-helper commitments per proof of this plan (one per group of
-    /// [`COPY_GROUP`] columns with copy cells).
+    /// `COPY_GROUP` columns with copy cells).
     #[must_use]
     pub fn helper_count(&self) -> usize {
         self.copies.helpers.len()

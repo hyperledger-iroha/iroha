@@ -332,6 +332,7 @@ jobs:
                   "baseline_rustc_warnings": {
                       "iroha_telemetry_derive": "-Wsemicolon-in-expressions-from-non-local-macros",
                       "iroha_version_derive": "-Wsemicolon-in-expressions-from-non-local-macros",
+                      "iroha_core": "-Wsemicolon-in-expressions-from-non-local-macros",
                       "iroha_data_model": "-Wambiguous-import-visibilities",
                   },
                   "toolchain": os.environ["RUSTUP_TOOLCHAIN"],

@@ -199,7 +199,7 @@ impl RunningSumConfig {
     /// `(15 + (a - s)(width - 15), a z - 2^15 s z_next)`, row by row the
     /// tuple the pattern's step and tagged-top indicators define, with input
     /// degree two (argument degree eight). Every pattern write goes through
-    /// [`Self::assign_tagged_code`], so the three columns agree.
+    /// `Self::assign_tagged_code`, so the three columns agree.
     pub fn configure_tagged_bank<F: PastaField>(
         meta: &mut ConstraintSystem<F>,
         columns: &[Column<Advice>],

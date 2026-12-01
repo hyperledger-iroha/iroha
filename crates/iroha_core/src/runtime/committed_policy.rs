@@ -6,7 +6,7 @@
 //! `settlement_router_policy_v1` ([`SettlementRouterPolicyV1`]) and `nexus_quota_policy_v1`
 //! ([`NexusQuotaPolicyV1`]) are behaviour this release adds after its frozen baseline. A root
 //! recognizes one only while its selection activates the
-//! Parameter definition this release publishes for it ([`super::catalog::parameters`]) and no
+//! Parameter definition this release publishes for it (`super::catalog::parameters`) and no
 //! `Disabled` restriction names that definition. Recognition is never stored: every reader derives
 //! it from the exact selection and parameters version it reads, so a block, a view and both sides
 //! of a State cell agree with the selection they belong to.
@@ -18,15 +18,15 @@
 //!   release, which equal the protocol defaults of the typed policies.
 //! - **Becoming recognized** (activation, or lifting the definition's `Disabled` restriction)
 //!   writes the definition's initial value, the protocol default, over whatever the root stored
-//!   under the identifier while it was opaque ([`install`]), so an opaque value never becomes
+//!   under the identifier while it was opaque (`install`), so an opaque value never becomes
 //!   policy.
-//! - **Recognized**: `SetParameter` admits only a valid policy ([`admit_parameter`]), and executor
-//!   reconciliation can neither declare, replace nor retire the parameter ([`consensus_owned`]).
+//! - **Recognized**: `SetParameter` admits only a valid policy (`admit_parameter`), and executor
+//!   reconciliation can neither declare, replace nor retire the parameter (`consensus_owned`).
 //!   Like every committed policy, a value committed in block `N` governs block `N + 1` on: block
 //!   construction freezes its predecessor's value.
 //! - **Becoming unrecognized** (a `Disabled` restriction or deactivation) is admitted only while
 //!   the committed value equals the initial value; otherwise the change set lapses
-//!   ([`check_retirement`]). The block that applies it was constructed under its predecessor's
+//!   (`check_retirement`). The block that applies it was constructed under its predecessor's
 //!   value, so this keeps that block, like every later one, at the protocol constants that the
 //!   successor selection requires (§6, "Scheduling"). Governance first sets the value back.
 //!

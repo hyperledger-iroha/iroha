@@ -572,7 +572,7 @@ pub(super) struct FakeStateV1 {
 }
 
 /// Fake platform: software P-256 keys with randomized signatures, an in-memory keychain and
-/// injectable unavailability. Clones share state; [`Self::fork`] copies it.
+/// injectable unavailability. Clones share state. A fork copies it.
 #[derive(Debug, Clone)]
 pub struct FakePlatformV1 {
     state: Arc<Mutex<FakeStateV1>>,

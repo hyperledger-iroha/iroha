@@ -4,31 +4,9 @@ use eyre::{Result, eyre};
 use iroha_data_model::{
     account::AccountId,
     da::ingest::{DaIngestAdmissionLaneV1, DaIngestAdmissionPolicyV1},
-    isi::SetParameter,
     nexus::LaneLifecycleStatusV1,
-    parameter::Parameter,
-    transaction::FeePaymentIntent,
 };
 use iroha_model_base::topology::LaneId;
-use iroha_test_network::{Network, read_on_dedicated_thread};
-
-/// Install a single producer/epoch scope through an ordinary authorized transaction.
-pub(crate) async fn install(network: &Network, epoch: u64) -> Result<()> {
-    let client = network.client();
-    // The synchronous SDK must run on a thread with no inherited Tokio runtime.
-    let height = read_on_dedicated_thread(move || {
-        let status = client.client().get_lane_lifecycle_status()?;
-        let policy = policy_for(status, client.client().account().clone(), epoch)?;
-        client.submit(
-            SetParameter::new(Parameter::Custom(policy.into_custom_parameter())),
-            FeePaymentIntent::authority(Vec::new(), None),
-        )?;
-        Ok(client.client().get_sumeragi_status()?.committed_height)
-    })
-    .await?;
-    network.ensure_blocks(height).await?;
-    Ok(())
-}
 
 pub(crate) fn policy_for(
     status: LaneLifecycleStatusV1,

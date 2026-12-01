@@ -1255,7 +1255,7 @@ pub fn snapshot_bound_contract_records_by_subject(
 /// Incomplete bindings remain absent just as they do in
 /// [`snapshot_bound_contract_records_by_subject`], so they cannot fail it.
 ///
-/// Only the artifact-scope checks of [`borrow_bound_contract_record`] can fail,
+/// Only the artifact-scope checks of `borrow_bound_contract_record` can fail,
 /// and all checks of one instance name the same artifact, so its first check
 /// decides it. After an exact check reads a Global root, every remaining check
 /// is admitted. Under a private root only an instance of another dataspace can

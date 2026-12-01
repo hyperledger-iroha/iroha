@@ -389,8 +389,8 @@ impl DataDir {
 ///
 /// `iroha3d` loads this signer from [`NodeSecretFile::RuntimeSigner`] (`irohad::node_secrets`)
 /// and admits a configured `soracloud_runtime.submission.signer` only when it carries exactly
-/// [`handle_v1`], [`REVISION_V1`] and [`policy_digest_v1`]. Deployment renderers emit the same
-/// values, so they live here rather than in the daemon.
+/// [`handle_v1`](node_runtime_signer::handle_v1), [`REVISION_V1`](node_runtime_signer::REVISION_V1)
+/// and [`policy_digest_v1`](node_runtime_signer::policy_digest_v1). Deployment renderers emit the same values.
 pub mod node_runtime_signer {
     use iroha_crypto::{Algorithm, Hash, PublicKey};
 
@@ -10908,7 +10908,7 @@ pub struct Nts {
     pub per_peer_buffer: usize,
     /// Enable EMA smoothing of network offset.
     pub smoothing_enabled: bool,
-    /// EMA alpha in [0,1]; higher means more responsive.
+    /// EMA alpha in the inclusive range from 0 to 1. Higher values respond faster.
     pub smoothing_alpha: f64,
     /// Maximum allowed adjustment per minute (ms) when smoothing.
     pub max_adjust_ms_per_min: u64,

@@ -4,7 +4,7 @@
 //! The attempt reports its own live occurrences; the positioned pass (`specs/sccp.md`
 //! §4.7.2) merges every attempt's items with the other owners' items, orders them by
 //! `(due_ms, kind_rank, item key)` within G2a, charges each its fixed cost, and applies the
-//! ones it reaches with [`AnonymousParliamentAttemptStateV1::apply_lifecycle_item`]. An item
+//! ones it reaches with `AnonymousParliamentAttemptStateV1::apply_lifecycle_item`. An item
 //! names the occurrence that made it due, and applying it after that occurrence passed is
 //! refused. G1 draws are reported separately
 //! ([`AnonymousParliamentAttemptStateV1::awaiting_slots`]) because they wait for a pulse,

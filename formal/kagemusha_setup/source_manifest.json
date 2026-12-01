@@ -35,7 +35,7 @@
   },
   "schema": "kagemusha.setup.controls.sources.v1",
   "sources": {
-    "crates/iroha_pasta/src/curve/hash_to_curve.rs": "7d3325d53641d9b100d90c0b3ff416b50a074df2f468b163caefd46755ee7e38",
+    "crates/iroha_pasta/src/curve/hash_to_curve.rs": "b4292b09aed4b3043e0c72c3a90b3acf4570d4aabc1de7d58ab693a186300115",
     "crates/iroha_pasta/src/curve/pallas.rs": "8982de616390905193125462753e5afe0a3c6f8168bf7dd631c607118b580baa",
     "crates/iroha_pasta/src/curve/vesta.rs": "3140218c00b2f7e666c81b88b5a9cf136b9b7d88f6f1f90dc1ca8d9328ee0100",
     "crates/iroha_pasta/src/field/cios.rs": "1417884e1b2809718936c3f3de81b911beb08670d1693c4b4296620fc7ccb565",
@@ -83,7 +83,7 @@
     "formal/kagemusha_pasta/auxiliary.py": "63434375e8917209660ac436e3ba6b24b8e0d38feab2210100500eb7da1c4d3b",
     "formal/kagemusha_pasta/check.py": "76e48bca8c1459e49728778933395d7b05b8ea6a8e56518960a64901b8f21111",
     "formal/kagemusha_pasta/primes.py": "37cb478041d2f4b79f135cd6735ae7aeff63f340d8c32e701128f3ca9b98d8f9",
-    "formal/kagemusha_pasta/source_manifest.json": "b639ce7dbf5dc2b5108b7d67d7b3be2596b72f27b656819d0aa5cdb5e7baba9c",
+    "formal/kagemusha_pasta/source_manifest.json": "d6ca2b70e1a7d55219cac1167688da22df8154b0349be810b644b7637161ae74",
     "formal/kagemusha_pasta/supplied_primes.json": "0cec765fe86bd0ba5f2913b0a9866531fe70898cada149fcb0e10feb5746e1ee"
   }
 }

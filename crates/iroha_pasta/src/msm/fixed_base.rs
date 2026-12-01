@@ -5,7 +5,7 @@
 //! drops every scalar digit into a single set of `2^(c-1)` buckets: there are
 //! no per-window bucket sets and no doublings. Scalars with a public bound
 //! under one window (`bits < c`) are their own digits and need only
-//! `2^bits - 1` buckets ([`bound_buckets`]). The table costs
+//! `2^bits - 1` buckets (`bound_buckets`). The table costs
 //! `n * nw * 64` bytes (about 2.6 MiB for `n = 2^11, c = 13` and about 84 MiB
 //! for `n = 2^16`), so its construction is gated by a [`MemoryBudget`].
 //!
@@ -501,13 +501,13 @@ impl<C: PastaCurve> FixedBaseTable<C> {
     /// partial sum. A column's result is the sum of its partials.
     ///
     /// Claims take about `1 / (4 * loops)` of the batch's remaining work
-    /// ([`table_claim_at`]), but never so few points that the claim's
+    /// (`table_claim_at`), but never so few points that the claim's
     /// reduction exceeds an eighth of its insertions (a quarter or a half in a
     /// batch too short to give every loop two claims otherwise). Early claims
     /// are therefore whole columns and the last are short, so a fast worker
     /// finishes the batch while a slow one completes its last claim. Each column is recoded only
     /// for the windows its public bound needs, and its bucket sets hold only the
-    /// buckets those digits reach ([`bound_buckets`]: `2^bits - 1` under one
+    /// buckets those digits reach (`bound_buckets`: `2^bits - 1` under one
     /// window), also when it runs alone. Claim boundaries depend only on
     /// public lengths, bounds, the window and the admitted loop count; worker
     /// timing decides only which loop runs a claim. Every result is the exact
