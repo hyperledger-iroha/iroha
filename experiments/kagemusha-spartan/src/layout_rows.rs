@@ -81,7 +81,7 @@ impl Presence {
         })
     }
 
-    #[inline]
+    #[cfg(test)]
     pub fn contains(&self, col: usize) -> bool {
         self.words[col >> 6] >> (col & 63) & 1 == 1
     }
@@ -149,7 +149,7 @@ impl<F: Field> PackedRow<F> {
     where
         F: zeroize::Zeroize,
     {
-        if dense.len() != presence.cols {
+        if dense.len() != presence.cols() {
             return Err(LayoutError::Shape);
         }
         let mut values = Vec::with_capacity(presence.count());

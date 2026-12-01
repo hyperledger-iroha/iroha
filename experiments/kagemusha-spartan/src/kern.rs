@@ -461,6 +461,7 @@ impl<'a, F: Field> Rows<'a, F> {
     }
     /// Whether row `r` is zero without reading it (a row the caller never
     /// wrote and the prover has not written).
+    #[cfg(test)]
     pub fn is_zero_row(&self, r: usize) -> bool {
         matches!(self.rows[r], Row::Zero)
     }
