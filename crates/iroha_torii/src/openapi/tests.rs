@@ -184,15 +184,34 @@ fn explorer_feeds_share_list_query_and_page_contract() {
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from(["filter", "select", "limit", "cursor"])
         );
+        // Block summaries are fixed-size rows; only the block feed pages 1,000 of them.
+        let (query_schema, max_limit) = if feed == "blocks" {
+            ("ExplorerBlockListQuery", 1_000)
+        } else {
+            ("ExplorerListQuery", 100)
+        };
         assert_eq!(
             post["requestBody"]["content"]["application/json"]["schema"]["$ref"].as_str(),
-            Some("#/components/schemas/ExplorerListQuery")
+            Some(format!("#/components/schemas/{query_schema}").as_str())
         );
+        assert_eq!(
+            spec["components"]["schemas"][query_schema]["properties"]["limit"]["maximum"].as_u64(),
+            Some(max_limit)
+        );
+        let get_limit = parameters
+            .iter()
+            .find(|value| value["name"].as_str() == Some("limit"))
+            .expect("GET limit");
+        assert_eq!(get_limit["schema"]["maximum"].as_u64(), Some(max_limit));
         let reference = get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
             .as_str()
             .expect("page schema");
         let page = &spec["components"]["schemas"]
             [reference.strip_prefix("#/components/schemas/").unwrap()];
+        assert_eq!(
+            page["properties"]["items"]["maxItems"].as_u64(),
+            Some(max_limit)
+        );
         assert_eq!(
             page["required"]
                 .as_array()

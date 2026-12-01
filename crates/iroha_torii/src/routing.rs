@@ -37183,11 +37183,17 @@ mod tx_query_filter_tests {
         };
         assert_eq!(
             invalid.validated_limit(),
-            Err(crate::explorer::ExplorerCursorError::InvalidLimit)
+            Err(crate::explorer::ExplorerCursorError::InvalidLimit {
+                max: crate::explorer::EXPLORER_CURSOR_MAX_LIMIT,
+            })
         );
         assert_eq!(
             EXPLORER_HISTORY_MAX_SCANNED_BLOCKS_V1,
             crate::explorer::EXPLORER_CURSOR_MAX_SCAN
+        );
+        assert_eq!(
+            EXPLORER_BLOCK_FEED_MAX_SCANNED_BLOCKS,
+            crate::explorer::EXPLORER_BLOCK_FEED_MAX_LIMIT as usize
         );
         for error in [
             explorer_world_cursor_error(crate::explorer::ExplorerCursorError::ScanLimitExceeded),
@@ -54698,7 +54704,7 @@ fn walk_block_feed(
 ) -> Result<Option<crate::explorer::ExplorerHistoryPosition>, Error> {
     let mut next_position = start;
     let mut scanned = 0_usize;
-    while items.len() < limit && scanned < EXPLORER_HISTORY_MAX_SCANNED_BLOCKS_V1 {
+    while items.len() < limit && scanned < EXPLORER_BLOCK_FEED_MAX_SCANNED_BLOCKS {
         let Some(position) = next_position else {
             break;
         };
@@ -54865,6 +54871,63 @@ routing_test! { async explorer_blocks_falls_back_to_hash_only_committed_journal
     );
 }
 #[cfg(all(test, feature = "app_api"))]
+routing_test! { async explorer_blocks_serve_one_thousand_summaries_per_page
+    let state = Arc::new(CoreState::new_for_testing(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        iroha_core::query::store::LiveQueryStore::start_test(),
+    ));
+    {
+        let mut block_hashes = state.block_hashes.block();
+        for height in 1_u32..=1_001 {
+            let mut bytes = [0_u8; Hash::LENGTH];
+            bytes[..4].copy_from_slice(&height.to_be_bytes());
+            block_hashes.push_for_tests(HashOf::<BlockHeader>::from_untyped_unchecked(
+                Hash::prehashed(bytes),
+            ));
+        }
+        block_hashes.commit_for_tests();
+    }
+    let page = |cursor: Option<String>, limit: u32| {
+        let state = state.clone();
+        async move {
+            let response = handle_v1_explorer_blocks(
+                state,
+                MaybeTelemetry::disabled(),
+                DataspaceReadVisibility::all_for_tests(),
+                crate::explorer::ExplorerCursorQuery { cursor, limit },
+                EXPLORER_BLOCK_HEIGHTS_ALL,
+            )
+            .await?;
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            Ok::<_, Error>(norito::json::from_slice::<norito::json::Value>(&bytes).expect("json"))
+        }
+    };
+    let heights = |payload: &norito::json::Value| {
+        payload["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["height"].as_u64().expect("height"))
+            .collect::<Vec<u64>>()
+    };
+    // One page carries 1,000 summaries and resumes at the next unread height.
+    let first = page(None, 1_000).await.expect("a 1,000-row block page");
+    assert_eq!(heights(&first), (2..=1_001).rev().collect::<Vec<u64>>());
+    assert_eq!(first["pagination"]["limit"].as_u64(), Some(1_000));
+    let cursor = first["pagination"]["next_cursor"]
+        .as_str()
+        .expect("continuation")
+        .to_owned();
+    let rest = page(Some(cursor), 1_000).await.expect("final page");
+    assert_eq!(heights(&rest), vec![1]);
+    assert!(rest["pagination"]["next_cursor"].is_null());
+    // The block feed's ceiling is 1,000 rows; the shared history ceiling is unchanged.
+    assert!(page(None, 1_001).await.is_err());
+}
+#[cfg(all(test, feature = "app_api"))]
 pub fn explorer_blocks_seek_test_state(blocks: u8) -> Arc<CoreState> {
     let state = Arc::new(CoreState::new_for_testing(
         World::default(),
@@ -55018,6 +55081,21 @@ routing_test! { sync explorer_block_walk_ends_a_page_early_when_the_read_budget_
     let mut items = Vec::new();
     assert_eq!(walk_block_feed(at(2), (30, 0), &mut items, row).expect("genesis page"), None);
     assert_eq!(heights(&items), vec![2, 1]);
+
+    // A maximum page reads 1,000 summaries and names the next unread height.
+    let mut items = Vec::new();
+    assert_eq!(
+        walk_block_feed(at(2_000), (1_000, 1), &mut items, row).expect("maximum page"),
+        at(1_000)
+    );
+    assert_eq!(heights(&items), (1_001..=2_000).rev().collect::<Vec<u64>>());
+    // The walk keeps its own ceiling even for a limit request validation never admits.
+    let mut items = Vec::new();
+    assert_eq!(
+        walk_block_feed(at(2_000), (1_500, 1), &mut items, row).expect("capped walk"),
+        at(1_000)
+    );
+    assert_eq!(items.len(), EXPLORER_BLOCK_FEED_MAX_SCANNED_BLOCKS);
 }
 #[cfg(all(test, feature = "app_api"))]
 routing_test! { sync explorer_blocks_walk_start_caps_at_the_range_top
@@ -55329,6 +55407,10 @@ fn nonzero_height(height: u64) -> Option<NonZeroUsize> {
 app_api_items! {
 /// Maximum historical blocks decoded by one Explorer cursor request.
 const EXPLORER_HISTORY_MAX_SCANNED_BLOCKS_V1: usize = crate::explorer::EXPLORER_CURSOR_MAX_SCAN;
+/// Maximum blocks one block-feed page reads. Every read block is one row, so
+/// the feed's page ceiling also bounds its walk.
+const EXPLORER_BLOCK_FEED_MAX_SCANNED_BLOCKS: usize =
+    crate::explorer::EXPLORER_BLOCK_FEED_MAX_LIMIT as usize;
 /// Maximum transaction or instruction candidates inspected by one cursor request.
 const EXPLORER_HISTORY_MAX_SCANNED_CANDIDATES_V1: usize = crate::explorer::EXPLORER_CURSOR_MAX_SCAN;
 /// Maximum raw external entrypoints inspected while resolving caller visibility.
@@ -55381,7 +55463,7 @@ fn resolve_explorer_history_request(
     filter_digest: [u8; 32],
 ) -> Result<ExplorerHistoryRequestScope, Error> {
     let limit = query
-        .validated_limit()
+        .validated_limit_up_to(collection.max_limit())
         .map_err(explorer_history_cursor_error)?;
     let visibility_digest = visibility.visible_route_set_digest();
     let current_height = u64::try_from(state.committed_height()).unwrap_or(u64::MAX);
