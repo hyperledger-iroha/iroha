@@ -338,19 +338,17 @@ impl AmxForeignInstanceV1 {
             verified.height == self.current.authorization.last_height,
             "a handoff is the last block of its epoch",
         )?;
-        let boundary = verified
-            .commitment()
+        let (_, commitment) = verified.certified_result.into_parts();
+        let boundary = commitment
             .schedule
             .boundary
-            .as_ref()
             .ok_or_else(|| proof_error("the boundary block carries no boundary decision"))?;
         boundary
             .validate_against(&self.current)
             .map_err(proof_error)?;
-        let next = boundary.next.clone();
         let evicted = self
             .previous
-            .replace(std::mem::replace(&mut self.current, next));
+            .replace(std::mem::replace(&mut self.current, boundary.next));
         Ok((
             AmxHandoffOutcome::Advanced {
                 epoch: self.epoch(),
