@@ -1,0 +1,84 @@
+name: Compare compact IR emission against stock and August
+on:
+  push:
+    branches: [codex/ci-5688-list-ir-provenance]
+    paths: [.github/workflows/list_ir_provenance.yml]
+permissions:
+  contents: read
+jobs:
+  paired:
+    name: Qualify ordinary IR emission on one Linux machine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CANDIDATE: 95323de79455e20bedc68e3a00e66f728f97faa1
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-perf
+      CRITERION_HOME: ${{ github.workspace }}/target-kotodama-perf/criterion
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: diagnostic
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: .github/scripts/
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          fetch-depth: 4
+          ref: 95323de79455e20bedc68e3a00e66f728f97faa1
+          persist-credentials: false
+      - name: Check out the historical source anonymously
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q baseline
+          git -C baseline fetch --depth=1 --no-tags https://github.com/hyperledger-iroha/iroha.git fc09b635df385d0488067f09baaa92a8d16fa124
+          git -C baseline checkout -q --detach FETCH_HEAD
+          test "$(git -C baseline rev-parse HEAD)" = fc09b635df385d0488067f09baaa92a8d16fa124
+      - name: Reserve build capacity and install native dependencies
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang cmake pkg-config protobuf-compiler libssl-dev libudev-dev
+          python3 -I -S candidate/ci/provision_hosted_build_swap.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - name: Build and authenticate the signed candidate on this machine
+        working-directory: candidate
+        run: python3 -IBS ../diagnostic/.github/scripts/list_ir_provenance.py prepare
+      - name: Compile and identify the authenticated original IVM benchmark
+        working-directory: baseline
+        env: &frozen
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-baseline
+          KOTODAMA_BASELINE_ROOT: ${{ github.workspace }}/baseline
+          RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py
+        run: |
+          cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama --no-run --message-format=json-render-diagnostics > ../report/frozen-build.jsonl
+          python3 -IBS ../diagnostic/.github/scripts/list_ir_provenance.py baseline
+      - name: Measure the original Cargo invocation
+        working-directory: baseline
+        env: *frozen
+        run: cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama -- --save-baseline base
+      - name: Replay the registered IVM workloads, retain all 40 rows, and enforce the August List and heavy-lowering ceilings
+        working-directory: candidate
+        run: python3 -IBS ../diagnostic/.github/scripts/list_ir_provenance.py measure
+      - name: Retain measurements and source receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: list-ir-provenance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: report
+          if-no-files-found: error
+          retention-days: 14
