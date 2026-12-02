@@ -121,7 +121,7 @@ jobs:
   representative-regression:
     name: Measure representative performance
     needs: prepare-candidate
-    # Both authenticated references and all candidate samples run on this one VM.
+    # All three authenticated references and the candidate are measured on this VM.
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
@@ -156,26 +156,33 @@ jobs:
           ref: fc09b635df385d0488067f09baaa92a8d16fa124
           path: baseline
 
-      - name: Read the pinned query reference
-        id: query-reference
+      - name: Read the pinned query and erasure references
+        id: historical-references
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import runpy
           policy = runpy.run_path("candidate/scripts/check_kotodama_perf.py")
-          print(f"revision={policy['QUERY_BASELINE_SHA']}")
+          print(f"query_revision={policy['QUERY_BASELINE_SHA']}")
+          print(f"erasure_revision={policy['ERASURE_BASELINE_SHA']}")
           PY
 
       - name: Check out query comparison base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ steps.query-reference.outputs.revision }}
+          ref: ${{ steps.historical-references.outputs.query_revision }}
           path: query-baseline
+
+      - name: Check out the full-image erasure reference
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.historical-references.outputs.erasure_revision }}
+          path: erasure-baseline
 
       - name: Require regular revision lockfiles
         shell: bash
         run: |
           set -euo pipefail
-          for lock in candidate/Cargo.lock baseline/Cargo.lock query-baseline/Cargo.lock; do
+          for lock in candidate/Cargo.lock baseline/Cargo.lock query-baseline/Cargo.lock erasure-baseline/Cargo.lock; do
             if [[ ! -f "$lock" || -L "$lock" ]]; then
               echo "::error file=$lock::required revision Cargo.lock is missing, non-regular, or a symlink" >&2
               exit 1
@@ -199,6 +206,7 @@ jobs:
           workspaces: |
             baseline -> ../target-kotodama-baseline
             query-baseline -> ../target-kotodama-query-baseline
+            erasure-baseline -> ../target-kotodama-erasure-baseline
 
       - name: Test regression checker
         working-directory: candidate
@@ -245,6 +253,11 @@ jobs:
               candidate_sources=candidate_sources,
           )
           PY
+
+      - name: Verify the historical VM erasure fixture and its drop timing
+        run: |
+          python3 -B candidate/scripts/kotodama_baseline_rustc.py --prepare-erasure-fixture \
+            erasure-baseline "$RUNNER_TEMP/kotodama-erasure-bench.rs"
 
       - name: Prepare the authorized reader for the five frozen query workloads
         run: |
@@ -298,7 +311,7 @@ jobs:
 
       # Keep the dependency cache warm and free this completed checkout's local
       # build artifacts before compiling the next revision. Samples are outside
-      # both historical targets, in the single job's Criterion home.
+      # the historical targets, in the single job's Criterion home.
       - name: Release original workspace build artifacts
         working-directory: baseline
         env:
@@ -339,6 +352,27 @@ jobs:
         working-directory: query-baseline
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-query-baseline
+        run: *release-historical-workspace
+
+      - name: Measure full-image erasure reference
+        working-directory: erasure-baseline
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-erasure-baseline
+          KOTODAMA_BASELINE_ROOT: ${{ github.workspace }}/erasure-baseline
+          KOTODAMA_ERASURE_BENCH_FIXTURE: ${{ runner.temp }}/kotodama-erasure-bench.rs
+          RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py
+        run: |
+          cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/erasure-build.jsonl"
+          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --record-erasure-artifact \
+            "$RUNNER_TEMP/erasure-build.jsonl" "$RUNNER_TEMP/erasure-artifact.json"
+          cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama --message-format=json-render-diagnostics -- '^kotodama_runtime_phase_(dirty_reset|execute_prepared)$' --save-baseline erasure-base > "$RUNNER_TEMP/erasure-measurement.log"
+          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --verify-measured-erasure \
+            "$RUNNER_TEMP/erasure-measurement.log" "$RUNNER_TEMP/erasure-artifact.json"
+
+      - name: Release historical erasure build artifacts
+        working-directory: erasure-baseline
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-erasure-baseline
         run: *release-historical-workspace
 
       # Criterion writes a `new` sample alongside each named reference slot.
@@ -383,6 +417,7 @@ jobs:
           retention-days: 90
 
       - name: Enforce five-percent ceiling
+        id: ceiling
         working-directory: candidate
         shell: bash
         run: |
@@ -394,11 +429,23 @@ jobs:
             --criterion-dir ../target-kotodama-perf/criterion \
             --baseline-root ../baseline \
             --query-baseline-root ../query-baseline \
+            --erasure-baseline-root ../erasure-baseline \
             --candidate-root . \
             --expected-candidate-commit "${{ github.sha }}" \
             --json-output "$evidence/report.json" \
             --threshold 0.05 \
             2>&1 | tee "$evidence/checker.log"
+
+      - name: Retain samples from a failed comparison
+        if: ${{ failure() && steps.ceiling.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: kotodama-failed-comparison-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target-kotodama-perf/criterion
+            target-kotodama-perf/kotodama-perf-evidence/checker.log
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Seal complete performance evidence
         shell: bash
@@ -433,6 +480,10 @@ jobs:
             cp -- "$RUNNER_TEMP/kotodama-selected/$lane-measurement.json" "$evidence/candidate-$lane-measurement.json"
             cp -- "$RUNNER_TEMP/kotodama-selected/$lane/dep-info" "$evidence/candidate-$lane.d"
           done
+          git -C erasure-baseline rev-parse --verify HEAD > "$evidence/erasure-baseline-head.txt"
+          cp -- "$RUNNER_TEMP/erasure-artifact.json" "$evidence/erasure-artifact.json"
+          cp -- erasure-baseline/crates/ivm/benches/bench_kotodama.rs "$evidence/erasure-bench-original.rs"
+          cp -- "$RUNNER_TEMP/kotodama-erasure-bench.rs" "$evidence/erasure-bench-effective.rs"
           git -C query-baseline rev-parse --verify HEAD > "$evidence/query-baseline-head.txt"
           cp -- query-baseline/crates/iroha_core/benches/queries.rs "$evidence/baseline-queries-original.rs"
           cp -- "$RUNNER_TEMP/kotodama-baseline-queries.rs" "$evidence/baseline-queries-effective.rs"
@@ -467,6 +518,11 @@ jobs:
                   "incremental": os.environ["CARGO_INCREMENTAL"],
                   "target_dir": os.environ["CARGO_TARGET_DIR"],
                   "baseline_target_dir": str(Path(os.environ["GITHUB_WORKSPACE"]) / "target-kotodama-baseline"),
+                  "erasure_baseline_target_dir": str(Path(os.environ["GITHUB_WORKSPACE"]) / "target-kotodama-erasure-baseline"),
+                  "erasure_benchmark_artifact": json.loads((evidence / "erasure-artifact.json").read_text()),
+                  "erasure_rustc_warnings": {
+                      "iroha_telemetry_derive": "-Wsemicolon-in-expressions-from-non-local-macros",
+                  },
                   "query_baseline_target_dir": str(Path(os.environ["GITHUB_WORKSPACE"]) / "target-kotodama-query-baseline"),
                   "criterion_home": os.environ["CRITERION_HOME"],
                   "baseline_query_fixture": json.loads((evidence / "frozen-query-artifact.json").read_text()),

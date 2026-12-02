@@ -43,6 +43,10 @@ EXPECTED_RUNTIME_PHASE_BENCHMARKS = {
     "kotodama_runtime_phase_dirty_reset",
     "kotodama_runtime_phase_execute_prepared",
 }
+EXPECTED_ERASURE_BENCHMARKS = {
+    "kotodama_runtime_phase_dirty_reset",
+    "kotodama_runtime_phase_execute_prepared",
+}
 EXPECTED_INTERFACE_PHASE_BENCHMARKS = {
     "kotodama_phase_interface_summary",
 }
@@ -64,6 +68,8 @@ def populate(root: Path, sample: str, multiplier: float = 1.0) -> None:
     for index, name in enumerate(PERF.REPRESENTATIVE_BENCHMARKS, start=1):
         slot = "query-base" if sample == "base" and name.startswith("typed_core_query_") else sample
         write_estimate(root / name / slot / "estimates.json", index * 1000.0 * multiplier)
+        if sample == "base" and name in EXPECTED_ERASURE_BENCHMARKS:
+            write_estimate(root / name / "erasure-base" / "estimates.json", index * 1000.0 * multiplier)
 
 
 class KotodamaPerfGateTests(unittest.TestCase):
@@ -83,6 +89,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         with (
             mock.patch.object(PERF, "validate_baseline_provenance") as validate,
             mock.patch.object(PERF, "validate_query_baseline_provenance") as validate_queries,
+            mock.patch.object(PERF, "validate_erasure_baseline_provenance") as validate_erasure,
         ):
             result = PERF.main(
                 [
@@ -92,10 +99,13 @@ class KotodamaPerfGateTests(unittest.TestCase):
                     str(baseline),
                     "--query-baseline-root",
                     str(self.root / "query-baseline"),
+                    "--erasure-baseline-root",
+                    str(self.root / "erasure-baseline"),
                 ]
             )
         validate.assert_called_once_with(baseline)
         validate_queries.assert_called_once_with(self.root / "query-baseline")
+        validate_erasure.assert_called_once_with(self.root / "erasure-baseline")
         return result
 
     def test_gate_accepts_five_percent_and_rejects_more(self) -> None:
@@ -122,7 +132,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         self.assertEqual(self.run_gate(), 1)
 
     def test_portable_and_self_baseline_cli_paths_are_rejected(self) -> None:
-        common = ["--baseline-root", str(self.root / "baseline"), "--query-baseline-root", str(self.root / "query-baseline")]
+        common = ["--baseline-root", str(self.root / "baseline"), "--query-baseline-root", str(self.root / "query-baseline"), "--erasure-baseline-root", str(self.root / "erasure-baseline")]
         for option in ("--baseline", "--write-baseline"):
             with self.subTest(option=option):
                 with (
@@ -160,6 +170,8 @@ class KotodamaPerfGateTests(unittest.TestCase):
                     str(self.root / "baseline"),
                     "--query-baseline-root",
                     str(self.root / "query-baseline"),
+                    "--erasure-baseline-root",
+                    str(self.root / "erasure-baseline"),
                 ]
             )
         self.assertEqual(result, 1)
@@ -810,7 +822,10 @@ class KotodamaPerfGateTests(unittest.TestCase):
         )
         for name in PERF.REGRESSION_BENCHMARKS:
             with self.subTest(name=name):
-                slot = "query-base" if name.startswith("typed_core_query_") else "base"
+                if name in EXPECTED_ERASURE_BENCHMARKS:
+                    slot = "erasure-base"
+                else:
+                    slot = "query-base" if name.startswith("typed_core_query_") else "base"
                 sample = self.root / name / slot / "estimates.json"
                 baseline_median = PERF.read_criterion_median(sample)
                 sample.unlink()
@@ -822,6 +837,8 @@ class KotodamaPerfGateTests(unittest.TestCase):
         for name, slot, wrong in (
             ("typed_core_query_nfts_page_64", "query-base", "base"),
             ("kotodama_core_runtime_warm_add", "base", "query-base"),
+            ("kotodama_phase_ssa_construct", "base", "erasure-base"),
+            ("kotodama_runtime_phase_dirty_reset", "erasure-base", "query-base"),
         ):
             with self.subTest(name=name):
                 expected = self.root / name / slot / "estimates.json"
@@ -832,6 +849,30 @@ class KotodamaPerfGateTests(unittest.TestCase):
                 expected.unlink()
                 with self.assertRaisesRegex(PERF.GateError, "wrong historical slot"):
                     PERF.read_criterion_base(self.root, [name])
+
+    def test_full_image_erasure_uses_its_own_ceiling_and_seals_august(self) -> None:
+        populate(self.root, "base")
+        populate(self.root, "new")
+        self.assertEqual(set(PERF.ERASURE_BENCHMARKS), EXPECTED_ERASURE_BENCHMARKS)
+        for name in EXPECTED_ERASURE_BENCHMARKS:
+            august = self.root / name / "base/estimates.json"
+            known = self.root / name / "erasure-base/estimates.json"
+            current = self.root / name / "new/estimates.json"
+            original = PERF.read_criterion_median(known)
+            before = PERF.criterion_estimates_sha256(self.root)
+            write_estimate(august, original / 10)
+            self.assertNotEqual(before, PERF.criterion_estimates_sha256(self.root))
+            write_estimate(current, original * 1.05)
+            self.assertEqual(self.run_gate(), 0)
+            write_estimate(current, original * 1.051)
+            self.assertEqual(self.run_gate(), 1)
+            write_estimate(current, original)
+            august.unlink()
+            self.assertEqual(self.run_gate(), 1)
+            write_estimate(august, original)
+            known.unlink()
+            self.assertEqual(self.run_gate(), 1)
+            write_estimate(known, original)
 
     def test_query_reference_requires_its_revision_lock_and_five_workloads(self) -> None:
         query_root = self.root / "query-reference"
@@ -885,6 +926,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         with (
             mock.patch.object(PERF, "validate_baseline_provenance"),
             mock.patch.object(PERF, "validate_query_baseline_provenance"),
+            mock.patch.object(PERF, "validate_erasure_baseline_provenance"),
             mock.patch.object(
                 PERF,
                 "validate_candidate_provenance",
@@ -900,6 +942,8 @@ class KotodamaPerfGateTests(unittest.TestCase):
                     str(baseline),
                     "--query-baseline-root",
                     str(self.root / "query-baseline"),
+                    "--erasure-baseline-root",
+                    str(self.root / "erasure-baseline"),
                     "--candidate-root",
                     str(candidate),
                     "--expected-candidate-commit",
@@ -920,15 +964,26 @@ class KotodamaPerfGateTests(unittest.TestCase):
             report["criterion_estimates_sha256"],
             PERF.criterion_estimates_sha256(self.root),
         )
-        self.assertEqual(set(report["baselines"]), {PERF.BASELINE_SHA, PERF.QUERY_BASELINE_SHA})
+        self.assertEqual(set(report["baselines"]), {PERF.BASELINE_SHA, PERF.QUERY_BASELINE_SHA, PERF.ERASURE_BASELINE_SHA})
         self.assertEqual(report["baselines"][PERF.BASELINE_SHA], {
             "criterion_slot": "base", "cargo_lock_sha256": PERF.BASELINE_CARGO_LOCK_SHA256,
         })
         self.assertEqual(report["baselines"][PERF.QUERY_BASELINE_SHA], {
             "criterion_slot": "query-base", "cargo_lock_sha256": PERF.QUERY_BASELINE_CARGO_LOCK_SHA256,
         })
+        self.assertEqual(report["baselines"][PERF.ERASURE_BASELINE_SHA], {
+            "criterion_slot": "erasure-base", "cargo_lock_sha256": PERF.ERASURE_BASELINE_CARGO_LOCK_SHA256,
+        })
+        august = {row["name"]: row for row in report["august_erasure_comparisons"]}
+        self.assertEqual(set(august), EXPECTED_ERASURE_BENCHMARKS)
+        for name, row in august.items():
+            self.assertEqual(row["baseline_revision"], PERF.BASELINE_SHA)
+            self.assertEqual(row["baseline_ns"], PERF.read_criterion_median(self.root / name / "base/estimates.json"))
         for row in report["comparisons"]:
-            expected = PERF.QUERY_BASELINE_SHA if row["name"].startswith("typed_core_query_") else PERF.BASELINE_SHA
+            if row["name"] in EXPECTED_ERASURE_BENCHMARKS:
+                expected = PERF.ERASURE_BASELINE_SHA
+            else:
+                expected = PERF.QUERY_BASELINE_SHA if row["name"].startswith("typed_core_query_") else PERF.BASELINE_SHA
             self.assertEqual(row["baseline_revision"], expected)
         self.assertEqual(report["candidate"]["revision"], candidate_revision)
         self.assertEqual(
@@ -943,6 +998,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         with (
             mock.patch.object(PERF, "validate_baseline_provenance"),
             mock.patch.object(PERF, "validate_query_baseline_provenance"),
+            mock.patch.object(PERF, "validate_erasure_baseline_provenance"),
             mock.patch.object(
                 PERF,
                 "validate_candidate_provenance",
@@ -960,6 +1016,8 @@ class KotodamaPerfGateTests(unittest.TestCase):
                         str(baseline),
                         "--query-baseline-root",
                         str(self.root / "query-baseline"),
+                        "--erasure-baseline-root",
+                        str(self.root / "erasure-baseline"),
                         "--candidate-root",
                         str(candidate),
                         "--expected-candidate-commit",
@@ -978,6 +1036,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         with (
             mock.patch.object(PERF, "validate_baseline_provenance"),
             mock.patch.object(PERF, "validate_query_baseline_provenance"),
+            mock.patch.object(PERF, "validate_erasure_baseline_provenance"),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()) as stderr,
         ):
@@ -989,6 +1048,8 @@ class KotodamaPerfGateTests(unittest.TestCase):
                     str(self.root / "baseline"),
                     "--query-baseline-root",
                     str(self.root / "query-baseline"),
+                    "--erasure-baseline-root",
+                    str(self.root / "erasure-baseline"),
                     "--json-output",
                     str(self.root / "report.json"),
                 ]
@@ -1005,6 +1066,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         with (
             mock.patch.object(PERF, "validate_baseline_provenance"),
             mock.patch.object(PERF, "validate_query_baseline_provenance"),
+            mock.patch.object(PERF, "validate_erasure_baseline_provenance"),
             mock.patch.object(
                 PERF, "validate_candidate_provenance"
             ) as validate_candidate,
@@ -1019,6 +1081,8 @@ class KotodamaPerfGateTests(unittest.TestCase):
                     str(self.root / "baseline"),
                     "--query-baseline-root",
                     str(self.root / "query-baseline"),
+                    "--erasure-baseline-root",
+                    str(self.root / "erasure-baseline"),
                     "--candidate-root",
                     str(self.root / "candidate"),
                     "--expected-candidate-commit",
@@ -1420,7 +1484,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         )
         query_checkout = representative_job.split("      - name: Check out query comparison base\n", 1)[1].split("\n      - name:", 1)[0]
         self.assertIn("path: query-baseline", query_checkout)
-        self.assertIn("ref: ${{ steps.query-reference.outputs.revision }}", query_checkout)
+        self.assertIn("ref: ${{ steps.historical-references.outputs.query_revision }}", query_checkout)
         self.assertIn("policy['QUERY_BASELINE_SHA']", representative_job)
         self.assertIn('query_baseline_root=Path("query-baseline")', workflow)
         self.assertNotIn("github.event.pull_request.base.sha", comparison_step)
@@ -1434,7 +1498,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
             "\n      - name:", 1
         )[0]
         self.assertIn(
-            "for lock in candidate/Cargo.lock baseline/Cargo.lock query-baseline/Cargo.lock; do",
+            "for lock in candidate/Cargo.lock baseline/Cargo.lock query-baseline/Cargo.lock erasure-baseline/Cargo.lock; do",
             lock_step,
         )
         self.assertIn(
@@ -1550,7 +1614,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
 
         candidate_marker = "      - name: Measure candidate revision\n"
         self.assertIn("          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-baseline", base_step)
-        self.assertEqual(workflow.count("RUSTC_WRAPPER:"), 2)
+        self.assertEqual(workflow.count("RUSTC_WRAPPER:"), 3)
         self.assertIn(
             "RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py",
             base_step,
@@ -1611,6 +1675,19 @@ class KotodamaPerfGateTests(unittest.TestCase):
         )[0]
         self.assertIn("--baseline-root ../baseline", enforcement_step)
         self.assertIn("--query-baseline-root ../query-baseline", enforcement_step)
+        self.assertIn("--erasure-baseline-root ../erasure-baseline", enforcement_step)
+        erasure_step = representative_job.split("      - name: Measure full-image erasure reference\n", 1)[1].split("\n      - name:", 1)[0]
+        self.assertIn("working-directory: erasure-baseline", erasure_step)
+        self.assertIn("target-kotodama-erasure-baseline", erasure_step)
+        self.assertIn("KOTODAMA_ERASURE_BENCH_FIXTURE:", erasure_step)
+        self.assertIn("--record-erasure-artifact", erasure_step)
+        self.assertIn("--verify-measured-erasure", erasure_step)
+        self.assertIn("-- '^kotodama_runtime_phase_(dirty_reset|execute_prepared)$' --save-baseline erasure-base", erasure_step)
+        self.assertLess(representative_job.index(erasure_step), representative_job.index("      - name: Clear base current samples"))
+        self.assertIn("policy['ERASURE_BASELINE_SHA']", representative_job)
+        self.assertIn("ref: ${{ steps.historical-references.outputs.erasure_revision }}", representative_job)
+        self.assertIn('"$evidence/erasure-bench-original.rs"', representative_job)
+        self.assertIn('"$evidence/erasure-bench-effective.rs"', representative_job)
         self.assertIn("--candidate-root .", enforcement_step)
         self.assertIn(
             '--expected-candidate-commit "${{ github.sha }}"',
@@ -1645,6 +1722,16 @@ class KotodamaPerfGateTests(unittest.TestCase):
             seal_step.index("if path.is_dir():"),
         )
         self.assertNotIn("|| true", seal_step)
+
+        failed_samples = workflow.split(
+            "      - name: Retain samples from a failed comparison\n", 1
+        )[1].split("\n      - name:", 1)[0]
+        self.assertIn("id: ceiling", enforcement_step)
+        self.assertIn("failure() && steps.ceiling.outcome == 'failure'", failed_samples)
+        self.assertIn("kotodama-failed-comparison-", failed_samples)
+        self.assertIn("target-kotodama-perf/criterion", failed_samples)
+        self.assertIn("target-kotodama-perf/kotodama-perf-evidence/checker.log", failed_samples)
+        self.assertNotIn("report.json", failed_samples)
 
         upload_step = workflow.split(upload_marker, 1)[1].split(
             "\n      - name:", 1

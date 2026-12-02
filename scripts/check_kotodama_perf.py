@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Enforce the Kotodama V1 Criterion regression budget.
 
-The gate compares every current compiler/runtime workload against Criterion's
-runner-local samples from the reset anchor and the five-query reference.
-Missing or malformed samples fail closed. A workload fails when its median is more than
+The gate measures all compiler and runtime workloads against historical samples
+on the same runner. Five ledger queries use the first buildable decoder fix.
+Two VM workloads use the full-image erasure reference and retain the August
+medians for comparison. A workload fails when its median is more than
 five percent slower, and List sugar has an independent zero-slowdown check
 against its manual-loop counterpart. Candidate samples can never be captured
 as a portable or self baseline.
@@ -26,8 +27,8 @@ from typing import Mapping, Sequence
 
 MAX_REGRESSION = 0.05
 LIST_SUGAR_MAX_SLOWDOWN = 0.0
-# The original reset anchor supplies all compiler and runtime samples except
-# the five ledger queries, whose canonical predicates its decoder rejects.
+# The August anchor supplies 39 enforcing medians and the pre-erasure times
+# for both VM disposal workloads. Its decoder cannot run the five ledger queries.
 BASELINE_SHA = "fc09b635df385d0488067f09baaa92a8d16fa124"
 BASELINE_CARGO_LOCK_SHA256 = (
     "0ddb3f3938cf32035371317100674cd1601c3cb41232237f7a7d28b3aeab6222"
@@ -37,10 +38,16 @@ QUERY_BASELINE_SHA = "71ff9dce58863adc5f6a2278a53362c7ea437e37"
 QUERY_BASELINE_CARGO_LOCK_SHA256 = (
     "71df4943f58ae56f1a6f5286962ed02ae21b5c1940ac8d3bede09dc10dd424d2"
 )
+# The September graph requires full image erasure. Its dirty-reset template
+# must outlive the timed closure, as it does in both August and the candidate.
+ERASURE_BASELINE_SHA = "5b5d64dd58fa0aa39f2a388a3e1b276b14f51e23"
+ERASURE_BASELINE_CARGO_LOCK_SHA256 = "cc312df5ec9c8ec771872da579ddce6812fef007ec4c53812c069120859baf0f"
+ERASURE_ORIGINAL_BENCH_SHA256 = "5d057b93fd06948d36ff8a2559d1e019ff860c7e2ab3f2cfe26b9f492ac85513"
+ERASURE_EFFECTIVE_BENCH_SHA256 = "7c4f0e08245da0dbe7377723a758017bd02b621d8163afbdf50442cb7c6d8ad4"
 CANDIDATE_CARGO_LOCK_SHA256 = (
     "ab7e314cc0c9543e0805d319ae090641e7da8cb5fdd586bbcd0a929c3a75fd31"
 )
-EVIDENCE_SCHEMA = "iroha.kotodama.performance.v2"
+EVIDENCE_SCHEMA = "iroha.kotodama.performance.v3"
 LIST_SUGAR_BENCHMARK = "kotodama_list_comprehension_runtime_64"
 LIST_MANUAL_BENCHMARK = "kotodama_list_manual_runtime_64"
 DECIMAL_BENCHMARKS = (
@@ -56,6 +63,11 @@ RUNTIME_PHASE_BENCHMARKS = (
     "kotodama_runtime_phase_prepare_validate_predecode",
     "kotodama_runtime_phase_argument_decode",
     "kotodama_runtime_phase_load_prepared",
+    "kotodama_runtime_phase_dirty_reset",
+    "kotodama_runtime_phase_execute_prepared",
+)
+# These operations include destruction of the complete initialized VM image.
+ERASURE_BENCHMARKS = (
     "kotodama_runtime_phase_dirty_reset",
     "kotodama_runtime_phase_execute_prepared",
 )
@@ -396,6 +408,45 @@ def validate_query_baseline_provenance(
         raise GateError("query baseline and candidate timed workloads differ")
 
 
+def validate_erasure_baseline_provenance(
+    baseline_root: Path, candidate_source: Path = IVM_BENCHMARK_SOURCE
+) -> bytes:
+    """Authenticate the full-image disposal graph and both complete Criterion invocations."""
+
+    root = _authenticated_baseline_root(
+        baseline_root, ERASURE_BASELINE_SHA, ERASURE_BASELINE_CARGO_LOCK_SHA256
+    )
+    destructor = root / "crates/ivm/src/memory/private_disposal.rs"
+    if _sha256_regular_file(destructor, "historical image destructor") != (
+        "1352322800c9383be1702ebe2ae12267f4b41cf86654d03e1507282e3fd8ba99"
+    ):
+        raise GateError("historical image destructor differs from the full-image erasure policy")
+    bench = root / BENCHMARK_SOURCE_PATHS[0]
+    if _sha256_regular_file(bench, "historical IVM bench") != ERASURE_ORIGINAL_BENCH_SHA256:
+        raise GateError("invalid original erasure benchmark source")
+    original = bench.read_bytes()
+    reset = (
+        b'.expect("dirty-reset benchmark geometry must match");\n'
+        b'                std::hint::black_box(dirty.register(10));\n'
+    )
+    if original.count(reset) != 1:
+        raise GateError("historical dirty reset must have a unique template return site")
+    effective = original.replace(reset, reset + b"                template\n")
+    if hashlib.sha256(effective).hexdigest() != ERASURE_EFFECTIVE_BENCH_SHA256:
+        raise GateError("invalid effective erasure benchmark source")
+    historical = effective.decode("utf-8")
+    candidate = _read_sources((candidate_source,), "candidate")
+    for name in ERASURE_BENCHMARKS:
+        marker = f'c.bench_function("{name}",'
+        if historical.count(marker) != 1 or candidate.count(marker) != 1:
+            raise GateError(f"erasure workload must have a unique registered invocation: {name}")
+        if _criterion_invocation(historical, marker, "erasure reference", name) != (
+            _criterion_invocation(candidate, marker, "candidate", name)
+        ):
+            raise GateError(f"erasure setup, timed work or destruction lifetime differs: {name}")
+    return effective
+
+
 def validate_candidate_provenance(
     candidate_root: Path, expected_revision: str
 ) -> tuple[str, str]:
@@ -462,10 +513,14 @@ def validate_candidate_provenance(
     return revision, lock_digest
 
 
-def _baseline_slot(name: str) -> str:
-    """Return the Criterion slot that only this workload's historical revision writes."""
+def _historical_slots(name: str) -> tuple[str, ...]:
+    """Return the enforcing slot first, followed by any required informational slot."""
 
-    return "query-base" if name in TYPED_QUERY_BENCHMARKS else "base"
+    if name in ERASURE_BENCHMARKS:
+        return ("erasure-base", "base")
+    if name in TYPED_QUERY_BENCHMARKS:
+        return ("query-base",)
+    return ("base",)
 
 
 def criterion_estimates_sha256(criterion_dir: Path) -> str:
@@ -478,7 +533,7 @@ def criterion_estimates_sha256(criterion_dir: Path) -> str:
         )
     digest = hashlib.sha256()
     for name in sorted(REGRESSION_BENCHMARKS):
-        for sample in (_baseline_slot(name), "new"):
+        for sample in (*_historical_slots(name), "new"):
             relative_path = Path(name, sample, "estimates.json")
             current = criterion_dir
             for component in relative_path.parts[:-1]:
@@ -513,6 +568,7 @@ def write_evidence_report(
     *,
     criterion_dir: Path,
     comparisons: Sequence[Comparison],
+    august_comparisons: Sequence[Comparison],
     threshold: float,
     candidate_revision: str,
     candidate_lock_sha256: str,
@@ -524,12 +580,31 @@ def write_evidence_report(
         raise GateError(
             f"evidence output parent must be a regular directory: {parent}"
         )
+    reference_revisions = {
+        "base": BASELINE_SHA,
+        "query-base": QUERY_BASELINE_SHA,
+        "erasure-base": ERASURE_BASELINE_SHA,
+    }
     report = {
         "schema": EVIDENCE_SCHEMA,
         "threshold": threshold,
         "benchmark_count": len(comparisons),
         "criterion_estimates_sha256": criterion_estimates_sha256(criterion_dir),
+        "august_erasure_comparisons": [
+            {
+                "name": row.name,
+                "baseline_revision": BASELINE_SHA,
+                "baseline_ns": row.baseline_ns,
+                "measured_ns": row.measured_ns,
+                "change": row.change,
+            }
+            for row in august_comparisons
+        ],
         "baselines": {
+            ERASURE_BASELINE_SHA: {
+                "criterion_slot": "erasure-base",
+                "cargo_lock_sha256": ERASURE_BASELINE_CARGO_LOCK_SHA256,
+            },
             BASELINE_SHA: {
                 "criterion_slot": "base",
                 "cargo_lock_sha256": BASELINE_CARGO_LOCK_SHA256,
@@ -551,9 +626,7 @@ def write_evidence_report(
         "comparisons": [
             {
                 "name": row.name,
-                "baseline_revision": (
-                    QUERY_BASELINE_SHA if row.name in TYPED_QUERY_BENCHMARKS else BASELINE_SHA
-                ),
+                "baseline_revision": reference_revisions[_historical_slots(row.name)[0]],
                 "baseline_ns": row.baseline_ns,
                 "measured_ns": row.measured_ns,
                 "change": row.change,
@@ -1212,15 +1285,17 @@ def read_current_samples(
 def read_criterion_base(
     criterion_dir: Path, benchmarks: Sequence[str]
 ) -> dict[str, float]:
-    """Read each assigned historical slot and reject samples in the other one."""
+    """Read the enforcing median and reject historical slots assigned to other workloads."""
 
     medians = {}
     for name in benchmarks:
-        slot = _baseline_slot(name)
-        other = criterion_dir / name / ("base" if slot == "query-base" else "query-base")
-        if other.is_symlink() or other.exists():
-            raise GateError(f"{name} contains a sample from the wrong historical slot: {other}")
-        medians[name] = read_criterion_median(criterion_dir / name / slot / "estimates.json")
+        allowed = _historical_slots(name)
+        for slot in ("base", "query-base", "erasure-base"):
+            if slot not in allowed:
+                other = criterion_dir / name / slot
+                if other.is_symlink() or other.exists():
+                    raise GateError(f"{name} contains a sample from the wrong historical slot: {other}")
+        medians[name] = read_criterion_median(criterion_dir / name / allowed[0] / "estimates.json")
     return medians
 
 
@@ -1321,6 +1396,12 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         required=True,
         help="exact historical checkout used to measure the five typed ledger queries",
     )
+    parser.add_argument(
+        "--erasure-baseline-root",
+        type=Path,
+        required=True,
+        help="exact historical checkout used for the two workloads that dispose of a VM image",
+    )
     parser.add_argument("--threshold", type=float, default=MAX_REGRESSION)
     parser.add_argument(
         "--candidate-root",
@@ -1366,16 +1447,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         validate_benchmark_policy()
         validate_baseline_provenance(args.baseline_root)
         validate_query_baseline_provenance(args.query_baseline_root)
+        validate_erasure_baseline_provenance(args.erasure_baseline_root)
         current = read_current_samples(
             args.criterion_dir, REPRESENTATIVE_BENCHMARKS
         )
-        enforce_list_sugar(current)
+        august_comparisons = compare_samples(
+            {
+                name: read_criterion_median(args.criterion_dir / name / "base" / "estimates.json")
+                for name in ERASURE_BENCHMARKS
+            },
+            {name: current[name] for name in ERASURE_BENCHMARKS},
+        )
+        print(f"August reference {BASELINE_SHA} before full-image erasure")
+        print(render(august_comparisons))
         baseline = read_criterion_base(args.criterion_dir, REGRESSION_BENCHMARKS)
         comparisons = compare_samples(
             baseline,
             {name: current[name] for name in REGRESSION_BENCHMARKS},
         )
         print(render(comparisons))
+        enforce_list_sugar(current)
         enforce(comparisons, args.threshold)
         if args.json_output is not None:
             candidate_revision, candidate_lock_sha256 = (
@@ -1387,6 +1478,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.json_output,
                 criterion_dir=args.criterion_dir,
                 comparisons=comparisons,
+                august_comparisons=august_comparisons,
                 threshold=args.threshold,
                 candidate_revision=candidate_revision,
                 candidate_lock_sha256=candidate_lock_sha256,
