@@ -53,8 +53,8 @@ accesses follow the private values; proof bytes are unchanged ([TODO G8](TODO.md
 
 The first streamed inner sumcheck contracts its corner-product matrix one
 coordinate at a time. At grid coordinates 0 and 1 it reads the diagonal
-quadrants. At 2 the multilinear weights are `(-1, 2)`, so the third quadrant
-is computed with field additions, subtractions and doublings. The private
+quadrants. At 2 the multilinear weights are `(-1, 2)`, so the third grid
+value is `Q00 - 2(Q01 + Q10) + 4Q11` for the four matrix quadrants. The private
 round openings are wiped as soon as they have been incorporated into the IPA
 witness. The native verifier evaluates each public IPA fold as
 `u (P + u L) + R`, using the Pasta curve endomorphism for both public
@@ -123,6 +123,14 @@ completion with BLAKE3
 CPU includes installation, Payment verification, resume and finalization.
 Peak RSS varied substantially between host runs. Physical phone latency and
 memory require device measurements of this build.
+
+The instrumented two-wallet run reproduced each of the eight pre-change
+completion digests. Its largest modeled live-memory peak was ArchiveSent at
+672,571,760 bytes, below the 686,335,360-byte test ceiling. Across those eight
+finalizations the instrumented process retired 0.52% more instructions than
+the recorded baseline. The Receive CPU comparison above uses fresh processes.
+The separate control lifecycle reproduced all 21 pre-change completion
+digests in order, including both 10,231-byte Payments.
 
 The five-family bundle used for the November 23 device run was 6,973,167 bytes and had SHA-256
 `968f70cceba4ca9e7b249ffbb69f559d2a5d0bbc77179ee74effa8c14ee4f980`.
