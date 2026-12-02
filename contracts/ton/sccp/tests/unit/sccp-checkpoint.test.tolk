@@ -1635,7 +1635,7 @@ get fun `test sccp_checkpoint requires the ton mainnet global id`() {
         sendCheckpoint(env, env.deployer, cert, null, grams("1")),
         SccpErrors.WrongChain,
     );
-    setGlobalId(SCCP_TON_GLOBAL_ID);
+    setGlobalId(SCCP_TON_MAINNET_GLOBAL_ID);
     expectOutcome(sendCheckpoint(env, env.deployer, cert, null, grams("1")), 0);
 }
 

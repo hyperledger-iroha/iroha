@@ -30,7 +30,8 @@ _SCCP_SUBJECTS = (
     "fast_hold",
     "fast_pause_control",
 )
-_SCCP_NETWORKS = ("ethereum_mainnet", "bsc_mainnet", "ton_mainnet")
+_SCCP_TON_NETWORKS = ("ton_mainnet", "ton_testnet")
+_SCCP_NETWORKS = ("ethereum_mainnet", "bsc_mainnet", *_SCCP_TON_NETWORKS)
 _SCCP_ACTIONS = {
     "register_route": (
         "route",
@@ -565,7 +566,7 @@ def _sccp_deployment(value: Any, name: str, context: str) -> tuple[int, ...]:
     """Validate a deployment and return its canonical 32-byte destination word."""
     record = _exact(value, frozenset({"family", "deployment"}), context)
     label = f"{context}.deployment"
-    if record["family"] == "evm" and name != "ton_mainnet":
+    if record["family"] == "evm" and name not in _SCCP_TON_NETWORKS:
         deployed = _exact(record["deployment"], frozenset({"address", "runtime_code_hash"}), label)
         address = deployed["address"]
         if not isinstance(address, list) or len(address) != 20:
@@ -573,7 +574,7 @@ def _sccp_deployment(value: Any, name: str, context: str) -> tuple[int, ...]:
         word = _bytes32([0] * 12 + address, f"{label}.address", nonzero=True)
         _bytes32(deployed["runtime_code_hash"], f"{label}.runtime_code_hash")
         return word
-    if record["family"] == "ton" and name == "ton_mainnet":
+    if record["family"] == "ton" and name in _SCCP_TON_NETWORKS:
         deployed = _exact(
             record["deployment"],
             frozenset(
@@ -623,7 +624,7 @@ def _sccp_light_client(value: Any, name: str, context: str) -> None:
     if _sccp_network(params["network"], f"{context}.network") != name:
         raise TypeError(f"{context}.network must match the action network")
     for field in json_fields:
-        derived = name == "ton_mainnet" and field in ("ws_bound_ms", "checkpoint_stride")
+        derived = name in _SCCP_TON_NETWORKS and field in ("ws_bound_ms", "checkpoint_stride")
         integer = _proposal_exact_json_uint(
             params[field], f"{context}.{field}", positive=not derived
         )
@@ -716,7 +717,7 @@ def _sccp_action(
             record["max_wrapped_supply"],
             f"{context}.max_wrapped_supply",
             1,
-            (1 << (96 if name == "ton_mainnet" else 128)) - 1,
+            (1 << (96 if name in _SCCP_TON_NETWORKS else 128)) - 1,
         )
         if word in destinations:
             raise TypeError(f"{context}.deployment repeats a registered destination word")
@@ -759,7 +760,7 @@ def _sccp_action(
             )
         _bytes32(record["profile_hash"], f"{context}.profile_hash", nonzero=True)
     elif action == "install_trusted_checkpoint":
-        if name == "ton_mainnet":
+        if name in _SCCP_TON_NETWORKS:
             raise TypeError(
                 f"{context}.network cannot be TON; its light client reads no checkpoints"
             )

@@ -51,6 +51,7 @@ pub fn verify_wallet_state<V: SccpLcStateView + ?Sized>(
     let seqno = native_result(
         &memory,
         crate::ton_native::wallet_state::open_wallet_state(
+            profile.network(),
             registered,
             &proof.shard.header_proof,
             &proof.state_proof,
@@ -77,7 +78,7 @@ fn account_anchor<V: SccpLcStateView + ?Sized>(
     taira_now_ms: u64,
     memory: &LcMemory<'_>,
 ) -> Result<(TonMcHeaderV1, TonBlockIdExtV1), SccpLcError> {
-    let light_client = super::super::usable_light_client(view, NETWORK)?;
+    let light_client = super::super::usable_light_client(view, profile.network())?;
     let signed = match &proof.masterchain {
         TonMasterchainAnchorV1::Signed(block) => block,
         TonMasterchainAnchorV1::BackLink(link) => &link.fresh,
@@ -154,6 +155,7 @@ pub fn verify_minter_state<V: SccpLcStateView + ?Sized>(
     let account_hash = native_result(
         &memory,
         crate::ton_native::wallet_state::authenticated_account_hash(
+            profile.network(),
             registered,
             &proof.shard.header_proof,
             &proof.state_proof,
@@ -165,6 +167,7 @@ pub fn verify_minter_state<V: SccpLcStateView + ?Sized>(
     native_result(
         &memory,
         crate::ton_native::minter_state::parse_minter_state(
+            profile.network(),
             &proof.account_state,
             &account_hash,
             &account,
