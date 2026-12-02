@@ -611,6 +611,114 @@ fn prekey_stable_selection_preserves_originals_and_excludes_only_dispatch_fields
     );
 }
 #[test]
+fn boi_previous_enrollment_release_only_resumes_the_retained_client_and_attempt() {
+    let mut f = fixture();
+    f.config.release = vec![0x12; 32];
+    let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 101);
+    let mut current = owner(&f, &d);
+    let first = dispatch(&f, &mut current);
+    let original = current
+        .test_provider()
+        .prekey_read(&first.request_id, PreKeyRecordV1::Client)
+        .unwrap()
+        .unwrap();
+    drop(current);
+    f.config.release = vec![0x34; 32];
+    f.config.previous_enrollment_releases = vec![[0x11; 32], [0x12; 32]];
+    let mut current = owner(&f, &d);
+    let retried = dispatch(&f, &mut current);
+    assert_eq!(retried.purpose, KagemushaEnrollmentPermitPurposeV1::Fresh);
+    assert_eq!(
+        retried.stable_selection().unwrap(),
+        first.stable_selection().unwrap()
+    );
+    assert_ne!(retried.native_dispatch_nonce, first.native_dispatch_nonce);
+    let permit_bytes = permit(&f, &retried).encode_canonical().unwrap();
+    current.accept_permit(&permit_bytes).unwrap();
+    drop(current);
+    let mut current = owner(&f, &d);
+    let resume = dispatch(&f, &mut current);
+    assert_eq!(
+        resume.stable_selection().unwrap(),
+        first.stable_selection().unwrap()
+    );
+    assert_eq!(
+        resume.previous_permit.as_deref(),
+        Some(permit_bytes.as_slice())
+    );
+    assert_eq!(resume.purpose, KagemushaEnrollmentPermitPurposeV1::Resume);
+    let message = current
+        .accept_permit(&permit(&f, &resume).encode_canonical().unwrap())
+        .unwrap();
+    current.authorize(&sign(&f, &message)).unwrap();
+    assert_eq!(
+        current
+            .test_provider()
+            .prekey_read(&first.request_id, PreKeyRecordV1::Client)
+            .unwrap(),
+        Some(original)
+    );
+    d.platform.with(|state| assert_eq!(state.generate_calls, 1));
+
+    let fresh = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 103);
+    let fresh = dispatch(&f, &mut owner(&f, &fresh));
+    assert_eq!(
+        fresh.release_digest,
+        kagemusha_enrollment_permit_scope_digest_v1(
+            KagemushaEnrollmentPermitScopeRoleV1::Release,
+            &f.config.release
+        )
+        .unwrap()
+    );
+    assert_ne!(fresh.release_digest, first.release_digest);
+}
+
+#[test]
+fn boi_previous_enrollment_release_rejects_other_scopes_and_changed_originals() {
+    let mut f = fixture();
+    f.config.release = vec![0x12; 32];
+    let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 105);
+    let mut current = owner(&f, &d);
+    let first = dispatch(&f, &mut current);
+    let original = current
+        .test_provider()
+        .prekey_read(&first.request_id, PreKeyRecordV1::Client)
+        .unwrap();
+    drop(current);
+    f.config.release = vec![0x34; 32];
+    f.config.previous_enrollment_releases = vec![[0x12; 32]];
+    let app = f.config.clone();
+    let changes: &[fn(&mut EnrollmentConfigV1)] = &[
+        |config| config.previous_enrollment_releases.clear(),
+        |config| config.previous_enrollment_releases = vec![[0x13; 32]],
+        |config| config.actor.push(1),
+        |config| config.fi.push(1),
+        |config| config.service_origin.push(1),
+        |config| config.installation.manifest_digest[0] ^= 1,
+    ];
+    for change in changes {
+        f.config = app.clone();
+        change(&mut f.config);
+        let mut current = owner(&f, &d);
+        assert!(matches!(
+            current.begin(
+                &first.request_id,
+                &norito::encode_canonical(&f.account).unwrap(),
+                &norito::encode_canonical(&f.asset).unwrap()
+            ),
+            Err(Error::Original("pre-key request changed originals"))
+        ));
+        assert_eq!(
+            current
+                .test_provider()
+                .prekey_read(&first.request_id, PreKeyRecordV1::Client)
+                .unwrap(),
+            original
+        );
+    }
+    d.platform.with(|state| assert_eq!(state.generate_calls, 0));
+}
+#[test]
 fn prekey_permit_rejects_wrong_scope_nonce_attempt_and_consumes_failed_dispatch() {
     let f = fixture();
     let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 103);
@@ -3083,6 +3191,7 @@ fn session_renewal_rejects_every_changed_immutable_selection_without_consuming_c
         |c| c.fi.push(1),
         |c| c.actor.push(1),
         |c| c.release.push(1),
+        |c| c.previous_enrollment_releases.push([0x12; 32]),
         |c| c.session_valid_from_ms = c.session_expires_at_ms,
     ];
     for change in changes {

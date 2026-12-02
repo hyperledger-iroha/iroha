@@ -128,6 +128,7 @@ pub(super) fn authenticate(
             fi: FI.as_bytes().to_vec(),
             actor,
             release: selected.release.to_vec(),
+            previous_enrollment_releases: Vec::new(),
             session_valid_from_ms: valid_from,
             session_expires_at_ms: valid_until,
         },
