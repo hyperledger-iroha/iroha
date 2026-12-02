@@ -129,6 +129,11 @@ pub trait SyscallContext: sealed::Sealed {
     /// Read a public guest word through the VM’s tracked access path.
     fn load_u64(&self, addr: u64) -> Result<u64, VMError>;
 
+    /// Read one public word while the host owns this context exclusively.
+    fn load_u64_exclusive(&mut self, addr: u64) -> Result<u64, VMError> {
+        self.load_u64(addr)
+    }
+
     /// Store one public result word through the VM’s checked write path.
     fn store_u64(&mut self, addr: u64, value: u64) -> Result<(), VMError>;
 
@@ -323,6 +328,14 @@ impl SyscallContext for IVM {
 
     fn load_u64(&self, addr: u64) -> Result<u64, VMError> {
         IVM::load_u64(self, addr)
+    }
+    fn load_u64_exclusive(&mut self, addr: u64) -> Result<u64, VMError> {
+        use crate::execution_memory_recorder::DiagnosticMemoryAccessKind::Read;
+        self.ensure_public_memory(addr, 8)?;
+        let bytes = self.memory.load_guest_word::<8>(addr, Read)?;
+        self.memory
+            .diagnostic_classify_last_access(addr, 8, Read, false);
+        Ok(u64::from_le_bytes(bytes))
     }
 
     fn store_u64(&mut self, addr: u64, value: u64) -> Result<(), VMError> {
