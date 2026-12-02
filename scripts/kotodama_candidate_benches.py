@@ -235,18 +235,92 @@ def install(path, source, digest, target):
     check(sha(path) == digest, "installed bytes changed")
 
 
-def measure(lane, directory, expected, manifest_hash):
-    root, target = Path.cwd(), Path(os.environ["CARGO_TARGET_DIR"]).resolve()
+def read_bundle(lane, directory, manifest_hash, root, target):
     check(SHA.fullmatch(manifest_hash) and sha(directory / "manifest.json") == manifest_hash,
           "wrong build job manifest digest")
-    r = load(directory / "manifest.json")
-    check(r["lane"] == lane and 1 <= r["build_attempt"] <= int(os.environ["GITHUB_RUN_ATTEMPT"])
-          and r["source"] == source_identity(root, expected), "wrong revision or build identity")
-    exe = verify_launch(root, target, lane, r)
-    files = needed_files(r, target)
-    check({p.name for p in directory.iterdir()} ==
-          {"manifest.json", "executable", "dep-info", *("dep-" + d for d in files.values())},
+    record = load(directory / "manifest.json")
+    check(record["lane"] == lane and 1 <= record["build_attempt"] <= int(os.environ["GITHUB_RUN_ATTEMPT"]),
+          "wrong benchmark lane or build attempt")
+    verify_launch(root, target, lane, record)
+    artifact = record["artifact"]
+    blobs = {"executable": artifact["executable_sha256"], "dep-info": artifact["dep_info_sha256"]}
+    for digest in needed_files(record, target).values():
+        blobs["dep-" + digest] = digest
+    check({p.name for p in directory.iterdir()} == {"manifest.json", *blobs},
           "unexpected or missing candidate artifact files")
+    for name, digest in blobs.items():
+        check(SHA.fullmatch(digest) and sha(directory / name) == digest,
+              f"wrong transferred file: {name}")
+    return record
+
+
+def select_builds(imported, selected, expected, manifests):
+    """Authenticate all producer bundles, building locally only across a hosted image rollover."""
+    root, target = Path.cwd(), Path(os.environ["CARGO_TARGET_DIR"]).resolve()
+    source = source_identity(root, expected)
+    check(set(manifests) == set(SPECS), "missing candidate build graph")
+    release = target / "release"
+    check(not os.path.lexists(release), "candidate build target is not empty")
+    rebuild = set()
+    originals = {}
+    for lane in SPECS:
+        record = read_bundle(lane, imported / lane, manifests[lane], root, target)
+        originals[lane] = record
+        if record["source"] != source:
+            original_image = record["source"].get("image_version")
+            current_image = source["image_version"]
+            check(all(isinstance(v, str) and re.fullmatch(r"[0-9]{8}\.[0-9]+\.[0-9]+", v)
+                      for v in (original_image, current_image))
+                  and original_image != current_image
+                  and dict(record["source"], image_version=current_image) == source,
+                  "wrong revision or build identity")
+            rebuild.add(lane)
+
+    selected.mkdir()
+    result = {}
+    for lane in SPECS:
+        original = originals[lane]
+        directory = selected / lane
+        if lane in rebuild:
+            print(f"Rebuilding {lane} for hosted image {source['image_version']} "
+                  f"(producer {original['source']['image_version']})", flush=True)
+            digest = prepare(lane, directory, expected)
+            local = read_bundle(lane, directory, digest, root, target)
+            check(local["source"] == source and local["launch"] == original["launch"]
+                  and all(local["artifact"][key] == original["artifact"][key]
+                          for key in ("package_id", "features", "profile", "source_sha256", "build_env")),
+                  f"local {lane} build differs from the authenticated Cargo launch")
+            # Unhashed helper paths are shared across feature graphs. Leave Cargo's
+            # reusable dependency artifacts in place while retiring this graph's
+            # captured helper aliases before it builds the next graph.
+            for path, helper_sha in local["helpers"].items():
+                helper = Path(path)
+                check(sha(helper) == helper_sha, f"local helper changed before cleanup: {helper}")
+                helper.unlink()
+        else:
+            shutil.copytree(imported / lane, directory)
+            digest = manifests[lane]
+        shutil.copyfile(imported / lane / "manifest.json", selected / f"{lane}-producer.json")
+        save(selected / f"{lane}-selection.json", {
+            "producer_manifest_sha256": manifests[lane], "producer_image": original["source"]["image_version"],
+            "measured_manifest_sha256": digest, "measuring_image": source["image_version"],
+            "built_on_measuring_vm": lane in rebuild,
+        })
+        result[lane] = digest
+    if rebuild:
+        # Only this call created release/. Retain its sealed bundles; remove build-tree
+        # helpers so each subsequent replay can install exactly its own captured graph.
+        shutil.rmtree(release)
+    return result
+
+
+def measure(lane, directory, expected, manifest_hash):
+    root, target = Path.cwd(), Path(os.environ["CARGO_TARGET_DIR"]).resolve()
+    source = source_identity(root, expected)
+    r = read_bundle(lane, directory, manifest_hash, root, target)
+    check(r["source"] == source, "wrong revision or build identity")
+    exe = Path(r["artifact"]["executable"])
+    files = needed_files(r, target)
     for path, digest in files.items():
         if path not in r["helpers"]:
             install(Path(path), directory / ("dep-" + digest), digest, target)
@@ -269,6 +343,9 @@ def measure(lane, directory, expected, manifest_hash):
         check(sha(exe) == artifact["executable_sha256"], "measured executable changed")
         for path, digest in r["helpers"].items():
             check(sha(Path(path)) == digest, f"measured helper changed: {path}")
+    check(source_identity(root, expected) == r["source"], "candidate changed during measurement")
+    return {"lane": lane, "manifest_sha256": manifest_hash, "executable_sha256": artifact["executable_sha256"],
+            "source": r["source"], "measurement_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"])}
 
 
 if __name__ == "__main__":
@@ -280,8 +357,15 @@ if __name__ == "__main__":
         manifest = prepare(lane, Path(directory), expected)
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
             print(f"{lane}_sha256={manifest}", file=stream)
+    elif mode == "select":
+        imported, selected, expected, *digests = args
+        manifests = dict(zip(SPECS, digests, strict=True))
+        selected_manifests = select_builds(Path(imported), Path(selected), expected, manifests)
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
+            for lane, digest in selected_manifests.items():
+                print(f"{lane}_sha256={digest}", file=stream)
     elif mode == "measure":
-        lane, directory, expected, manifest = args
-        measure(lane, Path(directory), expected, manifest)
+        lane, directory, expected, manifest, receipt = args
+        save(Path(receipt), measure(lane, Path(directory), expected, manifest))
     else:
         raise SystemExit("unknown candidate benchmark operation")

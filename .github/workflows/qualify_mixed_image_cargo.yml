@@ -1,0 +1,33 @@
+name: Qualify mixed-image benchmark replay
+on:
+  push:
+    branches: [codex/ci-5688-compiler-list-evidence]
+    paths: [.github/workflows/qualify_mixed_image_cargo.yml]
+permissions:
+  contents: read
+jobs:
+  cargo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - name: Check exact repaired files
+        run: |
+          echo "963a0dfd88bf29d40767107e29421fbb849478f47f8c498d9ab3176a2fe19feb  .github/workflows/kotodama_perf.yml" | sha256sum -c -
+          echo "63ed47d12fb4de717599d553fd5ce9a1bcbcc5c9d47fd8df0a9a7b9d0153da2c  pytests/scripts/check_kotodama_perf_test.py" | sha256sum -c -
+          echo "8de517301b1b52031f86da46066cae2c687c93a82f640821573e57acaae3f104  pytests/scripts/kotodama_candidate_benches_test.py" | sha256sum -c -
+          echo "2d6b8db0d12df3773328d7be87f670c34a40cf9afdf9b0fb550a5867f04e2517  scripts/kotodama_candidate_benches.py" | sha256sum -c -
+      - name: Exercise real native Cargo and Linux dynamic libraries across an image rollover
+        run: python3 -B pytests/scripts/kotodama_candidate_benches_test.py
+      - name: Exercise the frozen query compiler wrapper
+        run: python3 -B pytests/scripts/kotodama_baseline_rustc_test.py
+      - name: Exercise the complete 46-workload checker and provenance controls
+        run: python3 -B pytests/scripts/check_kotodama_perf_test.py

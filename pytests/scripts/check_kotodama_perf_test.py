@@ -1578,13 +1578,23 @@ class KotodamaPerfGateTests(unittest.TestCase):
         self.assertIn("prepare \"$LANE\" \"$RUNNER_TEMP/prepared-bench\" \"$GITHUB_SHA\"", builds)
         self.assertNotIn("cargo bench", candidate_step)
         self.assertNotIn("continue-on-error:", builds)
+        selection_marker = "      - name: Qualify candidate builds for the measuring VM\n"
+        select_step = workflow.split(selection_marker, 1)[1].split("\n      - name:", 1)[0]
+        self.assertLess(workflow.index(selection_marker), workflow.index(base_marker))
+        self.assertIn('scripts/kotodama_candidate_benches.py select', select_step)
+        self.assertIn('"$RUNNER_TEMP/kotodama-candidate" "$RUNNER_TEMP/kotodama-selected" "$GITHUB_SHA"', select_step)
+        self.assertIn('prepared="$RUNNER_TEMP/kotodama-selected"', candidate_step)
         references = ("ivm", "core", "queries")
         for lane, digest in zip(references, ("IVM_MANIFEST", "CORE_MANIFEST", "QUERY_MANIFEST"), strict=True):
             self.assertIn(f"artifact-ids: ${{{{ needs.prepare-candidate.outputs.{lane}_id }}}}", representative_job)
-            self.assertIn(f"${{{{ needs.prepare-candidate.outputs.{lane}_sha256 }}}}", candidate_step)
+            self.assertIn(f"${{{{ needs.prepare-candidate.outputs.{lane}_sha256 }}}}", select_step)
+            self.assertIn(f"${{{{ steps.selected.outputs.{lane}_sha256 }}}}", candidate_step)
+            self.assertIn(f'"$prepared/{lane}-measurement.json"', candidate_step)
             self.assertIn(f'measure {lane} "$prepared/{lane}" "$GITHUB_SHA" "${digest}"', candidate_step)
         self.assertEqual(sorted(references, key=lambda lane: candidate_step.index(f"measure {lane} ")), list(references))
-        self.assertIn("candidate-$lane-build.json", representative_job)
+        for label in ("build", "producer", "selection", "measurement"):
+            self.assertIn(f"candidate-$lane-{label}.json", representative_job)
+        self.assertIn('path: ${{ runner.temp }}/kotodama-selected', representative_job)
         self.assertIn("pytests/scripts/kotodama_candidate_benches_test.py", representative_job)
         producer = runpy.run_path(str(ROOT / "scripts/kotodama_candidate_benches.py"))
         self.assertEqual(producer["SPECS"], {

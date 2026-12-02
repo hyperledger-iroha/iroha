@@ -80,7 +80,10 @@ fn main() {
     writeln!(file, "{} {}", env!("CARGO_CRATE_NAME"), env::args().skip(1).collect::<Vec<_>>().join(" ")).unwrap();
 }'''.replace("FEATURE_CHECK", feature_check))
             target, results = tmp / "target", tmp / "ran.txt"
-            source = {"root": str(root), "rustc": subprocess.check_output(["rustc", "-vV"], text=True)}
+            source = {"root": str(root), "rustc": subprocess.check_output(["rustc", "-vV"], text=True),
+                      "commit": "fixture-head", "tree": "fixture-tree", "run": "123456", "runner_os": "Linux",
+                      "runner_arch": "X64", "image_os": "ubuntu24", "image_version": "20261129.29.1",
+                      "lock_sha256": "fixture-lock", "cargo": "fixture-cargo"}
             prior = Path.cwd()
             os.chdir(root)
             self.addCleanup(os.chdir, prior)
@@ -165,7 +168,67 @@ fn main() {
                 with self.assertRaisesRegex(ValueError, "unexpected or missing"):
                     B.measure("queries", directory, "fixture-head", digest)
                 self.assertEqual(len(results.read_text().splitlines()), 3)
+                (directory / "criterion.json").unlink()
+                shutil.rmtree(target)
+                self.exercise_hosted_image_rollover(tmp, target, results, records, source)
             os.chdir(prior)
+
+    def exercise_hosted_image_rollover(self, tmp, target, results, records, source):
+        # The three real producer jobs run separately. Two graphs compile on the older
+        # image and have different feature-dependent binaries at the same helper path.
+        current_image = source["image_version"]
+        source["image_version"] = "20261122.23.1"
+        for lane in ("core", "queries"):
+            directory, _ = records[lane]
+            shutil.rmtree(directory)
+            records[lane] = directory, B.prepare(lane, directory, "fixture-head")
+            shutil.rmtree(target)
+        source["image_version"] = current_image
+        manifests = {lane: digest for lane, (_, digest) in records.items()}
+        selected = tmp / "selected"
+        original_results = results.read_bytes()
+        directory, digest = records["queries"]
+        manifest_path = directory / "manifest.json"
+        original_manifest = manifest_path.read_bytes()
+        mutations = {k: "foreign" for k in source}
+        for field, value in mutations.items():
+            with self.subTest(field=field):
+                record = json.loads(original_manifest)
+                record["source"][field] = value
+                manifest_path.write_text(json.dumps(record))
+                with mock.patch.object(B, "prepare", side_effect=AssertionError("unauthorized rebuild")):
+                    with self.assertRaisesRegex(ValueError, "wrong revision or build identity"):
+                        B.select_builds(tmp, selected, "fixture-head", dict(manifests, queries=B.sha(manifest_path)))
+                self.assertFalse(selected.exists())
+        manifest_path.write_bytes(original_manifest)
+        helper = next(directory.glob("dep-" + next(iter(B.load(manifest_path)["helpers"].values()))))
+        original_helper = helper.read_bytes()
+        helper.write_bytes(b"tampered")
+        with mock.patch.object(B, "prepare", side_effect=AssertionError("unauthorized rebuild")):
+            with self.assertRaisesRegex(ValueError, "wrong transferred file"):
+                B.select_builds(tmp, selected, "fixture-head", manifests)
+        helper.write_bytes(original_helper)
+        for lane, (directory, expected) in records.items():
+            self.assertEqual(B.sha(directory / "manifest.json"), expected)
+        with mock.patch.object(B, "prepare", wraps=B.prepare) as builds:
+            measured = B.select_builds(tmp, selected, "fixture-head", manifests)
+        self.assertEqual([call.args[0] for call in builds.call_args_list], ["core", "queries"])
+        self.assertFalse((target / "release").exists())
+        self.assertEqual(results.read_bytes(), original_results)
+        self.assertEqual(measured["ivm"], manifests["ivm"])
+        for lane, (directory, original_digest) in records.items():
+            self.assertEqual(B.sha(directory / "manifest.json"), original_digest)
+            self.assertEqual(B.sha(selected / f"{lane}-producer.json"), original_digest)
+            info = B.load(selected / f"{lane}-selection.json")
+            self.assertEqual(info["producer_manifest_sha256"], original_digest)
+            self.assertEqual(info["measured_manifest_sha256"], measured[lane])
+            self.assertEqual(info["built_on_measuring_vm"], lane != "ivm")
+            receipt = B.measure(lane, selected / lane, "fixture-head", measured[lane])
+            self.assertEqual(receipt["source"], source)
+            self.assertEqual(receipt["executable_sha256"], B.sha(selected / lane / "executable"))
+            self.assertEqual(receipt["manifest_sha256"], measured[lane])
+            self.assertFalse((target / "release/journal").exists())
+        self.assertEqual(results.read_bytes(), original_results * 2)
 
     def test_library_resolution_rejects_missing_and_records_each_loader_object(self):
         with tempfile.TemporaryDirectory() as tmp:
