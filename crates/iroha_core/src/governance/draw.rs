@@ -67,9 +67,14 @@ pub(crate) struct ParliamentDrawRoster {
     /// Deterministically ordered alternates.
     pub(crate) alternates: Vec<AccountId>,
 }
-fn scored_output(seed: &[u8; 64], input_domain: &[u8], account_id: &AccountId) -> [u8; 32] {
-    let input = sortition::build_input(input_domain, seed, account_id);
-    let digest = Blake2b512::digest(input);
+/// BLAKE2b state after the common domain and seed for one body's scores.
+fn score_prefix(domain: &[u8], seed: &[u8; 64]) -> Blake2b512 {
+    Blake2b512::new().chain_update(domain).chain_update(seed)
+}
+
+fn scored_output(prefix: &Blake2b512, account_id: &AccountId) -> [u8; 32] {
+    use iroha_data_model::Encode;
+    let digest = prefix.clone().chain_update(account_id.encode()).finalize();
     let mut output = [0u8; 32];
     output.copy_from_slice(&digest[..32]);
     output
@@ -134,30 +139,29 @@ pub(crate) fn derive_bounded_body_plan_v1(
         bodies,
         &rankings,
         pulse_height,
-        maximum_cap,
+        smallest_feasible_assignment_cap(sizing, candidates.len(), bodies)..=maximum_cap,
     )
 }
 
-/// Derive a body plan whose cross-body cap is at most `maximum_cap`, from an exact
+/// Derive a body plan within the supplied cross-body cap range, from an exact
 /// precommitted candidate snapshot ranked per body in `rankings`, with the seat counts of
 /// `sizing`.
 ///
 /// The cap is the smallest under which any allocation exists. At that cap the plan is the
 /// load-balanced selection of [`derive_attempt_body_plan_v1`] when it succeeds; otherwise
 /// every body's invitations are matched together by augmenting paths in rank order, and
-/// each body takes its best-ranked matched candidates as primaries. `None` when no cap up
-/// to `maximum_cap` admits an allocation.
+/// each body takes its best-ranked matched candidates as primaries. Returns `None`
+/// when no supplied cap admits an allocation.
 fn bounded_plan_from_rankings(
     sizing: &dyn ParliamentDrawSizingV1,
     candidates: &[&AccountId],
     bodies: &[ParliamentBody],
     rankings: &[Vec<usize>],
     pulse_height: u64,
-    maximum_cap: u32,
+    mut caps: std::ops::RangeInclusive<u32>,
 ) -> Option<ParliamentDrawPlan> {
     let candidate_count = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
-    let minimum_cap = smallest_feasible_assignment_cap(sizing, candidates.len(), bodies);
-    (minimum_cap..=maximum_cap).find_map(|assignment_cap| {
+    caps.find_map(|assignment_cap| {
         try_derive_body_plan_with_cap(
             sizing,
             candidates,
@@ -236,18 +240,15 @@ fn exact_body_plan_with_cap(
     let mut total_loads = vec![0usize; candidates.len()];
     let mut matching = vec![BTreeSet::<usize>::new(); bodies.len()];
     for (body_index, (_, demand)) in demands.iter().enumerate() {
-        while matching[body_index].len() < *demand {
-            if !augment_alternate_matching(
-                body_index,
-                rankings,
-                &unseated,
-                cap,
-                &mut total_loads,
-                &mut matching,
-            ) {
-                return None;
-            }
-        }
+        fill_body_invitations(
+            body_index,
+            *demand,
+            rankings,
+            &unseated,
+            cap,
+            &mut total_loads,
+            &mut matching,
+        )?;
     }
     let mut rosters = BTreeMap::new();
     for (body_index, body) in bodies.iter().copied().enumerate() {
@@ -479,21 +480,57 @@ fn derive_alternates_with_cap(
                 .len()
                 .saturating_sub(primary_indices[body_index].len()),
         );
-        while matching[body_index].len() < target {
-            if !augment_alternate_matching(
-                body_index,
-                rankings,
-                &primary_indices,
-                cap,
-                total_loads,
-                &mut matching,
-            ) {
-                return None;
-            }
-        }
+        fill_body_invitations(
+            body_index,
+            target,
+            rankings,
+            &primary_indices,
+            cap,
+            total_loads,
+            &mut matching,
+        )?;
     }
 
     Some(matching)
+}
+
+/// Fill the body's direct reservations in (current load, beacon rank) order, then
+/// search for alternating paths if the remaining invitations require reassignment.
+fn fill_body_invitations(
+    body: usize,
+    target: usize,
+    rankings: &[Vec<usize>],
+    primary: &[BTreeSet<usize>],
+    cap: usize,
+    loads: &mut [usize],
+    matching: &mut [BTreeSet<usize>],
+) -> Option<()> {
+    let reserved = &mut matching[body];
+    if reserved.len() >= target {
+        return Some(());
+    }
+    // Each direct winner becomes ineligible here. Every other candidate keeps
+    // their load and rank, so one scan per load selects the same successive winners.
+    // A candidate eligible for this body can hold at most one seat per other body.
+    for load in 0..cap.min(rankings.len()) {
+        for &candidate in &rankings[body] {
+            if loads[candidate] == load
+                && (load == 0 || !primary[body].contains(&candidate))
+                && reserved.insert(candidate)
+            {
+                loads[candidate] += 1;
+                if reserved.len() == target {
+                    return Some(());
+                }
+            }
+        }
+    }
+    while matching[body].len() < target {
+        if !augment_alternate_matching(body, rankings, primary, cap, loads, matching) {
+            return None;
+        }
+    }
+    Some(())
 }
 
 /// Previously selected bodies whose memberships count toward same-matter overlap.
@@ -587,12 +624,9 @@ fn ranked_body_candidates(
     // proposals of one epoch window, at the price of a proposal-multiplicity grinding
     // channel (submit many proposals, keep the favourable draw). Unchanged until decided.
     let seed = sortition::compute_seed(network_id, epoch, beacon, body_seed_domain(body));
+    let prefix = score_prefix(body_input_domain(body), &seed);
     let Ok(ranked) = ranked_indices(candidates, limit, |index| {
-        Ok::<_, std::convert::Infallible>(scored_output(
-            &seed,
-            body_input_domain(body),
-            candidates[index],
-        ))
+        Ok::<_, std::convert::Infallible>(scored_output(&prefix, candidates[index]))
     });
     ranked
 }
@@ -1005,17 +1039,20 @@ mod tests {
         assert!(loads.values().all(|load| *load <= 5));
         // The bounded plan takes the smallest cap with an allocation: four is too small for
         // fifteen invitations of three citizens.
+        let minimum = smallest_feasible_assignment_cap(&sizes, accounts.len(), &bodies);
         assert_eq!(
-            bounded_plan_from_rankings(&sizes, &accounts, &bodies, &rankings, 7, 4),
+            bounded_plan_from_rankings(&sizes, &accounts, &bodies, &rankings, 7, minimum..=4),
             None
         );
-        let bounded = bounded_plan_from_rankings(&sizes, &accounts, &bodies, &rankings, 7, 5)
-            .expect("bounded plan");
+        let bounded =
+            bounded_plan_from_rankings(&sizes, &accounts, &bodies, &rankings, 7, minimum..=5)
+                .expect("bounded plan");
         assert_eq!(bounded.assignment_cap, 5);
         assert_eq!(bounded, plan);
         // Where the load-balanced selection succeeds, the bounded plan is exactly it.
-        let generous = bounded_plan_from_rankings(&sizes, &accounts, &bodies, &rankings, 7, 6)
-            .expect("bounded plan");
+        let generous =
+            bounded_plan_from_rankings(&sizes, &accounts, &bodies, &rankings, 7, minimum..=6)
+                .expect("bounded plan");
         assert_eq!(generous, plan, "cap five already admits an allocation");
     }
 
@@ -1185,6 +1222,49 @@ mod tests {
             .collect();
         let unique: BTreeSet<_> = members.iter().copied().collect();
         assert_eq!(members.len(), unique.len());
+    }
+
+    #[test]
+    fn batched_invitations_match_single_steps_across_loads_and_reroutes() {
+        let ranked = vec![vec![0, 1, 2, 3]; 3];
+        let primary = [BTreeSet::new(), BTreeSet::from([1]), BTreeSet::from([0])];
+        let initial = [BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new()];
+        for cap in [2, 3, usize::MAX] {
+            for target in 0..=4 {
+                let mut expected = initial.clone();
+                let mut expected_loads = [2, 1, 0, 0];
+                let filled = (0..target).all(|_| {
+                    augment_alternate_matching(
+                        1,
+                        &ranked,
+                        &primary,
+                        cap,
+                        &mut expected_loads,
+                        &mut expected,
+                    )
+                });
+
+                let mut actual = initial.clone();
+                let mut actual_loads = [2, 1, 0, 0];
+                let result = fill_body_invitations(
+                    1,
+                    target,
+                    &ranked,
+                    &primary,
+                    cap,
+                    &mut actual_loads,
+                    &mut actual,
+                );
+                assert_eq!(result.is_some(), filled);
+                assert_eq!(actual, expected);
+                assert_eq!(actual_loads, expected_loads);
+                if (cap, target) == (2, 3) {
+                    // Two free candidates come first, then body zero must switch to 1.
+                    assert_eq!(actual[0], BTreeSet::from([1]));
+                    assert_eq!(actual[1], BTreeSet::from([0, 2, 3]));
+                }
+            }
+        }
     }
 
     #[test]
