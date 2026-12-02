@@ -42,13 +42,8 @@ pub(crate) fn derive_bounded_body_plan_checked_v1(
     bodies: &[ParliamentBody],
     maximum_cap: u32,
 ) -> Result<Option<ParliamentDrawPlan>, DecodeAttemptError> {
-    let candidates: Vec<_> = candidates
-        .iter()
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let mut rankings = BTreeMap::new();
+    let candidates = candidate_snapshot(candidates);
+    let mut rankings = Vec::with_capacity(bodies.len());
     for body in bodies {
         let seed = sortition::compute_seed(
             network_id,
@@ -57,18 +52,10 @@ pub(crate) fn derive_bounded_body_plan_checked_v1(
             body_seed_domain(*body),
         );
         let mut scored = Vec::with_capacity(candidates.len());
-        for account in &candidates {
-            scored.push((
-                score(&seed, body_input_domain(*body), account)?,
-                account.clone(),
-            ));
+        for (index, &account) in candidates.iter().enumerate() {
+            scored.push((score(&seed, body_input_domain(*body), account)?, index));
         }
-        scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-        scored.dedup_by(|left, right| left.1 == right.1);
-        rankings.insert(
-            *body,
-            scored.into_iter().map(|(_, account)| account).collect(),
-        );
+        rankings.push(ranked_indices(&candidates, scored));
     }
     Ok(bounded_plan_from_rankings(
         sizing,
