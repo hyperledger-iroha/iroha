@@ -1,0 +1,159 @@
+name: Verify governed ML-DSA-87 enrollment on four validators
+on:
+  push:
+    branches: [codex/ci-5688-enrollment-reasons]
+    paths: [.github/workflows/child_and_status_diagnostic.yml]
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  IROHA_CLI_DIR: "/__w/${{ github.event.repository.name }}/${{ github.event.repository.name }}/test"
+  TEST_NETWORK_TMP_DIR: /tmp
+  NEXTEST_PROFILE: ci
+
+jobs:
+  ci_image:
+    uses: hyperledger-iroha/iroha/.github/workflows/ci_image_preflight.yml@4b833b2c7ddc1e7eacddc42e22347e994bafe900
+    permissions:
+      contents: read
+
+  rust_network:
+    name: Four-validator enrollment, signed transaction, and revocation
+    needs: ci_image
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: integration
+            packages: integration_tests
+            package_count: 1
+    env:
+      IROHA_TEST_REQUIRE_NETWORK: "1"
+      # These packages own real networks; parallel harness tests exhaust the
+      # bounded network-permit queue before queued scenarios can start.
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4b833b2c7ddc1e7eacddc42e22347e994bafe900
+          persist-credentials: false
+      - name: Verify the candidate commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "4b833b2c7ddc1e7eacddc42e22347e994bafe900"
+          git diff --quiet HEAD
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: rust-network-1.99.1-${{ matrix.lane }}
+      - name: Check and unpack the original PR binary artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/network-bins.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --url https://api.github.com/repos/hyperledger-iroha/iroha/actions/artifacts/15574026080/zip \
+            --output "$archive"
+          echo "33db30281b834395274af20288dd2cbfec6951b4c3b69c00ea145fa4aac115b2  $archive" | sha256sum --check
+          python3 -I -S -m zipfile -e "$archive" bins
+          rm "$archive"
+          echo 'Using original run 46781476368 binary artifact 15574026080 (PR head 4b833b2c7ddc1e7eacddc42e22347e994bafe900).'
+      - name: Prepare the network binaries and private test directories
+        id: programs
+        shell: bash
+        run: |
+          set -euo pipefail
+          binaries="$GITHUB_WORKSPACE/bins"
+          chmod +x "$binaries"/*
+          revision=$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+          test "$revision" = "4b833b2c7ddc1e7eacddc42e22347e994bafe900"
+          service_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+          test -n "$service_home"
+          network_root=$(mktemp -d "$service_home/iroha-net.XXXXXXXX")
+          mkdir -m 700 "$network_root/beacon"
+          {
+            printf 'VERGEN_GIT_SHA=%s\n' "$revision"
+            printf 'TEST_NETWORK_TMP_DIR=%s\n' "$network_root"
+            printf 'TAIRA_TESTNET_BEACON_FIXTURE_DIR=%s/beacon\n' "$network_root"
+            printf 'TMPDIR=%s\n' "$network_root"
+            printf 'TEST_NETWORK_BIN_IROHAD=%s/iroha3d\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_TAIRA=%s/iroha3d_taira\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER=%s/iroha_test_runtime_provider_broker\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHA=%s/iroha\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES=%s/iroha3d_private_settlement_routes\n' "$binaries"
+            printf 'KAGAMI_BIN=%s/kagami\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_SORAFS_CLI=%s/sorafs_cli\n' "$binaries"
+          } >> "$GITHUB_ENV"
+      - name: Exercise the enrolled authorization and final revocation refusal
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 160
+        env:
+          CASE: child_runtime_admin::mldsa87::four_validators_apply_enrolled_signature_and_refuse_it_after_revocation
+        run: |
+          set -euo pipefail
+          umask 077
+          log="$RUNNER_TEMP/${CASE##*::}.log"
+          rc=0
+          python3 - <<'PATCH'
+          from pathlib import Path
+          import hashlib
+          markers=[('startup', '    runtime.block_on(network.ensure_blocks(1))?;'), ('draft', '    let complete = draft_addition('), ('publication', '    let nonce = publish_descriptors('), ('redraft', '    let change = draft_addition('), ('selection', '    let scheduled = submit('), ('support', '    support(network, client, id, change.predecessor, validators)?;'), ('carry', '    carry(network, client, change.effective_height)?;'), ('enroll', '    let enrolled = submit('), ('prepare', '    let authorized = signed_log('), ('external', '    let accepted = client.submit_transaction('), ('local_receipt', '    let mut applied = None;'), ('revoke', '    let revoked = submit('), ('refuse_stale', '    let refusal = client'), ('history', '    verify_history(&network, revoked)?;')]
+          for n,original,effective in [('integration_tests/tests/child_runtime_admin.rs', '723e0e9f0d5a6de942788df0020c6f7fc85948ada32eeaedcc88a5e1d0bd0767', 'ef99b468e735e731fa6476c58b9e616f9431e03f20c25266976c0eaa11b845fe'), ('integration_tests/tests/child_runtime_admin/mldsa87.rs', '6056939036d7c21cd93d9b16a1be36ec6f485d89ac596f483d42beb88ce763e3', '66aa6fdd2b6b98db0d78c7cd3a1723aea5eca10b76a2b01ae502d523e1b65d97')]:
+           p=Path(n);s=p.read_text()
+           assert hashlib.sha256(s.encode()).hexdigest()==original
+           if n=='integration_tests/tests/child_runtime_admin.rs':
+            s=s.replace('fn submit(client: &Client, instruction: impl Into<InstructionBox>) -> Result<u64> {','#[track_caller]\nfn submit(client: &Client, instruction: impl Into<InstructionBox>) -> Result<u64> {\n    eprintln!("CI_DIAG_SUBMIT {}", std::panic::Location::caller());')
+           else:
+            for label,needle in markers:s=s.replace(needle,'    eprintln!("CI_DIAG_STAGE '+label+'");\n'+needle)
+           assert hashlib.sha256(s.encode()).hexdigest()==effective
+           p.write_text(s)
+          PATCH
+          cargo test --locked -p integration_tests --test core_api "$CASE" -- --exact --nocapture --test-threads=1 > "$log" 2>&1 || rc=$?
+          python3 - "$log" "$rc" "$CASE" <<'PYTHON'
+          import pathlib,re,sys
+          rc=int(sys.argv[2])
+          case=sys.argv[3]
+          text=re.sub(r"\x1b\[[0-9;]*[A-Za-z]","",pathlib.Path(sys.argv[1]).read_text(errors="replace"))
+          seen=bool(re.search(r"^test "+re.escape(case)+r" \.\.\.",text,re.M))
+          passed=bool(re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;",text,re.M))
+          print("Exact test",case,"observed",seen,"passed",passed)
+          # Limit network diagnostics to existing repository Rust source locations.
+          locs=set(re.findall(r'((?:crates|integration_tests)/[a-zA-Z0-9_./-]+\.rs:\d+(?::\d+)?)',text))
+          for loc in sorted(locs):
+              path=pathlib.Path(loc.split(':')[0])
+              if '..' not in path.parts and path.is_file(): print("Source location",loc)
+          for label in re.findall(r'CI_DIAG_STAGE ([a-z_]+)',text):
+           if label in ('startup','draft','publication','redraft','selection','support','carry','enroll','prepare','external','local_receipt','revoke','refuse_stale','history'):print('Stage',label)
+          for loc in re.findall(r'CI_DIAG_SUBMIT (integration_tests/tests/child_runtime_admin(?:/mldsa87)?\.rs:\d+:\d+)',text):print('Submit call site',loc)
+          # Return matched signed source locations, never runtime text or field values.
+          case_output=text.split('Error:',1)[-1] if 'Error:' in text else text[-8000:]
+          case_output=case_output.split('failures:',1)[0].lower()
+          hits=[]
+          for base in ('crates/iroha_core/src','crates/iroha_data_model/src','crates/iroha_torii/src','crates/iroha_executor/src'):
+           for path in pathlib.Path(base).rglob('*.rs'):
+            for line_number,line in enumerate(path.read_text(errors='replace').splitlines(),1):
+             for literal in re.findall(r'"([^"\\]{14,})"',line):
+              for part in re.split(r'\{[^}]*\}',literal):
+               part=part.strip().lower()
+               if len(part)>=14 and ' ' in part and part in case_output:hits.append((len(part),str(path),line_number))
+          for _,p,n in sorted(set(hits),reverse=True)[:25]:print('Matched signed failure source',p,n)
+          for name in ('NotPermitted','InstructionFailed','ContractRejected','LimitCheck','TooComplex','AccountDoesNotExist','InstructionExecution','Validation','Incompatible','NotFound','InvariantViolation','InvalidParameter','TransactionRejectionReason','Unauthorized','ExecutionFailure'):
+           if re.search(r'\b'+name+r'\b',case_output,re.I):print('Reported error kind',name)
+          if rc or not seen or not passed: raise SystemExit(rc or 1)
+          PYTHON
