@@ -1,0 +1,47 @@
+{
+  "stock": "a22be24123fc7758292c5a66dbb9195d0176b936",
+  "reserve": "5755b3b779db6bf3cc1c8ea2dc2e2a9cf579a438",
+  "trial": "6853a8c2e0bfb2c4ba21a56c5fa3146d61e30894",
+  "trees": {
+    "a22be24123fc7758292c5a66dbb9195d0176b936": "050190b7a467a58b09d6c1c867c7b836560b5a03",
+    "5755b3b779db6bf3cc1c8ea2dc2e2a9cf579a438": "8de9e7f8770a3f933bd4999c6ea894eeab1320a0",
+    "6853a8c2e0bfb2c4ba21a56c5fa3146d61e30894": "037b3cf7e405b05bec98139e7a3deba6f1cdeeca"
+  },
+  "sources": {
+    "a22be24123fc7758292c5a66dbb9195d0176b936": {
+      "crates/kotodama_lang/src/compiler.rs": "c0f40e7076b754ba498c1720f73e77a3bbb6fd7a2a55b6f30943b80908e98d9d",
+      "crates/kotodama_lang/src/compiler/tests.rs": "ea549cbe78ea2e7354893336ce601b33700dbfc4062d9c1e2d206f7981e9ebc2",
+      "crates/kotodama_lang/src/ir.rs": "e514e5e795bf8443df4eef86cc79657ef8a94260dd707f966c8fd7c44ec7c80d",
+      "crates/kotodama_lang/src/semantic.rs": "5be1201fad5b303ed87db5728abf0408cd8df1d8a9dd1db6fe457afa9588001e",
+      "crates/kotodama_lang/src/semantic/multifile_tests.rs": "3e36ffc8c41e3fe7ca5a18d50d67d2d74c2c6b2f2b9116413907d1c2cea3e401",
+      "Cargo.lock": "ab7e314cc0c9543e0805d319ae090641e7da8cb5fdd586bbcd0a929c3a75fd31",
+      "crates/ivm/benches/bench_kotodama.rs": "bf62f4e63a766d61b74f649bb5cd9d4c75c19f137927610f51a68ef3fb6fd1ef",
+      "crates/kotodama_lang/src/session.rs": "b57a056d78dd762746e2ffc493e0a7b57cff4f76f7757a142feb160ffd77701c"
+    },
+    "5755b3b779db6bf3cc1c8ea2dc2e2a9cf579a438": {
+      "crates/kotodama_lang/src/compiler.rs": "c0f40e7076b754ba498c1720f73e77a3bbb6fd7a2a55b6f30943b80908e98d9d",
+      "crates/kotodama_lang/src/compiler/tests.rs": "ea549cbe78ea2e7354893336ce601b33700dbfc4062d9c1e2d206f7981e9ebc2",
+      "crates/kotodama_lang/src/ir.rs": "4283d1bb5ad825388e7fafe1225ecebb82aa67b1e39146f453cfdf3c3894770a",
+      "crates/kotodama_lang/src/semantic.rs": "5be1201fad5b303ed87db5728abf0408cd8df1d8a9dd1db6fe457afa9588001e",
+      "crates/kotodama_lang/src/semantic/multifile_tests.rs": "3e36ffc8c41e3fe7ca5a18d50d67d2d74c2c6b2f2b9116413907d1c2cea3e401",
+      "Cargo.lock": "ab7e314cc0c9543e0805d319ae090641e7da8cb5fdd586bbcd0a929c3a75fd31",
+      "crates/ivm/benches/bench_kotodama.rs": "bf62f4e63a766d61b74f649bb5cd9d4c75c19f137927610f51a68ef3fb6fd1ef",
+      "crates/kotodama_lang/src/session.rs": "b57a056d78dd762746e2ffc493e0a7b57cff4f76f7757a142feb160ffd77701c"
+    },
+    "6853a8c2e0bfb2c4ba21a56c5fa3146d61e30894": {
+      "crates/kotodama_lang/src/compiler.rs": "d4ed706bd74e26df78b71690d7d60570952dbc0dd6b24f7383318224cab051cf",
+      "crates/kotodama_lang/src/compiler/tests.rs": "a38ca43603fad9c3f186c553912f7cfd1a5b42127d9e3c73e1f8d81514e542fd",
+      "crates/kotodama_lang/src/ir.rs": "ffb350b2286aa6a528fb57674d1e3cd72253f6b3653a954eb7e2d4281a28ef2b",
+      "crates/kotodama_lang/src/semantic.rs": "5be1201fad5b303ed87db5728abf0408cd8df1d8a9dd1db6fe457afa9588001e",
+      "crates/kotodama_lang/src/semantic/multifile_tests.rs": "3e36ffc8c41e3fe7ca5a18d50d67d2d74c2c6b2f2b9116413907d1c2cea3e401",
+      "Cargo.lock": "ab7e314cc0c9543e0805d319ae090641e7da8cb5fdd586bbcd0a929c3a75fd31",
+      "crates/ivm/benches/bench_kotodama.rs": "bf62f4e63a766d61b74f649bb5cd9d4c75c19f137927610f51a68ef3fb6fd1ef",
+      "crates/kotodama_lang/src/session.rs": "b57a056d78dd762746e2ffc493e0a7b57cff4f76f7757a142feb160ffd77701c"
+    }
+  },
+  "changed": [
+    "crates/kotodama_lang/src/compiler.rs",
+    "crates/kotodama_lang/src/compiler/tests.rs",
+    "crates/kotodama_lang/src/ir.rs"
+  ]
+}
