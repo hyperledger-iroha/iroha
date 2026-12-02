@@ -4258,7 +4258,7 @@ impl<F: Scalar> UniformCircuit<F> {
     /// The flat plan of placed block `(a2, k2)` of `M(r_x, .)`: per target
     /// r', the present constraint rows that read it, a reader's rows
     /// together, with their coefficients (public structure).
-    fn m_plan(&self, rd: &Readers, a2: usize, k2: usize) -> MPlan<F> {
+    fn m_plan(&self, rd: &Readers, a2: usize, k2: usize) -> MPlan<'_, F> {
         let arr2 = &self.arrays[a2];
         let list = &rd.readers[a2][k2];
         assert!(
@@ -4302,14 +4302,12 @@ impl<F: Scalar> UniformCircuit<F> {
         // Count the entries per target, then place them: readers in order,
         // each reader's rows in ascending order within a target.
         let mut offsets = vec![0u32; n2 + 1];
-        let mut general = 0usize;
         for ri in 0..list.len() {
             reads(ri, &mut |rr, r| {
-                if let Some(coef) = entry(ri, r) {
+                if entry(ri, r).is_some() {
                     offsets[rr + 1] = offsets[rr + 1]
                         .checked_add(1)
                         .expect("reads per target block");
-                    general += usize::from(coef != F::ONE && coef != -F::ONE);
                 }
             });
         }
@@ -4318,39 +4316,40 @@ impl<F: Scalar> UniformCircuit<F> {
                 .checked_add(offsets[r2])
                 .expect("total reads per target block");
         }
-        let mut next = offsets[..n2].to_vec();
-        let mut entries = vec![(0u32, 0u8, 0u32, 0u32); offsets[n2] as usize];
-        let mut coefs = Vec::with_capacity(general);
-        for (ri, reader) in list.iter().enumerate() {
-            let (a, j, _, _) = reader.at();
-            let base = self.row_base[a][j];
+        let mut entries = vec![MEntry::default(); offsets[n2] as usize];
+        for ri in 0..list.len() {
             reads(ri, &mut |rr, r| {
                 let Some(coef) = entry(ri, r) else {
                     return;
                 };
-                let row = u32::try_from(base + r).expect("a constraint row");
-                let (kind, index) = if coef == F::ONE {
-                    (1u8, 0u32)
+                let kind = if coef == F::ONE {
+                    MCoef::Add
                 } else if coef == -F::ONE {
-                    (2, 0)
+                    MCoef::Subtract
                 } else {
-                    coefs.push(coef);
-                    (0, (coefs.len() - 1) as u32)
+                    MCoef::Multiply
                 };
-                entries[next[rr] as usize] = (ri as u32, kind, row, index);
-                next[rr] += 1;
+                entries[offsets[rr] as usize] = MEntry {
+                    reader: ri as u32,
+                    r: u32::try_from(r).expect("a constraint row"),
+                    kind,
+                };
+                offsets[rr] += 1;
             });
         }
+        // Each cursor now names the end of its target's entries.
+        offsets.copy_within(..n2, 1);
+        offsets[0] = 0;
         let readers = list
             .iter()
-            .map(|r| {
-                let (a, j, mat, t) = r.at();
+            .zip(terms)
+            .map(|(&r, term)| {
+                let (a, j, _, _) = r.at();
                 let family = self.arrays[a].family;
                 MReader {
-                    a,
-                    j,
-                    mat,
-                    t,
+                    term: r,
+                    base: self.row_base[a][j],
+                    coef: term.coef,
                     rho: self.arrays[a].rho,
                     all_p: (family != arr2.family).then(|| self.counts[family]),
                 }
@@ -4361,7 +4360,6 @@ impl<F: Scalar> UniformCircuit<F> {
             k2,
             offsets,
             entries,
-            coefs,
             readers,
         }
     }
@@ -5424,8 +5422,8 @@ impl<F: Scalar> UniformCircuit<F> {
                 "matrix compile tables {}: ops {} shared {} (cap {}) pool {}; memo x {:?} y {:?} ty {:?}; ty {} psums {} sides {} fixed_y {}; largest array tables {} B (array {})",
                 self.label,
                 b.ops.len(),
-                b.shared.iter().map(|m| m.len()).sum::<usize>(),
-                b.shared.iter().map(|m| m.capacity()).sum::<usize>(),
+                b.shared.len(),
+                b.shared.capacity(),
                 b.pool.len(),
                 keyed(&memo_x),
                 keyed(&memo_y),
@@ -6109,38 +6107,52 @@ fn split_term<F: Field>(
 /// One reader of a cell block in the `M(r_x, .)` plan: its template term
 /// (array, row, matrix, term), its array's rho, and its family's instance
 /// count when it reads the block from another family (every p reads it).
-struct MReader {
-    a: usize,
-    j: usize,
-    mat: usize,
-    t: usize,
+struct MReader<'a, F> {
+    term: Reader,
+    base: usize,
+    /// The circuit already owns the coefficients at each source row.
+    coef: CoefView<'a, F>,
     rho: usize,
     all_p: Option<usize>,
 }
 
+/// A read at source slot `r` of a template term. The same slot locates both
+/// the coefficient in the template and the constraint row in the equality table.
+#[derive(Clone, Copy, Default)]
+struct MEntry {
+    reader: u32,
+    r: u32,
+    kind: MCoef,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum MCoef {
+    #[default]
+    Add,
+    Subtract,
+    Multiply,
+}
+
 /// One placed cell block's part of the `M(r_x, .)` plan.
-impl<F> MPlan<F> {
+impl<F> MPlan<'_, F> {
     /// A bound on a plan's bytes: the plan, `n2 + 1` offsets, at most one
-    /// entry and one coefficient per read, the readers.
+    /// entry per read, and the readers with their borrowed coefficients.
     fn bound(n2: usize, reads: usize, readers: usize) -> usize {
         size_of::<Self>()
             + (n2 + 1) * size_of::<u32>()
-            + reads * (size_of::<(u32, u8, u32, u32)>() + size_of::<F>())
-            + readers * size_of::<MReader>()
+            + reads * size_of::<MEntry>()
+            + readers * size_of::<MReader<F>>()
     }
 }
 
-struct MPlan<F> {
+struct MPlan<'a, F> {
     a2: usize,
     k2: usize,
     /// Entry range of each target r' (`2^rho + 1` offsets).
     offsets: Vec<u32>,
-    /// The present rows reading each r', a reader's rows together: (reader,
-    /// coefficient kind: 1 for +1, 2 for -1, 0 for `coefs[index]`, the
-    /// constraint row of `(p = 0, r)`, index).
-    entries: Vec<(u32, u8, u32, u32)>,
-    coefs: Vec<F>,
-    readers: Vec<MReader>,
+    /// The present rows reading each r', with each reader's rows together.
+    entries: Vec<MEntry>,
+    readers: Vec<MReader<'a, F>>,
 }
 
 /// Readers of the cell blocks: template terms, constant terms, sum terms.
@@ -6161,7 +6173,7 @@ struct MBlock {
 /// blocks at a time, of about this many bytes (a larger block alone). The
 /// groups are live while the M table is written, at a wallet primary's
 /// proving peak; the table is the same whatever their size.
-const M_PLAN_GROUP: usize = 8 << 20;
+const M_PLAN_GROUP: usize = 2 << 20;
 
 /// The plan group size in force: [`M_PLAN_GROUP`], or the size a test set
 /// ([`test_build::set_m_plan_group`]) to prove under the earlier one.
@@ -6493,6 +6505,17 @@ enum Op {
 }
 
 impl Op {
+    /// Hash for sharing one exact compiler instruction. Its operands live in
+    /// the instruction arena for the entire lifetime of the lookup table.
+    fn compiler_hash(self) -> u64 {
+        use std::hash::Hasher as _;
+        let [tag, a, b] = program_artifact::op_words(self);
+        let mut h = CompileHasher::default();
+        h.write_u64((u64::from(a) << 32) | u64::from(b));
+        h.write_u32(tag);
+        h.finish()
+    }
+
     /// Rename operand slots, preserving constant-pool indices.
     fn map_slots(self, slot: impl Fn(Slot) -> Slot) -> Self {
         match self {
@@ -7028,8 +7051,9 @@ struct Builder<F> {
     pool: Vec<F>,
     pool_index: CompileMap<[u8; 32], u32>,
     const_slot: CompileMap<u32, Slot>,
-    // One map per opcode keeps the opcode out of every operand-pair key.
-    shared: [CompileMap<(Slot, u32), Slot>; 4],
+    // The arena owns each full instruction. Its index is the only payload
+    // needed after Swiss-table fingerprints find a candidate.
+    shared: hashbrown::HashTable<u32>,
     /// Products of two slots emitted so far (before dead-code removal).
     muls: usize,
 }
@@ -7083,17 +7107,22 @@ impl<F: Scalar> Builder<F> {
         s
     }
 
-    fn shared(&mut self, key: (u8, Slot, u32), op: Op) -> Slot {
-        *self.shared[usize::from(key.0)]
-            .entry((key.1, key.2))
-            .or_insert_with(|| {
-                let s = (self.inputs + self.ops.len()) as Slot;
-                self.ops.push(op);
-                if matches!(op, Op::Mul(..)) {
-                    self.muls += 1;
-                }
-                s
-            })
+    fn shared(&mut self, op: Op) -> Slot {
+        let ops = &mut self.ops;
+        let entry = self.shared.entry(
+            op.compiler_hash(),
+            |&i| ops[i as usize] == op,
+            |&i| ops[i as usize].compiler_hash(),
+        );
+        let index = entry.or_insert_with(|| {
+            let i = ops.len() as u32;
+            ops.push(op);
+            if matches!(op, Op::Mul(..)) {
+                self.muls += 1;
+            }
+            i
+        });
+        self.inputs as Slot + *index.get()
     }
 
     fn add(&mut self, a: Slot, b: Slot) -> Slot {
@@ -7115,7 +7144,7 @@ impl<F: Scalar> Builder<F> {
             return p;
         }
         let (a, b) = (a.min(b), a.max(b));
-        self.shared((0, a, b), Op::Add(a, b))
+        self.shared(Op::Add(a, b))
     }
 
     fn sub(&mut self, a: Slot, b: Slot) -> Slot {
@@ -7127,7 +7156,7 @@ impl<F: Scalar> Builder<F> {
             (_, Some(y)) if y.is_zero_vartime() => return a,
             _ => {}
         }
-        self.shared((1, a, b), Op::Sub(a, b))
+        self.shared(Op::Sub(a, b))
     }
 
     fn mul(&mut self, a: Slot, b: Slot) -> Slot {
@@ -7138,7 +7167,7 @@ impl<F: Scalar> Builder<F> {
             _ => {}
         }
         let (a, b) = (a.min(b), a.max(b));
-        self.shared((2, a, b), Op::Mul(a, b))
+        self.shared(Op::Mul(a, b))
     }
 
     fn scale(&mut self, a: Slot, c: F) -> Slot {
@@ -7160,7 +7189,7 @@ impl<F: Scalar> Builder<F> {
             return self.sub(z, a);
         }
         let k = self.pool(c);
-        self.shared((3, a, k), Op::Scale(a, k))
+        self.shared(Op::Scale(a, k))
     }
 
     /// The slots `out` reads (directly or not), renumbered in order with
@@ -7769,9 +7798,27 @@ impl<F: Scalar> UniformRel<'_, F> {
         if first < blocks.len() {
             groups.push(first..blocks.len());
         }
+        // The folded pass keeps the lowest corner from the projection and
+        // never asks for public IO. Skip constructing plans for whole blocks
+        // outside its sweeps. Block.offset is a sum of independent bit
+        // contributions, so 0 and all-ones bound its image even if the
+        // placement is not monotone.
+        let dense_range = (0..sink.sweeps())
+            .map(|s| sink.sweep(s))
+            .filter(|r| !r.is_empty())
+            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end));
         for group in groups {
-            let plans: Vec<MPlan<F>> = blocks[group]
+            let plans: Vec<MPlan<'_, F>> = blocks[group]
                 .par_iter()
+                .filter(|b| {
+                    if c.is_io(b.a2) {
+                        return with_tail;
+                    }
+                    let block = &c.blocks[b.a2][b.k2];
+                    dense_range.as_ref().is_some_and(|range| {
+                        block.base < range.end && block.index((1 << c.m(b.a2)) - 1) >= range.start
+                    })
+                })
                 .map(|b| c.m_plan(rd, b.a2, b.k2))
                 .collect();
             // Each reader's matrix challenge times its factor's value, and
@@ -7783,7 +7830,10 @@ impl<F: Scalar> UniformRel<'_, F> {
                 .map(|plan| {
                     plan.readers
                         .iter()
-                        .map(|r| weight(r.a, r.j, r.mat, r.t) * ex.block(c.row_base[r.a][r.j]))
+                        .map(|r| {
+                            let (a, j, mat, t) = r.term.at();
+                            weight(a, j, mat, t) * ex.block(r.base)
+                        })
                         .collect()
                 })
                 .collect();
@@ -7837,21 +7887,22 @@ impl<F: Scalar> UniformRel<'_, F> {
                     while at < entries.len() {
                         // One reader's rows: their sum, then one product
                         // by the reader's weight.
-                        let ri = entries[at].0;
+                        let ri = entries[at].reader;
                         let reader = &plan.readers[ri as usize];
                         let mut sum = F::ZERO;
-                        while at < entries.len() && entries[at].0 == ri {
-                            let (_, kind, row, index) = entries[at];
+                        while at < entries.len() && entries[at].reader == ri {
+                            let MEntry { kind, r, .. } = entries[at];
+                            let row = reader.base + r as usize;
                             let e = match reader.all_p {
-                                None => ex.in_block(row as usize + (p << reader.rho)),
+                                None => ex.in_block(row + (p << reader.rho)),
                                 Some(count) => (0..count)
-                                    .map(|pp| ex.in_block(row as usize + (pp << reader.rho)))
+                                    .map(|pp| ex.in_block(row + (pp << reader.rho)))
                                     .sum(),
                             };
                             match kind {
-                                1 => sum += e,
-                                2 => sum -= e,
-                                _ => sum += plan.coefs[index as usize] * e,
+                                MCoef::Add => sum += e,
+                                MCoef::Subtract => sum -= e,
+                                MCoef::Multiply => sum += reader.coef.at(r as usize) * e,
                             }
                             at += 1;
                         }
@@ -8758,12 +8809,14 @@ pub(crate) mod tests {
         for i in 0..128 {
             let repeated = (i * 127) % n;
             readers.rows.push([
-                link(
-                    0,
-                    0,
-                    vec![Some(repeated), Some(repeated), None, Some(n - 1)],
-                    Fv::from((i + 1) as u64),
-                ),
+                vec![Term {
+                    src: Src::Link {
+                        array: 0,
+                        cell: 0,
+                        map: vec![Some(repeated), Some(repeated), None, Some(n - 1)],
+                    },
+                    coef: vec![Fv::from((i + 1) as u64), -Fv::ONE, Fv::ZERO, Fv::from(7)].into(),
+                }],
                 own(0, 4),
                 constant(vec![Fv::from(9); 4]),
             ]);
@@ -8822,7 +8875,14 @@ pub(crate) mod tests {
                     let actual: Vec<(u32, u32)> = plan.entries
                         [plan.offsets[r] as usize..plan.offsets[r + 1] as usize]
                         .iter()
-                        .map(|e| (e.0, e.2))
+                        .map(|e| {
+                            let reader = &plan.readers[e.reader as usize];
+                            let slot = e.r as usize;
+                            let coef = reader.coef.at(slot);
+                            assert_eq!(e.kind == MCoef::Add, coef == Fv::ONE);
+                            assert_eq!(e.kind == MCoef::Subtract, coef == -Fv::ONE);
+                            (e.reader, u32::try_from(reader.base + slot).unwrap())
+                        })
                         .collect();
                     assert_eq!(
                         actual.as_slice(),
@@ -10687,6 +10747,37 @@ pub(crate) mod tests {
                 || held.saturating_sub(after) > 40 << 20,
             "{held} B resident before the release, {after} B after"
         );
+    }
+
+    #[test]
+    fn shared_instructions_keep_distinct_operands_and_opcodes_across_growth() {
+        let mut builder = Builder::<Fv>::new(0x1800_0002);
+        // The two public instructions collide even in the full 64-bit hash.
+        // Their operands are valid input slots and must keep separate indices.
+        let (a, b) = (Op::Add(1, 3), Op::Sub(0x1800_0001, 3));
+        assert_eq!(a.compiler_hash(), b.compiler_hash());
+        let mut expected = vec![(a, builder.shared(a)), (b, builder.shared(b))];
+        assert_ne!(expected[0].1, expected[1].1);
+        // A constant occupies an arena slot without entering this table.
+        builder.konst(Fv::ZERO);
+        for i in 1..1025 {
+            for op in [
+                Op::Add(i, i + 1),
+                Op::Sub(i, i + 1),
+                Op::Sub(i + 1, i),
+                Op::Mul(i, i + 1),
+                Op::Scale(i, i + 1),
+            ] {
+                let next = (builder.inputs + builder.ops.len()) as Slot;
+                assert_eq!(builder.shared(op), next);
+                expected.push((op, next));
+            }
+        }
+        for (op, slot) in expected.into_iter().rev() {
+            assert_eq!(builder.shared(op), slot);
+        }
+        assert_eq!(builder.muls, 1024);
+        assert_eq!(builder.shared.len(), 5 * 1024 + 2);
     }
 
     /// A program not compiled yet is digested from its builder without

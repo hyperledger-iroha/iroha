@@ -652,7 +652,23 @@ fn signed_receive_verified_folds_match_stock_on_both_curves() {
     eprintln!(
         "opus-review signed Receive GeneratorFolds: stock wall {s1_wall:.3} {s2_wall:.3} s cpu {s1_cpu:.3} {s2_cpu:.3} s; verified wall {v1_wall:.3} {v2_wall:.3} s cpu {v1_cpu:.3} {v2_cpu:.3} s"
     );
-    let single = VerifiedFoldSources::single(&parameters, head, &pairs[..1]).unwrap();
+    assert!(VerifiedFoldSources::single(&Arc::new(()), &parameters, head, &pairs[..1]).is_err());
+    let single =
+        VerifiedFoldSources::single(&engine.selection_owner, &parameters, head, &pairs[..1])
+            .unwrap();
+    assert!(
+        full::GeneratorFolds::prepare_with_verified_head(&single, &pairs[..1], &entropy).is_err()
+    );
+    let other = [full::trace_uniform(incoming.pair.clone(), &p.generators)];
+    let crossed =
+        VerifiedFoldSources::single(&engine.selection_owner, &parameters, head, &other).unwrap();
+    assert!(full::GeneratorFolds::prepare_with_verified_head(&crossed, &pairs, &entropy).is_err());
+    let head_only =
+        full::GeneratorFolds::prepare_with_verified_head(&single, &pairs, &entropy).unwrap();
+    same_fold(&s1.p, &head_only.p, "payer-only primary fold");
+    same_fold(&s1.s, &head_only.s, "payer-only secondary fold");
+    same_fold_trace(&s1.tp, &head_only.tp, "payer-only primary trace");
+    same_fold_trace(&s1.ts, &head_only.ts, "payer-only secondary trace");
     let single = full::GeneratorFolds::prepare_verified(&single, &entropy).unwrap();
     let repeated = full::GeneratorFolds::prepare(&p.generators, &pairs[..1], &entropy).unwrap();
     same_fold(&repeated.p, &single.p, "single-parent primary");
@@ -663,6 +679,10 @@ fn signed_receive_verified_folds_match_stock_on_both_curves() {
     // A preparation retained under the same manifest may finalize after a
     // reinstall. Rebind the exact head and Payment before deriving its folds.
     parameters.installation = Arc::new(());
+    assert!(
+        VerifiedFoldSources::single(&engine.selection_owner, &parameters, head, &pairs[..1])
+            .is_err()
+    );
     let remounted = engine
         .payment_for_fold(payment, original, &parameters)
         .unwrap();

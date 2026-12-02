@@ -95,7 +95,11 @@ mod tests {
             counts.coefficient_count,
             plans
                 .iter()
-                .map(|(_, p)| p.coefs.len() as u128)
+                .map(|(_, p)| p
+                    .entries
+                    .iter()
+                    .filter(|e| e.kind == MCoef::Multiply)
+                    .count() as u128)
                 .sum::<u128>(),
             "exact non-unit M coefficients"
         );
@@ -103,7 +107,6 @@ mod tests {
             let actual = size_of::<MPlan<F>>() as u128
                 + bytes(&p.offsets)
                 + bytes(&p.entries)
-                + bytes(&p.coefs)
                 + bytes(&p.readers);
             assert!(actual <= b.bytes as u128, "block plan within its bound");
             assert!(b.bytes as u128 <= counts.m_plan_group.max(b.bytes as u128));

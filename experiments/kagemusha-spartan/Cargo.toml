@@ -12,6 +12,7 @@ publish = false
 device-fixture = ["iroha_data_model/test-fixtures"]
 
 [dependencies]
+hashbrown = { version = "=0.17.1", default-features = false }
 iroha_pasta = { path = "../../crates/iroha_pasta" }
 # Governed install-size checks construct the ledger's concrete instruction.
 iroha_data_model = { path = "../../crates/iroha_data_model", default-features = false, features = ["bls", "transparent_api"] }

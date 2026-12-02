@@ -100,7 +100,7 @@ impl<F: Scalar> Wiring<F> {
     /// operation's, which is only built packed and proved.
     ///
     /// An array's rows and lookup tuples are moved into the wiring's packed
-    /// store ([`uniform::PackedTemplates`]: 16 bytes per term, equal
+    /// store ([`uniform::PackedTemplates`]: eight or sixteen bytes per term, equal
     /// coefficient vectors and equal link maps stored once) when the wiring
     /// next grows, so the builder's form of a row lives from its gadget to
     /// the next one and no longer to the build. A sealed array's `rows` and

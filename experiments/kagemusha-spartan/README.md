@@ -108,29 +108,45 @@ used 5,523,472 bytes of compressed in-process backing, down from 7,425,128.
 The release tests `measure_public_opening_glv`, `measure_corner_product_grid`
 and `five_kind_signed_delta_backing_sizes` reproduce the component comparisons.
 
-The fresh-process `A Receive` replay used that bundle, one retained capsule
-and Payment, fixed finalization entropy, and eight Rayon workers on a shared
-Mac. The pre-change and optimized binaries used the same compiler, release
-profile and dependency artifacts. Both pairs released the original 29,763-byte
-completion with BLAKE3
-`ffa43fe5024cf93576e77d22c08c8e0089d30578c2ec49fbd873b028554b8232`.
+The two-wallet release test compares complete operations under fixed entropy.
+Against `10818b7520`, all eight completion lengths and digests matched on the
+signed bundle above. The control lifecycle also matched all 21 reference
+completions in order, including the two Send completions carrying 10,231-byte
+Payments. The same Mac ran both binaries with eight Rayon workers.
+Across the eight instrumented finalizations, retired instructions fell from
+3.232 trillion to 3.140 trillion. ArchiveSent alone fell from 661.1 billion
+to 619.9 billion. Its prover reuses two verified payer generator-block vectors
+per curve and independently derives the receiver's vectors.
 
-| Run order | Pre-change process CPU | Optimized process CPU | Pre-change peak RSS | Optimized peak RSS |
+The test models warm-phone live memory by adding peak live allocation growth
+and stored tapes to a 410,636,288-byte starting footprint. The prover now frees
+the primary's dense witness before building the secondary, packs common template
+indices into eight bytes per term, and borrows matrix coefficients from their
+templates. All five operation kinds stayed below the 686,335,360-byte test ceiling.
+
+| Modeled live peak | `10818b7520` | Optimized |
+| --- | ---: | ---: |
+| Bootstrap | 593,310,160 B | 592,566,439 B |
+| Control | 608,095,353 B | 587,273,905 B |
+| Send | 570,147,379 B | 550,824,415 B |
+| Receive | 638,336,402 B | 601,314,644 B |
+| ArchiveSent | 672,571,760 B | 633,346,071 B |
+
+Fresh-process replays used the same retained capsule, signed bundle and
+finalization entropy for each operation. The table gives the mean of four
+paired runs per operation, with each binary running first twice. Finalization
+wall time runs from the end of resume through completion encoding. Process CPU
+also includes installation, resume and, for Receive, incoming Payment verification.
+
+| Operation | Baseline finalization wall | Optimized finalization wall | Baseline process CPU | Optimized process CPU |
 | --- | ---: | ---: | ---: | ---: |
-| Pre-change first | 93.50 s | 90.06 s | 730,398,720 B | 449,282,048 B |
-| Optimized first | 88.59 s | 86.12 s | 802,635,776 B | 692,649,984 B |
+| Receive | 41.03 s | 32.86 s | 73.0 s | 72.1 s |
+| ArchiveSent | 49.80 s | 48.49 s | 98.3 s | 93.4 s |
 
-CPU includes installation, Payment verification, resume and finalization.
-Peak RSS varied substantially between host runs. Physical phone latency and
-memory require device measurements of this build.
-
-The instrumented two-wallet run reproduced each of the eight pre-change
-completion digests. Its largest modeled live-memory peak was ArchiveSent at
-672,571,760 bytes, below the 686,335,360-byte test ceiling. Across those eight
-finalizations the instrumented process retired 0.52% more instructions than
-the recorded baseline. The Receive CPU comparison above uses fresh processes.
-The separate control lifecycle reproduced all 21 pre-change completion
-digests in order, including both 10,231-byte Payments.
+The shared Mac's load varied across pairs. Mean kernel-reported peak footprint
+fell 4.8% for Receive and 3.0% for ArchiveSent. Mean sampled peak RSS rose 2.5%
+for Receive and fell 2.7% for ArchiveSent. The 730,144,440-byte physical phone
+limit requires a measurement on the device.
 
 The five-family bundle used for the November 23 device run was 6,973,167 bytes and had SHA-256
 `968f70cceba4ca9e7b249ffbb69f559d2a5d0bbc77179ee74effa8c14ee4f980`.

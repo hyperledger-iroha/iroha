@@ -12647,6 +12647,7 @@ dependencies = [
  "ff 0.14.0",
  "getrandom 0.4.3",
  "group 0.14.0",
+ "hashbrown 0.17.1",
  "iroha_data_model",
  "iroha_pasta",
  "norito",
