@@ -11,6 +11,7 @@ mod settlement;
 pub use settlement::{
     connect_norito_kagemusha_spartan_activation_settlement_v1,
     connect_norito_kagemusha_spartan_epoch_v1,
+    connect_norito_kagemusha_spartan_prepare_ledger_load_v1,
     connect_norito_kagemusha_spartan_unload_settlement_v1,
 };
 mod session_state;
@@ -55,6 +56,11 @@ pub(crate) enum Action<'a> {
         operation: [u8; 32],
         signed: &'a [u8],
         proof: &'a [u8],
+    },
+    PrepareLedgerLoad {
+        slot: [u8; 32],
+        request: [u8; 32],
+        amount: Option<u128>,
     },
     ActivationSettlement {
         slot: [u8; 32],
@@ -271,6 +277,18 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: Send> FutureSession for
                     proof,
                 )?;
                 Ok(response(102, settlement::outcome_bytes(&result)))
+            }
+            Action::PrepareLedgerLoad {
+                slot,
+                request,
+                amount,
+            } => {
+                let original = self.runtime.ledger_load_plan(
+                    &advance::KagemushaWalletSlotIdV1(slot),
+                    request,
+                    amount,
+                )?;
+                Ok(response(109, original.unwrap_or_default()))
             }
             Action::ActivationSettlement {
                 slot,
