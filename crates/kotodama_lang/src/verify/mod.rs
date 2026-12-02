@@ -39,8 +39,37 @@ use kotodama_verify::{
 use std::collections::BTreeSet;
 use value::Unsupported;
 
+/// The proved specification of a seiyaku this one calls, bound to the code hash of the artifact
+/// its source compiles to.
+#[derive(Clone)]
+pub struct CalleeSpecification {
+    /// Name of the callee seiyaku.
+    pub name: String,
+    /// Code hash of the artifact its source compiles to. A call uses its clauses only when the
+    /// imported artifact has this hash, which the host checks before it enters the callee.
+    pub code_hash: iroha_crypto::Hash,
+    /// Its typed source.
+    pub program: std::sync::Arc<TypedProgram>,
+    /// Whether every obligation of its source was proved. Clauses of a callee that is not proved
+    /// are never used.
+    pub proved: bool,
+    /// Whether its bytecode was compared and every public function implements its source.
+    pub bytecode: bool,
+}
+
+impl core::fmt::Debug for CalleeSpecification {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CalleeSpecification")
+            .field("name", &self.name)
+            .field("code_hash", &self.code_hash)
+            .field("proved", &self.proved)
+            .field("bytecode", &self.bytecode)
+            .finish_non_exhaustive()
+    }
+}
+
 /// How obligations are discharged.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct VerificationOptions {
     /// Deterministic search limits.
     pub limits: Limits,
@@ -48,6 +77,8 @@ pub struct VerificationOptions {
     pub emit_lean: bool,
     /// Also compile the program and compare the emitted bytecode with it (Level 3).
     pub bytecode: bool,
+    /// Proved specifications of seiyaku this one imports, used at the calls to them.
+    pub callees: Vec<CalleeSpecification>,
 }
 
 /// Whether the program carries any specification.
@@ -213,6 +244,7 @@ pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> Verifica
     }
     if !program.invariants.is_empty() && !declares_hajimari {
         let mut machine = Machine::new(program, effectful.clone());
+        machine.callees.clone_from(&options.callees);
         let outcome = machine.verify_initial_invariants();
         let unit = discharge(
             program,
@@ -229,6 +261,7 @@ pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> Verifica
             continue;
         }
         let mut machine = Machine::new(program, effectful.clone());
+        machine.callees.clone_from(&options.callees);
         let outcome = machine.verify(function);
         let unit = discharge(
             program,
@@ -241,7 +274,53 @@ pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> Verifica
         report.push(unit);
     }
     report.note_assumptions(program);
+    note_callees(program, options, &mut report);
     report
+}
+
+/// What the use of each callee rests on, and the callees that cannot be used.
+fn note_callees(
+    program: &TypedProgram,
+    options: &VerificationOptions,
+    report: &mut VerificationReport,
+) {
+    let mut imported = BTreeSet::new();
+    for TypedItem::Function(function) in &program.items {
+        builtins::visit_calls(&function.body, &mut |target, _| {
+            if let CallTarget::Contract(method) = target {
+                imported.insert(method.contract.code_hash);
+            }
+        });
+    }
+    for callee in &options.callees {
+        let problem = if !imported.contains(&callee.code_hash) {
+            Some("does not compile to an artifact this seiyaku calls")
+        } else if !callee.proved {
+            Some("has a specification that is not proved, so its clauses are not used")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            let mut unit = UnitReport::new(&callee.name, "callee");
+            unit.push(report::unsupported(&Unsupported::new(format!(
+                "callee `{}` {problem}",
+                callee.name
+            ))));
+            report.push(unit);
+            continue;
+        }
+        let compiler = if callee.bytecode {
+            ""
+        } else {
+            ", and that its compiled bytecode implements its source (its bytecode was not \
+             compared)"
+        };
+        report.assumptions.push(format!(
+            "calls enter `{}` only as the artifact {} that its proved source compiles to; its \
+             instances were deployed with that code or upgraded by a proved kaizen{compiler}",
+            callee.name, callee.code_hash
+        ));
+    }
 }
 
 /// Compare the bytecode of an artifact with the program it was compiled from and add the result to

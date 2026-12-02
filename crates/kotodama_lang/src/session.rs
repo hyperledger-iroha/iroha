@@ -1137,6 +1137,30 @@ impl CompilerSession {
         }
         Ok(report)
     }
+    /// Verify a seiyaku that another one calls and bind its specification to the code hash of the
+    /// artifact it compiles to, which a call checks before it enters the callee.
+    pub(crate) fn callee_specification(
+        &self,
+        program: TypedProgram,
+        source_name: Option<&str>,
+        options: &VerificationOptions,
+    ) -> Result<crate::verify::CalleeSpecification, DiagnosticBundle> {
+        let options = VerificationOptions {
+            callees: Vec::new(),
+            ..options.clone()
+        };
+        let report = self.verify_typed_program(program.clone(), source_name, &options)?;
+        let output = self.build_typed_program_inner(program.clone(), source_name)?;
+        Ok(crate::verify::CalleeSpecification {
+            name: report.subject.clone(),
+            code_hash: output.report.artifact_hash,
+            program: std::sync::Arc::new(program),
+            proved: report.is_proved(),
+            bytecode: report
+                .bytecode
+                .is_some_and(|coverage| coverage.validated == coverage.total),
+        })
+    }
     fn build_typed_program_inner(
         &self,
         program: TypedProgram,

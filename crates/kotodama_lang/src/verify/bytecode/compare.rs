@@ -294,7 +294,9 @@ impl<'p, 'a> Sides<'p, 'a> {
         }
         for (expected, result) in &source.outcomes {
             let facts = both(&expected.path, &state.path);
-            let same = Value::equal(&mut machine.arena, result, value)?;
+            // The bytecode returns the contents of its lists, as the host encodes them.
+            let result = Machine::contents(expected, result)?;
+            let same = Value::equal(&mut machine.arena, &result, value)?;
             aspects.result.push(facts.clone(), same, "");
             for (name, initial) in &self.entry.durable.scalars {
                 let Some(aspect) = aspects.durable.get_mut(name) else {

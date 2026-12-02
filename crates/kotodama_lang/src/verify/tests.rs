@@ -3,6 +3,7 @@
 use super::{ObligationKind, ObligationStatus, VerificationOptions, VerificationReport};
 
 mod lists;
+mod pages;
 use crate::{
     compiler::CompilerOptions,
     session::{CompileRequest, CompilerSession},

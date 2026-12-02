@@ -48,6 +48,11 @@ pub struct VerifyArgs {
     /// Also compile the seiyaku and compare the emitted bytecode with its source (Level 3).
     #[arg(long)]
     bytecode: bool,
+    /// Source of a seiyaku this one imports. It is verified first; when it compiles to the
+    /// imported artifact, calls to that artifact may rely on its proved `ensures` about the
+    /// parameters and the result. Repeat for several callees.
+    #[arg(long, value_name = "SOURCE")]
+    callee: Vec<PathBuf>,
     #[command(flatten)]
     capabilities: CompileCapabilities,
     #[command(flatten)]
@@ -65,6 +70,7 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
         emit_lean,
         lean,
         bytecode,
+        callee,
         capabilities,
         selection,
         source,
@@ -80,11 +86,20 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
         ..CompilerOptions::default()
     });
     let driver = BuildDriver::new(session, "koto-verify");
-    let options = VerificationOptions {
+    let mut options = VerificationOptions {
         emit_lean: emit_lean.is_some() || lean.is_some(),
         bytecode,
         ..VerificationOptions::default()
     };
+    for callee in &callee {
+        let root = source_root_for_input(callee, None).map_err(KotoError::Io)?;
+        let graph = discover_source_link_request(callee, &root, Vec::new(), Vec::new())
+            .map_err(|error| build_error(DiagnosticFormat::Human, error))?;
+        let specification = driver
+            .verify_callee(graph, &options)
+            .map_err(|error| build_error(DiagnosticFormat::Human, error))?;
+        options.callees.push(specification);
+    }
     let report = driver
         .verify_project(graph, &options)
         .map_err(|error| build_error(DiagnosticFormat::Human, error))?;
@@ -431,6 +446,114 @@ mod tests {
             names.contains(&"Gate_raise_bytecode.lean".to_owned()),
             "{names:?}"
         );
+    }
+
+    /// A verified callee, its artifact and a caller that imports it, in a private directory.
+    fn callee_project(callee: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let directory = tempfile_directory().expect("a private directory");
+        let pool = directory.join("pool.ko");
+        std::fs::write(&pool, callee).expect("write the callee");
+        let artifact = CompilerSession::default()
+            .build(CompileRequest {
+                source: callee,
+                source_name: Some("pool.ko"),
+            })
+            .expect("the callee builds")
+            .artifact;
+        std::fs::write(directory.join("pool.to"), artifact).expect("write the artifact");
+        let caller = directory.join("caller.ko");
+        std::fs::write(
+            &caller,
+            r#"seiyaku Caller {
+    import seiyaku "./pool.to" as Pool;
+    view fn quad(bytes address, int amount) authorize(anyone) -> int
+        ensures(result == amount * 4)
+    {
+        let pool = Pool::at(address: address);
+        let doubled = pool.double(amount: amount);
+        doubled * 2
+    }
+}
+"#,
+        )
+        .expect("write the caller");
+        (directory, pool, caller)
+    }
+
+    const POOL: &str = "seiyaku Pool { error enum PoolError { Bad = 1 } view fn double(int amount) authorize(anyone) -> int requires(amount >= 0 && amount <= 1000, PoolError::Bad) ensures(result == amount * 2) { amount * 2 } }";
+
+    fn verify_with_callees(caller: &Path, callees: &[&Path]) -> VerificationReport {
+        let driver = BuildDriver::new(CompilerSession::default(), "koto-verify-test");
+        let graph = |source: &Path| {
+            let root = source_root_for_input(source, None).expect("a source root");
+            discover_source_link_request(source, &root, Vec::new(), Vec::new())
+                .expect("the sources link")
+        };
+        let mut options = VerificationOptions::default();
+        for callee in callees {
+            let specification = driver
+                .verify_callee(graph(callee), &options)
+                .expect("the callee checks");
+            options.callees.push(specification);
+        }
+        driver
+            .verify_project(graph(caller), &options)
+            .expect("the caller checks")
+    }
+
+    #[test]
+    fn a_verified_callee_states_what_a_call_returns() {
+        let (directory, pool, caller) = callee_project(POOL);
+        let without = verify_with_callees(&caller, &[]);
+        assert!(!without.is_proved(), "{}", table(&without, "caller.ko"));
+        let with = verify_with_callees(&caller, &[&pool]);
+        let text = table(&with, "caller.ko");
+        assert!(with.is_proved(), "{text}");
+        assert!(
+            text.contains("calls enter `Pool` only as the artifact"),
+            "{text}"
+        );
+        assert!(text.contains("its bytecode was not compared"), "{text}");
+        std::fs::remove_dir_all(&directory).expect("remove the directory");
+    }
+
+    #[test]
+    fn a_callee_of_other_code_or_without_proof_is_not_used() {
+        let (directory, _, caller) = callee_project(POOL);
+        // The same interface with another body compiles to another artifact.
+        let other = directory.join("other.ko");
+        std::fs::write(
+            &other,
+            POOL.replace("{ amount * 2 }", "{ amount + amount }"),
+        )
+        .expect("write another callee");
+        let report = verify_with_callees(&caller, &[&other]);
+        let text = table(&report, "caller.ko");
+        assert!(!report.is_proved(), "{text}");
+        assert!(
+            text.contains("does not compile to an artifact this seiyaku calls"),
+            "{text}"
+        );
+        // The same code with a postcondition that is not proved.
+        let (directory_b, _, caller_b) = callee_project(POOL);
+        let unproved = directory_b.join("unproved.ko");
+        std::fs::write(
+            &unproved,
+            POOL.replace(
+                "ensures(result == amount * 2)",
+                "ensures(result == amount * 4)",
+            ),
+        )
+        .expect("write an unproved callee");
+        let report = verify_with_callees(&caller_b, &[&unproved]);
+        let text = table(&report, "caller.ko");
+        assert!(!report.is_proved(), "{text}");
+        assert!(
+            text.contains("is not proved, so its clauses are not used"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&directory).expect("remove the directory");
+        std::fs::remove_dir_all(&directory_b).expect("remove the directory");
     }
 
     #[test]

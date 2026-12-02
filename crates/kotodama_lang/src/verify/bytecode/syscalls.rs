@@ -757,7 +757,7 @@ impl Executor<'_, '_> {
                 let value = self.typed(path, 10, PointerType::Int)?;
                 self.trapping(path, &[11, 12, 13])?;
                 let Some(constant) = value.as_constant().map(|value| value.numer().clone()) else {
-                    let word = self.enumerated(path, &value)?;
+                    let word = self.enumerated(path, &value, ENUMERATED)?;
                     path.set(10, Word::Const(word));
                     path.set(11, Word::Const(0));
                     return Ok(());
@@ -779,13 +779,13 @@ impl Executor<'_, '_> {
 
     /// The value of a number that is not constant, one path per value.
     ///
-    /// Addresses are concrete, so a number that becomes a machine word, such as a list position,
-    /// is split into the values `0..=ENUMERATED`. The path where it is none of them is kept only
-    /// when the kernel proves that its facts are contradictory; the comparison proves it again and
-    /// reports the certificate.
-    fn enumerated(&mut self, path: &mut Path, value: &Poly) -> Stepped<u64> {
+    /// Addresses are concrete, so a number that becomes a machine word, such as a list position
+    /// or length, is split into the values `0..=largest`. The path where it is none of them is
+    /// kept only when the kernel proves that its facts are contradictory; the comparison proves it
+    /// again and reports the certificate.
+    pub(super) fn enumerated(&mut self, path: &Path, value: &Poly, largest: u64) -> Stepped<u64> {
         let mut undecided = None;
-        for candidate in 0..=ENUMERATED {
+        for candidate in 0..=largest {
             let number = i64::try_from(candidate).unwrap_or(i64::MAX);
             if excluded(&self.machine.arena, &path.state.path, value, number) {
                 continue;
@@ -809,7 +809,7 @@ impl Executor<'_, '_> {
         };
         match kotodama_verify::prove(&mut self.machine.arena, &obligation, super::compare::LIMITS) {
             kotodama_verify::Verdict::Proved(_) => Err(Stop::Unreachable(format!(
-                "a number that becomes a machine word is in 0..={ENUMERATED}"
+                "a number that becomes a machine word is in 0..={largest}"
             ))),
             _ => unsupported("a number that is not constant becomes a machine word"),
         }
@@ -1055,6 +1055,28 @@ impl Executor<'_, '_> {
                     some.placeholder(&mut self.machine.arena)
                 }),
             },
+            (Layout::List { element, capacity }, Some(StateValueAtomV1::List(stored))) => {
+                if stored.len() > usize::from(*capacity) {
+                    return trap("a stored list is longer than its capacity");
+                }
+                let mut items = Vec::with_capacity(usize::from(*capacity));
+                for item in stored {
+                    let mut slot = item.iter();
+                    items.push(self.atoms(element, &mut slot)?);
+                    if slot.next().is_some() {
+                        return unsupported("a stored list element has trailing values");
+                    }
+                }
+                for _ in stored.len()..usize::from(*capacity) {
+                    items.push(element.placeholder(&mut self.machine.arena));
+                }
+                let len = i64::try_from(stored.len())
+                    .map_err(|_| Stop::Unsupported("a stored list is too long".to_owned()))?;
+                Value::List {
+                    len: Poly::int(len),
+                    items,
+                }
+            }
             (Layout::Result(ok, error), Some(StateValueAtomV1::Tag(tag))) => {
                 let (value, error) = if *tag {
                     (
