@@ -601,33 +601,25 @@ package them. The validator, Swift pin projector, and archive owner require the
 same explicit `--lockfile-path`; omitted, symbolic, source-contained alternate,
 and unreviewed external selections are rejected.
 
-For integration inside this checkout, run the following from its canonical root.
-Use the fixed ignored lane with owned, non-symbolic, mode `0700` directories. This explicit mode selects the root `Cargo.lock`
-and accepts source changes with `--allow-dirty-source`; its artifacts carry
-`artifact_scope=local-integration` and cannot be archived, handed off, or admitted
-to a release build.
+For integration inside this checkout, set the application's independently selected
+`MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
+`MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX` public signer configuration.
+Prepare the pinned Rust toolchain and its Apple targets, and populate the
+Cargo cache for offline use. From the canonical repository root, run:
 
 ```bash
-umask 077
-bridge_local="$PWD/target/norito-bridge-local"
-export CARGO_TARGET_DIR="$bridge_local/cargo"
-export NORITO_BRIDGE_BUILD_DIR="$bridge_local/build"
-export NORITO_BRIDGE_OUT_DIR="$bridge_local/artifacts"
-mkdir -p "$CARGO_TARGET_DIR" "$NORITO_BRIDGE_BUILD_DIR" \
-  "$NORITO_BRIDGE_OUT_DIR" "$bridge_local/projections"
-chmod 0700 "$bridge_local" "$CARGO_TARGET_DIR" "$NORITO_BRIDGE_BUILD_DIR" \
-  "$NORITO_BRIDGE_OUT_DIR" "$bridge_local/projections"
-export CARGO_BUILD_JOBS=1
-export CARGO_INCREMENTAL=0
-export CARGO_NET_OFFLINE=true
-unset RUSTC_BOOTSTRAP MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT \
-  IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH
-export RUSTC="$(rustup which --toolchain 1.99.1 rustc)"
-export RUSTDOC="$(rustup which --toolchain 1.99.1 rustdoc)"
-scripts/build_norito_xcframework.sh \
-  --lockfile-path "$PWD/Cargo.lock" --local-integration --allow-dirty-source
-export MOBILE_SDK_APPLE_ARTIFACT_DIR="$NORITO_BRIDGE_OUT_DIR"
+python3.12 scripts/build_norito_local_integration.py
+export MOBILE_SDK_APPLE_ARTIFACT_DIR="$PWD/target/norito-bridge-local/artifacts"
 ```
+
+The launcher prepares the fixed, ignored mode-0700 cache directories, selects
+the pinned Rust compilers, and delegates to the existing authenticated
+`--local-integration` builder. It builds all five Apple architectures, including
+the iOS simulator archives. Pass `--allow-dirty-source` explicitly if needed.
+Follow the pin projection and validation steps in
+[Checkout-local Swift integration](../docs/norito_bridge_release.md#checkout-local-swift-integration)
+before consuming the artifact. Its local-only scope is ineligible for release,
+archive publication, and CI handoff.
 
 A separate `MOBILE_SDK_LOCAL_UNIT_ARTIFACT_DIR` input may select a producer-validated
 single-host macOS archive for debug unit tests. It requires genuine current-source
