@@ -1,0 +1,105 @@
+name: Profile the two signed IVM disposal workloads
+on:
+  push:
+    branches: [codex/ci-5688-ivm-disposal-profile]
+    paths: [.github/workflows/signed_ivm_disposal_profile.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  paired:
+    name: Measure current IVM work, faults and full-region erasure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-perf
+      CRITERION_HOME: ${{ github.workspace }}/target-kotodama-perf/criterion
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: diagnostic
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: .github/scripts/ivm-disposal/
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          ref: e1e5c7688e15394a558450859072238f3553efe1
+          persist-credentials: false
+      - name: Check out the historical source anonymously
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q baseline
+          git -C baseline fetch --depth=1 --no-tags https://github.com/hyperledger-iroha/iroha.git fc09b635df385d0488067f09baaa92a8d16fa124
+          git -C baseline checkout -q --detach FETCH_HEAD
+          test "$(git -C baseline rev-parse HEAD)" = fc09b635df385d0488067f09baaa92a8d16fa124
+      - name: Reserve build capacity and install native dependencies
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang cmake pkg-config protobuf-compiler libssl-dev libudev-dev
+          python3 -I -S candidate/ci/provision_hosted_build_swap.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - name: Authenticate and verify the official candidate artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IBS diagnostic/.github/scripts/ivm-disposal/profile.py authenticate
+
+      - name: Compare complete seven-MiB physical erasure profiles
+        run: |
+          set -euo pipefail
+          clang -std=c11 -D_DEFAULT_SOURCE -O3 diagnostic/.github/scripts/ivm-disposal/memory_profile.c -o "$RUNNER_TEMP/memory-profile"
+          cat /sys/kernel/mm/transparent_hugepage/enabled > report/transparent-hugepages.txt
+          uname -a > report/kernel.txt
+          lscpu > report/cpu.txt
+          for mode in 0 1 2 3; do
+            for full in 0 1; do
+              for erase in 0 1; do
+                for objects in 1 2; do
+                  "$RUNNER_TEMP/memory-profile" "$mode" "$full" "$erase" "$objects"
+                done
+              done
+            done
+          done > report/erasure.csv
+      - name: Profile the authenticated original executable on matching images
+        run: python3 -IBS diagnostic/.github/scripts/ivm-disposal/profile.py profile-original
+      - name: Preserve early authenticated and allocator evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-ivm-early-${{ github.run_id }}
+          path: report
+          retention-days: 14
+          if-no-files-found: error
+      - name: Compile the original release benchmark graph and profile on image rollover
+        run: python3 -IBS diagnostic/.github/scripts/ivm-disposal/profile.py profile-local
+      - name: Measure genuine prepared execution, reset and disposition independently
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama --no-run --message-format=json-render-diagnostics > ../report/build.jsonl
+          python3 -IBS ../diagnostic/.github/scripts/ivm-disposal/link.py
+          python3 -IBS ../diagnostic/.github/scripts/ivm-disposal/summarize.py
+          rm -- ../report/runtime
+      - name: Preserve outcomes and source receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-ivm-runtime-profile-${{ github.run_id }}
+          path: report
+          if-no-files-found: error
+          retention-days: 14
