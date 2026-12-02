@@ -3,7 +3,7 @@ use super::*;
 
 #[derive(Clone, Debug)]
 pub(super) struct Composition {
-    services: DefinitionId,
+    services_profile: DefinitionId,
     replacements: BTreeMap<DefinitionId, DefinitionId>,
     active: Vec<DefinitionId>,
     pub(super) addition: AdditionDefinitions,
@@ -20,7 +20,7 @@ impl Composition {
     #[cfg(test)]
     /// All definitions this composition contributes to the compiled catalog.
     pub(super) fn definitions(&self) -> impl Iterator<Item = DefinitionId> + '_ {
-        core::iter::once(self.services)
+        core::iter::once(self.services_profile)
             .chain(self.replacements.values().copied())
             .chain(self.active.iter().copied())
             .chain(self.addition.definitions())
@@ -54,7 +54,7 @@ impl ReleaseCatalog {
         }
         let compiled = self.mldsa87_compositions.values().any(|composition| {
             let addition = &composition.addition;
-            composition.services == selection.services_profile
+            composition.services_profile == selection.services_profile
                 && addition.implementation == binding.implementation
                 && addition.interfaces.get(wire) == Some(&binding.interface)
                 && addition
@@ -124,11 +124,12 @@ impl ReleaseCatalog {
             let mut services = services.clone();
             services.services.push(service.clone());
             services.services.sort_by(|a, b| a.name.cmp(&b.name));
-            let services = self.publish(DefinitionDescriptorV1::ServicesProfile(services))?;
+            let services_profile =
+                self.publish(DefinitionDescriptorV1::ServicesProfile(services))?;
             let mut replacements = BTreeMap::new();
             for &(id, predecessor) in implementations {
                 let mut implementation = predecessor.clone();
-                implementation.services_profile = services;
+                implementation.services_profile = services_profile;
                 for touched in [
                     &mut implementation.reads,
                     &mut implementation.writes,
@@ -173,7 +174,7 @@ impl ReleaseCatalog {
                     .copied()
                     .collect(),
             ));
-            implementation.services_profile = services;
+            implementation.services_profile = services_profile;
             implementation.reads = sorted(
                 bundle
                     .reads
@@ -214,7 +215,7 @@ impl ReleaseCatalog {
             compositions.insert(
                 *profile,
                 Composition {
-                    services,
+                    services_profile,
                     replacements,
                     active: host.into_iter().chain(event).collect(),
                     addition: AdditionDefinitions {
@@ -248,7 +249,7 @@ impl ReleaseCatalog {
         };
         let addition = &composition.addition;
         let mut successor = current.clone();
-        successor.services_profile = composition.services;
+        successor.services_profile = composition.services_profile;
         let mut transitions = Vec::new();
         for storage in addition.storage.values() {
             if current.installed_storage.binary_search(storage).is_ok() {
@@ -326,7 +327,7 @@ impl ReleaseCatalog {
                 .map(SelectionTransitionV1::Bind),
         );
         transitions.push(SelectionTransitionV1::SetServicesProfile(
-            composition.services,
+            composition.services_profile,
         ));
         successor.check_closure(&self.definitions)?;
         let needed: BTreeSet<_> = successor

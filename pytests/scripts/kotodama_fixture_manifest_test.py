@@ -64,8 +64,24 @@ def _copy_fixture_tree(destination: Path) -> Path:
 
 def test_checked_in_inventory_seals_current_consumers() -> None:
     stats = checker.validate_manifest(ROOT, MANIFEST)
-    assert stats.fixtures == 316
-    assert stats.tests == 707
+    assert stats.fixtures == 317
+    assert stats.tests == 708
+
+
+def test_durable_list_read_fixture_belongs_to_its_ir_regression() -> None:
+    payload = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    name = "durable_list_reads_are_not_cached"
+    asset = f"crates/kotodama_lang/src/ir/test_sources/{name}_1.ko"
+    (row,) = [entry for entry in payload["fixtures"] if entry["asset"] == asset]
+    assert row["owner_source"] == "crates/kotodama_lang/src/ir_tail_tests.rs"
+    assert row["owner_function"] == name
+    assert row["owner_is_test"] is True
+    (ir,) = [
+        owner
+        for owner in payload["source_files"]
+        if owner["path"] == "crates/kotodama_lang/src/ir.rs"
+    ]
+    assert ir["test_names"].count(name) == 1
 
 
 def test_corrupt_fixture_inventory_digest_fails_closed(tmp_path: Path) -> None:

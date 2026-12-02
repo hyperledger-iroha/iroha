@@ -595,7 +595,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
     /// Authenticate the durable enrollment phase of a selected slot against its pre-key
     /// originals. A selected slot without its phase is lost custody, never `PreIntent`.
     #[allow(clippy::too_many_arguments)]
-    fn require_enrollment_phase(
+    pub(super) fn require_enrollment_phase(
         &self,
         request_id: &[u8; 32],
         slot: &SlotSelection,
@@ -830,9 +830,12 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
             )?;
             (slot, false)
         } else {
-            // A resumed permit with neither Slot nor Phase is ambiguous in the
-            // presence of orphan custody. Keep the strict scan before selecting any
-            // new binding; a lost original E1 must not mint a replacement key.
+            // A resumed permit with neither Slot nor Phase scans every slot before any new
+            // binding is selected: a slot that still has a directory, an intent or a
+            // binding refuses, so a lost original E1 never mints a replacement key over
+            // custody that names it. A positive key-only orphan that was generated for
+            // another issuer challenge is no custody of this E1 and is outside the scan;
+            // a key bound to this E1, or with no known binding, keeps the refusal.
             if dispatch.previous_permit.is_some()
                 && self
                     .provider

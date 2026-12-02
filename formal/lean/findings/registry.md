@@ -23,13 +23,30 @@ entitlement and the lease now belong to Mallory's multisig, and V can be registe
 no alias continuity was recorded. `MultisigRegister.fresh_permissionless` proves that a fresh
 registration never consults its signer, and `MultisigRegister.takeover_counterexample` that every
 successful one with a different derived identity applies the entitlement, ownership and lease
-migrations of the anchor. Success in a running node was not reproduced.
+migrations of the anchor. The four-validator run confirmed the lease transfer. The entitlement
+transfer is covered by the model.
 
-A root that selects `iroha.multisig.derived_registration.v1` requires the named account to equal
-the identity derived from the specification. The model proves that a fresh registration under
-this selection preserves bond entitlements, ownership rows and alias leases. On replay, only the
-multisig account itself may change its transaction TTL. See `MultisigRegister.anchor_derived`,
-`fresh_moves_nothing` and `replay_ttl`. The finding above applies to the predecessor selection.
+**Fixed** by the release addition `iroha.multisig.derived_registration.v1`
+(`crates/iroha_core/src/runtime/multisig_registration.rs`, `specs/runtime_upgrades.md`). Under it the
+anchor must be the identity derived from the specification, so a registration never rekeys:
+`MultisigRegister.anchor_derived`, `foreign_anchor_refused` and `fresh_moves_nothing` prove that a
+successful registration names the derived identity, that any other anchor is refused whoever signs,
+and that a fresh one moves no entitlement, ownership or lease. The baseline handler is frozen and
+unchanged: a root stays exposed until its governance activates the addition.
+
+## Any account may change the TTL of an existing multisig registration
+
+The branch of `execute_register` for an existing account requires the same signatories, quorum, home
+domain and universal identity, but not the same transaction TTL, and consults no signer. Any
+account can set the TTL of any multisig account to one millisecond. A proposal may not outlive that
+TTL, so no new proposal can be approved until somebody sets it back.
+`MultisigRegisterExisting.existing_permissionless` states the missing check; the test
+`only_the_account_changes_its_ttl_under_the_successor` shows the change on the baseline.
+
+**Fixed** by the same addition. `MultisigRegister.replay_ttl` proves that a successful replay
+by another account retains the existing TTL. The catalog witness
+`registration_and_owner_replay_succeed` registers the derived account, replays as its owner,
+and reads the stored TTL before and after the update.
 
 ## Initial executor denies issuer-only retail enrollment
 

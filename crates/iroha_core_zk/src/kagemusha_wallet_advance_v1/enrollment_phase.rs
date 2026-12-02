@@ -943,6 +943,50 @@ where
         Ok(true)
     }
 
+    /// Whether `slot` holds nothing but a payment key that was generated for another issuer
+    /// challenge than `challenge_digest`: a key left by an earlier installation whose files
+    /// are gone (a Secure Enclave key and its keychain anchor survive removal of the
+    /// application). `true` requires all of: no slot directory at all; no retained Phase or
+    /// Slot selection naming the slot; a positive key answer; and the key's own durable
+    /// generation binding naming a different challenge. Such a key is no custody of the
+    /// attempt that holds `challenge_digest`.
+    ///
+    /// A key bound to this very challenge is that attempt's own key whose selection was
+    /// lost, and a key with no known binding cannot be told from it: both answer `false`, so
+    /// the caller keeps its refusal. The absences are established first, from listings and
+    /// the complete phase inventory, so the reconciliation behind the positive key answer has
+    /// nothing to adopt, restore or write. The key is never initialized, adopted, signed
+    /// with or deleted, and `status` keeps reporting it as `KeyWithoutMarker`.
+    ///
+    /// # Errors
+    /// Everything the phase inventory refuses, and every unavailable listing, storage or
+    /// key-store answer: an unknown answer is never an orphan and never absence.
+    pub(crate) fn is_key_only_orphan_of_another_challenge(
+        &mut self,
+        slot: &KagemushaWalletSlotIdV1,
+        challenge_digest: &[u8; 32],
+    ) -> Result<bool, KagemushaWalletProviderErrorV1> {
+        self.require_storage()?;
+        let directory = kagemusha_wallet_list_dir_v1(
+            &self.store,
+            &super::layout::kagemusha_wallet_slot_dir_v1(slot),
+        )?
+        .is_some();
+        self.require_storage()?;
+        if directory
+            || self.read_phase_originals_for_slot(slot)?.is_some()
+            || self.key_only_orphan(slot)?.is_none()
+        {
+            return Ok(false);
+        }
+        let binding = self
+            .platform
+            .key_generation_binding(slot)
+            .map_err(KagemushaWalletProviderErrorV1::Unavailable);
+        self.require_storage()?;
+        Ok(binding?.is_some_and(|request| request.challenge_digest != *challenge_digest))
+    }
+
     /// Whether the phase this process last verified for `slot` is still exactly the visible
     /// one; a slot without a verified phase answers `true`. Cached returns use it, so a changed
     /// or lost phase sends the slot back through full reconciliation.

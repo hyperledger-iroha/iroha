@@ -4613,6 +4613,46 @@ seiyaku Lists {
 }
 
 #[test]
+fn durable_list_reads_and_writes_are_snapshots() {
+    // Reads in one block and a read after a write must not share the handle of another read or
+    // of the written list.
+    let temp = TestTempDir::new();
+    let path = temp.write(
+        "durable_lists.ko",
+        r#"
+seiyaku Lists {
+    state List<int, 4> saved;
+    hajimari() { saved = []; }
+    fixture active { actor("app"); grant_seiyaku_lifecycle_permission("app", "hajimari"); }
+    kotoage fn compute() authorize(anyone) -> (int, int, int, int) {
+        let List<int, 4> items = [5];
+        saved = items;
+        let copy = saved;
+        var changed = items;
+        changed.push(6);
+        let first = saved;
+        let second = saved;
+        var grown = first;
+        grown.push(7);
+        (copy.len(), second.len(), saved.len(), grown.len())
+    }
+    #[test(fixture = "active")]
+    fn snapshots() {
+        test::invoke_kotoage_as(actor: "app", kotoage: "hajimari", arguments: {});
+        let observed = test::invoke_kotoage(kotoage: "compute", arguments: {});
+        test::assert_eq(actual: observed, expected: (1, 1, 1, 2));
+    }
+}
+"#,
+    );
+    let suite = discover_suite(&path).expect("discover durable lists");
+    let compiled = compile_suite(&suite, false).expect("compile durable lists");
+    let results = execute_suite(&compiled, TraceMode::Off, 1).expect("run durable lists");
+    assert_eq!(results.len(), 1);
+    assert!(results[0].passed, "{:?}", results[0].failure);
+}
+
+#[test]
 fn list_boundary_widening_copies_outer_storage_and_preserves_nested_handles() {
     let temp = TestTempDir::new();
     let path = temp.write("list_widening.ko", r#"

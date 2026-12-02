@@ -7,11 +7,14 @@ use std::num::NonZeroU64;
 
 use iroha_crypto::mldsa87::KeyPair as EnrolledKey;
 use iroha_data_model::{
+    ValidationFail,
+    block::execution_output::NetworkExecutionOutputV1,
     isi::mldsa87_transaction_key::SetMlDsa87TransactionKeyV1,
     runtime::definition::{DefinitionId, RootSelectionV1},
     sumeragi_lanes::SumeragiLaneFrontier,
     transaction::{
         TransactionBuilder,
+        error::TransactionRejectionReason,
         mldsa87::{SigningMember, public_key_digest},
     },
 };
@@ -97,34 +100,40 @@ fn key_change(fixture: &Fixture, generation: u64, key: &EnrolledKey) -> SignedTr
     )
 }
 
-fn assert_merged_success(fixture: &Fixture, signed: &SignedTransaction) {
-    let block = fixture.chain.committed(fixture.chain.height());
+fn merged_output<'a>(
+    block: &'a SignedBlock,
+    signed: &SignedTransaction,
+) -> &'a NetworkExecutionOutputV1 {
+    let hash = signed.hash_as_entrypoint();
     let index = block
-        .block()
         .external_entrypoints_slice()
         .iter()
-        .position(|entry| entry.hash() == signed.hash_as_entrypoint())
-        .expect("merged transaction is present");
-    let (_, output) = block
-        .block()
-        .network_output_at(u32::try_from(index).unwrap())
-        .unwrap();
-    assert!(
-        output.result.is_ok(),
-        "merged transaction must apply: {:?}",
-        output.result
-    );
+        .position(|entry| entry.hash() == hash)
+        .expect("certified transaction is included in the ordered global Network projection");
     let context = block
-        .block()
         .execution_context()
         .unwrap()
         .external
         .iter()
-        .find(|row| row.entrypoint_hash == signed.hash_as_entrypoint())
+        .find(|row| row.entrypoint_hash == hash)
         .unwrap();
     assert_eq!(
         (context.lane_id, context.dataspace_id),
         (LANE, DataSpaceId::new(0))
+    );
+    block
+        .network_output_at(u32::try_from(index).unwrap())
+        .unwrap()
+        .1
+}
+
+fn assert_merged_success(fixture: &Fixture, signed: &SignedTransaction) {
+    let block = fixture.chain.committed(fixture.chain.height());
+    let output = merged_output(block.block(), signed);
+    assert!(
+        output.result.is_ok(),
+        "merged transaction must apply: {:?}",
+        output.result
     );
 }
 
@@ -272,10 +281,23 @@ fn certified_public_lane_uses_the_original_anchor_and_merges_under_the_current_e
     assert_eq!(fixture.record().merged.height, 1);
     fixture.chain.commit(Vec::new());
     assert_eq!(fixture.record().merged.height, 2);
+    // Intrinsic merge admission succeeds under the original signing anchor. The ordered State
+    // then reads the owner's updated enrollment before executing instructions or reserving a fee.
+    let rejected = fixture.chain.committed(fixture.chain.height());
+    let stale_output = merged_output(rejected.block(), &stale);
     assert!(
-        !fixture.committed(&stale),
-        "obsolete enrollment cannot execute at ordered merge"
+        matches!(
+            stale_output.result.as_ref(),
+            Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)))
+            if reason == "signature verification failed: ML-DSA-87 signing member has no matching active enrollment"
+        ),
+        "unexpected ordered rejection: {:?}",
+        stale_output.result
     );
+    assert!(stale_output.result.nexus_fee_receipt().is_none());
+    assert!(stale_output.result.contract_events().is_empty());
+    assert!(stale_output.result.batch_transfer_outcomes().is_empty());
+    assert!(stale_output.completions.is_empty());
     let fresh = sign(
         &fixture,
         definition,

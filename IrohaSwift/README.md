@@ -2040,19 +2040,30 @@ exact proof-vector ceiling without allocating proof storage.
 The Swift SDK provides a multisignature builder so apps can assemble
 deterministic registration payloads before submitting `MultisigRegister`
 instructions. The helper mirrors `MultisigSpec` from the executor data model,
-validates quorum, TTL, and signatory bounds, and exports the exact JSON layout
-Torii expects:
+validates quorum, TTL, and signatory bounds, and exports the JSON layout
+Torii expects. This example uses three Ed25519 keypairs and the network's
+configured I105 prefix.
 
 ```swift
+let quorum: UInt16 = 3
 let specBuilder = MultisigSpecBuilder()
-    .setQuorum(3)
+    .setQuorum(quorum)
     .setTransactionTtl(milliseconds: 86_400_000) // 1 day
-    .addSignatory(accountId: "<account_i105>", weight: 2)
-    .addSignatory(accountId: "<signatory_b_i105>", weight: 1)
-    .addSignatory(accountId: "<signatory_c_i105>", weight: 1)
+let policyBuilder = MultisigPolicyBuilder().setThreshold(quorum)
+let members: [(publicKey: Data, weight: UInt8)] = [
+    (signatoryA.publicKey, 2), (signatoryB.publicKey, 1), (signatoryC.publicKey, 1)
+]
+for member in members {
+    let account = try AccountAddress.fromAccount(publicKey: member.publicKey)
+    specBuilder.addSignatory(accountId: try account.toI105(networkPrefix: networkPrefix),
+                             weight: member.weight)
+    policyBuilder.addMember(algorithm: .ed25519, weight: UInt16(member.weight),
+                            publicKey: member.publicKey)
+}
 
 let specPayload = try specBuilder.build()
 let specJSON = try specBuilder.encodeJSON(prettyPrinted: true)
+let multisigAccount = try policyBuilder.buildAccountAddress().toI105(networkPrefix: networkPrefix)
 ```
 
 `MultisigSpecBuilder` enforces the 255-member limit, rejects zero-length TTLs, and ensures
@@ -2072,8 +2083,9 @@ Submit the registration via the new Norito-backed transaction builders:
 let request = MultisigRegisterRequest(
     networkId: try NetworkId(literal: configuredNetworkIdLiteral),
     authority: "<authority_account_i105>",
-    accountId: "<multisig_account_i105>",
+    accountId: multisigAccount,
     spec: specPayload,
+    feePayment: .authority(chargeLimits: [], gasLimit: nil),
     ttlMs: 120_000
 )
 
@@ -2093,10 +2105,10 @@ if #available(iOS 15.0, macOS 12.0, *) {
     print("registered multisig:", status.kind)
 }
 ```
-Choose a fresh canonical domainless controller account id (the key can be random and discarded
-because direct multisig signing is forbidden). Alias domains are independent of canonical account
-identity. Deterministically derived multisig keys are quarantined; registration requires a
-non-derivable account id.
+`accountId` is the canonical multisig account id that the specification derives
+(`specs/references/multisig_policy_schema.md`). A network that has activated
+`iroha.multisig.derived_registration.v1` refuses any other id. Alias domains are independent of
+canonical account identity, and direct multisig signing is forbidden.
 
 The SDK routes the request through the Norito native bridge so transactions are signed
 locally and submitted through `/v1/pipeline/transactions` with the same deterministic

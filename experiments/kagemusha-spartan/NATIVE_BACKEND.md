@@ -403,7 +403,11 @@ exact receipt and statement, the credential-bound AccountId, and any exact
 RegulatoryPolicy quote, root-certified signer and beneficiary AccountId. It
 verifies P, S, their link and all four accumulators before releasing sealed terms.
 The future World catalog module `iroha.kagemusha.spartan.v1` provides three governed
-instructions for installation, activation and Unload. The reserve's verifier manager installs all eight exact
+instructions for installation, activation and Unload. The catalog compiles a Spartan
+successor for each supported native wallet-ledger owner. After Ironwood, those
+instructions bind to the Ironwood ledger interface and use its event and storage
+dependencies. Cutover checks the exact predecessor, successor and interface bindings.
+The reserve's verifier manager installs all eight exact
 program originals once under `iroha.kagemusha.spartan.programs.install.v1`.
 World checks the scheme, asset, signed genesis, relation, Artifact signature and
 independently selected `kgwparm1` manifest digest. Queue admission routes these

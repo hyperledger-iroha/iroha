@@ -57,11 +57,15 @@ pub struct PlatformCallbacks {
     /// 2 key sign (input exact domain-checked32), 3 delete key, 4 anchor read,
     /// 5 anchor create, 6 anchor update, 7 storage state, 8 boot UUID (UTF-8, 36 bytes), 9 prepared no-backup custody root (UTF-8, <=4096),
     /// 10 complete key-slot inventory (ascending unique nonzero32, <=4096 slots),
-    /// 13 readback of this owner's actual retained generation return (challenge32/profile1/2).
+    /// 13 readback of this owner's actual retained generation return (challenge32/profile1/2),
+    /// 14 the generation binding the slot's existing key item records (no input).
     /// Operation13 never generates: tag0 is the original SEC1 key, tag3 is no held successful
     /// return (not key absence), tag2 is unavailable; malformed answers remain unavailable.
-    /// Slot is exactly32 bytes for operations0..6 and13, null otherwise. Results are key SEC1
-    /// (65 bytes), signature DER (8..72), anchor (<=256), or boot UUID, as appropriate.
+    /// Operation14 only reads: tag0 is challenge32 then profile1 (33 bytes), tag1 is no known
+    /// binding (no key, or a key that records none), tag2 is unavailable; malformed answers
+    /// remain unavailable and are never a binding.
+    /// Slot is exactly32 bytes for operations0..6,13 and14, null otherwise. Results are key
+    /// SEC1 (65 bytes), signature DER (8..72), anchor (<=256), or boot UUID, as appropriate.
     pub invoke: Option<
         unsafe extern "C" fn(
             *mut c_void,
@@ -275,6 +279,32 @@ impl Platform for CallbackPlatform {
             1 if bytes.is_empty() => Probe::Absent,
             2 if bytes.is_empty() => Probe::Unavailable(reason(reply)),
             _ => Probe::Unavailable(Unavailable::Platform(0)),
+        }
+    }
+    fn key_generation_binding(
+        &self,
+        slot: &Slot,
+    ) -> std::result::Result<Option<advance::KagemushaWalletKeyGenerationRequestV1>, Unavailable>
+    {
+        let (reply, bytes) = self.call(14, Some(slot), &[], 0, 33);
+        match reply.tag {
+            0 => {
+                let Some((challenge_digest, [profile])) = bytes.split_first_chunk::<32>() else {
+                    return Err(Unavailable::Platform(0));
+                };
+                advance::KagemushaWalletKeyProfileV1::from_tag(*profile)
+                    .map(|profile| {
+                        Some(advance::KagemushaWalletKeyGenerationRequestV1 {
+                            challenge_digest: *challenge_digest,
+                            profile,
+                        })
+                    })
+                    .ok_or(Unavailable::Platform(0))
+            }
+            // No known binding is never a statement about another challenge.
+            1 if bytes.is_empty() => Ok(None),
+            2 if bytes.is_empty() => Err(reason(reply)),
+            _ => Err(Unavailable::Platform(0)),
         }
     }
     fn key_generate(

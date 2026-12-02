@@ -324,6 +324,46 @@ mod tests {
             ]
         );
         published.extend(ordinary.published);
+
+        // A child that enabled signing after ordinary retirement can still govern its two
+        // local bindings. Signing remains bound to the same implementation and storage.
+        let signing = activate(
+            additions::MLDSA87_TRANSACTION_KEYS.module,
+            &ordinary.selection,
+            &published,
+        );
+        let mut signed_definitions = published.clone();
+        signed_definitions.extend(signing.published);
+        let signed_child = activate(MODULE, &signing.selection, &signed_definitions);
+        assert_eq!(
+            signed_child.selection.services_profile,
+            signing.selection.services_profile
+        );
+        assert_eq!(
+            signed_child.selection.installed_storage,
+            signing.selection.installed_storage
+        );
+        assert_eq!(
+            signed_child.selection.bindings.len(),
+            signing.selection.bindings.len()
+        );
+        for (before, after) in signing
+            .selection
+            .bindings
+            .iter()
+            .zip(&signed_child.selection.bindings)
+        {
+            if owner(&before.wire_id).is_some() {
+                assert_eq!(
+                    (&after.wire_id, after.interface),
+                    (&before.wire_id, before.interface)
+                );
+                assert_ne!(after.implementation, before.implementation);
+                assert_eq!(catalog.native_module(&after.implementation), Some(MODULE));
+            } else {
+                assert_eq!(after, before);
+            }
+        }
         let rebound = activate(MODULE, &ordinary.selection, &published);
         assert_eq!(rebound.selection, scoped.selection);
         published.extend(rebound.published);

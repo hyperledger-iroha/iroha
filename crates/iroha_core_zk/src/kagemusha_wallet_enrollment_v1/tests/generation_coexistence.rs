@@ -8,7 +8,8 @@
 //! simulated hardware key) or custody built here by the real model-credential owner. Hardware
 //! is the explicit software simulator: no attestation, Keystore or Secure Enclave claim.
 //!
-//! All tests need the authenticated Spartan program bundle and are ignored without it.
+//! Spartan tests require the authenticated program bundle. The orphan-resume tests exercise
+//! the model-credential owner directly and run without that bundle.
 
 use super::*;
 use crate::kagemusha_spartan_native::{FutureRuntime, native};
@@ -27,6 +28,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
+
+#[path = "generation_coexistence/orphan_resume.rs"]
+mod orphan_resume;
 
 type Res<T> = Result<T, String>;
 type Slot = KagemushaWalletSlotIdV1;
@@ -49,6 +53,12 @@ impl KagemushaWalletPlatformV1 for Hardware {
         s: &KagemushaWalletSlotIdV1,
     ) -> KagemushaWalletProbeV1<KagemushaDevicePublicKeyV1> {
         self.0.key_probe(s)
+    }
+    fn key_generation_binding(
+        &self,
+        s: &KagemushaWalletSlotIdV1,
+    ) -> Result<Option<KagemushaWalletKeyGenerationRequestV1>, KagemushaWalletUnavailableV1> {
+        self.0.key_generation_binding(s)
     }
     fn debit_confirmation_key(
         &self,
@@ -453,6 +463,35 @@ fn enroll<R: Root>(root: &R, g: &Gen, id: &[u8; 32]) -> Res<(Slot, Vec<u8>)> {
     };
     let e6 = e5_e6(&mut owner, g)?;
     Ok((slot, e6))
+}
+
+/// The issuer's signed statement that the E1 deadline of the permit retained by the resumed
+/// `dispatch` has passed. It states deadline passage only; Native establishes the custody.
+fn expiry_proof(f: &Fixture, dispatch: &PreKeyDispatchV1) -> Vec<u8> {
+    let accepted = dispatch.previous_permit.as_ref().expect("resumed dispatch");
+    let retained = KagemushaEnrollmentPermitV1::decode_canonical(
+        accepted,
+        &f.config.scheme,
+        &f.config.enrollment_certificate,
+    )
+    .unwrap();
+    let body = KagemushaEnrollmentExpiryProofBodyV1::new(
+        dispatch.request_id,
+        Sha256::digest(dispatch.encode().unwrap()).into(),
+        Sha256::digest(accepted).into(),
+        retained.body.attempt_id,
+        retained.body.challenge.challenge_digest(),
+        retained.body.expires_at_ms,
+        retained.body.expires_at_ms + 1,
+    );
+    let signature: P256Signature = signing_key(79).sign(&body.signing_message().unwrap());
+    enc(&KagemushaEnrollmentExpiryProofV1 {
+        body,
+        signature: KagemushaDeviceSignatureV1::from_der_normalizing_low_s(
+            signature.to_der().as_bytes(),
+        )
+        .unwrap(),
+    })
 }
 
 fn progress_name(progress: &EnrollmentProgressV1) -> &'static str {
@@ -1642,12 +1681,32 @@ fn crash_flow(d: &DeviceV1, g: &Gen) -> Res<()> {
     admit(d, g, &e6).map(drop)
 }
 
-/// After a crash and power loss: resume the same attempt, or let its holder abandon it and
-/// start again under a new issuer challenge. Either way a Spartan wallet must open.
+/// After a crash and power loss, what an application does on its next start with the same
+/// retained request: ask for the retained request, then resume; or release the request (the
+/// holder's abandonment or, for an accepted attempt that selected no slot, the issuer's
+/// expiry statement) and start again under a new issuer challenge. A refusal of both resume
+/// and release leaves the request blocked.
 fn recover_after_crash(d: &DeviceV1, g: &Gen) -> Res<&'static str> {
+    let begin = |owner: &mut Enrolling<KagemushaWalletSimFsV1>| {
+        PreKeyDispatchV1::decode(
+            &owner
+                .begin(&NEW_ID, &enc(&g.f.account), &enc(&g.f.asset))
+                .map_err(fail("begin"))?,
+        )
+        .map_err(fail("dispatch"))
+    };
     let resumed = (|| {
         let mut owner = spartan_owner(d, g)?;
-        match e1_e4(&mut owner, &g.f, &NEW_ID)? {
+        let dispatch = begin(&mut owner)?;
+        // Every retry first asks for the retained request.
+        owner.retained_request().map_err(fail("retained_request"))?;
+        let message = owner
+            .accept_permit(&permit(&g.f, &dispatch).encode_canonical().unwrap())
+            .map_err(fail("accept_permit"))?;
+        match owner
+            .authorize(&sign(&g.f, &message))
+            .map_err(fail("authorize"))?
+        {
             EnrollmentProgressV1::Evidence { .. } => {
                 let e6 = e5_e6(&mut owner, g)?;
                 drop(owner);
@@ -1660,21 +1719,24 @@ fn recover_after_crash(d: &DeviceV1, g: &Gen) -> Res<&'static str> {
         return Ok("resumed");
     }
     d.fs.restart();
-    // Start again: abandon whatever the attempt selected, then a new challenge.
-    let abandoned = (|| {
+    let released = (|| {
         let mut owner = spartan_owner(d, g)?;
-        owner
-            .begin(&NEW_ID, &enc(&g.f.account), &enc(&g.f.asset))
-            .map_err(fail("begin for abandonment"))?;
-        owner.abandon().map(drop).map_err(fail("abandon"))
+        let dispatch = begin(&mut owner)?;
+        match owner.abandon() {
+            Ok(_) => Ok(()),
+            Err(Error::Phase) if dispatch.previous_permit.is_some() => owner
+                .abandon_expired(&expiry_proof(&g.f, &dispatch))
+                .map(drop)
+                .map_err(fail("abandon_expired")),
+            Err(error) => Err(format!("abandon: {error:?}")),
+        }
     })();
     d.fs.restart();
+    released.map_err(|error| format!("resume: {resumed:?}; release: {error}"))?;
     let again = spartan_gen(None, 0x68);
     spartan_wallet(d, &again, &NEXT_ID)
         .map(|_| "restarted")
-        .map_err(|error| {
-            format!("resume: {resumed:?}; abandonment: {abandoned:?}; start again: {error}")
-        })
+        .map_err(|error| format!("resume: {resumed:?}; start again: {error}"))
 }
 
 /// (f) A Spartan enrollment and admission interrupted before every storage step, followed by
@@ -1690,6 +1752,8 @@ fn interrupted_spartan_enrollment_leaves_the_retained_wallet_identical_and_reope
         (Family::Apple, Residue::Enrolled),
         (Family::Android, Residue::Enrolled),
         (Family::Apple, Residue::Funded),
+        // A reinstalled device: no retained file, one surviving key and its anchor.
+        (Family::Apple, Residue::KeyOnlyOrphan),
     ];
     let limit: usize = std::env::var("KAGEMUSHA_COEXIST_CRASH_CASES")
         .ok()
@@ -1708,17 +1772,16 @@ fn interrupted_spartan_enrollment_leaves_the_retained_wallet_identical_and_reope
         let old = build_old(residue, family.0, 0x37);
         let old_slot = old.slot.unwrap();
         let old_scheme = old.f.config.scheme.scheme_id();
-        let view = classic_view(&old.d, old_scheme, &old_slot).unwrap();
+        let view = (residue != Residue::KeyOnlyOrphan)
+            .then(|| classic_view(&old.d, old_scheme, &old_slot).unwrap());
         if residue == Residue::Enrolled {
-            assert!(
-                view.selected_source.contains("pinned true"),
-                "{}",
-                view.selected_source
-            );
+            let source = &view.as_ref().unwrap().selected_source;
+            assert!(source.contains("pinned true"), "{source}");
         }
         old.d.fs.restart();
         let before = bytes_only(&sim_snapshot(&old.d));
         let old_key = old.d.platform.key_of(&old_slot).unwrap();
+        let old_anchor = old.d.platform.with(|s| s.anchors.get(&old_slot).cloned());
         let g = spartan_gen(None, 0x67);
         let mut reverse = Vec::new();
 
@@ -1754,18 +1817,41 @@ fn interrupted_spartan_enrollment_leaves_the_retained_wallet_identical_and_reope
                     "{label}"
                 );
                 assert_eq!(d.platform.key_of(&old_slot), Some(old_key), "{label}");
-                match classic_view(&d, old_scheme, &old_slot) {
-                    Ok(mut after) => {
-                        after.slots.clone_from(&view.slots);
-                        if after != view {
-                            reverse.push(format!(
-                                "{label}: {} / {} / {}",
-                                after.status, after.head_lookup, after.selected_source
-                            ));
+                match &view {
+                    Some(view) => match classic_view(&d, old_scheme, &old_slot) {
+                        Ok(mut after) => {
+                            after.slots.clone_from(&view.slots);
+                            if after != *view {
+                                reverse.push(format!(
+                                    "{label}: {} / {} / {}",
+                                    after.status, after.head_lookup, after.selected_source
+                                ));
+                            }
                         }
+                        Err(error) => reverse.push(format!("{label}: {error}")),
+                    },
+                    // The surviving key stays lost custody of its own scheme: never given a
+                    // directory, never initialized, its anchor never rewritten.
+                    None => {
+                        let answer = provider(&d, old_scheme)
+                            .and_then(|mut retained| {
+                                retained.status(&old_slot).map(drop).map_err(fail("status"))
+                            })
+                            .unwrap_err();
+                        if !answer.contains("LostCustody(KeyWithoutMarker)") {
+                            reverse.push(format!("{label}: {answer}"));
+                        }
+                        assert!(
+                            !d.fs.visible_dir(&kagemusha_wallet_slot_dir_v1(&old_slot)),
+                            "{label}"
+                        );
                     }
-                    Err(error) => reverse.push(format!("{label}: {error}")),
                 }
+                assert_eq!(
+                    d.platform.with(|s| s.anchors.get(&old_slot).cloned()),
+                    old_anchor,
+                    "{label}"
+                );
                 d.fs.restart();
                 // The Spartan side recovers without touching it.
                 match recover_after_crash(&d, &g) {

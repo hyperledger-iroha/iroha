@@ -1449,6 +1449,71 @@ fn callback_generation_recovery_preserves_original_none_unavailable_and_bounds()
 }
 
 #[test]
+fn callback_generation_binding_is_read_only_and_never_guessed() {
+    let state = CallbackState::default();
+    let adapter = unsafe { CallbackPlatform::new(callbacks(&state)) }.unwrap();
+    let slot = advance::KagemushaWalletSlotIdV1([9; 32]);
+    let answer = |tag, reason, bytes: Vec<u8>| {
+        *state.answer.lock().unwrap() = (
+            PlatformReply {
+                tag,
+                reason,
+                length: bytes.len(),
+                ..PlatformReply::default()
+            },
+            bytes,
+        );
+        adapter.key_generation_binding(&slot)
+    };
+    // The untouched default reply, as from a host that does not know the operation.
+    assert_eq!(adapter.key_generation_binding(&slot), Err(U::Platform(0)));
+    let mut recorded = vec![10; 32];
+    recorded.push(1);
+    assert_eq!(
+        answer(0, 0, recorded.clone()),
+        Ok(Some(advance::KagemushaWalletKeyGenerationRequestV1 {
+            challenge_digest: [10; 32],
+            profile: advance::KagemushaWalletKeyProfileV1::SecureElement,
+        }))
+    );
+    // No key, or a key that records no binding: nothing is known.
+    assert_eq!(answer(1, 0, vec![]), Ok(None));
+    assert_eq!(answer(2, 0, vec![]), Err(U::Locked));
+    assert_eq!(answer(2, 1, vec![]), Err(U::BeforeFirstUnlock));
+    // An Apple adapter that does not know the operation answers unavailable.
+    assert_eq!(answer(2, 4, vec![]), Err(U::Platform(0)));
+    // Malformed answers are unavailable, never a binding and never its absence.
+    let mut unknown_profile = recorded.clone();
+    unknown_profile[32] = 3;
+    for (tag, bytes) in [
+        (0, vec![]),
+        (0, recorded[..32].to_vec()),
+        (0, unknown_profile),
+        (1, vec![0]),
+        (2, vec![0]),
+        (3, vec![]),
+        (99, vec![]),
+    ] {
+        assert_eq!(answer(tag, 0, bytes), Err(U::Platform(0)));
+    }
+    // A reply longer than the offered capacity is dropped whole.
+    *state.answer.lock().unwrap() = (
+        PlatformReply {
+            tag: 0,
+            length: 34,
+            ..PlatformReply::default()
+        },
+        vec![],
+    );
+    assert_eq!(adapter.key_generation_binding(&slot), Err(U::Platform(0)));
+    let invocations = state.invocations.lock().unwrap();
+    assert!(!invocations.is_empty());
+    for (op, input, capacity) in invocations.iter() {
+        assert_eq!((*op, input.len(), *capacity), (14, 0, 33));
+    }
+}
+
+#[test]
 fn retained_intake_and_preparation_refusals_map_to_resource_without_reclassification() {
     use iroha_core_zk::kagemusha_wallet_intake_v1 as intake;
     let bytes = norito::encode_canonical(&vec![7u8; 128]).unwrap();

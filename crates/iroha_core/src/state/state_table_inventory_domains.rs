@@ -379,11 +379,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "Native implementation module selected for multisig registration at the account identity derived from its specification.",
-        literals: &[r"iroha.multisig.derived_registration.v1"],
-    },
-    OtherDomains {
-        usage: Use::Name,
         reason: "Immutable ML-DSA-87 transaction enrollment module and instruction wire identifiers used by the governed catalog and dispatch registry.",
         literals: &[
             r"iroha.transaction.mldsa87.key.set.v1",
@@ -1821,6 +1816,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.ironwood.identity-cutover.v1",
             r"iroha.ironwood.v1",
             r"iroha.kernel.v1",
+            r"iroha.multisig.derived_registration.v1",
             r"iroha.parameter.content_and_router_policy.v1",
             r"iroha.parameters.v1",
             r"iroha.permission.content_publish.v1",

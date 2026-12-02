@@ -386,6 +386,39 @@ pub(super) fn fresh_value(
     })
 }
 
+/// The list a `Value::ListRef` handle denotes. Every copy of a handle denotes the same cell, as
+/// every copy of a List handle denotes the same list at run time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ListCell {
+    /// Element type.
+    pub(super) element: Type,
+    /// Number of active elements.
+    pub(super) len: Poly,
+    /// One slot per unit of static capacity. Slots at or after `len` are inactive.
+    pub(super) items: Vec<Value>,
+}
+
+impl ListCell {
+    fn ite(arena: &mut Arena, cond: FormulaId, then: &Self, els: &Self) -> Modelled<Self> {
+        if then == els {
+            return Ok(then.clone());
+        }
+        if then.items.len() != els.items.len() {
+            return Err(Unsupported::new("one List has two capacities"));
+        }
+        Ok(Self {
+            element: then.element.clone(),
+            len: arena.ite(cond, then.len.clone(), els.len.clone()),
+            items: then
+                .items
+                .iter()
+                .zip(&els.items)
+                .map(|(a, b)| Value::ite(arena, cond, a, b))
+                .collect::<Modelled<_>>()?,
+        })
+    }
+}
+
 /// One symbolic execution state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct State {
@@ -393,6 +426,8 @@ pub(super) struct State {
     /// State-handle parameters and the durable names they denote.
     pub(super) handles: BTreeMap<String, String>,
     pub(super) durable: Durable,
+    /// The lists of this invocation, by handle.
+    pub(super) lists: BTreeMap<u32, ListCell>,
     /// Facts the program itself established.
     pub(super) path: Vec<FormulaId>,
     /// Facts that hold when the queued effects apply.
@@ -452,10 +487,21 @@ impl State {
         };
         let joined_path = join(path, &then.path, &els.path);
         let joined_commit = join(commit, &then.commit, &els.commit);
+        // A handle that both branches hold denotes one cell; a cell only one branch allocated is
+        // reachable only from values that branch produced.
+        let mut lists = els.lists.clone();
+        for (id, cell) in &then.lists {
+            let joined = match els.lists.get(id) {
+                Some(other) => ListCell::ite(arena, cond, cell, other)?,
+                None => cell.clone(),
+            };
+            lists.insert(*id, joined);
+        }
         Ok(Self {
             locals,
             handles: then.handles.clone(),
             durable: Durable::ite(arena, cond, &then.durable, &els.durable)?,
+            lists,
             path: joined_path,
             commit: joined_commit,
         })

@@ -36,7 +36,7 @@ use std::{
 
 /// Search limits of one implication. Both sides compute with the same terms, so an implication that
 /// holds has a short proof; a long search is spent on one that does not.
-const LIMITS: Limits = Limits {
+pub(super) const LIMITS: Limits = Limits {
     steps: 600,
     lemmas: 96,
     instances: 16,
@@ -123,6 +123,8 @@ fn describe(check: &Check) -> String {
 
 /// Aspects in the order they are reported.
 struct Aspects {
+    /// Paths the bytecode was split into that no input reaches.
+    unreachable: Aspect,
     covers_source: Aspect,
     covers_bytecode: Aspect,
     rejections: Aspect,
@@ -197,6 +199,9 @@ impl<'p, 'a> Sides<'p, 'a> {
             .keys()
             .chain(self.entry.durable.maps.keys());
         let mut aspects = Aspects {
+            unreachable: Aspect::new(
+                "every number the bytecode uses as a machine word is enumerated",
+            ),
             covers_source: Aspect::new("the bytecode returns wherever the source returns"),
             covers_bytecode: Aspect::new("the bytecode returns only where the source returns"),
             rejections: Aspect::new("the bytecode rejects with the error of the source"),
@@ -238,14 +243,27 @@ impl<'p, 'a> Sides<'p, 'a> {
                 End::Trap { path, reason, at } => {
                     trapped(machine, &mut aspects, &source, (path, reason, *at));
                 }
+                End::Unreachable { path, reason, at } => {
+                    let falsity = machine.arena.falsity();
+                    aspects.unreachable.push(
+                        path.clone(),
+                        falsity,
+                        format!("instruction {at}: {reason}"),
+                    );
+                }
             }
         }
-        let mut out = vec![
+        // Reported only when the bytecode was split on a number.
+        let mut out = Vec::new();
+        if !aspects.unreachable.goals.is_empty() {
+            out.push(aspects.unreachable);
+        }
+        out.extend([
             aspects.covers_source,
             aspects.covers_bytecode,
             aspects.rejections,
             aspects.result,
-        ];
+        ]);
         out.extend(aspects.durable.into_values());
         out.push(aspects.effects);
         // Nothing to prove is proved by the trivial goal, so every aspect has a certificate.

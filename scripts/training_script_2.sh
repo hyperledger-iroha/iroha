@@ -1122,7 +1122,7 @@ for run in $(seq 1 "$RUNS"); do
 
   clients_dir="$run_dir/clients"
   if [[ "$reuse_existing_run" == true ]]; then
-    if [[ ! -f "$clients_dir/sig1.toml" ]] || [[ ! -f "$clients_dir/sig2.toml" ]] || [[ ! -f "$clients_dir/sig3.toml" ]] || [[ ! -f "$clients_dir/multisig.toml" ]]; then
+    if [[ ! -f "$clients_dir/sig1.toml" ]] || [[ ! -f "$clients_dir/sig2.toml" ]] || [[ ! -f "$clients_dir/sig3.toml" ]]; then
       echo "[run $run] existing run dir is missing generated client configs under $clients_dir" >&2
       stop_localnet "$run_dir"
       cleanup_run_dir=""

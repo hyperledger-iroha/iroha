@@ -77,20 +77,24 @@ early feedback before Torii admission rejects the payload.
 
 ## Controller registration
 
-`MultisigRegister` still requires callers to supply the `account` field, but the
-on-chain controller id is derived from the multisig spec. Registration rekeys
-the supplied account to the canonical `AccountController::Multisig` identifier
-computed from the spec once validation succeeds.
+`MultisigRegister` names the account it registers: the canonical
+`AccountController::Multisig` identifier computed from the spec
+(`MultisigSpec::account_id`, `MultisigRegister::from_spec`). The transaction TTL
+is not part of the identifier. Any account may submit the registration; nothing
+recorded under another identity depends on it.
 
-- Tooling may still mint a fresh keypair for the `account` field and discard the
-  private key, because multisig controllers never sign transactions directly.
-- Newly registered controllers persist `multisig/spec` metadata and are rekeyed
-  to the canonical multisig account id.
+- Under the release addition `iroha.multisig.derived_registration.v1`
+  (`specs/runtime_upgrades.md`) any other `account` is refused, and only the
+  account itself may change the TTL of an existing registration.
+- A root that has not activated the addition executes the frozen baseline: it
+  also accepts another unregistered `account`, registers it without consulting
+  its controller and rekeys everything recorded under it to the derived
+  identifier. Clients therefore always send the derived identifier.
+- Newly registered controllers persist `multisig/spec` metadata.
 - Signatories do not have to be pre-registered. Missing signatory accounts are
   materialized during successful `MultisigRegister`/`AddSignatory` execution and
   tagged with `iroha:created_via = "multisig"` metadata.
-- JSON decoding errors when the `account` field is omitted, so clients must send
-  it even though the final account id is deterministic.
+- JSON decoding errors when the `account` field is omitted.
 - Signatories must be single-key accounts; nested multisig controllers are
   rejected.
 

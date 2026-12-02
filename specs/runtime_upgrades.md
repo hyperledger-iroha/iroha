@@ -951,6 +951,29 @@ Use the ordinary authenticated runtime draft, governance notice, provenance, val
 attestation and activation flow. This addition does not admit restricted asset homes on a
 Global root or qualify their independent read/write boundary.
 
+## Multisig registration
+
+The independent addition `iroha.multisig.derived_registration.v1` rebinds `iroha.custom`, the wire
+ID that carries the multisig instructions. The frozen baseline registers any unregistered anchor of
+a `MultisigRegister` without consulting its controller and rekeys everything recorded under it
+(alias leases, unclaimed bond entitlements, ownership) to the identity its specification derives,
+so any signer can take the state a removed or not yet registered identity left behind. It also
+lets any signer change the transaction TTL of an existing registration. The governed successor
+applies two checks.
+
+- After validating the specification, the handler requires the named account to equal the
+  derived identity before it changes any state. Registration therefore never rekeys an account.
+- Only the multisig account itself can authorize a change to its existing transaction TTL.
+
+Registration stays open to any signer, and every other instruction of the envelope keeps its
+predecessor's rules. The catalog compiles one successor for every native bundle that answers
+`iroha.custom` (baseline, Time, Ironwood, and each with the native services). The successor
+answers the same `iroha.custom` interface and preserves storage, services and containment.
+The successor and the native services can activate in either order. Time and Ironwood themselves
+are activated first, as for every addition that rebinds. No storage is installed, and a binary
+upgrade does not select the addition. Clients
+that name the derived identity (`MultisigRegister::from_spec`) work before and after it.
+
 ## Torii
 
 | Route | Result |

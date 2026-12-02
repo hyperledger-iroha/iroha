@@ -32,6 +32,8 @@ use std::{
     ops::Range,
 };
 
+mod lists;
+
 /// Largest number of simultaneous symbolic outcomes of one function.
 const MAX_OUTCOMES: usize = 256;
 /// Deepest unfolding of private functions.
@@ -197,6 +199,12 @@ pub(super) struct Machine<'p> {
     exact: bool,
     /// Conditions met by exact execution, in order.
     pub(super) checks: Vec<Check>,
+    /// Handle of the next list this machine allocates.
+    next_list: u32,
+    /// Functions that may change a list.
+    list_mutators: BTreeSet<String>,
+    /// Functions that may `pop` from a list.
+    list_poppers: BTreeSet<String>,
 }
 
 pub(super) type Outcomes = Vec<(State, Value)>;
@@ -227,6 +235,11 @@ impl<'p> Machine<'p> {
             call_depth: 0,
             exact: false,
             checks: Vec::new(),
+            next_list: 0,
+            list_mutators: lists::functions_calling(program, &lists::mutates_receiver),
+            list_poppers: lists::functions_calling(program, &|intrinsic| {
+                intrinsic == CompilerIntrinsic::ListPop
+            }),
         }
     }
 
@@ -352,7 +365,14 @@ impl<'p> Machine<'p> {
         } else {
             Durable::arbitrary(&mut self.arena, &mut self.fresh, self.program, &mut facts)?
         };
-        let mut locals = BTreeMap::new();
+        let mut state = State {
+            locals: BTreeMap::new(),
+            handles: BTreeMap::new(),
+            durable,
+            lists: BTreeMap::new(),
+            path: Vec::new(),
+            commit: Vec::new(),
+        };
         for param in &function.param_types {
             if param.is_state {
                 return Err(Unsupported::new(format!(
@@ -367,15 +387,12 @@ impl<'p> Machine<'p> {
                 &param.name,
                 &mut facts,
             )?;
-            locals.insert(param.name.clone(), value);
+            // Each decoded argument has lists of its own.
+            let value = self.materialize(&mut state, &param.ty, value)?;
+            state.locals.insert(param.name.clone(), value);
         }
-        Ok(State {
-            locals,
-            handles: BTreeMap::new(),
-            durable,
-            path: facts,
-            commit: Vec::new(),
-        })
+        state.path = facts;
+        Ok(state)
     }
 
     /// Every successful outcome of a function from an entry state.
@@ -468,6 +485,7 @@ impl<'p> Machine<'p> {
             locals: BTreeMap::new(),
             handles: BTreeMap::new(),
             durable,
+            lists: BTreeMap::new(),
             path: facts,
             commit: Vec::new(),
         };
@@ -640,7 +658,7 @@ impl<'p> Machine<'p> {
             TypedStatement::Let { name, value } => {
                 let mut out = Vec::new();
                 for (mut state, value) in self.eval(state, value)? {
-                    self.assign(&mut state, name, value);
+                    self.assign(&mut state, name, value)?;
                     out.push(state);
                 }
                 Flow::normal(out)
@@ -764,7 +782,7 @@ impl<'p> Machine<'p> {
                         "invariants on list traversal are not modelled; the loop is unrolled without them",
                     ));
                 }
-                self.traversal(state, key, map, body)?
+                self.list_traversal(state, key, map, body)?
             }
             TypedStatement::MapSet { map, key, value } => {
                 let name = typed_state_handle_name(map)
@@ -798,22 +816,25 @@ impl<'p> Machine<'p> {
     }
 
     /// Assign a local or a durable scalar.
-    fn assign(&mut self, state: &mut State, name: &str, value: Value) {
+    fn assign(&mut self, state: &mut State, name: &str, value: Value) -> Modelled<()> {
         let durable = state.durable_name(name);
-        if let Some(slot) = state.durable.scalars.get_mut(&durable) {
-            *slot = value;
+        if state.durable.scalars.contains_key(&durable) {
+            // Durable state stores the contents of a list, not its handle.
+            let stored = lists::contents(state, &value)?;
+            state.durable.scalars.insert(durable.clone(), stored);
             if self.migrating {
                 state.locals.insert(written(&durable), Value::Unit);
             }
-            return;
+            return Ok(());
         }
         if name == "_" {
-            return;
+            return Ok(());
         }
         // Rebinding a product replaces its flattened projections.
         let prefix = format!("{name}#");
         state.locals.retain(|local, _| !local.starts_with(&prefix));
         state.locals.insert(name.to_owned(), value);
+        Ok(())
     }
 
     fn bind(&mut self, state: &mut State, name: &str, value: Value) {
@@ -1020,9 +1041,17 @@ impl<'p> Machine<'p> {
         for (name, value) in &locals {
             let root = name.split('#').next().unwrap_or(name);
             if assigned.contains(name) || assigned.contains(root) {
-                let replaced = self.forget(value);
+                let replaced = self.forget(value)?;
                 arbitrary.locals.insert(name.clone(), replaced);
             }
+        }
+        if builtins::may_call_intrinsic(body, &self.list_mutators, &lists::mutates_receiver) {
+            // The lists the body changes through bindings of the enclosing code, or every list
+            // when a change goes through a binding of the body or a call.
+            let roots = lists::mutated_roots(body, &self.list_mutators)
+                .filter(|roots| roots.iter().all(|root| locals.contains_key(root)));
+            let changed = self.changeable_lists(&arbitrary, roots.as_ref());
+            self.forget_lists(&mut arbitrary, &changed)?;
         }
         if touches_durable {
             let mut facts = Vec::new();
@@ -1072,8 +1101,8 @@ impl<'p> Machine<'p> {
     }
 
     /// An arbitrary value of the same shape.
-    fn forget(&mut self, value: &Value) -> Value {
-        match value {
+    fn forget(&mut self, value: &Value) -> Modelled<Value> {
+        Ok(match value {
             Value::Unit => Value::Unit,
             Value::Scalar(_) => Value::Scalar(Poly::term(
                 self.arena
@@ -1083,22 +1112,25 @@ impl<'p> Machine<'p> {
                 let name = self.fresh.name("loop");
                 Value::Bool(self.arena.bool_var(&name))
             }
-            Value::Product(fields) => {
-                Value::Product(fields.iter().map(|field| self.forget(field)).collect())
-            }
+            Value::Product(fields) => Value::Product(
+                fields
+                    .iter()
+                    .map(|field| self.forget(field))
+                    .collect::<Modelled<_>>()?,
+            ),
             Value::Option { payload, .. } => {
                 let name = self.fresh.name("loop");
                 Value::Option {
                     some: self.arena.bool_var(&name),
-                    payload: Box::new(self.forget(payload)),
+                    payload: Box::new(self.forget(payload)?),
                 }
             }
             Value::Result { value, error, .. } => {
                 let name = self.fresh.name("loop");
                 Value::Result {
                     ok: self.arena.bool_var(&name),
-                    value: Box::new(self.forget(value)),
-                    error: Box::new(self.forget(error)),
+                    value: Box::new(self.forget(value)?),
+                    error: Box::new(self.forget(error)?),
                 }
             }
             Value::List { items, .. } => Value::List {
@@ -1106,58 +1138,18 @@ impl<'p> Machine<'p> {
                     self.arena
                         .var(&self.fresh.name("loop"), super::value::SCALAR_SORT),
                 ),
-                items: items.iter().map(|item| self.forget(item)).collect(),
+                items: items
+                    .iter()
+                    .map(|item| self.forget(item))
+                    .collect::<Modelled<_>>()?,
             },
-        }
-    }
-
-    fn traversal(
-        &mut self,
-        state: State,
-        key: &str,
-        list: &TypedExpr,
-        body: &TypedBlock,
-    ) -> Modelled<Flow> {
-        let outer: BTreeSet<String> = state.locals.keys().cloned().collect();
-        let mut done = Vec::new();
-        for (state, list) in self.eval(state, list)? {
-            let Value::List { len, items } = list else {
+            Value::ListRef(_) => {
+                // Which list the binding denotes in an arbitrary iteration is not known.
                 return Err(Unsupported::new(
-                    "traversal of something that is not a List",
+                    "a loop with an invariant rebinds a List binding of the enclosing code",
                 ));
-            };
-            let mut running = vec![state];
-            for (index, item) in items.iter().enumerate() {
-                let position = i64::try_from(index)
-                    .map_err(|_| Unsupported::new("list capacity is too large"))?;
-                let active = self.arena.lt(&Poly::int(position), &len);
-                let mut next = Vec::new();
-                for state in running {
-                    let mut finished = state.clone();
-                    let over = self.arena.not(active);
-                    finished.path.push(over);
-                    if over != self.arena.falsity() {
-                        done.push(finished);
-                    }
-                    if active == self.arena.falsity() {
-                        continue;
-                    }
-                    let mut inside = state;
-                    inside.path.push(active);
-                    inside.locals.insert(key.to_owned(), item.clone());
-                    let mut flow = self.scoped(inside, body)?;
-                    done.append(&mut flow.breaks);
-                    next.append(&mut flow.normal);
-                    next.append(&mut flow.continues);
-                }
-                running = Self::limit(next)?;
             }
-            done.extend(running);
-        }
-        for state in &mut done {
-            state.locals.retain(|name, _| outer.contains(name));
-        }
-        Ok(Flow::normal(Self::limit(done)?))
+        })
     }
 
     // ----- expressions --------------------------------------------------------------------------
@@ -1202,7 +1194,14 @@ impl<'p> Machine<'p> {
                 vec![(state, value)]
             }
             ExprKind::Ident(name) => {
+                let mut state = state;
                 let value = self.read(&state, name, &expr.ty)?;
+                // Each read of durable state has lists of its own.
+                let value = if state.locals.contains_key(name) {
+                    value
+                } else {
+                    self.materialize(&mut state, &expr.ty, value)?
+                };
                 vec![(state, value)]
             }
             ExprKind::Member { object, field } => {
@@ -1211,6 +1210,8 @@ impl<'p> Machine<'p> {
                     if let Some(value) = state.durable.scalars.get(&durable) {
                         let value = value.clone();
                         self.present(&state, &durable);
+                        let mut state = state;
+                        let value = self.materialize(&mut state, &expr.ty, value)?;
                         return Ok(vec![(state, value)]);
                     }
                 }
@@ -1481,19 +1482,15 @@ impl<'p> Machine<'p> {
                 };
                 let items: Vec<&TypedExpr> = items.iter().collect();
                 let mut out = Vec::new();
-                for (state, mut values) in self.eval_all(state, &items)? {
+                for (mut state, mut values) in self.eval_all(state, &items)? {
                     let len = i64::try_from(values.len())
                         .map_err(|_| Unsupported::new("list literal is too long"))?;
                     while values.len() < usize::from(capacity) {
                         values.push(placeholder(&mut self.arena, &element)?);
                     }
-                    out.push((
-                        state,
-                        Value::List {
-                            len: Poly::int(len),
-                            items: values,
-                        },
-                    ));
+                    let list =
+                        self.allocate(&mut state, (*element).clone(), Poly::int(len), values);
+                    out.push((state, list));
                 }
                 out
             }
@@ -1519,9 +1516,19 @@ impl<'p> Machine<'p> {
                 let label = builtins::typed_label("json_array", items.iter().copied());
                 self.json(state, &label, &items)?
             }
-            ExprKind::ListComprehension { .. } => {
-                return Err(Unsupported::new("list comprehensions are not modelled"));
-            }
+            ExprKind::ListComprehension {
+                expression,
+                item,
+                source,
+                condition,
+            } => self.list_comprehension(
+                state,
+                expression,
+                item,
+                source,
+                condition.as_deref(),
+                &expr.ty,
+            )?,
             ExprKind::Index { .. } => {
                 return Err(Unsupported::new("indexed reads are not modelled"));
             }
@@ -1866,10 +1873,15 @@ impl<'p> Machine<'p> {
         for (mut state, values) in self.eval_all(state, &[left, right])? {
             let (a, b) = (&values[0], &values[1]);
             let value = match op {
-                BinaryOp::Eq => Value::Bool(Value::equal(&mut self.arena, a, b)?),
-                BinaryOp::Ne => {
-                    let same = Value::equal(&mut self.arena, a, b)?;
-                    Value::Bool(self.arena.not(same))
+                BinaryOp::Eq | BinaryOp::Ne => {
+                    // Equality compares the active contents of lists.
+                    let (a, b) = (lists::contents(&state, a)?, lists::contents(&state, b)?);
+                    let same = Value::equal(&mut self.arena, &a, &b)?;
+                    Value::Bool(if op == BinaryOp::Eq {
+                        same
+                    } else {
+                        self.arena.not(same)
+                    })
                 }
                 BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                     let (a, b) = (a.scalar()?, b.scalar()?);
@@ -2020,7 +2032,8 @@ impl<'p> Machine<'p> {
         let mut facts = Vec::new();
         let value = fresh_value(&mut self.arena, &mut self.fresh, ty, hint, &mut facts)?;
         state.path.extend(facts);
-        Ok(value)
+        // A decoded result has lists of its own.
+        self.materialize(state, ty, value)
     }
 
     /// A deterministic function of its arguments about which nothing else is known.
@@ -2076,7 +2089,7 @@ impl<'p> Machine<'p> {
             arena.app(symbol, leaves.clone())
         })?;
         state.path.extend(facts);
-        Ok(value)
+        self.materialize(state, ty, value)
     }
 
     fn user_call(
@@ -2210,7 +2223,19 @@ impl<'p> Machine<'p> {
                 Durable::arbitrary(&mut self.arena, &mut self.fresh, self.program, &mut facts)?;
             state.path.extend(facts);
         }
+        // The callee reaches only the lists its arguments reach.
+        let reached = self.changeable_lists(&state, None);
+        if self.list_mutators.contains(&function.name) {
+            self.forget_lists(&mut state, &reached)?;
+        }
         let ret = function.ret_ty.clone().unwrap_or(Type::Unit);
+        if lists::contains_list(&ret) && !reached.is_empty() {
+            return Err(Unsupported::new(format!(
+                "`{}` returns a List and receives one; whether it returns a list it received is not \
+                 stated by its clauses",
+                function.name
+            )));
+        }
         let value = self.unknown(&mut state, &ret, &function.name)?;
         self.fresh.abstracted_since(mark);
         for clause in &function.spec.ensures {
@@ -2308,7 +2333,20 @@ impl<'p> Machine<'p> {
                     let value = match self.known(&state.path, cond) {
                         Some(true) => payload,
                         Some(false) => values[1].clone(),
-                        None => Value::ite(&mut self.arena, cond, &payload, &values[1])?,
+                        None => match Value::ite(&mut self.arena, cond, &payload, &values[1]) {
+                            Ok(value) => value,
+                            Err(_) => {
+                                // Different List handles: one outcome per case.
+                                let mut present = state.clone();
+                                present.path.push(cond);
+                                out.push((present, payload));
+                                let mut absent = state;
+                                let negated = self.arena.not(cond);
+                                absent.path.push(negated);
+                                out.push((absent, values[1].clone()));
+                                continue;
+                            }
+                        },
                     };
                     out.push((state, value));
                 }
@@ -2379,95 +2417,33 @@ impl<'p> Machine<'p> {
                 let exprs: Vec<&TypedExpr> = args.iter().collect();
                 self.opaque_call(state, "contract_at", &exprs, &expr.ty)
             }
-            I::ListLen => {
-                let mut out = Vec::new();
-                for (state, list) in self.eval(state, &args[0])? {
-                    let Value::List { len, .. } = list else {
-                        return Err(Unsupported::new("the length of a non-list"));
-                    };
-                    out.push((state, Value::Scalar(len)));
-                }
-                Ok(out)
-            }
-            I::ListGet => {
-                let mut out = Vec::new();
-                for (state, values) in self.eval_all(state, &[&args[0], &args[1]])? {
-                    let Value::List { len, items } = &values[0] else {
-                        return Err(Unsupported::new("an element of a non-list"));
-                    };
-                    let index = values[1].scalar()?.clone();
-                    let low = self.arena.le(&Poly::zero(), &index);
-                    let high = self.arena.lt(&index, len);
-                    let some = self.arena.and(vec![low, high]);
-                    let Some((last, rest)) = items.split_last() else {
-                        return Err(Unsupported::new("a list without capacity"));
-                    };
-                    let mut payload = last.clone();
-                    for (position, item) in rest.iter().enumerate().rev() {
-                        let position = i64::try_from(position)
-                            .map_err(|_| Unsupported::new("list capacity is too large"))?;
-                        let here = self.arena.eq(&index, &Poly::int(position));
-                        payload = Value::ite(&mut self.arena, here, item, &payload)?;
-                    }
-                    out.push((
-                        state,
-                        Value::Option {
-                            some,
-                            payload: Box::new(payload),
-                        },
-                    ));
-                }
-                Ok(out)
-            }
-            I::ListContains => {
-                let mut out = Vec::new();
-                for (state, values) in self.eval_all(state, &[&args[0], &args[1]])? {
-                    let Value::List { len, items } = &values[0] else {
-                        return Err(Unsupported::new("membership in a non-list"));
-                    };
-                    let mut cases = Vec::new();
-                    for (position, item) in items.iter().enumerate() {
-                        let position = i64::try_from(position)
-                            .map_err(|_| Unsupported::new("list capacity is too large"))?;
-                        let active = self.arena.lt(&Poly::int(position), len);
-                        let same = Value::equal(&mut self.arena, item, &values[1])?;
-                        cases.push(self.arena.and(vec![active, same]));
-                    }
-                    let any = self.arena.or(cases);
-                    out.push((state, Value::Bool(any)));
-                }
-                Ok(out)
-            }
-            I::ListWiden => {
-                let Type::List(element, capacity) = resolve_struct_type(&expr.ty) else {
-                    return Err(Unsupported::new("list widening without a List type"));
-                };
-                let mut out = Vec::new();
-                for (state, list) in self.eval(state, &args[0])? {
-                    let Value::List { len, mut items } = list else {
-                        return Err(Unsupported::new("widening of a non-list"));
-                    };
-                    while items.len() < usize::from(capacity) {
-                        items.push(placeholder(&mut self.arena, &element)?);
-                    }
-                    out.push((state, Value::List { len, items }));
-                }
-                Ok(out)
-            }
-            I::ListSet | I::ListPush | I::ListTrySet | I::ListTryPush | I::ListPop => Err(
-                Unsupported::new("list mutation is not modelled: list handles can be shared"),
-            ),
-            I::ListTake | I::ListEnumerate => Err(Unsupported::new(format!(
-                "`{}` is not modelled",
-                intrinsic.name().trim_start_matches("__kotodama_")
-            ))),
+            I::ListLen
+            | I::ListGet
+            | I::ListContains
+            | I::ListWiden
+            | I::ListTake
+            | I::ListEnumerate
+            | I::ListSet
+            | I::ListPush
+            | I::ListTrySet
+            | I::ListTryPush
+            | I::ListPop => self.list_intrinsic(state, intrinsic, args, expr),
             I::StatePage | I::StateTake => {
-                // A bounded scan returns some page; which entries it contains is not modelled.
+                // A bounded scan returns some of the current entries: which ones, in which order
+                // and whether it reached the end are not modelled.
                 let mut out = Vec::new();
-                for (mut state, _) in self.eval_all(state, &[&args[1], &args[2]])? {
+                for (mut state, values) in self.eval_all(state, &[&args[1], &args[2]])? {
                     let mark = self.fresh.mark();
                     let value = self.unknown(&mut state, &expr.ty, "page")?;
                     self.fresh.abstracted_since(mark);
+                    let items = match (&value, intrinsic) {
+                        (Value::Product(fields), I::StatePage) => fields.first().cloned(),
+                        _ => Some(value.clone()),
+                    };
+                    if let Some(items) = items {
+                        let limit = values[1].scalar()?.clone();
+                        self.page_entries(&mut state, &args[0], &limit, &items)?;
+                    }
                     out.push((state, value));
                 }
                 Ok(out)

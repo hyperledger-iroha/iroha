@@ -1,6 +1,8 @@
 //! Verification of complete sources: what is proved, refuted and refused.
 
 use super::{ObligationKind, ObligationStatus, VerificationOptions, VerificationReport};
+
+mod lists;
 use crate::{
     compiler::CompilerOptions,
     session::{CompileRequest, CompilerSession},
@@ -489,18 +491,22 @@ fn unmodelled_constructs_are_refused_not_skipped() {
     fails(
         r"
 seiyaku Lists {
-    view fn push(int value) authorize(anyone) -> int
+    view fn drain() authorize(anyone) -> int
         ensures(result == 1)
     {
-        var List<int, 4> items = [];
-        items.push(value);
-        items.len()
+        var List<int, 4> items = [1, 2];
+        var total = 0;
+        for item in items {
+            let _ = items.pop();
+            total += item;
+        }
+        total
     }
 }
 ",
         ObligationStatus::Unsupported,
         None,
-        "list mutation",
+        "`pop`",
     );
 }
 

@@ -156,7 +156,7 @@ pub struct ReleaseCatalog {
     /// Native bundles that answer `iroha.custom` and their multisig registration successors.
     pub(super) multisig_registration_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Reviewed predecessor ledger owner to its unique compiled Spartan composition.
-    pub(crate) spartan_predecessors: BTreeMap<DefinitionId, DefinitionId>,
+    pub(crate) spartan_predecessors: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// The kernel lifecycle addition composed over each compiled predecessor family, by the
     /// family's services profile (`kernel_lifecycle`).
     pub(super) runtime_lifecycle_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
@@ -954,6 +954,9 @@ impl ReleaseCatalog {
             None,
             None,
         )?;
+        // Signing publishes new retirement and floor owners for opted-in child roots.
+        // Compile their scoped bindings from these exact predecessor identities as well.
+        catalog.compile_child_retirement()?;
         catalog.compile_public_lane_signing()?;
         // Every native bundle of the release now exists.
         super::multisig_registration::compile(&mut catalog)?;
@@ -1512,8 +1515,7 @@ impl ReleaseCatalog {
             .find(|addition| addition.module == module)
             .ok_or_else(|| fail("not an addition of this release".to_owned()))?;
         let addition = if module == additions::KAGEMUSHA_SPARTAN.module {
-            selected_addition = self.spartan_for_selection(addition, current)?;
-            &selected_addition
+            self.spartan_for_selection(current)?
         } else if module == additions::RESTRICTED_DATASPACE_READ.module {
             selected_addition = super::restricted_dataspace_read::for_selection(self, current)?;
             &selected_addition

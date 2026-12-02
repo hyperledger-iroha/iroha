@@ -628,6 +628,10 @@ func kagemushaWalletCallbacksV1(_ platform: KagemushaWalletApplePlatformV1)
       case .none: reply.pointee.tag = 3 // No held successful return, never key absence.
       case .some(.alreadyPresent): break // Recovery cannot generate or claim a new result.
       }
+    case 14:
+      // Read-only: challenge32 then profile1 from the key label; tag1 is no known binding.
+      guard length == 0, auxiliary == 0 else { return }
+      probe(platform.keyGenerationBinding(parsed))
     case 2:
       switch platform.keySign(parsed, message: bytes) {
       case .success(let signature): success(signature)

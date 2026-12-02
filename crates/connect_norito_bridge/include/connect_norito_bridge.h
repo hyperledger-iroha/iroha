@@ -1968,7 +1968,10 @@ typedef struct {
        10 complete ascending unique nonzero32 key slots (at most4096, no truncation).
        13 readback only of this owner's retained successful generation return (input32/aux profile1/2):
        tag0 original SEC1 key, tag3 no held successful return (not key absence), tag2 unavailable.
-       slot32 is required for operations0..6 and13, null for operations7..10.
+       14 read only the generation binding the slot's existing key item records (no input, aux0):
+       tag0 challenge32 then profile1 (33 bytes), tag1 no known binding (no key, or a key that
+       records none; never a statement about another challenge), tag2 unavailable.
+       slot32 is required for operations0..6,13 and14, null for operations7..10.
        Never retain or exceed borrowed buffers. */
     void (*invoke)(void* context, uint32_t operation, const uint8_t* slot32,
                    const uint8_t* input, size_t input_len, uint32_t auxiliary,

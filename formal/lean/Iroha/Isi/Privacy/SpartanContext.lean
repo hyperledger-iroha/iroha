@@ -19,6 +19,13 @@ structure Descriptor where
   dependencies : List Nat
   deriving Inhabited
 
+/-- A compiled Spartan addition introduces three interfaces and rebinds the wallet ledger. -/
+structure Composition where
+  install : Nat
+  activate : Nat
+  unload : Nat
+  wallet : Nat
+
 structure Selection where
   bindings : List (Wire × Nat × Nat)
   active : List Nat
@@ -28,8 +35,8 @@ structure Selection where
   commitment : Nat
   services : Nat
   definitions : List (Nat × Descriptor)
-  /-- Release catalog entries for the four interfaces and selected module. -/
-  interfaces : Wire → Option Nat
+  /-- The release catalog's added and rebound interfaces for each compiled Spartan implementation. -/
+  composition : Nat → Option Composition
   spartanModule : Nat → Bool
   spartanStorage : Option Nat
 
@@ -37,9 +44,12 @@ def owner (s : Selection) (w : Wire) := (s.bindings.lookup w).map Prod.snd
 
 def selects (s : Selection) (w : Wire) : Bool := Id.run do
   let some id := owner s .wallet | return false
+  let some composition := s.composition id | return false
+  let required : List (Wire × Nat) :=
+    [(.install, composition.install), (.activate, composition.activate),
+     (.unload, composition.unload), (.wallet, composition.wallet)]
   return s.spartanModule id && owner s w == some id &&
-    [Wire.install,.activate,.unload,.wallet].all (fun k =>
-      (s.interfaces k).any (fun d => s.bindings.contains (k,d,id))) &&
+    required.all (fun (wire, interface) => s.bindings.contains (wire, interface, id)) &&
     s.spartanStorage.any s.storage.contains
 
 def executes (s : Selection) (id : Nat) : Bool :=

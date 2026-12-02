@@ -412,7 +412,8 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
     }
 
     /// Permanently release an Accepted E1 attempt under an issuer-authenticated expiry proof.
-    /// This path is valid only before Slot/E2 selection; ordinary `abandon` remains refusal-safe
+    /// This path is valid only before Slot/E2 selection, including an authorization interrupted
+    /// after its `PreIntent` phase and before its Slot; ordinary `abandon` remains refusal-safe
     /// for every Accepted attempt.
     ///
     /// # Errors
@@ -545,6 +546,14 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
                     }
                     // A durable holder abandonment before E2 legitimately has no intent.
                     if self.provider.is_abandoned_without_marker(&slot)? {
+                        continue;
+                    }
+                    // A surviving key with no file and no Phase or Slot binding, generated
+                    // for another issuer challenge, is no custody of this attempt.
+                    if self.provider.is_key_only_orphan_of_another_challenge(
+                        &slot,
+                        &permit.body.challenge.challenge_digest(),
+                    )? {
                         continue;
                     }
                     return Err(Error::Original("unselected custody intent lost"));

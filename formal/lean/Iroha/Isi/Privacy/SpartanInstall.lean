@@ -51,6 +51,9 @@ isi "iroha.kagemusha.spartan.programs.install.v1" where
    "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::pub(crate) fn install(",
    "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn mounted(",
    "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn selects(",
+   "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(crate) fn spartan_composition(",
+   "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(super) fn compile_kagemusha_spartan(",
+   "crates/iroha_core/src/runtime/catalog/additions.rs::pub const KAGEMUSHA_SPARTAN: Addition",
    "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::pub(crate) fn redemption_available(",
    "crates/iroha_core/src/runtime/obligations.rs::pub(crate) fn can_admit_with_completion(",
    "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::pub(super) fn require_verifier_manager("]

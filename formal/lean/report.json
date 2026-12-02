@@ -29030,6 +29030,10 @@
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::impl Execute for iroha_data_model::isi::kagemusha_wallet::spartan::ActivateKagemushaSpartanV1",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::pub(crate) fn activate(",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn mounted(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn selects(",
+    "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(crate) fn spartan_composition(",
+    "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(super) fn compile_kagemusha_spartan(",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const KAGEMUSHA_SPARTAN: Addition",
     "crates/iroha_core/src/state.rs::pub(crate) fn register_kagemusha_suffix_proofs(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub(super) fn activate_verified(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn apply(&mut self, batch: Batch)"
@@ -29116,6 +29120,9 @@
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::pub(crate) fn install(",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn mounted(",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn selects(",
+    "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(crate) fn spartan_composition(",
+    "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(super) fn compile_kagemusha_spartan(",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const KAGEMUSHA_SPARTAN: Addition",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::pub(crate) fn redemption_available(",
     "crates/iroha_core/src/runtime/obligations.rs::pub(crate) fn can_admit_with_completion(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::pub(super) fn require_verifier_manager("
@@ -29201,6 +29208,10 @@
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::impl Execute for iroha_data_model::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::pub(crate) fn unload(",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn mounted(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn selects(",
+    "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(crate) fn spartan_composition(",
+    "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(super) fn compile_kagemusha_spartan(",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const KAGEMUSHA_SPARTAN: Addition",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub(super) fn settle_unload(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::fn prior_payout(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn apply(&mut self, batch: Batch)",
@@ -35266,10 +35277,10 @@
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Witness.AccountRekey.multisig_register_succeeds",
+     "id": "Iroha.Isi.Witness.AccountRekey.registration_and_owner_replay_succeed",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Registry.MultisigRegister.exec Iroha.Isi.Witness.AccountRekey.codec Iroha.Isi.Witness.AccountRekey.bob\n        Iroha.Isi.Witness.AccountRekey.registerArgs).succeeds\n    Iroha.Isi.Witness.AccountRekey.registerWorld =\n  true",
+     "title": "(Iroha.Isi.Registry.MultisigRegister.exec Iroha.Isi.Witness.AccountRekey.codec Iroha.Isi.Witness.AccountRekey.bob\n          Iroha.Isi.Witness.AccountRekey.registerArgs).succeeds\n      Iroha.Isi.Witness.AccountRekey.registerWorld =\n    true ∧\n  (Iroha.Isi.Registry.MultisigRegister.exec Iroha.Isi.Witness.AccountRekey.codec Iroha.Isi.Witness.AccountRekey.bob\n            Iroha.Isi.Witness.AccountRekey.derivedArgs).succeeds\n        Iroha.Isi.Witness.AccountRekey.successorWorld =\n      true ∧\n    Option.map Prod.fst\n        (Iroha.Isi.Witness.AccountRekey.ownerReplayTtls.run Iroha.Isi.Witness.AccountRekey.successorWorld).toOption =\n      some (some 3600, some 7200)",
      "location": null,
      "axioms": [
       "Classical.choice",

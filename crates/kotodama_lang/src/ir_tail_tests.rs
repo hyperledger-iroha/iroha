@@ -86,3 +86,38 @@ fn wrapping_builtins_have_distinct_ir() {
         1
     );
 }
+#[test]
+fn durable_list_reads_are_not_cached() {
+    // A durable value is a snapshot. A list handle can change after it was read or written, so
+    // every read of a list-bearing durable value decodes a list of its own; other values are
+    // decoded once per block.
+    let program = parse(include_str!(
+        "ir/test_sources/durable_list_reads_are_not_cached_1.ko"
+    ))
+    .expect("parse durable list reads");
+    let program = lower(&analyze(&program).expect("analyze durable list reads"))
+        .expect("lower durable list reads");
+    let state_reads = |name: &str| {
+        let function = program
+            .functions
+            .iter()
+            .find(|function| function.name == name)
+            .expect("lowered function");
+        function
+            .blocks
+            .iter()
+            .flat_map(|block| block.instrs.iter())
+            .filter(|instruction| matches!(instruction, Instr::StateGet { .. }))
+            .count()
+    };
+    // One block: `saved` is decoded for each read, `total` once.
+    assert_eq!(state_reads("reads"), 3);
+    // The written handle is not reused: `copy` decodes the stored contents.
+    assert_eq!(state_reads("writes"), 1);
+    assert!(caches_state_value(&Type::Int));
+    assert!(!caches_state_value(&Type::List(Box::new(Type::Int), 4)));
+    assert!(!caches_state_value(&Type::Option(Box::new(Type::List(
+        Box::new(Type::Int),
+        2
+    )))));
+}

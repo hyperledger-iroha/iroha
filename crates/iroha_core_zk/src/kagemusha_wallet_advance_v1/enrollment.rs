@@ -440,9 +440,14 @@ where
         }
     }
 
-    /// Locate a unique durable original intent; never create a slot or generation grant.
+    /// Locate a unique durable original intent before any slot is selected for `challenge`;
+    /// never create a slot or generation grant. Of the slots without an intent, a positive
+    /// key-only orphan (no directory, no Phase or Slot binding) whose own generation binding
+    /// names another issuer challenge is outside the search. A key bound to this challenge
+    /// and a key with no known binding stay lost custody.
     /// # Errors
-    /// Unknown storage, changed original dates/profile, or an ambiguous intent.
+    /// Unknown storage or key-store answers, changed original dates/profile, an ambiguous
+    /// intent, or lost custody of a slot inside the search.
     pub(crate) fn enrollment_slot(
         &mut self,
         challenge: &KagemushaWalletEnrollmentChallengeV1,
@@ -452,8 +457,9 @@ where
         self.enrollment_slot_for_new_incarnation(challenge, profile, dates, None)
     }
 
-    // Only a checked generation owner supplies a selected new slot. Strict recovery callers
-    // cannot exclude an orphan from lookup, and the selected slot itself is never excluded.
+    // Only a checked generation owner supplies a selected new slot, which is never excluded.
+    // Without one, only the key's own generation binding tells the key of an earlier
+    // installation from this attempt's key whose selection was lost.
     fn enrollment_slot_for_new_incarnation(
         &mut self,
         challenge: &KagemushaWalletEnrollmentChallengeV1,
@@ -488,11 +494,19 @@ where
                         error @ KagemushaWalletProviderErrorV1::LostCustody(
                             super::KagemushaWalletLostCustodyV1::KeyWithoutMarker,
                         ),
-                    ) if selected.is_some_and(|selected| *selected != slot) => {
+                    ) if selected.is_none_or(|selected| *selected != slot) => {
                         // R10 remains lost custody. Only a platform-only alias with no
                         // directory and no Phase/Slot binding (checked by status) is outside
                         // this new incarnation's intent search. Never initialize its key.
-                        if self.key_only_orphan(&slot)?.is_some() {
+                        let outside = if selected.is_some() {
+                            self.key_only_orphan(&slot)?.is_some()
+                        } else {
+                            self.is_key_only_orphan_of_another_challenge(
+                                &slot,
+                                &challenge.challenge_digest(),
+                            )?
+                        };
+                        if outside {
                             continue;
                         }
                         return Err(error);

@@ -621,11 +621,12 @@
     "exact_decimal_constants_fold_and_invalid_arithmetic_is_diagnosed",
     "native_event_lowering_captures_each_field_once_before_emission",
     "rounded_numeric_division_is_constant_folded_or_one_numeric_round_instruction",
-    "wrapping_builtins_have_distinct_ir"
+    "wrapping_builtins_have_distinct_ir",
+    "durable_list_reads_are_not_cached"
   ],
   "test_leaves": {
     "public": "cfed705f16dedfb2b285f2c471a4568abddad4fda0769e8dc0111490c4a73d78",
-    "tail": "57a81a87cdf5a70ea8a8235c369cb42689a508c428f182d16e0f75b909e3b801"
+    "tail": "500b2e589bebc8a5dbf8f3b1eca560c5610894b3c81419a9db49342c71ecd82e"
   },
   "assets": [
     {
@@ -963,6 +964,12 @@
       "owner": "crates/kotodama_lang/src/ir_tail_tests.rs",
       "bytes": 273,
       "sha256": "818b1e1d07e82ffcca9780b5c360828eb7ece0e530778f8d20e5f2bd2e4742cc"
+    },
+    {
+      "path": "crates/kotodama_lang/src/ir/test_sources/durable_list_reads_are_not_cached_1.ko",
+      "owner": "crates/kotodama_lang/src/ir_tail_tests.rs",
+      "bytes": 510,
+      "sha256": "d18846af06dde1f14190dbf210beda7ea31a7c796c41aef6aaf3244b56c54da2"
     }
   ],
   "helpers": [
@@ -1952,7 +1959,7 @@
   "map_fallback_routes": [],
   "take2_routing_sha256": "b1650954f4a7561a74585cf95f8896cbf504b7a828e957ddb4caaf2cc2d06c11",
   "source": {
-    "bytes": 436703,
-    "sha256": "359388c7346cb911a8e567a32c058256cf1d8ea576846a37c4a1e4993fddc8d3"
+    "bytes": 437844,
+    "sha256": "6ca50ee487ac369a35cc46fff737d9bc4d495058e9ace21ffcee8d0eaa893355"
   }
 }

@@ -1610,6 +1610,24 @@ fn encode_aggregate_state_value(ctx: &mut LowerCtx, value: Temp, ty: &Type) -> O
     });
     Some(dest)
 }
+/// Whether a decoded durable value may be reused by later reads in the same block.
+///
+/// A durable value is a snapshot: every read of a type that contains a `List` must yield lists of
+/// its own, and a write must not leave the written handle behind for a later read, because a list
+/// handle can be mutated after it was read or written.
+fn caches_state_value(ty: &Type) -> bool {
+    fn contains_list(ty: &Type) -> bool {
+        match semantic::resolve_struct_type(ty) {
+            Type::List(..) => true,
+            Type::Option(inner) | Type::Secret(inner) => contains_list(&inner),
+            Type::Result(ok, error) => contains_list(&ok) || contains_list(&error),
+            Type::Tuple(items) => items.iter().any(contains_list),
+            Type::Struct { fields, .. } => fields.iter().any(|(_, ty)| contains_list(ty)),
+            _ => false,
+        }
+    }
+    !contains_list(ty)
+}
 fn load_state_value_word(ctx: &mut LowerCtx, table: Temp, index: &mut usize) -> Option<Temp> {
     let index_i16 = i16::try_from(*index).ok()?;
     let imm = ivm_abi::state_value::DECODED_STATE_VALUE_TABLE_OFFSET.checked_add(
@@ -4072,7 +4090,9 @@ fn lower_statement(
                 || ctx.state_runtime_roots.contains_key(name)
             {
                 emit_state_set(ctx, name, &value.ty, t);
-                ctx.state_value_cache.insert(name.clone(), t);
+                if caches_state_value(&value.ty) {
+                    ctx.state_value_cache.insert(name.clone(), t);
+                }
             } else {
                 vars.insert(name.clone(), t);
             }
@@ -6911,7 +6931,9 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                     return value;
                 }
                 if let Some(value) = lower_state_binding_value(ctx, name, &expr.ty) {
-                    ctx.state_value_cache.insert(name.clone(), value);
+                    if caches_state_value(&expr.ty) {
+                        ctx.state_value_cache.insert(name.clone(), value);
+                    }
                     return value;
                 }
             }
@@ -7337,7 +7359,9 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                         return value;
                     }
                     if let Some(value) = lower_state_binding_value(ctx, &name, &expr.ty) {
-                        ctx.state_value_cache.insert(name.clone(), value);
+                        if caches_state_value(&expr.ty) {
+                            ctx.state_value_cache.insert(name.clone(), value);
+                        }
                         return value;
                     }
                 }

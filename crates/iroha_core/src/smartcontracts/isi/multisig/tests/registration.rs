@@ -5,7 +5,6 @@ use iroha_data_model::{
     account::AccountAddress,
     sns::{NameControllerV1, NameRecordV1},
 };
-use iroha_model_base::metadata::Metadata;
 
 /// A State whose root executes the frozen baseline, or the successor when `derived` holds.
 fn registration_state(derived: bool) -> State {
@@ -255,19 +254,30 @@ fn only_the_account_changes_its_ttl_under_the_successor() {
 #[test]
 fn executor_applies_the_selected_rules_to_the_multisig_envelope() {
     for derived in [false, true] {
-        let state = registration_state(derived);
-        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
-        let mut tx = block.transaction();
         let signer = new_account_id(&checked_keypair());
         let anchor = new_account_id(&checked_keypair());
-        let instruction: InstructionBox = MultisigRegister::new(anchor, None, sole(&signer)).into();
+        let world = World::with([], [Account::new(signer.clone()).build(&signer)], []);
+        if derived {
+            crate::runtime::activate_additions_for_testing(&world, MULTISIG_REGISTRATION.module)
+                .expect("activate derived multisig registration");
+        }
+        let state = runtime_state(world, ChainId::from("multisig-envelope"), None);
+        let mut block = state.block(runtime_header(&state, 0));
+        let mut tx = block.transaction_for_callback_testing();
         let executor = tx.world.executor.clone();
-        assert_eq!(
-            executor
-                .execute_instruction(&mut tx, &signer, &instruction)
-                .is_ok(),
-            !derived,
-        );
+        let foreign: InstructionBox = MultisigRegister::new(anchor, None, sole(&signer)).into();
+        let outcome = executor.execute_instruction(&mut tx, &signer, &foreign);
+        if derived {
+            let error = outcome.expect_err("the successor refuses a foreign anchor");
+            assert!(
+                error
+                    .to_string()
+                    .contains("must name the identity its specification derives"),
+                "unexpected rejection: {error}"
+            );
+        } else {
+            outcome.expect("the frozen baseline accepts any unregistered anchor");
+        }
         let own: InstructionBox = MultisigRegister::from_spec(None, sole(&signer))
             .expect("identity")
             .into();

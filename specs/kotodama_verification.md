@@ -106,7 +106,11 @@ invariant need not hold at nested calls.
 
 A loop `invariant` must hold when the loop starts and after every iteration. Without one, the
 verifier unrolls the loop completely when its bound is at most 64 iterations. A traversal of a
-`List` is always unrolled to the list's static capacity and takes no invariant.
+`List` is always unrolled to the list's static capacity and takes no invariant. A loop with an
+invariant starts an arbitrary iteration with arbitrary contents for every list its body may change
+through a binding of the enclosing code (every list the enclosing code reaches when a change goes
+through a call or a binding of the body); rebinding a `List` binding of the enclosing code in such
+a loop, or changing a list of lists there, is `unsupported`.
 
 ### 2.4 `prove`
 
@@ -127,12 +131,13 @@ quotient, a partial decoder) is an obligation that stays unproved.
 
 A `spec` uses the pure fragment of the language: literals, parameters, locals, constants, durable
 state reads, `map.get`, `map.contains`, field access, arithmetic, comparison, Boolean operators,
-conditionals, `match`, `Option`/`Result` construction and inspection, list length and element reads,
-immutable `context::` values and effect-free private functions (which are unfolded). It adds:
+conditionals, `match`, `Option`/`Result` construction and inspection, list `len`, `get` and
+`contains`, immutable `context::` values and effect-free private functions (which are unfolded). It
+adds:
 
 | Form | Meaning |
 | --- | --- |
-| `old(e)` | `e` in the entry state |
+| `old(e)` | `e` in the entry state; a list that existed at entry has its entry contents |
 | `result` | the returned value |
 | `implies(a, b)` | `b` whenever `a`; `b` is only meaningful under `a` |
 | `forall(T x: p)`, `exists(T x: p)` | quantification over every value of `T` |
@@ -176,8 +181,28 @@ and makes the effect ledger arbitrary from that point, because the callee may qu
 authority admits. `old(…)` still denotes the entry ledger.
 
 A quantifier over an opaque type ranges over the codes of that type's values, and one over a numeric
-type over that type's domain. Lists are values: reading, comparing and traversing them is modelled,
-mutating them is not, because list handles can be shared.
+type over that type's domain.
+
+A `List` is a handle to a list, as in the engine: a binding, a field, a payload, an element and an
+argument or result of exact capacity copy the handle, so `set`, `push`, `pop` and their `try_`
+forms through one copy are visible through every other, including the caller's copy of a list a
+private function received. A literal, a comprehension, `take`, `enumerate` and a widening make a
+new outer list whose elements keep their handles. Durable state, encoded arguments and results,
+events and calls to another seiyaku hold the contents a list has when they are stored or encoded;
+each read of durable state and each decoded value has lists of its own. A traversal or a
+comprehension takes its list and length once and reads each element when it reaches it. Equality
+and `contains` compare active contents. Checked `set` and `push` reject with
+`kotodama::ListError` (`IndexOutOfBounds = 1`, `CapacityExceeded = 2`); under `#[verified]` each is
+a `bounds` obligation. A private function used through its clauses may change every list its
+arguments reach, which the caller then knows only through `ensures`; one that receives a list and
+returns a value holding a list is `unsupported`, because its clauses do not say whether it returns
+a list it received. A traversal or comprehension whose body may `pop` is `unsupported`: the
+removed slot holds zero words, which need not be a value of the element type.
+
+`map.page(after:, limit:)` and `map.take(limit)` return at most `limit` items, each a distinct key
+that is present in the map when the scan runs, with its value then. Which entries a page holds,
+their order, and whether the scan reached the end are not modelled: the scan examines at most 64
+positions, removed entries included, so a short page need not be the last.
 
 Values are modelled as follows. `int` is an integer in `-2^511 ..= 2^511 - 1`; `decimal` and
 `quantity` are rationals that are whole multiples of `10^-28` with `quantity ≥ 0`. Checked arithmetic
@@ -206,7 +231,7 @@ its source range. It is never skipped.
 | `prove` | the stated fact holds |
 | `arithmetic` | Level 1: a checked operation stays in its domain |
 | `division` | Level 1: a divisor is nonzero and an exact quotient exists |
-| `bounds` | Level 1: a list operation is in range |
+| `bounds` | Level 1: a checked list `set` or `push` is in range |
 | `presence` | Level 1: a durable scalar has been initialized; in a `kaizen`, one it has not written may predate the migration |
 | `bytecode` | Level 3: the emitted bytecode implements the source (section 9) |
 
@@ -363,6 +388,7 @@ clauses and invariants are not used. Then the kernel proves, for every path:
 | the result is the source result | the decoded result table is the returned value |
 | `x` is left as the source leaves it | equality of every durable scalar, and of every map at an arbitrary key |
 | the queued ledger effects are those of the source | the same sequence of instructions and events, with the same arguments |
+| every number the bytecode uses as a machine word is enumerated | no input reaches the path a split on a number leaves out (only when there is one) |
 
 Kind, authorization, triggers, argument and result schemas, permissions, error types, events and
 durable state declared by the artifact must be those of the source. Refutations carry a counterexample; a difference that rests
@@ -375,14 +401,20 @@ arithmetic, comparison, conversion and rounding; branches, counted loops that un
 bounds, private calls; products, `Option`, `Result`, enums and nominal errors as values, arguments,
 results and stored values; durable scalars and `StateMap` read, write, removal and membership;
 identifier, text and number literals; context values; asset and NFT transfer, mint and burn, account
-and NFT metadata, role grants and domain registration; events; JSON construction; hashes and lengths.
+and NFT metadata, role grants and domain registration; events; JSON construction; hashes and lengths;
+lists a function allocates, read, changed, copied and traversed, including through shared handles.
+A number that is not constant and becomes a machine word, such as a list position, is split into
+one path per value in `0..=64`; the path where it is none of them is kept out only when the kernel
+proves its facts contradictory, and that proof is reported as `every number the bytecode uses as a
+machine word is enumerated`.
 
-Not covered, and reported as `unsupported`: lists, cursors, pages and bounded scans; calls to another
-seiyaku; recoverable numeric operations (`try_from`) and decimal-to-integer rounding; private
-(`Secret`) values and the zero-knowledge host calls; other ledger operations and ledger queries;
-JSON readers and generic encodings; raw state paths; bytes accessed as words; loops whose bound is
-not constant; functions with more than 1,024 bytecode paths, 256 joined source outcomes or 4,096
-iterations of one loop.
+Not covered, and reported as `unsupported`: lists as public arguments, results or durable state;
+numbers that become machine words outside `0..=64`; cursors, pages and bounded scans; calls to another seiyaku;
+recoverable numeric operations (`try_from`) and decimal-to-integer rounding; private (`Secret`)
+values and the zero-knowledge host calls; other ledger operations and ledger queries; JSON readers
+and generic encodings; raw state paths; bytes accessed as words; loops whose bound is not constant;
+functions with more than 1,024 bytecode paths, 256 joined source outcomes or 4,096 iterations of one
+loop.
 
 The result relies on the symbolic executor (`kotodama_lang::verify::bytecode`) describing the
 instructions, the host calls and the calling convention as the engine executes them, on the source

@@ -548,6 +548,22 @@ pub trait KagemushaWalletPlatformV1: Send + Sync {
         slot: &KagemushaWalletSlotIdV1,
     ) -> KagemushaWalletProbeV1<KagemushaDevicePublicKeyV1>;
 
+    /// The generation request that the existing payment key of `slot` durably records with the
+    /// key itself: the issuer challenge digest and profile it was generated for. Apple keeps
+    /// both in the key item's label, where they outlive every application file. `None` means
+    /// that no binding is known: no key, a key that records none, or an adapter that does not
+    /// know the question. It is never a statement that the key belongs to another challenge.
+    /// This read never creates, signs with, replaces or deletes a key.
+    ///
+    /// # Errors
+    /// Returns unavailable when the key store gives no answer.
+    fn key_generation_binding(
+        &self,
+        _slot: &KagemushaWalletSlotIdV1,
+    ) -> Result<Option<KagemushaWalletKeyGenerationRequestV1>, KagemushaWalletUnavailableV1> {
+        Ok(None)
+    }
+
     /// Read the separate local user-presence key from the platform's own protected namespace.
     /// The adapter must authenticate a nonexportable, hardware-generated P-256 key whose
     /// signing ACL requires strong biometric or device-credential authentication. This
@@ -751,6 +767,12 @@ impl<P: KagemushaWalletPlatformV1> KagemushaWalletPlatformV1 for std::sync::Arc<
         s: &KagemushaWalletSlotIdV1,
     ) -> KagemushaWalletProbeV1<KagemushaDevicePublicKeyV1> {
         (**self).key_probe(s)
+    }
+    fn key_generation_binding(
+        &self,
+        s: &KagemushaWalletSlotIdV1,
+    ) -> Result<Option<KagemushaWalletKeyGenerationRequestV1>, KagemushaWalletUnavailableV1> {
+        (**self).key_generation_binding(s)
     }
     fn debit_confirmation_key(
         &self,
