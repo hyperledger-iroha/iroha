@@ -127,12 +127,8 @@ impl PrivateSettlementCarrierBindingV1 {
     }
 }
 
-/// Derive the optional one-shot carrier identity from a signed transaction.
-///
-/// Ordinary transactions return `Ok(None)`. If a carrier is present, the
-/// executable must contain that carrier and nothing else, the signed authority
-/// must be the manifest sponsor, and the signed fee intent must be byte-for-byte
-/// equal to the manifest fee intent.
+/// Derive a signed carrier binding under the original authorization in fixtures.
+#[cfg(test)]
 pub fn signed_private_settlement_carrier_binding_v1(
     transaction: &SignedTransaction,
 ) -> Result<Option<PrivateSettlementCarrierBindingV1>, ValidationFail> {
@@ -141,6 +137,13 @@ pub fn signed_private_settlement_carrier_binding_v1(
     })
 }
 
+/// Derive the optional one-shot carrier identity from a signed transaction.
+///
+/// Ordinary transactions return `Ok(None)`. If a carrier is present, the
+/// executable must contain that carrier and nothing else, the signed authority
+/// must be the manifest sponsor, and the signed fee intent must be byte-for-byte
+/// equal to the manifest fee intent.
+///
 /// Resolve the root's signature geometry only for a new Register continuation reservation.
 pub(crate) fn signed_private_settlement_carrier_binding_with_authorization(
     transaction: &SignedTransaction,

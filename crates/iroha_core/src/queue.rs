@@ -1274,6 +1274,7 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
         &mut self,
         transaction: &AcceptedTransaction<'_>,
     ) -> Result<(), Error> {
+        crate::sumeragi::lanes::routing::check_new_signing_route(self.view, transaction)?;
         if let Some(signed) = transaction.external() {
             crate::runtime::ironwood::admission::transaction(
                 signed,
@@ -3994,6 +3995,7 @@ impl Queue {
         tx: &AcceptedTransaction<'_>,
         state_view: &StateView<'_>,
     ) -> Result<LocalRoutingPlan, RoutingResolveError> {
+        crate::sumeragi::lanes::routing::check_new_signing_route(state_view, tx)?;
         let hash = tx.hash_as_entrypoint();
         if let Some(tracked) = self.txs.get(&hash).map(|entry| entry.value().clone()) {
             // The identity lookup matched the canonical hash. Byte-identical canonical frames
@@ -4110,6 +4112,16 @@ impl Queue {
             .with_deferred_refund_notifications(|_| {
                 let _lifecycle_guard = state.lock_lane_lifecycle_work_admission();
                 let nexus = self.sync_nexus_routing_with_state(state, &mut retired_state)?;
+                if payload
+                    .metadata
+                    .get(iroha_data_model::transaction::mldsa87::DEFINITION_METADATA_KEY)
+                    .is_some()
+                {
+                    crate::sumeragi::lanes::routing::check_new_signing_route(
+                        &state.view(),
+                        payload,
+                    )?;
+                }
                 let plan = self
                     .router
                     .read()

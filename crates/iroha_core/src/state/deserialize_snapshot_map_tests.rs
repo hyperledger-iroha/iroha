@@ -558,11 +558,12 @@ fn a_world_without_its_uninstalled_members_restores_them_empty() {
                 .expect("uninstalled members")
                 .members;
         uninstalled.sort_unstable();
-        let mut added = [TABLE, CELL].map(|field| field.strip_prefix("world.").unwrap());
+        let mut added = [TABLE, CELL, "world.runtime_generic_values"]
+            .map(|field| field.strip_prefix("world.").unwrap());
         added.sort_unstable();
         assert_eq!(
             uninstalled, added,
-            "the members an addition adds stay uninstalled until a change set activates it"
+            "the test addition and the independent generic-carrier backing stay uninstalled"
         );
         let members = json_object_members(&encoded).unwrap();
         let written: Vec<String> = members
@@ -602,13 +603,24 @@ fn a_world_without_its_uninstalled_members_restores_them_empty() {
             );
         }
 
-        // The writer leaves uninstalled members out, so a snapshot carrying one is not canonical.
-        let mut map = SnapshotJsonMap::parse_world_fixture(&encoded).unwrap();
-        map.omit_uninstalled_world_members().unwrap();
-        assert!(
-            parse_world(&budget, map, &seed).is_err(),
-            "an uninstalled member in the snapshot is refused"
-        );
+        // Restore each forbidden member separately, with the others still absent.
+        for member in uninstalled.iter().copied() {
+            let with_member = members
+                .iter()
+                .filter(|(key, _)| *key == member || !uninstalled.contains(key))
+                .map(|(key, raw)| format!("\"{key}\":{raw}"))
+                .collect::<Vec<_>>();
+            let with_member = format!("{{{}}}", with_member.join(","));
+            let mut map = SnapshotJsonMap::parse_world_fixture(&with_member).unwrap();
+            map.omit_uninstalled_world_members().unwrap();
+            let error = parse_world(&budget, map, &seed)
+                .err()
+                .expect("uninstalled member");
+            assert_eq!(
+                error.to_string(),
+                unknown_snapshot_field("world", member).to_string()
+            );
+        }
     });
 }
 
@@ -624,11 +636,16 @@ fn a_world_without_an_uninstalled_nested_member_restores_it_empty() {
         let uninstalled =
             crate::runtime::uninstalled_world_members(world.runtime_selection.view().get())
                 .expect("uninstalled members");
-        assert!(uninstalled.members.is_empty());
+        assert_eq!(uninstalled.members, ["runtime_generic_values"]);
         assert_eq!(uninstalled.nested, [("triggers", vec![NESTED_MEMBER])]);
         // What the writer leaves: the trigger set without the uninstalled member.
         let members = json_object_members(&encoded).unwrap();
-        let written: Vec<String> = members
+        let selected: Vec<_> = members
+            .iter()
+            .copied()
+            .filter(|(key, _)| !uninstalled.members.contains(key))
+            .collect();
+        let written: Vec<String> = selected
             .iter()
             .map(|(key, raw)| {
                 if *key != "triggers" {
@@ -669,8 +686,13 @@ fn a_world_without_an_uninstalled_nested_member_restores_it_empty() {
             "the uninstalled nested member restores as the empty World holds it"
         );
 
-        // The writer leaves the nested member out, so a snapshot carrying it is refused.
-        let mut map = SnapshotJsonMap::parse_world_fixture(&encoded).unwrap();
+        // Restore only the forbidden nested field. The independent backing stays absent.
+        let with_nested = selected
+            .iter()
+            .map(|(key, raw)| format!("\"{key}\":{raw}"))
+            .collect::<Vec<_>>();
+        let with_nested = format!("{{{}}}", with_nested.join(","));
+        let mut map = SnapshotJsonMap::parse_world_fixture(&with_nested).unwrap();
         map.omit_uninstalled_world_members().unwrap();
         let Err(error) = parse_world(&budget, map, &seed) else {
             panic!("an uninstalled nested member in the snapshot is refused");
@@ -907,10 +929,35 @@ fn mldsa87_key_snapshot_requires_selected_originals_and_validates_both_cuts() {
             .next()
             .is_none()
     );
-    assert!(refusal(&world, true).contains(MEMBER));
+    assert_eq!(
+        refusal(&world, true),
+        unknown_snapshot_field("world", MEMBER).to_string()
+    );
     crate::runtime::activate_additions_for_testing(&world, MLDSA87_TRANSACTION_KEYS.module)
         .expect("activate independent enrollment storage");
-    assert!(refusal(&world, false).contains(MEMBER));
+    // An omitted installed field breaks the exact selected schema sequence before per-field
+    // decoding. Confirm this fixture omits solely the installed enrollment table.
+    let selected = snapshot(&world, true);
+    let missing = snapshot(&world, false);
+    let selected_members = json_object_members(&selected).unwrap();
+    assert_eq!(
+        selected_members
+            .iter()
+            .filter(|(key, _)| *key == MEMBER)
+            .count(),
+        1
+    );
+    assert_eq!(
+        selected_members
+            .into_iter()
+            .filter(|(key, _)| *key != MEMBER)
+            .collect::<Vec<_>>(),
+        json_object_members(&missing).unwrap(),
+    );
+    assert_eq!(
+        refusal(&world, false),
+        unordered_snapshot_fields("world").to_string()
+    );
     assert!(
         restore(&world, true)
             .expect("selected table starts empty")

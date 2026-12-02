@@ -117,6 +117,9 @@ pub trait TransactionRoutingView {
     fn is_anonymous_ballot(&self) -> bool {
         false
     }
+    /// External payload whose authorization definition may be selected by native lane governance.
+    /// Sealed and anonymous entrypoints have separate signature rules.
+    fn external_signing_payload(&self) -> Option<&TransactionPayload>;
     /// Return the signed native network for occurrence derivation.
     fn network_id(&self) -> Option<&NetworkId>;
     /// Return the authority when this entrypoint has one.
@@ -140,6 +143,14 @@ fn executable_any_matching_instruction(
         .any(|instruction| predicate(&**instruction))
 }
 impl TransactionRoutingView for AcceptedTransaction<'_> {
+    fn external_signing_payload(&self) -> Option<&TransactionPayload> {
+        match self.entrypoint() {
+            iroha_data_model::transaction::TransactionEntrypoint::External(signed) => {
+                Some(signed.payload())
+            }
+            _ => None,
+        }
+    }
     fn is_anonymous_ballot(&self) -> bool {
         matches!(
             self.entrypoint(),
@@ -200,6 +211,9 @@ impl TransactionRoutingView for AcceptedTransaction<'_> {
     }
 }
 impl TransactionRoutingView for TransactionPayload {
+    fn external_signing_payload(&self) -> Option<&TransactionPayload> {
+        Some(self)
+    }
     fn network_id(&self) -> Option<&NetworkId> {
         TransactionPayload::network_id(self)
     }

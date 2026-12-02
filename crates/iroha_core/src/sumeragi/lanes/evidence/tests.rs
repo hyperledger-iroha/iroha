@@ -33,7 +33,7 @@ use crate::sumeragi::{
     },
     durable_artifact::{BodyReadError, BodyReadJob, BodyReader},
     lanes::{
-        LaneBatch,
+        LaneBatch, LaneTransactionAuthorization,
         executor::{AnchorSource, LaneExecutor, LaneTransactions},
     },
 };
@@ -41,6 +41,7 @@ use crate::sumeragi::{
 struct Anchors {
     hash: HashOf<GlobalHeader>,
     available: bool,
+    authorization: Option<LaneTransactionAuthorization>,
 }
 impl AnchorView for Anchors {
     fn applied_hash(&self, height: u64) -> Option<HashOf<GlobalHeader>> {
@@ -48,6 +49,18 @@ impl AnchorView for Anchors {
     }
     fn creation_time_ms(&self, height: u64) -> Result<Option<u64>, Attempt<io::Error>> {
         Ok(self.applied_hash(height).map(|_| 10_000))
+    }
+    fn transaction_authorization(
+        &self,
+        height: u64,
+        hash: HashOf<GlobalHeader>,
+        lane: &SumeragiLaneRecord,
+    ) -> Result<LaneTransactionAuthorization, Attempt<String>> {
+        assert_eq!(self.applied_hash(height), Some(hash));
+        assert_eq!((lane.lane, lane.incarnation), (LaneId::new(2), [0x73; 32]));
+        self.authorization.ok_or_else(|| {
+            Attempt::Deferred(ivm::ExecutionDeferral::CanonicalHistoryUnavailable.into())
+        })
     }
 }
 impl AnchorSource for Anchors {
@@ -130,12 +143,25 @@ struct Fixture {
 const CHAIN: &str = "native-lane-entry-test";
 impl Fixture {
     fn new() -> Self {
+        Self::with_signer(LaneTransactionAuthorization::Original, |tx, user| {
+            tx.sign(user.private_key())
+        })
+    }
+
+    fn with_signer(
+        authorization: LaneTransactionAuthorization,
+        sign: impl FnOnce(
+            TransactionBuilder,
+            &KeyPair,
+        ) -> iroha_data_model::transaction::SignedTransaction,
+    ) -> Self {
         let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
             b"lane verifier network",
         )));
         let anchors = Arc::new(Anchors {
             hash: HashOf::from_untyped_unchecked(Hash::new(b"global anchor at three")),
             available: true,
+            authorization: Some(authorization),
         });
         let mut keys = (1..=4)
             .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal))
@@ -182,7 +208,7 @@ impl Fixture {
         let batch = LaneBatch {
             anchor_height: 3,
             anchor_hash: anchors.hash,
-            transactions: vec![TransactionEntrypoint::External(tx.sign(user.private_key()))],
+            transactions: vec![TransactionEntrypoint::External(sign(tx, &user))],
         };
         let config = lane_height_config(&record).unwrap();
         let crypto = Arc::new(BlsCrypto::new());
@@ -244,7 +270,7 @@ impl Fixture {
         let Ok(Some(ExecOutcome::Valid { result, .. })) =
             executor.execute(&block, &block.hash(&*crypto), false)
         else {
-            panic!("original lane execution must be valid");
+            panic!("lane executor must accept the signature grammar authenticated at the anchor");
         };
         let commit_qc = Qc {
             kind: VoteKind::Commit,
@@ -307,11 +333,15 @@ impl Fixture {
         self.resign(3);
     }
     fn verify(&self) -> Result<LaneResult, LaneEntryError> {
+        self.verify_at(&*self.anchors)
+    }
+
+    fn verify_at(&self, anchors: &impl AnchorView) -> Result<LaneResult, LaneEntryError> {
         verify_lane_entry(
             &self.record,
             &self.network,
             CHAIN,
-            &*self.anchors,
+            anchors,
             &LaneChainView::default(),
             &self.prior,
             (&self.body, &self.qc),
@@ -326,6 +356,149 @@ fn original_execution_and_exact_real_quorum_reproduce_lane_result() {
     assert_eq!(result.hash(), fixture.qc.result);
     assert_eq!(result.anchor_hash, fixture.anchors.hash);
     assert_eq!(result.tx_hashes.len(), 1);
+}
+
+#[test]
+fn selected_external_signature_requires_the_exact_anchored_definition_in_execution_and_evidence() {
+    use iroha_data_model::{
+        runtime::definition::DefinitionId, transaction::mldsa87::SigningMember,
+    };
+    let definition = DefinitionId([0x41; 32]);
+    let selected = LaneTransactionAuthorization::MlDsa87(definition);
+    let fixture = Fixture::with_signer(selected, |tx, user| {
+        let pair = iroha_crypto::mldsa87::KeyPair::from_fips_seed(&[0x61; 32]).unwrap();
+        tx.sign_with_mldsa87_definition(
+            definition,
+            &[SigningMember::MlDsa87 {
+                signer: user.public_key(),
+                generation: std::num::NonZeroU64::MIN,
+                key: &pair,
+            }],
+        )
+        .unwrap()
+    });
+    let signed_result = fixture.verify().unwrap();
+    assert_eq!(signed_result.hash(), fixture.qc.result);
+
+    let replay = |authorization| {
+        fixture.verify_at(&Anchors {
+            authorization,
+            ..*fixture.anchors
+        })
+    };
+    for unauthorized in [
+        LaneTransactionAuthorization::Original,
+        LaneTransactionAuthorization::MlDsa87(DefinitionId([0x42; 32])),
+    ] {
+        assert!(matches!(
+            replay(Some(unauthorized)),
+            Err(LaneEntryError::Admission(AdmissionError::Transaction {
+                index: 0,
+                ..
+            }))
+        ));
+    }
+    assert!(
+        matches!(replay(None), Err(LaneEntryError::AnchorDeferred(reason))
+        if reason.reason() == ivm::ExecutionDeferral::CanonicalHistoryUnavailable)
+    );
+    assert_eq!(replay(Some(selected)).unwrap(), signed_result);
+
+    // The same bytes inside a reveal retain the original signature relation.
+    let mut batch = LaneBatch::from_payload(fixture.body.payload().as_slice()).unwrap();
+    let TransactionEntrypoint::External(signed) = batch.transactions.pop().unwrap() else {
+        unreachable!()
+    };
+    let mut damaged = signed.clone();
+    let mut signature = signed.signature().payload().payload().to_vec();
+    *signature.last_mut().unwrap() ^= 1;
+    damaged.set_signature(iroha_data_model::transaction::TransactionSignature(
+        iroha_crypto::SignatureOf::from_signature(iroha_crypto::Signature::from_bytes(&signature)),
+    ));
+    let checks = StatelessChecks::new(fixture.network);
+    assert!(matches!(
+        crate::sumeragi::lanes::TransactionCheck::check(
+            &checks,
+            &TransactionEntrypoint::External(damaged),
+            10_000,
+            selected
+        ),
+        Err(Attempt::Rejected(_))
+    ));
+    let salt = [0x51; 32];
+    let commitment = iroha_data_model::transaction::signed::compute_sealed_transaction_commitment(
+        &fixture.network,
+        &signed,
+        salt,
+        10,
+    );
+    let reveal = iroha_data_model::transaction::signed::SealedTransactionReveal::new(
+        commitment, signed, salt,
+    );
+    batch
+        .transactions
+        .push(TransactionEntrypoint::SealedReveal(reveal));
+    assert!(matches!(
+        admit(
+            &fixture.record,
+            &Anchors {
+                authorization: None,
+                ..*fixture.anchors
+            },
+            &LaneChainView::default(),
+            &StatelessChecks::new(fixture.network),
+            &lane_height_config(&fixture.record).unwrap(),
+            &batch.to_payload()
+        ),
+        Err(AdmissionAttemptError::Rejected(
+            AdmissionError::Transaction { index: 0, .. }
+        ))
+    ));
+}
+
+#[test]
+fn original_lane_signatures_preserve_opaque_metadata_and_never_fall_back_under_selection() {
+    use iroha_data_model::{runtime::definition::DefinitionId, transaction::mldsa87};
+    use iroha_model_base::metadata::Metadata;
+    let fixture = Fixture::with_signer(LaneTransactionAuthorization::Original, |tx, user| {
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            mldsa87::DEFINITION_METADATA_KEY.parse().unwrap(),
+            "ordinary pre-activation metadata",
+        );
+        tx.with_metadata(metadata).sign(user.private_key())
+    });
+    assert_eq!(fixture.verify().unwrap().hash(), fixture.qc.result);
+    let selected = Anchors {
+        authorization: Some(LaneTransactionAuthorization::MlDsa87(DefinitionId(
+            [0x41; 32],
+        ))),
+        ..*fixture.anchors
+    };
+    assert!(matches!(
+        fixture.verify_at(&selected),
+        Err(LaneEntryError::Admission(AdmissionError::Transaction {
+            index: 0,
+            ..
+        }))
+    ));
+    let unmarked = Fixture::new();
+    assert_eq!(
+        unmarked.verify_at(&selected).unwrap().hash(),
+        unmarked.qc.result
+    );
+    let unreadable = Anchors {
+        authorization: None,
+        ..selected
+    };
+    assert!(
+        matches!(fixture.verify_at(&unreadable), Err(LaneEntryError::AnchorDeferred(reason))
+        if reason.reason() == ivm::ExecutionDeferral::CanonicalHistoryUnavailable)
+    );
+    assert_eq!(
+        unmarked.verify_at(&unreadable).unwrap().hash(),
+        unmarked.qc.result
+    );
 }
 
 #[test]
@@ -385,6 +558,14 @@ fn anchor_history_refusal_retains_exact_source_through_lane_evidence_retry() {
                 .map_err(|original| Attempt::Deferred(original.into()))?;
             self.original.creation_time_ms(height)
         }
+        fn transaction_authorization(
+            &self,
+            height: u64,
+            hash: HashOf<GlobalHeader>,
+            lane: &SumeragiLaneRecord,
+        ) -> Result<LaneTransactionAuthorization, Attempt<String>> {
+            self.original.transaction_authorization(height, hash, lane)
+        }
     }
     let fixture = Fixture::new();
     let anchors = FundedAnchor {
@@ -424,6 +605,7 @@ fn unavailable_anchor_is_distinct_from_bad_admission_or_bad_certificate() {
     let missing = Anchors {
         hash: fixture.anchors.hash,
         available: false,
+        authorization: None,
     };
     assert!(matches!(
         verify_lane_entry(

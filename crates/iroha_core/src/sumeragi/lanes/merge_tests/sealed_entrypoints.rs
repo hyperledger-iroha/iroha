@@ -731,7 +731,10 @@ fn certified_merge_respects_global_external_and_reveal_prefix_execution_aliases(
 
 #[test]
 fn native_lane_stateless_checks_require_each_carriers_original_network_and_signature() {
-    use crate::sumeragi::lanes::{AdmissionAttemptError, AdmissionError, TransactionCheck};
+    use crate::sumeragi::lanes::{
+        AdmissionAttemptError, AdmissionError, LaneTransactionAuthorization::Original,
+        TransactionCheck,
+    };
     use iroha_crypto::SignatureOf;
     use iroha_data_model::transaction::TransactionSignature;
 
@@ -783,8 +786,8 @@ fn native_lane_stateless_checks_require_each_carriers_original_network_and_signa
     ];
     for (original, invalid) in cases {
         let original_bytes = norito::encode_canonical(&original).unwrap();
-        assert!(checks.check(&original, 0).is_ok());
-        assert!(matches!(foreign_checks.check(&original, 0),
+        assert!(checks.check(&original, 0, Original).is_ok());
+        assert!(matches!(foreign_checks.check(&original, 0, Original),
             Err(crate::execution_attempt::ExecutionAttemptError::Rejected(reason))
                 if reason == "the transaction belongs to another network"));
         let original_signature_error = match &invalid {
@@ -801,7 +804,7 @@ fn native_lane_stateless_checks_require_each_carriers_original_network_and_signa
                 commitment.verify_signature().unwrap_err().to_string()
             }
         };
-        assert!(matches!(checks.check(&invalid, 0),
+        assert!(matches!(checks.check(&invalid, 0, Original),
             Err(crate::execution_attempt::ExecutionAttemptError::Rejected(reason))
                 if reason == original_signature_error));
         let batch = |entrypoint| {
@@ -841,7 +844,7 @@ fn native_lane_stateless_checks_require_each_carriers_original_network_and_signa
             ));
         }
         assert_eq!(norito::encode_canonical(&original).unwrap(), original_bytes);
-        assert!(checks.check(&original, 0).is_ok());
+        assert!(checks.check(&original, 0, Original).is_ok());
         assert_eq!(fixture.record().merged.height, 0);
     }
 }

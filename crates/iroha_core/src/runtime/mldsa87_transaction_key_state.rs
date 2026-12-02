@@ -219,6 +219,8 @@ mod tests {
 
     #[test]
     fn signed_enrollment_requires_exact_governed_service_storage_and_bindings() {
+        use iroha_data_model::runtime::lifecycle::RuntimeRejectionV1;
+
         for case in [
             "selected",
             "service",
@@ -244,7 +246,8 @@ mod tests {
             .unwrap();
             let catalog = super::super::release_catalog().unwrap();
             let mut b = world.block();
-            let selection = b.runtime_selection.get_mut();
+            let fields = &mut *b;
+            let selection = fields.runtime_selection.get_mut();
             let binding = selection
                 .bindings
                 .iter_mut()
@@ -265,9 +268,14 @@ mod tests {
                     selection.services_profile = baseline.services_profile;
                     binding.interface = starter.interfaces[WIRE];
                     binding.implementation = starter.implementation;
-                    selection
-                        .active
-                        .extend([binding.interface, binding.implementation]);
+                    // Published starter descriptors make this a readable predecessor. The
+                    // uncomposed binding still lacks the governed signing service.
+                    for id in [binding.interface, binding.implementation] {
+                        let descriptor = &catalog.definitions[&id];
+                        assert_eq!(descriptor.id().unwrap(), id);
+                        fields.runtime_definitions.insert(id, descriptor.clone());
+                        selection.active.push(id);
+                    }
                     selection.active.sort_unstable();
                     selection.active.dedup();
                 }
@@ -284,6 +292,7 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
+            let selected_interface = binding.interface;
             b.commit();
             let state = State::new_for_testing(
                 world,
@@ -321,7 +330,18 @@ mod tests {
                 result.expect("selected owner signed installation");
                 assert_eq!(stored, Some(&next));
             } else {
-                assert!(result.is_err(), "{case}");
+                let expected = if matches!(case, "disabled" | "disabled revocation") {
+                    InstructionExecutionError::Runtime(RuntimeRejectionV1::DefinitionRestricted {
+                        definition: selected_interface,
+                        restriction: RestrictionV1::Disabled(1),
+                    })
+                } else {
+                    InstructionExecutionError::InvariantViolation(
+                        "ML-DSA-87 enrollment requires its governed service, binding and storage"
+                            .into(),
+                    )
+                };
+                assert_eq!(result.expect_err(case), expected, "{case}");
                 assert_eq!(stored, previous.as_ref(), "{case}");
             }
         }
@@ -331,9 +351,11 @@ mod tests {
     fn ordered_policy_changes_cannot_strand_original_mldsa87_revocation() {
         use iroha_crypto::Algorithm;
         use iroha_data_model::{
-            crypto_admission_policy::CryptoAdmissionPolicyV1, isi::SetParameter,
+            crypto_admission_policy::CryptoAdmissionPolicyV1,
+            isi::{SetParameter, error::InvalidParameterError},
         };
 
+        const RETAIN_ORIGINAL: &str = "ordinary crypto policy must retain the original algorithm of every active ML-DSA-87 enrollment until revocation";
         let ordinary = Algorithm::Ed25519;
         let alternative = Algorithm::Secp256k1;
         assert_eq!(ALICE_ID.expect_single_signatory().algorithm(), ordinary);
@@ -384,17 +406,14 @@ mod tests {
             .unwrap();
         execute(&mut tx, 0, key).unwrap();
         let rejected = tx.world.install_parameter_change(prepared).unwrap_err();
-        assert!(
-            rejected
-                .to_string()
-                .contains("retain the original algorithm")
-        );
+        assert_eq!(rejected.to_string(), RETAIN_ORIGINAL);
         change(&mut tx, vec![ordinary]).expect("an unrelated algorithm can leave");
         let rejected = change(&mut tx, vec![alternative]).unwrap_err();
-        assert!(
-            rejected
-                .to_string()
-                .contains("retain the original algorithm")
+        assert_eq!(
+            rejected,
+            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
+                RETAIN_ORIGINAL.to_owned()
+            ))
         );
         assert_eq!(
             tx.world

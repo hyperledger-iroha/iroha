@@ -220,6 +220,14 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[r"\0iroha:runtime:lifecycle-selection:v1"],
     },
     OtherDomains {
+        usage: Use::WitnessKey,
+        reason: "Fixed native public-lane signing witness key, including its reserved tag. Its 72-byte value binds the global network, height and selected transaction-signing definition in ordinary_writes_root.",
+        literals: &[
+            r"\0iroha:sumeragi:public-lane:transaction-authorization:v1",
+            r"\xdeiroha:sumeragi:public-lane:transaction-authorization:v1",
+        ],
+    },
+    OtherDomains {
         usage: Use::Record,
         reason: "Content-addressed immutable native lifecycle implementation and service closure; selects compact complete capture, reserved failure policy and native runtime witness, not a State table digest",
         literals: &[
@@ -380,6 +388,18 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[
             r"iroha.transaction.mldsa87.key.set.v1",
             r"iroha.transaction.mldsa87.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Governed catalog addition that selects the public-lane signature hook for the original transaction-signing definition.",
+        literals: &[r"iroha.sumeragi.public_lane.mldsa87.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Immutable reference closure of the public-lane signature hook. Its identity binds intrinsic verification and the authenticated global execution context for that verification.",
+        literals: &[
+            r"iroha:sumeragi:public-lane:mldsa87:v1:certified-global-poststate:unique-native-de-witness:network-height-signing-definition:external-intrinsic-only:ordered-merge-enrollment\0",
         ],
     },
     OtherDomains {

@@ -903,7 +903,7 @@ pub fn select(
         if selected.len() >= max_transactions {
             break;
         }
-        let Some(lane) = inputs.route(transaction.as_accepted(), height)? else {
+        let Some(lane) = inputs.new_carrier_route(transaction.as_accepted(), height)? else {
             continue;
         };
         if routing.has_lanes()

@@ -405,6 +405,11 @@ fn check_transition_support_after_keyed(
             self.added.get(id).or_else(|| self.published.definition(id))
         }
     }
+    super::release_catalog()
+        .and_then(|catalog| {
+            catalog.validate_public_lane_signing_selection(&applied.selection, &change_set.root)
+        })
+        .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
     if change_set.transitions.iter().any(|transition| {
         matches!(
             transition,

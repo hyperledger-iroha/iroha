@@ -40,6 +40,7 @@ mod native_escrow_capture;
 mod native_game_capture;
 pub(crate) mod parameters;
 pub(crate) mod parliament_runtime_enactment;
+mod public_lane_signing;
 mod retirement;
 mod service_addition;
 
@@ -169,6 +170,8 @@ pub struct ReleaseCatalog {
     c10_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     child_admin_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     mldsa87_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
+    /// Separately selectable public-lane anchor hook for each immutable transaction signing definition.
+    public_lane_signing_hooks: BTreeMap<DefinitionId, DefinitionId>,
     /// Fixed signed-genesis child recipe, compiled once with the immutable catalog.
     child_foundation: Option<(
         RootSelectionV1,
@@ -620,6 +623,7 @@ impl ReleaseCatalog {
             c10_compositions: BTreeMap::new(),
             child_admin_compositions: BTreeMap::new(),
             mldsa87_compositions: BTreeMap::new(),
+            public_lane_signing_hooks: BTreeMap::new(),
             child_foundation: None,
             generic_carriers: None,
             parameter_additions: BTreeMap::new(),
@@ -950,6 +954,7 @@ impl ReleaseCatalog {
             None,
             None,
         )?;
+        catalog.compile_public_lane_signing()?;
         // Every native bundle of the release now exists.
         super::multisig_registration::compile(&mut catalog)?;
         catalog.publish_migrations(migrations)?;
@@ -1370,6 +1375,15 @@ impl ReleaseCatalog {
         effective_height: u64,
         qualification: [u8; 32],
     ) -> Result<ChangeSetV1, CatalogError> {
+        if module == public_lane_signing::MODULE {
+            return self.draft_public_lane_signing(
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
         if module == additions::MLDSA87_TRANSACTION_KEYS.module {
             let composition = self
                 .mldsa87_compositions

@@ -4531,15 +4531,18 @@ mod tests {
         };
         use iroha_test_samples::{ALICE_ID, BOB_ID};
 
+        let member = new_account_id(&checked_keypair());
         let destination = new_account_id(&checked_keypair());
-        let world = World::with(
+        let mut world = World::with(
             [],
             [
                 Account::new(ALICE_ID.clone()).build(&ALICE_ID),
                 Account::new(BOB_ID.clone()).build(&BOB_ID),
+                Account::new(member.clone()).build(&member),
             ],
             [],
         );
+        crate::smartcontracts::isi::domain::monetary_test_support::install(&mut world);
         crate::runtime::activate_additions_for_testing(
             &world,
             crate::runtime::catalog::additions::MLDSA87_TRANSACTION_KEYS.module,
@@ -4550,42 +4553,42 @@ mod tests {
         let live = Record::successor(None, 0, key).unwrap();
         tx.world
             .mldsa87_transaction_keys
-            .insert(ALICE_ID.clone(), live);
+            .insert(member.clone(), live);
         let remove = |tx: &mut StateTransaction<'_, '_>, who: &AccountId| {
             Unregister::account(who.clone()).execute(&ALICE_ID, tx)
         };
         let refusal = "must revoke its active ML-DSA-87 transaction key";
         assert!(
-            remove(&mut tx, &ALICE_ID)
+            remove(&mut tx, &member)
                 .unwrap_err()
                 .to_string()
                 .contains(refusal)
         );
         assert!(
-            rekey_account_id(&mut tx, &ALICE_ID, &destination, None)
+            rekey_account_id(&mut tx, &member, &destination, None)
                 .unwrap_err()
                 .to_string()
                 .contains(refusal)
         );
-        assert!(tx.world.account(&ALICE_ID).is_ok());
+        assert!(tx.world.account(&member).is_ok());
         assert!(tx.world.account(&destination).is_err());
 
         rekey_account_id(&mut tx, &BOB_ID, &destination, None).expect("unrelated rekey");
         remove(&mut tx, &destination).expect("unrelated removal");
         assert_eq!(
-            tx.world.mldsa87_transaction_keys().get(&ALICE_ID),
+            tx.world.mldsa87_transaction_keys().get(&member),
             Some(&live)
         );
 
         let revoked = Record::successor(Some(live), 1, None).unwrap();
         tx.world
             .mldsa87_transaction_keys
-            .insert(ALICE_ID.clone(), revoked);
-        remove(&mut tx, &ALICE_ID).expect("revoked original may leave");
-        Register::account(Account::new(ALICE_ID.clone()))
+            .insert(member.clone(), revoked);
+        remove(&mut tx, &member).expect("revoked original may leave");
+        Register::account(Account::new(member.clone()))
             .execute(&ALICE_ID, &mut tx)
             .expect("original may register again");
-        let retained = tx.world.mldsa87_transaction_keys().get(&ALICE_ID).copied();
+        let retained = tx.world.mldsa87_transaction_keys().get(&member).copied();
         assert_eq!(retained, Some(revoked));
         assert!(Record::successor(retained, 0, key).is_none());
         assert_eq!(
@@ -4595,10 +4598,9 @@ mod tests {
                 .get(),
             3
         );
-        rekey_account_id(&mut tx, &ALICE_ID, &destination, None)
-            .expect("revoked original may rekey");
+        rekey_account_id(&mut tx, &member, &destination, None).expect("revoked original may rekey");
         assert_eq!(
-            tx.world.mldsa87_transaction_keys().get(&ALICE_ID),
+            tx.world.mldsa87_transaction_keys().get(&member),
             Some(&revoked)
         );
         assert!(

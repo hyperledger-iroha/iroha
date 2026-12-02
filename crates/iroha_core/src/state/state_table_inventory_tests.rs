@@ -3434,6 +3434,35 @@ const WITNESS_FAMILIES: &[WitnessFamily] = &[
         ],
     },
     WitnessFamily {
+        id: "public_lane_signing_definition",
+        tags: &["PublicLaneSigning"],
+        key: "fixed key 0xDE followed by iroha:sumeragi:public-lane:transaction-authorization:v1; invalid as a UTF-8 StatePath",
+        value: "72 raw bytes: network identity, little-endian anchor height and immutable signing implementation DefinitionId",
+        reads: false,
+        fields: &["world.runtime_selection"],
+        source: "the universal root's separately selected public-lane signing hook and enrollment binding at the certified anchor; authenticated absence retains original lane signatures",
+        derivation: &[],
+        accessors: &[],
+        digests: &[],
+        value_types: &[],
+        hashes: &[],
+        opaque: &[],
+        evidence: &[
+            (
+                "crates/iroha_core/src/state/native_lifecycle_state.rs",
+                "fn public_lane_signing_anchor(",
+            ),
+            (
+                "crates/iroha_data_model/src/execution_witness.rs",
+                "pub fn public_lane_signing_anchor_v1(",
+            ),
+            (
+                "crates/iroha_core/src/runtime/mldsa87_transaction.rs",
+                "pub(crate) fn public_lane_definition(",
+            ),
+        ],
+    },
+    WitnessFamily {
         id: "validation_fee_policy",
         tags: &["ValidationFeePolicy"],
         key: "fixed key of the tag",
@@ -11806,6 +11835,7 @@ fn witness_families_cover_every_witness_key_tag() {
         "FeeRecord",
         "RewardExposureArchive",
         "TriggerLifecycleSelection",
+        "PublicLaneSigning",
     ] {
         assert!(tags.iter().any(|known| known == tag), "{tag}");
     }
@@ -11820,7 +11850,10 @@ fn witness_families_cover_every_witness_key_tag() {
     assert_eq!(witnessed["world.sumeragi_lanes"], ["sumeragi_lane_state"]);
     assert_eq!(
         witnessed["world.runtime_selection"],
-        ["native_lifecycle_runtime_selection"]
+        [
+            "native_lifecycle_runtime_selection",
+            "public_lane_signing_definition"
+        ]
     );
     assert_eq!(witnessed["world.sccp_parameters"], [SCCP_FAMILY]);
     // The table that the permission-table root digests is mapped to its family, and the

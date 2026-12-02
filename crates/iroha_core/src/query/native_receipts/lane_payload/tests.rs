@@ -288,3 +288,144 @@ fn genuine_sccp_delta_preimage_and_original_write_root_are_both_required() {
         assert_eq!(budget.reserved_bytes(), 0);
     }
 }
+
+#[test]
+fn public_lane_signing_leaf_requires_one_canonical_network_and_height() {
+    use crate::sumeragi::lanes::LaneTransactionAuthorization::{MlDsa87, Original};
+    use iroha_data_model::{
+        block::consensus::{ExecKv, ExecWitness},
+        execution_witness::{
+            PUBLIC_LANE_SIGNING_WITNESS_KEY_V1 as KEY, public_lane_signing_anchor_v1,
+        },
+        runtime::definition::DefinitionId,
+    };
+    let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+        b"lane signing test",
+    )));
+    let foreign = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+        b"foreign lane signing test",
+    )));
+    let definition = DefinitionId([0x5a; 32]);
+    let mut witness = ExecWitness::default();
+    assert_eq!(signing_rule(&witness, &network, 3).unwrap(), Original);
+    let original = ExecKv {
+        key: KEY.to_vec(),
+        value: public_lane_signing_anchor_v1(&network, 3, definition).to_vec(),
+    };
+    witness.writes.push(original.clone());
+    assert_eq!(
+        signing_rule(&witness, &network, 3).unwrap(),
+        MlDsa87(definition)
+    );
+    assert!(signing_rule(&witness, &foreign, 3).is_err());
+    assert!(signing_rule(&witness, &network, 4).is_err());
+    witness.writes[0].key.push(1);
+    assert!(signing_rule(&witness, &network, 3).is_err());
+    witness.writes[0] = original.clone();
+    witness.writes[0].value.push(0);
+    assert!(signing_rule(&witness, &network, 3).is_err());
+    witness.writes[0] = original.clone();
+    witness.writes.push(original);
+    assert!(signing_rule(&witness, &network, 3).is_err());
+}
+
+#[test]
+fn public_lane_original_archive_binds_roster_parameters_and_anchor() {
+    use crate::{
+        execution_attempt::ExecutionAttemptError,
+        state::WorldReadOnly as _,
+        sumeragi::lanes::{
+            AnchorView as _, LaneTransactionAuthorization,
+            global::{AppliedWatch, GlobalAnchors},
+        },
+    };
+    use std::{num::NonZeroU64, sync::Arc};
+    crate::sumeragi::lanes::merge::with_original_lane_merge_fixture(|chain, _, _, _| {
+        let now = chain.height();
+        let hash = chain.committed(now).block_hash();
+        let anchors = GlobalAnchors::new(
+            chain.state().clone(),
+            Arc::new(AppliedWatch::new(now, Some(hash))),
+        );
+        let lane = chain
+            .state()
+            .view()
+            .world()
+            .sumeragi_lanes()
+            .lane(iroha_model_base::topology::LaneId::new(2))
+            .unwrap()
+            .clone();
+        let original = |candidate: &iroha_data_model::sumeragi_lanes::SumeragiLaneRecord| {
+            anchors.transaction_authorization(now, hash, candidate)
+        };
+        assert_eq!(
+            original(&lane).unwrap(),
+            LaneTransactionAuthorization::Original
+        );
+        for kind in ["roster", "PoP", "params", "incarnation", "data space"] {
+            let mut replaced = lane.clone();
+            match kind {
+                "roster" => replaced.committee.swap(0, 1),
+                "PoP" => replaced.committee[0].pop[0] ^= 1,
+                "params" => {
+                    replaced.params.block_cadence_ms =
+                        NonZeroU64::new(lane.params.block_cadence_ms.get() + 1).unwrap()
+                }
+                "incarnation" => replaced.incarnation[0] ^= 1,
+                _ => {
+                    replaced.dataspace =
+                        iroha_model_base::topology::DataSpaceId::new(lane.dataspace.as_u64() + 1)
+                }
+            }
+            assert!(
+                matches!(original(&replaced), Err(ExecutionAttemptError::Rejected(_))),
+                "{kind}"
+            );
+        }
+        let mut frontier = lane.clone();
+        frontier.merged.height += 1;
+        frontier.merged_at += 1;
+        frontier.rescued += 1;
+        assert_eq!(
+            original(&frontier).unwrap(),
+            LaneTransactionAuthorization::Original
+        );
+        let before = chain.committed(1).block_hash();
+        assert!(matches!(
+            anchors.transaction_authorization(1, before, &lane),
+            Err(ExecutionAttemptError::Rejected(_))
+        ));
+        assert!(matches!(
+            anchors.transaction_authorization(now, before, &lane),
+            Err(ExecutionAttemptError::Rejected(_))
+        ));
+        assert!(matches!(
+            anchors.transaction_authorization(now + 1, hash, &lane),
+            Err(ExecutionAttemptError::Deferred(_))
+        ));
+        let budget = AllocationBudget::new(64 << 20);
+        let committed = chain.committed(now);
+        let mut projection: NativeExecutionProjectionV1 =
+            norito::decode_canonical(source(chain, now, &budget).as_slice()).unwrap();
+        projection
+            .ordinary_writes
+            .push(iroha_data_model::block::consensus::ExecKv {
+                key: iroha_data_model::execution_witness::PUBLIC_LANE_SIGNING_WITNESS_KEY_V1
+                    .to_vec(),
+                value: iroha_data_model::execution_witness::public_lane_signing_anchor_v1(
+                    &chain.network_id(),
+                    now,
+                    iroha_data_model::runtime::definition::DefinitionId([7; 32]),
+                )
+                .to_vec(),
+            });
+        let wire = norito::encode_canonical(&projection).unwrap();
+        let mut substituted = ChargedBuffer::new(wire.len(), &budget).unwrap();
+        substituted.append(&wire).unwrap();
+        let read = LanePayloadRead::new(substituted, budget, chain.network_id(), &committed);
+        assert!(matches!(
+            read.transaction_authorization(&lane),
+            Err(LanePayloadError::Commitment)
+        ));
+    });
+}

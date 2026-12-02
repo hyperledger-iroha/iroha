@@ -6,7 +6,7 @@ pub(super) struct Composition {
     services: DefinitionId,
     replacements: BTreeMap<DefinitionId, DefinitionId>,
     active: Vec<DefinitionId>,
-    addition: AdditionDefinitions,
+    pub(super) addition: AdditionDefinitions,
 }
 
 impl Composition {

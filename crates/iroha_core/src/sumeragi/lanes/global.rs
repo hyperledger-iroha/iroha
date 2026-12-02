@@ -16,7 +16,7 @@ use iroha_model_base::topology::LaneId;
 use parking_lot::{Condvar, Mutex};
 
 use super::{
-    AnchorView, TransactionCheck,
+    AnchorView, LaneTransactionAuthorization, TransactionCheck,
     executor::{AnchorSource, LaneSelectionError, LaneTransactions},
     routing::RoutingSnapshot,
 };
@@ -145,6 +145,137 @@ impl AnchorView for GlobalAnchors {
             .map_err(|error| error.map_rejection(std::io::Error::other))?;
         Ok(u64::try_from(block.header().creation_time().as_millis()).ok())
     }
+    fn transaction_authorization(
+        &self,
+        anchor_height: u64,
+        anchor_hash: HashOf<BlockHeader>,
+        lane: &iroha_data_model::sumeragi_lanes::SumeragiLaneRecord,
+    ) -> Result<
+        super::LaneTransactionAuthorization,
+        crate::execution_attempt::ExecutionAttemptError<String>,
+    > {
+        signing_authorization_in_view(&self.state.view(), anchor_height, anchor_hash, lane)
+    }
+}
+
+/// Resolve the original lane signing rule from the caller's already captured global execution cut.
+pub(super) fn signing_authorization_in_view(
+    view: &crate::state::StateView<'_>,
+    anchor_height: u64,
+    anchor_hash: HashOf<BlockHeader>,
+    lane: &iroha_data_model::sumeragi_lanes::SumeragiLaneRecord,
+) -> Result<
+    super::LaneTransactionAuthorization,
+    crate::execution_attempt::ExecutionAttemptError<String>,
+> {
+    let height = usize::try_from(anchor_height)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .ok_or_else(|| "invalid public lane signing anchor height".to_owned())?;
+    let Some(actual) = view.block_hashes().hash_at(height.get() - 1) else {
+        return Err(unavailable_signing_history());
+    };
+    if *actual != anchor_hash {
+        return Err("public lane signing anchor differs from applied history"
+            .to_owned()
+            .into());
+    }
+    // The native reverse walk joins both hashes and R from the captured execution tip.
+    // A missing original or local I/O failure cannot invalidate a candidate on other nodes.
+    let committed = view
+        .canonical_history()
+        .executed_receipt(height, |_, _| Ok(()))
+        .map_err(signing_history_failure)?;
+    let budget = view.execution_budget();
+    let archive = crate::query::native_context_archive::NativeContextArchive::open_existing(
+        view.kura(),
+        budget.clone(),
+        view.kura().native_context_archive_max_bytes(),
+    )
+    .map_err(crate::sumeragi::runtime_availability::history::archive_error)
+    .map_err(signing_history_failure)?;
+    signing_authorization_from_archive(
+        &archive,
+        &budget,
+        &committed,
+        anchor_height,
+        anchor_hash,
+        lane,
+    )
+}
+
+fn unavailable_signing_history() -> crate::execution_attempt::ExecutionAttemptError<String> {
+    crate::execution_attempt::ExecutionAttemptError::Deferred(
+        ivm::error::ExecutionDeferral::CanonicalHistoryUnavailable.into(),
+    )
+}
+
+fn signing_history_failure<E>(
+    error: crate::execution_attempt::ExecutionAttemptError<E>,
+) -> crate::execution_attempt::ExecutionAttemptError<String> {
+    match error {
+        crate::execution_attempt::ExecutionAttemptError::Deferred(owner) => {
+            crate::execution_attempt::ExecutionAttemptError::Deferred(owner)
+        }
+        crate::execution_attempt::ExecutionAttemptError::Rejected(_) => {
+            unavailable_signing_history()
+        }
+    }
+}
+
+/// Resolve one public lane's external signing rule from independently authenticated execution
+/// and the complete original archive. Live nodes and read-only certified-prefix consumers share
+/// the same block, ordinary-write root and native lane identity checks.
+///
+/// # Errors
+/// An incorrect supplied block identity or inactive lane is rejected. Unavailable original
+/// evidence defers the check locally, preserving any original allocation or decoder refusal.
+pub fn signing_authorization_from_archive(
+    archive: &crate::query::native_context_archive::NativeContextArchive,
+    budget: &iroha_allocation::AllocationBudget,
+    committed: &crate::sumeragi::certified_chain::CommittedBlock,
+    anchor_height: u64,
+    anchor_hash: HashOf<BlockHeader>,
+    lane: &iroha_data_model::sumeragi_lanes::SumeragiLaneRecord,
+) -> Result<
+    super::LaneTransactionAuthorization,
+    crate::execution_attempt::ExecutionAttemptError<String>,
+> {
+    use crate::sumeragi::runtime_availability::history::{archive_error, payload_error};
+    if committed.root_scope() != iroha_data_model::block::consensus::SumeragiRootScope::Global
+        || committed.height() != anchor_height
+        || committed.block_hash() != anchor_hash
+    {
+        return Err(
+            "public lane signing anchor differs from certified execution"
+                .to_owned()
+                .into(),
+        );
+    }
+    let bytes = archive
+        .read_exact(anchor_height, anchor_hash)
+        .map_err(archive_error)
+        .map_err(signing_history_failure)?;
+    let network = committed.commitment().schedule.current.network_id;
+    let original = crate::query::native_receipts::lane_payload::LanePayloadRead::new(
+        bytes,
+        budget.clone(),
+        network,
+        committed,
+    );
+    let rule = original
+        .transaction_authorization(lane)
+        .map_err(payload_error)
+        .map_err(signing_history_failure)?;
+    archive
+        .recheck_namespace()
+        .map_err(archive_error)
+        .map_err(signing_history_failure)?;
+    rule.ok_or_else(|| {
+        "public lane incarnation was absent or inactive at its signing anchor"
+            .to_owned()
+            .into()
+    })
 }
 
 impl AnchorSource for GlobalAnchors {
@@ -183,36 +314,53 @@ impl TransactionCheck for StatelessChecks {
         &self,
         tx: &TransactionEntrypoint,
         _anchor_time_ms: u64,
+        authorization: LaneTransactionAuthorization,
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<String>> {
-        match tx {
+        use iroha_data_model::transaction::mldsa87;
+
+        let (signed, rule) = match tx {
             // A signerless ballot executes only against the Parliament State of the global
             // chain (`specs/parliament_private_ballot_design.md` §3.6): no lane carries one.
             TransactionEntrypoint::AnonymousBallot(_) => {
-                Err("an anonymous ballot executes only on the global chain".into())
+                return Err("an anonymous ballot executes only on the global chain".into());
             }
-            TransactionEntrypoint::External(signed)
-            | TransactionEntrypoint::SealedReveal(
-                iroha_data_model::transaction::signed::SealedTransactionReveal {
-                    signed_transaction: signed,
-                    ..
-                },
-            ) => {
-                if signed.network_id() != Some(&self.network) {
-                    return Err("the transaction belongs to another network".into());
-                }
-                signed.verify_signature().map_err(|error| {
-                    crate::execution_attempt::ExecutionAttemptError::Rejected(error.to_string())
-                })
-            }
+            TransactionEntrypoint::External(signed) => (signed, authorization),
+            TransactionEntrypoint::SealedReveal(reveal) => (
+                reveal.signed_transaction(),
+                LaneTransactionAuthorization::Original,
+            ),
             TransactionEntrypoint::SealedCommitment(commitment) => {
                 if commitment.payload().network_id != self.network {
                     return Err("the transaction belongs to another network".into());
                 }
-                commitment.verify_signature().map_err(|error| {
-                    crate::execution_attempt::ExecutionAttemptError::Rejected(error.to_string())
-                })
+                return commitment
+                    .verify_signature()
+                    .map_err(|error| error.to_string().into());
             }
+        };
+        if signed.network_id() != Some(&self.network) {
+            return Err("the transaction belongs to another network".into());
         }
+        if let LaneTransactionAuthorization::MlDsa87(definition) = rule
+            && !cfg!(all(test, sumeragi_core_mutation = "HC816"))
+            && signed
+                .metadata()
+                .get(mldsa87::DEFINITION_METADATA_KEY)
+                .is_some()
+        {
+            // Enrollment, classic algorithm policy and expiry are checked in global execution.
+            return mldsa87::verify_authorization(signed, definition, |_| true)
+                .map(|_| ())
+                .map_err(|error| {
+                    let failure =
+                        crate::tx::AcceptedTransaction::governed_signature_failure(signed, error);
+                    crate::tx::execution_attempt_from_admission_failure(failure)
+                        .map_rejection(|reason| reason.to_string())
+                });
+        }
+        signed
+            .verify_signature()
+            .map_err(|error| error.to_string().into())
     }
 }
 
@@ -302,7 +450,7 @@ impl LaneTransactions for QueueLaneTransactions {
                 future = true;
                 continue;
             }
-            if inputs.route(transaction.as_accepted(), height)? != Some(self.lane) {
+            if inputs.new_carrier_route(transaction.as_accepted(), height)? != Some(self.lane) {
                 continue;
             }
             // The lane carries the complete original enum, including a reveal

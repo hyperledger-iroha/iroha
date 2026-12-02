@@ -150,7 +150,9 @@ pub fn verify_lane_certificate(
 /// Reproduce a certified lane admission under independently authenticated global and lane history.
 ///
 /// This is a strict evidence check, not the global merge's policy for Byzantine-certified
-/// malformed batches. It shares the production intrinsic checks and admission implementation.
+/// malformed batches. Ordinary external signatures use the rule authenticated at the certified
+/// batch's anchor, including when replayed after a root upgrade or a member's key rotation.
+/// Sealed signatures retain their original grammar. Live enrollment and policy belong to merge.
 ///
 /// # Errors
 /// Certificate failure, unavailable anchor, invalid admission or a different certified result.

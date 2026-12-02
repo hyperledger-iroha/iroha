@@ -32,7 +32,7 @@ fn frontier(bytes: &[u8]) -> Result<SumeragiLaneFrontier, norito::Error> {
         result: identity(result)?,
     })
 }
-fn optional_height(bytes: &[u8]) -> Result<Option<u64>, norito::Error> {
+pub(super) fn optional_height(bytes: &[u8]) -> Result<Option<u64>, norito::Error> {
     match bytes {
         [0] => Ok(None),
         [1, rest @ ..] => {

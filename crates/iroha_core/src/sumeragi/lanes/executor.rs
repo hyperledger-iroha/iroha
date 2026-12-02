@@ -1214,6 +1214,15 @@ mod tests {
         fn creation_time_ms(&self, height: u64) -> Result<Option<u64>, Attempt<io::Error>> {
             Ok((height <= self.applied.load(Ordering::SeqCst)).then_some(height * 1000))
         }
+        fn transaction_authorization(
+            &self,
+            height: u64,
+            hash: HashOf<BlockHeader>,
+            _: &SumeragiLaneRecord,
+        ) -> Result<crate::sumeragi::lanes::LaneTransactionAuthorization, Attempt<String>> {
+            assert_eq!(self.applied_hash(height), Some(hash));
+            Ok(crate::sumeragi::lanes::LaneTransactionAuthorization::Original)
+        }
     }
 
     impl AnchorSource for Global {
@@ -1232,6 +1241,7 @@ mod tests {
             &self,
             _tx: &TransactionEntrypoint,
             _time: u64,
+            _: crate::sumeragi::lanes::LaneTransactionAuthorization,
         ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<String>> {
             Ok(())
         }

@@ -733,7 +733,7 @@ pub(in crate::sumeragi) fn payload_error(error: LanePayloadError) -> Attempt<io:
     }
 }
 
-fn archive_error(error: NativeContextArchiveError) -> Attempt<io::Error> {
+pub(in crate::sumeragi) fn archive_error(error: NativeContextArchiveError) -> Attempt<io::Error> {
     let local = error.is_local_refusal();
     match error {
         NativeContextArchiveError::Allocation(error) if local => {

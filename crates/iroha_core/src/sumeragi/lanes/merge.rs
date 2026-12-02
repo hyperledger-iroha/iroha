@@ -389,9 +389,13 @@ fn expand_from_view<'state>(
     if routing.has_lanes() {
         for entrypoint in own {
             let accepted = AcceptedTransaction::new_unchecked_entrypoint(Cow::Borrowed(entrypoint));
-            let lane = inputs.route(&accepted, height)?.ok_or_else(|| {
-                MergeError::Invalid("concrete dataspace has no active native execution lane".into())
-            })?;
+            let lane = inputs
+                .new_carrier_route(&accepted, height)?
+                .ok_or_else(|| {
+                    MergeError::Invalid(
+                        "concrete dataspace has no active native execution lane".into(),
+                    )
+                })?;
             if lane != GLOBAL_LANE {
                 *step.rescued.entry(lane).or_default() += 1;
             }
@@ -432,27 +436,40 @@ fn expand_from_view<'state>(
     )?;
     step.merges.clone_from(&section.merges);
     // Candidates: the transactions of fresh merged blocks, in execution order.
-    let candidates = blocks
-        .into_iter()
+    let fresh = blocks
+        .iter()
         .filter(|(_, stale, _)| !stale)
-        .filter_map(|(lane, _, block)| block.batch.map(|batch| (lane, batch.transactions)))
-        .flat_map(|(lane, transactions)| transactions.into_iter().map(move |tx| (lane, tx)))
-        .collect::<Vec<_>>();
-    if own.len().saturating_add(candidates.len()) > block_capacity(view.world()) {
+        .filter_map(|(_, _, block)| block.batch.as_ref());
+    let mut count = own.len();
+    let mut floor = 0;
+    let capacity = block_capacity(view.world());
+    for batch in fresh {
+        count = count.saturating_add(batch.transactions.len());
+        floor = floor.max(time_floor(&batch.transactions));
+    }
+    if count > capacity {
         return Err(MergeError::Invalid(
             "the merged transactions exceed the block's capacity".into(),
         ));
     }
-    let floor = candidates
-        .iter()
-        .map(|(_, tx)| time_floor(std::slice::from_ref(tx)))
-        .max()
-        .unwrap_or(0);
     if floor != section.time_floor_ms {
         return Err(MergeError::Invalid(format!(
             "the merge time floor is {} ms, not {floor} ms",
             section.time_floor_ms
         )));
+    }
+    let mut candidates = Vec::with_capacity(count - own.len());
+    for (lane, stale, block) in blocks {
+        let Some(batch) = block.batch.filter(|_| !stale) else {
+            continue;
+        };
+        let admits_marked = admits_marked_at_carrier_anchor(view, lane, &batch, height)?;
+        candidates.extend(
+            batch
+                .transactions
+                .into_iter()
+                .map(|tx| ((lane, admits_marked), tx)),
+        );
     }
     let mut identities = MergeIdentityIndex::new(own, &candidates, &state.ivm_execution_budget())?;
     let admission = Admissibility::of(view)?;
@@ -464,7 +481,10 @@ fn expand_from_view<'state>(
         contexts: Vec::new(),
         step,
     };
-    for (index, (lane, tx)) in candidates.into_iter().enumerate() {
+    for (index, ((lane, admits_marked), tx)) in candidates.into_iter().enumerate() {
+        if !admits_marked && super::marked_external_signature(&tx) {
+            continue;
+        }
         // A signerless ballot routes to lane zero of the global chain only, so one a lane
         // block carried fails the route check below and is dropped like any other
         // inadmissible merged input (`specs/parliament_private_ballot_design.md` §3.6).
@@ -553,9 +573,9 @@ struct MergeIdentityIndex {
     candidates: ChargedBuffer<MergeCandidateIdentity>,
 }
 impl MergeIdentityIndex {
-    fn new(
+    fn new<Source>(
         own: &[TransactionEntrypoint],
-        candidates: &[(LaneId, TransactionEntrypoint)],
+        candidates: &[(Source, TransactionEntrypoint)],
         budget: &AllocationBudget,
     ) -> Result<Self, MergeError> {
         let count = own.len().checked_add(candidates.len()).ok_or_else(|| {
@@ -796,6 +816,54 @@ fn load(
         }
     }
     Ok(blocks)
+}
+
+/// A lane QC establishes ordering. Global execution also requires its selected external
+/// signing definition to have been opened at the actual carrier anchor. Incorrect or
+/// future anchors drop the governed work; an unavailable local witness retains the retry.
+fn admits_marked_at_carrier_anchor(
+    view: &StateView<'_>,
+    lane: LaneId,
+    batch: &LaneBatch,
+    height: u64,
+) -> Result<bool, MergeError> {
+    if !batch
+        .transactions
+        .iter()
+        .any(super::marked_external_signature)
+    {
+        return Ok(true);
+    }
+    let signing = crate::runtime::mldsa87_transaction::selected_definition(
+        view.world().runtime_selection(),
+        height,
+    )
+    .map_err(|_| {
+        MergeError::RoutingDeferred(ivm::ExecutionDeferral::LocalInvariantViolation.into())
+    })?;
+    let Some(signing) = signing else {
+        // Ordinary admission below verifies the original account signature and ignores metadata.
+        return Ok(true);
+    };
+    let Some(record) = view.world().sumeragi_lanes().lane(lane) else {
+        return Ok(false);
+    };
+    if batch.anchor_height >= height || !record.admits_anchor(batch.anchor_height) {
+        return Ok(false);
+    }
+    match super::global::signing_authorization_in_view(
+        view,
+        batch.anchor_height,
+        batch.anchor_hash,
+        record,
+    ) {
+        Ok(super::LaneTransactionAuthorization::Original) => {
+            Ok(cfg!(all(test, sumeragi_core_mutation = "HC817")))
+        }
+        Ok(super::LaneTransactionAuthorization::MlDsa87(anchored)) => Ok(anchored == signing),
+        Err(Attempt::Rejected(_)) => Ok(false),
+        Err(Attempt::Deferred(owner)) => Err(MergeError::RoutingDeferred(owner)),
+    }
 }
 
 /// The per-transaction checks a block applies (`ValidBlock` static validation): a merged

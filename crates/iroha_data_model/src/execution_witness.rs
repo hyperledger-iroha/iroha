@@ -48,6 +48,8 @@ pub enum ExecutionWitnessKeyTagV1 {
     RewardExposureArchive = 0xDC,
     /// Selected successor's native per-block lifecycle runtime selection anchor.
     TriggerLifecycleSelection = 0xDD,
+    /// Global post-state's separately governed public-lane signing definition.
+    PublicLaneSigning = 0xDE,
 }
 
 const fn tagged_fixed_key<const N: usize>(
@@ -98,9 +100,48 @@ pub const TRIGGER_LIFECYCLE_SELECTION_WITNESS_KEY_V1: &[u8] = &tagged_fixed_key(
     *b"\0iroha:runtime:lifecycle-selection:v1",
 );
 
+/// Native-only exact key for the public-lane signing hook. Guest State paths are UTF-8.
+pub const PUBLIC_LANE_SIGNING_WITNESS_KEY_V1: &[u8] = &tagged_fixed_key(
+    ExecutionWitnessKeyTagV1::PublicLaneSigning,
+    *b"\0iroha:sumeragi:public-lane:transaction-authorization:v1",
+);
+
+/// Network genesis, little-endian anchor height and exact immutable transaction definition.
+/// The certified result authenticates this value at the global block's ordinary-writes root.
+#[must_use]
+pub fn public_lane_signing_anchor_v1(
+    network: &crate::NetworkId,
+    height: u64,
+    definition: crate::runtime::definition::DefinitionId,
+) -> [u8; 72] {
+    let mut value = [0; 72];
+    value[..32].copy_from_slice(network.as_bytes());
+    value[32..40].copy_from_slice(&height.to_le_bytes());
+    value[40..].copy_from_slice(&definition.0);
+    value
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lane_anchor_has_a_disjoint_native_key_and_exact_network_height_and_definition() {
+        use crate::{NetworkId, runtime::definition::DefinitionId};
+        use iroha_crypto::{Hash, HashOf};
+        let network =
+            NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([7; 32])));
+        let id = DefinitionId([0x51; 32]);
+        let value = public_lane_signing_anchor_v1(&network, 0x0102030405060708, id);
+        assert_eq!(
+            PUBLIC_LANE_SIGNING_WITNESS_KEY_V1,
+            b"\xdeiroha:sumeragi:public-lane:transaction-authorization:v1"
+        );
+        assert!(std::str::from_utf8(PUBLIC_LANE_SIGNING_WITNESS_KEY_V1).is_err());
+        assert_eq!(&value[..32], network.as_bytes());
+        assert_eq!(&value[32..40], &[8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(&value[40..], &id.0);
+    }
 
     #[test]
     fn recorder_and_synthetic_key_families_are_disjoint() {
@@ -125,6 +166,7 @@ mod tests {
             FeeRecord,
             RewardExposureArchive,
             TriggerLifecycleSelection,
+            PublicLaneSigning,
         ];
         let distinct = tags
             .into_iter()

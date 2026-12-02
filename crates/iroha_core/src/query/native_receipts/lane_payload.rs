@@ -121,7 +121,9 @@ impl LanePayloadRead {
         }
     }
 
-    fn authenticate_range(&self) -> Result<(Range<usize>, Range<usize>), LanePayloadError> {
+    fn checked_projection(
+        &self,
+    ) -> Result<super::ordinary_writes::DecodedProjection<'_>, LanePayloadError> {
         let projection = decode_projection(&self.bytes, &self.budget)?;
         if projection.carrier_height != self.height || projection.carrier_hash != self.carrier {
             return Err(LanePayloadError::Source);
@@ -132,6 +134,29 @@ impl LanePayloadRead {
         {
             return Err(LanePayloadError::Commitment);
         }
+        Ok(projection)
+    }
+
+    /// Read the root's signing rule only after authenticating the whole original write set
+    /// and the complete lane payload of this exact execution. An inactive or foreign
+    /// incarnation yields no lane authority. Its mutable merge frontier is independent.
+    pub(crate) fn transaction_authorization(
+        &self,
+        lane: &iroha_data_model::sumeragi_lanes::SumeragiLaneRecord,
+    ) -> Result<Option<crate::sumeragi::lanes::LaneTransactionAuthorization>, LanePayloadError>
+    {
+        let projection = self.checked_projection()?;
+        let Some(record) = select::lane(projection.lane_payload, &lane.incarnation)? else {
+            return Ok(None);
+        };
+        if !select::matches_admitted_lane(record, lane, self.height)? {
+            return Ok(None);
+        }
+        signing_rule(projection.witness.get(), &self.network, self.height).map(Some)
+    }
+
+    fn authenticate_range(&self) -> Result<(Range<usize>, Range<usize>), LanePayloadError> {
+        let projection = self.checked_projection()?;
         // The decoder borrows a contiguous field of these exact bytes. Preserve its offset,
         // never its address across a move, and validate the bounds before exposing the owner.
         let start = (projection.lane_payload.as_ptr() as usize)
@@ -174,6 +199,43 @@ impl LanePayloadRead {
             Err(error) => Err((self, error)),
         }
     }
+}
+
+/// The reserved write is optional, unique and has one fixed-height, network-bound layout.
+fn signing_rule(
+    witness: &iroha_data_model::block::consensus::ExecWitness,
+    network: &NetworkId,
+    height: u64,
+) -> Result<crate::sumeragi::lanes::LaneTransactionAuthorization, LanePayloadError> {
+    use crate::sumeragi::lanes::LaneTransactionAuthorization;
+    use iroha_data_model::{
+        execution_witness::{PUBLIC_LANE_SIGNING_WITNESS_KEY_V1, public_lane_signing_anchor_v1},
+        runtime::definition::DefinitionId,
+    };
+    let mut writes = witness
+        .writes
+        .iter()
+        .filter(|write| write.key.first() == PUBLIC_LANE_SIGNING_WITNESS_KEY_V1.first());
+    let Some(write) = writes.next() else {
+        return Ok(LaneTransactionAuthorization::Original);
+    };
+    let value: &[u8; 72] = write
+        .value
+        .as_slice()
+        .try_into()
+        .map_err(|_| LanePayloadError::Commitment)?;
+    let definition = DefinitionId(
+        value[40..]
+            .try_into()
+            .expect("fixed definition digest width"),
+    );
+    if write.key != PUBLIC_LANE_SIGNING_WITNESS_KEY_V1
+        || writes.next().is_some()
+        || *value != public_lane_signing_anchor_v1(network, height, definition)
+    {
+        return Err(LanePayloadError::Commitment);
+    }
+    Ok(LaneTransactionAuthorization::MlDsa87(definition))
 }
 
 /// Authenticated complete lane payload borrowing no World guard and owning its original bytes.

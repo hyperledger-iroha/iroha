@@ -15,7 +15,7 @@ use std::mem::ManuallyDrop;
 /// One original captured canonical witness with inseparable new allocation custody.
 ///
 /// The retained ledger covers the exact new write-vector backing, D7 key/value
-/// allocations, and the optional selected-service lifecycle anchor. Existing moved read/transcript/nested ordinary-write allocations
+/// allocations and each selected native anchor. Existing moved read/transcript/nested ordinary-write allocations
 /// retain their original ownership; this does not claim they were newly admitted.
 /// No raw extraction, Clone or mutable original-wire projection exists.
 pub struct CapturedExecWitness {
@@ -371,12 +371,35 @@ impl StateBlock<'_> {
                 "ordinary recorder supplied the native lifecycle witness family",
             ));
         }
-        let lifecycle_count = usize::from(lifecycle.is_some());
-        let charge_count = 3 + 2 * lifecycle_count;
+        use iroha_data_model::execution_witness::PUBLIC_LANE_SIGNING_WITNESS_KEY_V1 as SIGNING_KEY;
+        if witness
+            .writes
+            .iter()
+            .any(|write| write.key.first() == SIGNING_KEY.first())
+        {
+            return Err(owner(
+                "ordinary recorder supplied the public-lane signing witness family",
+            ));
+        }
+        let signing = self
+            .public_lane_signing_anchor()
+            .map_err(ExecutionAttemptError::Rejected)?;
+        let anchors = [
+            (
+                lifecycle_key,
+                lifecycle.as_ref().map(|value| value.as_slice()),
+            ),
+            (SIGNING_KEY, signing.as_ref().map(|value| value.as_slice())),
+        ];
+        let selected = anchors
+            .iter()
+            .filter_map(|(key, value)| value.map(|value| (*key, value)));
+        let anchor_count = selected.clone().count();
+        let charge_count = 3 + 2 * anchor_count;
         let write_capacity = witness
             .writes
             .len()
-            .checked_add(1 + lifecycle_count)
+            .checked_add(1 + anchor_count)
             .ok_or_else(overflow)?;
         let key_capacity = KEY.len();
         let value_capacity = source.manifest_bytes.as_slice().len();
@@ -388,7 +411,11 @@ impl StateBlock<'_> {
         ]
         .into_iter()
         .try_fold(0usize, |sum, layout| sum.checked_add(layout.ok()?.size()))
-        .and_then(|bytes| bytes.checked_add(lifecycle_count * (lifecycle_key.len() + iroha_data_model::sumeragi_finality::lifecycle_runtime::LIFECYCLE_RUNTIME_ANCHOR_BYTES)))
+        .and_then(|bytes| {
+            selected.clone().try_fold(bytes, |sum, (key, value)| {
+                sum.checked_add(key.len())?.checked_add(value.len())
+            })
+        })
         .ok_or_else(overflow)?;
         let pool = &source.pool;
         let mut reservation = pool
@@ -406,26 +433,24 @@ impl StateBlock<'_> {
             ChargedBuffer::from_reservation(key_capacity, &mut reservation).map_err(buffer)?;
         let mut value =
             ChargedBuffer::from_reservation(value_capacity, &mut reservation).map_err(buffer)?;
-        let mut lifecycle_write = if let Some(bytes) = lifecycle {
-            let mut key = ChargedBuffer::from_reservation(lifecycle_key.len(), &mut reservation)
+        for (anchor_key, bytes) in selected {
+            let mut key = ChargedBuffer::from_reservation(anchor_key.len(), &mut reservation)
                 .map_err(buffer)?;
             let mut value =
                 ChargedBuffer::from_reservation(bytes.len(), &mut reservation).map_err(buffer)?;
-            for byte in lifecycle_key {
+            for byte in anchor_key {
                 key.push_reserved(*byte);
             }
             for byte in bytes {
-                value.push_reserved(byte);
+                value.push_reserved(*byte);
             }
             // SAFETY: both exact original allocations enter this same inseparable ledger.
             let (key, key_charge) = unsafe { key.into_allocation_parts() };
             let (value, value_charge) = unsafe { value.into_allocation_parts() };
             assembly.charges.push_reserved(key_charge);
             assembly.charges.push_reserved(value_charge);
-            Some(ExecKv { key, value })
-        } else {
-            None
-        };
+            writes.push_reserved(ExecKv { key, value });
+        }
         if reservation.remaining_bytes() != 0 {
             return Err(owner("D7 witness left unaccounted prepaid backing"));
         }
@@ -451,8 +476,7 @@ impl StateBlock<'_> {
         if let Some(write) = original_d7 {
             writes.push_reserved(write);
         }
-        if let Some(write) = lifecycle_write.take() {
-            writes.push_reserved(write);
+        if anchor_count > 0 {
             writes
                 .as_mut_slice()
                 .sort_unstable_by(|left, right| left.key.cmp(&right.key));

@@ -1882,7 +1882,7 @@ impl<'tx> AcceptedTransaction<'tx> {
                     && tx.signature().payload().payload().len() == ED25519_SIGNATURE_LENGTH
         )
     }
-    fn governed_signature_failure(
+    pub(crate) fn governed_signature_failure(
         tx: &SignedTransaction,
         error: mldsa87::Error,
     ) -> AcceptTransactionFail {

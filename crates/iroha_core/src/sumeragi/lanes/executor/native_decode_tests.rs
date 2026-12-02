@@ -45,6 +45,15 @@ impl AnchorView for Anchor {
             .map_err(|original| Attempt::Deferred(original.into()))?;
         Ok((height == 7).then_some(5_000))
     }
+    fn transaction_authorization(
+        &self,
+        height: u64,
+        hash: HashOf<BlockHeader>,
+        _: &SumeragiLaneRecord,
+    ) -> Result<crate::sumeragi::lanes::LaneTransactionAuthorization, Attempt<String>> {
+        assert_eq!(self.applied_hash(height), Some(hash));
+        Ok(crate::sumeragi::lanes::LaneTransactionAuthorization::Original)
+    }
 }
 impl AnchorSource for Anchor {
     fn wait_for(&self, height: u64, _: Duration) -> bool {
@@ -60,6 +69,7 @@ impl TransactionCheck for IntrinsicComponentCheck {
         &self,
         _: &TransactionEntrypoint,
         _: u64,
+        _: crate::sumeragi::lanes::LaneTransactionAuthorization,
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<String>> {
         Ok(())
     }

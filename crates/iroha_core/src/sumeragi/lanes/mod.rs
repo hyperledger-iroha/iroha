@@ -4,7 +4,7 @@
 //!
 //! A lane never changes world state. Its execute-before-vote step is [`admit`]: a pure function of
 //! the lane block, the lane's own committed chain and permanent facts of the global chain (the
-//! anchor block's hash and creation time, and the lane record's immutable fields), so every
+//! anchor block's hash, time and public-lane signing rule, and the lane record's immutable fields), so every
 //! honest member computes the same `R` whenever it executes.
 
 pub(crate) mod custody;
@@ -34,6 +34,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use iroha_crypto::HashOf;
 use iroha_data_model::{
     NetworkId,
+    block::BlockHeader,
+    runtime::definition::DefinitionId,
     sumeragi_lanes::{SumeragiLanePolicy, SumeragiLaneRecord},
     transaction::TransactionEntrypoint,
 };
@@ -309,6 +311,15 @@ impl LaneResult {
     }
 }
 
+/// Intrinsic grammar for ordinary external signatures authenticated at one global lane anchor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaneTransactionAuthorization {
+    /// The original signed transaction grammar leaves all user metadata opaque.
+    Original,
+    /// This anchor selects the exact signing definition for explicitly marked transactions.
+    MlDsa87(DefinitionId),
+}
+
 /// The facts of the global chain that admission reads (§3.2): all permanent once committed.
 pub trait AnchorView {
     /// Hash of the global block at `height`, if this node has applied it.
@@ -321,6 +332,17 @@ pub trait AnchorView {
         &self,
         height: u64,
     ) -> Result<Option<u64>, crate::execution_attempt::ExecutionAttemptError<std::io::Error>>;
+    /// Resolve the external signing grammar from the authenticated poststate of this exact anchor.
+    ///
+    /// # Errors
+    /// Missing local history defers admission. Only authenticated absence establishes
+    /// [`LaneTransactionAuthorization::Original`].
+    fn transaction_authorization(
+        &self,
+        anchor_height: u64,
+        anchor_hash: HashOf<BlockHeader>,
+        lane: &SumeragiLaneRecord,
+    ) -> Result<LaneTransactionAuthorization, crate::execution_attempt::ExecutionAttemptError<String>>;
 }
 
 /// Blocks of the lane chain that admission deduplicates against at most (§3.2 step 5).
@@ -444,7 +466,14 @@ pub trait TransactionCheck {
         &self,
         tx: &TransactionEntrypoint,
         anchor_time_ms: u64,
+        authorization: LaneTransactionAuthorization,
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<String>>;
+}
+
+/// Only the original external carrier can request the selected lane signature grammar.
+pub(super) fn marked_external_signature(tx: &TransactionEntrypoint) -> bool {
+    matches!(tx, TransactionEntrypoint::External(signed) if signed.metadata()
+        .get(iroha_data_model::transaction::mldsa87::DEFINITION_METADATA_KEY).is_some())
 }
 
 /// Lane admission (§3.2): the result of a lane block with `payload`, or why it is invalid.
@@ -535,11 +564,31 @@ fn admit_decoded(
         .ok_or(AdmissionError::AnchorMismatch {
             height: batch.anchor_height,
         })?;
+    // All signing definitions verify unmarked external and sealed carriers identically.
+    // The presence of the field requires a historical lookup, even if its value is opaque.
+    let authorization = if batch.transactions.iter().any(marked_external_signature) {
+        anchors
+            .transaction_authorization(batch.anchor_height, batch.anchor_hash, record)
+            .map_err(|error| match error {
+                crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                    AdmissionAttemptError::ResourceDeferred(original)
+                }
+                crate::execution_attempt::ExecutionAttemptError::Rejected(reason) => {
+                    AdmissionError::AnchorRead {
+                        height: batch.anchor_height,
+                        reason,
+                    }
+                    .into()
+                }
+            })?
+    } else {
+        LaneTransactionAuthorization::Original
+    };
     let mut seen = BTreeSet::new();
     let mut tx_hashes = Vec::with_capacity(batch.transactions.len());
     for (index, tx) in batch.transactions.iter().enumerate() {
         checks
-            .check(tx, anchor_time_ms)
+            .check(tx, anchor_time_ms, authorization)
             .map_err(|error| match error {
                 crate::execution_attempt::ExecutionAttemptError::Rejected(reason) => {
                     AdmissionAttemptError::Rejected(AdmissionError::Transaction { index, reason })
@@ -604,6 +653,18 @@ mod tests {
         {
             Ok(self.0.get(&height).map(|(_, time)| *time))
         }
+        fn transaction_authorization(
+            &self,
+            height: u64,
+            hash: HashOf<BlockHeader>,
+            _: &SumeragiLaneRecord,
+        ) -> Result<
+            LaneTransactionAuthorization,
+            crate::execution_attempt::ExecutionAttemptError<String>,
+        > {
+            assert_eq!(self.applied_hash(height), Some(hash));
+            Ok(LaneTransactionAuthorization::Original)
+        }
     }
 
     struct AcceptAll;
@@ -612,6 +673,7 @@ mod tests {
             &self,
             _tx: &TransactionEntrypoint,
             _anchor_time_ms: u64,
+            _: LaneTransactionAuthorization,
         ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<String>> {
             Ok(())
         }

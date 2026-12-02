@@ -28,6 +28,23 @@ pub(crate) fn selected_definition(
     Ok(selected_definition_at(selection)?(height))
 }
 
+/// Resolve the independent public-lane hook at the certified anchor's post-state and height.
+pub(crate) fn public_lane_definition(
+    selection: &RootSelectionV1,
+    height: u64,
+) -> Result<Option<DefinitionId>, CatalogError> {
+    let Some(signing) = selected_definition(selection, height)? else {
+        return Ok(None);
+    };
+    let hook = release_catalog()?.public_lane_signing_hook(signing);
+    Ok(hook
+        .filter(|id| {
+            selection.active.binary_search(id).is_ok()
+                && super::blocking_restriction(selection, id, height).is_none()
+        })
+        .map(|_| signing))
+}
+
 /// Resolve the immutable binding once, retaining its effective-height restriction checks.
 pub(crate) fn selected_definition_at(
     selection: &RootSelectionV1,

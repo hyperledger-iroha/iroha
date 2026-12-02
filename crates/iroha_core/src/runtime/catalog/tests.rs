@@ -595,9 +595,11 @@ mod addition_tests {
             .values()
             .chain(catalog.c10_compositions.values())
             .chain(catalog.child_admin_compositions.values())
+            .chain(catalog.mldsa87_compositions.values())
         {
             expected.extend(composition.definitions());
         }
+        expected.extend(catalog.public_lane_signing_hooks.values().copied());
         for composition in catalog.contract_lifecycle_compositions.values() {
             expected.extend([composition.host, composition.registry]);
             expected.extend(composition.addition.definitions());

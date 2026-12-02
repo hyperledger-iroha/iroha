@@ -40526,6 +40526,7 @@ impl<'state> StateBlock<'state> {
         if let Some(witness) = &self.exec_witness {
             self.verify_sumeragi_lane_state_witness(witness.wire())?;
             self.verify_lifecycle_runtime_witness(witness.wire())?;
+            self.verify_public_lane_signing_witness(witness.wire())?;
             if !witness.fastpq_batches.is_empty() {
                 return Err("ordinary captured witness contains prebuilt FASTPQ batches".into());
             }

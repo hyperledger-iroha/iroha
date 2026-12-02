@@ -39,7 +39,7 @@ use iroha_core::{
     state::{AllocationBudget, derive_committee_key_id},
     sumeragi::{
         availability_schedule::AvailabilitySchedule,
-        certified_chain::CertifiedPrefix,
+        certified_chain::{CertifiedPrefix, CommittedBlock},
         crypto::BlsCrypto,
         lanes::{
             self, AnchorView, LaneBatch, LaneChainView, evidence::verify_lane_entry,
@@ -1503,7 +1503,7 @@ fn native_lane_states(history: &RetainedHistory) -> Result<Vec<SumeragiLaneState
     Ok(states)
 }
 
-impl AnchorView for RetainedHistory {
+impl RetainedHistory {
     fn applied_hash(&self, height: u64) -> Option<HashOf<BlockHeader>> {
         let index = usize::try_from(height).ok()?.checked_sub(1)?;
         Some(
@@ -1589,15 +1589,73 @@ impl AvailabilitySchedule for RetainedLaneSchedule {
     }
 }
 
+struct CertifiedBpngAnchors<'a> {
+    history: &'a RetainedHistory,
+    receipts: &'a [CommittedBlock],
+    store_root: &'a Path,
+    maximum: NonZeroUsize,
+    budget: AllocationBudget,
+}
+
+impl AnchorView for CertifiedBpngAnchors<'_> {
+    fn applied_hash(&self, height: u64) -> Option<HashOf<BlockHeader>> {
+        self.history.applied_hash(height)
+    }
+
+    fn creation_time_ms(
+        &self,
+        height: u64,
+    ) -> Result<Option<u64>, iroha_core::execution_attempt::ExecutionAttemptError<std::io::Error>>
+    {
+        self.history.creation_time_ms(height)
+    }
+
+    fn transaction_authorization(
+        &self,
+        height: u64,
+        hash: HashOf<BlockHeader>,
+        lane: &SumeragiLaneRecord,
+    ) -> Result<
+        lanes::LaneTransactionAuthorization,
+        iroha_core::execution_attempt::ExecutionAttemptError<String>,
+    > {
+        let unavailable = || {
+            iroha_core::execution_attempt::ExecutionAttemptError::Deferred(
+                ivm::error::ExecutionDeferral::CanonicalHistoryUnavailable.into(),
+            )
+        };
+        let receipt = usize::try_from(height)
+            .ok()
+            .and_then(|h| h.checked_sub(1))
+            .and_then(|index| self.receipts.get(index))
+            .ok_or_else(unavailable)?;
+        let archive =
+            iroha_core::query::native_context_archive::NativeContextArchive::open_read_only(
+                self.store_root,
+                self.budget.clone(),
+                self.maximum,
+            )
+            .map_err(|_| unavailable())?;
+        lanes::global::signing_authorization_from_archive(
+            &archive,
+            &self.budget,
+            receipt,
+            height,
+            hash,
+            lane,
+        )
+    }
+}
+
 fn inspect_certified_bpng_lane_evidence(
-    store_root: &Path,
     network_id: NetworkId,
     chain_id: &ChainId,
-    retained: &RetainedHistory,
+    anchors: &CertifiedBpngAnchors<'_>,
     expected_incarnation: Option<[u8; 32]>,
     expected_validators: &[PeerId],
     original_voters: &BTreeMap<PeerId, Vec<u8>>,
 ) -> Result<CertifiedBpngLaneEvidence> {
+    let retained = anchors.history;
     let states = native_lane_states(retained)?;
     let Some(record) = states
         .last()
@@ -1633,8 +1691,11 @@ fn inspect_certified_bpng_lane_evidence(
         config: lanes::lane_height_config(record)?,
         merged_height: record.merged.height,
     });
-    let budget = AllocationBudget::new(usize::try_from(MAX_EVIDENCE_BYTES)?);
-    let directory = store_root.join("lanes").join(hex::encode(instance.0));
+    let budget = anchors.budget.clone();
+    let directory = anchors
+        .store_root
+        .join("lanes")
+        .join(hex::encode(instance.0));
     let mut predecessor = SumeragiLaneFrontier {
         height: 0,
         block_hash: lanes::lane_genesis_hash(&network_id, record).0,
@@ -1679,7 +1740,7 @@ fn inspect_certified_bpng_lane_evidence(
             record,
             &network_id,
             chain_id.as_str(),
-            retained,
+            anchors,
             &history,
             &predecessor,
             (&body, &certificate),
@@ -1824,7 +1885,7 @@ fn authenticate_retained_history(
     genesis: &GenesisBlock,
     chain_id: &ChainId,
     original_voters: &BTreeMap<PeerId, Vec<u8>>,
-) -> Result<()> {
+) -> Result<Vec<CommittedBlock>> {
     ensure!(
         retained.blocks.len() >= 2,
         "genesis execution needs its real certified successor"
@@ -1845,6 +1906,7 @@ fn authenticate_retained_history(
         iroha_data_model::block::SharedSignedBlock::try_new(stored_genesis, &budget)
             .map_err(|(_, error)| error)?;
     let mut verifier = CertifiedPrefix::new(chain_id, network, stored_genesis)?;
+    let mut receipts = Vec::with_capacity(retained.blocks.len());
     for (index, wire) in retained.blocks.iter().enumerate().skip(1) {
         let block = decode_framed_signed_block(wire)?;
         let block = iroha_data_model::block::SharedSignedBlock::try_new(block, &budget)
@@ -1900,9 +1962,15 @@ fn authenticate_retained_history(
                         .map_err(|error| eyre!(error))?,
                 "successor does not authenticate original genesis lane state"
             );
+            receipts.push(anchor.into_committed());
         }
+        ensure!(
+            receipts.len() == index,
+            "certified prefix has a missing or duplicate height"
+        );
+        receipts.push(certified.into_committed());
     }
-    Ok(())
+    Ok(receipts)
 }
 
 fn inspect_stopped_peer(
@@ -1958,12 +2026,20 @@ fn inspect_stopped_peer(
         "restart lost retained carrier heights"
     );
     let retained = read_retained_prefix(&blocks_dir, prefix)?;
-    authenticate_retained_history(&retained, genesis, chain_id, original_voters)?;
+    let receipts = authenticate_retained_history(&retained, genesis, chain_id, original_voters)?;
+    let store_root = peer.kura_store_dir();
+    let maximum = NonZeroUsize::new(usize::try_from(MAX_EVIDENCE_BYTES)?).unwrap();
+    let anchors = CertifiedBpngAnchors {
+        store_root: &store_root,
+        history: &retained,
+        receipts: &receipts,
+        maximum,
+        budget: AllocationBudget::new(maximum.get()),
+    };
     let certified_bpng_lane = inspect_certified_bpng_lane_evidence(
-        &peer.kura_store_dir(),
         NetworkId::from_genesis_hash(genesis.0.hash()),
         chain_id,
-        &retained,
+        &anchors,
         expected_bpng_incarnation,
         expected_bpng_validators,
         original_voters,
