@@ -1,0 +1,125 @@
+name: Compare two governed IVM disposal workloads
+on:
+  push:
+    branches: [codex/ci-5688-disposal-reference-v2]
+    paths: [.github/workflows/signed_disposal_reference.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  paired:
+    name: Compare August, original full erasure and the signed candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-perf
+      CRITERION_HOME: ${{ github.workspace }}/target-kotodama-perf/criterion
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: diagnostic
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: .github/scripts/disposal-reference/
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          ref: e1e5c7688e15394a558450859072238f3553efe1
+          persist-credentials: false
+      - name: Check out the historical source anonymously
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q baseline
+          git -C baseline fetch --depth=1 --no-tags https://github.com/hyperledger-iroha/iroha.git fc09b635df385d0488067f09baaa92a8d16fa124
+          git -C baseline checkout -q --detach FETCH_HEAD
+          test "$(git -C baseline rev-parse HEAD)" = fc09b635df385d0488067f09baaa92a8d16fa124
+      - name: Fetch the signed upstream full-erasure reference
+        run: |
+          set -euo pipefail
+          git init -q september
+          git -C september fetch --no-tags --depth=1 https://github.com/hyperledger-iroha/iroha.git 5b5d64dd58fa0aa39f2a388a3e1b276b14f51e23
+          git -C september checkout -q --detach FETCH_HEAD
+          test "$(git -C september rev-parse HEAD)" = 5b5d64dd58fa0aa39f2a388a3e1b276b14f51e23
+          test "$(git -C september rev-parse HEAD^{tree})" = a4ca1582a71d4cea62f4c89008b9e235a9f9407f
+      - name: Reserve build capacity and install native dependencies
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang cmake pkg-config protobuf-compiler libssl-dev libudev-dev
+          python3 -I -S candidate/ci/provision_hosted_build_swap.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - name: Authenticate and verify the official candidate artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IBS diagnostic/.github/scripts/disposal-reference/candidate.py authenticate
+
+      - name: Prepare the exact lifetime-only September bench input
+        env:
+          FROZEN_ROOT: ${{ github.workspace }}/september
+          FROZEN_FIXTURE: ${{ runner.temp }}/bench_kotodama.rs
+        run: |
+          chmod +x diagnostic/.github/scripts/disposal-reference/wrapper.py
+          python3 -IBS diagnostic/.github/scripts/disposal-reference/wrapper.py --prepare
+
+      - name: Build and time the two September workloads
+        working-directory: september
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-disposal-september
+          FROZEN_ROOT: ${{ github.workspace }}/september
+          FROZEN_FIXTURE: ${{ runner.temp }}/bench_kotodama.rs
+          RUSTC_WRAPPER: ${{ github.workspace }}/diagnostic/.github/scripts/disposal-reference/wrapper.py
+        run: |
+          set -euo pipefail
+          cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama --no-run --message-format=json-render-diagnostics > ../report/disposal-base-build.log
+          python3 -IBS ../diagnostic/.github/scripts/disposal-reference/check.py disposal-base build
+          cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama --message-format=json-render-diagnostics -- '^kotodama_runtime_phase_(dirty_reset|execute_prepared)$' --save-baseline disposal-base > ../report/disposal-base-measurement.log 2>&1
+          python3 -IBS ../diagnostic/.github/scripts/disposal-reference/check.py disposal-base measurement
+          cargo test --locked --release --jobs 1 -p ivm --lib memory::private_disposal::tests:: -- --test-threads=1 > ../report/full-erase-tests.log
+          for case in local_image_drop_zeroizes_the_full_exact_box_before_retention_refund funded_image_drop_zeroizes_full_initialized_capacity_before_original_refund failed_memory_construction_erases_its_already_initialized_funded_image; do
+            grep -Fx "test memory::private_disposal::tests::$case ... ok" ../report/full-erase-tests.log
+          done
+          rm -rf -- "$CARGO_TARGET_DIR"
+
+      - name: Build and time the two August workloads
+        working-directory: baseline
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-disposal-baseline
+          KOTODAMA_BASELINE_ROOT: ${{ github.workspace }}/baseline
+          RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py
+        run: |
+          set -euo pipefail
+          cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama --no-run --message-format=json-render-diagnostics > ../report/base-build.log
+          python3 -IBS ../diagnostic/.github/scripts/disposal-reference/check.py base build
+          cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama --message-format=json-render-diagnostics -- '^kotodama_runtime_phase_(dirty_reset|execute_prepared)$' --save-baseline base > ../report/base-measurement.log 2>&1
+          python3 -IBS ../diagnostic/.github/scripts/disposal-reference/check.py base measurement
+          rm -rf -- "$CARGO_TARGET_DIR"
+
+      - name: Prepare the same candidate locally if the hosted image changed
+        run: python3 -IBS diagnostic/.github/scripts/disposal-reference/candidate.py prepare-candidate
+      - name: Measure both signed candidate workloads and enforce five percent
+        run: |
+          set -euo pipefail
+          python3 -IBS diagnostic/.github/scripts/disposal-reference/candidate.py candidate
+          python3 -IBS diagnostic/.github/scripts/disposal-reference/check.py finish
+      - name: Preserve source receipts, raw samples and partial evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-two-disposal-workloads-${{ github.run_id }}-${{ github.run_attempt }}
+          path: report
+          if-no-files-found: error
+          retention-days: 30
