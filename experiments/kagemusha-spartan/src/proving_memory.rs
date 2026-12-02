@@ -278,6 +278,10 @@ impl<F: Scalar> UniformCircuit<F> {
                 retained += tuple_heap(tuple, &mut coefficients);
             }
         }
+        // Packed templates: the arrays above then hold no rows or tuples.
+        if let Some(packed) = &self.packed {
+            retained += packed.heap_bytes();
+        }
         retained += bytes(&self.pi)
             + bytes(&self.counts)
             + bytes(&self.product_masks)
@@ -355,7 +359,7 @@ impl<F: Scalar> UniformCircuit<F> {
         }
         let m_plan_bytes = retained - start;
         let start = retained;
-        if let Some(t) = self.plan.get() {
+        if let Some(t) = self.resident_plan() {
             retained += bytes(&t.pool) + bytes(&t.regs.inputs);
             if let Some(words) = t.word_scales.get() {
                 retained += bytes(words);
@@ -404,6 +408,9 @@ impl<F: Scalar> UniformCircuit<F> {
                 templates += tuple_heap(tuple, &mut coefficients);
             }
         }
+        if let Some(packed) = &self.packed {
+            templates += packed.heap_bytes();
+        }
         [
             cap(private),
             cap(fixed),
@@ -415,6 +422,15 @@ impl<F: Scalar> UniformCircuit<F> {
     /// Template storage by part (measurement lines): terms, coefficient and
     /// link-map bytes by capacity and by length, and the term vectors'.
     pub fn template_census(&self) -> String {
+        if let Some(packed) = &self.packed {
+            let [terms, coefficients, coefficient_bytes, maps, map_bytes] = packed.census();
+            return format!(
+                "packed templates: {terms} terms, {coefficients} coefficient vectors {:.1} MB, {maps} maps {:.1} MB, {:.1} MB in all",
+                coefficient_bytes as f64 / 1e6,
+                map_bytes as f64 / 1e6,
+                packed.heap_bytes() as f64 / 1e6
+            );
+        }
         let mut coefficients = HashSet::new();
         let (mut terms, mut coef_cap, mut coef_len, mut map_cap, mut map_len) =
             (0u128, 0u128, 0u128, 0u128, 0u128);
@@ -587,7 +603,7 @@ impl<F: Scalar> UniformCircuit<F> {
             .arrays
             .iter()
             .enumerate()
-            .filter(|(_, arr)| !arr.rows.is_empty())
+            .filter(|(a, _)| self.template_rows(*a) != 0)
             .map(|(a, _)| self.m(a))
             .max()
             .unwrap_or(0)

@@ -485,6 +485,9 @@ impl<F: Scalar> UniformCircuit<F> {
         let fixed_values = unpack_fixed_fields(&p.fixed, fixed_count)?;
         drop(p.fixed);
         let ops = compact::unpack(p.inputs, pool.len(), &p.operations)?;
+        // The planes stay with the installation, compressed: what restores
+        // the register instructions when they have left memory.
+        let stored = store_planes(&p.operations).map(|frame| (frame, p.operations.len()));
         drop(p.operations);
         let muls = ops.iter().filter(|op| matches!(op, Op::Mul(..))).count();
         let scales = ops.iter().filter(|op| matches!(op, Op::Scale(..))).count();
@@ -512,8 +515,9 @@ impl<F: Scalar> UniformCircuit<F> {
             scales,
             regs,
         };
-        let plan = OnceLock::new();
-        let _ = plan.set(tape);
+        // An installed program's tape is mounted: it can leave memory
+        // between its uses.
+        let mounted = super::mounted_tape::Mounted::new(tape, stored);
         let link_io_values: LinkIo<F> = Box::new(move |rho, r| {
             if primary {
                 rho.chunks_exact(16)
@@ -538,6 +542,7 @@ impl<F: Scalar> UniformCircuit<F> {
             )),
             label: shape.label,
             arrays: vec![],
+            packed: None,
             pi: vec![],
             counts: vec![],
             shape,
@@ -588,7 +593,8 @@ impl<F: Scalar> UniformCircuit<F> {
             symbolic: OnceLock::new(),
             readers: OnceLock::new(),
             m_plans: OnceLock::new(),
-            plan,
+            plan: OnceLock::new(),
+            mounted: Some(mounted),
         })
     }
 
@@ -619,6 +625,58 @@ impl<F: Scalar> UniformCircuit<F> {
             outputs: tape.out,
         }
     }
+}
+
+/// zstd level of an installed tape's stored instructions: made once per
+/// installation.
+const STORED_LEVEL: i32 = 3;
+
+/// An installed program's instruction planes ([`compact::pack`], as its
+/// artifact carries them) compressed for [`super::mounted_tape`], with
+/// zstd's checksum of the planes. None when they cannot be stored.
+pub(super) fn store_planes(planes: &[u8]) -> Option<Box<[u8]>> {
+    let mut encoder = zstd::bulk::Compressor::new(STORED_LEVEL).ok()?;
+    encoder.include_checksum(true).ok()?;
+    let mut frame = Vec::new();
+    frame
+        .try_reserve_exact(zstd::zstd_safe::compress_bound(planes.len()))
+        .ok()?;
+    encoder.compress_to_buffer(planes, &mut frame).ok()?;
+    frame.shrink_to_fit();
+    Some(frame.into_boxed_slice())
+}
+
+/// The register form of stored instruction planes, derived as import
+/// derives it.
+pub(super) fn restore_instructions(
+    frame: &[u8],
+    plane_bytes: usize,
+    inputs: usize,
+    constants: usize,
+    outputs: [Slot; 3],
+) -> Result<Regs, super::mounted_tape::Restore> {
+    use super::mounted_tape::Restore;
+    let mut planes = Vec::new();
+    planes
+        .try_reserve_exact(plane_bytes)
+        .map_err(|_| Restore::Memory)?;
+    // (The frame's checksum is verified as it is expanded.)
+    let expanded = zstd::bulk::Decompressor::new()
+        .and_then(|mut decoder| decoder.decompress_to_buffer(frame, &mut planes))
+        .map_err(|_| Restore::Corrupted)?;
+    if expanded != plane_bytes || planes.len() != plane_bytes {
+        return Err(Restore::Corrupted);
+    }
+    let inputs32 = u32::try_from(inputs).map_err(|_| Restore::Corrupted)?;
+    let ops = compact::unpack_own(inputs32, constants, &planes).map_err(|_| Restore::Corrupted)?;
+    drop(planes);
+    if outputs
+        .iter()
+        .any(|slot| *slot as usize >= inputs + ops.len())
+    {
+        return Err(Restore::Corrupted);
+    }
+    Ok(Regs::of(inputs, &ops, outputs))
 }
 
 /// An instruction's public-program record: tag, then its two words.
@@ -779,6 +837,129 @@ mod tests {
     fn public_program_roundtrips_without_private_witnesses() {
         check::<Fp>(true);
         check::<Fq>(false);
+    }
+
+    /// An installed program's tape can leave memory and come back: the
+    /// restored tape is the installed one word for word (the same digest,
+    /// exported bytes and evaluations), however often and from however many
+    /// threads it is dropped and used. A restore from damaged stored
+    /// instructions is refused, whether the damage is caught by the frame's
+    /// checksum or only by the digest of the installed instructions, the
+    /// tape stays out, and the same installation restores again once its
+    /// stored form is whole. A built circuit has no mounted tape.
+    #[test]
+    fn an_installed_tape_leaves_memory_and_returns_the_same_tape() {
+        use crate::uniform::TapeRestore;
+        fn words<F: Scalar>(c: &UniformCircuit<F>) -> Vec<(Op, Slot)> {
+            c.plan().regs.ops.iter().collect()
+        }
+        fn check<F: Scalar>(primary: bool) {
+            let built = sample::<F>(primary);
+            built.unmount_program();
+            assert!(built.mounted_program().is_none());
+            assert_eq!(built.mount_program(), Ok(()));
+            let bytes = built.export_program().unwrap();
+            let mut loaded = UniformCircuit::<F>::import_program(&bytes, primary).unwrap();
+            // Stored at installation, in memory, never restored.
+            let (resident, stored, restored) = loaded.mounted_program().unwrap();
+            assert!(resident && stored > 0 && restored == 0);
+            let digest = loaded.program_digest();
+            let installed = words(&loaded);
+            assert!(!installed.is_empty());
+            let mut rng = SpikeRng::new(b"mounted tape parity");
+            let points: Vec<(Vec<F>, Vec<F>, [F; 2])> = (0..3)
+                .map(|_| {
+                    (
+                        (0..loaded.shape.sx).map(|_| rng.scalar()).collect(),
+                        (0..loaded.shape.sz()).map(|_| rng.scalar()).collect(),
+                        [rng.scalar(), rng.scalar()],
+                    )
+                })
+                .collect();
+            let values = |c: &UniformCircuit<F>| -> Vec<(F, F, F)> {
+                points
+                    .iter()
+                    .map(|(rx, ry, ch)| c.evals(rx, ry, ch))
+                    .collect()
+            };
+            let expected = values(&loaded);
+            assert_eq!(expected, values(&built));
+            for round in 1..=3 {
+                loaded.unmount_program();
+                assert_eq!(loaded.mounted_program(), Some((false, stored, round - 1)));
+                match round {
+                    1 => assert_eq!(loaded.program_digest(), digest),
+                    2 => assert_eq!(values(&loaded), expected),
+                    _ => assert_eq!(loaded.mount_program(), Ok(())),
+                }
+                assert_eq!(loaded.mounted_program(), Some((true, stored, round)));
+                assert!(words(&loaded) == installed);
+                assert_eq!(loaded.export_program().unwrap(), bytes);
+                assert_eq!(loaded.check_declared_degrees(), Ok(()));
+            }
+            // Unmounting frees the register instructions (eight bytes each)
+            // and restoring allocates them again.
+            let (_, _, freed) = crate::prof::counted::thread_peak(|| loaded.unmount_program());
+            assert!(freed <= -(8 * installed.len() as i64), "{freed}");
+            let (_, _, back) = crate::prof::counted::thread_peak(|| loaded.mount_program());
+            assert!(back >= 8 * installed.len() as i64, "{back}");
+            // A damaged frame (its checksum), a damaged digest (the
+            // comparison with the installed instructions) and a wrong
+            // length are each refused; nothing is restored, and undoing
+            // the damage restores.
+            for (round, what) in (0..3).enumerate() {
+                let round = round + 1;
+                loaded.unmount_program();
+                assert!(loaded.damage_stored_program(what));
+                assert_eq!(loaded.mount_program(), Err(TapeRestore::Corrupted));
+                assert_eq!(loaded.mount_program(), Err(TapeRestore::Corrupted));
+                assert_eq!(loaded.mounted_program(), Some((false, stored, 3 + round)));
+                assert!(loaded.damage_stored_program(what));
+                assert_eq!(loaded.mount_program(), Ok(()));
+                assert!(words(&loaded) == installed);
+                assert_eq!(loaded.program_digest(), digest);
+            }
+            // A restore refused for want of memory is reported as that.
+            loaded.unmount_program();
+            loaded.refuse_program_restores(1);
+            assert_eq!(loaded.mount_program(), Err(TapeRestore::Memory));
+            loaded.refuse_program_restores(0);
+            assert_eq!(loaded.mount_program(), Ok(()));
+            let restored = loaded.mounted_program().unwrap().2;
+            assert_eq!(restored, 8);
+            // Readers and droppers together: every evaluation is the
+            // installed tape's.
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        for _ in 0..40 {
+                            assert!(values(&loaded) == expected);
+                        }
+                    });
+                }
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        loaded.unmount_program();
+                    }
+                });
+            });
+            assert_eq!(loaded.program_digest(), digest);
+        }
+        check::<Fp>(true);
+        check::<Fq>(false);
+    }
+
+    /// A refused restore reaches an evaluating caller as a stop with its
+    /// reason, never as another program's values.
+    #[test]
+    #[should_panic(expected = "stored instructions are corrupted")]
+    fn an_evaluation_never_runs_on_a_damaged_restore() {
+        let built = sample::<Fp>(true);
+        let bytes = built.export_program().unwrap();
+        let mut loaded = UniformCircuit::<Fp>::import_program(&bytes, true).unwrap();
+        loaded.unmount_program();
+        assert!(loaded.damage_stored_program(1));
+        let _ = loaded.program_digest();
     }
 
     /// Degrees come from the tape, never from the declaration: inputs r_x0,

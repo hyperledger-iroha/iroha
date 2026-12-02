@@ -4,7 +4,25 @@
 use super::{Array, Block, Copies, Factor, Lin, Scalar, Src, Term};
 use std::collections::HashSet;
 
+#[cfg(test)]
 pub(super) fn check<F: Scalar>(arrays: &[Array<F>], tables: &[(usize, u32)], copies: &Copies<F>) {
+    check_with(
+        arrays,
+        &|a| std::borrow::Cow::Borrowed(&arrays[a].lookups[..]),
+        tables,
+        copies,
+    );
+}
+
+/// [`check`] over arrays whose lookups `lookups(a)` gives (a sealed build
+/// holds them packed).
+#[allow(clippy::type_complexity)]
+pub(super) fn check_with<'a, F: Scalar>(
+    arrays: &'a [Array<F>],
+    lookups: &dyn Fn(usize) -> std::borrow::Cow<'a, [(u32, Vec<Lin<F>>)]>,
+    tables: &[(usize, u32)],
+    copies: &Copies<F>,
+) {
     let declared = copies
         .challenge
         .cells
@@ -67,8 +85,8 @@ pub(super) fn check<F: Scalar>(arrays: &[Array<F>], tables: &[(usize, u32)], cop
             );
         }
     };
-    for (a, array) in arrays.iter().enumerate() {
-        for (_, tuple) in &array.lookups {
+    for a in 0..arrays.len() {
+        for (_, tuple) in lookups(a).iter() {
             check_tuple(a, tuple);
         }
     }
@@ -80,7 +98,7 @@ pub(super) fn check<F: Scalar>(arrays: &[Array<F>], tables: &[(usize, u32)], cop
     }
     for &(a, _) in tables {
         assert!(
-            arrays[a].lookups.is_empty() && !copies.imports.iter().any(|im| im.array == a),
+            lookups(a).is_empty() && !copies.imports.iter().any(|im| im.array == a),
             "semantic LogUp table cannot acquire lookup helpers"
         );
         assert!(

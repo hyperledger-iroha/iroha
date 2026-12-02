@@ -136,6 +136,8 @@ enum CoefView<'a, F> {
 #[derive(Clone, Copy)]
 enum MapView<'a> {
     Slice(&'a [Option<usize>]),
+    /// A packed circuit's own map ([`packed_templates`]).
+    Packed(&'a [u32]),
     Identity,
 }
 
@@ -182,6 +184,7 @@ impl MapView<'_> {
     fn at(self, r: usize) -> Option<usize> {
         match self {
             MapView::Slice(m) => m[r],
+            MapView::Packed(m) => packed_templates::map_entry(m[r]),
             MapView::Identity => Some(r),
         }
     }
@@ -189,6 +192,7 @@ impl MapView<'_> {
     fn len(self, n: usize) -> usize {
         match self {
             MapView::Slice(m) => m.len(),
+            MapView::Packed(m) => m.len(),
             MapView::Identity => n,
         }
     }
@@ -222,7 +226,6 @@ pub struct Term<F> {
 #[path = "coefficients.rs"]
 mod coefficients;
 pub use coefficients::Coefficients;
-pub(crate) use coefficients::share_array_coefficients;
 
 pub type Lin<F> = Vec<Term<F>>;
 
@@ -464,6 +467,10 @@ pub struct UniformCircuit<F> {
     verifier_only: Option<(usize, (usize, usize))>,
     pub label: &'static str,
     pub arrays: Vec<Array<F>>,
+    /// The arrays' template rows and lookup tuples once packed
+    /// ([`Self::build_packed_rows_grouped_with_release`]): the arrays then
+    /// hold none, and every reader takes them from here.
+    packed: Option<packed_templates::PackedTemplates<F>>,
     /// log2 of each family's `p` range, and its used count (`p < count`).
     pub pi: Vec<usize>,
     pub counts: Vec<usize>,
@@ -553,12 +560,212 @@ pub struct UniformCircuit<F> {
     /// The matrix evaluation compiled to a straight-line program, built on
     /// first use.
     plan: OnceLock<Tape<F>>,
+    /// An installed program's tape instead ([`mounted_tape`]): it can leave
+    /// memory between its uses.
+    mounted: Option<mounted_tape::Mounted<F>>,
 }
 
 #[path = "logup_phases.rs"]
 mod logup_phases;
+#[path = "mounted_tape.rs"]
+mod mounted_tape;
+pub(crate) use mounted_tape::Restore as TapeRestore;
 #[path = "oblivious_histogram.rs"]
 mod oblivious_histogram;
+#[path = "packed_templates.rs"]
+mod packed_templates;
+pub(crate) use packed_templates::PackedTemplates;
+
+/// A build's arrays' template rows and lookups: in the arrays themselves,
+/// or (a sealed build) packed, with whatever a stage has added since still
+/// in the array. A stage that rewrites an array's templates takes them back
+/// into the builder's form for that array alone and seals it again; a stage
+/// that reads them takes a copy of one array's at a time.
+struct Sealed<F>(Option<PackedTemplates<F>>);
+
+impl<F: Scalar> Sealed<F> {
+    fn rows_len(&self, arrays: &[Array<F>], a: usize) -> usize {
+        self.0.as_ref().map_or(0, |packed| packed.rows(a)) + arrays[a].rows.len()
+    }
+
+    fn lookups_len(&self, arrays: &[Array<F>], a: usize) -> usize {
+        self.0.as_ref().map_or(0, |packed| packed.lookups(a)) + arrays[a].lookups.len()
+    }
+
+    /// Array `a`'s rows in the builder's form.
+    fn rows_of<'a>(&self, arrays: &'a [Array<F>], a: usize) -> std::borrow::Cow<'a, [[Lin<F>; 3]]> {
+        match &self.0 {
+            Some(packed) if packed.rows(a) > 0 => {
+                let mut rows = packed.rows_of(a);
+                rows.extend(arrays[a].rows.iter().cloned());
+                std::borrow::Cow::Owned(rows)
+            }
+            _ => std::borrow::Cow::Borrowed(&arrays[a].rows),
+        }
+    }
+
+    /// Array `a`'s lookups in the builder's form.
+    fn lookups_of<'a>(
+        &self,
+        arrays: &'a [Array<F>],
+        a: usize,
+    ) -> std::borrow::Cow<'a, [(u32, Vec<Lin<F>>)]> {
+        match &self.0 {
+            Some(packed) if packed.lookups(a) > 0 => {
+                let mut lookups = packed.lookups_of(a);
+                lookups.extend(arrays[a].lookups.iter().cloned());
+                std::borrow::Cow::Owned(lookups)
+            }
+            _ => std::borrow::Cow::Borrowed(&arrays[a].lookups),
+        }
+    }
+
+    /// Every term of array `a`'s rows and lookup tuples.
+    fn for_each_term(&self, arrays: &[Array<F>], a: usize, f: &mut dyn FnMut(TermView<'_, F>)) {
+        if let Some(packed) = &self.0 {
+            packed.for_each_term(a, f);
+        }
+        let tuples = arrays[a].lookups.iter().flat_map(|(_, tuple)| tuple);
+        for term in arrays[a].rows.iter().flatten().chain(tuples).flatten() {
+            f(TermView::of(term));
+        }
+    }
+
+    /// Whether a row of array `a` links to or sums over another array that
+    /// `hit` names.
+    fn rows_read(&self, arrays: &[Array<F>], a: usize, hit: &dyn Fn(usize) -> bool) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|packed| packed.rows_read(a, hit))
+            || arrays[a].rows.iter().flatten().flatten().any(|term| {
+                matches!(term.src, Src::Link { array, .. } | Src::All { array, .. }
+                    if array != a && hit(array))
+            })
+    }
+
+    /// Per lookup of array `a`: its table and, when every combination of
+    /// its tuple is one own cell with unit coefficients, those cells.
+    fn chunk_candidates(&self, arrays: &[Array<F>], a: usize) -> Vec<(u32, Option<Vec<usize>>)> {
+        let single = |lin: &Lin<F>| -> Option<usize> {
+            match lin.as_slice() {
+                [
+                    Term {
+                        src: Src::Own(k),
+                        coef,
+                    },
+                ] if coef.iter().all(|c| *c == F::ONE) => Some(*k),
+                _ => None,
+            }
+        };
+        let mut candidates = self
+            .0
+            .as_ref()
+            .map_or_else(Vec::new, |packed| packed.chunk_candidates(a));
+        candidates.extend(
+            arrays[a]
+                .lookups
+                .iter()
+                .map(|(tid, tuple)| (*tid, tuple.iter().map(single).collect())),
+        );
+        candidates
+    }
+
+    /// Drops the lookups of array `a` that `removed` marks (in the order of
+    /// [`Self::chunk_candidates`]), keeping the others in order.
+    fn retain_lookups(&mut self, arrays: &mut [Array<F>], a: usize, removed: &[bool]) {
+        let packed = self.0.as_ref().map_or(0, |packed| packed.lookups(a));
+        if let Some(templates) = &mut self.0 {
+            templates.retain_lookups(a, &removed[..packed]);
+        }
+        let mut index = packed;
+        arrays[a].lookups.retain(|_| {
+            let keep = !removed[index];
+            index += 1;
+            keep
+        });
+    }
+
+    /// Array `a`'s templates back in the array, in the builder's form.
+    fn unseal(&mut self, arrays: &mut [Array<F>], a: usize) {
+        if let Some(packed) = &mut self.0 {
+            packed.unseal(a, &mut arrays[a]);
+        }
+    }
+
+    fn seal(&mut self, arrays: &mut [Array<F>], a: usize) {
+        if let Some(packed) = &mut self.0 {
+            packed.seal(a, &mut arrays[a]);
+        }
+    }
+
+    fn seal_all(&mut self, arrays: &mut [Array<F>]) {
+        for a in 0..arrays.len() {
+            self.seal(arrays, a);
+        }
+    }
+
+    /// The finished packed templates of a sealed build's `arrays`.
+    fn finish(mut self, arrays: &mut [Array<F>]) -> Option<PackedTemplates<F>> {
+        self.seal_all(arrays);
+        if let Some(packed) = &mut self.0 {
+            packed.finish(arrays.len());
+        }
+        self.0
+    }
+}
+
+/// Test control of the ordinary build entry: on this thread, every circuit
+/// built inside [`test_build::packed`] packs its templates midway, exactly
+/// as [`UniformCircuit::build_packed_rows_grouped_with_release`] does.
+#[cfg(test)]
+pub(crate) mod test_build {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    thread_local! {
+        static PACK: Cell<bool> = const { Cell::new(false) };
+    }
+    /// Process-wide (a proof writes its M table on pool threads); 0 for the
+    /// crate's own size.
+    static M_PLAN_GROUP: AtomicUsize = AtomicUsize::new(0);
+
+    /// Process-wide: whether sealed wirings keep the builder's form.
+    static BUILDER_FORM: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn set_builder_form(on: bool) {
+        BUILDER_FORM.store(on, Ordering::SeqCst);
+    }
+
+    pub(crate) fn builder_form() -> bool {
+        BUILDER_FORM.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn m_plan_group() -> Option<usize> {
+        Some(M_PLAN_GROUP.load(Ordering::SeqCst)).filter(|bytes| *bytes != 0)
+    }
+
+    /// Proofs made from now on group their M plans by `bytes` (`None`: the
+    /// crate's own size).
+    pub(crate) fn set_m_plan_group(bytes: Option<usize>) {
+        M_PLAN_GROUP.store(bytes.unwrap_or(0), Ordering::SeqCst);
+    }
+
+    pub(super) fn pack() -> bool {
+        PACK.with(Cell::get)
+    }
+
+    /// Runs `build` with this thread's ordinary builds packing midway.
+    pub(crate) fn packed<T>(build: impl FnOnce() -> T) -> T {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PACK.with(|pack| pack.set(self.0));
+            }
+        }
+        let _reset = Reset(PACK.with(|pack| pack.replace(true)));
+        build()
+    }
+}
 
 #[path = "fixed_values.rs"]
 mod fixed_values;
@@ -571,9 +778,70 @@ mod proving_memory;
 mod public_retention;
 pub use proving_memory::PREPARATION_CHECK_ROWS;
 
+/// Wipes an array's private value columns and frees them, the whole pages of
+/// each going back to the system at once: a build places its private values
+/// while its witness grows, and the allocator would keep the columns' pages
+/// into the proof ([`crate::prof::discard_pages`]).
+pub(crate) fn release_columns<F: zeroize::Zeroize>(columns: &mut Vec<Vec<F>>) {
+    for column in columns.iter_mut() {
+        // (Wipes the whole buffer and leaves the column empty, its buffer
+        // its own.)
+        zeroize::Zeroize::zeroize(column);
+        let bytes = column.capacity() * size_of::<F>();
+        // SAFETY: the emptied column's own buffer, freed right below.
+        unsafe { crate::prof::discard_pages(column.as_mut_ptr().cast(), bytes) };
+    }
+    columns.clear();
+}
+
+/// A lookup-chunk array's values where they already are. A chunk column's
+/// slot `(p << rho) | (j << sigma) | r` is slot `(p << sigma) | r` of member
+/// `j`'s column in the array the chunk was made from, and zero past the
+/// members ([`chunk_arrays`]): a packed build reads them there, through its
+/// placement, instead of holding a second copy of every moved column.
+struct ChunkView {
+    source: usize,
+    sigma: usize,
+    /// Per chunk column, its members' columns in the source.
+    cells: Vec<Vec<usize>>,
+}
+
+/// Per array, what stands in for its values ([`ChunkView`]); none past the
+/// list's end.
+#[derive(Default)]
+struct ChunkViews(Vec<Option<ChunkView>>);
+
+impl ChunkViews {
+    fn of(&self, a: usize) -> Option<&ChunkView> {
+        self.0.get(a).and_then(Option::as_ref)
+    }
+
+    /// Array `a`'s value of cell `k` at slot `i`.
+    fn value<F: Field>(&self, arrays: &[Array<F>], a: usize, k: usize, i: usize) -> F {
+        let Some(view) = self.of(a) else {
+            return arrays[a].values[k][i];
+        };
+        let (rho, sigma) = (arrays[a].rho, view.sigma);
+        let (p, r) = (i >> rho, i & ((1 << rho) - 1));
+        match view.cells[k].get(r >> sigma) {
+            Some(&cell) => {
+                arrays[view.source].values[cell][(p << sigma) | (r & ((1 << sigma) - 1))]
+            }
+            None => F::ZERO,
+        }
+    }
+}
+
 /// A linear combination's value at slot `i` of array `a`, from the arrays'
 /// values (multiplicities are counted before the layout exists).
-fn eval_lin<F: Field>(arrays: &[Array<F>], pi: &[usize], a: usize, lin: &Lin<F>, i: usize) -> F {
+fn eval_lin<F: Field>(
+    arrays: &[Array<F>],
+    views: &ChunkViews,
+    pi: &[usize],
+    a: usize,
+    lin: &Lin<F>,
+    i: usize,
+) -> F {
     let rho = arrays[a].rho;
     let (p, r) = (i >> rho, i & ((1 << rho) - 1));
     lin.iter()
@@ -581,11 +849,12 @@ fn eval_lin<F: Field>(arrays: &[Array<F>], pi: &[usize], a: usize, lin: &Lin<F>,
             let coef = t.coef[r];
             match &t.src {
                 Src::One => coef,
-                Src::Own(k) => coef * arrays[a].values[*k][i],
+                Src::Own(k) => coef * views.value(arrays, a, *k, i),
                 Src::Link { array, cell, map } => match map[r] {
                     Some(rr) => {
                         let pp = if pi[arrays[*array].family] == 0 { 0 } else { p };
-                        coef * arrays[*array].values[*cell][(pp << arrays[*array].rho) | rr]
+                        let at = (pp << arrays[*array].rho) | rr;
+                        coef * views.value(arrays, *array, *cell, at)
                     }
                     None => F::ZERO,
                 },
@@ -603,12 +872,12 @@ fn field_present(f: (usize, usize, usize), r: usize) -> bool {
 
 /// The lookup arrays that read table `tid` (in lookup order) and how many
 /// lookups they make into it over their present instances (`instances(a)`
-/// for array `a`): public structure. Panics, naming the array, when one of
-/// its tuples into the table is not `cells` wide, as it does when a tuple is
-/// in no entry.
-fn table_readers<F>(
-    arrays: &[Array<F>],
+/// for array `a`): public structure. `tuples(a)` gives array `a`'s name and
+/// the widths of its tuples into the table. Panics, naming the array, when
+/// one of them is not `cells` wide, as it does when a tuple is in no entry.
+fn table_readers(
     lookup_arrays: &[(usize, usize, usize)],
+    tuples: impl Fn(usize) -> (&'static str, Vec<usize>),
     instances: impl Fn(usize) -> usize,
     tid: u32,
     cells: usize,
@@ -617,18 +886,13 @@ fn table_readers<F>(
     let mut readers = Vec::new();
     let mut lookups = 0;
     for &(a, _, _) in lookup_arrays {
-        let arities: Vec<usize> = arrays[a]
-            .lookups
-            .iter()
-            .filter(|(t, _)| *t == tid)
-            .map(|(_, tuple)| tuple.len())
-            .collect();
+        let (name, arities) = tuples(a);
         if arities.is_empty() {
             continue;
         }
         let n = instances(a);
         if n > 0 && arities.iter().any(|&k| k != cells) {
-            panic!("{}: a {what} tuple is in table {tid}", arrays[a].name);
+            panic!("{name}: a {what} tuple is in table {tid}");
         }
         readers.push(a);
         lookups += n * arities.len();
@@ -648,6 +912,7 @@ fn table_readers<F>(
 /// clone. Returns, per original array, its clone and the slot shift.
 fn split_families<F: Scalar>(
     arrays: &mut Vec<Array<F>>,
+    sealed: &mut Sealed<F>,
     pi: &mut Vec<usize>,
     counts: &mut Vec<usize>,
     copies: &mut Copies<F>,
@@ -694,6 +959,10 @@ fn split_families<F: Scalar>(
         let members: Vec<usize> = (0..arrays.len())
             .filter(|&a| arrays[a].family == f)
             .collect();
+        // (The members' templates are cloned from the builder's form.)
+        for &a in &members {
+            sealed.unseal(arrays, a);
+        }
         let first = arrays.len();
         let clone_of: HashMap<usize, usize> = members
             .iter()
@@ -810,6 +1079,9 @@ fn split_families<F: Scalar>(
         .filter_map(|(a, s)| s.map(|(a2, _)| (a, a2)))
         .collect();
     if !clones.is_empty() {
+        for a in 0..arrays.len() {
+            sealed.unseal(arrays, a);
+        }
         for arr in arrays.iter_mut() {
             for row in arr.rows.iter_mut() {
                 for lin in row.iter_mut() {
@@ -846,32 +1118,24 @@ fn split_families<F: Scalar>(
 /// stays with its array.
 fn chunk_arrays<F: Scalar>(
     arrays: &mut Vec<Array<F>>,
+    sealed: &mut Sealed<F>,
     rfield: &mut Vec<(usize, usize, usize)>,
     moved: &mut Vec<Vec<Option<(usize, usize, usize)>>>,
     challenge: &mut ChallengeRows<F>,
-) {
+) -> ChunkViews {
     let n_user = arrays.len();
-    let single = |lin: &Lin<F>| -> Option<usize> {
-        match lin.as_slice() {
-            [
-                Term {
-                    src: Src::Own(k),
-                    coef,
-                },
-            ] if coef.iter().all(|c| *c == F::ONE) => Some(*k),
-            _ => None,
-        }
-    };
+    let mut views = ChunkViews::default();
     for a in 0..n_user {
-        if arrays[a].fixed || arrays[a].lookups.len() < 2 {
+        if arrays[a].fixed || sealed.lookups_len(arrays, a) < 2 {
             continue;
         }
         // Groups by (table, tuple length) in first-seen order; a cell joins at
         // most one group.
+        let candidates = sealed.chunk_candidates(arrays, a);
         let mut groups: Vec<((u32, usize), Vec<(usize, Vec<usize>)>)> = Vec::new();
         let mut used: HashSet<usize> = HashSet::new();
-        for (li, (tid, tuple)) in arrays[a].lookups.iter().enumerate() {
-            let Some(cells) = tuple.iter().map(single).collect::<Option<Vec<usize>>>() else {
+        for (li, (tid, cells)) in candidates.iter().enumerate() {
+            let Some(cells) = cells.clone() else {
                 continue;
             };
             if cells.iter().any(|c| used.contains(c))
@@ -893,17 +1157,34 @@ fn chunk_arrays<F: Scalar>(
             let sigma = src.rho;
             let rho = sigma + members.len().next_power_of_two().trailing_zeros() as usize;
             let p_slots = src.values[0].len() >> sigma;
-            let mut values = vec![vec![F::ZERO; p_slots << rho]; width];
+            // A packed build, whose values are released with the build, has
+            // the chunk read its members' columns instead of a copy.
+            let mut values = match &sealed.0 {
+                Some(_) => vec![Vec::new(); width],
+                None => vec![vec![F::ZERO; p_slots << rho]; width],
+            };
             for (j, (_, cells)) in members.iter().enumerate() {
                 for (k, &c) in cells.iter().enumerate() {
-                    for p in 0..p_slots {
-                        for r in 0..1usize << sigma {
-                            values[k][(p << rho) | (j << sigma) | r] =
-                                src.values[c][(p << sigma) | r];
+                    if !values[k].is_empty() {
+                        for p in 0..p_slots {
+                            for r in 0..1usize << sigma {
+                                values[k][(p << rho) | (j << sigma) | r] =
+                                    src.values[c][(p << sigma) | r];
+                            }
                         }
                     }
                     moved[a][c] = Some((ca, k, j));
                 }
+            }
+            if sealed.0.is_some() {
+                views.0.resize_with(ca, || None);
+                views.0.push(Some(ChunkView {
+                    source: a,
+                    sigma,
+                    cells: (0..width)
+                        .map(|k| members.iter().map(|(_, cells)| cells[k]).collect())
+                        .collect(),
+                }));
             }
             let widths = (0..width)
                 .map(|k| {
@@ -933,16 +1214,11 @@ fn chunk_arrays<F: Scalar>(
         }
         // One order-preserving pass. Removing each grouped lookup separately
         // shifted every later lookup once per removal.
-        let mut removed = vec![false; arrays[a].lookups.len()];
+        let mut removed = vec![false; candidates.len()];
         for li in dropped {
             removed[li] = true;
         }
-        let mut index = 0;
-        arrays[a].lookups.retain(|_| {
-            let keep = !removed[index];
-            index += 1;
-            keep
-        });
+        sealed.retain_lookups(arrays, a, &removed);
     }
     // References to moved cells become links into their chunk arrays.
     let rhos: Vec<usize> = arrays.iter().map(|a| a.rho).collect();
@@ -979,7 +1255,13 @@ fn chunk_arrays<F: Scalar>(
             t.src = s;
         }
     };
-    for (a, arr) in arrays.iter_mut().enumerate() {
+    // (A sealed array's packed terms are relinked as they are.)
+    let mut shifted = HashMap::new();
+    for a in 0..arrays.len() {
+        if let Some(packed) = &mut sealed.0 {
+            packed.relink(a, moved, &rhos, rfield, &mut shifted);
+        }
+        let arr = &mut arrays[a];
         for row in &mut arr.rows {
             for lin in row.iter_mut() {
                 for term in lin {
@@ -1000,6 +1282,7 @@ fn chunk_arrays<F: Scalar>(
             relink(*a, term);
         }
     }
+    views
 }
 
 /// Moves arrays built from array index 0 and family 0 to array index `at`
@@ -1054,6 +1337,7 @@ type CopyLayout<F> = (
 /// writes like a table entry's: `g (alpha - t) = m`.
 fn copy_layout<F: Scalar>(
     arrays: &mut Vec<Array<F>>,
+    sealed: &Sealed<F>,
     pi: &[usize],
     counts: &[usize],
     rfield: &mut Vec<(usize, usize, usize)>,
@@ -1074,6 +1358,7 @@ fn copy_layout<F: Scalar>(
         (i >> rho) < counts[arrays[a].family] && field_present(rfield[a], i & ((1 << rho) - 1))
     };
     // Copy tuples read cells that stay in place (no range chunks, no sums).
+    let in_arrays = ChunkViews::default();
     let in_place = |arrays: &[Array<F>],
                     moved: &[Vec<Option<(usize, usize, usize)>>],
                     a: usize,
@@ -1235,7 +1520,8 @@ fn copy_layout<F: Scalar>(
             );
             for (k, (li, le)) in im.tuple.iter().zip(&ex.tuple).enumerate() {
                 assert!(
-                    eval_lin(arrays, pi, a, li, i) == eval_lin(arrays, pi, ex.array, le, j),
+                    eval_lin(arrays, &in_arrays, pi, a, li, i)
+                        == eval_lin(arrays, &in_arrays, pi, ex.array, le, j),
                     "{} slot {i}: copied value {k} equals {} slot {j}'s",
                     arrays[a].name,
                     arrays[ex.array].name
@@ -1247,7 +1533,7 @@ fn copy_layout<F: Scalar>(
         }
         let mut tuple = vec![addr_term(idx_of[&a], im_cell[s], n)];
         tuple.extend(im.tuple.iter().cloned());
-        let li = arrays[a].lookups.len();
+        let li = sealed.lookups_len(arrays, a);
         arrays[a]
             .lookups
             .push((COPY_TABLE + tuple.len() as u32, tuple));
@@ -1786,6 +2072,81 @@ impl<F: Scalar> UniformCircuit<F> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_rows_grouped_with_release<const GROUP: usize>(
         label: &'static str,
+        arrays: Vec<Array<F>>,
+        pi: Vec<usize>,
+        counts: Vec<usize>,
+        table_specs: Vec<(usize, u32)>,
+        copies: Copies<F>,
+        col_bits: usize,
+        io_len: usize,
+        seed: &[u8],
+        target: Option<Layout>,
+        release: impl Fn(&mut Vec<Vec<F>>),
+    ) -> (Self, Instance<F>, Witness<F>, Vec<RowFill>) {
+        // A test can take any builder's circuit through the packed build
+        // ([`test_build::packed`]): the same circuit, its templates packed
+        // midway as a native operation's are.
+        #[cfg(test)]
+        let sealed = test_build::pack().then(PackedTemplates::default);
+        #[cfg(not(test))]
+        let sealed = None;
+        Self::build_rows_grouped::<GROUP>(
+            label,
+            arrays,
+            pi,
+            counts,
+            table_specs,
+            copies,
+            col_bits,
+            io_len,
+            seed,
+            target,
+            release,
+            sealed,
+        )
+    }
+
+    /// [`Self::build_rows_grouped_with_release`] for a circuit that is only
+    /// proved and checked against its program (a native operation's): its
+    /// templates are packed ([`packed_templates`]) and stay packed. A sealed
+    /// wiring hands them over packed already (`templates`, with `arrays`
+    /// holding only what was added since); whatever `arrays` still hold in
+    /// the builder's form is packed first. The build's stages rewrite them
+    /// an array at a time. The circuit is the same.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_packed_rows_grouped_with_release<const GROUP: usize>(
+        label: &'static str,
+        arrays: Vec<Array<F>>,
+        templates: PackedTemplates<F>,
+        pi: Vec<usize>,
+        counts: Vec<usize>,
+        table_specs: Vec<(usize, u32)>,
+        copies: Copies<F>,
+        col_bits: usize,
+        io_len: usize,
+        seed: &[u8],
+        target: Option<Layout>,
+        release: impl Fn(&mut Vec<Vec<F>>),
+    ) -> (Self, Instance<F>, Witness<F>, Vec<RowFill>) {
+        Self::build_rows_grouped::<GROUP>(
+            label,
+            arrays,
+            pi,
+            counts,
+            table_specs,
+            copies,
+            col_bits,
+            io_len,
+            seed,
+            target,
+            release,
+            Some(templates),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_rows_grouped<const GROUP: usize>(
+        label: &'static str,
         mut arrays: Vec<Array<F>>,
         mut pi: Vec<usize>,
         mut counts: Vec<usize>,
@@ -1796,7 +2157,12 @@ impl<F: Scalar> UniformCircuit<F> {
         seed: &[u8],
         target: Option<Layout>,
         release: impl Fn(&mut Vec<Vec<F>>),
+        sealed: Option<PackedTemplates<F>>,
     ) -> (Self, Instance<F>, Witness<F>, Vec<RowFill>) {
+        // A sealed build holds its arrays' templates packed from here on.
+        let pack = sealed.is_some();
+        let mut sealed = Sealed(sealed);
+        sealed.seal_all(&mut arrays);
         // Measurement: the allocator's live bytes at each build stage.
         let heap_marks = crate::prof::memory_enabled()
             .then(|| std::cell::RefCell::new(vec![("start", crate::prof::heap_in_use())]));
@@ -1808,7 +2174,12 @@ impl<F: Scalar> UniformCircuit<F> {
         for (f, (&pf, &cf)) in pi.iter().zip(&counts).enumerate() {
             assert!(cf <= 1 << pf, "family {f}: count fits 2^pi");
         }
-        logup_phases::check(&arrays, &table_specs, &copies);
+        logup_phases::check_with(
+            &arrays,
+            &|a| sealed.lookups_of(&arrays, a),
+            &table_specs,
+            &copies,
+        );
         let mut copies = copies;
         if copies.product_masks.is_empty() {
             // Every uniform circuit needs private masking even when it has no
@@ -1834,15 +2205,16 @@ impl<F: Scalar> UniformCircuit<F> {
         for &(a, cells) in &copies.product_masks {
             let mask = &arrays[a];
             assert!(
-                !mask.fixed && mask.lookups.is_empty() && mask.cells() == 3,
+                !mask.fixed && sealed.lookups_len(&arrays, a) == 0 && mask.cells() == 3,
                 "private masking is an independent three-cell product array"
             );
             assert_eq!(cells, [0, 1, 2]);
-            assert_eq!(mask.rows.len(), 1);
+            let rows = sealed.rows_of(&arrays, a);
+            assert_eq!(rows.len(), 1);
             let n = 1usize << mask.rho;
             for k in 0..3 {
                 assert_eq!(mask.widths[k], 255);
-                let lin = &mask.rows[0][k];
+                let lin = &rows[0][k];
                 assert!(
                     lin.len() == 1
                         && lin[0].src == Src::Own(k)
@@ -1853,24 +2225,19 @@ impl<F: Scalar> UniformCircuit<F> {
             assert!(!copies.io_arrays.iter().any(|(io, _)| *io == a));
             assert!(!copies.exports.iter().any(|e| e.array == a));
             assert!(!copies.imports.iter().any(|e| e.array == a));
-            for (reader, array) in arrays.iter().enumerate() {
-                if reader == a {
-                    continue;
-                }
-                for row in &array.rows {
-                    for term in row.iter().flatten() {
-                        assert!(
-                            !matches!(term.src, Src::Link { array, .. } | Src::All { array, .. } if array == a),
-                            "a private product mask is not an application input"
-                        );
-                    }
-                }
-            }
             for p in 0..counts[mask.family] {
                 for r in 0..mask.r_count {
                     product_masks.push((a, cells, (p << mask.rho) + r));
                 }
             }
+        }
+        // No other array's row reads a mask (one pass for every mask).
+        let masks: HashSet<usize> = copies.product_masks.iter().map(|(a, _)| *a).collect();
+        for reader in 0..arrays.len() {
+            assert!(
+                !sealed.rows_read(&arrays, reader, &|array| masks.contains(&array)),
+                "a private product mask is not an application input"
+            );
         }
         let unique_masks: HashSet<_> = product_masks.iter().copied().collect();
         assert_eq!(
@@ -1882,7 +2249,15 @@ impl<F: Scalar> UniformCircuit<F> {
             product_masks.len() >= 2,
             "two independent private product masks"
         );
-        let split_of = split_families(&mut arrays, &mut pi, &mut counts, &mut copies, &table_specs);
+        let split_of = split_families(
+            &mut arrays,
+            &mut sealed,
+            &mut pi,
+            &mut counts,
+            &mut copies,
+            &table_specs,
+        );
+        sealed.seal_all(&mut arrays);
         let mut challenge = std::mem::take(&mut copies.challenge);
         let mut io_arrays = std::mem::take(&mut copies.io_arrays);
         let late_io = std::mem::take(&mut copies.late_io);
@@ -1906,7 +2281,10 @@ impl<F: Scalar> UniformCircuit<F> {
         for &(a, off) in &io_arrays {
             let arr = &arrays[a];
             assert!(
-                arr.cells() == 1 && arr.lookups.is_empty() && arr.rows.is_empty() && !arr.fixed,
+                arr.cells() == 1
+                    && sealed.lookups_len(&arrays, a) == 0
+                    && sealed.rows_len(&arrays, a) == 0
+                    && !arr.fixed,
                 "{}: a one-cell io array",
                 arr.name
             );
@@ -1927,7 +2305,13 @@ impl<F: Scalar> UniformCircuit<F> {
         let mut moved: Vec<Vec<Option<(usize, usize, usize)>>> =
             arrays.iter().map(|a| vec![None; a.cells()]).collect();
         let before_chunks = arrays.len();
-        chunk_arrays(&mut arrays, &mut rfield, &mut moved, &mut challenge);
+        let views = chunk_arrays(
+            &mut arrays,
+            &mut sealed,
+            &mut rfield,
+            &mut moved,
+            &mut challenge,
+        );
         // A link array's chunks move into chunk arrays of the link phase.
         link_array.resize(arrays.len(), false);
         for a in 0..before_chunks {
@@ -1939,11 +2323,25 @@ impl<F: Scalar> UniformCircuit<F> {
         }
         heap_mark("chunks");
         // The copy argument: index columns, reads as lookups, entry arrays.
-        let (exports, lookup_mask, lookup_mask_col, index_arrays, mut export_helpers) =
-            copy_layout(&mut arrays, &pi, &counts, &mut rfield, &mut moved, &copies);
+        let (exports, lookup_mask, lookup_mask_col, index_arrays, mut export_helpers) = copy_layout(
+            &mut arrays,
+            &sealed,
+            &pi,
+            &counts,
+            &mut rfield,
+            &mut moved,
+            &copies,
+        );
         // LogUp: helper cells and placeholder rows per lookup, a multiplicity
         // and helper array per table, and one sum row.
         let n_user = arrays.len();
+        // The columns a packed build creates without a buffer: its lookup
+        // chunks' (read from their sources) and the LogUp and table helpers'.
+        // No other column may be empty below.
+        let mut unbuffered: HashSet<(usize, usize)> = (0..n_user)
+            .filter(|&a| views.of(a).is_some())
+            .flat_map(|a| (0..arrays[a].cells()).map(move |k| (a, k)))
+            .collect();
         let mut phase2: Vec<Vec<bool>> =
             arrays.iter().map(|arr| vec![false; arr.cells()]).collect();
         for &wa in &export_helpers {
@@ -1951,15 +2349,25 @@ impl<F: Scalar> UniformCircuit<F> {
         }
         let mut lookup_arrays = Vec::new();
         for a in 0..n_user {
-            let lk = arrays[a].lookups.len();
+            let lk = sealed.lookups_len(&arrays, a);
             if lk == 0 {
                 continue;
             }
             let slots = 1usize << (pi[arrays[a].family] + arrays[a].rho);
-            let (first_cell, first_row) = (arrays[a].cells(), arrays[a].rows.len());
+            let (first_cell, first_row) = (arrays[a].cells(), sealed.rows_len(&arrays, a));
             for _ in 0..lk {
                 arrays[a].widths.push(255);
-                arrays[a].values.push(crate::kern::zeroed(slots));
+                // A helper column is a zero placeholder that the placement
+                // below never copies (the prover fills it after the
+                // challenges). A packed build, whose values are released
+                // with the build, holds no buffer for it.
+                let helper = if pack {
+                    unbuffered.insert((a, arrays[a].values.len()));
+                    Vec::new()
+                } else {
+                    crate::kern::zeroed(slots)
+                };
+                arrays[a].values.push(helper);
                 arrays[a].rows.push([Vec::new(), Vec::new(), Vec::new()]);
                 phase2[a].push(true);
                 moved[a].push(None);
@@ -1970,7 +2378,7 @@ impl<F: Scalar> UniformCircuit<F> {
         // symbolic rows write them), and their cells in the second phase.
         let mut ch_rows: Vec<(usize, usize, [Vec<(Term<F>, Factor)>; 3])> = Vec::new();
         for (a, row) in challenge.rows {
-            ch_rows.push((a, arrays[a].rows.len(), row));
+            ch_rows.push((a, sealed.rows_len(&arrays, a), row));
             arrays[a].rows.push([Vec::new(), Vec::new(), Vec::new()]);
         }
         for &(a, k) in &challenge.cells {
@@ -1982,7 +2390,7 @@ impl<F: Scalar> UniformCircuit<F> {
         let mut by_value: Vec<Vec<bool>> =
             arrays.iter().map(|arr| vec![false; arr.cells()]).collect();
         for &(a, first_cell, _) in &lookup_arrays {
-            for (j, (tid, _)) in arrays[a].lookups.iter().enumerate() {
+            for (j, (tid, _)) in sealed.lookups_of(&arrays, a).iter().enumerate() {
                 by_value[a][first_cell + j] = *tid < COPY_TABLE;
             }
         }
@@ -2010,8 +2418,16 @@ impl<F: Scalar> UniformCircuit<F> {
             };
             let slots_of = |a: usize| 1usize << (pi[arrays[a].family] + arrays[a].rho);
             let (readers, lookup_count) = table_readers(
-                &arrays,
                 &lookup_arrays,
+                |a| {
+                    let widths = sealed
+                        .lookups_of(&arrays, a)
+                        .iter()
+                        .filter(|(t, _)| *t == tid)
+                        .map(|(_, tuple)| tuple.len())
+                        .collect();
+                    (arrays[a].name, widths)
+                },
                 |a| (0..slots_of(a)).filter(|&i| reads(a, i)).count(),
                 tid,
                 cells,
@@ -2020,14 +2436,15 @@ impl<F: Scalar> UniformCircuit<F> {
             let found = oblivious_histogram::count(&table, readers.len(), lookup_count, |sink| {
                 let mut key = Vec::with_capacity(cells * oblivious_histogram::FIELD_WORDS);
                 for (g, &a) in readers.iter().enumerate() {
+                    let lookups = sealed.lookups_of(&arrays, a);
                     for i in (0..slots_of(a)).filter(|&i| reads(a, i)) {
-                        for (t, tuple) in &arrays[a].lookups {
+                        for (t, tuple) in lookups.iter() {
                             if *t != tid {
                                 continue;
                             }
                             key.clear();
                             for lin in tuple {
-                                let v = eval_lin(&arrays, &pi, a, lin, i);
+                                let v = eval_lin(&arrays, &views, &pi, a, lin, i);
                                 oblivious_histogram::push_field(&mut key, v);
                             }
                             sink(g, key.as_slice());
@@ -2066,7 +2483,12 @@ impl<F: Scalar> UniformCircuit<F> {
                 rows: vec![[Vec::new(), Vec::new(), Vec::new()]],
                 values: vec![
                     mult.iter().map(|m| F::from(*m)).collect(),
-                    crate::kern::zeroed(slots),
+                    if pack {
+                        unbuffered.insert((wa, 1));
+                        Vec::new()
+                    } else {
+                        crate::kern::zeroed(slots)
+                    },
                 ],
             });
             phase2.push(vec![false, true]);
@@ -2082,7 +2504,7 @@ impl<F: Scalar> UniformCircuit<F> {
         if !lookup_arrays.is_empty() || !exports.is_empty() {
             let mut sum: Lin<F> = Vec::new();
             for &(a, first, _) in &lookup_arrays {
-                for k in 0..arrays[a].lookups.len() {
+                for k in 0..sealed.lookups_len(&arrays, a) {
                     sum.push(Term {
                         src: Src::All {
                             array: a,
@@ -2123,8 +2545,9 @@ impl<F: Scalar> UniformCircuit<F> {
         }
         heap_mark("logup");
         // The template rows keep their builders' spare capacity (about a
-        // third of their term vectors' bytes): give it back.
-        arrays.par_iter_mut().for_each(|arr| {
+        // third of their term vectors' bytes): give it back. (A packed build
+        // drops the vectors themselves below.)
+        arrays.par_iter_mut().filter(|_| !pack).for_each(|arr| {
             for lin in arr.rows.iter_mut().flatten() {
                 lin.shrink_to_fit();
             }
@@ -2137,7 +2560,9 @@ impl<F: Scalar> UniformCircuit<F> {
             }
         });
         let (pi, counts) = (pi, counts);
-        let m_of = |a: usize| pi[arrays[a].family] + arrays[a].rho;
+        // (By value: a packed build takes the arrays' templates below.)
+        let m_bits: Vec<usize> = arrays.iter().map(|arr| pi[arr.family] + arr.rho).collect();
+        let m_of = |a: usize| m_bits[a];
         for (a, arr) in arrays.iter().enumerate() {
             assert_eq!(
                 arr.values.len(),
@@ -2145,10 +2570,11 @@ impl<F: Scalar> UniformCircuit<F> {
                 "{}: values per cell",
                 arr.name
             );
-            for v in &arr.values {
-                assert_eq!(
-                    v.len(),
-                    1 << m_of(a),
+            for (k, v) in arr.values.iter().enumerate() {
+                // (A packed build's lookup chunks and LogUp and table helper
+                // columns, and no other, have no buffer.)
+                assert!(
+                    v.len() == 1 << m_of(a) || (v.is_empty() && unbuffered.contains(&(a, k))),
                     "{}: one value per instance",
                     arr.name
                 );
@@ -2156,52 +2582,61 @@ impl<F: Scalar> UniformCircuit<F> {
         }
         // Every link reads an instance of its target: a slot that is not one
         // holds a cell no row constrains.
-        let check = |a: usize, lin: &Lin<F>| {
-            for t in lin {
-                if let Src::Link { array, cell, map } = &t.src {
-                    for (r, m) in map.iter().enumerate() {
-                        let Some(rr) = m else { continue };
-                        if field_present(rfield[a], r) && !bool::from(t.coef[r].is_zero()) {
-                            assert!(
-                                field_present(rfield[*array], *rr),
-                                "{} reads {} cell {cell} at r {rr}, not an instance",
-                                arrays[a].name,
-                                arrays[*array].name
-                            );
-                        }
+        let check = |a: usize, t: TermView<'_, F>| {
+            if let SrcView::Link { array, cell, map } = t.src {
+                for r in 0..map.len(1 << arrays[a].rho) {
+                    let Some(rr) = map.at(r) else { continue };
+                    if field_present(rfield[a], r) && !bool::from(t.coef.at(r).is_zero()) {
+                        assert!(
+                            field_present(rfield[array], rr),
+                            "{} reads {} cell {cell} at r {rr}, not an instance",
+                            arrays[a].name,
+                            arrays[array].name
+                        );
                     }
                 }
             }
         };
-        for (a, arr) in arrays.iter().enumerate() {
-            for row in &arr.rows {
-                for lin in row {
-                    check(a, lin);
-                }
-            }
-            for (_, tuple) in &arr.lookups {
-                for lin in tuple {
-                    check(a, lin);
-                }
-            }
+        for a in 0..arrays.len() {
+            sealed.for_each_term(&arrays, a, &mut |t| check(a, t));
         }
         for (_, wa, _, tuple) in &exports {
-            for lin in tuple {
-                check(*wa, lin);
+            for t in tuple.iter().flatten() {
+                check(*wa, TermView::of(t));
             }
+        }
+        // The rows per array and the lookups per lookup array: all that the
+        // placement of the constraints, the layout and the witness need of
+        // the templates.
+        let row_counts: Vec<usize> = (0..arrays.len())
+            .map(|a| sealed.rows_len(&arrays, a))
+            .collect();
+        let lookup_counts: Vec<usize> = lookup_arrays
+            .iter()
+            .map(|&(a, _, _)| sealed.lookups_len(&arrays, a))
+            .collect();
+        // A sealed build's templates are all packed from here on, before
+        // the constraint blocks, the layout and the dense witness are
+        // allocated.
+        let packed = sealed.finish(&mut arrays);
+        if packed.is_some() {
+            // The builder rows freed along the way are small blocks: have
+            // the allocator return their pages before the constraints, the
+            // layout and the witness are allocated.
+            crate::prof::release_free_memory();
+            heap_mark("packed");
         }
         // Constraint blocks, largest first, each aligned to its size. A block's
         // rows of absent instances have zero coefficients, so other blocks'
         // present rows may sit there: each block takes the lowest aligned base
         // where its present rows meet no placed present row.
-        let mut cblocks: Vec<(usize, usize, usize)> = arrays
+        let mut cblocks: Vec<(usize, usize, usize)> = row_counts
             .iter()
             .enumerate()
-            .flat_map(|(a, arr)| (0..arr.rows.len()).map(move |j| (a, j, m_of(a))))
+            .flat_map(|(a, rows)| (0..*rows).map(move |j| (a, j, m_of(a))))
             .collect();
         cblocks.sort_by_key(|(_, _, m)| std::cmp::Reverse(*m));
-        let mut row_base: Vec<Vec<usize>> =
-            arrays.iter().map(|arr| vec![0; arr.rows.len()]).collect();
+        let mut row_base: Vec<Vec<usize>> = row_counts.iter().map(|rows| vec![0; *rows]).collect();
         let present_rows: Vec<Vec<usize>> = (0..arrays.len())
             .map(|a| {
                 let (rho, fam) = (arrays[a].rho, arrays[a].family);
@@ -2261,9 +2696,9 @@ impl<F: Scalar> UniformCircuit<F> {
             }
             eprintln!("constraint extent {constraints}");
         }
-        for arr in &arrays {
+        for (arr, rows) in arrays.iter().zip(&row_counts) {
             assert!(
-                !arr.fixed || arr.rows.is_empty(),
+                !arr.fixed || *rows == 0,
                 "{}: a constant column has no template rows",
                 arr.name
             );
@@ -2700,7 +3135,28 @@ impl<F: Scalar> UniformCircuit<F> {
         // The primary proof packs the written witness after its first-phase
         // commitments. Keep the public placement bitmap so that it can recover
         // the dense row values from the occupied columns.
-        let mut w = crate::kern::zeroed(shape.rows() * cols);
+        // Tests account the witness by the pages written (`prof::counted`):
+        // a large Pasta witness is zero-allocated on demand-zero pages.
+        #[cfg(test)]
+        let lazy = {
+            use std::any::TypeId;
+            let bytes = shape.rows() * cols * size_of::<F>();
+            let lazy = [
+                TypeId::of::<iroha_pasta::Fp>(),
+                TypeId::of::<iroha_pasta::Fq>(),
+            ]
+            .contains(&TypeId::of::<F>())
+                && bytes >= 1 << 20;
+            if lazy {
+                crate::prof::counted::Untouched::announce(bytes);
+            }
+            lazy
+        };
+        let mut w: Vec<F> = crate::kern::zeroed(shape.rows() * cols);
+        #[cfg(test)]
+        let mut untouched = lazy.then(|| {
+            crate::prof::counted::Untouched::new(w.as_ptr().cast(), w.len() * size_of::<F>())
+        });
         let mut written = vec![false; shape.rows()];
         // Every present cell has a position of its own.
         let mut taken = vec![0u64; (shape.rows() * cols).div_ceil(64)];
@@ -2709,48 +3165,61 @@ impl<F: Scalar> UniformCircuit<F> {
         // Keep the placement check for each cell without dirtying its original
         // witness page before the prover takes ownership of the row.
         let mut helper_columns = HashSet::new();
-        for &(a, first, _) in &lookup_arrays {
-            helper_columns.extend((first..first + arrays[a].lookups.len()).map(|k| (a, k)));
+        for (&(a, first, _), count) in lookup_arrays.iter().zip(&lookup_counts) {
+            helper_columns.extend((first..first + count).map(|k| (a, k)));
         }
         helper_columns.extend(tables.iter().map(|&(_, _, wa)| (wa, 1)));
         helper_columns.extend(exports.iter().map(|(_, wa, _, _)| (*wa, 1)));
-        for (a, arr) in arrays
-            .iter_mut()
-            .enumerate()
-            .filter(|(a, _)| !is_io.get(*a).copied().unwrap_or(false))
-        {
-            let (rho, fam) = (arr.rho, arr.family);
-            for (k, vals) in arr
-                .values
-                .iter()
-                .enumerate()
-                .filter(|(k, _)| moved[a][*k].is_none())
-            {
-                let deferred = helper_columns.contains(&(a, k));
-                for i in 0..vals.len() {
-                    if (i >> rho) < counts[fam] && field_present(rfield[a], i & ((1 << rho) - 1)) {
-                        let x = blocks[a][k].index(i);
-                        assert!(
-                            taken[x >> 6] >> (x & 63) & 1 == 0,
-                            "{} cell {k}: position {x} taken twice",
-                            arr.name
-                        );
-                        taken[x >> 6] |= 1 << (x & 63);
-                        if !deferred {
-                            w[x] = vals[i];
-                            written[x / cols] = true;
+        // An array is placed with the lookup chunks that read its columns,
+        // and its values are released after both.
+        let mut chunks_of: Vec<Vec<usize>> = vec![Vec::new(); arrays.len()];
+        for a in 0..arrays.len() {
+            if let Some(view) = views.of(a) {
+                chunks_of[view.source].push(a);
+            }
+        }
+        for owner in 0..arrays.len() {
+            if is_io.get(owner).copied().unwrap_or(false) || views.of(owner).is_some() {
+                continue;
+            }
+            for a in std::iter::once(owner).chain(chunks_of[owner].iter().copied()) {
+                let arr = &arrays[a];
+                let (rho, fam) = (arr.rho, arr.family);
+                for k in (0..arr.cells()).filter(|k| moved[a][*k].is_none()) {
+                    let deferred = helper_columns.contains(&(a, k));
+                    for i in 0..1usize << m_bits[a] {
+                        if (i >> rho) < counts[fam]
+                            && field_present(rfield[a], i & ((1 << rho) - 1))
+                        {
+                            let x = blocks[a][k].index(i);
+                            assert!(
+                                taken[x >> 6] >> (x & 63) & 1 == 0,
+                                "{} cell {k}: position {x} taken twice",
+                                arr.name
+                            );
+                            taken[x >> 6] |= 1 << (x & 63);
+                            if !deferred {
+                                w[x] = views.value(&arrays, a, k, i);
+                                written[x / cols] = true;
+                                #[cfg(test)]
+                                if let Some(pages) = &mut untouched {
+                                    pages.write(x * size_of::<F>());
+                                }
+                            }
+                        } else if !deferred {
+                            assert!(
+                                bool::from(views.value(&arrays, a, k, i).is_zero()),
+                                "{}: an absent instance holds zero",
+                                arr.name
+                            );
                         }
-                    } else if !deferred {
-                        assert!(
-                            bool::from(vals[i].is_zero()),
-                            "{}: an absent instance holds zero",
-                            arr.name
-                        );
                     }
                 }
             }
-            if !arr.fixed {
-                release(&mut arr.values);
+            for a in std::iter::once(owner).chain(chunks_of[owner].iter().copied()) {
+                if !arrays[a].fixed {
+                    release(&mut arrays[a].values);
+                }
             }
         }
         if crate::prof::memory_enabled() {
@@ -2834,6 +3303,10 @@ impl<F: Scalar> UniformCircuit<F> {
                 "{label}: a padding fixed row holds no constant"
             );
             w[r * cols_n] = F::ONE;
+            #[cfg(test)]
+            if let Some(pages) = &mut untouched {
+                pages.write(r * cols_n * size_of::<F>());
+            }
             // Placed like a cell, so a dense-account caller's padding row
             // keeps its 1 when the prover indexes its witness by layout.
             taken[(r * cols_n) >> 6] |= 1;
@@ -2859,6 +3332,7 @@ impl<F: Scalar> UniformCircuit<F> {
             verifier_only: None,
             label,
             arrays,
+            packed,
             pi,
             counts,
             shape,
@@ -2910,6 +3384,7 @@ impl<F: Scalar> UniformCircuit<F> {
             readers: OnceLock::new(),
             m_plans: OnceLock::new(),
             plan: OnceLock::new(),
+            mounted: None,
         };
         // Check the final physical address of every declared column, including
         // cells rewritten into chunks. Within one post-split family the block
@@ -2963,6 +3438,14 @@ impl<F: Scalar> UniformCircuit<F> {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
+            #[cfg(test)]
+            if let Some(pages) = &untouched {
+                println!(
+                    "witness pages {label}: {} B written of {} B",
+                    pages.written_bytes(),
+                    w.len() * size_of::<F>()
+                );
+            }
         }
         (circuit, Instance { io }, Witness { w }, fill)
     }
@@ -3028,8 +3511,8 @@ impl<F: Scalar> UniformCircuit<F> {
     /// builds its own and drops it after the outer rounds.
     fn gather_jobs(&self) -> Vec<GatherJob> {
         let mut jobs = Vec::new();
-        for (a, arr) in self.arrays.iter().enumerate() {
-            for j in 0..arr.rows.len() {
+        for a in 0..self.arrays.len() {
+            for j in 0..self.template_rows(a) {
                 for mat in 0..3 {
                     jobs.push(GatherJob {
                         a,
@@ -3096,7 +3579,6 @@ impl<F: Scalar> UniformCircuit<F> {
     }
 
     /// [`Self::ypos`] for a term as the prover reads it.
-    #[cfg(test)]
     fn ypos_view(&self, a: usize, src: SrcView<'_>, i: usize) -> Option<usize> {
         match src {
             SrcView::One => Some(1 << self.shape.sw()),
@@ -3209,9 +3691,16 @@ impl<F: Scalar> UniformCircuit<F> {
             let table = oblivious_histogram::Table::gather(cells, &entries, fixed, |k, i| {
                 w.cell(self.blocks[va][k].index(i))
             });
+            // An array's lookups into this table, in lookup order.
+            let into_table = |a: usize| {
+                (0..self.template_lookups(a)).filter(move |lj| self.lookup_id(a, *lj) == tid)
+            };
             let (readers, lookup_count) = table_readers(
-                &self.arrays,
                 &self.lookup_arrays,
+                |a| {
+                    let widths = into_table(a).map(|lj| self.lookup_width(a, lj)).collect();
+                    (self.arrays[a].name, widths)
+                },
                 |a| self.instances(a),
                 tid,
                 cells,
@@ -3221,13 +3710,10 @@ impl<F: Scalar> UniformCircuit<F> {
                 let mut key = Vec::with_capacity(cells * oblivious_histogram::FIELD_WORDS);
                 for (g, &a) in readers.iter().enumerate() {
                     for i in (0..1usize << self.m(a)).filter(|i| self.present(a, *i)) {
-                        for (t, tuple) in &self.arrays[a].lookups {
-                            if *t != tid {
-                                continue;
-                            }
+                        for lj in into_table(a) {
                             key.clear();
-                            for lin in tuple {
-                                let v = self.eval_w(&*w, a, lin, i);
+                            for k in 0..self.lookup_width(a, lj) {
+                                let v = self.lookup_value(&*w, a, lj, k, i);
                                 oblivious_histogram::push_field(&mut key, v);
                             }
                             sink(g, key.as_slice());
@@ -3276,13 +3762,11 @@ impl<F: Scalar> UniformCircuit<F> {
     fn symbolic(&self) -> &SymbolicRows {
         self.symbolic.get_or_init(|| {
             // The same replacements, in the same order, as `symbolic_rows`.
-            let mut kinds: SymbolicRows = self
-                .arrays
-                .iter()
-                .map(|arr| vec![RowKind::Plain; arr.rows.len()])
+            let mut kinds: SymbolicRows = (0..self.arrays.len())
+                .map(|a| vec![RowKind::Plain; self.template_rows(a)])
                 .collect();
             for &(a, first_cell, first_row) in &self.lookup_arrays {
-                for j in 0..self.arrays[a].lookups.len() {
+                for j in 0..self.template_lookups(a) {
                     kinds[a][first_row + j] = RowKind::Lookup(j, first_cell);
                 }
             }
@@ -3311,9 +3795,9 @@ impl<F: Scalar> UniformCircuit<F> {
     fn sym_len(&self, a: usize, j: usize, mat: usize) -> usize {
         let tuple_len = |tuple: &[Lin<F>]| 1 + tuple.iter().map(Vec::len).sum::<usize>();
         match (self.symbolic()[a][j], mat) {
-            (RowKind::Plain, _) => self.arrays[a].rows[j][mat].len(),
+            (RowKind::Plain, _) => self.template_len(a, j, mat),
             (RowKind::Challenge(index), _) => self.ch_rows[index].2[mat].len(),
-            (RowKind::Lookup(lj, _), 1) => tuple_len(&self.arrays[a].lookups[lj].1),
+            (RowKind::Lookup(lj, _), 1) => self.lookup_row_len(a, lj),
             (RowKind::Table(index), 1) => 1 + self.arrays[self.tables[index].0].cells(),
             (RowKind::Export(index), 1) => tuple_len(&self.exports[index].3),
             _ => 1,
@@ -3325,16 +3809,15 @@ impl<F: Scalar> UniformCircuit<F> {
     fn sym_term(&self, a: usize, j: usize, mat: usize, t: usize) -> (TermView<'_, F>, Factor) {
         let one = TermView::ones(SrcView::One);
         match self.symbolic()[a][j] {
-            RowKind::Plain => (TermView::of(&self.arrays[a].rows[j][mat][t]), Factor::One),
+            RowKind::Plain => (self.template_term(a, j, mat, t), Factor::One),
             RowKind::Challenge(index) => {
                 let (term, f) = &self.ch_rows[index].2[mat][t];
                 (TermView::of(term), *f)
             }
             RowKind::Lookup(lj, first_cell) => {
-                let (tid, tuple) = &self.arrays[a].lookups[lj];
                 match mat {
                     0 => (TermView::ones(SrcView::Own(first_cell + lj)), Factor::One),
-                    1 => tuple_term(t, *tid, tuple),
+                    1 => self.lookup_row_term(a, lj, t),
                     _ => {
                         // A copy read that is off has right-hand side 0 there:
                         // per r, or from its mask column.
@@ -3432,6 +3915,7 @@ impl<F: Scalar> UniformCircuit<F> {
     /// by powers of beta. Coefficients never depend on a challenge, so the
     /// compiled evaluation serves every proof.
     fn symbolic_rows(&self) -> Vec<Vec<[Vec<(Term<F>, Factor)>; 3]>> {
+        self.require_builder_templates();
         let plain = |lin: &Lin<F>| -> Vec<(Term<F>, Factor)> {
             lin.iter().map(|t| (t.clone(), Factor::One)).collect()
         };
@@ -3533,13 +4017,16 @@ impl<F: Scalar> UniformCircuit<F> {
             b
         };
         match self.symbolic()[a][j] {
-            RowKind::Plain => {
-                let r = &self.arrays[a].rows[j];
-                [plain(&r[0]), plain(&r[1]), plain(&r[2])]
-            }
+            RowKind::Plain => match self.template_row(a, j) {
+                std::borrow::Cow::Borrowed(r) => [plain(&r[0]), plain(&r[1]), plain(&r[2])],
+                // A packed row's terms are already this pass's own.
+                std::borrow::Cow::Owned(r) => {
+                    r.map(|lin| lin.into_iter().map(|t| (t, Factor::One)).collect())
+                }
+            },
             RowKind::Lookup(lj, first_cell) => {
                 let n = 1usize << self.arrays[a].rho;
-                let (tid, tuple) = &self.arrays[a].lookups[lj];
+                let (tid, tuple) = (self.lookup_id(a, lj), self.lookup_tuple(a, lj));
                 let rhs = match (
                     self.lookup_mask.get(&(a, lj)),
                     self.lookup_mask_col.get(&(a, lj)),
@@ -3560,7 +4047,7 @@ impl<F: Scalar> UniformCircuit<F> {
                 };
                 [
                     vec![(unit(Src::Own(first_cell + lj), n), Factor::One)],
-                    tuple_row(n, *tid, tuple),
+                    tuple_row(n, tid, &tuple),
                     vec![(rhs, Factor::One)],
                 ]
             }
@@ -3618,7 +4105,7 @@ impl<F: Scalar> UniformCircuit<F> {
         let present = self
             .lookup_arrays
             .iter()
-            .map(|(a, _, _)| self.instances(*a) as u128 * self.arrays[*a].lookups.len() as u128)
+            .map(|(a, _, _)| self.instances(*a) as u128 * self.template_lookups(*a) as u128)
             .sum::<u128>()
             + self
                 .tables
@@ -3655,7 +4142,9 @@ impl<F: Scalar> UniformCircuit<F> {
         let max_arity = self
             .lookup_arrays
             .iter()
-            .flat_map(|&(a, _, _)| self.arrays[a].lookups.iter().map(|(_, tuple)| tuple.len()))
+            .flat_map(|&(a, _, _)| {
+                (0..self.template_lookups(a)).map(move |lj| self.lookup_width(a, lj))
+            })
             .chain(self.tables.iter().map(|&(a, _, _)| self.arrays[a].cells()))
             .chain(self.exports.iter().map(|(_, _, _, tuple)| tuple.len()))
             .max()
@@ -3666,19 +4155,16 @@ impl<F: Scalar> UniformCircuit<F> {
         for &(a, first_cell, _) in &self.lookup_arrays {
             let arr = &self.arrays[a];
             let rmask = (1usize << arr.rho) - 1;
-            let lookups: Vec<_> = arr
-                .lookups
-                .iter()
-                .enumerate()
-                .map(|(j, (tid, tuple))| {
+            let lookups: Vec<_> = (0..self.template_lookups(a))
+                .map(|j| {
                     let block = self
                         .lookup_mask_col
                         .get(&(a, j))
                         .map(|&(x, k)| &self.blocks[x][k]);
                     let mask = self.lookup_mask.get(&(a, j));
                     (
-                        alpha - F::from(u64::from(*tid) + 1),
-                        tuple,
+                        alpha - F::from(u64::from(self.lookup_id(a, j)) + 1),
+                        (j, self.lookup_width(a, j)),
                         block,
                         mask,
                         &self.blocks[a][first_cell + j],
@@ -3686,11 +4172,11 @@ impl<F: Scalar> UniformCircuit<F> {
                 })
                 .collect();
             for i in (0..1usize << self.m(a)).filter(|i| self.present(a, *i)) {
-                for &(tag, tuple, block, mask, target) in &lookups {
-                    let denominator = tuple.iter().zip(&powers).fold(tag, |d, (lin, power)| {
-                        d - *power * self.eval_w(w, a, lin, i)
+                for (tag, (j, width), block, mask, target) in &lookups {
+                    let denominator = (0..*width).zip(&powers).fold(*tag, |d, (k, power)| {
+                        d - *power * self.lookup_value(w, a, *j, k, i)
                     });
-                    let rhs = match block {
+                    let rhs = match *block {
                         Some(block) => w.cell(block.index(i)),
                         None => mask.map_or(F::ONE, |on| on[i & rmask]),
                     };
@@ -3897,7 +4383,7 @@ impl<F: Scalar> UniformCircuit<F> {
                 .map(|arr| vec![Vec::new(); arr.cells()])
                 .collect();
             for (a, arr) in self.arrays.iter().enumerate() {
-                for j in 0..arr.rows.len() {
+                for j in 0..self.template_rows(a) {
                     for mat in 0..3 {
                         for t in 0..self.sym_len(a, j, mat) {
                             let reader = Reader::new(a, j, mat, t);
@@ -4016,9 +4502,86 @@ impl<F: Scalar> UniformCircuit<F> {
         (base, nonzero.then_some(rest))
     }
 
-    /// The compiled matrix evaluation.
-    fn plan(&self) -> &Tape<F> {
-        self.plan.get_or_init(|| self.compile(None))
+    /// The compiled matrix evaluation: a built circuit's own, compiled on
+    /// first use, or an installed program's tape, restored first if it is
+    /// out of memory.
+    ///
+    /// A restore can be refused (no memory, or stored instructions that no
+    /// longer give the installed ones). The engine restores the tapes it
+    /// let go through [`Self::mount_program`], which reports the refusal;
+    /// here, where a caller is already evaluating, a refused restore stops
+    /// that evaluation with the same reason rather than run anything else.
+    fn plan(&self) -> PlanRef<'_, F> {
+        match &self.mounted {
+            Some(mounted) => PlanRef::Mounted(
+                mounted
+                    .try_tape()
+                    .unwrap_or_else(|refused| panic!("{}: {}", self.label, refused.reason())),
+            ),
+            None => PlanRef::Own(self.plan.get_or_init(|| self.compile(None))),
+        }
+    }
+
+    /// The compiled matrix evaluation if it is in memory now.
+    fn resident_plan(&self) -> Option<PlanRef<'_, F>> {
+        match &self.mounted {
+            Some(mounted) => mounted.resident().map(PlanRef::Mounted),
+            None => self.plan.get().map(PlanRef::Own),
+        }
+    }
+
+    /// The compiled matrix evaluation of a circuit that has one: an
+    /// installed program always does, a built circuit once compiled.
+    fn compiled_plan(&self) -> Option<PlanRef<'_, F>> {
+        match &self.mounted {
+            Some(_) => Some(self.plan()),
+            None => self.plan.get().map(PlanRef::Own),
+        }
+    }
+
+    /// Lets an installed program's tape leave memory until it is next
+    /// evaluated ([`mounted_tape`]). A built circuit has nothing to drop.
+    pub(crate) fn unmount_program(&self) {
+        if let Some(mounted) = &self.mounted {
+            mounted.unmount();
+        }
+    }
+
+    /// Restores an installed program's tape now rather than at its next
+    /// evaluation, or says why it cannot be restored (it stays out, and a
+    /// later call tries again).
+    pub(crate) fn mount_program(&self) -> Result<(), mounted_tape::Restore> {
+        match &self.mounted {
+            Some(mounted) => mounted.try_tape().map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    /// Damage an installed program's stored instructions
+    /// ([`mounted_tape::Mounted::damage_stored`]).
+    #[cfg(test)]
+    pub(crate) fn damage_stored_program(&mut self, what: usize) -> bool {
+        self.mounted
+            .as_mut()
+            .is_some_and(|mounted| mounted.damage_stored(what))
+    }
+
+    /// Have an installed program's restores refused
+    /// ([`mounted_tape::Mounted::refuse_restores`]).
+    #[cfg(test)]
+    pub(crate) fn refuse_program_restores(&self, how: usize) {
+        if let Some(mounted) = &self.mounted {
+            mounted.refuse_restores(how);
+        }
+    }
+
+    /// Whether an installed program's tape is in memory, the bytes of its
+    /// stored form, and how often it was restored (measurement and tests).
+    pub(crate) fn mounted_program(&self) -> Option<(bool, usize, usize)> {
+        self.mounted.as_ref().map(|mounted| {
+            let (stored, restored) = mounted.stored_bytes();
+            (mounted.resident().is_some(), stored, restored)
+        })
     }
 
     /// Exact program identity for authenticated parameter distribution. Hashes
@@ -4088,7 +4651,7 @@ impl<F: Scalar> UniformCircuit<F> {
         // a private circuit's prover never runs it (its folded M(r_x, .)
         // table gives the matrix value), so neither the program nor its
         // register form is built.
-        match self.plan.get() {
+        match self.compiled_plan() {
             Some(tape) => hash_tape(
                 &mut h,
                 tape.inputs,
@@ -4387,7 +4950,7 @@ impl<F: Scalar> UniformCircuit<F> {
             let mut closed: CompileMap<PatternKey, Option<V<'_, F>>> = CompileMap::default();
             let mut tx: Option<Vec<V<'_, F>>> = None;
             let mut tparts: CompileMap<usize, Vec<V<'_, F>>> = CompileMap::default();
-            for j in 0..arr.rows.len() {
+            for j in 0..self.template_rows(a) {
                 let row = self.symbolic_row(a, j);
                 let base = self.row_base[a][j];
                 let m0 = muls();
@@ -4887,10 +5450,10 @@ impl<F: Scalar> UniformCircuit<F> {
     pub fn sizes(&self) -> (usize, usize) {
         let mut cells = 0;
         let mut rows = 0;
-        for (a, arr) in self.arrays.iter().enumerate() {
+        for a in 0..self.arrays.len() {
             let n = self.instances(a);
             cells += self.placed_cells(a) * n;
-            rows += arr.rows.len() * n;
+            rows += self.template_rows(a) * n;
         }
         (cells, rows)
     }
@@ -4914,7 +5477,7 @@ impl<F: Scalar> UniformCircuit<F> {
                 continue;
             }
             let rmask = (1 << arr.rho) - 1;
-            for j in 0..arr.rows.len() {
+            for j in 0..self.template_rows(a) {
                 for mat in 0..3 {
                     let lin = self.sym_lin(a, j, mat);
                     let factors: Vec<F> = lin
@@ -4952,6 +5515,7 @@ impl<F: Scalar> UniformCircuit<F> {
 
     /// The same circuit as a sparse assembly (stage A's representation).
     pub fn to_assembly(&self) -> Assembly<F> {
+        self.require_builder_templates();
         let mut asm = Assembly::<F>::new();
         // The sparse form runs its own LogUp: no helper cells, helper arrays,
         // sum row or placeholder rows. Copies wire directly (equality rows
@@ -5594,8 +6158,20 @@ struct MBlock {
 }
 
 /// Flat plans of `M(r_x, .)` are built and dropped a group of consecutive
-/// blocks at a time, of about this many bytes (a larger block alone).
-const M_PLAN_GROUP: usize = 32 << 20;
+/// blocks at a time, of about this many bytes (a larger block alone). The
+/// groups are live while the M table is written, at a wallet primary's
+/// proving peak; the table is the same whatever their size.
+const M_PLAN_GROUP: usize = 8 << 20;
+
+/// The plan group size in force: [`M_PLAN_GROUP`], or the size a test set
+/// ([`test_build::set_m_plan_group`]) to prove under the earlier one.
+fn m_plan_group() -> usize {
+    #[cfg(test)]
+    if let Some(bytes) = test_build::m_plan_group() {
+        return bytes;
+    }
+    M_PLAN_GROUP
+}
 
 /// Where a gathered term reads: instance bits `x` of a cell block sit at
 /// `base + offset(x)`; the read instance keeps the reader's `p` within the
@@ -5925,6 +6501,24 @@ impl Op {
             Self::Mul(a, b) => Self::Mul(slot(a), slot(b)),
             Self::Scale(a, k) => Self::Scale(slot(a), k),
             Self::Const(k) => Self::Const(k),
+        }
+    }
+}
+
+/// A circuit's compiled matrix evaluation: borrowed from a built circuit, or
+/// a reference to an installed program's mounted tape.
+enum PlanRef<'a, F> {
+    Own(&'a Tape<F>),
+    Mounted(std::sync::Arc<Tape<F>>),
+}
+
+impl<F> std::ops::Deref for PlanRef<'_, F> {
+    type Target = Tape<F>;
+
+    fn deref(&self) -> &Tape<F> {
+        match self {
+            PlanRef::Own(tape) => tape,
+            PlanRef::Mounted(tape) => tape,
         }
     }
 }
@@ -7070,7 +7664,7 @@ impl<F: Scalar> UniformRel<'_, F> {
             .arrays
             .iter()
             .enumerate()
-            .filter(|(_, arr)| !arr.rows.is_empty())
+            .filter(|(a, _)| self.c.template_rows(*a) != 0)
             .map(|(a, _)| self.c.m(a))
             .max()
             .unwrap_or(0)
@@ -7161,8 +7755,9 @@ impl<F: Scalar> UniformRel<'_, F> {
         // group's plans are built, written out and dropped before the next.
         let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
         let (mut first, mut bytes) = (0, 0);
+        let group = m_plan_group();
         for (i, b) in blocks.iter().enumerate() {
-            if i > first && bytes + b.bytes > M_PLAN_GROUP {
+            if i > first && bytes + b.bytes > group {
                 groups.push(first..i);
                 (first, bytes) = (i, 0);
             }
@@ -8093,7 +8688,13 @@ pub(crate) mod tests {
         let mut rfield = vec![(1, n, 1)];
         let mut moved = vec![vec![None; cells]];
         let mut challenge = ChallengeRows::default();
-        chunk_arrays(&mut arrays, &mut rfield, &mut moved, &mut challenge);
+        chunk_arrays(
+            &mut arrays,
+            &mut Sealed(None),
+            &mut rfield,
+            &mut moved,
+            &mut challenge,
+        );
         assert_eq!(arrays.len(), 2);
         assert_eq!(arrays[1].r_count, cells);
         assert_eq!(arrays[1].lookups.len(), 1);
@@ -8402,7 +9003,8 @@ pub(crate) mod tests {
         let before = c.proving_memory_accounting();
         assert!(c.plan().word_scales.get().is_none());
         assert_eq!(c.evals_many_pasta(&points), reference);
-        let words = c.plan().word_scales.get().unwrap();
+        let plan = c.plan();
+        let words = plan.word_scales.get().unwrap();
         let bytes = (words.capacity() * size_of::<WordScale>()) as u64;
         assert!(bytes > 0);
         let after = c.proving_memory_accounting();
@@ -8729,6 +9331,74 @@ pub(crate) mod tests {
 
     /// [`lookup_test_program`] with fixed values and its square table a
     /// witness table whose entry 15 repeats entry 3's tuple (3, 9).
+    /// Two range-checked cells of one array and a row over both: the build
+    /// moves the cells into one chunk array and relinks the row's terms to
+    /// its chunks 0 and 1.
+    fn chunk_circuit() -> (UniformCircuit<Fv>, Instance<Fv>, Witness<Fv>) {
+        chunk_circuit_releasing(|_| {})
+    }
+
+    fn chunk_circuit_releasing(
+        release: impl Fn(&mut Vec<Vec<Fv>>),
+    ) -> (UniformCircuit<Fv>, Instance<Fv>, Witness<Fv>) {
+        let mut rng = SpikeRng::new(b"chunks");
+        let slots = 8 * 4;
+        let (mut x, mut y, mut sum) = (
+            vec![Fv::ZERO; slots],
+            vec![Fv::ZERO; slots],
+            vec![Fv::ZERO; slots],
+        );
+        for i in 0..slots {
+            if (i >> 2) < 6 && (i & 3) < 3 {
+                (x[i], y[i]) = (rng.below(11), rng.below(11));
+                sum[i] = x[i] + y[i] + y[i];
+            }
+        }
+        let arrays = vec![
+            Array {
+                name: "ranged values",
+                family: 0,
+                rho: 2,
+                r_count: 3,
+                fixed: false,
+                lookups: vec![(0, vec![own(0, 4)]), (0, vec![own(1, 4)])],
+                widths: vec![11, 11, 12],
+                rows: vec![[
+                    [own(0, 4), scaled(&own(1, 4), Fv::from(2))].concat(),
+                    constant(vec![Fv::ONE; 4]),
+                    own(2, 4),
+                ]],
+                values: vec![x, y, sum],
+            },
+            Array {
+                name: "range table",
+                family: 1,
+                rho: 11,
+                r_count: 2048,
+                fixed: true,
+                lookups: Vec::new(),
+                widths: vec![11],
+                rows: Vec::new(),
+                values: vec![(0..2048u64).map(Fv::from).collect()],
+            },
+        ];
+        let (c, i, w, _) = UniformCircuit::build_rows_with_release(
+            "chunk-test",
+            arrays,
+            vec![3, 0],
+            vec![6, 1],
+            vec![(1, 0)],
+            Copies::default(),
+            12,
+            4,
+            b"chunks",
+            None,
+            release,
+        );
+        assert!(c.arrays.iter().any(|array| array.name == "lookup chunks"));
+        (c, i, w)
+    }
+
     fn witness_table_lookup() -> (UniformCircuit<Fv>, Instance<Fv>, Witness<Fv>) {
         let slots = 8 * 4;
         let mut x = vec![Fv::ZERO; slots];
@@ -9665,6 +10335,355 @@ pub(crate) mod tests {
                 .is_ok()
             );
         }
+    }
+
+    /// A build that packs its templates midway (as every native operation's
+    /// does) gives the builder-form build's circuit: the same witness, row
+    /// account, layout, matrix entries, memory plan and compiled program,
+    /// and under one entropy the same proof bytes. Fixtures with lookups
+    /// into fixed and witness tables, chunked lookups, copies and deferred
+    /// LogUp helper rows, the last on both curves.
+    #[test]
+    fn a_build_that_packs_midway_gives_the_same_circuit_witness_and_proof() {
+        use crate::ipa::F;
+        fn same<C: iroha_pasta::PastaCurve>(
+            build: &dyn Fn() -> (
+                UniformCircuit<F<C>>,
+                Instance<F<C>>,
+                Witness<F<C>>,
+                Option<Vec<RowFill>>,
+            ),
+        ) where
+            F<C>: Scalar,
+        {
+            let (ordinary, instance, witness, fill) = build();
+            let (packed, packed_instance, packed_witness, packed_fill) = test_build::packed(build);
+            let name = ordinary.label;
+            assert!(
+                !ordinary.templates_packed() && packed.templates_packed(),
+                "{name}"
+            );
+            assert!(
+                packed
+                    .arrays
+                    .iter()
+                    .all(|a| a.rows.is_empty() && a.lookups.is_empty()),
+                "{name}: no builder rows remain"
+            );
+            assert!(witness.w == packed_witness.w, "{name}: the witness");
+            assert!(
+                instance.io == packed_instance.io,
+                "{name}: the public input"
+            );
+            assert_eq!(fill, packed_fill, "{name}: the row account");
+            assert_eq!(ordinary.layout(), packed.layout(), "{name}");
+            assert!(
+                packed.construction_breakdown()[2] < ordinary.construction_breakdown()[2],
+                "{name}: packed templates are smaller"
+            );
+            // The plan counts read every term's source, map and coefficients.
+            assert_eq!(
+                packed.phase_memory_accounting(),
+                ordinary.phase_memory_accounting(),
+                "{name}"
+            );
+            assert_eq!(packed.sizes(), ordinary.sizes(), "{name}");
+            let ch = [F::<C>::from(5), F::<C>::from(11)];
+            assert!(packed.entries(&ch) == ordinary.entries(&ch), "{name}");
+            assert_eq!(ordinary.program_digest(), packed.program_digest(), "{name}");
+            let generators = crate::ipa::Gens::<C>::new(packed.shape.cols());
+            let prove = |c: &UniformCircuit<F<C>>| {
+                crate::spartan::prove_circuit(
+                    &c.shape,
+                    &generators,
+                    &instance,
+                    &witness,
+                    &mut SpikeRng::new(b"packed template parity"),
+                    c,
+                )
+                .0
+                .to_bytes()
+            };
+            let proof = prove(&ordinary);
+            assert_eq!(prove(&packed), proof, "{name}");
+            for verifier in [&ordinary, &packed] {
+                assert!(
+                    crate::spartan::verify_circuit(
+                        &verifier.shape,
+                        &generators,
+                        &instance,
+                        &proof,
+                        verifier,
+                    )
+                    .is_ok(),
+                    "{name}"
+                );
+            }
+        }
+        for build in [
+            small,
+            lookup_circuit,
+            copy_circuit,
+            witness_table_lookup,
+            chunk_circuit,
+        ] {
+            same::<Vesta>(&|| {
+                let (c, i, w) = build();
+                (c, i, w, None)
+            });
+        }
+        fn rows<C: iroha_pasta::PastaCurve>() -> (
+            UniformCircuit<F<C>>,
+            Instance<F<C>>,
+            Witness<F<C>>,
+            Option<Vec<RowFill>>,
+        )
+        where
+            F<C>: Scalar,
+        {
+            let (c, i, w, fill) = lookup_test_rows::<F<C>>();
+            (c, i, w, Some(fill))
+        }
+        same::<Vesta>(&rows::<Vesta>);
+        same::<iroha_pasta::Ep>(&rows::<iroha_pasta::Ep>);
+    }
+
+    /// The linked pair of a native operation whose build packed its
+    /// templates midway, on a relation with product masks, a link phase,
+    /// copies, lookups and a fixed tail, on both curves: the witness, the
+    /// retained first phase, the second proof (which fills the link phase
+    /// and recounts its tables) and the first proof are byte for byte the
+    /// builder form's, and verify against either form.
+    #[test]
+    fn a_build_that_packs_midway_proves_the_same_linked_pair_on_both_curves() {
+        use crate::ipa::F;
+        use crate::spartan::{
+            Link, prepare_linked_phase1_retained, prove_linked_circuit, verify_linked_circuit,
+        };
+        fn check<C: iroha_pasta::PastaCurve>()
+        where
+            F<C>: Scalar,
+        {
+            let fixture = || crate::spartan::phase1_tests::phased_fixture::<F<C>>(15);
+            let (ordinary, instance, witness) = fixture();
+            let (packed, packed_instance, packed_witness) = test_build::packed(fixture);
+            assert!(!ordinary.templates_packed() && packed.templates_packed());
+            assert!(witness.w == packed_witness.w && instance.io == packed_instance.io);
+            assert_eq!(ordinary.layout(), packed.layout());
+            assert_eq!(ordinary.program_digest(), packed.program_digest());
+            let shape = ordinary.shape;
+            let generators = crate::ipa::Gens::<C>::new(shape.cols());
+            let fill = vec![RowFill::Values; shape.rows()];
+            let pair = |c: &UniformCircuit<F<C>>| {
+                let retained = prepare_linked_phase1_retained(
+                    &shape,
+                    &generators,
+                    &instance,
+                    &witness,
+                    &fill,
+                    &mut SpikeRng::new(b"packed linked parity, first"),
+                    c,
+                );
+                let d = retained.digest();
+                let fallback = |_: &[u8; 32]| panic!("the actual link circuit supplies R");
+                let (second, rho, r) = prove_linked_circuit(
+                    &shape,
+                    &generators,
+                    &instance,
+                    &witness,
+                    &mut SpikeRng::new(b"packed linked parity, second"),
+                    &Link::Second { d, rlc: &fallback },
+                    c,
+                );
+                let (first, word, bound) = retained.prove_first(rho, r);
+                assert_eq!(
+                    (word, bound),
+                    (d, r),
+                    "{}: the prepared digest and R",
+                    c.label
+                );
+                (first.to_bytes(), second.to_bytes(), d, rho, r)
+            };
+            let (first, second, d, rho, r) = pair(&ordinary);
+            assert_eq!(pair(&packed), (first.clone(), second, d, rho, r));
+            for verifier in [&ordinary, &packed] {
+                assert_eq!(
+                    verify_linked_circuit(
+                        &shape,
+                        &generators,
+                        &instance,
+                        &first,
+                        &Link::First { rho, r },
+                        verifier,
+                    )
+                    .unwrap(),
+                    d
+                );
+            }
+        }
+        check::<iroha_pasta::Ep>();
+        check::<iroha_pasta::Eq>();
+    }
+
+    /// A circuit packed after its build (the same packing, run on a built
+    /// circuit) is that circuit too.
+    #[test]
+    fn packing_a_built_circuit_keeps_its_program_and_entries() {
+        for build in [
+            small,
+            lookup_circuit,
+            copy_circuit,
+            witness_table_lookup,
+            chunk_circuit,
+        ] {
+            let (ordinary, _, _) = build();
+            let (mut packed, _, _) = build();
+            packed.pack_templates();
+            assert!(packed.templates_packed(), "{}", packed.label);
+            let ch = [Fv::from(5), Fv::from(11)];
+            assert!(packed.entries(&ch) == ordinary.entries(&ch));
+            assert_eq!(ordinary.program_digest(), packed.program_digest());
+        }
+    }
+
+    /// The compiled program is read from the packed words themselves, and
+    /// the chunk relinking is part of them: one changed coefficient vector,
+    /// a wrong link (two entries of a map exchanged), a wrong cell, two
+    /// chunk links in the wrong order, or a term lost where a row ends on a
+    /// chunk link, each gives another program digest, which is what the
+    /// engine's exact program check compares (`same_program`).
+    #[test]
+    fn a_changed_packed_word_or_chunk_link_is_another_program() {
+        let mut changed = [0usize; 5];
+        for build in [
+            small,
+            lookup_circuit,
+            copy_circuit,
+            witness_table_lookup,
+            chunk_circuit,
+        ] {
+            let digest = build().0.program_digest();
+            for (word, count) in changed.iter_mut().enumerate() {
+                let (mut packed, _, _) = test_build::packed(build);
+                assert_eq!(packed.program_digest(), digest, "{}", packed.label);
+                if packed.tamper_packed_templates(word) {
+                    assert_ne!(
+                        packed.program_digest(),
+                        digest,
+                        "{} word {word}",
+                        packed.label
+                    );
+                    *count += 1;
+                }
+            }
+        }
+        assert!(
+            changed.iter().all(|count| *count > 0),
+            "a coefficient, a link, a cell, a chunk order and a chunk border were each changed: {changed:?}"
+        );
+    }
+
+    /// A packed build accepts an empty value column only where it made one
+    /// itself (a LogUp or table helper): any other is refused.
+    #[test]
+    #[should_panic(expected = "one value per instance")]
+    fn a_packed_build_refuses_an_empty_column_that_is_no_helper() {
+        test_build::packed(|| {
+            UniformCircuit::<Fv>::build_rows(
+                "empty column",
+                vec![Array {
+                    name: "one constrained witness",
+                    family: 0,
+                    rho: 0,
+                    r_count: 1,
+                    fixed: false,
+                    lookups: vec![],
+                    widths: vec![255],
+                    rows: vec![[own(0, 1), constant(vec![Fv::ONE]), constant(vec![Fv::ONE])]],
+                    values: vec![Vec::new()],
+                }],
+                vec![0],
+                vec![1],
+                vec![],
+                Copies::default(),
+                10,
+                4,
+                b"empty column",
+                None,
+            )
+        });
+    }
+
+    /// A packed build asks the allocator for its free pages back once its
+    /// templates are packed; a build in the builder's form asks nothing.
+    #[test]
+    fn a_packed_build_returns_free_pages_once() {
+        let purges = || crate::prof::counted::purges().1;
+        let before = purges();
+        let _ = chunk_circuit();
+        assert_eq!(purges(), before);
+        let _ = test_build::packed(chunk_circuit);
+        assert_eq!(purges(), before + 1);
+    }
+
+    /// A packed build reads its lookup chunks from the columns they were
+    /// made from and holds no copy of them, so it places and releases each
+    /// chunk right after the array it reads; a build in the builder's form
+    /// copies them and places and releases the copy in the chunk's own turn.
+    /// The witness is the same, and both release every private array once.
+    #[test]
+    fn a_packed_build_holds_no_copy_of_its_lookup_chunks() {
+        let build = || {
+            let released = std::cell::RefCell::new(Vec::new());
+            let (c, _, w) = chunk_circuit_releasing(|values| {
+                let slots = values.iter().map(Vec::len).sum::<usize>();
+                released.borrow_mut().push(slots);
+                release_columns(values);
+            });
+            assert!(
+                c.arrays
+                    .iter()
+                    .filter(|array| !array.fixed)
+                    .all(|array| array.values.is_empty())
+            );
+            (released.into_inner(), w.w)
+        };
+        let (copied, witness) = build();
+        let (viewed, packed_witness) = test_build::packed(build);
+        assert!(witness == packed_witness);
+        // The arrays in order: the three ranged columns of 32 slots, the
+        // fixed range table (never released), the opening masks the build
+        // adds for a circuit without its own (three cells of two slots),
+        // then the chunk of both ranged columns: 64 slots and as many of its
+        // LogUp helper's in the builder's form, no buffer when packed.
+        assert_eq!(copied.len(), viewed.len());
+        assert_eq!(copied[..3], [3 * 32, 3 * 2, 2 * 64]);
+        assert_eq!(viewed[..3], [3 * 32, 0, 3 * 2]);
+    }
+
+    /// Released columns give their whole pages back whatever the allocator
+    /// keeps of their blocks (Linux, Android).
+    #[test]
+    fn released_columns_leave_no_resident_pages() {
+        use crate::prof::measured::sample;
+        // Blocks of one allocator class, held among others it cannot return.
+        let columns = |seed: u64| -> Vec<Vec<Fv>> {
+            (0..1024u64)
+                .map(|c| (0..2048).map(|i| Fv::from(seed + c * 2048 + i)).collect())
+                .collect()
+        };
+        let (mut private, other) = (columns(1), columns(2));
+        let held = sample().anon;
+        release_columns(&mut private);
+        assert!(private.is_empty());
+        let after = sample().anon;
+        assert!(other.iter().flatten().all(|v| !bool::from(v.is_zero())));
+        // (64 MiB of columns; other tests run beside this one.)
+        assert!(
+            cfg!(not(any(target_os = "linux", target_os = "android")))
+                || held.saturating_sub(after) > 40 << 20,
+            "{held} B resident before the release, {after} B after"
+        );
     }
 
     /// A program not compiled yet is digested from its builder without

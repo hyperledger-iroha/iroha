@@ -192,7 +192,17 @@ impl<S: Scalar + zeroize::Zeroize> PackedWitness<S> {
     /// cell, or a placed cell at or beyond `active` committed columns, is
     /// refused; the dense rows are wiped by their own guard either way.
     pub(crate) fn from_written(
-        written: WrittenWitness<S>,
+        mut written: WrittenWitness<S>,
+        presence: &[u64],
+        active: usize,
+    ) -> Result<Self, crate::layout_rows::LayoutError> {
+        Self::take_rows(&mut written, presence, active)
+    }
+
+    /// [`Self::from_written`] over the guard: every row packed is wiped in
+    /// the guard's buffer and its pages given back before the next is read.
+    fn take_rows(
+        written: &mut WrittenWitness<S>,
         presence: &[u64],
         active: usize,
     ) -> Result<Self, crate::layout_rows::LayoutError> {
@@ -209,7 +219,8 @@ impl<S: Scalar + zeroize::Zeroize> PackedWitness<S> {
             rows: Vec::with_capacity(rows_n),
             presence: Vec::with_capacity(rows_n),
         };
-        for (r, fill) in written.rows.iter().enumerate() {
+        for r in 0..rows_n {
+            let fill = written.rows[r];
             let words = &presence[r * (cols / 64)..(r + 1) * (cols / 64)];
             let placed = Presence::from_words(cols, words)?;
             if placed.end() > active {
@@ -228,6 +239,25 @@ impl<S: Scalar + zeroize::Zeroize> PackedWitness<S> {
                 RowFill::Zero | RowFill::Unit => {
                     out.rows.push(None);
                     out.presence.push(None);
+                }
+            }
+            if let Some(Some(row)) = out.rows.last() {
+                // The row's placed cells are packed and its absent cells were
+                // never written: wipe the placed ones now (the guard's drop
+                // then skips the row) and give back every whole page up to
+                // here, so that the witness is not resident twice.
+                let dense = &mut written.witness.w[..(r + 1) * cols];
+                for col in row.presence().columns() {
+                    zeroize::Zeroize::zeroize(&mut dense[r * cols + col]);
+                }
+                written.rows[r] = RowFill::Zero;
+                // SAFETY: these cells are wiped or were never written, and
+                // nothing reads them again before the buffer is freed.
+                unsafe {
+                    crate::prof::discard_pages(
+                        dense.as_mut_ptr().cast(),
+                        std::mem::size_of_val(dense),
+                    );
                 }
             }
         }
@@ -287,8 +317,64 @@ impl<S: Scalar + zeroize::Zeroize> Drop for PackedWitness<S> {
 
 #[cfg(test)]
 mod written_witness_tests {
-    use super::{RowFill, Witness, WrittenWitness};
+    use super::{PackedWitness, RowFill, Witness, WrittenWitness};
+    use ff::Field;
+    use iroha_pasta::Fp;
     use std::cell::Cell;
+
+    /// Packing takes every placed cell, wipes each row it took from the dense
+    /// buffer and leaves the guard nothing to wipe again; a refusal leaves the
+    /// rows it had not taken under the guard.
+    #[test]
+    fn packing_wipes_the_dense_rows_it_takes() {
+        // Four rows of 8,192 columns (256 KiB each): values in every third
+        // column, an unwritten placed row, a padding row, values again.
+        let cols = 1 << 13;
+        let placed = |r: usize, c: usize| match r {
+            0 | 1 | 3 => c % 3 == r % 3,
+            _ => c == 0,
+        };
+        let mut presence = vec![0u64; 4 * cols / 64];
+        let mut w = vec![Fp::ZERO; 4 * cols];
+        for r in 0..4 {
+            for c in (0..cols).filter(|c| placed(r, *c)) {
+                presence[(r * cols + c) / 64] |= 1 << (c % 64);
+                if r != 1 {
+                    w[r * cols + c] = Fp::from((r * cols + c + 1) as u64);
+                }
+            }
+        }
+        let fill = vec![
+            RowFill::Values,
+            RowFill::Zero,
+            RowFill::Unit,
+            RowFill::Values,
+        ];
+        let original = w.clone();
+        let guard = |w: &[Fp]| WrittenWitness::new(Witness { w: w.to_vec() }, fill.clone());
+        let mut written = guard(&w);
+        let packed = PackedWitness::take_rows(&mut written, &presence, cols).expect("placed rows");
+        assert_eq!(packed.fill(), fill);
+        for r in [0, 3] {
+            let row = packed.rows[r].as_ref().expect("a written row");
+            assert!((0..cols).all(|c| row.get(c) == original[r * cols + c]));
+            assert!(
+                written.w[r * cols..(r + 1) * cols]
+                    .iter()
+                    .all(|x| bool::from(x.is_zero()))
+            );
+        }
+        assert!(packed.rows[1].is_none() && packed.presence[1].is_some());
+        assert!(written.rows().iter().all(|f| *f != RowFill::Values));
+        // A value at an unplaced cell of the last row: the first row was
+        // taken, the last stays the guard's to wipe.
+        w[3 * cols + 1] = Fp::ONE;
+        let mut written = guard(&w);
+        assert!(PackedWitness::take_rows(&mut written, &presence, cols).is_err());
+        assert_eq!(written.rows()[0], RowFill::Zero);
+        assert_eq!(written.rows()[3], RowFill::Values);
+        assert!(written.w[3 * cols + 1] == Fp::ONE);
+    }
 
     struct ObserveWipe<'a>(&'a Cell<usize>);
 

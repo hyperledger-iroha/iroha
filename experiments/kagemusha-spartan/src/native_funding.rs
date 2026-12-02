@@ -168,7 +168,15 @@ impl NativeEngine {
 /// predecessor's.
 pub(super) fn fresh_state_nonce(previous: Option<Fp>) -> Result<Fp> {
     for _ in 0..4 {
-        let entropy = ProofEntropy::fresh().map_err(|_| Error::Unavailable("OS state entropy"))?;
+        // (A test can fix the entropy of this thread's next nonce.)
+        #[cfg(test)]
+        let fixed = super::engine::test_schedule::take_state_entropy();
+        #[cfg(not(test))]
+        let fixed = None;
+        let entropy = match fixed {
+            Some(entropy) => entropy,
+            None => ProofEntropy::fresh().map_err(|_| Error::Unavailable("OS state entropy"))?,
+        };
         let nonce = entropy.stream(b"monetary state nonce").scalar::<Fp>();
         if nonce != Fp::ZERO && Some(nonce) != previous {
             return Ok(nonce);

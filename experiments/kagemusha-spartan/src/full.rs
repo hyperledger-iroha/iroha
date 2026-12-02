@@ -68,6 +68,10 @@ pub struct Wiring<F> {
     pub link: crate::uniform::LinkPhase<F>,
     /// The wallet row (see `Copies`).
     pub wallet: Option<(usize, usize)>,
+    /// A sealed wiring's packed templates ([`Wiring::sealed`]): the rows and
+    /// lookups of the arrays swept so far, and how many arrays that is.
+    templates: Option<uniform::PackedTemplates<F>>,
+    swept: usize,
 }
 
 impl<F: Scalar> Default for Wiring<F> {
@@ -85,21 +89,89 @@ impl<F: Scalar> Default for Wiring<F> {
             late_io: Vec::new(),
             link: crate::uniform::LinkPhase::default(),
             wallet: None,
+            templates: None,
+            swept: 0,
         }
     }
 }
 
 impl<F: Scalar> Wiring<F> {
+    /// A wiring that seals its arrays' templates as it grows: a native
+    /// operation's, which is only built packed and proved.
+    ///
+    /// An array's rows and lookup tuples are moved into the wiring's packed
+    /// store ([`uniform::PackedTemplates`]: 16 bytes per term, equal
+    /// coefficient vectors and equal link maps stored once) when the wiring
+    /// next grows, so the builder's form of a row lives from its gadget to
+    /// the next one and no longer to the build. A sealed array's `rows` and
+    /// `lookups` are empty. A gadget may still push onto them: what it
+    /// pushes is sealed after what the array holds, in order. It must not
+    /// read them, nor take an array back out except through
+    /// [`Wiring::pop`]. [`Wiring::finish`] gives every array its templates
+    /// back in the builder's form; [`Wiring::finish_sealed`] hands the
+    /// packed store to the build.
+    pub(crate) fn sealed() -> Self {
+        // (A test can have every wiring keep the builder's form.)
+        #[cfg(test)]
+        if uniform::test_build::builder_form() {
+            return Self::default();
+        }
+        Wiring {
+            templates: Some(uniform::PackedTemplates::default()),
+            ..Self::default()
+        }
+    }
+
+    /// Seals the arrays added since the last sweep (through
+    /// [`Wiring::push`] or straight onto `arrays`), and what gadgets have
+    /// pushed since onto arrays sealed earlier. Every call that adds to the
+    /// wiring sweeps.
+    fn sweep(&mut self) {
+        let Some(templates) = &mut self.templates else {
+            return;
+        };
+        let n = self.arrays.len();
+        if self.swept > n {
+            templates.truncate(n);
+            self.swept = n;
+        }
+        // (Rows pushed onto an array sealed earlier wait in the builder's
+        // form at most until the wiring is 64 arrays longer.)
+        let from = if n / 64 != self.swept / 64 {
+            0
+        } else {
+            self.swept
+        };
+        for a in from..n {
+            templates.seal(a, &mut self.arrays[a]);
+        }
+        self.swept = n;
+    }
+    /// Takes the last array back out, its templates in the builder's form.
+    pub fn pop(&mut self) -> Option<Array<F>> {
+        let mut array = self.arrays.pop()?;
+        let a = self.arrays.len();
+        if let Some(templates) = &mut self.templates {
+            templates.unseal(a, &mut array);
+            templates.truncate(a);
+            self.swept = self.swept.min(a);
+        }
+        Some(array)
+    }
     pub fn family(&mut self, pi: usize, count: usize) -> usize {
+        self.sweep();
         self.pi.push(pi);
         self.counts.push(count);
         self.pi.len() - 1
     }
+    /// Adds `arr` and sweeps ([`Wiring::sweep`]).
     pub fn push(&mut self, arr: Array<F>) -> usize {
         self.arrays.push(arr);
+        self.sweep();
         self.arrays.len() - 1
     }
     pub fn reserve(&mut self) -> usize {
+        self.sweep();
         self.exports.push(None);
         self.exports.len() - 1
     }
@@ -114,6 +186,7 @@ impl<F: Scalar> Wiring<F> {
     }
     /// A read site; skipped when nothing reads.
     pub fn import(&mut self, array: usize, tuple: Vec<Lin<F>>, from: Vec<Option<(usize, usize)>>) {
+        self.sweep();
         if from.iter().any(|f| f.is_some()) {
             self.imports.push(Import { array, tuple, from });
         }
@@ -125,8 +198,10 @@ impl<F: Scalar> Wiring<F> {
     pub fn copy_sites(&self) -> (usize, usize) {
         (self.exports.len(), self.imports.len())
     }
+    /// The wiring's parts for a build from the builder's form: a sealed
+    /// wiring's arrays get their templates back first.
     pub fn finish(
-        self,
+        mut self,
     ) -> (
         Vec<Array<F>>,
         Vec<usize>,
@@ -134,6 +209,40 @@ impl<F: Scalar> Wiring<F> {
         Vec<(usize, u32)>,
         Copies<F>,
     ) {
+        if let Some(mut templates) = self.templates.take() {
+            for (a, array) in self.arrays.iter_mut().enumerate() {
+                templates.unseal(a, array);
+            }
+        }
+        let (arrays, _, pi, counts, tables, copies) = self.finish_sealed();
+        (arrays, pi, counts, tables, copies)
+    }
+
+    /// The wiring's parts for a packed build: its arrays, and the packed
+    /// templates of a sealed wiring (everything pushed since the last sweep
+    /// sealed first; empty for a wiring that kept the builder's form, whose
+    /// arrays the build packs itself).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn finish_sealed(
+        mut self,
+    ) -> (
+        Vec<Array<F>>,
+        uniform::PackedTemplates<F>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<(usize, u32)>,
+        Copies<F>,
+    ) {
+        let templates = match self.templates.take() {
+            Some(mut templates) => {
+                templates.truncate(self.arrays.len());
+                for (a, array) in self.arrays.iter_mut().enumerate() {
+                    templates.seal(a, array);
+                }
+                templates
+            }
+            None => uniform::PackedTemplates::default(),
+        };
         let exports = self
             .exports
             .into_iter()
@@ -142,6 +251,7 @@ impl<F: Scalar> Wiring<F> {
             .collect();
         (
             self.arrays,
+            templates,
             self.pi,
             self.counts,
             self.tables,
@@ -1726,6 +1836,155 @@ mod tests {
     use crate::r1cs::{Circuit, Instance, Witness};
     use crate::uniform::UniformCircuit;
     use iroha_pasta::Eq as Vesta;
+
+    /// A sealed wiring is the same wiring: with rows pushed onto arrays
+    /// already added, arrays added straight onto the list and an array taken
+    /// back out, it gives back the builder's form term for term, builds the
+    /// same circuit, witness and row account as the unsealed wiring's build
+    /// in the builder's form (chunked lookups relinked in both), and holds
+    /// its templates in well under the bytes of the builder's form.
+    #[test]
+    fn a_sealed_wiring_is_the_same_wiring_in_less_memory() {
+        use crate::fs::SpikeRng;
+        fn wire(mut w: Wiring<Fp>) -> Wiring<Fp> {
+            let (fam, tfam, n) = (w.family(3, 6), w.family(0, 1), 4);
+            let table = w.push(Array {
+                name: "range table",
+                family: tfam,
+                rho: 11,
+                r_count: 2048,
+                fixed: true,
+                lookups: Vec::new(),
+                widths: vec![11],
+                rows: Vec::new(),
+                values: vec![(0..2048u64).map(Fp::from).collect()],
+            });
+            w.tables.push((table, 0));
+            let mut rng = SpikeRng::new(b"sealed wiring");
+            let ranged = |rng: &mut SpikeRng| {
+                let slots = 8 * n;
+                let mut cells = vec![vec![Fp::ZERO; slots]; 3];
+                for i in (0..slots).filter(|i| (i >> 2) < 6 && (i & 3) < 3) {
+                    (cells[0][i], cells[1][i]) = (rng.below(11), rng.below(11));
+                    cells[2][i] = cells[0][i] + cells[1][i];
+                }
+                let sum = || plus(&own(0, n), &own(1, n));
+                Array {
+                    name: "ranged values",
+                    family: fam,
+                    rho: 2,
+                    r_count: 3,
+                    fixed: false,
+                    lookups: vec![(0, vec![own(0, n)]), (0, vec![own(1, n)])],
+                    widths: vec![11, 11, 12],
+                    rows: (0..6)
+                        .map(|_| [sum(), constant(vec![Fp::ONE; n]), own(2, n)])
+                        .collect(),
+                    values: cells,
+                }
+            };
+            for round in 0..150 {
+                let a = w.push(ranged(&mut rng));
+                // A gadget's later row on an array already in the wiring.
+                w.arrays[a].rows.push([
+                    own(2, n),
+                    constant(vec![Fp::ONE; n]),
+                    plus(&own(0, n), &own(1, n)),
+                ]);
+                if round % 3 == 0 {
+                    w.arrays.push(ranged(&mut rng));
+                }
+                if round % 5 == 0 {
+                    w.push(ranged(&mut rng));
+                    assert!(w.pop().is_some_and(|array| array.rows.len() == 6));
+                }
+            }
+            w
+        }
+        let sealed = wire(Wiring::sealed());
+        assert!(sealed.arrays.len() == 201);
+        assert!(
+            sealed.arrays[..128]
+                .iter()
+                .all(|array| array.rows.is_empty() && array.lookups.is_empty()),
+            "sealed arrays hold no builder rows"
+        );
+        // The builder's form back, term for term.
+        let (back, ..) = sealed.finish();
+        let (plain, ..) = wire(Wiring::default()).finish();
+        assert_eq!(back.len(), plain.len());
+        let same = |a: &Lin<Fp>, b: &Lin<Fp>| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| a.src == b.src && a.coef[..] == b.coef[..])
+        };
+        for (back, plain) in back.iter().zip(&plain) {
+            assert_eq!(back.rows.len(), plain.rows.len());
+            assert_eq!(back.lookups.len(), plain.lookups.len());
+            for (a, b) in back.rows.iter().zip(&plain.rows) {
+                assert!((0..3).all(|mat| same(&a[mat], &b[mat])));
+            }
+            for (a, b) in back.lookups.iter().zip(&plain.lookups) {
+                assert!(a.0 == b.0 && a.1.len() == b.1.len());
+                assert!(a.1.iter().zip(&b.1).all(|(a, b)| same(a, b)));
+            }
+        }
+        // The same circuit from the packed store and from the builder's form.
+        let (arrays, templates, pi, counts, tables, copies) =
+            wire(Wiring::sealed()).finish_sealed();
+        let (packed, packed_io, packed_witness, packed_fill) =
+            UniformCircuit::build_packed_rows_grouped_with_release::<3>(
+                "sealed wiring",
+                arrays,
+                templates,
+                pi,
+                counts,
+                tables,
+                copies,
+                13,
+                4,
+                b"sealed wiring",
+                None,
+                |_| {},
+            );
+        let (arrays, pi, counts, tables, copies) = wire(Wiring::default()).finish();
+        let (built, io, witness, fill) = UniformCircuit::build_rows_grouped_with_release::<3>(
+            "sealed wiring",
+            arrays,
+            pi,
+            counts,
+            tables,
+            copies,
+            13,
+            4,
+            b"sealed wiring",
+            None,
+            |_| {},
+        );
+        assert!(packed.templates_packed() && !built.templates_packed());
+        assert_eq!(packed.program_digest(), built.program_digest());
+        assert_eq!(packed.layout(), built.layout());
+        assert!(packed_witness.w == witness.w && packed_io.io == io.io);
+        assert_eq!(packed_fill, fill);
+        // What each wiring holds when it is complete.
+        let held = |sealed: bool| {
+            let (w, _, net) = crate::prof::counted::thread_peak(|| {
+                wire(if sealed {
+                    Wiring::sealed()
+                } else {
+                    Wiring::default()
+                })
+            });
+            drop(w);
+            net
+        };
+        let (sealed, plain) = (held(true), held(false));
+        assert!(
+            2 * sealed < plain,
+            "a sealed wiring of {sealed} B against {plain} B in the builder's form"
+        );
+    }
 
     #[test]
     fn repeated_fold_slot_reuses_the_scalar_verifiers_matrix_evaluation() {
@@ -4547,7 +4806,7 @@ fn p_circuit_impl(
         return Err("Receive needs predecessor and incoming Send");
     }
     let kinds = slot_kinds(gens, pairs, archive);
-    let mut w = Wiring::<Fp>::default();
+    let mut w = Wiring::<Fp>::sealed();
     let gfam = w.family(0, 1);
     let e_out = w.reserve();
     let e_v = w.reserve();
@@ -6431,7 +6690,7 @@ fn s_circuit_impl(
     // Receive or later Send head, selected by its verified kind bits.
     let archive = own_kind.is_none();
     let kinds = slot_kinds(gens, pairs, archive);
-    let mut w = Wiring::<Fq>::default();
+    let mut w = Wiring::<Fq>::sealed();
     let gfam = w.family(0, 1);
     let e_out = w.reserve();
     let e_v = w.reserve();
@@ -6785,7 +7044,7 @@ pub const BIT_TABLE: u32 = 5;
 /// of any kind replays.
 pub fn s_boot(gens: &PairGens) -> (Wiring<crate::verifier::Fq>, BootIdx) {
     use crate::verifier::Fq;
-    let mut w = Wiring::<Fq>::default();
+    let mut w = Wiring::<Fq>::sealed();
     let gfam = w.family(0, 1);
     let (_, pin) = kind_pin_in(&mut w, gfam, gens.defer_p.kinds.len(), BOOTSTRAP);
     bind_mode_io(&mut w, gfam, None);

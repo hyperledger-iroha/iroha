@@ -201,6 +201,22 @@ pub(super) fn pack<I: ExactSizeIterator<Item = Op>>(
 }
 
 pub(super) fn unpack(inputs: u32, constants: usize, data: &[u8]) -> Result<Vec<Op>, String> {
+    unpack_planes(inputs, constants, data, true)
+}
+
+/// [`unpack`] for planes this process packed itself from an installed tape
+/// ([`pack`]): they are no decoder's input, so no enclosing decoder's
+/// allocation budget is charged for them.
+pub(super) fn unpack_own(inputs: u32, constants: usize, data: &[u8]) -> Result<Vec<Op>, String> {
+    unpack_planes(inputs, constants, data, false)
+}
+
+fn unpack_planes(
+    inputs: u32,
+    constants: usize,
+    data: &[u8],
+    decoding: bool,
+) -> Result<Vec<Op>, String> {
     if !data.len().is_multiple_of(STRIDE) {
         return Err("partial public program instruction planes".into());
     }
@@ -211,8 +227,10 @@ pub(super) fn unpack(inputs: u32, constants: usize, data: &[u8]) -> Result<Vec<O
     let mut rank = [0; OPCODES];
     let mut previous = [[0u32; 2]; OPCODES];
     let mut ops = Vec::new();
-    norito::core::reserve_decode_allocation(count * std::mem::size_of::<Op>())
-        .map_err(|e| e.to_string())?;
+    if decoding {
+        norito::core::reserve_decode_allocation(count * std::mem::size_of::<Op>())
+            .map_err(|e| e.to_string())?;
+    }
     ops.try_reserve_exact(count).map_err(|e| e.to_string())?;
     for (i, &tag) in codes.iter().enumerate() {
         let tag = tag as usize;

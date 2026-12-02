@@ -302,6 +302,12 @@ impl ProofEntropy {
         Ok(Self(key))
     }
 
+    /// A chosen key, for tests that prove one operation twice and compare.
+    #[cfg(test)]
+    pub(crate) fn fixed(key: [u8; 32]) -> Self {
+        Self(Zeroizing::new(key))
+    }
+
     /// Domain-separated blinding stream within this single proof operation.
     pub(crate) fn stream(&self, purpose: &[u8]) -> SpikeRng {
         let mut hasher = blake3::Hasher::new_keyed(&self.0);

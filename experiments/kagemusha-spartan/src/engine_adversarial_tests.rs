@@ -1178,11 +1178,35 @@ fn native_private_witness_rebuilds_the_authenticated_sumcheck_group_on_both_curv
             _ => unreachable!(),
         }
         .unwrap();
-        let wiring = fixture_wiring::<F>(primary, 1, coordinates, width, primary);
         let entropy = ProofEntropy::fresh().unwrap();
-        let (derived, _, _, _) = build(wiring, &circuit, &entropy, b"selected group test").unwrap();
+        let derive = || {
+            let wiring = fixture_wiring::<F>(primary, 1, coordinates, width, primary);
+            build(wiring, &circuit, &entropy, b"selected group test")
+                .unwrap()
+                .0
+        };
+        let derived = derive();
+        // The engine's build packs the templates midway; the exact check
+        // compiles the program from the packed words.
+        assert!(derived.templates_packed());
         assert_eq!(derived.shape.k, GROUP);
         assert_eq!(derived.program_digest(), pin);
+        same_program(&derived, &circuit, &circuit.program_digest()).unwrap();
+        // One changed packed word and the check refuses: a coefficient
+        // vector, and (the primary's wallet row) a term's cell.
+        for word in [0, 2] {
+            let mut changed = derive();
+            if !changed.tamper_packed_templates(word) {
+                assert!(word == 2 && !primary, "the fixture has such a word");
+                continue;
+            }
+            assert!(matches!(
+                same_program(&changed, &circuit, &circuit.program_digest()),
+                Err(Error::AuthorityMismatch("operation compiled program"))
+            ));
+        }
+        // The installed tape may be out of memory when the check runs.
+        circuit.unmount_program();
         same_program(&derived, &circuit, &circuit.program_digest()).unwrap();
     }
     check::<Fp, 3>(true, 13, 55);

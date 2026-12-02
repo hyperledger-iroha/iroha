@@ -1,9 +1,11 @@
 //! Public per-slot coefficients in a uniform matrix template.
 use std::collections::HashSet;
+#[cfg(test)]
 use std::hash::Hash;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+#[cfg(test)]
 use super::UniformCircuit;
 
 /// Builders own their buffers. Once placed, equal coefficients of the primary
@@ -65,6 +67,7 @@ impl<F> Coefficients<F> {
     }
 }
 
+#[cfg(test)]
 impl<F: Clone + Eq + Hash> Coefficients<F> {
     fn share(&mut self, pool: &mut HashSet<Arc<[F]>>) {
         // Bound temporary table storage for matrices with many distinct
@@ -82,19 +85,20 @@ impl<F: Clone + Eq + Hash> Coefficients<F> {
     }
 }
 
+#[cfg(test)]
 impl<F: Clone + Eq + Hash> UniformCircuit<F> {
     pub(crate) fn share_template_coefficients(&mut self) {
         share_array_coefficients(&mut self.arrays);
     }
 }
 
-/// Let equal public template coefficients of `arrays` share one allocation.
+/// Let equal public template coefficients of `arrays` share one allocation
+/// (tests of shared coefficients; a native wiring's are stored once as its
+/// arrays are sealed, `packed_templates`).
 ///
 /// The values are unchanged (a shared buffer is copied on write), so a
-/// circuit built from the arrays is the same circuit. Sharing the wiring's
-/// templates before the build keeps their duplicate buffers out of the
-/// build's peak, where the arrays' private values, the placed witness and the
-/// new circuit's structures are all live.
+/// circuit built from the arrays is the same circuit.
+#[cfg(test)]
 pub(crate) fn share_array_coefficients<F: Clone + Eq + Hash>(arrays: &mut [super::Array<F>]) {
     let mut pool = HashSet::new();
     for a in arrays {
