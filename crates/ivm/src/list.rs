@@ -13,7 +13,7 @@ fn layout_error() -> VMError {
     VMError::Trap(VmTrap::DecodeError)
 }
 fn validate_header(
-    vm: &dyn crate::host::SyscallContext,
+    vm: &(impl crate::host::SyscallContext + ?Sized),
     base: u64,
     layout: ListLayoutV1,
 ) -> Result<u64, VMError> {
@@ -22,7 +22,7 @@ fn validate_header(
 }
 
 fn validate_exclusive_header(
-    vm: &mut dyn crate::host::SyscallContext,
+    vm: &mut (impl crate::host::SyscallContext + ?Sized),
     base: u64,
     layout: ListLayoutV1,
 ) -> Result<u64, VMError> {
@@ -31,7 +31,7 @@ fn validate_exclusive_header(
 }
 
 fn check_header_range(
-    vm: &dyn crate::host::SyscallContext,
+    vm: &(impl crate::host::SyscallContext + ?Sized),
     base: u64,
     layout: ListLayoutV1,
 ) -> Result<(), VMError> {
@@ -62,7 +62,7 @@ fn element_slot(base: u64, layout: ListLayoutV1, index: u64) -> Result<u64, VMEr
         .ok_or_else(layout_error)
 }
 fn read_element(
-    vm: &dyn crate::host::SyscallContext,
+    vm: &(impl crate::host::SyscallContext + ?Sized),
     slot: u64,
     element_words: u64,
 ) -> Result<Vec<u64>, VMError> {
@@ -81,7 +81,7 @@ fn read_element(
     Ok(element)
 }
 fn write_element(
-    vm: &mut dyn crate::host::SyscallContext,
+    vm: &mut (impl crate::host::SyscallContext + ?Sized),
     slot: u64,
     element: &[u64],
 ) -> Result<(), VMError> {
@@ -104,7 +104,7 @@ fn write_element(
 /// placeholder value, although the whole bounded allocation is reserved up
 /// front so `try_push` cannot allocate or partially mutate later.
 pub fn allocate_words(
-    vm: &mut dyn crate::host::SyscallContext,
+    vm: &mut (impl crate::host::SyscallContext + ?Sized),
     layout: ListLayoutV1,
     elements: &[Vec<u64>],
 ) -> Result<u64, VMError> {
@@ -150,7 +150,7 @@ pub fn allocate_words(
 }
 /// Validate and read the active elements of one compiler-owned list.
 pub fn read_words(
-    vm: &dyn crate::host::SyscallContext,
+    vm: &(impl crate::host::SyscallContext + ?Sized),
     base: u64,
     layout: ListLayoutV1,
 ) -> Result<Vec<Vec<u64>>, VMError> {
@@ -167,7 +167,7 @@ pub fn read_words(
 }
 /// Return the validated active length of a compiler-owned list.
 pub fn len(
-    vm: &dyn crate::host::SyscallContext,
+    vm: &(impl crate::host::SyscallContext + ?Sized),
     base: u64,
     layout: ListLayoutV1,
 ) -> Result<u64, VMError> {
@@ -175,7 +175,7 @@ pub fn len(
 }
 /// Read one present element, returning `None` for an out-of-range index.
 pub fn get_words(
-    vm: &dyn crate::host::SyscallContext,
+    vm: &(impl crate::host::SyscallContext + ?Sized),
     base: u64,
     layout: ListLayoutV1,
     index: u64,
@@ -189,7 +189,7 @@ pub fn get_words(
 }
 /// Replace one present element without changing the list on failure.
 pub fn try_set_words(
-    vm: &mut dyn crate::host::SyscallContext,
+    vm: &mut (impl crate::host::SyscallContext + ?Sized),
     base: u64,
     layout: ListLayoutV1,
     index: u64,
@@ -211,7 +211,7 @@ pub fn try_set_words(
 /// The length word is committed last, so a failed precondition leaves every
 /// word of the list unchanged.
 pub fn try_push_words(
-    vm: &mut dyn crate::host::SyscallContext,
+    vm: &mut (impl crate::host::SyscallContext + ?Sized),
     base: u64,
     layout: ListLayoutV1,
     element: &[u64],
@@ -230,7 +230,7 @@ pub fn try_push_words(
 }
 /// Remove and return the last element, or `None` when the list is empty.
 pub fn pop_words(
-    vm: &mut dyn crate::host::SyscallContext,
+    vm: &mut (impl crate::host::SyscallContext + ?Sized),
     base: u64,
     layout: ListLayoutV1,
 ) -> Result<Option<Vec<u64>>, VMError> {
@@ -247,7 +247,7 @@ pub fn pop_words(
 }
 /// Test whether an active element has exactly the supplied flattened words.
 pub fn contains_words(
-    vm: &dyn crate::host::SyscallContext,
+    vm: &(impl crate::host::SyscallContext + ?Sized),
     base: u64,
     layout: ListLayoutV1,
     element: &[u64],
