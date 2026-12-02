@@ -734,27 +734,46 @@ impl Function {
         Ok(changed)
     }
     fn into_ir(self) -> Result<ir::Function, String> {
-        // Verification establishes a unique definition for every use, including
-        // Phi inputs and terminators. Sorted definitions give exactly the same
-        // deterministic dense indices for sparse and already-dense SSA values.
-        let mut value_temps = Vec::new();
-        for block in &self.blocks {
-            value_temps.extend(block.phis.iter().map(|phi| phi.destination));
-            for instruction in &block.instructions {
-                visit_instr_defs(instruction.as_ir(), |encoded| {
-                    value_temps.push(Value::decode(encoded))
-                });
-            }
-        }
-        value_temps.sort_unstable();
-        let lookup = |value: Value| {
-            if value_temps.get(value.0) == Some(&value) {
-                Some(value.encoded())
+        // Verification establishes one definition per value. Assign temporaries in ascending
+        // value order without allocating by the largest identity in a sparse function.
+        let slots = value_index_capacity(&self.blocks);
+        let mut indexed = vec![None; slots];
+        let mut sparse = Vec::new();
+        let mut mark = |value: Value| {
+            if let Some(slot) = indexed.get_mut(value.0) {
+                *slot = Some(Temp(0));
             } else {
-                value_temps.binary_search(&value).ok().map(Temp)
+                sparse.push(value);
             }
         };
-        let mut next_temp = value_temps.len();
+        let mut output_lengths = Vec::with_capacity(self.blocks.len());
+        for block in &self.blocks {
+            for phi in &block.phis {
+                mark(phi.destination);
+            }
+            let mut source = None;
+            let mut output_len = block.instructions.len();
+            for instruction in &block.instructions {
+                output_len += usize::from(source != instruction.1);
+                source = instruction.1;
+                visit_instr_defs(instruction.as_ir(), |encoded| mark(Value::decode(encoded)));
+            }
+            output_lengths.push(output_len + usize::from(source != block.terminator.1));
+        }
+        let mut indexed_count = 0;
+        for slot in indexed.iter_mut().flatten() {
+            *slot = Temp(indexed_count);
+            indexed_count += 1;
+        }
+        sparse.sort_unstable();
+        let lookup = |value: Value| match indexed.get(value.0) {
+            Some(slot) => *slot,
+            None => sparse
+                .binary_search(&value)
+                .ok()
+                .map(|i| Temp(indexed_count + i)),
+        };
+        let mut next_temp = indexed_count + sparse.len();
         let mut edge_copies = BTreeMap::<(usize, usize), Vec<(Temp, Temp)>>::new();
         for block in &self.blocks {
             for phi in &block.phis {
@@ -770,8 +789,9 @@ impl Function {
         let mut blocks = self
             .blocks
             .into_iter()
-            .map(|block| {
-                let mut instructions = Vec::with_capacity(block.instructions.len());
+            .zip(output_lengths)
+            .map(|(block, output_len)| {
+                let mut instructions = Vec::with_capacity(output_len);
                 let mut source = None;
                 for instruction in block.instructions {
                     if source != instruction.1 {
@@ -2013,6 +2033,14 @@ enum UsePosition {
     Terminator,
     Edge,
 }
+/// Bound an SSA value index by the input size even when optimization leaves large gaps.
+fn value_index_capacity(blocks: &[BasicBlock]) -> usize {
+    blocks
+        .iter()
+        .map(|block| block.phis.len() + block.instructions.len())
+        .sum()
+}
+
 /// Renaming normally assigns consecutive values. Bound the index by the
 /// instruction and Phi count so sparse values from optimization or multi-result
 /// instructions never make the verifier allocate by operand identity.
@@ -2022,12 +2050,8 @@ struct DefinitionSites {
 }
 impl DefinitionSites {
     fn new(blocks: &[BasicBlock]) -> Self {
-        let slots = blocks
-            .iter()
-            .map(|block| block.phis.len() + block.instructions.len())
-            .sum();
         Self {
-            indexed: vec![None; slots],
+            indexed: vec![None; value_index_capacity(blocks)],
             sparse: HashMap::new(),
         }
     }
@@ -3582,6 +3606,84 @@ mod tests {
             ]
         );
         assert_eq!(block.terminator, Terminator::Return2(Temp(1), Temp(0)));
+    }
+
+    #[test]
+    fn de_ssa_compacts_gapped_values_and_retains_source_changes() {
+        use crate::source::{SourceId, SourceRange, TextRange};
+
+        let source = Some(SourceRange::new(SourceId(1), TextRange::new(10, 20)));
+        let constants = [
+            (usize::MAX, None),
+            (3, source),
+            (0, source),
+            (usize::MAX - 1, None),
+            (5, None),
+            (2, source),
+        ];
+        let block = SsaBlock {
+            label: Label(1),
+            phis: Vec::new(),
+            instructions: constants
+                .into_iter()
+                .enumerate()
+                .map(|(value, (id, source))| {
+                    ValueInstruction(
+                        Instr::Const {
+                            dest: Temp(id),
+                            value: value as i64,
+                        },
+                        source,
+                    )
+                })
+                .collect(),
+            terminator: ValueTerminator(Terminator::Return2(Temp(usize::MAX), Temp(2)), None),
+        };
+        let program = Program {
+            functions: vec![SsaFunction {
+                name: "gapped".into(),
+                params: Vec::new(),
+                blocks: vec![block],
+                entry: Label(1),
+                location: SourceLocation { line: 1, column: 1 },
+            }],
+        };
+        let lowered = program.into_ir().expect("verified gapped values");
+        let block = &lowered.functions[0].blocks[0];
+        assert_eq!(
+            block.instrs,
+            [
+                Instr::Const {
+                    dest: Temp(5),
+                    value: 0
+                },
+                Instr::Source(source),
+                Instr::Const {
+                    dest: Temp(2),
+                    value: 1
+                },
+                Instr::Const {
+                    dest: Temp(0),
+                    value: 2
+                },
+                Instr::Source(None),
+                Instr::Const {
+                    dest: Temp(4),
+                    value: 3
+                },
+                Instr::Const {
+                    dest: Temp(3),
+                    value: 4
+                },
+                Instr::Source(source),
+                Instr::Const {
+                    dest: Temp(1),
+                    value: 5
+                },
+                Instr::Source(None),
+            ]
+        );
+        assert_eq!(block.terminator, Terminator::Return2(Temp(5), Temp(1)));
     }
 
     #[test]
