@@ -1,0 +1,42 @@
+{
+  "source": "b1a66737b5f86cf38a87731f7ab50d7eaa17b2a0",
+  "patch_sha256": "7a306658357f31f2591e38ed167d871441a420132d52c523d565c2de3c301758",
+  "files": {
+    "crates/kotodama_lang/kotodama_fixtures_v1.manifest.json": {
+      "preimage_sha256": "5ed52f428de6c64a885da3678e485dd151fd9079f796b624f8631bb3cae98b3a",
+      "postimage_sha256": "7a30a42a1877327bd54ce6cf698f899065b6d860dc9a10e5a6af48f6ae50c23b"
+    },
+    "crates/kotodama_lang/kotodama_ir_v1.manifest.json": {
+      "preimage_sha256": "7ee61368b7bb0dce8ca1e27f294da117d14413bc1c2d5efe24f53328dd8f1931",
+      "postimage_sha256": "c220cfd12ad20e5307b4676b426a57aede97d52c134bc74208adb54250f37b88"
+    },
+    "crates/kotodama_lang/src/ir.rs": {
+      "preimage_sha256": "6ca50ee487ac369a35cc46fff737d9bc4d495058e9ace21ffcee8d0eaa893355",
+      "postimage_sha256": "e514e5e795bf8443df4eef86cc79657ef8a94260dd707f966c8fd7c44ec7c80d"
+    },
+    "crates/kotodama_lang/src/result_use.rs": {
+      "preimage_sha256": "06cbed61ab2f0d1240c72577de5c70f950f22853b2600694aed6abb696f2255f",
+      "postimage_sha256": "a01721a4d7a504dfc6d2c1414d9c5a7b4d3945eaed4d067446aa2f6e62cc7a9c"
+    },
+    "crates/kotodama_lang/src/semantic.rs": {
+      "preimage_sha256": "d33cf488d87c17c7abd28800871d5e76a332f9293d5c4a348e4c3122f49d749d",
+      "postimage_sha256": "42cb3f415810f4a2f2cde6b74769b8513c9d0bbc0622e87fcc1d8dc2766409d2"
+    },
+    "crates/kotodama_lang/src/semantic/effect_sites.rs": {
+      "preimage_sha256": "c3b62fe99a375291699ced2032cae934345139f66021d90771b14ae9d6d2c376",
+      "postimage_sha256": "4c1f274e9e7f756619448167ae148184c80103c84a528816cf41d65916c529ac"
+    },
+    "crates/kotodama_lang/src/semantic/specification.rs": {
+      "preimage_sha256": "05f6b03ecbc61dd058556f1f5585fc144f641382159cc7efac70b6ec2788294a",
+      "postimage_sha256": "e87d80a3b3b9a0e8ed57b892a9055613198886d30ea2c8750e7fb7ca0f7ce95c"
+    },
+    "pytests/scripts/kotodama_fixture_manifest_test.py": {
+      "preimage_sha256": "a711a143fb73873e7842db02d94156be1e58298ce8275fff20a641c2cc837f63",
+      "postimage_sha256": "b5c091e3e416a4aed6d807c213246b7826d7e3caece987d53469140c55d0a64b"
+    },
+    "scripts/tests/kotodama_semantic_helpers_source_test.py": {
+      "preimage_sha256": "4ae2a21a2c8bfd0e91e4701d0069df9d43eea035d97b2b7b06a96633504095dc",
+      "postimage_sha256": "93d93cb0efb459558e3ca1dae6624247b7cd182748f0ced8b949645082f4c4bd"
+    }
+  }
+}
