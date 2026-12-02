@@ -5514,6 +5514,7 @@
    "crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests.rs": ["sha2-256"],
    "crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/expired_prekey.rs": ["sha2-256"],
    "crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/generation_coexistence.rs": ["sha2-256"],
+   "crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/generation_coexistence/orphan_resume.rs": ["iroha-hash"],
    "crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/multischeme_custody.rs": ["iroha-hash"],
    "crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/native_exchange.rs": ["sha2-256"],
    "crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/native_exchange/automatic_maintenance.rs": ["sha2-256"],

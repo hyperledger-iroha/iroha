@@ -14,8 +14,27 @@ abbrev walletLedger := Iroha.Isi.Witness.Wallet.ledger
 
 def selection : Selection :=
   ⟨[(.install, 1, 9), (.activate, 2, 9), (.unload, 3, 9), (.wallet, 4, 9)], [3, 9], [5], [], 0, 0, 0, [],
-    fun | .install => some 1 | .activate => some 2 | .unload => some 3 | .wallet => some 4 | _ => none,
-    fun i => i == 9, some 5⟩
+    (fun | 9 => some ⟨1, 2, 3, 4⟩
+         | 19 => some ⟨11, 12, 13, 14⟩
+         | _ => none),
+    fun i => i == 9 || i == 19, some 5⟩
+
+/-- A second ledger implementation uses its own four interface identities in the same catalog. -/
+def otherSelection : Selection :=
+  { selection with
+    bindings := [(.install, 11, 19), (.activate, 12, 19), (.unload, 13, 19), (.wallet, 14, 19)]
+    active := [13, 19] }
+
+theorem both_compositions_select :
+    selects selection .install = true ∧ selects otherSelection .install = true := by decide
+
+theorem mismatched_interface_refused :
+    selects { otherSelection with bindings :=
+      [(.install, 11, 19), (.activate, 12, 19), (.unload, 3, 19), (.wallet, 14, 19)] } .install =
+      false := by decide
+
+theorem missing_composition_refused :
+    selects { selection with composition := fun _ => none } .install = false := by decide
 
 def crypto : Crypto :=
   ⟨hashes, fun _ => some 100, fun _ => 99, fun _ => 12, fun _ _ => some (3, 4), fun _ => 1, fun _ => 3,

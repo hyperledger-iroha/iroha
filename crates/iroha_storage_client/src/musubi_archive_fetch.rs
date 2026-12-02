@@ -2179,7 +2179,7 @@ fn http_transport_failure(
             // get_ref() retains the wrapped error itself for typed inspection.
             error
                 .get_ref()
-                .map(|inner| inner as &(dyn std::error::Error + 'static))
+                .map(|inner| -> &(dyn std::error::Error + 'static) { inner })
         } else {
             if cause
                 .downcast_ref::<reqwest::Error>()

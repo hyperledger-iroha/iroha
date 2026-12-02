@@ -967,9 +967,7 @@ seiyaku Mixed {
     state int total;
     hajimari() { total = 0; }
     kotoage fn add(int value) authorize(Operator) { total = total + value; }
-    view fn push(int value) authorize(anyone) -> int {
-        var List<int, 4> items = [];
-        items.push(value);
+    view fn first(List<int, 4> items) authorize(anyone) -> int {
         items.len()
     }
 }
@@ -984,10 +982,104 @@ seiyaku Mixed {
         .filter(|(_, item)| item.status == ObligationStatus::Unsupported)
         .collect();
     assert_eq!(refused.len(), 1);
-    assert_eq!(refused[0].0, "push");
-    assert!(refused[0].1.title.contains("list mutation"));
+    assert_eq!(refused[0].0, "first");
+    assert!(
+        refused[0]
+            .1
+            .title
+            .contains("`List<int, 4>` are not compared"),
+        "{}",
+        refused[0].1.title
+    );
     assert_eq!(refused[0].1.kind, Some(ObligationKind::Bytecode));
-    assert!(refused[0].1.id.contains("push/bytecode/"));
+    assert!(refused[0].1.id.contains("first/bytecode/"));
+}
+
+/// Lists a function allocates are compared like every other value: mutation through shared
+/// handles, the bounded operations and their rejections, traversal and durable snapshots.
+#[test]
+fn local_lists_are_compared() {
+    let report = report(
+        r"
+seiyaku Lists {
+    permission Operator;
+    state List<int, 4> saved;
+    hajimari() { saved = []; }
+    view fn alias(int value) authorize(anyone) -> (int, int) {
+        var List<int, 4> first = [1, 2];
+        var second = first;
+        second.push(value);
+        (first.len(), first.get(2).unwrap_or(0))
+    }
+    view fn fallible(int index) authorize(anyone) -> (bool, bool, int, int) {
+        var List<int, 2> items = [5];
+        let pushed = items.try_push(6);
+        let set = items.try_set(index, 7);
+        let last = items.pop();
+        (pushed.is_ok(), set.is_ok(), last.unwrap_or(0), items.len())
+    }
+    view fn checked(int index) authorize(anyone) -> int {
+        var List<int, 4> items = [1, 2];
+        items.set(index, 5);
+        items.get(index).unwrap_or(0)
+    }
+    view fn shapes() authorize(anyone) -> (int, int, int) {
+        let List<int, 4> numbers = [1, 2, 3];
+        let doubled = [number * 2 for number in numbers if number > 1];
+        let first = numbers.take(2);
+        (doubled.len(), doubled.get(1).unwrap_or(0), first.len())
+    }
+    view fn live() authorize(anyone) -> int {
+        var List<int, 4> numbers = [1, 2, 3];
+        var total = 0;
+        for number in numbers {
+            if total == 0 {
+                numbers.set(2, 10);
+            }
+            total += number;
+        }
+        total
+    }
+    kotoage fn store(int value) authorize(Operator) -> int {
+        var List<int, 4> items = [value];
+        saved = items;
+        items.push(6);
+        let copy = saved;
+        copy.len()
+    }
+}
+",
+        CompilerOptions::default(),
+    );
+    let coverage = report.bytecode.expect("the comparison ran");
+    let status = |name: &str| {
+        bytecode(&report)
+            .filter(|(unit, _)| *unit == name)
+            .map(|(_, item)| item.status)
+            .max_by_key(|status| *status != ObligationStatus::Proved)
+    };
+    for name in ["alias", "shapes", "live", "fallible", "checked"] {
+        assert_eq!(
+            status(name),
+            Some(ObligationStatus::Proved),
+            "{name}: {}",
+            describe(bytecode(&report))
+        );
+    }
+    // Outside the comparison: stored lists.
+    for name in ["hajimari", "store"] {
+        assert_eq!(
+            status(name),
+            Some(ObligationStatus::Unsupported),
+            "{name}: {}",
+            describe(bytecode(&report))
+        );
+    }
+    assert_eq!((coverage.validated, coverage.total), (5, 7));
+    // A position that is not constant is split into its values; the rest is proved unreachable.
+    assert!(bytecode(&report).any(|(name, item)| name == "checked"
+        && item.title.contains("is enumerated")
+        && item.status == ObligationStatus::Proved));
 }
 
 #[test]

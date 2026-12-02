@@ -33,9 +33,62 @@ use ivm_abi::{
 };
 use kotodama_surface::builtins::Builtin;
 use kotodama_verify::{
+    kernel::{self, Obligation},
     rational::{BigInt, Rational},
-    term::Poly,
+    term::{Arena, FormulaId, FormulaNode, Poly},
 };
+
+/// Largest value a number that is not constant is split into when it becomes a machine word: the
+/// largest list capacity and page size.
+const ENUMERATED: u64 = 64;
+
+/// Whether a linear fact of the path over `value` alone is false when `value` is `candidate`.
+fn excluded(arena: &Arena, path: &[FormulaId], value: &Poly, candidate: i64) -> bool {
+    let shape = value.linear_part();
+    let Some((first, unit)) = shape.monomials().next() else {
+        return false;
+    };
+    let Some(inverse) = unit.recip() else {
+        return false;
+    };
+    let mut pending = path.to_vec();
+    while let Some(fact) = pending.pop() {
+        let (atom, holds) = match arena.formula(fact) {
+            FormulaNode::And(parts) => {
+                pending.extend(parts.iter().copied());
+                continue;
+            }
+            FormulaNode::Not(inner) => (*inner, false),
+            _ => (fact, true),
+        };
+        let Some(constraint) = kernel::constraint(arena, atom, holds) else {
+            continue;
+        };
+        let linear = constraint.poly.linear_part();
+        let Some((_, coefficient)) = linear.monomials().find(|(monomial, _)| *monomial == first)
+        else {
+            continue;
+        };
+        // The fact is `factor * (value - c) + d ⋈ 0` exactly when its terms are those of `value`.
+        let factor = coefficient * &inverse;
+        if linear != shape.scale(&factor) {
+            continue;
+        }
+        let offset = &Rational::from(candidate) - value.constant_part();
+        let at = &(&factor * &offset) + constraint.poly.constant_part();
+        let satisfied = if constraint.equality {
+            at.is_zero()
+        } else if constraint.strict {
+            at.is_negative()
+        } else {
+            !at.is_positive()
+        };
+        if !satisfied {
+            return true;
+        }
+    }
+    false
+}
 
 /// One numeric host call.
 enum Numeric {
@@ -704,7 +757,10 @@ impl Executor<'_, '_> {
                 let value = self.typed(path, 10, PointerType::Int)?;
                 self.trapping(path, &[11, 12, 13])?;
                 let Some(constant) = value.as_constant().map(|value| value.numer().clone()) else {
-                    return unsupported("a number that is not constant becomes a machine word");
+                    let word = self.enumerated(path, &value)?;
+                    path.set(10, Word::Const(word));
+                    path.set(11, Word::Const(0));
+                    return Ok(());
                 };
                 let word = if signed {
                     i64::try_from(&constant).map(i64::cast_unsigned).ok()
@@ -718,6 +774,44 @@ impl Executor<'_, '_> {
                 path.set(11, Word::Const(0));
                 Ok(())
             }
+        }
+    }
+
+    /// The value of a number that is not constant, one path per value.
+    ///
+    /// Addresses are concrete, so a number that becomes a machine word, such as a list position,
+    /// is split into the values `0..=ENUMERATED`. The path where it is none of them is kept only
+    /// when the kernel proves that its facts are contradictory; the comparison proves it again and
+    /// reports the certificate.
+    fn enumerated(&mut self, path: &mut Path, value: &Poly) -> Stepped<u64> {
+        let mut undecided = None;
+        for candidate in 0..=ENUMERATED {
+            let number = i64::try_from(candidate).unwrap_or(i64::MAX);
+            if excluded(&self.machine.arena, &path.state.path, value, number) {
+                continue;
+            }
+            let here = self.machine.arena.eq(value, &Poly::int(number));
+            match self.decided(path, here) {
+                Some(true) => return Ok(candidate),
+                Some(false) => {}
+                None => {
+                    undecided.get_or_insert(here);
+                }
+            }
+        }
+        if let Some(here) = undecided {
+            return Err(Stop::Fork(here));
+        }
+        let falsity = self.machine.arena.falsity();
+        let obligation = Obligation {
+            assumptions: path.state.path.clone(),
+            goal: falsity,
+        };
+        match kotodama_verify::prove(&mut self.machine.arena, &obligation, super::compare::LIMITS) {
+            kotodama_verify::Verdict::Proved(_) => Err(Stop::Unreachable(format!(
+                "a number that becomes a machine word is in 0..={ENUMERATED}"
+            ))),
+            _ => unsupported("a number that is not constant becomes a machine word"),
         }
     }
 

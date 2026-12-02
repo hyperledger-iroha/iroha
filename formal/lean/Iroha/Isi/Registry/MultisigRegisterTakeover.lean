@@ -1,10 +1,11 @@
 import Iroha.Isi.Registry.MultisigRegisterCatalog
 
-/-! The two-step registration rekeys an identity that nobody proved to control. -/
+/-! The baseline registration rekeys an identity that nobody proved to control. Under the successor
+a registration names the derived identity and moves nothing. -/
 namespace Iroha.Isi.Registry.MultisigRegister
 open Iroha.Isi.Account.Rekey
 open Iroha.Isi.Account.Rekey.Whole (Codec)
-open Signatory (Ready)
+open Signatory (Ready controller)
 
 /-- Lease rows after the migration: each planned record replaces its storage row. -/
 def movedLeases (s : Leases.Namespace) (jobs : List Leases.Job) : Leases.Namespace :=
@@ -77,7 +78,7 @@ recorded under the named identity passes to the multisig of the signer's choice.
 theorem takeover_counterexample {c who i} {w v : World State} (h : (exec c who i).run w = .ok ((),v))
     (new : w.ledger.account i.account = false) : ∃ r : Ready, r.next.spec = i.spec ∧
       (r.next.account ≠ i.account → Taken c i.account r.next.account w.fam.whole v.fam.whole) := by
-  obtain ⟨_,⟨live,_⟩ | ⟨_,m,hm,r,hr,x,hx,y,hy,rfl⟩⟩ := (exec_ok ..).1 h
+  obtain ⟨_,_,⟨live,_⟩ | ⟨_,m,hm,r,hr,x,hx,y,hy,rfl⟩⟩ := (exec_ok ..).1 h
   · rw [new] at live; cases live
   refine ⟨r,(derived_ok hr).1,fun ne => ?_⟩
   obtain ⟨e,o,l⟩ := identity_taken hx ne
@@ -94,8 +95,73 @@ theorem takeover_counterexample {c who i} {w v : World State} (h : (exec c who i
   exact ⟨⟨rs,e1,(congrArg Bonds.State.rights b.bonds).trans e2⟩,b.owners.trans o,p,plan,home,l1,
     b.leases.trans l2⟩
 
+theorem anchored_ok {c i} (h : anchored c i true = .ok ()) :
+    ∃ ctl, controller c.members.toNativeCodec i.spec = .ok ctl ∧ c.members.account ctl = i.account := by
+  simp only [anchored,if_true] at h
+  obtain ⟨ctl,hc,g⟩ := Whole.bind_ok h
+  exact ⟨ctl,hc,beq_iff_eq.1 (Whole.check_ok g)⟩
+
+/-- Under the successor every successful registration names the identity its specification
+derives. -/
+theorem anchor_derived {c who i} {w v : World State} (h : (exec c who i).run w = .ok ((),v))
+    (sel : w.fam.derived = true) :
+    ∃ ctl, controller c.members.toNativeCodec i.spec = .ok ctl ∧ c.members.account ctl = i.account := by
+  obtain ⟨_,ha,_⟩ := (exec_ok ..).1 h
+  rw [sel] at ha
+  exact anchored_ok ha
+
+/-- Under the successor any other anchor is refused, whoever signs. -/
+theorem foreign_anchor_refused {c who i} {w : World State} (sel : w.fam.derived = true)
+    (foreign : ∀ ctl, controller c.members.toNativeCodec i.spec = .ok ctl → c.members.account ctl ≠ i.account)
+    (v : World State) : (exec c who i).run w ≠ .ok ((),v) := fun h => by
+  obtain ⟨ctl,hc,e⟩ := anchor_derived h sel
+  exact foreign ctl hc e
+
+/-- Under the successor a fresh registration moves no bond entitlement, owned object or alias
+lease of any identity. -/
+theorem fresh_moves_nothing {c who i} {w v : World State} (h : (exec c who i).run w = .ok ((),v))
+    (sel : w.fam.derived = true) (new : w.ledger.account i.account = false) :
+    Same w.fam.whole v.fam.whole := by
+  obtain ⟨ctl,hc,e⟩ := anchor_derived h sel
+  obtain ⟨_,_,⟨live,_⟩ | ⟨_,m,hm,r,hr,x,hx,y,hy,rfl⟩⟩ := (exec_ok ..).1 h
+  · rw [new] at live; cases live
+  obtain ⟨_,_,ctl',hc',e'⟩ := derived_ok hr
+  rw [hc] at hc'
+  cases hc'
+  obtain ⟨_,rfl⟩ | ⟨ne,_⟩ := hx
+  · have a := created_same hm
+    have b := members_same hy
+    exact ⟨b.bonds.trans a.bonds,b.owners.trans a.owners,b.leases.trans a.leases⟩
+  · exact absurd (e'.trans e) ne
+
+/-- Under the successor only the account itself changes the TTL of its registration. -/
+theorem replay_ttl {c who i} {w v : World State} (h : (exec c who i).run w = .ok ((),v))
+    (sel : w.fam.derived = true) (live : w.ledger.account i.account = true) (other : who ≠ i.account) :
+    ∃ r, Native.read c.members.toNativeCodec (Whole.nativeWorld (wholeWorld w)) i.account = .ok (some r) ∧
+      r.spec.ttl = i.spec.ttl := by
+  obtain ⟨_,_,⟨_,r,hr,_⟩ | ⟨no,_⟩⟩ := (exec_ok ..).1 h
+  · rw [sel] at hr
+    simp only [replayed] at hr
+    obtain ⟨ctl,_,g1⟩ := Whole.bind_ok hr
+    obtain ⟨_,_,g2⟩ := Whole.bind_ok g1
+    obtain ⟨_,_,g3⟩ := Whole.bind_ok g2
+    obtain ⟨o,ho,g4⟩ := Whole.bind_ok g3
+    obtain ⟨p,hp,g5⟩ := Whole.bind_ok g4
+    obtain ⟨_,_,g6⟩ := Whole.bind_ok g5
+    obtain ⟨_,_,g7⟩ := Whole.bind_ok g6
+    obtain ⟨_,ht,_⟩ := Whole.bind_ok g7
+    have e : o = some p := by
+      cases o with
+      | none => cases hp
+      | some q => cases hp; rfl
+    have t := Whole.check_ok ht
+    simp [other] at t
+    exact ⟨p,by rw [ho,e],t⟩
+  · rw [live] at no; cases no
+
 isi "iroha.custom" / "Register" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn execute_register(",
+    "crates/iroha_core/src/runtime/multisig_registration.rs::pub(crate) fn selected(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn validate_registration(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_multisig_account(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
@@ -110,6 +176,7 @@ isi "iroha.custom" / "Register" where
   authority := [fresh_permissionless]
   conservation := [conservation]
   invariant := [replay_immutable, record, backed]
-  property := [takeover_counterexample]
+  property := [takeover_counterexample, anchor_derived, foreign_anchor_refused, fresh_moves_nothing,
+    replay_ttl]
 
 end Iroha.Isi.Registry.MultisigRegister

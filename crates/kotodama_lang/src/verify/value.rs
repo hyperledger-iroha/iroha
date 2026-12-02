@@ -84,11 +84,14 @@ pub(super) enum Value {
         value: Box<Value>,
         error: Box<Value>,
     },
-    /// Immutable bounded list: length and elements up to the static capacity.
+    /// Contents of a bounded list: length and elements up to the static capacity. Durable state,
+    /// encoded values and inactive slots hold lists as contents; executable code holds handles.
     List {
         len: Poly,
         items: Vec<Value>,
     },
+    /// Handle of a list of the current invocation (`State::lists`).
+    ListRef(u32),
 }
 
 impl Value {
@@ -121,6 +124,7 @@ impl Value {
             Self::Option { .. } => "an Option",
             Self::Result { .. } => "a Result",
             Self::List { .. } => "a List",
+            Self::ListRef(_) => "a List handle",
         }
     }
 
@@ -172,7 +176,7 @@ impl Value {
                 value.leaves(arena, out)?;
                 error.leaves(arena, out)?;
             }
-            Self::List { .. } => {
+            Self::List { .. } | Self::ListRef(_) => {
                 return Err(Unsupported::new("lists are not stored symbolically"));
             }
         }
@@ -186,8 +190,11 @@ impl Value {
         then: &Self,
         els: &Self,
     ) -> Modelled<Self> {
-        if then == els {
+        if then == els || cond == arena.truth() {
             return Ok(then.clone());
+        }
+        if cond == arena.falsity() {
+            return Ok(els.clone());
         }
         Ok(match (then, els) {
             (Self::Scalar(a), Self::Scalar(b)) => {
@@ -240,6 +247,11 @@ impl Value {
                         .map(|(a, b)| Self::ite(arena, cond, a, b))
                         .collect::<Modelled<_>>()?,
                 }
+            }
+            (Self::ListRef(_), Self::ListRef(_)) => {
+                return Err(Unsupported::new(
+                    "two different List handles meet at a join",
+                ));
             }
             _ => {
                 return Err(Unsupported::new(
@@ -307,6 +319,11 @@ impl Value {
                     parts.push(arena.or(vec![inactive, same]));
                 }
                 arena.and(parts)
+            }
+            (Self::ListRef(_), _) | (_, Self::ListRef(_)) => {
+                return Err(Unsupported::new(
+                    "List handles are compared without their contents",
+                ));
             }
             _ => {
                 return Err(Unsupported::new("values of different shapes are compared"));

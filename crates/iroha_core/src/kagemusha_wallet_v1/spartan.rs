@@ -54,9 +54,7 @@ fn selects(selection: &RootSelectionV1, wire: &str) -> Result<bool> {
         return Ok(false);
     }
     let addition = catalog
-        .additions
-        .iter()
-        .find(|addition| addition.module == module)
+        .spartan_composition(&ledger)
         .ok_or(Error::Unavailable)?;
     let storage = catalog
         .world_storage
@@ -138,9 +136,10 @@ pub(crate) fn validate_cutover(
     }
     let predecessor = predecessor.ok_or(Error::Binding)?;
     let successor = successor.ok_or(Error::Binding)?;
-    if catalog.spartan_predecessors.get(&predecessor) != Some(&successor)
-        || !selects(next, Install::WIRE_ID)?
-    {
+    let compiled = catalog
+        .spartan_for_selection(current)
+        .map_err(|_| Error::Binding)?;
+    if compiled.implementation != successor || !selects(next, Install::WIRE_ID)? {
         return Err(Error::Binding);
     }
     if let Some(old) = current

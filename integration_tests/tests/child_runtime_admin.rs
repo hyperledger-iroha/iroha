@@ -26,7 +26,7 @@ use iroha_data_model::{
     crypto_admission_policy::CryptoAdmissionPolicyV1,
     domain::Domain,
     isi::{
-        Grant, InstructionBox, Log, Mint, Register,
+        CustomInstruction, Grant, InstructionBox, Log, Mint, Register,
         child_runtime::{AttestChildRuntimeSupportV1, AuthorizeChildRuntimeActionV1},
     },
     parameter::{
@@ -39,8 +39,11 @@ use iroha_data_model::{
             ChildRuntimeAdminCertificateV1, ChildRuntimeAdminPlanV1, ChildRuntimeAdminPolicyV1,
             foundation::ChildRuntimeFoundationV1,
         },
-        definition::SelectionId,
-        lifecycle::{ChangeSetId, ChangeSetStatusV1, ChangeSetV1, RootScopeV1, RuntimeNoticeV1},
+        definition::{RootSelectionV1, SelectionId},
+        lifecycle::{
+            ChangeSetId, ChangeSetStatusV1, ChangeSetV1, RootScopeV1, RuntimeNoticeV1,
+            SelectionTransitionV1, committee_digest,
+        },
     },
     sns::{DATASPACE_ALIAS_SUFFIX_ID, NameSelectorV1},
     sumeragi_finality::{FinalityValidator, SumeragiFinalityVerifier},
@@ -55,6 +58,11 @@ use norito::json;
 use toml::{Table, Value};
 
 use crate::governed_activation::harness;
+
+#[path = "support/listener_credential.rs"]
+mod listener_credential;
+#[path = "support/multisig_activation.rs"]
+mod multisig_activation;
 
 const LABEL: &str = "child-runtime-admin";
 const HEIGHT_TIMEOUT: Duration = Duration::from_secs(240);
@@ -216,6 +224,7 @@ fn builder() -> Result<NetworkBuilder> {
     let signed_chain = chain.clone();
     let signed_key = key.clone();
     Ok(NetworkBuilder::new()
+        .with_api_token(listener_credential::listener_credential()?)
         .with_base_seed(LABEL)
         .with_peers(4)
         .with_permissioned_consensus()
@@ -361,10 +370,19 @@ fn certificate(
 }
 
 fn draft(network: &Network, height: u64, marker: u8) -> Result<ChangeSetV1> {
+    draft_addition(
+        network,
+        "iroha.dataspace.restricted_read_delegation.v1",
+        height,
+        marker,
+    )
+}
+
+fn draft_addition(network: &Network, module: &str, height: u64, marker: u8) -> Result<ChangeSetV1> {
     let mut agreed = None;
     for peer in network.validators() {
         let response = peer.client().client().post_runtime_draft_upgrade_json(
-            "iroha.dataspace.restricted_read_delegation.v1",
+            module,
             height,
             &hex::encode([marker; 32]),
         )?;
@@ -656,5 +674,119 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
     harness::await_height_on_every_peer(&network, height)?;
     reject(&restarted.client(), valid, "action names another policy")?;
     verify_history(&network, height)?;
+    Ok(())
+}
+
+#[test]
+fn four_validators_activate_derived_multisig_registration() -> Result<()> {
+    const MODULE: &str = "iroha.multisig.derived_registration.v1";
+    let context = "four_validators_activate_derived_multisig_registration";
+    let Some((network, runtime)) = sandbox::start_network_blocking_or_skip(builder()?, context)?
+    else {
+        return Ok(());
+    };
+    runtime.block_on(network.ensure_blocks(1))?;
+    ensure!(network.validators().len() == 4);
+    let client = network.client();
+    let original = foundation()?;
+    let initial = policy();
+    let change = draft_addition(&network, MODULE, harness::tip(&client)? + 12, 0x4d)?;
+    ensure!(change.predecessor == original && change.successor != original);
+    let id = change.id()?;
+    let mut rebinds = change
+        .transitions
+        .iter()
+        .filter_map(|transition| match transition {
+            SelectionTransitionV1::Bind(binding) => Some(binding),
+            _ => None,
+        });
+    let binding = rebinds
+        .next()
+        .ok_or_else(|| eyre!("missing multisig binding"))?;
+    ensure!(binding.wire_id == CustomInstruction::WIRE_ID && rebinds.next().is_none());
+    let catalog = iroha_core::runtime::release_catalog()?;
+    ensure!(catalog.native_module(&binding.implementation) == Some(MODULE));
+
+    let schedule = certificate(
+        &network,
+        &initial,
+        0,
+        ChildRuntimeAdminActionV1::Schedule {
+            change_set: change.clone(),
+            provenance: Vec::new(),
+        },
+        usize::from(initial.threshold),
+    )?;
+    let scheduled_at = submit(&client, schedule)?;
+    harness::await_height_on_every_peer(&network, scheduled_at)?;
+    assert_record(&network, id, ChangeSetStatusV1::Scheduled, original, 0)?;
+    support(&network, &client, id, original, 4)?;
+    carry(&network, &client, change.effective_height)?;
+
+    for peer in network.validators() {
+        let route = peer.client().client().get_runtime_upgrades_json()?;
+        let view = harness::RuntimeView::from_route(&route)?;
+        let selected: RootSelectionV1 = json::from_value(route["selection"].clone())?;
+        ensure!(
+            selected.id()? == change.successor
+                && view.selection_id_hex == change.successor.to_string()
+        );
+        ensure!(
+            selected
+                .bindings
+                .iter()
+                .find(|b| b.wire_id == CustomInstruction::WIRE_ID)
+                == Some(binding)
+        );
+        let record = view
+            .record(id)
+            .ok_or_else(|| eyre!("missing multisig change record"))?;
+        ensure!(
+            record.change_set == change
+                && record.status == ChangeSetStatusV1::Activated(change.effective_height)
+        );
+        let committee = committee_digest(&view.committee)?;
+        let mut voters = Vec::new();
+        for signed in &record.attestations {
+            signed.verify()?;
+            let vote = &signed.attestation;
+            ensure!(
+                vote.network == change.network
+                    && vote.root == change.root
+                    && vote.change_set == id
+                    && vote.predecessor == original
+                    && vote.successor == change.successor
+                    && vote.committee == committee
+            );
+            voters.push(vote.validator.clone());
+        }
+        voters.sort();
+        let mut expected = view.committee;
+        expected.sort();
+        expected.dedup();
+        ensure!(
+            voters == expected && voters.len() == 4,
+            "missing committee support"
+        );
+    }
+    let registered_at = multisig_activation::exercise(&network, &client)?;
+    ensure!(registered_at > change.effective_height);
+    harness::await_height_on_every_peer(&network, registered_at)?;
+    let certified = verify_history(&network, registered_at)?;
+    eprintln!(
+        "MULTISIG_REGISTRATION_ACTIVATED network={} child={} admin_threshold={}/{} validator_support=4/4 change_set={} predecessor={} successor={} scheduled={} activated={} implementation={} registration={} certified={}",
+        network.network_id(),
+        home(),
+        initial.threshold,
+        initial.admins.len(),
+        id,
+        original,
+        change.successor,
+        scheduled_at,
+        change.effective_height,
+        binding.implementation,
+        registered_at,
+        certified,
+    );
     Ok(())
 }

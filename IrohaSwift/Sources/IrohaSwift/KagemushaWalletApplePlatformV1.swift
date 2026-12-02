@@ -534,6 +534,29 @@ public final class KagemushaWalletApplePlatformV1: @unchecked Sendable {
     bracketed { lookupPaymentKey(slot).map(\.publicKey) }
   }
 
+  /// The generation binding that the slot's payment key records in its own label (Rust
+  /// `key_generation_binding`): the 32-byte issuer challenge digest, then the profile tag.
+  /// The label is written with the key and survives removal of the application, so it tells a
+  /// key of an earlier installation from the key of the current attempt. `absent` means no
+  /// binding is known (no key, or a key whose label is not a strict binding label); it never
+  /// says that the key belongs to another challenge. This only reads the key item: it never
+  /// creates, signs with, replaces or deletes a key.
+  func keyGenerationBinding(_ slot: KagemushaWalletAppleSlotV1)
+    -> KagemushaWalletAppleProbeV1<Data>
+  {
+    bracketed {
+      switch lookupPaymentKey(slot) {
+      case .present(let item):
+        guard let label = item.label,
+          let request = KagemushaWalletAppleKeyGenerationRequestV1(label: label)
+        else { return .absent }
+        return .present(request.challengeDigest + Data([request.profile.rawValue]))
+      case .absent: return .absent
+      case .unavailable(let reason): return .unavailable(reason)
+      }
+    }
+  }
+
   /// Generate the slot's payment key (Rust `key_generate`). The provider calls it only after a
   /// definitive absent probe; the adapter probes again under its lock and never replaces a
   /// key. Generation is refused without a Secure Enclave, App Attest support or a device

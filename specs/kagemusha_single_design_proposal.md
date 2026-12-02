@@ -180,8 +180,14 @@ issuer-authenticated credential may exclude that orphan only after a positive
 protected-key lookup proves a different payment key; an already selected source
 is never excluded. Missing or ambiguous owned records and unknown storage/key
 answers still refuse. In particular, retained `Accepted` without `Phase`/`Slot`
-cannot infer a fresh grant from a surviving key: the pre-effect crash and erased
-post-effect custody are ambiguous, so that recovery remains fail-closed.
+cannot infer a fresh grant from a surviving key alone: the pre-effect crash and erased
+post-effect custody are ambiguous, so that recovery remains fail-closed. Only the key
+itself resolves the ambiguity: a platform-only key whose own durable generation binding,
+written with the key (on iOS the key item's label), positively names another issuer
+challenge than the retained permit's was never generated for this attempt and is outside
+its search for lost custody. A key bound to the permit's challenge, a key with no known
+binding (every Android key) and an unavailable answer keep the refusal, and an excluded
+key is never initialized, signed with or deleted.
 
 Every token on the universal dataspace is eligible for KAGEMUSHA offline payments. There
 is no Parliament approval, named-token allowlist or regulated/non-regulated asset-class gate.
@@ -1015,15 +1021,22 @@ restart or a delayed issuer reply. Successful cancellation returns
 request identity may then start while the old Client and cancellation remain
 retained. If an Accepted original already exists, this pre-permit form refuses.
 
-An Accepted E1 whose account authorization never selected a Slot or Phase has a
+An Accepted E1 whose account authorization never selected a Slot has a
 separate terminal expiry path. The Enrollment-role issuer signs a canonical
 `KagemushaEnrollmentExpiryProofV1` under the distinct
 `iroha:kagemusha:pre-key-expired:v1\0` domain. It binds the exact current Resume
 dispatch and retained Accepted permit SHA-256 digests, request and attempt
 identities, challenge digest, immutable expiry, and issuer observation at or
 after that expiry. Native verifies the rooted signer and every binding, retains
-Client and Accepted unchanged, requires Slot, Phase and Cancelled absence and
-refuses any matching intent or unavailable custody. Only then does it durably
+Client and Accepted unchanged, requires Slot and Cancelled absence and
+refuses any matching intent or unavailable custody. The Phase must be absent too,
+or be exactly the `PreIntent` Phase of an authorization interrupted before it
+published its Slot: it names these same Client, Accepted, challenge and dates, and
+the slot it names has no directory and a direct protected-key lookup at that exact
+slot confirms absence. A present key or an unavailable answer refuses release,
+including on platforms that cannot enumerate hardware-only keys. No intent exists and no key
+can have been generated under such a Phase; it is retained unchanged. Every later
+Phase without its Slot is a lost selection and refuses. Only then does Native durably
 publish the immutable Expired proof. This has no ledger or hardware-key effect.
 Begin authenticates a retained Expired proof as terminal recovery DATA; permit
 acceptance and account authorization always refuse it. Generic abandonment or

@@ -145,10 +145,11 @@ fn a_disable_checks_the_scoped_reserve_and_closes_new_funding_even_before_its_he
             .unwrap();
         let install = specimen(&memory);
         let catalog = crate::runtime::release_catalog().unwrap();
-        let other = *catalog
+        let other = catalog
             .spartan_predecessors
             .values()
-            .find(|owner| **owner != bound.implementation)
+            .map(|composed| composed.implementation)
+            .find(|owner| *owner != bound.implementation)
             .unwrap();
         let mut rebound = active.clone();
         for entry in &mut rebound.bindings {

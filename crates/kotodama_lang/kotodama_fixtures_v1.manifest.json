@@ -4107,9 +4107,22 @@
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/ir_tail_tests.rs",
       "starts_with_lf": true
+    },
+    {
+      "asset": "crates/kotodama_lang/src/ir/test_sources/durable_list_reads_are_not_cached_1.ko",
+      "byte_len": 510,
+      "content_sha256": "d18846af06dde1f14190dbf210beda7ea31a7c796c41aef6aaf3244b56c54da2",
+      "ends_with_lf": true,
+      "include_path": "ir/test_sources/durable_list_reads_are_not_cached_1.ko",
+      "newline_count": 19,
+      "ordinal": 2,
+      "owner_function": "durable_list_reads_are_not_cached",
+      "owner_is_test": true,
+      "owner_source": "crates/kotodama_lang/src/ir_tail_tests.rs",
+      "starts_with_lf": false
     }
   ],
-  "fixtures_sha256": "9e52bf3992728bf042aaeeb245f5445c828e837e8c4ba3f04172ef8767c88a1e",
+  "fixtures_sha256": "c597479b1796552a1afe5e7354788e80122b5874d129ecf98c29e6cc929c2e0f",
   "format": "iroha.kotodama.test-sources",
   "schema_version": 1,
   "source_files": [
@@ -4919,10 +4932,11 @@
         "exact_decimal_constants_fold_and_invalid_arithmetic_is_diagnosed",
         "native_event_lowering_captures_each_field_once_before_emission",
         "rounded_numeric_division_is_constant_folded_or_one_numeric_round_instruction",
-        "wrapping_builtins_have_distinct_ir"
+        "wrapping_builtins_have_distinct_ir",
+        "durable_list_reads_are_not_cached"
       ],
-      "test_names_sha256": "995d1ee12e91e15dc97dab6abc2fc82efe1525955b0b448d0d1b9d90d4a22337"
+      "test_names_sha256": "191e4c5c351ad9843550a8e0bca414e2c55111269acea8494473816fc0c096ad"
     }
   ],
-  "test_inventory_sha256": "9c711495356b5a896ee23fdc1df19dc4a6ce15c48bea4741c0b0814017a51d80"
+  "test_inventory_sha256": "3a813c638d22fe4f2b076449fcc65c2626f89591669433431c4b28a5db86b70d"
 }

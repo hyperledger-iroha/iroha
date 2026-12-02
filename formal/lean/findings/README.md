@@ -2,8 +2,10 @@
 
 Defects that the instruction models exhibit, one file per family. Each entry names the Rust location,
 a concrete triggering state, the theorem or counterexample that shows it and a proposed fix. The
-theorems are about the models, and nothing was changed in the handlers. Entries marked **Reproduced**
-or **Not reproduced** were run against the Rust on 2026-12-01; the others were not run.
+theorems are about the models. Entries marked **Reproduced** or **Not reproduced** were run against
+the Rust on 2026-12-01; the others were not run. Baseline handlers are frozen: an entry marked
+**Fixed** names the release addition that fixes it, and a root is exposed until its governance
+activates that addition. All other handlers are unchanged.
 
 ## [account](account.md)
 
@@ -76,7 +78,8 @@ or **Not reproduced** were run against the Rust on 2026-12-01; the others were n
 
 ## [registry](registry.md)
 
-- Multisig registration rekeys an identity that nobody proved to control
+- Multisig registration rekeys an identity that nobody proved to control (fixed)
+- Any account may change the TTL of an existing multisig registration (fixed)
 - Initial executor denies issuer-only retail enrollment
 - First direct permission insertion reports pre-existing membership
 - Domain retirement retains asset-definition aliases

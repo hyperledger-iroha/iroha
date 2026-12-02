@@ -70,6 +70,52 @@ impl<'a> SpecContext<'a> {
             .rev()
             .find_map(|scope| scope.get(name).cloned())
     }
+
+    /// The contents of the lists a value holds. Under `old`, a list that existed at entry has its
+    /// entry contents.
+    fn contents(&self, value: &Value) -> Modelled<Value> {
+        Ok(match value {
+            Value::ListRef(id) => {
+                let cell = self
+                    .old
+                    .then(|| self.entry.lists.get(id))
+                    .flatten()
+                    .or_else(|| self.now.lists.get(id))
+                    .ok_or_else(|| Unsupported::new("a List handle without its list"))?;
+                Value::List {
+                    len: cell.len.clone(),
+                    items: cell
+                        .items
+                        .iter()
+                        .map(|item| self.contents(item))
+                        .collect::<Modelled<_>>()?,
+                }
+            }
+            Value::List { len, items } => Value::List {
+                len: len.clone(),
+                items: items
+                    .iter()
+                    .map(|item| self.contents(item))
+                    .collect::<Modelled<_>>()?,
+            },
+            Value::Product(fields) => Value::Product(
+                fields
+                    .iter()
+                    .map(|field| self.contents(field))
+                    .collect::<Modelled<_>>()?,
+            ),
+            Value::Option { some, payload } => Value::Option {
+                some: *some,
+                payload: Box::new(self.contents(payload)?),
+            },
+            Value::Result { ok, value, error } => Value::Result {
+                ok: *ok,
+                value: Box::new(self.contents(value)?),
+                error: Box::new(self.contents(error)?),
+            },
+            Value::Unit | Value::Scalar(_) | Value::Bool(_) => value.clone(),
+        })
+    }
 }
 
 const MAX_UNFOLDING: usize = 32;
@@ -114,10 +160,12 @@ impl Machine<'_> {
                 cx.old = outer;
                 value?
             }
-            ExprKind::SpecResult => cx
-                .result
-                .cloned()
-                .ok_or_else(|| Unsupported::new("`result` outside a postcondition"))?,
+            ExprKind::SpecResult => {
+                let result = cx
+                    .result
+                    .ok_or_else(|| Unsupported::new("`result` outside a postcondition"))?;
+                cx.contents(result)?
+            }
             ExprKind::Quantified {
                 universal,
                 binders,
@@ -282,9 +330,10 @@ impl Machine<'_> {
         if let Some(value) = cx.lookup(name) {
             return Ok(value);
         }
-        // `old` moves state and ledger reads only; parameters and locals keep their value.
+        // `old` moves state, ledger reads and the contents of lists that existed at entry;
+        // parameters and locals keep their value.
         if let Some(value) = cx.now.locals.get(name) {
-            return Ok(value.clone());
+            return cx.contents(value);
         }
         let state = cx.state();
         let durable = state.durable_name(name);
@@ -585,6 +634,44 @@ impl Machine<'_> {
                     return Err(Unsupported::new("the length of a non-list"));
                 };
                 Ok(Value::Scalar(len))
+            }
+            CallTarget::Intrinsic(I::ListGet) => {
+                let Value::List { len, items } = self.spec(&args[0], cx)? else {
+                    return Err(Unsupported::new("an element of a non-list"));
+                };
+                let index = self.spec(&args[1], cx)?.scalar()?.clone();
+                let low = self.arena.le(&Poly::zero(), &index);
+                let high = self.arena.lt(&index, &len);
+                let some = self.arena.and(vec![low, high]);
+                let Some((last, rest)) = items.split_last() else {
+                    return Err(Unsupported::new("a list without capacity"));
+                };
+                let mut payload = last.clone();
+                for (position, item) in rest.iter().enumerate().rev() {
+                    let position = i64::try_from(position)
+                        .map_err(|_| Unsupported::new("list capacity is too large"))?;
+                    let here = self.arena.eq(&index, &Poly::int(position));
+                    payload = Value::ite(&mut self.arena, here, item, &payload)?;
+                }
+                Ok(Value::Option {
+                    some,
+                    payload: Box::new(payload),
+                })
+            }
+            CallTarget::Intrinsic(I::ListContains) => {
+                let Value::List { len, items } = self.spec(&args[0], cx)? else {
+                    return Err(Unsupported::new("membership in a non-list"));
+                };
+                let needle = self.spec(&args[1], cx)?;
+                let mut cases = Vec::new();
+                for (position, item) in items.iter().enumerate() {
+                    let position = i64::try_from(position)
+                        .map_err(|_| Unsupported::new("list capacity is too large"))?;
+                    let active = self.arena.lt(&Poly::int(position), &len);
+                    let same = Value::equal(&mut self.arena, item, &needle)?;
+                    cases.push(self.arena.and(vec![active, same]));
+                }
+                Ok(Value::Bool(self.arena.or(cases)))
             }
             CallTarget::Intrinsic(other) => Err(Unsupported::new(format!(
                 "`{}` is not available in specifications",

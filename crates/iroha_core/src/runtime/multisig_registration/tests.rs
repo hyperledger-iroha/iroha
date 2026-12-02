@@ -34,6 +34,8 @@ fn bound(selection: &RootSelectionV1) -> &BindingV1 {
         .expect("every root binds the multisig instructions")
 }
 
+/// Every native family of the release, and the selection the Taira activation installed: Ironwood
+/// with Time under the repair kernel.
 fn families(catalog: &ReleaseCatalog) -> Vec<RootSelectionV1> {
     let ironwood = catalog
         .ironwood
@@ -41,14 +43,21 @@ fn families(catalog: &ReleaseCatalog) -> Vec<RootSelectionV1> {
         .expect("compiled Ironwood")
         .selection
         .clone();
+    let combined = catalog
+        .clone()
+        .lifecycle_successor(&ironwood)
+        .expect("Ironwood with Time");
+    let mut taira = combined.clone();
+    taira.kernel = crate::runtime::ironwood::taira_repaired_chain(network())
+        .expect("repaired predecessor")
+        .0
+        .kernel;
     vec![
         catalog.baseline.clone(),
         catalog.lifecycle.clone(),
-        catalog
-            .clone()
-            .lifecycle_successor(&ironwood)
-            .expect("Ironwood with Time"),
         ironwood,
+        combined,
+        taira,
     ]
 }
 
@@ -183,4 +192,236 @@ fn an_unknown_predecessor_has_no_successor() {
         .retain(|binding| binding.wire_id != CustomInstruction::WIRE_ID);
     assert!(for_selection(&catalog, &before).is_err());
     assert!(!selected(&before));
+}
+
+/// A running four-validator chain moves from the frozen baseline to the successor at a block
+/// boundary: the takeover that commits before the boundary is refused after it.
+///
+/// Only the approved change-set record and the leases are fixture setup. The all-validator
+/// attestations, the activation hook, signed transactions, execution and finality are the
+/// production path.
+#[test]
+fn a_certified_chain_refuses_the_takeover_once_the_successor_activates() {
+    use crate::{
+        runtime::change_set,
+        state::{World, WorldReadOnly as _},
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig, fixture_keys},
+    };
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_data_model::{
+        Registrable as _,
+        account::{Account, AccountAddress, rekey::AccountAlias},
+        isi::InstructionBox,
+        runtime::lifecycle::{
+            ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1,
+            committee_digest,
+        },
+        sns::{NameControllerV1, NameRecordV1, NameSelectorV1},
+    };
+    use iroha_executor_data_model::isi::multisig::{MultisigRegister, MultisigSpec};
+    use iroha_model_base::{metadata::Metadata, topology::DataSpaceId};
+    use mv::storage::StorageReadOnly as _;
+    use std::{
+        collections::BTreeMap,
+        num::{NonZeroU16, NonZeroU64},
+    };
+
+    fn key(seed: u8) -> KeyPair {
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("fixture key")
+    }
+    fn account(seed: u8) -> AccountId {
+        AccountId::new(key(seed).public_key().clone())
+    }
+    fn spec(signatory: u8) -> MultisigSpec {
+        MultisigSpec::new(
+            BTreeMap::from([(account(signatory), 1)]),
+            NonZeroU16::new(1).expect("quorum"),
+            NonZeroU64::new(60_000).expect("TTL"),
+        )
+    }
+    fn selector(label: &str) -> NameSelectorV1 {
+        crate::sns::selector_for_account_alias(
+            &AccountAlias::new(
+                label.parse().expect("alias label"),
+                None,
+                DataSpaceId::UNIVERSAL,
+            ),
+            &iroha_data_model::nexus::DataSpaceCatalog::default(),
+        )
+        .expect("alias selector")
+    }
+    fn lease_owner(chain: &CertifiedTestChain, label: &str) -> AccountId {
+        let view = chain.state().view();
+        let bytes = view
+            .world()
+            .smart_contract_state()
+            .get(&crate::sns::record_storage_key(&selector(label)))
+            .expect("alias lease")
+            .clone();
+        <NameRecordV1 as norito::codec::DecodeAll>::decode_all(&mut bytes.as_slice())
+            .expect("canonical alias lease")
+            .owner
+    }
+    const MALLORY: u8 = 0xA1;
+    const FIRST_VICTIM: u8 = 0xB1;
+    const SECOND_VICTIM: u8 = 0xB2;
+
+    let mut world = World::with(
+        [],
+        [Account::new(account(MALLORY)).build(&account(MALLORY))],
+        [],
+    );
+    for (label, victim) in [("first", FIRST_VICTIM), ("second", SECOND_VICTIM)] {
+        let owner = account(victim);
+        let selector = selector(label);
+        let address = AccountAddress::from_account_id(&owner).expect("owner address");
+        let record = NameRecordV1::new(
+            selector.clone(),
+            owner,
+            vec![NameControllerV1::account(&address)],
+            0,
+            0,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            Metadata::default(),
+        );
+        world.smart_contract_state_mut_for_testing().insert(
+            crate::sns::record_storage_key(&selector),
+            norito::codec::Encode::encode(&record),
+        );
+    }
+    let mut chain =
+        CertifiedTestChain::start(TestChainConfig::new(world, 1_000)).expect("signed genesis");
+    let submit = |chain: &mut CertifiedTestChain, register: MultisigRegister| {
+        let at = 1_000 + chain.height() * 1_000;
+        let signed = chain.sign(&key(MALLORY), vec![InstructionBox::from(register)], at - 1);
+        chain.commit_at(at, vec![signed]) == vec![true]
+    };
+    let takeover =
+        |victim: u8, signatory: u8| MultisigRegister::new(account(victim), None, spec(signatory));
+
+    // The frozen baseline moves the unregistered victim's lease to Mallory's multisig.
+    assert!(submit(&mut chain, takeover(FIRST_VICTIM, MALLORY)));
+    assert_eq!(
+        lease_owner(&chain, "first"),
+        spec(MALLORY).account_id().expect("identity"),
+    );
+
+    let effective_height = chain.height() + 2;
+    let change = {
+        let view = chain.state().view();
+        crate::runtime::release_catalog()
+            .expect("release catalog")
+            .activation(
+                MULTISIG_REGISTRATION.module,
+                view.world().runtime_selection(),
+                &change_set::PublishedDefinitions(view.world().runtime_definitions()),
+                chain.network_id(),
+                effective_height,
+                [0x84; 32],
+            )
+            .expect("drafted activation")
+    };
+    let notice = RuntimeNoticeV1 {
+        blocks: 1,
+        ms: 0,
+        approval_cushion_ms: 0,
+    };
+    let committee: Vec<_> = chain
+        .validators()
+        .iter()
+        .map(|(peer, _)| peer.public_key().clone())
+        .collect();
+    let id = {
+        let view = chain.state().view();
+        change_set::admit(
+            &change,
+            &chain.network_id(),
+            chain.height(),
+            notice,
+            view.world().runtime_selection(),
+            &BTreeMap::new(),
+            &change_set::PublishedDefinitions(view.world().runtime_definitions()),
+        )
+        .expect("admitted change set")
+    };
+    let mut record = ChangeSetRecordV1 {
+        change_set: change.clone(),
+        status: ChangeSetStatusV1::Scheduled,
+        proposed_ms: 0,
+        approved_height: chain.height(),
+        approved_ms: 0,
+        notice,
+        attestations: Vec::new(),
+    };
+    for validator in fixture_keys() {
+        let signed = SupportAttestationV1 {
+            network: change.network,
+            root: change.root,
+            change_set: id,
+            predecessor: change.predecessor,
+            successor: change.successor,
+            committee: committee_digest(&committee).expect("committee digest"),
+            tested_checkpoint: chain.height(),
+            valid_from: chain.height(),
+            valid_until: effective_height + 1,
+            release: [0x85; 32],
+            validator: validator.public_key().clone(),
+        }
+        .sign(validator.private_key())
+        .expect("attestation");
+        change_set::record_attestation(&mut record, signed);
+    }
+    let setup_ms = 1_000 + chain.height() * 1_000;
+    chain.setup_world_at(setup_ms, |tx| {
+        tx.world.runtime_change_sets.insert(id, record);
+    });
+
+    // The block before the boundary still executes the baseline.
+    assert!(submit(
+        &mut chain,
+        MultisigRegister::from_spec(None, spec(MALLORY + 1)).expect("identity"),
+    ));
+    assert_eq!(chain.height(), effective_height - 1);
+    assert!(!selected(chain.state().view().world().runtime_selection()));
+
+    // The boundary block activates the successor before it executes the takeover.
+    assert!(!submit(&mut chain, takeover(SECOND_VICTIM, MALLORY + 2)));
+    assert_eq!(chain.height(), effective_height);
+    let status = chain
+        .state()
+        .view()
+        .world()
+        .runtime_change_sets()
+        .get(&id)
+        .expect("recorded change set")
+        .status
+        .clone();
+    assert_eq!(status, ChangeSetStatusV1::Activated(effective_height));
+    assert!(selected(chain.state().view().world().runtime_selection()));
+    assert_eq!(lease_owner(&chain, "second"), account(SECOND_VICTIM));
+    assert!(
+        chain
+            .state()
+            .view()
+            .world()
+            .accounts()
+            .get(&account(SECOND_VICTIM))
+            .is_none()
+    );
+
+    // Ordinary registration continues under the successor.
+    let register = MultisigRegister::from_spec(None, spec(MALLORY + 2)).expect("identity");
+    let registered = register.account.clone();
+    assert!(submit(&mut chain, register));
+    assert!(
+        chain
+            .state()
+            .view()
+            .world()
+            .accounts()
+            .get(&registered)
+            .is_some()
+    );
 }

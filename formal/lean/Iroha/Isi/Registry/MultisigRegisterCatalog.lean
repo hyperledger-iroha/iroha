@@ -1,7 +1,6 @@
 import Iroha.Isi.Registry.MultisigRegisterExec
 
-/-! Catalog entry for MultisigRegister, and the takeover of state keyed by an unregistered
-identity that its two-step registration allows. -/
+/-! Theorems of the catalog entry for MultisigRegister. -/
 namespace Iroha.Isi.Registry.MultisigRegister
 open Iroha.Isi.Account.Rekey
 open Iroha.Isi.Account.Rekey.Whole (Codec nativeWorld membersLens refreshSigners absorbSigners bounds Kept)
@@ -26,6 +25,7 @@ theorem exec_within (c who i) : (exec c who i).Within bounds := by
   unfold exec
   refine Prog.Within.bind Prog.Within.view (fun w => ?_)
   refine Prog.Within.bind (readResult_within _ _) (fun _ => ?_)
+  refine Prog.Within.bind (readResult_within _ _) (fun _ => ?_)
   split
   · refine Prog.Within.bind (readResult_within _ _) (fun r => Prog.Within.lift _ ?_)
     unfold reconcile
@@ -44,9 +44,9 @@ theorem fresh_permissionless {c who i} {w v : World State} (other : AccountId)
     (h : (exec c who i).run w = .ok ((),v)) (new : w.ledger.account i.account = false) :
     (exec c other i).run w = .ok ((),v) := by
   rw [exec_ok] at h ⊢
-  obtain ⟨hv,⟨live,_⟩ | ⟨_,m,hm,rest⟩⟩ := h
+  obtain ⟨hv,ha,⟨live,_⟩ | ⟨_,m,hm,rest⟩⟩ := h
   · rw [new] at live; cases live
-  · refine ⟨hv,Or.inr ⟨new,m,?_,rest⟩⟩
+  · refine ⟨hv,ha,Or.inr ⟨new,m,?_,rest⟩⟩
     obtain ⟨n,⟨a,b,hb,q⟩,rfl⟩ := hm
     exact ⟨n,⟨a,b,by simpa [AccountCreation.labelled,payload,AccountCreation.prepareLabel] using hb,q⟩,rfl⟩
 
@@ -56,7 +56,7 @@ theorem replay_immutable {c who i} {w v : World State} (h : (exec c who i).run w
     ∃ r, Native.read c.members.toNativeCodec (nativeWorld (wholeWorld w)) i.account = .ok (some r) ∧
       r.home = i.home ∧ r.spec.signatories = i.spec.signatories ∧ r.spec.quorum = i.spec.quorum ∧
       w.fam.whole.dir.bindings.uaid i.account = i.uaid := by
-  obtain ⟨_,⟨_,r,hr,_⟩ | ⟨no,_⟩⟩ := (exec_ok ..).1 h
+  obtain ⟨_,_,⟨_,r,hr,_⟩ | ⟨no,_⟩⟩ := (exec_ok ..).1 h
   · simp only [replayed] at hr
     obtain ⟨ctl,_,g1⟩ := Whole.bind_ok hr
     obtain ⟨_,_,g2⟩ := Whole.bind_ok g1
@@ -101,7 +101,7 @@ theorem record {c who i} {w v : World State} (h : (exec c who i).run w = .ok (()
     (new : w.ledger.account i.account = false) : ∃ r : Ready,
       v.fam.whole.native.native r.next.account = some (some r.next) ∧ r.next.spec = i.spec ∧
       r.next.home = i.home ∧ i.spec.quorum ≠ 0 ∧ i.spec.quorum.toNat ≤ Native.weight i.spec := by
-  obtain ⟨_,⟨live,_⟩ | ⟨_,m,_,r,hr,x,_,y,hy,rfl⟩⟩ := (exec_ok ..).1 h
+  obtain ⟨_,_,⟨live,_⟩ | ⟨_,m,_,r,hr,x,_,y,hy,rfl⟩⟩ := (exec_ok ..).1 h
   · rw [new] at live; cases live
   obtain ⟨hs,hh,ctl,hc,_⟩ := derived_ok hr
   obtain ⟨q1,q2⟩ := Signatory.controller_quorum hc

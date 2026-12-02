@@ -1770,6 +1770,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.ironwood.identity-cutover.v1",
             r"iroha.ironwood.v1",
             r"iroha.kernel.v1",
+            r"iroha.multisig.derived_registration.v1",
             r"iroha.parameter.content_and_router_policy.v1",
             r"iroha.parameters.v1",
             r"iroha.permission.content_publish.v1",

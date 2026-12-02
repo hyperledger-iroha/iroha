@@ -111,6 +111,57 @@ pub(super) fn is_view_method(method: &ContractMethod) -> bool {
 // ----- syntactic effects ------------------------------------------------------------------------
 
 /// Visit every expression of a block.
+/// Whether the block calls an intrinsic that `wanted` accepts, directly or through one of the
+/// functions in `through`.
+pub(super) fn may_call_intrinsic(
+    block: &TypedBlock,
+    through: &BTreeSet<String>,
+    wanted: &dyn Fn(CompilerIntrinsic) -> bool,
+) -> bool {
+    let mut found = false;
+    for_each_expr(block, &mut |expr| {
+        if let ExprKind::Call { target, .. } | ExprKind::NamedCall { target, .. } = expr.kind() {
+            found |= match target {
+                CallTarget::User(name) => through.contains(name),
+                CallTarget::Intrinsic(intrinsic) => wanted(*intrinsic),
+                CallTarget::Contract(_) | CallTarget::Builtin(_) => false,
+            };
+        }
+    });
+    found
+}
+
+/// Whether the expression calls an intrinsic that `wanted` accepts, directly or through one of
+/// the functions in `through`.
+pub(super) fn expr_may_call_intrinsic(
+    expr: &TypedExpr,
+    through: &BTreeSet<String>,
+    wanted: &dyn Fn(CompilerIntrinsic) -> bool,
+) -> bool {
+    let mut found = false;
+    for_each_in_expr(expr, &mut |expr| {
+        if let ExprKind::Call { target, .. } | ExprKind::NamedCall { target, .. } = expr.kind() {
+            found |= match target {
+                CallTarget::User(name) => through.contains(name),
+                CallTarget::Intrinsic(intrinsic) => wanted(*intrinsic),
+                CallTarget::Contract(_) | CallTarget::Builtin(_) => false,
+            };
+        }
+    });
+    found
+}
+
+/// Visit every call of a block with its target and arguments.
+pub(super) fn visit_calls(block: &TypedBlock, visit: &mut dyn FnMut(&CallTarget, &[TypedExpr])) {
+    for_each_expr(block, &mut |expr| {
+        if let ExprKind::Call { target, args, .. } | ExprKind::NamedCall { target, args, .. } =
+            expr.kind()
+        {
+            visit(target, args);
+        }
+    });
+}
+
 fn for_each_expr(block: &TypedBlock, visit: &mut dyn FnMut(&TypedExpr)) {
     for statement in &block.statements {
         for_each_in_statement(statement, visit);

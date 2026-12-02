@@ -766,6 +766,38 @@ final class KagemushaWalletApplePlatformV1Tests: XCTestCase {
         event: "ambiguous payment key", slot: slot.keychainName, detail: "2 items"))
   }
 
+  func testKeyGenerationBindingReadsOnlyTheKeyLabelAndNeverGuesses() throws {
+    let keychain = FakeWalletKeychain()
+    let platform = try makePlatform(keychain: keychain)
+    XCTAssertEqual(platform.keyGenerationBinding(slot), .absent)
+
+    keychain.copyStatus = errSecInteractionNotAllowed
+    XCTAssertEqual(platform.keyGenerationBinding(slot), .unavailable(.locked))
+    keychain.copyStatus = errSecIO
+    XCTAssertEqual(platform.keyGenerationBinding(slot), .unavailable(.platform(errSecIO)))
+    keychain.copyStatus = nil
+
+    // A key that records no strict binding label has no known binding.
+    let unlabeled = try XCTUnwrap(KagemushaWalletAppleSlotV1(Data(repeating: 0xab, count: 32)))
+    keychain.storeKey(tag: unlabeled.applicationTag, label: nil)
+    XCTAssertEqual(platform.keyGenerationBinding(unlabeled), .absent)
+    let loose = try XCTUnwrap(KagemushaWalletAppleSlotV1(Data(repeating: 0xac, count: 32)))
+    keychain.storeKey(tag: loose.applicationTag, label: request().label + "0")
+    XCTAssertEqual(platform.keyGenerationBinding(loose), .absent)
+
+    // The key of an earlier installation still names the challenge it was generated for.
+    keychain.storeKey(tag: slot.applicationTag, label: request().label)
+    XCTAssertEqual(
+      platform.keyGenerationBinding(slot),
+      .present(request().challengeDigest + Data([request().profile.rawValue])))
+    XCTAssertFalse(keychain.operations.contains("delete"))
+    XCTAssertTrue(keychain.generationAttributes.isEmpty)
+
+    keychain.storeKey(tag: slot.applicationTag, label: nil)
+    XCTAssertEqual(
+      platform.keyGenerationBinding(slot), .unavailable(.platform(Status.ambiguousPaymentKey)))
+  }
+
   func testManifestNamespacesIsolatePaymentKeysAndRollbackAnchorsInTheSameAccessGroup() throws {
     let keychain = FakeWalletKeychain()
     let original = try makePlatform(keychain: keychain)
@@ -1300,6 +1332,55 @@ final class KagemushaWalletApplePlatformV1Tests: XCTestCase {
       XCTAssertEqual(recovered.1, expected)
       XCTAssertEqual(keychain.generationAttributes.count, 1)
       XCTAssertFalse(keychain.operations.contains("delete"))
+    }
+
+    func testNativeKeyGenerationBindingCallbackReturnsTheLabelAndNoWrite() throws {
+      let keychain = FakeWalletKeychain()
+      let platform = try makePlatform(keychain: keychain)
+      let table = kagemushaWalletCallbacksV1(platform)
+      let invoke = try XCTUnwrap(table.invoke)
+      func call(_ input: Data = Data(), auxiliary: UInt32 = 0, capacity: Int = 33)
+        -> (connect_norito_kagemusha_platform_reply_v1, Data)
+      {
+        var output = [UInt8](repeating: 0x5a, count: capacity)
+        var reply = connect_norito_kagemusha_platform_reply_v1()
+        slot.bytes.withUnsafeBytes { slotBytes in
+          input.withUnsafeBytes { inputBytes in
+            output.withUnsafeMutableBufferPointer { buffer in
+              invoke(table.context, 14, slotBytes.bindMemory(to: UInt8.self).baseAddress,
+                inputBytes.bindMemory(to: UInt8.self).baseAddress, input.count, auxiliary,
+                buffer.baseAddress, buffer.count, &reply)
+            }
+          }
+        }
+        return (reply, Data(output))
+      }
+      // No key: no known binding, never a binding of another challenge.
+      let none = call()
+      XCTAssertEqual(none.0.tag, 1)
+      XCTAssertEqual(none.0.length, 0)
+      keychain.storeKey(tag: slot.applicationTag, label: request().label)
+      let before = keychain.operations.count
+      // Offered input or metadata is refused before any key query.
+      XCTAssertEqual(call(challenge).0.tag, 2)
+      XCTAssertEqual(call(auxiliary: 1).0.tag, 2)
+      XCTAssertEqual(keychain.operations.count, before)
+      let bound = call()
+      XCTAssertEqual(bound.0.tag, 0)
+      XCTAssertEqual(bound.0.length, 33)
+      XCTAssertEqual(bound.1, request().challengeDigest + Data([request().profile.rawValue]))
+      // A reply that does not fit is dropped whole.
+      let small = call(capacity: 32)
+      XCTAssertEqual(small.0.tag, UInt32.max)
+      XCTAssertEqual(small.0.length, 0)
+      XCTAssertEqual(small.1, Data(repeating: 0x5a, count: 32))
+      keychain.copyStatus = errSecInteractionNotAllowed
+      let locked = call().0
+      XCTAssertEqual(locked.tag, 2)
+      XCTAssertEqual(locked.reason, 0)
+      keychain.copyStatus = nil
+      XCTAssertFalse(keychain.operations.contains("delete"))
+      XCTAssertTrue(keychain.generationAttributes.isEmpty)
     }
 
     func testNativeKeyEnumerationCallbackReturnsExactOriginalSlotBytesAndNoWrite() throws {

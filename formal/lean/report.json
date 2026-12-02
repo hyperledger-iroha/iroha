@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3602,
+  "proved": 3606,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -29030,6 +29030,10 @@
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::impl Execute for iroha_data_model::isi::kagemusha_wallet::spartan::ActivateKagemushaSpartanV1",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::pub(crate) fn activate(",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn mounted(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn selects(",
+    "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(crate) fn spartan_composition(",
+    "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(super) fn compile_kagemusha_spartan(",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const KAGEMUSHA_SPARTAN: Addition",
     "crates/iroha_core/src/state.rs::pub(crate) fn register_kagemusha_suffix_proofs(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub(super) fn activate_verified(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn apply(&mut self, batch: Batch)"
@@ -29116,6 +29120,9 @@
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::pub(crate) fn install(",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn mounted(",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn selects(",
+    "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(crate) fn spartan_composition(",
+    "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(super) fn compile_kagemusha_spartan(",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const KAGEMUSHA_SPARTAN: Addition",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::pub(crate) fn redemption_available(",
     "crates/iroha_core/src/runtime/obligations.rs::pub(crate) fn can_admit_with_completion(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::pub(super) fn require_verifier_manager("
@@ -29201,6 +29208,10 @@
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::impl Execute for iroha_data_model::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::pub(crate) fn unload(",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn mounted(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn selects(",
+    "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(crate) fn spartan_composition(",
+    "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(super) fn compile_kagemusha_spartan(",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const KAGEMUSHA_SPARTAN: Addition",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub(super) fn settle_unload(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::fn prior_payout(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn apply(&mut self, batch: Batch)",
@@ -35086,6 +35097,7 @@
    "model": "Iroha.Isi.Registry.MultisigRegister.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn execute_register(",
+    "crates/iroha_core/src/runtime/multisig_registration.rs::pub(crate) fn selected(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn validate_registration(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_multisig_account(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
@@ -35209,10 +35221,66 @@
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Witness.AccountRekey.multisig_register_succeeds",
+     "id": "Iroha.Isi.Registry.MultisigRegister.anchor_derived",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who : Iroha.AccountId} {i : Iroha.Isi.Registry.MultisigRegister.Args}\n  {w v : Iroha.World Iroha.Isi.Registry.MultisigRegister.State},\n  (Iroha.Isi.Registry.MultisigRegister.exec c who i).run w = Except.ok ((), v) →\n    w.fam.derived = true →\n      ∃ ctl,\n        Iroha.Isi.Registry.Signatory.controller c.members.toNativeCodec i.spec = Except.ok ctl ∧\n          c.members.account ctl = i.account",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.MultisigRegister.foreign_anchor_refused",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who : Iroha.AccountId} {i : Iroha.Isi.Registry.MultisigRegister.Args}\n  {w : Iroha.World Iroha.Isi.Registry.MultisigRegister.State},\n  w.fam.derived = true →\n    (∀ (ctl : Iroha.Isi.Account.Rekey.Admission.Controller),\n        Iroha.Isi.Registry.Signatory.controller c.members.toNativeCodec i.spec = Except.ok ctl →\n          c.members.account ctl ≠ i.account) →\n      ∀ (v : Iroha.World Iroha.Isi.Registry.MultisigRegister.State),\n        (Iroha.Isi.Registry.MultisigRegister.exec c who i).run w ≠ Except.ok ((), v)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.MultisigRegister.fresh_moves_nothing",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who : Iroha.AccountId} {i : Iroha.Isi.Registry.MultisigRegister.Args}\n  {w v : Iroha.World Iroha.Isi.Registry.MultisigRegister.State},\n  (Iroha.Isi.Registry.MultisigRegister.exec c who i).run w = Except.ok ((), v) →\n    w.fam.derived = true →\n      w.ledger.account i.account = false → Iroha.Isi.Registry.MultisigRegister.Same w.fam.whole v.fam.whole",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.MultisigRegister.replay_ttl",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who : Iroha.AccountId} {i : Iroha.Isi.Registry.MultisigRegister.Args}\n  {w v : Iroha.World Iroha.Isi.Registry.MultisigRegister.State},\n  (Iroha.Isi.Registry.MultisigRegister.exec c who i).run w = Except.ok ((), v) →\n    w.fam.derived = true →\n      w.ledger.account i.account = true →\n        who ≠ i.account →\n          ∃ r,\n            Iroha.Isi.Account.Rekey.Native.read c.members.toNativeCodec\n                  (Iroha.Isi.Account.Rekey.Whole.nativeWorld (Iroha.Isi.Registry.MultisigRegister.wholeWorld w))\n                  i.account =\n                Except.ok (some r) ∧\n              r.spec.ttl = i.spec.ttl",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.AccountRekey.registration_and_owner_replay_succeed",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Registry.MultisigRegister.exec Iroha.Isi.Witness.AccountRekey.codec Iroha.Isi.Witness.AccountRekey.bob\n        Iroha.Isi.Witness.AccountRekey.registerArgs).succeeds\n    Iroha.Isi.Witness.AccountRekey.registerWorld =\n  true",
+     "title": "(Iroha.Isi.Registry.MultisigRegister.exec Iroha.Isi.Witness.AccountRekey.codec Iroha.Isi.Witness.AccountRekey.bob\n          Iroha.Isi.Witness.AccountRekey.registerArgs).succeeds\n      Iroha.Isi.Witness.AccountRekey.registerWorld =\n    true ∧\n  (Iroha.Isi.Registry.MultisigRegister.exec Iroha.Isi.Witness.AccountRekey.codec Iroha.Isi.Witness.AccountRekey.bob\n            Iroha.Isi.Witness.AccountRekey.derivedArgs).succeeds\n        Iroha.Isi.Witness.AccountRekey.successorWorld =\n      true ∧\n    Option.map Prod.fst\n        (Iroha.Isi.Witness.AccountRekey.ownerReplayTtls.run Iroha.Isi.Witness.AccountRekey.successorWorld).toOption =\n      some (some 3600, some 7200)",
      "location": null,
      "axioms": [
       "Classical.choice",

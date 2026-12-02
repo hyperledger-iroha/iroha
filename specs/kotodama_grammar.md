@@ -972,7 +972,11 @@ List methods accept positional arguments or their declared labels, so
 `xs.set(0, value)` and `xs.set(index: 0, value: value)` are the same call.
 All four writes and `pop` require a mutable `var`
 receiver or a struct/tuple field chain rooted in that local `var`. Temporary
-products and durable state values are not mutable List receivers. Checked `set`/`push` abort and revert the invocation with the same
+products and durable state values are not mutable List receivers. Durable state
+holds list contents: every read of a durable value that contains a List yields
+lists of its own, and a write stores the contents the list has at the write, so
+mutating a list that was read from or written to durable state changes neither
+the state nor another read. Checked `set`/`push` abort and revert the invocation with the same
 nominal `ListError` their fallible counterpart returns. `IndexOutOfBounds = 1`
 and `CapacityExceeded = 2` are the complete compiler-owned ListError schema.
 Recoverable failures preserve both list contents and length. Resource exhaustion

@@ -607,8 +607,11 @@ mod addition_tests {
             expected.extend(composition.definitions());
         }
         // Spartan publishes a distinct native ledger implementation for each supported
-        // predecessor owner, retaining that owner's services and storage dependencies.
-        expected.extend(catalog.spartan_predecessors.values().copied());
+        // predecessor owner, retaining that owner's services and storage dependencies, and one
+        // set of interfaces per predecessor family.
+        for composition in catalog.spartan_predecessors.values() {
+            expected.extend(composition.definitions());
+        }
         // The typed committed parameters are published, never part of a founded selection.
         expected.extend(catalog.parameter_definitions());
         // The keyed State profile publishes storage for the State-level owners it adopts, its

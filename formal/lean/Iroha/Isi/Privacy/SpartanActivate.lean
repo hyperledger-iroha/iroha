@@ -54,6 +54,10 @@ isi "iroha.kagemusha.spartan.activate.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::impl Execute for iroha_data_model::isi::kagemusha_wallet::spartan::ActivateKagemushaSpartanV1",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::pub(crate) fn activate(",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn mounted(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::fn selects(",
+    "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(crate) fn spartan_composition(",
+    "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(super) fn compile_kagemusha_spartan(",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const KAGEMUSHA_SPARTAN: Addition",
     "crates/iroha_core/src/state.rs::pub(crate) fn register_kagemusha_suffix_proofs(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub(super) fn activate_verified(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn apply(&mut self, batch: Batch)"]

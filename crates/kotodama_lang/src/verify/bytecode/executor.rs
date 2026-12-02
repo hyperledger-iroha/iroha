@@ -31,6 +31,8 @@ pub(super) enum Stop {
     Trap(String),
     /// The path must be split on this formula first; the instruction has had no effect.
     Fork(FormulaId),
+    /// The kernel proved that no input reaches this path.
+    Unreachable(String),
 }
 
 impl From<Unsupported> for Stop {
@@ -67,6 +69,12 @@ pub(super) enum End {
     },
     /// The machine trapped.
     Trap {
+        path: Vec<FormulaId>,
+        reason: String,
+        at: usize,
+    },
+    /// No input reaches this path: its facts are contradictory. The comparison proves it again.
+    Unreachable {
         path: Vec<FormulaId>,
         reason: String,
         at: usize,
@@ -227,6 +235,17 @@ impl<'m, 'p> Executor<'m, 'p> {
                         });
                         continue;
                     }
+                    Err(Stop::Unreachable(reason)) => {
+                        ends.push(Reached {
+                            forks: path.forks,
+                            what: End::Unreachable {
+                                path: path.state.path,
+                                reason,
+                                at: start,
+                            },
+                        });
+                        continue;
+                    }
                 }
             }
             loop {
@@ -267,6 +286,17 @@ impl<'m, 'p> Executor<'m, 'p> {
                         ends.push(Reached {
                             forks: path.forks,
                             what: End::Trap {
+                                path: path.state.path,
+                                reason,
+                                at,
+                            },
+                        });
+                        break;
+                    }
+                    Err(Stop::Unreachable(reason)) => {
+                        ends.push(Reached {
+                            forks: path.forks,
+                            what: End::Unreachable {
                                 path: path.state.path,
                                 reason,
                                 at,

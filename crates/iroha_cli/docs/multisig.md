@@ -11,14 +11,13 @@ __Prerequisites:__
   explicit `DomainId` when domain-owned routing and role ownership are intentionally required.
 - Signatory accounts do not need to exist in advance. Missing signatories are materialized during
   registration and tagged with metadata `iroha:created_via = "multisig"`.
-- The CLI expects canonical I105 account literals for `--account` and `--signatories`. These
-  literals identify universal accounts and are never resolved through a node-local default.
+- The CLI expects canonical I105 account literals for `--signatories`. These literals identify
+  universal accounts and are never resolved through a node-local default.
 
 __Example usage:__
 
 ```bash
 iroha --fee-payer authority ledger multisig register \
---account <canonical-i105-controller> \
 --signatories \
 <canonical-i105-signatory-1> \
 <canonical-i105-signatory-2> \
@@ -33,10 +32,9 @@ __Explanation:__
 To simplify explanations, the multisig controller is labeled `MSA` and the signatories are labeled
 `S1`, `S2`, and `S3`.
 
-- `MSA` represents the multi-signature __account__ you provide with `--account` (or let the CLI
-  generate in the signatory domain). The generated controller key is random and its private half is
-  discarded because direct multisig signing is forbidden (`torii_multisig_direct_sign_reject_total`).
-  Omit `--account` to generate a fresh controller or supply your own random id.
+- `MSA` represents the multi-signature __account__. Its ID is derived from the signatories, their
+  weights and the quorum, and the command prints it. It has no key of its own; direct multisig
+  signing is forbidden (`torii_multisig_direct_sign_reject_total`).
 
 - The multi-signature account consists of three __signatories__: `S1`, `S2`, and `S3`.
 - Each signatory has an assigned __weight__:
@@ -49,8 +47,7 @@ To simplify explanations, the multisig controller is labeled `MSA` and the signa
 - If the __transaction TTL__ expires before reaching the quorum, the occurrence is retained as expired and cannot execute.
   The policy caps the original proposal TTL; retries never renew it. Nested multisig signatories are rejected.
 
-After submitting the registration, query for accounts whose metadata contains the key
-`multisig/spec` to discover the multisig account ID:
+Accounts whose metadata contains the key `multisig/spec` are multisig accounts:
 
 ```bash
 iroha account list --all --filter 'exists(metadata.`multisig/spec`)'

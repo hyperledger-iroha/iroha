@@ -1487,6 +1487,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Roots(&["world_state_root"]),
     ),
     function(
+        "crates/iroha_core/src/state/world_state_snapshot.rs",
+        "capture_original_snapshot",
+        1,
+        UseOwner::Roots(&["world_state_root"]),
+    ),
+    function(
         "crates/iroha_core/src/sumeragi/certified_chain.rs",
         "instance",
         1,

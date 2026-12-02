@@ -30,6 +30,63 @@ fn selected(state: &State) -> RootSelectionV1 {
         .selection
 }
 
+#[test]
+fn governed_spartan_binds_the_taira_time_ironwood_ledger_and_rejects_mixed_interfaces() {
+    use crate::runtime::ironwood::{taira_repaired_chain, taira_time_ironwood_change_set};
+
+    let network = iroha_data_model::NetworkId::from_genesis_hash(
+        iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x45; 32])),
+    );
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let (repaired, mut published) = taira_repaired_chain(network).unwrap();
+    let ironwood = taira_time_ironwood_change_set(network, 20, [8; 32], &repaired, &published)
+        .unwrap()
+        .apply(&repaired, &published)
+        .unwrap();
+    published.extend(ironwood.published);
+    let before = ironwood.selection;
+    let module = crate::runtime::catalog::additions::KAGEMUSHA_SPARTAN.module;
+    let change = catalog
+        .activation(module, &before, &published, network, 25, [9; 32])
+        .unwrap();
+    let installed = change.apply(&before, &published).unwrap();
+    published.extend(installed.published);
+    let active = installed.selection;
+    active.check_closure(&published).unwrap();
+    assert_eq!(active.kernel, repaired.kernel);
+    spartan::validate_cutover(&before, &active, 25).unwrap();
+    assert!(spartan::validate_cutover(&catalog.baseline, &active, 25).is_err());
+
+    let foundation = catalog
+        .additions
+        .iter()
+        .find(|a| a.module == module)
+        .unwrap();
+    let mut wrong_predecessor = before.clone();
+    wrong_predecessor
+        .bindings
+        .iter_mut()
+        .find(|b| b.wire_id == KagemushaWalletLedgerV1::WIRE_ID)
+        .unwrap()
+        .interface = foundation.rebinds[KagemushaWalletLedgerV1::WIRE_ID];
+    assert!(spartan::validate_cutover(&wrong_predecessor, &active, 25).is_err());
+    assert!(
+        catalog
+            .activation(module, &wrong_predecessor, &published, network, 25, [9; 32])
+            .is_err()
+    );
+
+    let mut mixed = active;
+    let install = mixed
+        .bindings
+        .iter_mut()
+        .find(|b| b.wire_id == Install::WIRE_ID)
+        .unwrap();
+    assert_ne!(install.interface, foundation.interfaces[Install::WIRE_ID]);
+    install.interface = foundation.interfaces[Install::WIRE_ID];
+    assert!(spartan::validate_cutover(&before, &mixed, 25).is_err());
+}
+
 fn select_published(tx: &mut StateTransaction<'_, '_>, selection: RootSelectionV1) {
     let catalog = crate::runtime::catalog::release_catalog().unwrap();
     for id in selection.active.iter().chain(&selection.installed_storage) {
