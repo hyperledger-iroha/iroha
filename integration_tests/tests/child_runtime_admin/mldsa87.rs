@@ -11,6 +11,8 @@ use iroha_data_model::{
         mldsa87::{SigningMember, public_key_digest, verify_authorization},
     },
 };
+use iroha_test_network::NetworkPeer;
+use iroha_torii_shared::{ErrorEnvelope, route_catalog::pipeline};
 use iroha_version::codec::DecodeVersioned as _;
 
 fn activate(network: &Network, client: &Client) -> Result<DefinitionId> {
@@ -113,6 +115,62 @@ fn signed_log(
     Ok(external)
 }
 
+fn applied_height_on_every_validator(
+    network: &Network,
+    hash: HashOf<SignedTransaction>,
+) -> Result<u64> {
+    let mut applied = None;
+    for peer in network.validators() {
+        let local = peer
+            .client()
+            .wait_for_transaction_applied_local(hash, TransactionWaitOptions::default())?;
+        let height = local
+            .block_height
+            .ok_or_else(|| eyre!("applied transaction has no block height"))?;
+        ensure!(applied.is_none_or(|expected| expected == height));
+        applied = Some(height);
+    }
+    applied.ok_or_else(|| eyre!("no validator reported an applied receipt"))
+}
+
+async fn assert_signature_refusal(
+    peer: &NetworkPeer,
+    transaction: &SignedTransaction,
+    expected: &str,
+) -> Result<()> {
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(HEIGHT_TIMEOUT)
+        .build()?
+        .post(format!(
+            "{}{}",
+            peer.torii_url(),
+            pipeline::TRANSACTION.path()
+        ))
+        .header("content-type", "application/x-norito")
+        .header("accept", "application/x-norito")
+        .body(transaction.encode_wire_v1()?)
+        .send()
+        .await?;
+    ensure!(response.status() == reqwest::StatusCode::BAD_REQUEST);
+    let mut reject_codes = response.headers().get_all("x-iroha-reject-code").iter();
+    ensure!(
+        reject_codes.next().is_some_and(|code| code == expected) && reject_codes.next().is_none()
+    );
+    let envelope: ErrorEnvelope = norito::decode_canonical(&response.bytes().await?)?;
+    // The public envelope keeps the protocol-specific cause in details.reject_code.
+    ensure!(envelope.code() == "bad_request");
+    ensure!(
+        envelope
+            .details
+            .as_ref()
+            .and_then(|d| d.reject_code.as_deref())
+            == Some(expected)
+    );
+    Ok(())
+}
+
 #[test]
 fn four_validators_apply_enrolled_signature_and_refuse_it_after_revocation() -> Result<()> {
     let Some((network, runtime)) =
@@ -136,18 +194,8 @@ fn four_validators_apply_enrolled_signature_and_refuse_it_after_revocation() -> 
     let authorized = signed_log(&client, definition, &key, "selected transaction authorized")?;
     let accepted = client.submit_transaction(&authorized)?;
     ensure!(accepted == authorized.hash());
-    let mut applied = None;
-    for peer in network.validators() {
-        let local = peer
-            .client()
-            .wait_for_transaction_applied_local(accepted, TransactionWaitOptions::default())?;
-        let height = local
-            .block_height
-            .ok_or_else(|| eyre!("applied selected transaction has no block height"))?;
-        ensure!(height > enrolled && applied.is_none_or(|expected| expected == height));
-        applied = Some(height);
-    }
-    let applied = applied.ok_or_else(|| eyre!("no validator reported an applied receipt"))?;
+    let applied = applied_height_on_every_validator(&network, accepted)?;
+    ensure!(applied > enrolled);
     let after = signed_log(
         &client,
         definition,
@@ -155,31 +203,41 @@ fn four_validators_apply_enrolled_signature_and_refuse_it_after_revocation() -> 
         "distinct transaction signed before revocation",
     )?;
     ensure!(after.hash_as_entrypoint() != authorized.hash_as_entrypoint());
-    let revoked = submit(
-        &client,
+    let revoke = client.submit(
         SetMlDsa87TransactionKeyV1 {
             expected_generation: 1,
             key_digest: None,
         },
+        fee(),
     )?;
+    let revoked = applied_height_on_every_validator(&network, revoke)?;
     ensure!(revoked > applied);
-    harness::await_height_on_every_peer(&network, revoked)?;
-    ensure!(
-        verify_authorization(&after, definition, |_| false)?
-            .bindings()
-            .count()
-            == 1
-    );
-    let refusal = client
-        .submit_transaction(&after)
-        .expect_err("revoked authorization must be refused at admission");
-    // The blocking client includes both the Torii header and decoded Norito envelope in its report.
-    let report = refusal.to_string();
-    ensure!(
-        report.contains("; reject code: PRTRY:TX_SIGNATURE_UNKNOWN_SIGNER;")
-            && report.contains("PRTRY:TX_SIGNATURE_UNKNOWN_SIGNER: failed to accept transaction: ML-DSA-87 signing member has no matching active enrollment"),
-        "unexpected admission refusal: {report}"
-    );
+
+    let verified = verify_authorization(&after, definition, |_| false)?;
+    let mut bindings = verified.bindings();
+    let binding = bindings
+        .next()
+        .ok_or_else(|| eyre!("missing verified signing member"))?;
+    ensure!(bindings.next().is_none());
+    ensure!(Some(binding.signer) == client.account_client().authority().try_signatory());
+    ensure!(binding.generation == NonZeroU64::MIN && binding.public_key == key.public_key());
+
+    // The valid generation-one proof belongs to the original member, whose applied
+    // revocation advanced enrollment to generation two without an active key.
+    let peer = &network.validators()[0];
+    runtime.block_on(assert_signature_refusal(
+        peer,
+        &after,
+        "PRTRY:TX_SIGNATURE_UNKNOWN_SIGNER",
+    ))?;
+    // A genuine proof over the other payload must fail cryptography before enrollment.
+    let wrong_payload = TransactionBuilder::from_payload(after.payload().clone())?
+        .build_with_signature(authorized.signature().payload().clone());
+    runtime.block_on(assert_signature_refusal(
+        peer,
+        &wrong_payload,
+        "PRTRY:TX_SIGNATURE_INVALID",
+    ))?;
     verify_history(&network, revoked)?;
     Ok(())
 }
