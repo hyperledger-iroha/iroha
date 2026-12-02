@@ -1,0 +1,178 @@
+name: Verify governed ML-DSA-87 enrollment on four validators
+on:
+  push:
+    branches: [codex/ci-5688-governed-authority-diagnostic-8a7ca7df8f]
+    paths: [.github/workflows/child_and_status_diagnostic.yml]
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  IROHA_CLI_DIR: "/__w/${{ github.event.repository.name }}/${{ github.event.repository.name }}/test"
+  TEST_NETWORK_TMP_DIR: /tmp
+  NEXTEST_PROFILE: ci
+
+jobs:
+  ci_image:
+    uses: hyperledger-iroha/iroha/.github/workflows/ci_image_preflight.yml@8a7ca7df8f1d2568a6a680067d9eeae6b66138c5
+    permissions:
+      contents: read
+
+  rust_network:
+    name: Four-validator enrollment, signed transaction, and revocation
+    needs: ci_image
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: integration
+            packages: integration_tests
+            package_count: 1
+    env:
+      IROHA_TEST_REQUIRE_NETWORK: "1"
+      # These packages own real networks; parallel harness tests exhaust the
+      # bounded network-permit queue before queued scenarios can start.
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8a7ca7df8f1d2568a6a680067d9eeae6b66138c5
+          persist-credentials: false
+      - name: Verify the candidate commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "8a7ca7df8f1d2568a6a680067d9eeae6b66138c5"
+          git diff --quiet HEAD
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: rust-network-1.99.1-${{ matrix.lane }}
+      - name: Authenticate and unpack the six same-source release binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir bins
+          python3 -IBS - <<'BINS'
+          import hashlib,json,os,shutil,subprocess,tempfile,zipfile
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          releases={'shipping': (15581218063, '0f307218f930f319c37ded8560e67f193bef891fdd2e0970c61dfdf61dbaa62e', 336044913, ['iroha3d', 'iroha', 'kagami', 'sorafs_cli']), 'disposable-broker': (15582268309, '8ed51997b779213c8d3442e2ca2d657aad1c6c74f3bbbf8bdbba97aae8be0d33', 22392757, ['iroha_test_runtime_provider_broker']), 'private-settlement-route-control': (15581957706, '779ea643493d53d28801ec6deeb6cec8b2bd798efb6cd5e3cf12f0573818b23c', 153133727, ['iroha3d_private_settlement_routes'])}
+          for group,(aid,digest,size,names) in releases.items():
+              endpoint='https://api.github.com/repos/hyperledger-iroha/iroha/actions/artifacts/'+str(aid)
+              with urlopen(Request(endpoint,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN']})) as response: record=json.load(response)
+              assert record['name']=='four-validator-bins-'+group and record['workflow_run']['id']==46825650369 and record['workflow_run']['head_sha']=='303e3bfbf8b33a96cc125f437d7158faf53f57e3'
+              assert record['size_in_bytes']==size and record['digest']=='sha256:'+digest and not record['expired']
+              archive=Path(os.environ['RUNNER_TEMP'])/('bins-'+group+'.zip')
+              subprocess.run(['curl','--fail','--silent','--show-error','--location','--retry','3','--header','Authorization: Bearer '+os.environ['GH_TOKEN'],'--url',endpoint+'/zip','--output',archive],check=True)
+              with archive.open('rb') as f: assert hashlib.file_digest(f,'sha256').hexdigest()==digest
+              with zipfile.ZipFile(archive) as z:
+                  assert sorted(z.namelist())==sorted(names)
+                  for name in names:
+                      with z.open(name) as f,(Path('bins')/name).open('xb') as dst:shutil.copyfileobj(f,dst)
+              archive.unlink()
+          BINS
+      - name: Prepare the network binaries and private test directories
+        id: programs
+        shell: bash
+        run: |
+          set -euo pipefail
+          binaries="$GITHUB_WORKSPACE/bins"
+          python3 - <<'INVENTORY'
+          from pathlib import Path
+          root=Path('bins')
+          expected={'iroha3d','iroha','kagami','sorafs_cli','iroha3d_private_settlement_routes','iroha_test_runtime_provider_broker'}
+          assert {p.name for p in root.iterdir()}==expected and all(p.is_file() and not p.is_symlink() and p.stat().st_size>0 for p in root.iterdir())
+          INVENTORY
+          chmod +x "$binaries"/*
+          revision=$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+          test "$revision" = "8a7ca7df8f1d2568a6a680067d9eeae6b66138c5"
+          service_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+          test -n "$service_home"
+          network_root=$(mktemp -d "$service_home/iroha-net.XXXXXXXX")
+          mkdir -m 700 "$network_root/beacon"
+          {
+            printf 'VERGEN_GIT_SHA=%s\n' "$revision"
+            printf 'TEST_NETWORK_TMP_DIR=%s\n' "$network_root"
+            printf 'TAIRA_TESTNET_BEACON_FIXTURE_DIR=%s/beacon\n' "$network_root"
+            printf 'TMPDIR=%s\n' "$network_root"
+            printf 'TEST_NETWORK_BIN_IROHAD=%s/iroha3d\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_TAIRA=%s/iroha3d_taira\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER=%s/iroha_test_runtime_provider_broker\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHA=%s/iroha\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES=%s/iroha3d_private_settlement_routes\n' "$binaries"
+            printf 'KAGAMI_BIN=%s/kagami\n' "$binaries"
+            printf 'TEST_NETWORK_BIN_SORAFS_CLI=%s/sorafs_cli\n' "$binaries"
+          } >> "$GITHUB_ENV"
+      - name: Exercise the enrolled authorization and final revocation refusal
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 160
+        env:
+          CASE: child_runtime_admin::mldsa87::four_validators_apply_enrolled_signature_and_refuse_it_after_revocation
+        run: |
+          set -euo pipefail
+          umask 077
+          log="$RUNNER_TEMP/${CASE##*::}.log"
+          rc=0
+          python3 - <<'STAGE'
+          from pathlib import Path
+          import hashlib
+          p=Path('integration_tests/tests/child_runtime_admin.rs'); s=p.read_text(); assert hashlib.sha256(s.encode()).hexdigest()=='a2cf23466bfc2144b8bdf25a00501f8777cba2f63b0f094dbc4cfc2b45faf7c7'
+          idx=s.index('fn assert_record('); a=s.index('        let view = harness::runtime_view(peer)?;',idx)
+          s=s[:a]+s[a:].replace('        let view = harness::runtime_view(peer)?;','        let mut view = harness::runtime_view(peer)?;\n        for observation in 0..20 {\n            if let Some(actual) = view.record(id) {\n                let selected = view.selection_id_hex == selection.to_string();\n                let agrees = actual.status == status;\n                let count = actual.attestations.len();\n                if selected && agrees && count == supports {\n                    if observation > 0 {\n                        eprintln!("CI_AUTH_CONVERGED {}", observation);\n                    }\n                    break;\n                }\n                let expected_activated = matches!(status, ChangeSetStatusV1::Activated(_));\n                let observed_activated = matches!(actual.status, ChangeSetStatusV1::Activated(_));\n                let expected_scheduled = matches!(status, ChangeSetStatusV1::Scheduled);\n                let observed_scheduled = matches!(actual.status, ChangeSetStatusV1::Scheduled);\n                eprintln!("CI_AUTH_OUTCOME {} {} {} {} {} {} {} {} {}", observation, selected, expected_scheduled, observed_scheduled, expected_activated, observed_activated, supports, count, actual.change_set.effective_height);\n            }\n            std::thread::sleep(Duration::from_millis(100));\n            view = harness::runtime_view(peer)?;\n        }',1);assert hashlib.sha256(s.encode()).hexdigest()=='e11d813b7e4b0da201addf868ed41d7f9872fc733939f3dfaab2aa3444c9aaa8'
+          p.write_text(s)
+          STAGE
+          cargo test --locked -p integration_tests --test core_api "$CASE" -- --exact --nocapture --test-threads=1 > "$log" 2>&1 || rc=$?
+          python3 - "$log" "$rc" "$CASE" <<'PYTHON'
+          import pathlib,re,sys
+          rc=int(sys.argv[2])
+          case=sys.argv[3]
+          text=re.sub(r"\x1b\[[0-9;]*[A-Za-z]","",pathlib.Path(sys.argv[1]).read_text(errors="replace"))
+          seen=bool(re.search(r"^test "+re.escape(case)+r" \.\.\.",text,re.M))
+          passed=bool(re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;",text,re.M))
+          print("Exact test",case,"observed",seen,"passed",passed)
+          # Limit network diagnostics to existing repository Rust source locations.
+          locs=set(re.findall(r'((?:crates|integration_tests)/[a-zA-Z0-9_./-]+\.rs:\d+(?::\d+)?)',text))
+          for loc in sorted(locs):
+              path=pathlib.Path(loc.split(':')[0])
+              if '..' not in path.parts and path.is_file(): print("Source location",loc)
+          for receipt in re.findall(r'CI_AUTH_OUTCOME (\d+ (?:true|false) (?:true|false) (?:true|false) (?:true|false) (?:true|false) \d+ \d+ \d+)',text):print('Authority observation',receipt)
+          for count in re.findall(r'CI_AUTH_CONVERGED (\d+)',text):print('Authority view converged',count)
+          # This scenario emits an explicit 'unexpected admission refusal' at its last assertion.
+          match=re.search(r'unexpected admission refusal:\s*(.+)',text,re.I)
+          print('Existing fixture observed admission refusal',bool(match))
+          if match:
+              refusal=match.group(1).strip()
+              for status in (400,401,403,404,409,413,422,429,500,503):
+                  if re.search(r'\b'+str(status)+r'\b',refusal):print('Matched HTTP status',status)
+              for key in ('; reject code:','; response body:','; reject_code=','signature verification failed','failed to accept transaction','ML-DSA-87 signing member has no matching active enrollment'):
+                  print('Existing response component',key,key in refusal)
+              roots=['crates/iroha/src','crates/iroha_core/src','crates/iroha_data_model/src','crates/iroha_torii/src','crates/iroha_executor/src']
+              codes=set(re.findall(r'\b(?:PRTRY|NTX|SORA):[A-Z][A-Z_]+',refusal))
+              hits=[]
+              for root in roots:
+                  for path in pathlib.Path(root).rglob('*.rs'):
+                      for n,line in enumerate(path.read_text(errors='replace').splitlines(),1):
+                          for literal in re.findall(r'\"([^\"\\]{8,})\"',line):
+                              if literal in codes:
+                                  print('Matched published rejection code',literal)
+                                  codes.remove(literal)
+                              for part in re.split(r'\{[^}]*\}',literal):
+                                  part=part.strip().lower()
+                                  if len(part)>=9 and (' ' in part or '_' in part) and part in refusal.lower():hits.append((len(part),str(path),n))
+              for _,path,line in sorted(set(hits),reverse=True)[:30]:print('Matched signed refusal source',path,line)
+          if rc or not seen or not passed: raise SystemExit(rc or 1)
+          PYTHON
