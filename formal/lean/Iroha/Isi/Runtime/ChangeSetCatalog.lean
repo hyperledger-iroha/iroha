@@ -203,4 +203,17 @@ isi "iroha.runtime.taira_read_scope.schedule.v1" where
   authority := [readScope_authority]
   invariant := [readScope_records, readScope_once]
 
+isi "iroha.runtime.taira_keyed_state.schedule.v1" where
+  rust := ["crates/iroha_core/src/runtime/taira_keyed_state.rs::impl Execute for ScheduleTairaKeyedStateV1 {",
+    "crates/iroha_core/src/runtime/taira_keyed_state.rs::pub(crate) fn prepare_signed_boundary(",
+    "crates/iroha_core/src/runtime/taira_keyed_state.rs::fn validate_context(",
+    "crates/iroha_core/src/runtime/keyed_state.rs::pub fn taira_next_change_set(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit<S>("]
+  model := scheduleKeyed
+  characterization := [keyed_ok]
+  effects := [keyed_within]
+  authority := [keyed_authority]
+  invariant := [keyed_receipt, keyed_preserves_other_receipts]
+
 end Iroha.Isi.Runtime.ChangeSets

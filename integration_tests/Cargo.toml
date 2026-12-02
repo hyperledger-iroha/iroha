@@ -23,6 +23,10 @@ name = "taira_time_ironwood_campaign"
 path = "tests/taira_time_ironwood_campaign.rs"
 
 [[test]]
+name = "taira_keyed_state_campaign"
+path = "tests/taira_keyed_state_campaign.rs"
+
+[[test]]
 name = "lifecycle_trace_activation"
 path = "tests/lifecycle_trace_activation.rs"
 

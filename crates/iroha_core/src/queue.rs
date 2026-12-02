@@ -1328,7 +1328,8 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
         };
         if matches!(transaction.entrypoint(), TransactionEntrypoint::External(_))
             && (crate::runtime::sorafs_repair::queue_admits(self.view, signed)
-                || crate::runtime::taira_activation::queue_admits(self.view, signed))
+                || crate::runtime::taira_activation::queue_admits(self.view, signed)
+                || crate::runtime::taira_keyed_state::queue_admits(self.view, signed))
         {
             return Ok(None);
         }

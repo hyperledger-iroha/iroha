@@ -3415,6 +3415,10 @@ impl StateBlock<'_> {
                 .map_err(|error| {
                     ExecutionAttemptError::from(TransactionRejectionReason::Validation(error))
                 })?;
+            crate::runtime::taira_keyed_state::prepare_signed_boundary(state_transaction, signed)
+                .map_err(|error| {
+                    ExecutionAttemptError::from(TransactionRejectionReason::Validation(error))
+                })?;
         }
         let carrier_admitted = external_entrypoint
             && crate::runtime::generic_carriers::admission::admit(
@@ -3423,7 +3427,10 @@ impl StateBlock<'_> {
                 signed.instructions(),
             )
             .map_err(|error| error.map_rejection(TransactionRejectionReason::Validation))?;
-        if state_transaction.taira_activation_entrypoint.is_none() && !carrier_admitted {
+        if state_transaction.taira_activation_entrypoint.is_none()
+            && state_transaction.taira_keyed_state_entrypoint.is_none()
+            && !carrier_admitted
+        {
             crate::runtime::envelope::admit_envelopes(
                 state_transaction.world.runtime_selection.get(),
                 state_transaction.block_height(),
@@ -4713,6 +4720,7 @@ fn enforce_lane_policies(
     }
     if runtime_upgrade_present
         && !crate::runtime::taira_activation::attests_certified_change_set(state_transaction, tx)
+        && !crate::runtime::taira_keyed_state::attests_certified_change_set(state_transaction, tx)
         && !crate::runtime::change_set::anonymous::attests_enacted_change_set(state_transaction, tx)
     {
         let module_name = manifest_status

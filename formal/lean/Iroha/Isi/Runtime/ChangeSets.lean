@@ -94,8 +94,8 @@ structure Admin where
   nextNonce : Nat
   deriving DecidableEq
 
-/-- The two owner-authorized one-time Taira activations. -/
-inductive Activation | timeIronwood | readScope deriving DecidableEq
+/-- Independent receipt slots for the owner-authorized Taira activations. -/
+inductive Activation | timeIronwood | readScope | kernelAdoption | profileCutover deriving DecidableEq
 
 /-- A retained certificate: the plan identity and the change set it authorizes. -/
 structure Certificate where

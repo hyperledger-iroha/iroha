@@ -388,6 +388,8 @@ pub(crate) mod network_policy_routes;
 mod output_capacity;
 pub use output_capacity::{
     SorafsRepairRehearsalReport, SorafsRepairWorldChange, TairaActivationRehearsalReport,
+    TairaKeyedStateCaptureReport, TairaKeyedStateCellDigest, TairaKeyedStatePoolReport,
+    TairaKeyedStateRehearsalReport, TairaKeyedStateStepReport,
 };
 mod output_publication;
 pub(crate) use output_capacity::{
@@ -15153,6 +15155,10 @@ pub struct StateTransaction<'block, 'state> {
     /// Ephemeral transaction custody; never serialized or inherited by contract callbacks.
     pub(crate) taira_activation_entrypoint:
         Option<crate::runtime::taira_activation::AdmittedSchedule>,
+    /// Step and exact signed plan admitted by the owner-authorized Taira keyed State boundary.
+    /// Ephemeral transaction custody; never serialized or inherited by contract callbacks.
+    pub(crate) taira_keyed_state_entrypoint:
+        Option<(crate::runtime::keyed_state::KeyedStateStep, [u8; 32])>,
     /// One-use exact sole child-admin instruction from the original signed external input.
     pub(crate) child_runtime_admin_entrypoint:
         Option<crate::runtime::child_admin::DirectInstruction>,
@@ -40858,6 +40864,7 @@ impl<'state> StateBlock<'state> {
             native_execution_tip: *fields.native_execution_tip.get(),
             sorafs_repair_entrypoint: None,
             taira_activation_entrypoint: None,
+            taira_keyed_state_entrypoint: None,
             child_runtime_admin_entrypoint: None,
             completing_obligation: None,
             native_execution: None,
@@ -44983,6 +44990,7 @@ impl StateTransaction<'_, '_> {
             native_execution_tip: _,
             sorafs_repair_entrypoint: _,
             taira_activation_entrypoint: _,
+            taira_keyed_state_entrypoint: _,
             child_runtime_admin_entrypoint: _,
             completing_obligation: _,
             native_execution: _,

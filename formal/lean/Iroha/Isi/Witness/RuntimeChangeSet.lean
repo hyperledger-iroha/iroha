@@ -98,4 +98,14 @@ theorem readScope_succeeds :
 
 witness "iroha.runtime.taira_read_scope.schedule.v1" := readScope_succeeds
 
+theorem keyedKernel_succeeds :
+    (scheduleKeyed crypto [] .kernel ⟨1⟩ certificate).succeeds (armed .kernelAdoption) = true := by
+  decide +kernel
+
+theorem keyedProfile_succeeds :
+    (scheduleKeyed crypto [] .profile ⟨1⟩ certificate).succeeds (armed .profileCutover) = true := by
+  decide +kernel
+
+witness "iroha.runtime.taira_keyed_state.schedule.v1" := keyedKernel_succeeds
+
 end Iroha.Isi.Witness.RuntimeChangeSet

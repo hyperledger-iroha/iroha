@@ -1,6 +1,6 @@
 import Iroha.Isi.Runtime.AttestSupport
 
-/-! ScheduleTairaTimeIronwoodV1 and ScheduleTairaReadScopeV1. The signed admission boundary arms a
+/-! Certified Time and Ironwood, keyed State and scoped-read schedules. The signed admission boundary arms a
 one-transaction token from the certificate; the handler accepts only that token, enacts the change
 set and retains the certificate as the once-only receipt. -/
 
@@ -16,14 +16,14 @@ def reusable (kind : Activation) (s : State) : Bool :=
 /-- Notice rule of each activation: the first saturates the sum, the second checks the distance. -/
 def noticed (kind : Activation) (cert : Certificate) (s : State) : Bool :=
   match kind with
-  | .timeIronwood => decide (satAdd s.height cert.notice.blocks ≤ cert.changeSet.effective)
+  | .timeIronwood | .kernelAdoption | .profileCutover => decide (satAdd s.height cert.notice.blocks ≤ cert.changeSet.effective)
   | .readScope => decide (s.height ≤ cert.changeSet.effective) &&
       decide (cert.notice.blocks ≤ cert.changeSet.effective - s.height)
 
 /-- `validate_boundary` / `validate_context`. -/
 def boundaryOk (c : Crypto) (kind : Activation) (cert : Certificate) (s : State) : Bool :=
   s.taira && c.certified kind cert &&
-    (kind == .readScope || cert.authorization == c.ownerDigest) &&
+    (kind != .timeIronwood || cert.authorization == c.ownerDigest) &&
     cert.chain == s.chain && cert.network == s.network && cert.committee == s.roster &&
     s.nowMs != 0 && decide (s.nowMs ≤ cert.expiresMs) && noticed kind cert s &&
     reusable kind s && c.authorized kind s.selection cert.changeSet
@@ -145,5 +145,38 @@ theorem readScope_once {c index who cert} {w w' : World State}
     arm c .readScope next { w'.fam with boundary := none } = { w'.fam with boundary := none } := by
   obtain ⟨_, a, r, hr, hs, _⟩ := readScope_records h
   exact taira_once a hr (fun h => by rw [hs]; nofun)
+
+/-- A keyed schedule has one wire ID. Its receipt slot comes from the certified predecessor. -/
+inductive KeyedStep | kernel | profile deriving DecidableEq
+
+def KeyedStep.slot : KeyedStep → Activation
+  | .kernel => .kernelAdoption
+  | .profile => .profileCutover
+
+def scheduleKeyed (c : Crypto) (index : List Nat) (step : KeyedStep) (who : AccountId)
+    (cert : Certificate) : Prog State Unit := taira c index step.slot who cert
+
+theorem keyed_ok (c index step who cert) (w w' : World State) :
+    (scheduleKeyed c index step who cert).run w = .ok ((), w') ↔
+      w.fam.boundary = some (step.slot, cert.plan) ∧ Enactable c index cert.changeSet w.fam ∧
+      c.framed cert = true ∧ w' = { w with fam := tairaAfter step.slot cert w.fam } :=
+  taira_ok ..
+
+theorem keyed_within (c index step who cert) :
+    (scheduleKeyed c index step who cert).Within Effects.tables := taira_within _ _ _ _ _
+
+theorem keyed_authority {c index step who cert} {w w' : World State}
+    (h : (scheduleKeyed c index step who cert).run w = .ok ((), w')) :
+    w.fam.boundary = some (step.slot, cert.plan) := ((keyed_ok ..).1 h).1
+
+theorem keyed_receipt {c index step who cert} {w w' : World State}
+    (h : (scheduleKeyed c index step who cert).run w = .ok ((), w')) :
+    w'.fam.receipts step.slot = some cert := (taira_records h).2.1
+
+theorem keyed_preserves_other_receipts {c index step who cert} {w w' : World State}
+    (h : (scheduleKeyed c index step who cert).run w = .ok ((), w')) (other : Activation)
+    (different : other ≠ step.slot) : w'.fam.receipts other = w.fam.receipts other := by
+  obtain ⟨_, _, _, rfl⟩ := (keyed_ok ..).1 h
+  simp [tairaAfter, put, different, Ne.symm different, enactAfter]
 
 end Iroha.Isi.Runtime.ChangeSets
