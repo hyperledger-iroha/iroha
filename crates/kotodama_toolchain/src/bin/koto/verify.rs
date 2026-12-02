@@ -254,10 +254,36 @@ fn tempfile_directory() -> Result<PathBuf, KotoError> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let path = std::env::temp_dir().join(format!("koto-verify-{}-{nanos}", std::process::id()));
-    std::fs::create_dir(&path)
-        .map_err(|error| KotoError::Io(format!("cannot create `{}`: {error}", path.display())))?;
-    Ok(path)
+    let prefix = format!("koto-verify-{}-{nanos}", std::process::id());
+    create_private_directory(&std::env::temp_dir(), &prefix)
+}
+
+// Calls can see the same clock tick. Claim each name atomically so concurrent
+// verifiers and entries left by an earlier run keep their own files.
+fn create_private_directory(parent: &Path, prefix: &str) -> Result<PathBuf, KotoError> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false); // An existing directory must report a collision.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    for suffix in 0..=u32::MAX {
+        let path = parent.join(format!("{prefix}-{suffix}"));
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(KotoError::Io(format!(
+                    "cannot create `{}`: {error}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Err(KotoError::Io(format!(
+        "all temporary names for {prefix} are occupied"
+    )))
 }
 
 /// Add an independent checker's result to the document.
@@ -499,6 +525,43 @@ mod tests {
         driver
             .verify_project(graph(caller), &options)
             .expect("the caller checks")
+    }
+
+    #[test]
+    fn simultaneous_verifiers_claim_distinct_private_directories() {
+        let root = tempfile_directory().expect("private test root");
+        let occupied = root.join("same-tick-0");
+        std::fs::create_dir(&occupied).unwrap();
+        std::fs::write(occupied.join("existing"), b"kept").unwrap();
+        let barrier = std::sync::Barrier::new(4);
+        let paths = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        create_private_directory(&root, "same-tick")
+                            .expect("own verifier directory")
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+        assert_eq!(paths.len(), 4);
+        assert!(!paths.contains(&occupied));
+        assert_eq!(std::fs::read(occupied.join("existing")).unwrap(), b"kept");
+        #[cfg(unix)]
+        for path in &paths {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        assert!(create_private_directory(&root.join("missing"), "same-tick").is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
