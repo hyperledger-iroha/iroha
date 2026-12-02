@@ -1,6 +1,11 @@
 seiyaku SakuraAuction {
     permission Seller;
-    error enum AuctionError { Closed = 1, TooLow = 2, Leading = 3, Empty = 4 }
+    error enum AuctionError {
+        Closed = 1,
+        TooLow = 2,
+        Leading = 3,
+        Empty = 4,
+    }
 
     state AccountId seller;
     state AccountId vault;
@@ -30,7 +35,12 @@ seiyaku SakuraAuction {
         ensures(sum(escrowed) == old(sum(escrowed)) + amount)
     {
         let bidder = context::authority();
-        ledger::asset::transfer(source: bidder, destination: vault, asset_definition: currency, amount: amount);
+        ledger::asset::transfer(
+            source: bidder,
+            destination: vault,
+            asset_definition: currency,
+            amount: amount,
+        );
         escrowed[bidder] = amount;
         highest = amount;
         leader = bidder;
@@ -45,19 +55,32 @@ seiyaku SakuraAuction {
         let bidder = context::authority();
         let owed = escrowed.get(bidder).unwrap_or(0);
         escrowed[bidder] = 0;
-        ledger::asset::transfer(source: vault, destination: bidder, asset_definition: currency, amount: owed);
+        ledger::asset::transfer(
+            source: vault,
+            destination: bidder,
+            asset_definition: currency,
+            amount: owed,
+        );
     }
 
     kotoage fn close() authorize(Seller)
         requires(!closed, AuctionError::Closed)
         requires(highest > 0, AuctionError::Empty)
         ensures(closed)
-        ensures(ledger::asset::balance(account: seller, asset_definition: currency) ==
-            old(ledger::asset::balance(account: seller, asset_definition: currency)) + old(highest))
+        ensures(
+            ledger::asset::balance(account: seller, asset_definition: currency)
+                == old(ledger::asset::balance(account: seller, asset_definition: currency))
+                    + old(highest),
+        )
     {
         closed = true;
         escrowed[leader] = 0;
-        ledger::asset::transfer(source: vault, destination: seller, asset_definition: currency, amount: highest);
+        ledger::asset::transfer(
+            source: vault,
+            destination: seller,
+            asset_definition: currency,
+            amount: highest,
+        );
         highest = 0;
     }
 

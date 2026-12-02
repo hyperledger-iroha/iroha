@@ -422,7 +422,7 @@ test("ToriiBrowserClient signs every scoped Explorer and contract read over its 
       return sseResponse(["event: contract_event\ndata: {}\n\n"]);
     }
     if (path === "/v1/explorer/assets/asset-id") {
-      return jsonResponse({ quantity: "0" });
+      return jsonResponse({ id: "asset-id", definition_id: "definition", account_id: FIXTURE_ALICE_ID, value: "0" });
     }
     if (path === "/v1/explorer/rwas/rwa-id") {
       return jsonResponse({ quantity: "0", held_quantity: "0" });
@@ -1209,7 +1209,7 @@ test("ToriiBrowserClient rejects noncanonical asset and RWA quantity readbacks",
     {
       payload: {
         next_cursor: null,
-        items: [{ id: "asset", value: "01" }],
+        items: [{ id: "asset", definition_id: "definition", account_id: FIXTURE_ALICE_ID, value: "01" }],
       },
       invoke: (client) => client.explorerAssets.list(),
     },

@@ -67,3 +67,11 @@ export interface ToriiBrowserExplorerAssetDefinition {
   readonly locked_quantity: string | null;
   readonly circulating_quantity: string | null;
 }
+
+/** Complete Explorer asset row returned by the asset collection and detail endpoint. */
+export interface ToriiBrowserExplorerAsset {
+  readonly id: string;
+  readonly definition_id: string;
+  readonly account_id: string;
+  readonly value: string;
+}

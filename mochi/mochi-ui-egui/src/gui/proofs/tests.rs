@@ -487,7 +487,7 @@ fn detail_names_the_clause_its_evidence_and_the_breaking_values() {
         "These values break it",
         "escrowed[value #1]",
         "SakuraAuction::bid/ensures/2",
-        "auction.ko:30:17",
+        "auction.ko:35:17",
         "ensures(sum(escrowed) == old(sum(escrowed)) + amount)",
         "opened; not re-checked here",
         "kotodama-kernel 1  checked",

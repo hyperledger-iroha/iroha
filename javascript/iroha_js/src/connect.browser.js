@@ -435,6 +435,17 @@ function requireConnectToken(value, name) {
   return token;
 }
 
+// Torii drops queued ciphertext when a session is deleted or a role detaches.
+const pendingSessionCloses = new Map();
+const CLOSE_DELIVERY_TIMEOUT_MS = 3000;
+
+function connectManagementUrl(baseUrl, sid) {
+  return new URL(
+    `/v1/connect/session/${encodeURIComponent(requireNonEmptyString(sid, "sid"))}`,
+    `${requireNonEmptyString(baseUrl, "baseUrl")}/`,
+  );
+}
+
 export async function deleteConnectSession(baseUrl, sid, options = {}) {
   const tokenManagement = requireNonEmptyString(
     options.tokenManagement ?? options.token_management,
@@ -444,16 +455,10 @@ export async function deleteConnectSession(baseUrl, sid, options = {}) {
     Accept: "application/json",
     Authorization: `Bearer ${tokenManagement}`,
   };
-  const response = await getFetch(options.fetchImpl)(
-    new URL(
-      `/v1/connect/session/${encodeURIComponent(requireNonEmptyString(sid, "sid"))}`,
-      `${requireNonEmptyString(baseUrl, "baseUrl")}/`,
-    ),
-    {
-      method: "DELETE",
-      headers,
-    },
-  );
+  const url = connectManagementUrl(baseUrl, sid);
+  const pendingClose = pendingSessionCloses.get(url.href);
+  if (pendingClose) await pendingClose;
+  const response = await getFetch(options.fetchImpl)(url, { method: "DELETE", headers });
   if (!response.ok && response.status !== 404) {
     const message = await response.text().catch(() => response.statusText);
     throw new Error(`${response.status} ${response.statusText}: ${message || "unable to delete connect session"}`);
@@ -1554,6 +1559,10 @@ export function createConnectAppSession(options = {}) {
   }
 
   const approval = createDeferred();
+  const transportDone = createDeferred();
+  const managementUrl = connectManagementUrl(baseUrl, session.sid).href;
+  let transportReleased = false;
+  let closeTimer;
   // Observe early socket failures so a session that fails before the caller
   // awaits waitForApproval() does not raise an unhandled rejection (which
   // terminates Node.js); waitForApproval() still rejects with that error.
@@ -1590,7 +1599,7 @@ export function createConnectAppSession(options = {}) {
     return signingKeyResolution;
   }
 
-  function failSession(error) {
+  function endSession(error) {
     if (closed) {
       return;
     }
@@ -1601,16 +1610,28 @@ export function createConnectAppSession(options = {}) {
       pendingSign.reject(error);
       pendingSign = null;
     }
-    // Close the transport after terminal protocol failures so socket observers
-    // also stop treating an approved session as usable. Set closed first because
-    // custom WebSocket implementations may dispatch their close event inline.
-    if (typeof socket.close === "function" && socket.readyState !== 2 && socket.readyState !== 3) {
+  }
+
+  function releaseTransport(closeSocket = true) {
+    if (transportReleased) return;
+    transportReleased = true;
+    clearTimeout(closeTimer);
+    if (pendingSessionCloses.get(managementUrl) === transportDone.promise) {
+      pendingSessionCloses.delete(managementUrl);
+    }
+    if (closeSocket && typeof socket.close === "function" && socket.readyState !== 2 && socket.readyState !== 3) {
       try {
         socket.close();
       } catch {
         // Preserve the original session failure even if transport cleanup fails.
       }
     }
+    transportDone.resolve();
+  }
+
+  function failSession(error) {
+    endSession(error);
+    releaseTransport();
   }
 
   function sendFrame(bytes) {
@@ -1666,6 +1687,7 @@ export function createConnectAppSession(options = {}) {
         if (approvalFailure !== null) {
           throw approvalFailure;
         }
+        if (closed) throw new ConnectSessionClosedError("connect session closed");
         if (pendingSign !== request) {
           return;
         }
@@ -1691,6 +1713,7 @@ export function createConnectAppSession(options = {}) {
   async function handleMessage(event) {
     try {
       const bytes = await bytesFromWebSocketMessage(event.data);
+      if (closed) return;
       const frame = decodeConnectFrame(bytes);
       if (toHex(frame.sidBytes) !== toHex(preview.sidBytes)) {
         throw new Error("received a connect frame for a different session");
@@ -1863,7 +1886,8 @@ export function createConnectAppSession(options = {}) {
     failSession(new ConnectSessionClosedError("connect socket errored"));
   });
   attachSocketHandler(socket, "close", () => {
-    failSession(new ConnectSessionClosedError("connect socket closed"));
+    endSession(new ConnectSessionClosedError("connect socket closed"));
+    releaseTransport(false);
   });
 
   return {
@@ -1897,30 +1921,30 @@ export function createConnectAppSession(options = {}) {
       if (approvalFailure !== null) {
         throw approvalFailure;
       }
+      if (closed) throw new ConnectSessionClosedError("connect session closed");
       return resolveApprovedSigningKey();
     },
     close(reason = "client closed session") {
-      if (closed) {
-        return;
-      }
+      if (closed) return transportDone.promise;
+      let sentClose = false;
       if (keys) {
         try {
           sendEncrypted(encodeEncryptedClosePayload(reason));
+          sentClose = true;
         } catch {
-          // Best-effort close only.
+          // A failed send leaves nothing for the peer to receive.
         }
       }
-      closed = true;
-      inspectionAbort.abort(new ConnectSessionClosedError(reason));
-      if (typeof socket.close === "function") {
-        socket.close();
+      const waitForWallet = sentClose && !transportReleased && socket.readyState !== 2 && socket.readyState !== 3;
+      if (waitForWallet) {
+        // Let the wallet receive Close and detach first. Torii then closes our socket.
+        // Older or unresponsive peers may never detach, so bound the wait.
+        pendingSessionCloses.set(managementUrl, transportDone.promise);
+        closeTimer = setTimeout(releaseTransport, CLOSE_DELIVERY_TIMEOUT_MS);
       }
-      const error = new ConnectSessionClosedError(reason);
-      rejectDeferred(approval, error);
-      if (pendingSign) {
-        pendingSign.reject(error);
-        pendingSign = null;
-      }
+      endSession(new ConnectSessionClosedError(reason));
+      if (!waitForWallet) releaseTransport();
+      return transportDone.promise;
     },
     get approvedAccountId() {
       return approved?.accountId ?? null;

@@ -44,6 +44,9 @@ test = sys.argv[2]
 assert sys.argv[1:] == ['--exact', test, '--ignored', '--nocapture', '--test-threads=1']
 if fault == 'timeout':
     time.sleep(5)
+if fault == 'slow_invalid_json':
+    time.sleep(1.25)
+    fault = 'invalid_json'
 if fault == 'overflow':
     print('x' * (21 * 1024 * 1024), flush=True)
 if fault == 'exit':
@@ -104,6 +107,9 @@ def run_tool(workspace: Path, *, producer_fault: str = "", consumer_fault: str =
     ivm = fixture_binary(workspace, "ivm", fault=producer_fault)
     privacy = fixture_binary(workspace, "privacy", fault=consumer_fault)
     destination = output or workspace / "output"
+    # Give ordinary Python fixture processes time to start on a busy build host.
+    # The timeout fixture sleeps for five seconds and must trip the shorter deadline.
+    test_timeout = 1 if "timeout" in (producer_fault, consumer_fault) else 5
     environment = os.environ.copy()
     environment.update({
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -114,7 +120,7 @@ def run_tool(workspace: Path, *, producer_fault: str = "", consumer_fault: str =
     return subprocess.run(
         [sys.executable, "-B", str(SCRIPT), "--ivm-test-binary", str(ivm),
          "--privacy-test-binary", str(privacy), "--output-dir", str(destination),
-         "--test-timeout-seconds", "1"],
+         "--test-timeout-seconds", str(test_timeout)],
         cwd=ROOT, env=environment, capture_output=True, text=True, timeout=15, check=False,
     )
 
@@ -142,7 +148,7 @@ def test_fresh_outputs_exact_tests_hashes_and_private_custody(workspace: Path):
 
 
 @pytest.mark.parametrize("fault", [
-    "exit", "zero", "count", "ignored", "double_summary", "invalid_json", "duplicate_key",
+    "exit", "zero", "count", "ignored", "double_summary", "invalid_json", "slow_invalid_json", "duplicate_key",
     "nonfinite", "float", "wrong_schema", "trailing_json", "geometry", "missing_marker",
     "duplicate_marker", "timeout", "overflow", "mutation",
 ])
@@ -152,7 +158,7 @@ def test_producer_failures_never_publish_success(workspace: Path, fault: str):
     reason = {
         "exit": "exit 7", "zero": "one passing test", "count": "one passing test",
         "ignored": "one passing test", "double_summary": "one passing test",
-        "invalid_json": "valid UTF-8 JSON", "duplicate_key": "duplicate key",
+        "invalid_json": "valid UTF-8 JSON", "slow_invalid_json": "valid UTF-8 JSON", "duplicate_key": "duplicate key",
         "nonfinite": "finite integer", "float": "finite integer", "wrong_schema": "wrong schema",
         "trailing_json": "valid UTF-8 JSON", "geometry": "geometry is incomplete",
         "missing_marker": "one capture marker", "duplicate_marker": "one capture marker",

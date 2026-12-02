@@ -4237,7 +4237,8 @@
         "emit_store64_uses_bounded_indexed_offset",
         "stack_slot_offsets_do_not_truncate_large_offsets",
         "stack_frame_alignment_is_checked_and_includes_odd_eight_byte_prefixes",
-        "indexed_literal_fixup_is_one_word",
+        "scalar_literals_load_exact_signed_bytes_on_both_engines",
+        "indexed_literal_loads_follow_first_use_before_constructor_only_keys",
         "far_jump_fixup_uses_one_word_signed24_transfer",
         "trampoline_jump_is_always_non_linking_and_range_checked",
         "near_call_fixup_is_one_word_jal",
@@ -4476,6 +4477,7 @@
         "json_string_and_bool_getters_emit_their_registry_syscalls",
         "ledger_builtin_codegen_emits_exactly_the_registry_operation_syscalls",
         "every_builtin_codegen_matches_its_registry_operation_syscalls",
+        "message_entries_preserve_order_and_reuse_owned_strings",
         "declared_authorization_inventory_is_authenticated_in_artifact_and_manifest",
         "scoped_permission_grants_emit_canonical_name_pointer_operations",
         "ordinary_enums_keep_distinct_public_call_json_and_durable_state_schemas",
@@ -4515,12 +4517,13 @@
         "split_spill_cluster_reloads_once_and_reuses_a_real_register",
         "structured_branches_reach_near_targets_directly_and_fuse_signed_comparisons",
         "compact_branch_layout_splits_merge_heavy_and_backward_edges",
+        "compact_branch_layout_handles_nonfirst_entries_and_single_block_returns",
         "many_diamonds_and_bounded_backedges_use_direct_conditionals",
         "compile_report_excludes_dead_and_unreachable_instructions",
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "0e5d465f4692944a1b6666542bb5a8c9163e1687acf2a5fcf6338372bc33fea0"
+      "test_names_sha256": "a4880d8cb145a308add8864374760518b9d9c860e3f3022397e5c26cc9968b9f"
     },
     {
       "external_fixtures": [],
@@ -4938,5 +4941,5 @@
       "test_names_sha256": "191e4c5c351ad9843550a8e0bca414e2c55111269acea8494473816fc0c096ad"
     }
   ],
-  "test_inventory_sha256": "3a813c638d22fe4f2b076449fcc65c2626f89591669433431c4b28a5db86b70d"
+  "test_inventory_sha256": "bef91af74f1a9be47ee28a49db7d18811ee7ee0291468ba8bd7bea18ee2f09ff"
 }
