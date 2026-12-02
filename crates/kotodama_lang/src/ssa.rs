@@ -771,17 +771,16 @@ impl Function {
             .blocks
             .into_iter()
             .map(|block| {
-                let mut instructions = Vec::new();
+                let mut instructions = Vec::with_capacity(block.instructions.len());
                 let mut source = None;
                 for instruction in block.instructions {
                     if source != instruction.1 {
                         source = instruction.1;
                         instructions.push(ir::Instr::Source(source));
                     }
-                    instructions.push(instruction.into_ir());
-                }
-                for instruction in &mut instructions {
-                    rewrite_instruction_values(instruction, lookup)?;
+                    let mut operation = instruction.into_ir();
+                    rewrite_instruction_values(&mut operation, lookup)?;
+                    instructions.push(operation);
                 }
                 if source != block.terminator.1 {
                     instructions.push(ir::Instr::Source(block.terminator.1));
@@ -882,7 +881,7 @@ impl Function {
                 .iter()
                 .map(|block| (block.label, block.terminator.as_ir())),
         )?;
-        let mut definitions = HashMap::<Value, DefinitionSite>::new();
+        let mut definitions = DefinitionSites::new(&self.blocks);
         for (block_index, block) in self.blocks.iter().enumerate() {
             let mut phi_variables = HashSet::with_capacity(block.phis.len());
             let expected_predecessors = cfg.predecessor_labels(block_index);
@@ -899,12 +898,7 @@ impl Function {
                         block.label, phi.variable
                     ));
                 }
-                insert_definition(
-                    &mut definitions,
-                    phi.destination,
-                    block_index,
-                    DefinitionPosition::Phi,
-                )?;
+                definitions.insert(phi.destination, block_index, DefinitionPosition::Phi)?;
                 let actual_predecessors = phi
                     .inputs
                     .iter()
@@ -922,13 +916,13 @@ impl Function {
                 let mut failure = None;
                 visit_instr_defs(instruction.as_ir(), |encoded| {
                     if failure.is_none() {
-                        failure = insert_definition(
-                            &mut definitions,
-                            Value::decode(encoded),
-                            block_index,
-                            DefinitionPosition::Instruction(instruction_index),
-                        )
-                        .err();
+                        failure = definitions
+                            .insert(
+                                Value::decode(encoded),
+                                block_index,
+                                DefinitionPosition::Instruction(instruction_index),
+                            )
+                            .err();
                     }
                 });
                 if let Some(error) = failure {
@@ -2019,28 +2013,55 @@ enum UsePosition {
     Terminator,
     Edge,
 }
-fn insert_definition(
-    definitions: &mut HashMap<Value, DefinitionSite>,
-    value: Value,
-    block: usize,
-    position: DefinitionPosition,
-) -> Result<(), String> {
-    if definitions
-        .insert(value, DefinitionSite { block, position })
-        .is_some()
-    {
-        return Err(format!("SSA value {value:?} is defined more than once"));
+/// Renaming normally assigns consecutive values. Bound the index by the
+/// instruction and Phi count so sparse values from optimization or multi-result
+/// instructions never make the verifier allocate by operand identity.
+struct DefinitionSites {
+    indexed: Vec<Option<DefinitionSite>>,
+    sparse: HashMap<Value, DefinitionSite>,
+}
+impl DefinitionSites {
+    fn new(blocks: &[BasicBlock]) -> Self {
+        let slots = blocks
+            .iter()
+            .map(|block| block.phis.len() + block.instructions.len())
+            .sum();
+        Self {
+            indexed: vec![None; slots],
+            sparse: HashMap::new(),
+        }
     }
-    Ok(())
+    fn insert(
+        &mut self,
+        value: Value,
+        block: usize,
+        position: DefinitionPosition,
+    ) -> Result<(), String> {
+        let site = DefinitionSite { block, position };
+        let previous = match self.indexed.get_mut(value.0) {
+            Some(slot) => slot.replace(site),
+            None => self.sparse.insert(value, site),
+        };
+        if previous.is_some() {
+            return Err(format!("SSA value {value:?} is defined more than once"));
+        }
+        Ok(())
+    }
+    fn get(&self, value: Value) -> Option<DefinitionSite> {
+        match self.indexed.get(value.0) {
+            Some(slot) => *slot,
+            None => self.sparse.get(&value).copied(),
+        }
+    }
 }
 fn verify_use(
-    definitions: &HashMap<Value, DefinitionSite>,
+    definitions: &DefinitionSites,
     cfg: &Cfg,
     value: Value,
     use_block: usize,
     use_position: UsePosition,
 ) -> Result<(), String> {
-    let Some(definition) = definitions.get(&value).copied() else {
+    let Some(definition) = definitions.get(value) else {
         return Err(format!("SSA value {value:?} is used without a definition"));
     };
     if definition.block != use_block {
@@ -2299,6 +2320,12 @@ impl Cfg {
     }
 }
 fn place_phi_variables(blocks: &[ir::BasicBlock], cfg: &Cfg) -> Vec<BTreeSet<usize>> {
+    let mut result = vec![BTreeSet::new(); blocks.len()];
+    // Phi placement can only add variables at a dominance frontier. On a
+    // graph without joins, renaming alone establishes reaching definitions.
+    if cfg.dominance_frontier.iter().all(BTreeSet::is_empty) {
+        return result;
+    }
     let live_in = lowering_liveness(blocks, cfg);
     let mut definition_blocks = BTreeMap::<usize, BTreeSet<usize>>::new();
     for (block_index, block) in blocks.iter().enumerate() {
@@ -2311,7 +2338,6 @@ fn place_phi_variables(blocks: &[ir::BasicBlock], cfg: &Cfg) -> Vec<BTreeSet<usi
             });
         }
     }
-    let mut result = vec![BTreeSet::new(); blocks.len()];
     for (variable, definitions) in definition_blocks {
         let mut work = definitions.clone();
         while let Some(block) = work.pop_first() {
@@ -3556,6 +3582,108 @@ mod tests {
             ]
         );
         assert_eq!(block.terminator, Terminator::Return2(Temp(1), Temp(0)));
+    }
+
+    #[test]
+    fn verification_checks_duplicate_and_missing_values_at_both_index_boundaries() {
+        let mut program = Program::from_ir(IrProgram {
+            functions: vec![function(vec![BasicBlock {
+                label: Label(0),
+                instrs: vec![
+                    Instr::Const {
+                        dest: Temp(0),
+                        value: 3,
+                    },
+                    Instr::Const {
+                        dest: Temp(1),
+                        value: 5,
+                    },
+                ],
+                terminator: Terminator::Return2(Temp(0), Temp(1)),
+            }])],
+        })
+        .unwrap();
+        for value in [1, 2, usize::MAX] {
+            let block = &mut program.functions[0].blocks[0];
+            block.instructions[0] = ValueInstruction::new(Instr::Const {
+                dest: Temp(0),
+                value: 3,
+            });
+            block.instructions[1] = ValueInstruction::new(Instr::Const {
+                dest: Temp(value),
+                value: 5,
+            });
+            block.terminator = ValueTerminator::new(Terminator::Return2(Temp(0), Temp(value)));
+            program.verify().unwrap();
+
+            program.functions[0].blocks[0].instructions[0] = ValueInstruction::new(Instr::Const {
+                dest: Temp(value),
+                value: 3,
+            });
+            assert!(
+                program
+                    .verify()
+                    .unwrap_err()
+                    .contains("defined more than once")
+            );
+
+            let block = &mut program.functions[0].blocks[0];
+            block.instructions[0] = ValueInstruction::new(Instr::Const {
+                dest: Temp(0),
+                value: 3,
+            });
+            block.instructions[1] = ValueInstruction::new(Instr::Const {
+                dest: Temp(3),
+                value: 5,
+            });
+            assert!(
+                program
+                    .verify()
+                    .unwrap_err()
+                    .contains("used without a definition")
+            );
+        }
+    }
+
+    #[test]
+    fn separate_branch_returns_only_see_their_own_reaching_definitions() {
+        let make = |other_value| IrProgram {
+            functions: vec![function(vec![
+                BasicBlock {
+                    label: Label(0),
+                    instrs: vec![Instr::Const {
+                        dest: Temp(0),
+                        value: 1,
+                    }],
+                    terminator: Terminator::Branch {
+                        cond: Temp(0),
+                        then_bb: Label(1),
+                        else_bb: Label(2),
+                    },
+                },
+                BasicBlock {
+                    label: Label(1),
+                    instrs: vec![Instr::Const {
+                        dest: Temp(1),
+                        value: 7,
+                    }],
+                    terminator: Terminator::Return(Some(Temp(1))),
+                },
+                BasicBlock {
+                    label: Label(2),
+                    instrs: Vec::new(),
+                    terminator: Terminator::Return(Some(other_value)),
+                },
+            ])],
+        };
+        let program = Program::from_ir(make(Temp(0))).unwrap();
+        assert_eq!(program.phi_count(), 0);
+        assert_eq!(program.into_ir().unwrap().functions[0].blocks.len(), 3);
+        assert!(
+            Program::from_ir(make(Temp(1)))
+                .unwrap_err()
+                .contains("used before definition")
+        );
     }
 
     fn named_function(name: &str, blocks: Vec<BasicBlock>) -> Function {
