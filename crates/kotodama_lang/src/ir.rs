@@ -7814,6 +7814,8 @@ impl LowerCtx {
             }
         }
     }
+    // Known instructions can be written into the basic block in place.
+    #[inline(always)]
     fn current_instr(&mut self, instr: Instr) {
         if matches!(
             &instr,
