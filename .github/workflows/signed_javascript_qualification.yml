@@ -1,0 +1,48 @@
+name: Qualify signed native JavaScript package and codec sources
+on:
+  push:
+    branches: [codex/ci-5688-sdk-qualification]
+    paths: [.github/workflows/signed_javascript_qualification.yml]
+permissions:
+  contents: read
+jobs:
+  sdk-and-codec-guards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 827c9e56aad1241f362e54a4d0433b2ea429c75e
+          persist-credentials: false
+      - name: Reject retired codecs
+        run: bash scripts/check_no_legacy_codec.sh
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: kotodama-js-native
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "22.23.4"
+          cache: npm
+          cache-dependency-path: javascript/iroha_js/package-lock.json
+      - name: Validate the SDK Node engine contract
+        run: node javascript/iroha_js/scripts/check-node-engine.mjs
+      - name: Install JavaScript SDK dependencies
+        run: npm ci --ignore-scripts --prefix javascript/iroha_js
+      - name: Prime locked Cargo dependencies for the offline native build
+        run: cargo fetch --locked
+      - name: Build the Rust native binding and run the zero-skip hermetic JavaScript suite
+        run: >-
+          env -u CARGO_PROFILE_DEV_DEBUG -u CARGO_BUILD_WARNINGS
+          CARGO_BUILD_JOBS=1
+          CARGO_INCREMENTAL=0
+          CARGO_NET_OFFLINE=true
+          CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target"
+          IROHA_JS_CARGO_LOCKFILE_PATH="${GITHUB_WORKSPACE}/Cargo.lock"
+          IROHA_JS_CARGO_PATH="$(rustup which --toolchain 1.99.1 cargo)"
+          RUSTC="$(rustup which --toolchain 1.99.1 rustc)"
+          RUSTDOC="$(rustup which --toolchain 1.99.1 rustdoc)"
+          npm test --prefix javascript/iroha_js
