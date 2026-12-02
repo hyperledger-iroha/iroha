@@ -1,0 +1,44 @@
+name: Profile complete native VM image erasure
+on:
+  push:
+    branches: [codex/ci-5688-ivm-erase-costs]
+    paths: [.github/workflows/signed_ivm_erase_costs.yml]
+permissions:
+  contents: read
+jobs:
+  cold:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: .github/scripts/ivm-erase-costs.c
+      - name: Compare full erasure of identical resident and sparse images
+        run: |
+          set -euo pipefail
+          mkdir report
+          clang -O3 -pthread .github/scripts/ivm-erase-costs.c -o "$RUNNER_TEMP/profile"
+          lscpu > report/cpu
+          uname -a > report/kernel
+          cat /sys/kernel/mm/transparent_hugepage/enabled > report/hugepages
+          cp .github/scripts/ivm-erase-costs.c report/
+          for workers in 1 2 4; do
+            for backend in 0 1 2; do
+              for huge in 0 1; do
+                for objects in 1 2; do
+                  for resident in 0 1; do
+                    "$RUNNER_TEMP/profile" "$workers" "$backend" "$huge" "$objects" "$resident"
+                  done
+                done
+              done
+            done
+          done > report/costs.csv
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: signed-ivm-full-erasure-${{ github.run_id }}
+          path: report
+          if-no-files-found: error
+          retention-days: 14
