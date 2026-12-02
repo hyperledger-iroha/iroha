@@ -363,17 +363,6 @@ fn enrollment_routes(app: &Map) -> Result<()> {
     Ok(())
 }
 
-fn blob(value: &Value, maximum: usize) -> Result<BlobV1> {
-    let value = exact(value, &["bytes", "sha256"])?;
-    let bytes = field(value, "bytes")?
-        .as_u64()
-        .filter(|bytes| (1..=maximum as u64).contains(bytes))
-        .ok_or(invalid())?;
-    Ok(BlobV1 {
-        bytes,
-        sha256: sha(text(value, "sha256")?)?,
-    })
-}
 fn financial(value: &Value, input: &RuntimeOriginals<'_>) -> Result<Option<FinancialSelection>> {
     if matches!(value, Value::Null) {
         if !input.verifier_pack.is_empty()
@@ -419,29 +408,121 @@ fn financial(value: &Value, input: &RuntimeOriginals<'_>) -> Result<Option<Finan
         transport_identity: transport,
     }))
 }
-pub(super) fn require_runtime(
-    app: &Map,
-    input: &RuntimeOriginals<'_>,
-) -> Result<([u8; 32], Option<FinancialSelection>)> {
-    let pin = exact(
-        field(app, "walletRuntime")?,
-        &[
-            "schema",
-            "currentRuntimeSha256",
-            "financialOriginals",
-            "feeSponsor",
-        ],
-    )?;
+/// Both carrier identities are signed by BOI. Existing wallets can keep presenting the
+/// retained graph even when an independently pinned fresh generation is available.
+type WalletRelease = (
+    [u8; 32],
+    Option<FinancialSelection>,
+    Option<([u8; 32], SpartanSelection)>,
+);
+pub(super) fn require_runtime(app: &Map, input: &RuntimeOriginals<'_>) -> Result<WalletRelease> {
+    let value = field(app, "walletRuntime")?;
+    let mut keys = vec![
+        "schema",
+        "currentRuntimeSha256",
+        "financialOriginals",
+        "feeSponsor",
+    ];
+    let companion = object(value)?.get("spartan");
+    if companion.is_some() {
+        keys.push("spartan");
+    }
+    let pin = exact(value, &keys)?;
     // Fee policy is interpreted by the app and Core, but must remain inside the
     // authenticated offline selection rather than borrowing the retail program.
     object(field(pin, "feeSponsor")?)?;
     let digest = sha(text(pin, "currentRuntimeSha256")?)?;
-    if text(pin, "schema")? != "boi.current-wallet-runtime-pin.v1"
-        || BlobV1::of(input.wallet_runtime).sha256 != digest
+    if text(pin, "schema")? != "boi.current-wallet-runtime-pin.v1" {
+        return Err(invalid());
+    }
+    let retained = field(pin, "financialOriginals")?;
+    if let Some(companion) = companion {
+        let profile = exact(
+            companion,
+            &[
+                "generation",
+                "schemeId",
+                "currentRuntimeSha256",
+                "financialOriginals",
+            ],
+        )?;
+        let runtime_digest = sha(text(profile, "currentRuntimeSha256")?)?;
+        if runtime_digest == digest {
+            return Err(invalid());
+        }
+        let name = text(profile, "generation")?.as_bytes();
+        if name.is_empty()
+            || name.len() > 64
+            || !(name[0].is_ascii_lowercase() || name[0].is_ascii_digit())
+            || !name
+                .iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b".-".contains(c))
+        {
+            return Err(invalid());
+        }
+        let scheme = sha(text(profile, "schemeId")?)?;
+        let alternate = field(profile, "financialOriginals")?;
+        let new = object(alternate)?;
+        let old = object(retained)?;
+        if text(new, "schema")? != "iroha.kagemusha.spartan.wallet-financial-originals.v1"
+            || text(old, "schema")? != "iroha.kagemusha.wallet-financial-originals.v1"
+            || field(new, "verifierPack")? == field(old, "verifierPack")?
+            || field(new, "producerInventory")? == field(old, "producerInventory")?
+        {
+            return Err(invalid());
+        }
+        // Never fall back across profiles after a partial match. The remaining pins,
+        // including the inventory and carrier root, are checked by that profile alone.
+        if blob(field(new, "verifierPack")?, VERIFIER_PACK_MAX_BYTES_V1)?
+            == BlobV1::of(input.verifier_pack)
+        {
+            if input.originals_root.is_empty()
+                || BlobV1::of(input.wallet_runtime).sha256 != runtime_digest
+            {
+                return Err(invalid());
+            }
+            return Ok((
+                runtime_digest,
+                None,
+                Some((scheme, spartan_profile(alternate, input)?)),
+            ));
+        }
+    }
+    if BlobV1::of(input.wallet_runtime).sha256 != digest {
+        return Err(invalid());
+    }
+    Ok((digest, financial(retained, input)?, None))
+}
+
+/// BOI retains base enrollment and its policy. Only a matching independent signed
+/// carrier may select the companion generation and its own policy/certificates.
+pub(super) fn spartan_generation<'a>(
+    runtime: &'a Map,
+    scheme: [u8; 32],
+    profile: &mut SpartanSelection,
+) -> Result<&'a Map> {
+    let generation = exact(
+        field(runtime, "spartan_generation")?,
+        &[
+            "scheme_id",
+            "scheme_original_base64",
+            "enrollment_certificate_original_base64",
+            "artifact_signer_certificate_original_base64",
+            "manifest_digest",
+            "installation_sha256",
+            "eligibility_template_hex",
+            "android",
+            "apple",
+        ],
+    )?;
+    if sha(text(generation, "scheme_id")?)? != scheme
+        || sha(text(runtime, "scheme_id")?)? == scheme
+        || sha(text(generation, "manifest_digest")?)? != profile.manifest_digest
     {
         return Err(invalid());
     }
-    Ok((digest, financial(field(pin, "financialOriginals")?, input)?))
+    profile.installation_sha256 = Some(sha(text(generation, "installation_sha256")?)?);
+    Ok(generation)
 }
 
 pub(super) fn runtime_tools(runtime: &Map) -> Result<()> {
@@ -486,4 +567,50 @@ pub(super) fn checkpoint(consensus: &Map) -> Result<()> {
         return Err(invalid());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod dual_selection_tests {
+    use super::*;
+
+    fn identity(data: &[u8]) -> Value {
+        norito::json!({"bytes": (data.len()), "sha256": (hex::encode(BlobV1::of(data).sha256))})
+    }
+
+    #[test]
+    fn boi_retained_and_spartan_require_their_own_complete_signed_inputs() {
+        let legacy = norito::json!({"schema":"iroha.kagemusha.wallet-financial-originals.v1","producerCatalogDigest":("11".repeat(32)),"verifierPack":(identity(b"old pack")),"producerInventory":(identity(b"old inventory")),"transport":(identity(b"old transport"))});
+        let alternate = norito::json!({"schema":"iroha.kagemusha.spartan.wallet-financial-originals.v1","producerCatalogDigest":("22".repeat(32)),"assetDigest":("33".repeat(32)),"manifestDigest":("44".repeat(32)),"verifierPack":(identity(b"new pack")),"producerInventory":(identity(b"new inventory")),"transport":(identity(b"new transport"))});
+        let app = norito::json!({"walletRuntime":{"schema":"boi.current-wallet-runtime-pin.v1","currentRuntimeSha256":(hex::encode(BlobV1::of(b"old runtime").sha256)),"feeSponsor":{},"financialOriginals":(legacy),"spartan":{"generation":"boi-test-alternate","schemeId":("55".repeat(32)),"currentRuntimeSha256":(hex::encode(BlobV1::of(b"new runtime").sha256)),"financialOriginals":(alternate)}}});
+        let offered = |pack, inventory, runtime| RuntimeOriginals {
+            app_manifest: b"application",
+            envelope: b"envelope",
+            wallet_runtime: runtime,
+            verifier_pack: pack,
+            producer_inventory: inventory,
+            signed_genesis: b"genesis",
+            originals_root: b"/test/carrier",
+            registration_source: b"",
+        };
+        let app = object(&app).unwrap();
+        let (_, retained, spartan) =
+            require_runtime(app, &offered(b"old pack", b"old inventory", b"old runtime")).unwrap();
+        assert!(retained.is_some() && spartan.is_none());
+        let (_, retained, spartan) =
+            require_runtime(app, &offered(b"new pack", b"new inventory", b"new runtime")).unwrap();
+        assert!(retained.is_none());
+        assert_eq!(spartan.unwrap().0, [0x55; 32]);
+        for (pack, inventory, runtime) in [
+            (
+                b"new pack".as_slice(),
+                b"old inventory".as_slice(),
+                b"new runtime".as_slice(),
+            ),
+            (b"old pack", b"new inventory", b"old runtime"),
+            (b"old pack", b"old inventory", b"new runtime"),
+            (b"new pack", b"new inventory", b"old runtime"),
+        ] {
+            assert!(require_runtime(app, &offered(pack, inventory, runtime)).is_err());
+        }
+    }
 }
