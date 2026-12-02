@@ -524,6 +524,23 @@ impl MemoryReservation {
         }
     }
 
+    /// Resize an unpublished reservation from this budget's own active allocation.
+    fn resize_unpublished(&mut self, bytes: usize) {
+        debug_assert!(
+            !*self.retained.get_mut() && !*self.shared_tracked.get_mut() && !self.unmeasured
+        );
+        let mut stats = self.budget.0.lock().expect("memory accounting lock");
+        let active_bytes = (stats.active_bytes - self.bytes)
+            .checked_add(bytes)
+            .expect("measured allocation total fits host address space");
+        let total = active_bytes
+            .checked_add(stats.retained_bytes)
+            .expect("measured allocation total fits host address space");
+        stats.active_bytes = active_bytes;
+        stats.peak_reserved_bytes = stats.peak_reserved_bytes.max(total);
+        self.bytes = bytes;
+    }
+
     fn resize_active(&mut self, bytes: usize) {
         let mut stats = self.budget.0.lock().expect("memory accounting lock");
         let was_retained = self.retained.load(Ordering::Relaxed);
@@ -993,10 +1010,45 @@ impl<T> OwnedVec<T> {
         &self,
         bytes: &[u8],
     ) -> Result<OwnedAllocation<u8>, crate::VMError> {
-        let mut copied =
-            OwnedAllocation::try_filled_copy_with_budget(bytes.len(), 0, &self.reservation.budget)?;
-        copied.copy_from_slice(bytes);
-        Ok(copied)
+        use crate::error::{ExecutionDeferral, VMError, VmDeferral};
+        let mut reservation = self.reservation.budget.reserve(bytes.len());
+        #[cfg(test)]
+        if REFUSE_OWNED_ALLOCATION_AFTER.with(|refuse| match refuse.get() {
+            Some(0) => {
+                refuse.set(None);
+                true
+            }
+            Some(remaining) => {
+                refuse.set(Some(remaining - 1));
+                false
+            }
+            None => false,
+        }) {
+            return Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                ExecutionDeferral::AllocationUnavailable,
+            )));
+        }
+        let mut values = Vec::new();
+        values.try_reserve_exact(bytes.len()).map_err(|_| {
+            VMError::Deferred(VmDeferral::ExecutionDeferred(
+                ExecutionDeferral::AllocationUnavailable,
+            ))
+        })?;
+        let cap = values.capacity();
+        if cap != bytes.len() {
+            reservation.resize_unpublished(cap);
+        }
+        values.extend_from_slice(bytes);
+        let values = {
+            reservation.resize_unpublished(cap.checked_add(bytes.len()).unwrap());
+            let values = values.into_boxed_slice();
+            reservation.resize_unpublished(bytes.len());
+            values
+        };
+        Ok(OwnedAllocation {
+            values,
+            reservation,
+        })
     }
 
     pub(crate) fn capacity(&self) -> usize {
@@ -1031,6 +1083,20 @@ impl<T> OwnedVec<T> {
         self.reservation
             .resize_active(self.values.capacity() * std::mem::size_of::<T>());
         Ok(())
+    }
+
+    pub(crate) fn try_push_reserved(&mut self, value: T) -> bool {
+        if self.values.len() == self.values.capacity() {
+            return false;
+        }
+        self.values.push(value);
+        true
+    }
+
+    #[inline]
+    pub(crate) fn push_under_prepared_capacity(&mut self, value: T) {
+        assert!(self.values.len() < self.values.capacity());
+        self.values.push(value);
     }
 
     pub(crate) fn insert_reserved(&mut self, index: usize, value: T) {
@@ -1205,6 +1271,36 @@ impl TestMemoryBudget {
 mod tests {
     use super::*;
     use crate::error::{VmDeferral, VmTrap};
+
+    #[test]
+    fn local_write_bytes_keep_the_original_owner_and_conversion_overlap() {
+        for len in [0, 1, 8, 65, 4096] {
+            let pool = MemoryBudget::new(8192);
+            let rows = OwnedVec::<usize>::try_with_capacity_in_budget(0, &pool)
+                .expect("empty row backing");
+            let retained = pool.reserve(13);
+            assert!(retained.try_retain());
+            let other = pool.reserve(17);
+            let bytes = vec![0xab; len];
+            let owned = rows.try_copy_bytes(&bytes).expect("copy payload");
+            assert_eq!(&*owned, bytes);
+            assert_eq!(pool.stats().active_bytes, 17 + len);
+            assert_eq!(pool.stats().retained_bytes, 13);
+            assert_eq!(pool.stats().peak_reserved_bytes, 30 + 2 * len);
+            drop(owned);
+            refuse_next_owned_allocation_for_test();
+            assert!(matches!(
+                rows.try_copy_bytes(&bytes),
+                Err(crate::VMError::Deferred(VmDeferral::ExecutionDeferred(
+                    crate::error::ExecutionDeferral::AllocationUnavailable
+                )))
+            ));
+            assert_eq!(pool.stats().active_bytes, 17);
+            assert_eq!(pool.stats().retained_bytes, 13);
+            drop((retained, other, rows));
+            assert_eq!(pool.stats().measured_resident_bytes(), 0);
+        }
+    }
 
     #[test]
     fn guard_budget_scope_charges_only_its_own_thread_to_a_private_budget() {

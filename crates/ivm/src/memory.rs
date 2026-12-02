@@ -1577,7 +1577,30 @@ impl Memory {
         }
     }
 
+    #[inline]
     fn append_read_range(
+        reads: &mut ReadLog,
+        data: &[u8],
+        recorder: Option<&DiagnosticMemoryAccessRecorder>,
+        addr: u64,
+        len: u64,
+        kind: DiagnosticMemoryAccessKind,
+    ) -> Result<(), VMError> {
+        #[cfg(test)]
+        if REFUSE_NEXT_READ_TRACKING.with(|refuse| refuse.replace(false)) {
+            return Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::AllocationUnavailable,
+            )));
+        }
+        let row = AccessRange { addr, len };
+        if recorder.is_none() && reads.try_append_reserved(row) {
+            return Ok(());
+        }
+        Self::append_observed_or_growing_read(reads, data, recorder, addr, len, kind)
+    }
+
+    #[inline(never)]
+    fn append_observed_or_growing_read(
         reads: &mut ReadLog,
         data: &[u8],
         recorder: Option<&DiagnosticMemoryAccessRecorder>,
@@ -1590,14 +1613,7 @@ impl Memory {
                 crate::error::ExecutionDeferral::AllocationUnavailable,
             ))
         };
-        #[cfg(test)]
-        if REFUSE_NEXT_READ_TRACKING.with(|refuse| refuse.replace(false)) {
-            return Err(unavailable());
-        }
         let row = AccessRange { addr, len };
-        if recorder.is_none() && reads.try_append_reserved(row) {
-            return Ok(());
-        }
         let replacement = reads.prepare_growth()?;
         if let Some(recorder) = recorder {
             let start = usize::try_from(addr).map_err(|_| unavailable())?;

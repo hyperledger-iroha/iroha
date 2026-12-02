@@ -164,9 +164,10 @@ impl Rows {
             .map_err(|_| unavailable())
     }
 
+    #[inline]
     pub(super) fn push_reserved(&mut self, row: WriteLogEntry) {
         match self {
-            Self::Local(rows) => rows.insert_reserved(rows.len(), row),
+            Self::Local(rows) => rows.push_under_prepared_capacity(row),
             Self::Funded(rows) => rows
                 .as_mut()
                 .expect("prepaid row backing")
