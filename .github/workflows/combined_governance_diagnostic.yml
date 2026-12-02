@@ -1,0 +1,327 @@
+name: Qualify merged signing, multisig registration and Spartan predecessor
+on:
+  push:
+    branches: [codex/ci-5688-combined-governance]
+    paths: [.github/workflows/combined_governance_diagnostic.yml]
+permissions:
+  contents: read
+jobs:
+  ci_image:
+    uses: hyperledger-iroha/iroha/.github/workflows/ci_image_preflight.yml@4d17da4bac834de9150be280cf2dfcfe2eb97d4e
+    permissions:
+      contents: read
+  public_lane_core:
+    name: Certified public-lane signing, historical replay and State controls
+    needs: ci_image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      SOURCE: 4d17da4bac834de9150be280cf2dfcfe2eb97d4e
+      TEST_NETWORK_TMP_DIR: /tmp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4d17da4bac834de9150be280cf2dfcfe2eb97d4e
+          persist-credentials: false
+      - name: Verify the immutable source before building
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          git diff --exit-code HEAD
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: rust-lane-1.99.1-node
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
+      - name: Build the signed Core telemetry libtest
+        run: |
+          set -euo pipefail
+          mkdir -p target/ci/governed-87-core
+          docker exec --env CARGO_BUILD_WARNINGS=deny --env CI --env GITHUB_ACTIONS iroha-core-tests \
+            cargo test --locked --target-dir target -p iroha_core --lib --features telemetry --no-run \
+            --message-format=json-render-diagnostics > target/ci/governed-87-core/cargo.jsonl
+      - name: Run selected Core tests and reproduce the state table inventory
+        run: |
+          set -euo pipefail
+          docker exec -i --env CI --env GITHUB_ACTIONS --env SOURCE iroha-core-tests python3 -I -S - <<'PYTHON'
+          """Verify one signed Core executable and publish two independently generated inventories."""
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+        
+          root = Path.cwd().resolve()
+          out = root / "target/ci/governed-87-core"
+          out.mkdir(parents=True, exist_ok=True)
+          inventory = root / "specs/state_table_inventory.json"
+          layouts = root / "specs/runtime_baseline_storage_layouts.tsv"
+          frozen = "f3c776c622a205bb01128bb9e141bf03bebc91b5cc93a517bfd67272f6aecc52"
+          source = os.environ["SOURCE"]
+          def digest(path):
+              with path.open("rb") as handle:
+                  return hashlib.file_digest(handle, "sha256").hexdigest()
+          def output(*args):
+              return subprocess.check_output(args, text=True).strip()
+        
+          assert output("git", "rev-parse", "HEAD") == source
+          tree = output("git", "rev-parse", "HEAD^{tree}")
+          initial = subprocess.check_output(["git", "show", "HEAD:specs/state_table_inventory.json"])
+          assert initial == inventory.read_bytes()
+          assert digest(layouts) == frozen
+          assert sum(not line.startswith("#") for line in layouts.read_text().splitlines()) == 458
+          rustc = output("rustc", "-Vv")
+          assert rustc.splitlines()[0].startswith("rustc 1.99.1 ")
+          artifacts = []
+          with (out / "cargo.jsonl").open() as stream:
+              for line in stream:
+                  message = json.loads(line)
+                  if message.get("reason") != "compiler-artifact":
+                      continue
+                  target = message["target"]
+                  if target["name"] == "iroha_core" and target["kind"] == ["lib"] and message["profile"]["test"] and message.get("executable"):
+                      assert Path(target["src_path"]).resolve(strict=True) == root / "crates/iroha_core/src/lib.rs"
+                      assert "telemetry" in message["features"]
+                      artifacts.append(message)
+          assert len(artifacts) == 1, "Cargo must emit one telemetry Core library test executable"
+          artifact, = artifacts
+          binary = Path(artifact["executable"]).resolve(strict=True)
+          assert binary.parent == root / "target/debug/deps"
+          assert os.access(binary, os.X_OK)
+          available = [line.removesuffix(": test") for line in output(binary, "--list").splitlines() if line.endswith(": test")]
+          (out / "compiler-artifact.json").write_text(json.dumps(artifact, indent=2) + "\n")
+          gen = "regenerate_state_table_inventory"
+          check = "tracked_inventory_matches_the_source"
+          printed = "print_qualified_native_world_schema_family_v1"
+          ordered = [
+              gen, check, gen, check,
+              "actual_table_catalog_admits_metadata_then_enforces_original_node_capacity",
+              "every_generated_raw_adapter_matches_its_declared_committed_encoder",
+              "generated_inventory_matches_exhaustive_typed_world_tables_and_trigger_owners",
+              "authority_registry_declares_every_owner_and_typed_canonical_schema",
+              "world_publication_slot_late_caught_panic_retains_every_writer_until_terminal_release",
+              "ordinary_world_capture_retains_deltas_events_catalog_and_releases_every_writer",
+              "world_delta_ignores_noop_touch_history_and_aborted_changes",
+              "complete_world_preparation_holds_every_inventory_writer_and_matches_direct_commit",
+              "world_publication_unwind_retains_both_admissions_until_original_fields_drop",
+              "lane_hook_activation_preserves_the_signing_binding_and_honors_restrictions_at_the_anchor",
+              "the_release_catalog_is_its_baseline_plus_its_additions",
+              "a_world_without_an_uninstalled_nested_member_restores_it_empty",
+              "public_lane_anchor_is_owned_by_the_global_post_state_and_rejects_substitution",
+              "witness_families_cover_every_witness_key_tag",
+              "state_hash_function_scan_lists_every_state_reader_that_returns_a_hash",
+              "newly_carried_signing_requires_public_activation_and_historical_topology_is_independent",
+              "selected_external_signature_requires_the_exact_anchored_definition_in_execution_and_evidence",
+              "original_lane_signatures_preserve_opaque_metadata_and_never_fall_back_under_selection",
+              "public_lane_original_archive_binds_roster_parameters_and_anchor",
+              "public_lane_signing_leaf_requires_one_canonical_network_and_height",
+              "certified_public_lane_uses_the_original_anchor_and_merges_under_the_current_enrollment",
+              "native_lane_stateless_checks_require_each_carriers_original_network_and_signature",
+              "child_retirement_selects_the_same_two_bindings_after_ordinary_retirement",
+              "executor_applies_the_selected_rules_to_the_multisig_envelope",
+              "baseline_registration_takes_the_lease_of_an_unregistered_anchor",
+              "derived_registration_refuses_a_foreign_anchor_and_keeps_its_lease",
+              "derived_registration_creates_the_named_account_without_moving_state",
+              "derived_registration_keeps_the_controller_admission_rules",
+              "only_the_account_changes_its_ttl_under_the_successor",
+              "spec_identity_matches_the_registered_controller",
+              "the_successor_rebinds_only_the_multisig_envelope_of_every_family",
+              "the_successor_composes_with_the_other_additions_in_both_orders",
+              "the_successor_composes_after_every_native_service",
+              "the_successor_keeps_the_containment_of_its_predecessor",
+              "an_unknown_predecessor_has_no_successor",
+              "a_certified_chain_refuses_the_takeover_once_the_successor_activates",
+              "governed_spartan_binds_the_taira_time_ironwood_ledger_and_rejects_mixed_interfaces",
+              "governed_spartan_requires_the_complete_selection_reserve_and_originals",
+              "only_the_installed_unload_is_a_completion_at_the_runtime_resolver",
+              "a_disable_checks_the_scoped_reserve_and_closes_new_funding_even_before_its_height",
+              "source_scan_classifies_every_domain_literal_and_construction_use",
+              "inventory_lists_every_registry_field_and_every_catalog_table",
+              "baseline_storage_layouts_stay_frozen",
+              "every_canonical_world_schema_has_closed_structural_evidence",
+              "closed_enrollment_preserves_exact_original_controller_revocation_and_generation",
+              "signed_enrollment_requires_exact_governed_service_storage_and_bindings",
+              "ordered_policy_changes_cannot_strand_original_mldsa87_revocation",
+              "mldsa87_key_snapshot_requires_selected_originals_and_validates_both_cuts",
+              "account_departure_retains_mldsa87_controller_and_replay_generation",
+              "selected_bls_controller_and_ordinary_bls_batch_use_their_own_verifiers",
+              "governed_signatures_bind_the_live_original_and_resist_stale_batch_prechecks",
+              "governed_mldsa87_activation_and_restore_require_the_selected_action_geometry",
+              "native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_exact",
+              printed,
+              "a_world_without_its_uninstalled_members_restores_them_empty",
+              "a_serving_baseline_snapshot_restores_uninstalled_authority_tables_empty",
+              "all_native_world_readers_match_default_state_and_retry_during_publication",
+              "authority_schema_family_verifies_original_certified_cuts_for_each_supported_prefix",
+          ]
+          carrier_prefix = "private_settlement::carrier::tests::"
+          carriers = sorted(t for t in available if t.startswith(carrier_prefix))
+          assert len(carriers) >= 10 and any(t.endswith("::signed_prepare_registration_binds_barrier_fee_and_complete_transaction") for t in carriers)
+          def identity(name):
+              matches = [test for test in available if test.split("::")[-1] == name]
+              assert len(matches) == 1, (name, matches)
+              return matches[0]
+          plan = [(identity(name), name) for name in ordered] + [(test, test.split("::")[-1]) for test in carriers]
+          receipts = []
+          failures = []
+          generated = []
+          for index, (test, name) in enumerate(plan, 1):
+              # Restore the signed inventory before the second generation. Comparing two
+              # outputs from the same preimage also exercises the actual write twice.
+              if name == gen and generated:
+                  inventory.write_bytes(initial)
+              args = [str(binary), test, "--exact", "--test-threads=1"]
+              if name in (gen, printed):
+                  args.append("--ignored")
+              if name == printed:
+                  args.append("--nocapture")
+              log = out / f"{index:02d}-{name}.log"
+              with log.open("wb") as f:
+                  rc = subprocess.run(args, stdout=f, stderr=subprocess.STDOUT).returncode
+              result = log.read_text(errors="replace")
+              ok = rc == 0 and "test result: ok. 1 passed; 0 failed; 0 ignored;" in result
+              receipts.append({"test": test, "argv": args[1:], "status": rc, "verified": ok, "log_sha256": digest(log)})
+              print(f"{'PASS' if ok else 'FAIL'} {test}", flush=True)
+              if not ok:
+                  failures.append(test)
+                  print("\n".join(result.splitlines()[-15:]), flush=True)
+              elif name == gen:
+                  copy = out / f"generated-{len(generated) + 1}.json"
+                  shutil.copyfile(inventory, copy)
+                  generated.append(copy)
+          assert len(generated) == 2 and generated[0].read_bytes() == generated[1].read_bytes(), "inventory reproduction failed"
+          shutil.copyfile(generated[0], out / "state_table_inventory.json")
+          assert digest(layouts) == frozen and inventory.read_bytes() == generated[0].read_bytes()
+          changed = set(output("git", "diff", "--name-only", "HEAD").splitlines())
+          assert changed <= {"specs/state_table_inventory.json"}, changed
+          record = {"commit": source, "tree": tree, "rustc": rustc, "package_id": artifact["package_id"], "features": artifact["features"],
+                    "sha256": {"libtest": digest(binary), "Cargo.lock": digest(root / "Cargo.lock"), "frozen_storage": frozen,
+                               "source_inventory": hashlib.sha256(initial).hexdigest(), "generated_inventory": digest(generated[0])},
+                    "frozen_storage_positions": 458, "tests": receipts}
+          (out / "verified-coverage.json").write_text(json.dumps(record, indent=2) + "\n")
+          if failures:
+              sys.exit(f"Failed exact tests: {failures}")
+          PYTHON
+      - name: Retain native inventory, test receipts and source identity
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: public-lane-core-inventory
+          path: target/ci/governed-87-core/
+          if-no-files-found: error
+          retention-days: 7
+  hc816:
+    name: Native lane-execution and global-merge signing mutations
+    needs: ci_image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      SOURCE: 4d17da4bac834de9150be280cf2dfcfe2eb97d4e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4d17da4bac834de9150be280cf2dfcfe2eb97d4e
+          persist-credentials: false
+      - name: Verify signed source identity
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          git diff --exit-code HEAD
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: core-mutation-1.99.1-hc816
+          workspaces: ". -> target/sumeragi-core-mutants/job0"
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
+      - name: Compile the baseline and mutant and verify the exact registered cause
+        run: |
+          set -euo pipefail
+          docker exec --env CARGO_BUILD_JOBS=2 --env CARGO_BUILD_WARNINGS=deny --env CI --env GITHUB_ACTIONS iroha-core-tests \
+            python3 scripts/sumeragi_mutation_gate.py --core --core-profile test --only HC816,HC817 --strict --jobs 1 --timeout-build 7200
+          python3 -I -S - <<'PYTHON'
+          import json
+          from pathlib import Path
+          report = json.loads(Path("target/sumeragi-core-mutants/report.json").read_bytes())
+          summary = report["summary"]
+          assert summary["source"] == "pass" and summary["baseline"] == "pass", summary
+          expected = {
+              "HC816": "sumeragi::lanes::evidence::tests::selected_external_signature_requires_the_exact_anchored_definition_in_execution_and_evidence",
+              "HC817": "sumeragi::lanes::merge::tests::governed_signing::certified_public_lane_uses_the_original_anchor_and_merges_under_the_current_enrollment",
+          }
+          assert summary["mutations"] == len(expected) and set(summary["killed_by_test"]) == set(expected), summary
+          assert {(row["id"], tuple(row["named"]["required_failed"])) for row in report["mutations"]} == {(key, (case,)) for key, case in expected.items()}
+          assert not any(summary[key] for key in ("killed_by_scenario_only", "survived", "error")), summary
+          PYTHON
+      - name: Retain the exact mutation and baseline evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: public-lane-hc816-hc817
+          path: |
+            target/sumeragi-core-mutants/report.json
+            target/sumeragi-core-mutants/logs
+          if-no-files-found: error
+          retention-days: 7
+  strict_clippy:
+    name: Strict Clippy (${{ matrix.target }})
+    needs: ci_image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: Core telemetry
+            cache: rust-lane-1.99.1-node
+          - target: Network functional
+            cache: rust-network-1.99.1-integration
+    env:
+      SOURCE: 4d17da4bac834de9150be280cf2dfcfe2eb97d4e
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4d17da4bac834de9150be280cf2dfcfe2eb97d4e
+          persist-credentials: false
+      - name: Validate the signed source checkout
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          git diff --exit-code HEAD
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: ${{ matrix.cache }}
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
+      - name: Check the owning Cargo target with warnings denied
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            'Core telemetry') selection=(-p iroha_core --lib --tests --features telemetry) ;;
+            'Network functional') selection=(-p integration_tests --test network_functional) ;;
+            *) exit 1 ;;
+          esac
+          docker exec --env CARGO_BUILD_WARNINGS=deny --env CI --env GITHUB_ACTIONS iroha-core-tests \
+            cargo clippy --locked "${selection[@]}" -- -D warnings
