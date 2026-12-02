@@ -9434,7 +9434,7 @@ fn collect_dynamic_access_hints(
                     ir::Instr::StateScan {
                         dynamic_access_hint: hint,
                         ..
-                    } => hint,
+                    } => hint.as_ref(),
                     _ => continue,
                 };
                 ivm_abi::access_hints::validate_dynamic_access_hint_v1(hint).map_err(|error| {

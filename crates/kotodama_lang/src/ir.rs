@@ -1004,7 +1004,7 @@ pub enum Instr {
         after: Temp,
         limit: Temp,
         /// Exact declared-map provenance; every scan examines at most 64 candidates.
-        dynamic_access_hint: DynamicAccessHint,
+        dynamic_access_hint: Box<DynamicAccessHint>,
     },
     /// Decode a canonical map key from a `Vec<StatePath>` scan result.
     /// The declared map base remains a `Name`.
@@ -4476,7 +4476,7 @@ fn lower_state_page_intrinsic(
         base: path,
         after,
         limit,
-        dynamic_access_hint: DynamicAccessHint {
+        dynamic_access_hint: Box::new(DynamicAccessHint {
             base_key: format!(
                 "{}{base_name}",
                 kotodama_surface::source_policy::V1_DYNAMIC_ACCESS_BASE_PREFIX
@@ -4484,7 +4484,7 @@ fn lower_state_page_intrinsic(
             key_type: semantic::type_name(&key_ty),
             bound_kind: if take { "take" } else { "page" }.into(),
             max_keys: 64,
-        },
+        }),
     });
     let items = emit_list_allocation(ctx, &list_ty, 0);
     emit_store64_imm(ctx, items, 0, count);
