@@ -58,6 +58,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -IBS diagnostic/.github/scripts/qualify_compiler_list.py authenticate
+      - name: Prepare the same candidate locally if the hosted image changed
+        run: python3 -IBS diagnostic/.github/scripts/qualify_compiler_list.py prepare-candidate
       - name: Compile and identify the authenticated original IVM benchmark
         working-directory: baseline
         env: &frozen

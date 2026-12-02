@@ -51,14 +51,15 @@ def initialize():
     require(tuple(n for n in policy["REPRESENTATIVE_BENCHMARKS"] if n.startswith(("kotodama_phase_","kotodama_list_")))==NAMES,"registered row inventory")
     return ws,policy,transfer
 
-def receipt(ws,t,folder):
+def receipt(ws,t,folder,allow_image_change=False):
     r=t["load"](folder/"manifest.json")
     require(t["sha"](folder/"manifest.json")==MANIFEST,"producer manifest digest")
     require(r["lane"]=="ivm" and r["build_attempt"]==1,"producer lane/attempt")
     producer=dict(r["source"]);current=t["source_identity"](ws/"candidate",MERGE)
     require(producer.pop("run")==str(RUN),"producer run")
     require(current.pop("run")==os.environ["GITHUB_RUN_ID"]!=str(RUN),"independent measuring run")
-    require(current==producer and producer["tree"]==TREE,"candidate tree, lock, runner image, package path or toolchain differs")
+    different={key for key in current.keys()|producer.keys() if current.get(key)!=producer.get(key)}
+    require(producer["tree"]==TREE and (not different or (allow_image_change and different=={"image_version"})),f"candidate build environment differs: {sorted(different)}")
     return r
 
 def archive(ws,t,report,folder):
@@ -76,7 +77,7 @@ def archive(ws,t,report,folder):
     with zipfile.ZipFile(input_zip) as z:
         content=z.read("manifest.json");require(hashlib.sha256(content).hexdigest()==MANIFEST,"downloaded manifest")
         (folder/"manifest.json").write_bytes(content)
-        record=receipt(ws,t,folder)
+        record=receipt(ws,t,folder,allow_image_change=True)
         target=Path(os.environ["CARGO_TARGET_DIR"])
         files=t["needed_files"](record,target)
         remaining={"dep-"+d for d in files.values()}|{"executable","dep-info"}
@@ -84,7 +85,10 @@ def archive(ws,t,report,folder):
         for name in sorted(remaining):
             with z.open(name) as src,(folder/name).open("xb") as dst:shutil.copyfileobj(src,dst)
     shutil.copyfile(folder/"manifest.json", report/"official-candidate-manifest.json")
-    save(report/"provenance.json",{"signed_source":SIGNED,"effective_commit":MERGE,"tree":TREE,"producer_run":RUN,"producer_job":JOB,"artifact":ART,"archive_sha256":ARCHIVE,"manifest_sha256":MANIFEST,"measuring_run":os.environ["GITHUB_RUN_ID"],"runner":os.environ["RUNNER_NAME"],"boot_id":Path("/proc/sys/kernel/random/boot_id").read_text().strip()})
+    prior_image=record["source"]["image_version"]
+    current_image=os.environ["ImageVersion"]
+    print(f"Official producer image {prior_image}; measuring image {current_image}", flush=True)
+    save(report/"provenance.json",{"producer_image":prior_image,"measuring_image":current_image,"uses_official_executable":prior_image==current_image,"signed_source":SIGNED,"effective_commit":MERGE,"tree":TREE,"producer_run":RUN,"producer_job":JOB,"artifact":ART,"archive_sha256":ARCHIVE,"manifest_sha256":MANIFEST,"measuring_run":os.environ["GITHUB_RUN_ID"],"runner":os.environ["RUNNER_NAME"],"boot_id":Path("/proc/sys/kernel/random/boot_id").read_text().strip()})
 
 def replay(ws,t,folder):
     root=ws/"candidate";target=Path(os.environ["CARGO_TARGET_DIR"]);r=receipt(ws,t,folder)
@@ -110,6 +114,23 @@ def main():
     if cmd=="authenticate":
         report.mkdir();require(not criterion.exists(),"dirty Criterion home")
         archive(ws,t,report,folder)
+    elif cmd=="prepare-candidate":
+        comparison=t["load"](report/"provenance.json")
+        if comparison["uses_official_executable"]:
+            print("Official artifact matches the full measuring environment")
+        else:
+            print("Preparing the exact candidate on the measuring VM after a hosted image change",flush=True)
+            target=Path(os.environ["CARGO_TARGET_DIR"]).resolve(); local=folder.with_name("current-image-candidate-ivm")
+            require(not target.exists(),"dirty measuring target before candidate preparation")
+            checksum=t["prepare"]("ivm",local,MERGE)
+            r=t["load"](local/"manifest.json");original=t["load"](folder/"manifest.json")
+            require(r["source"]==t["source_identity"](ws/"candidate",MERGE),"same-VM candidate source receipt")
+            require(r["artifact"]["source_sha256"]==original["artifact"]["source_sha256"] and r["artifact"]["profile"]==original["artifact"]["profile"] and r["artifact"]["features"]==original["artifact"]["features"],"canonical benchmark compilation differs")
+            require(r["launch"]["argv"]==original["launch"]["argv"] and r["launch"]["cwd"]==original["launch"]["cwd"],"canonical benchmark launch differs")
+            shutil.copyfile(local/"manifest.json",report/"measured-candidate-manifest.json")
+            save(report/"same-vm.json",{"manifest_sha256":checksum,"boot_id":Path("/proc/sys/kernel/random/boot_id").read_text().strip(),"executable_sha256":r["artifact"]["executable_sha256"],"official_executable_sha256":original["artifact"]["executable_sha256"]})
+            require(not criterion.exists(),"candidate preparation produced measurements")
+            target.rename(ws/"prepared-kotodama-candidate")
     elif cmd=="base-receipt":
         target=ws/"target-kotodama-baseline";os.chdir(ws/"baseline")
         rows=[json.loads(line) for line in (report/"frozen-build.jsonl").read_bytes().splitlines()]
@@ -122,7 +143,13 @@ def main():
         require(all(not (criterion/name/"candidate").exists() for name in NAMES),"stale candidate evidence")
         for current in criterion.glob("*/new"):shutil.rmtree(current)
         require(not any(criterion.rglob("new")),"stale current evidence")
-    elif cmd=="candidate":replay(ws,t,folder)
+    elif cmd=="candidate":
+        if t["load"](report/"provenance.json")["uses_official_executable"]:
+            replay(ws,t,folder)
+        else:
+            same_vm=t["load"](report/"same-vm.json")
+            require(Path("/proc/sys/kernel/random/boot_id").read_text().strip()==same_vm["boot_id"],"candidate build/measurement VM mismatch")
+            t["measure"]("ivm",folder.with_name("current-image-candidate-ivm"),MERGE,same_vm["manifest_sha256"])
     elif cmd=="compare":
         orig=p["read_criterion_base"](criterion,NAMES);meas=p["read_current_samples"](criterion,NAMES)
         for n in NAMES:
