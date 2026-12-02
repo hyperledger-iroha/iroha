@@ -209,6 +209,18 @@ def test_mochi_gui_rejects_changed_arch_package_before_extraction(tmp_path: Path
     assert not output.exists()
 
 
+def test_norito_rpc_owner_runs_in_the_swap_backed_qualified_container():
+    job = jobs((WORKFLOWS / "pr.yml").read_text())["norito_rpc_verify"]
+    assert "    container:" not in job
+    start = job.index("uses: ./.github/actions/start-core-test-container")
+    qualified = job.index(IMAGE, start)
+    shell = job.index("shell: bash ci/run_core_test_step.sh {0}", qualified)
+    assert job.index(
+        "run: cargo run --locked --jobs 1 -p xtask --features dev-tools --bin xtask -- norito-rpc-verify",
+        shell,
+    ) > shell
+
+
 def test_qualified_openssh_is_only_mounted_for_the_cli_package():
     source = (WORKFLOWS / "pr.yml").read_text()
     option = "openssh-client: ${{ contains(format(',{0},', matrix.packages), ',iroha_cli_lib,') }}"

@@ -263,15 +263,17 @@ jobs:
   norito_rpc_verify:
     needs: ci_image
     runs-on: ubuntu-latest
-    container:
-      image: ${{ needs.ci_image.outputs.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-on-failure: "true"
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
       - name: Norito-RPC fixture parity
-        run: cargo run --locked -p xtask --features dev-tools --bin xtask -- norito-rpc-verify
+        shell: bash ci/run_core_test_step.sh {0}
+        run: cargo run --locked --jobs 1 -p xtask --features dev-tools --bin xtask -- norito-rpc-verify
 
   numeric_v1_architecture_parity:
     name: Numeric V1 parity (${{ matrix.runner }})
