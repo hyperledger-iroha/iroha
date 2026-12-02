@@ -1,0 +1,20 @@
+{
+  "baseline_tree": "445885f2df4603190ccccce50fde44c7f7f04473",
+  "inputs": {
+    "Cargo.lock": "ab7e314cc0c9543e0805d319ae090641e7da8cb5fdd586bbcd0a929c3a75fd31",
+    "crates/ivm/benches/bench_kotodama.rs": "bf62f4e63a766d61b74f649bb5cd9d4c75c19f137927610f51a68ef3fb6fd1ef",
+    "crates/ivm/src/cache_memory.rs": "6792d4a4355a9e2582e6c17422b13dbcc22881f874176c00e7ed635ab277dc7e",
+    "crates/ivm/src/host/syscall_context.rs": "3544fa4dc09886af9f6d66263c05d7b027d92ddbed950a384427921cca266d55",
+    "crates/ivm/src/list.rs": "d79323b871ab8c33304962b8f159fe407e59cc4a5a525d6a4dd811f50502631c",
+    "crates/ivm/src/memory.rs": "23ffbf4f7f1a898dcdef463ac6193b424330514b59c812932d2d134aa4c35bda",
+    "crates/ivm/src/memory/read_log.rs": "98bbbf994f5d01febf78b2b1e194728b3d63bf492f0f45f97a7b65c1fffcbc50",
+    "crates/ivm/src/memory/write_log.rs": "9a87488578c4c83335112231197a4972578023eb6ad747541d2b6e71632ba1d9",
+    "crates/ivm/src/memory/write_log/tests.rs": "749a1fbaa3f1c8dc6e3f7857df1cb39795169811f2b14e372f3fece70f458f3a",
+    "scripts/check_kotodama_perf.py": "f0dd978a568468f87316f5b499bef0cefd0071fe723ae266214b576ce6f791ba",
+    "scripts/kotodama_baseline_rustc.py": "27e1cb2801c698dc66e2e41a4b6212034f8e4fbd17feb2ece70d9f18cd601776",
+    "scripts/kotodama_candidate_benches.py": "2d6b8db0d12df3773328d7be87f670c34a40cf9afdf9b0fb550a5867f04e2517"
+  },
+  "parent": "ecf5a7022d61d4a3f60847e89b007796f1c4db55",
+  "source": "e63e561bd56ac26cc733c1e656758d2c748d4811",
+  "tree": "12c87140bf1fb329420f99a0a9e0e14f0658a85c"
+}
