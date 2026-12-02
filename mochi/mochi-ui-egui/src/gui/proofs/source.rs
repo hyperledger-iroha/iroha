@@ -244,21 +244,35 @@ fn offset(text: &str, location: &SourceLocation) -> Option<usize> {
     )
 }
 
-/// The clause keyword that opens the parenthesis `offset` stands in, on the same line.
+/// Find the clause whose opening parenthesis encloses the verifier's source position.
 fn enclosing_clause(text: &str, offset: usize) -> Option<usize> {
-    let line = text[..offset].rfind('\n').map_or(0, |index| index + 1);
-    let prefix = &text[line..offset];
-    CLAUSES
-        .iter()
-        .filter_map(|word| prefix.rfind(word))
-        .filter(|at| {
-            let before = prefix[..*at].chars().next_back();
-            let after = &prefix[*at..];
-            before.is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
-                && after.matches('(').count() > after.matches(')').count()
-        })
-        .max()
-        .map(|at| line + at)
+    let first = text.ceil_char_boundary(offset.saturating_sub(MAX_CLAUSE));
+    let prefix = &text[first..offset];
+    let identifier = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let mut closed = 0_usize;
+    for (at, ch) in prefix.char_indices().rev() {
+        match ch {
+            ';' | '{' | '}' => break,
+            ')' => closed += 1,
+            '(' if closed > 0 => closed -= 1,
+            '(' => {
+                let before = prefix[..at].trim_end();
+                let head = before.trim_end_matches(identifier);
+                let word = &before[head.len()..];
+                if CLAUSES.contains(&word) {
+                    return Some(first + head.len());
+                }
+                // A named invariant places its name between the keyword and the condition.
+                let before_name = head.trim_end();
+                let head = before_name.trim_end_matches(identifier);
+                if !word.is_empty() && &before_name[head.len()..] == "invariant" {
+                    return Some(first + head.len());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Bytes of the clause or expression a location points at: `ensures( … )` including its balanced
@@ -310,8 +324,9 @@ pub(super) fn excerpt(text: &str, location: &SourceLocation) -> Vec<ExcerptLine>
     let Some(marked) = clause(text, location) else {
         return Vec::new();
     };
-    let last = location.line + text[marked.clone()].matches('\n').count();
-    let first = location.line.saturating_sub(CONTEXT).max(1);
+    let first_marked = 1 + text[..marked.start].matches('\n').count();
+    let last = first_marked + text[marked.clone()].matches('\n').count();
+    let first = first_marked.saturating_sub(CONTEXT).max(1);
     let mut start = 0;
     let mut out = Vec::new();
     for (index, line) in text.split('\n').enumerate() {
@@ -350,6 +365,7 @@ mod tests {
 
     const SAVINGS: &str = include_str!("../../../../fixtures/proofs/savings.ko");
     const AUCTION: &str = include_str!("../../../../fixtures/proofs/auction.ko");
+    const TWO_LINE_PLEDGE: &str = "ensures(ledger::asset::balance(account: seller, asset_definition: currency) ==\n            old(ledger::asset::balance(account: seller, asset_definition: currency)) + old(highest))";
 
     fn at(text: &str, needle: &str) -> SourceLocation {
         let offset = text.find(needle).unwrap();
@@ -383,10 +399,22 @@ mod tests {
         assert_eq!(marked(AUCTION, "size * days * days"), "size * days * days");
         // The verifier points at the condition; the whole clause around it is marked.
         for needle in ["ensures(ledger", "ledger::asset::balance("] {
-            let wide = marked(AUCTION, needle);
-            assert!(wide.starts_with("ensures(ledger") && wide.ends_with("old(highest))"));
-            assert_eq!(wide.matches('\n').count(), 1, "spans two lines");
+            assert_eq!(marked(TWO_LINE_PLEDGE, needle), TWO_LINE_PLEDGE);
         }
+        let formatted = marked(AUCTION, "ensures(\n");
+        assert!(
+            formatted.starts_with("ensures(\n")
+                && formatted.ends_with("+ old(highest),\n        )")
+        );
+        assert_eq!(formatted.lines().count(), 5);
+        for needle in ["ledger::asset::balance(", "old(highest),"] {
+            assert_eq!(marked(AUCTION, needle), formatted);
+        }
+        assert_eq!(marked("my_ensures(\n    owed\n)", "owed"), "owed");
+        assert_eq!(
+            marked("requires(ok) {\n    return balance(owner);\n}", "balance"),
+            "balance(owner)"
+        );
         assert_eq!(
             marked(SAVINGS, "sum(balances) == total"),
             "invariant backed(sum(balances) == total)"
@@ -417,7 +445,7 @@ mod tests {
 
     #[test]
     fn excerpts_keep_context_and_mark_only_the_clause() {
-        let lines = excerpt(AUCTION, &at(AUCTION, "ensures(ledger"));
+        let lines = excerpt(TWO_LINE_PLEDGE, &at(TWO_LINE_PLEDGE, "ensures(ledger"));
         let marked = lines
             .iter()
             .filter(|line| line.marked.is_some())
@@ -429,6 +457,16 @@ mod tests {
             &marked[1].text[second],
             "old(ledger::asset::balance(account: seller, asset_definition: currency)) + old(highest))"
         );
+        let lines = excerpt(AUCTION, &at(AUCTION, "ledger::asset::balance("));
+        assert_eq!(lines, excerpt(AUCTION, &at(AUCTION, "ensures(\n")));
+        let marked: Vec<_> = lines
+            .iter()
+            .filter_map(|line| line.marked.as_ref().map(|range| &line.text[range.clone()]))
+            .collect();
+        assert_eq!(marked.len(), 5);
+        assert_eq!(marked[0], "ensures(");
+        assert_eq!(marked[3], "+ old(highest),");
+        assert_eq!(marked[4], ")");
         assert!(lines.len() <= MAX_LINES && lines.len() > 6);
         assert!(
             lines

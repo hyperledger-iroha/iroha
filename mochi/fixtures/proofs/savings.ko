@@ -1,6 +1,9 @@
 seiyaku Savings {
     permission Operator;
-    error enum SavingsError { NotPositive = 1, Insufficient = 2 }
+    error enum SavingsError {
+        NotPositive = 1,
+        Insufficient = 2,
+    }
 
     state StateMap<AccountId, quantity> balances;
     state quantity total;
@@ -30,7 +33,11 @@ seiyaku Savings {
         total = total - amount;
     }
 
-    kotoage fn move_between(AccountId source, AccountId destination, quantity amount) authorize(Operator)
+    kotoage fn move_between(
+        AccountId source,
+        AccountId destination,
+        quantity amount,
+    ) authorize(Operator)
         requires(amount > 0, SavingsError::NotPositive)
         requires(balances.get(source).unwrap_or(0) >= amount, SavingsError::Insufficient)
         ensures(total == old(total))
