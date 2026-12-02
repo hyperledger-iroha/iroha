@@ -756,7 +756,9 @@ Irohad::RunResult Irohad::initOrderingGate() {
       log_manager_->getChild("Ordering"),
       inter_peer_client_factory_,
       std::chrono::milliseconds(config_.getProposalCreationTimeout()),
-      config_.syncing_mode);
+      config_.syncing_mode,
+      std::chrono::minutes(config_.mst_expiration_time.value_or(
+          kMstExpirationTimeDefault)));
   log_->info("[Init] => init ordering gate - [{}]",
              logger::boolRepr(bool(ordering_gate)));
   return {};

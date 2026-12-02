@@ -48,7 +48,9 @@ namespace iroha {
               proposal_factory,
           std::shared_ptr<ametsuchi::TxPresenceCache> tx_cache,
           logger::LoggerPtr log,
-          size_t number_of_proposals = 3);
+          size_t number_of_proposals = 3,
+          std::chrono::minutes mst_expiration_time =
+              std::chrono::minutes(24 * 60));
 
       ~OnDemandOrderingServiceImpl() override;
 
