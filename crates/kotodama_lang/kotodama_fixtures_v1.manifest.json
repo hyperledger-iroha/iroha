@@ -4853,6 +4853,8 @@
         "propagation_reallocates_failure_when_the_success_layout_changes",
         "typed_query_page_lowers_to_one_host_call_and_two_typed_handles",
         "native_json_lowers_to_one_schema_bound_build_and_one_word_table",
+        "data_refs_retain_canonical_decimal_text_across_the_host_word_boundary",
+        "list_stores_keep_leaf_handles_and_flatten_even_single_field_products",
         "list_layout_flattens_nested_sum_handles_to_one_word",
         "list_len_and_enumerate_materialize_source_int_values",
         "list_get_converts_an_arbitrary_width_index_only_after_bounds_proof",
@@ -4939,8 +4941,8 @@
         "wrapping_builtins_have_distinct_ir",
         "durable_list_reads_are_not_cached"
       ],
-      "test_names_sha256": "be9c65a0d4d4e89d6324213718fb7c26f18ecef5ece89b1adb05e5a79e8713b8"
+      "test_names_sha256": "b623a86168b79418dc14db26aaea48ff37cc5da9d87c54e52e46e1752e5dae24"
     }
   ],
-  "test_inventory_sha256": "8140adce79ea4505770782bcf486c871d6a5d4e8a382989117d6f599baf94ecc"
+  "test_inventory_sha256": "503431a95d312b218df34df10739f4c0b3074f405649cf3c47e7f85e5c4a6db7"
 }

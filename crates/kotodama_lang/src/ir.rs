@@ -1258,7 +1258,7 @@ pub enum DataRefKind {
     Quantity,
 }
 fn pointer_kind_for_type(ty: &Type) -> Option<DataRefKind> {
-    match semantic::resolve_struct_type(ty) {
+    match ty {
         Type::AccountId => Some(DataRefKind::Account),
         Type::AssetDefinitionId => Some(DataRefKind::AssetDef),
         Type::AssetId => Some(DataRefKind::AssetId),
@@ -1943,15 +1943,23 @@ fn store_list_element(
     element: Temp,
     element_ty: &Type,
 ) {
-    let word_types = runtime_value_word_types(element_ty);
-    let mut words = Vec::with_capacity(word_types.len());
-    collect_function_value_words(ctx, element, element_ty, &mut words);
-    if words.len() != word_types.len() {
-        ctx.record_error("internal error: List element word count mismatch".into());
-        return;
-    }
+    // Products flatten into their constituent words. Every other List element
+    // already is its complete ABI word, including validated sum and List handles.
+    let mut flattened;
+    let words = if matches!(element_ty, Type::Struct { .. } | Type::Tuple(_)) {
+        let expected = runtime_value_word_types(element_ty).len();
+        flattened = Vec::with_capacity(expected);
+        collect_function_value_words(ctx, element, element_ty, &mut flattened);
+        if flattened.len() != expected {
+            ctx.record_error("internal error: List element word count mismatch".into());
+            return;
+        }
+        &flattened[..]
+    } else {
+        std::slice::from_ref(&element)
+    };
     let slot = emit_list_slot_base(ctx, list, index, words.len());
-    for (word_index, word) in words.into_iter().enumerate() {
+    for (word_index, &word) in words.iter().enumerate() {
         let address = emit_list_word_address(ctx, slot, word_index);
         ctx.current_instr(Instr::Store64 {
             address,
@@ -6891,7 +6899,12 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                     ));
                     DataRefKind::Int
                 });
-            emit_data_ref_into(ctx, t, kind, n.to_string());
+            // Ordinary word-sized literals have the same canonical decimal text
+            // as arbitrary-precision values and can use the integer formatter.
+            let literal = n
+                .try_to_i64()
+                .map_or_else(|| n.to_string(), |value| value.to_string());
+            emit_data_ref_into(ctx, t, kind, literal);
             t
         }
         semantic::ExprKind::DecimalLiteral { value, .. } => {
@@ -8944,6 +8957,72 @@ mod tests {
                 .all(|instruction| !matches!(instruction, Instr::JsonObject { .. }))
         );
     }
+    #[test]
+    fn data_refs_retain_canonical_decimal_text_across_the_host_word_boundary() {
+        let mut context = LowerCtx::new(Type::Unit, 64, HashMap::new(), HashMap::new());
+        let block = context.new_label();
+        context.start_block(block);
+        let wide = format!("-{}", "9".repeat(1200));
+        for text in [
+            "0",
+            "-1",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "9223372036854775808",
+            "-9223372036854775809",
+            &wide,
+        ] {
+            let literal = TypedExpr {
+                expr: semantic::ExprKind::IntLiteral(text.parse().expect("bounded integer")),
+                ty: Type::Int,
+            };
+            let value = lower_expr(&mut context, &literal, &mut HashMap::new());
+            assert!(matches!(
+                context.current.as_ref().unwrap().instrs.last(),
+                Some(Instr::DataRef { dest, kind: DataRefKind::Int, value: digits })
+                    if *dest == value && digits == text
+            ));
+        }
+        assert!(context.error.is_none());
+    }
+
+    #[test]
+    fn list_stores_keep_leaf_handles_and_flatten_even_single_field_products() {
+        for (ty, words, leaf) in [
+            (Type::Int, 1, true),
+            (Type::Option(Box::new(Type::Int)), 1, true),
+            (Type::List(Box::new(Type::Int), 8), 1, true),
+            (Type::Tuple(vec![Type::Int].into()), 1, false),
+            (Type::Tuple(vec![Type::Int, Type::Bool].into()), 2, false),
+            (Type::Tuple(vec![].into()), 1, false),
+        ] {
+            let mut context = LowerCtx::new(Type::Unit, 64, HashMap::new(), HashMap::new());
+            let block = context.new_label();
+            context.start_block(block);
+            let list = context.new_temp();
+            let index = context.new_temp();
+            let element = context.new_temp();
+            store_list_element(&mut context, list, index, element, &ty);
+            let values = context
+                .current
+                .as_ref()
+                .unwrap()
+                .instrs
+                .iter()
+                .filter_map(|instruction| {
+                    if let Instr::Store64 { value, .. } = instruction {
+                        Some(*value)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(values.len(), words);
+            assert_eq!(values.contains(&element), leaf);
+            assert!(context.error.is_none());
+        }
+    }
+
     #[test]
     fn list_layout_flattens_nested_sum_handles_to_one_word() {
         let nested = Type::List(
