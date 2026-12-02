@@ -105,6 +105,83 @@ fn owned_borrowed_and_native_boxed_paths_reject_private_global_control_before_ef
 }
 
 #[test]
+fn private_enrollment_requires_the_selected_root_and_exact_original_member_operation() {
+    use iroha_data_model::transaction::{FeePaymentIntent, TransactionBuilder};
+    use iroha_test_samples::ALICE_KEYPAIR;
+
+    let operation = SetMlDsa87TransactionKeyV1 {
+        expected_generation: 0,
+        key_digest: Some(Hash::new(b"private root signing enrollment")),
+    };
+    let instruction = InstructionBox::from(operation.clone());
+    for selected in [false, true] {
+        let (mut state, ds) = private_state();
+        state
+            .world
+            .set_parameter_for_testing(
+                crate::sumeragi::test_chain::crypto_fixture_policy()
+                    .into_parameter()
+                    .unwrap(),
+            )
+            .unwrap();
+        if selected {
+            crate::runtime::activate_additions_for_testing(
+                &state.world,
+                "iroha.transaction.mldsa87.v1",
+            )
+            .unwrap();
+        }
+        let mut block = state.block(header(2));
+        let mut tx = block.transaction();
+        bind_scope(&mut tx, ds);
+        assert!(ensure_instruction_scope(&instruction, &mut tx).is_err());
+        let signed = TransactionBuilder::new(
+            *tx.network_id(),
+            ALICE_ID.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([instruction.clone()])
+        .sign(ALICE_KEYPAIR.private_key());
+        tx.current_tx_hash = Some(signed.hash());
+        tx.current_network_entrypoint_hash = Some(signed.hash_as_entrypoint());
+        tx.tx_call_hash = Some(Hash::from(signed.hash_as_entrypoint()));
+        tx.current_entrypoint_index = Some(0);
+        tx.mldsa87_enrollment = crate::runtime::mldsa87_transaction::capture_enrollment(
+            &mut tx,
+            &signed,
+            &ALICE_ID,
+            &instruction,
+            0,
+            true,
+        )
+        .unwrap();
+        assert!(tx.mldsa87_enrollment.is_some());
+        let different = SetMlDsa87TransactionKeyV1 {
+            key_digest: None,
+            ..operation
+        };
+        assert!(ensure_instruction_scope(&different.into(), &mut tx).is_err());
+        let scope = execution_root_scope(&mut tx).unwrap();
+        assert!(ensure_private_instruction(&instruction, &mut tx, scope, ds, 1).is_err());
+        bind_scope(&mut tx, DataSpaceId::UNIVERSAL);
+        assert!(ensure_instruction_scope(&instruction, &mut tx).is_err());
+        bind_scope(&mut tx, ds);
+        assert_eq!(
+            ensure_instruction_scope(&instruction, &mut tx).is_ok(),
+            selected
+        );
+        if selected {
+            instruction.clone().execute(&ALICE_ID, &mut tx).unwrap();
+            use crate::state::WorldReadOnly as _;
+            use mv::storage::StorageReadOnly as _;
+            let stored = tx.world.mldsa87_transaction_keys().get(&ALICE_ID).unwrap();
+            assert_eq!(stored.generation.get(), 1);
+            assert_eq!(stored.key_digest, operation.key_digest);
+        }
+    }
+}
+
+#[test]
 fn parameter_control_cannot_hide_in_deferred_multisig_or_an_unknown_local_target() {
     let (state, ds) = private_state();
     let mut block = state.block(header(2));

@@ -3,7 +3,10 @@
 use iroha_data_model::{
     ValidationFail,
     block::consensus::SumeragiRootScope,
-    isi::{GrantBox, InstructionBox, Log, RevokeBox, SetParameter},
+    isi::{
+        GrantBox, InstructionBox, Log, RevokeBox, SetParameter,
+        mldsa87_transaction_key::SetMlDsa87TransactionKeyV1,
+    },
 };
 use iroha_executor_data_model::isi::multisig::MultisigInstructionBox;
 
@@ -250,6 +253,35 @@ fn ensure_private_instruction(
     }
     if let Some(result) = crate::runtime::child_admin::review_scope(instruction, state) {
         return result;
+    }
+    if let Some(operation) = instruction
+        .as_any()
+        .downcast_ref::<SetMlDsa87TransactionKeyV1>()
+    {
+        // The operation names no destination. Its original signer owns a row in
+        // this root's selected table. Native execution separately enforces the
+        // generation and any restrictions on installation or revocation.
+        if depth != 0
+            || state
+                .mldsa87_enrollment
+                .as_ref()
+                .and_then(|source| source.original_member(operation))
+                .is_none()
+        {
+            return Err(denied(
+                "private enrollment requires its original member's sole signed operation",
+            ));
+        }
+        let selection = state.world.runtime_selection.get();
+        return crate::runtime::release_catalog()
+            .and_then(|catalog| catalog.mldsa87_enrollment_binding(selection))
+            .map_err(|error| ValidationFail::NotPermitted(error.to_string()))?
+            .map(|_| ())
+            .ok_or_else(|| {
+                denied(
+                    "private enrollment requires the root's selected signing service and storage",
+                )
+            });
     }
     let bootstrap = state.genesis_execution_scope.is_some();
     if !bootstrap
