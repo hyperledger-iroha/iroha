@@ -669,6 +669,7 @@ mod tests {
                 crate::isi::runtime_obligation::RegisterContractRuntimeObligationV1::WIRE_ID,
                 crate::isi::runtime_obligation::RegisterRuntimeObligationV1::WIRE_ID,
                 crate::isi::runtime_retirement::RetireRuntimeDefinitionV1::WIRE_ID,
+                "iroha.runtime.taira_parliament_bootstrap.schedule.v1",
                 "iroha.runtime.taira_read_scope.schedule.v1",
                 "iroha.runtime.taira_time_ironwood.schedule.v1",
                 crate::ivm_c10::RegisterSmartContractCodeC10V1::WIRE_ID,

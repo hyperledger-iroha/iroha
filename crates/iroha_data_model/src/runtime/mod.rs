@@ -25,6 +25,7 @@ pub mod retirement;
 /// Explicit one-time SoraFS successor authorization and certificate.
 pub mod sorafs_repair;
 pub mod taira_activation;
+pub mod taira_parliament_bootstrap;
 pub mod taira_read_scope;
 
 /// Native implementation identity for complete compact trigger lifecycle capture.

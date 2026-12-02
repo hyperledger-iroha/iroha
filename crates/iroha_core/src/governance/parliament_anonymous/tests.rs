@@ -1054,6 +1054,90 @@ fn creation_takes_only_the_family_identifier_a_recognized_purpose_and_a_binding_
 }
 
 #[test]
+fn a_network_bootstrap_attempt_decides_runtime_upgrades_only_and_is_production() {
+    use AnonymousParliamentErrorV1 as Error;
+    use iroha_data_model::{
+        governance::{
+            anonymous_ballot::ParliamentNetworkBootstrapV1, types::RuntimeUpgradeProposal,
+        },
+        runtime::lifecycle::{ChangeSetId, RuntimeNoticeV1, RuntimeUpgradeActionV1},
+    };
+
+    let bootstrap = ParliamentBallotPurposeV1::NetworkBootstrap(
+        ParliamentNetworkBootstrapV1::taira_v1([0x61; 32]),
+    );
+    let origin = AnonymousAttemptOriginV1 {
+        created_at_ms: test_driver::CREATED_MS,
+        randomness_redraws_before_attempt: 0,
+    };
+    // Another proposal kind is refused at creation, before any State exists.
+    assert_eq!(
+        AnonymousParliamentAttemptStateV1::try_new(
+            bootstrap,
+            attempt(0, RiskTierV1::Standard),
+            policy(),
+            proposal(),
+            head(),
+            origin,
+        ),
+        Err(Error::Purpose(
+            ParliamentBallotPurposeErrorV1::RuntimeUpgradeOnly
+        ))
+    );
+    // Relabelling a stored attempt about another proposal is refused at restore.
+    let mut relabelled = Driver::new(RiskTierV1::Standard, 40).state;
+    relabelled.purpose = bootstrap;
+    assert_eq!(
+        relabelled.validate(&network()),
+        Err(Error::Purpose(
+            ParliamentBallotPurposeErrorV1::RuntimeUpgradeOnly
+        ))
+    );
+    // A runtime upgrade under the bootstrap authority is production: its certificate stays
+    // nonterminal and becomes due for G3 execution.
+    let runtime = ProposalKind::RuntimeUpgrade(RuntimeUpgradeProposal {
+        proposal_operator: test_driver::operator(),
+        action: RuntimeUpgradeActionV1::Cancel(ChangeSetId([0x68; 32])),
+        notice: RuntimeNoticeV1 {
+            blocks: 2,
+            ms: 30_000,
+            approval_cushion_ms: 0,
+        },
+        proposed_ms: test_driver::CREATED_MS,
+    });
+    let mut driver = Driver::for_purpose_and_proposal(bootstrap, runtime, RiskTierV1::Standard)
+        .drive_to_policy_reflection();
+    assert_eq!(
+        driver.close_ballot(ParliamentBody::PolicyJury, (20, 5, 0)),
+        Ok(AnonymousBallotDecisionV1::Certified)
+    );
+    driver.assert_restores();
+    assert!(driver.state.purpose().is_production());
+    assert!(!driver.state.is_terminal());
+    let certificate = driver.state.certificate().expect("certificate");
+    assert_eq!(certificate.purpose, bootstrap);
+    assert_eq!(certificate.require_production(), Ok(()));
+    assert_eq!(
+        driver.state.enactment_due_ms(),
+        certificate.enact_at_ms(),
+        "the bootstrap certificate is due on the governance clock"
+    );
+    assert!(driver.state.enactment_due_ms().is_some());
+    // A forged authorization is refused at restore.
+    let mut forged = driver.state.clone();
+    forged.purpose = ParliamentBallotPurposeV1::NetworkBootstrap(ParliamentNetworkBootstrapV1 {
+        authorization_digest: [0x5a; 32],
+        plan: [0x61; 32],
+    });
+    assert_eq!(
+        forged.validate(&network()),
+        Err(Error::Purpose(
+            ParliamentBallotPurposeErrorV1::UnauthorizedNetworkBootstrap
+        ))
+    );
+}
+
+#[test]
 fn the_driver_runs_the_pipeline_and_the_head_of_its_proposal() {
     // The driver's proposal is a real one: the pipeline, the tier and the subject the tests
     // run are the ones the creation interface derives for it.

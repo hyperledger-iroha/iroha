@@ -51,6 +51,22 @@ vectors and the generator-claim folds) use iroha_pasta's variable-time secret
 Pippenger MSMs. The owner accepted on 2026-11-24 that their timing and memory
 accesses follow the private values; proof bytes are unchanged ([TODO G8](TODO.md)).
 
+The first streamed inner sumcheck contracts its corner-product matrix one
+coordinate at a time. At grid coordinates 0 and 1 it reads the diagonal
+quadrants. At 2 the multilinear weights are `(-1, 2)`, so the third quadrant
+is computed with field additions, subtractions and doublings. The private
+round openings are wiped as soon as they have been incorporated into the IPA
+witness. The native verifier evaluates each public IPA fold as
+`u (P + u L) + R`, using the Pasta curve endomorphism for both public
+scalar multiplications. It checks the Schnorr response before checking the
+folded generator against the installed basis.
+
+An installed verifier can unmount its matrix tape between uses. Its in-memory
+backing folds signed operand deltas before compression. On remount the engine
+checks the expansion length, frame checksum and digest of the reconstructed
+register instructions. This encoding is local to the process. Signed program
+bundles and stored Payments keep their canonical encodings.
+
 ## Payment and SDK integration
 
 `payment_wire.rs` encodes and strictly decodes the complete IPM1 Payment, including
@@ -82,7 +98,33 @@ native payment and restart test.
 
 ## Validation
 
-The selected five-family bundle is 6,973,167 bytes and has SHA-256
+In a Mac release-build comparison, the public IPA opening equation at 13
+and 18 rounds took 0.92–1.26 ms of CPU time across Pallas and Vesta. The
+original fold took 2.95–4.06 ms on the same inputs. The medians cover 31
+alternating measurements per case. The ten verifier tapes from the signed
+five-family bundle with SHA-256
+`1353a03a6fe5ba0beb5f42f563c890d42fabc56cc79d60f946ebb632290338c7`
+used 5,523,472 bytes of compressed in-process backing, down from 7,425,128.
+The release tests `measure_public_opening_glv`, `measure_corner_product_grid`
+and `five_kind_signed_delta_backing_sizes` reproduce the component comparisons.
+
+The fresh-process `A Receive` replay used that bundle, one retained capsule
+and Payment, fixed finalization entropy, and eight Rayon workers on a shared
+Mac. The pre-change and optimized binaries used the same compiler, release
+profile and dependency artifacts. Both pairs released the original 29,763-byte
+completion with BLAKE3
+`ffa43fe5024cf93576e77d22c08c8e0089d30578c2ec49fbd873b028554b8232`.
+
+| Run order | Pre-change process CPU | Optimized process CPU | Pre-change peak RSS | Optimized peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Pre-change first | 93.50 s | 90.06 s | 730,398,720 B | 449,282,048 B |
+| Optimized first | 88.59 s | 86.12 s | 802,635,776 B | 692,649,984 B |
+
+CPU includes installation, Payment verification, resume and finalization.
+Peak RSS varied substantially between host runs. Physical phone latency and
+memory require device measurements of this build.
+
+The five-family bundle used for the November 23 device run was 6,973,167 bytes and had SHA-256
 `968f70cceba4ca9e7b249ffbb69f559d2a5d0bbc77179ee74effa8c14ee4f980`.
 On 2026-11-23 the iPhone 17 Pro Max passed all five launches of development
 fixture `2026.11.27`. The holder confirmed Send. Cold Receive authenticated

@@ -31,8 +31,14 @@ impl Execute for CreateAnonymousRuntimeUpgradeAttemptV1 {
             })?;
         crate::runtime::change_set::anonymous::require_global(state)
             .map_err(|error| attempt_refusal(state, error))?;
+        // On Taira no account holds the permission; the activated bootstrap certificate names
+        // the one proposer that stands in for it here, and nowhere else.
         let permission: Permission = CanProposeRuntimeChangeSet.into();
-        if !has_exact_permission(&state.world, authority, &permission) {
+        if !has_exact_permission(&state.world, authority, &permission)
+            && !crate::runtime::taira_parliament_bootstrap::certified_runtime_proposer(
+                state, authority,
+            )
+        {
             return Err(refused(
                 "not permitted: CanProposeRuntimeChangeSet required",
             ));

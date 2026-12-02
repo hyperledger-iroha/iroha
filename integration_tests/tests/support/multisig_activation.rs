@@ -5,11 +5,8 @@ use std::{
     num::{NonZeroU16, NonZeroU64},
 };
 
-use eyre::{Result, WrapErr as _, ensure, eyre};
-use iroha::{
-    blocking::Client,
-    client::{MultisigSpecRequest, TransactionWaitOptions},
-};
+use eyre::{Result, ensure};
+use iroha::{blocking::Client, client::MultisigSpecRequest};
 use iroha_data_model::{
     account::{AccountId, MultisigMember, MultisigPolicy},
     prelude::FindAccountById,
@@ -34,6 +31,11 @@ pub(super) fn exercise(network: &Network, client: &Client) -> Result<u64> {
     );
     let previous_height = super::harness::tip(client)?;
     let hash = client.submit(registration, super::fee())?;
+    let height = super::applied_on_every_validator(network, hash)?;
+    ensure!(
+        height > previous_height,
+        "registration did not advance the chain"
+    );
     let request = MultisigSpecRequest {
         multisig_account_id: Some(expected.clone()),
         multisig_account_alias: None,
@@ -43,19 +45,8 @@ pub(super) fn exercise(network: &Network, client: &Client) -> Result<u64> {
         validators.len() == 4,
         "four validator observations are required"
     );
-    let mut committed_height = None;
     for (index, peer) in validators.iter().enumerate() {
         let reader = peer.client();
-        let applied = reader
-            .wait_for_transaction_applied_local(hash, TransactionWaitOptions::default())
-            .wrap_err_with(|| format!("validator {index} did not apply registration {hash}"))?;
-        let height = applied
-            .block_height
-            .ok_or_else(|| eyre!("validator {index} omitted the applied height"))?;
-        ensure!(
-            height > previous_height && *committed_height.get_or_insert(height) == height,
-            "validator {index} reported inconsistent registration height {height}"
-        );
         let account = reader
             .client()
             .query_single(FindAccountById::new(expected.clone()))?;
@@ -69,7 +60,6 @@ pub(super) fn exercise(network: &Network, client: &Client) -> Result<u64> {
             "validator {index} returned another multisig policy"
         );
     }
-    let height = committed_height.ok_or_else(|| eyre!("no validator observed the registration"))?;
     eprintln!(
         "CHILD_MULTISIG_REGISTERED tx={hash} account={expected} height={height} validators=4"
     );

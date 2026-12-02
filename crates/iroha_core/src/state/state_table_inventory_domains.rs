@@ -297,6 +297,19 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
+        reason: "Wire identity of Taira's one certified anonymous Parliament activation; no selection binds it.",
+        literals: &[r"iroha.runtime.taira_parliament_bootstrap.schedule.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Identity and signature domains of the four-seat anonymous Parliament activation plan.",
+        literals: &[
+            r"iroha:runtime:taira-parliament-bootstrap:plan:v1\0",
+            r"iroha:runtime:taira-parliament-bootstrap:signature:v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
         reason: "Wire identity of the one certified Taira activation; no selection binds it and it hashes no State content.",
         literals: &[r"iroha.runtime.taira_time_ironwood.schedule.v1"],
     },

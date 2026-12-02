@@ -1,0 +1,119 @@
+use std::cell::Cell;
+
+use super::*;
+
+struct Fragments<'a> {
+    bytes: &'a [u8],
+    chunk_size: usize,
+    position: Cell<usize>,
+}
+
+impl<'a> Fragments<'a> {
+    fn new(bytes: &'a [u8], chunk_size: usize) -> Self {
+        Self {
+            bytes,
+            chunk_size,
+            position: Cell::new(0),
+        }
+    }
+}
+
+impl Read for &Fragments<'_> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let start = self.position.get();
+        let count = (self.bytes.len() - start)
+            .min(self.chunk_size)
+            .min(dst.len());
+        dst[..count].copy_from_slice(&self.bytes[start..start + count]);
+        self.position.set(start + count);
+        Ok(count)
+    }
+}
+
+fn consume(_entry: &BundleArchiveEntry, payload: &mut dyn Read) -> io::Result<()> {
+    io::copy(payload, &mut io::sink()).map(|_| ())
+}
+
+#[test]
+fn fragmented_input_accepts_the_exact_compressed_limit() {
+    let decoded = one_file_tar("service", b"fragmented");
+    let archive = gzip(&decoded);
+    let mut exact = limits();
+    exact.max_compressed_bytes = archive.len() as u64;
+    for chunk_size in 1..=7 {
+        let source = Fragments::new(&archive, chunk_size);
+        let mut payload = Vec::new();
+        let summary = visit_gzip_ustar(&source, exact, |_entry, reader| {
+            reader.read_to_end(&mut payload)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(payload, b"fragmented");
+        assert_eq!(summary.compressed_bytes(), archive.len() as u64);
+        assert_eq!(summary.decoded_bytes(), decoded.len() as u64);
+    }
+}
+
+#[test]
+fn exceeding_the_compressed_limit_reads_only_one_extra_byte() {
+    let archive = gzip(&one_file_tar("service", b"x"));
+    // Put the limit before the footer, leaving more source bytes after the probe.
+    let limit = archive.len() - 8;
+    let mut small = limits();
+    small.max_compressed_bytes = limit as u64;
+    for chunk_size in [1, 7, archive.len()] {
+        let source = Fragments::new(&archive, chunk_size);
+        assert!(visit_gzip_ustar(&source, small, consume).is_err());
+        assert_eq!(
+            source.position.get(),
+            limit + 1,
+            "fragment size {chunk_size}"
+        );
+    }
+}
+
+#[test]
+fn rejects_trailing_input_on_either_side_of_a_read_boundary() {
+    let archive = gzip(&one_file_tar("service", b"x"));
+    for tail in [vec![0], gzip(&[])] {
+        // The first read from a chained source ends exactly at the gzip footer.
+        let split = archive.as_slice().chain(tail.as_slice());
+        assert!(visit_gzip_ustar(split, limits(), consume).is_err());
+        let contiguous = [archive.as_slice(), &tail].concat();
+        assert!(visit_gzip_ustar(contiguous.as_slice(), limits(), consume).is_err());
+    }
+}
+
+#[test]
+fn payload_visitor_starts_before_the_compressed_source_has_been_consumed() {
+    let payload: Vec<u8> = (0_u32..65_536).flat_map(u32::to_le_bytes).collect();
+    let archive = gzip(&one_file_tar("service", &payload));
+    let source = Fragments::new(&archive, 127);
+    let mut large = limits();
+    large.max_file_bytes = payload.len() as u64;
+    let summary = visit_gzip_ustar(&source, large, |_entry, reader| {
+        assert!(source.position.get() < archive.len());
+        assert_eq!(io::copy(reader, &mut io::sink())?, payload.len() as u64);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(summary.compressed_bytes(), archive.len() as u64);
+    assert_eq!(summary.file_count(), 1);
+}
+
+#[test]
+fn an_io_error_after_the_gzip_footer_cannot_stand_in_for_eof() {
+    struct FailedSource;
+    impl Read for FailedSource {
+        fn read(&mut self, _dst: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("lost the compressed source"))
+        }
+    }
+    let archive = gzip(&one_file_tar("service", b"x"));
+    let mut exact = limits();
+    exact.max_compressed_bytes = archive.len() as u64;
+    for archive_limits in [exact, limits()] {
+        let source = archive.as_slice().chain(FailedSource);
+        assert!(visit_gzip_ustar(source, archive_limits, consume).is_err());
+    }
+}

@@ -7554,8 +7554,11 @@ impl<F: Scalar> Rel<F> for UniformRel<'_, F> {
         rabc: [F; 3],
         basis: &crate::kern::Basis,
         z: &crate::kern::ZView<'_, '_, F>,
-        challenge: &mut dyn FnMut(&[F]) -> Vec<F>,
-    ) -> crate::kern::FirstInner<F> {
+        challenge: &mut dyn FnMut(zeroize::Zeroizing<Vec<F>>) -> Vec<F>,
+    ) -> crate::kern::FirstInner<F>
+    where
+        F: zeroize::Zeroize,
+    {
         let readers = self.c.build_readers();
         let entries = MEntries {
             eq: self.split_eq(shape, rx),

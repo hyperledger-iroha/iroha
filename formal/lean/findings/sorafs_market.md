@@ -51,6 +51,8 @@ The published list is cumulative and its validation bounds it by 4,096 entries. 
 
 ## A decided provider-governance action can never be proposed again
 
+**Source review** on 2026-12-01. The theorem covers repeating `ProposeSorafsProviderGovernance`. Reconsideration has another entry point. After a rejected, superseded or execution-failed attempt, `create_parliament_host_attempt` can validate the same proposal against its terminal status and start a bounded successor attempt. A provider-specific retry has not been run. [Attempt creation and predecessor checks](../../../crates/iroha_core/src/smartcontracts/isi/world.rs#L9335)
+
 The proposal identifier is the fingerprint of the action. Once a proposal with this identifier has left the proposed status, a second proposal of the same action is refused. Production code never removes proposals. A rejected admission or renewal with unchanged content cannot be reconsidered. [Witness](../Iroha/Isi/SorafsMarket/Admission/Propose.lean#L123) · [Handler](../../../crates/iroha_core/src/smartcontracts/isi/world.rs#L3512) · [Status rule](../../../crates/iroha_core/src/smartcontracts/isi/world.rs#L3733)
 
 **Proposed fix.** Derive the identifier from the action and a proposal epoch, or allow a new proposal after a terminal rejection or expiry.

@@ -2012,15 +2012,18 @@ impl<'p> Machine<'p> {
                 let view = builtins::is_view_method(method);
                 let mut out = Vec::new();
                 let mut arguments = Vec::new();
+                let mut priors = Vec::new();
                 for (mut state, values) in self.eval_all(state, &ordered)? {
+                    priors.push(state.durable.ledger.clone());
                     if !view {
-                        state.durable.ledger = Ledger::arbitrary(&mut self.arena, &mut self.fresh);
+                        state.durable.ledger =
+                            Ledger::unrestricted(&mut self.arena, &mut self.fresh);
                     }
                     let value = self.unknown(&mut state, &expr.ty, "contract_result")?;
                     out.push((state, value));
                     arguments.push(values);
                 }
-                self.callee_clauses(out, method, order, &arguments)
+                self.callee_clauses(out, method, order, &arguments, &priors)
             }
             CallTarget::Intrinsic(intrinsic) => {
                 self.intrinsic(state, *intrinsic, args, order, expr)
@@ -2228,6 +2231,8 @@ impl<'p> Machine<'p> {
             let mut facts = Vec::new();
             state.durable =
                 Durable::arbitrary(&mut self.arena, &mut self.fresh, self.program, &mut facts)?;
+            // The callee's effects can leave the projected ledger below zero.
+            state.durable.ledger = Ledger::unrestricted(&mut self.arena, &mut self.fresh);
             state.path.extend(facts);
         }
         // The callee reaches only the lists its arguments reach.
@@ -2435,6 +2440,46 @@ impl<'p> Machine<'p> {
             | I::ListTrySet
             | I::ListTryPush
             | I::ListPop => self.list_intrinsic(state, intrinsic, args, expr),
+            I::StatePage | I::StateTake if self.exact => {
+                // The host's page of the map's positions, the continuation and the limit
+                // (`exec/pages.rs`); the bytecode reads the same one.
+                let name = typed_state_handle_name(&args[0])
+                    .ok_or_else(|| Unsupported::new("a scan of a computed StateMap"))?;
+                let take = intrinsic == I::StateTake;
+                let mut out = Vec::new();
+                for (state, values) in self.eval_all(state, &[&args[1], &args[2]])? {
+                    let Value::Option { some, payload } = &values[0] else {
+                        return Err(Unsupported::new(
+                            "a page continuation that is not an Option",
+                        ));
+                    };
+                    let limit = values[1]
+                        .scalar()?
+                        .as_constant()
+                        .filter(|limit| limit.is_integer())
+                        .and_then(|limit| u8::try_from(limit.numer()).ok())
+                        .ok_or_else(|| Unsupported::new("a page limit that is not constant"))?;
+                    let cursor = payload.scalar().ok().cloned();
+                    let ty = &expr.ty;
+                    out.extend(self.choose(
+                        state,
+                        *some,
+                        |machine, mut state| {
+                            let cursor = cursor.as_ref().ok_or_else(|| {
+                                Unsupported::new("a page continuation that is not a cursor")
+                            })?;
+                            let page =
+                                machine.page(&mut state, &name, (Some(cursor), limit), take, ty)?;
+                            Ok(vec![(state, page)])
+                        },
+                        |machine, mut state| {
+                            let page = machine.page(&mut state, &name, (None, limit), take, ty)?;
+                            Ok(vec![(state, page)])
+                        },
+                    )?);
+                }
+                Ok(out)
+            }
             I::StatePage | I::StateTake => {
                 // A bounded scan returns some of the current entries; which ones and in which
                 // order are not modelled, except that a page from the first key without a
@@ -2444,17 +2489,9 @@ impl<'p> Machine<'p> {
                     let mark = self.fresh.mark();
                     let value = self.unknown(&mut state, &expr.ty, "page")?;
                     self.fresh.abstracted_since(mark);
-                    let items = match (&value, intrinsic) {
-                        (Value::Product(fields), I::StatePage) => fields.first().cloned(),
-                        _ => Some(value.clone()),
-                    };
                     let limit = values[1].scalar()?.clone();
-                    if let Some(items) = items {
-                        self.page_entries(&mut state, &args[0], &limit, &items)?;
-                    }
-                    if intrinsic == I::StatePage {
-                        self.page_completeness(&mut state, &args[0], (&values[0], &limit), &value)?;
-                    }
+                    let take = intrinsic == I::StateTake;
+                    self.page_said(&mut state, &args[0], (&values[0], &limit), &value, take)?;
                     out.push((state, value));
                 }
                 Ok(out)
@@ -2609,7 +2646,16 @@ impl<'p> Machine<'p> {
                     let map = state.map(&name)?.clone();
                     let (some, payload) = map.get(&mut self.arena, &parts, &mut facts)?;
                     state.path.extend(facts);
-                    let removed = map.remove(&mut self.arena, &parts);
+                    let mut removed = map.remove(&mut self.arena, &parts);
+                    // Removing an absent key changes nothing, so it leaves no position a scan
+                    // would meet either.
+                    removed.positions = match self.known(&state.path, some) {
+                        Some(true) => removed.positions,
+                        Some(false) => map.positions.clone(),
+                        None => self
+                            .arena
+                            .ite(some, removed.positions, map.positions.clone()),
+                    };
                     let durable = state.durable_name(&name);
                     state.durable.maps.insert(durable, removed);
                     out.push((

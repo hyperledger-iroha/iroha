@@ -11,7 +11,7 @@ use super::{
 use crate::semantic::{Type, resolve_struct_type, type_name};
 use ivm_abi::{
     call::CallTypeNodeV1,
-    entrypoint::{EntrypointValueKindV1, EntrypointValueTypeNodeV1},
+    entrypoint::{EntrypointValueKindV1, EntrypointValueTypeNodeV1, EntrypointValueTypeV1},
     pointer_abi::PointerType,
     state_value::{StateValueKindV1, StateValueNodeV1},
 };
@@ -36,6 +36,9 @@ pub(super) enum Layout {
     Result(Box<Layout>, Box<Layout>),
     /// One pointer to `[len][capacity][element words...]` (`ivm_abi::list::ListLayoutV1`).
     List { element: Box<Layout>, capacity: u8 },
+    /// One pointer to a scan continuation for the key schema with this hash, which the machine
+    /// checks at every typed boundary (`ivm_abi::state_cursor::validate_cursor_envelope`).
+    Cursor([u8; 32]),
 }
 
 impl Layout {
@@ -84,7 +87,7 @@ impl Layout {
             Self::Unit { product: false } => Value::Unit,
             Self::Unit { product: true } => Value::Product(Vec::new()),
             Self::Bool => Value::Bool(arena.falsity()),
-            Self::Code(_) | Self::Pointer(_) => Value::Scalar(Poly::zero()),
+            Self::Code(_) | Self::Pointer(_) | Self::Cursor(_) => Value::Scalar(Poly::zero()),
             Self::Product(fields) => Value::Product(
                 fields
                     .iter()
@@ -145,6 +148,10 @@ impl Layout {
                 element: Box::new(Self::of_type(element)?),
                 capacity: *capacity,
             },
+            Type::StateCursor(key) => Self::Cursor(cursor_key(
+                &crate::abi_schema::state_map_key_schema(key)
+                    .ok_or_else(|| Unsupported::new("a cursor key has no key schema"))?,
+            )?),
             other => Self::Pointer(pointer_type(other).ok_or_else(|| {
                 Unsupported::new(format!(
                     "values of type `{}` are not compared with bytecode",
@@ -211,14 +218,14 @@ impl Layout {
                 element: Box::new(Self::take_call(rest)?),
                 capacity: *capacity,
             },
-            CallTypeNodeV1::StateCursor(_)
-            | CallTypeNodeV1::StateRoot
+            CallTypeNodeV1::StateCursor(key) => Self::Cursor(cursor_key(key)?),
+            CallTypeNodeV1::StateRoot
             | CallTypeNodeV1::Pointer(_)
             | CallTypeNodeV1::SecretNumeric(_)
             | CallTypeNodeV1::PendingAction => {
                 return Err(Unsupported::new(
-                    "a function takes or returns a cursor, state handle, secret or pending \
-                     action, which are not compared with bytecode",
+                    "a function takes or returns a state handle, secret or pending action, which \
+                     are not compared with bytecode",
                 ));
             }
         })
@@ -279,9 +286,10 @@ impl Layout {
                     .map(|variant| variant.code)
                     .collect(),
             ),
+            // Admission refuses cursors in events.
             EntrypointValueTypeNodeV1::List(_) | EntrypointValueTypeNodeV1::StateCursor(_) => {
                 return Err(Unsupported::new(
-                    "lists and cursors in an event are not compared with bytecode",
+                    "lists in an event are not compared with bytecode",
                 ));
             }
         })
@@ -345,13 +353,15 @@ impl Layout {
                 element: Box::new(Self::of_state(&element.nodes)?),
                 capacity: *capacity,
             },
-            StateValueNodeV1::StateCursor(_) => {
-                return Err(Unsupported::new(
-                    "stored cursors are not compared with bytecode",
-                ));
-            }
+            StateValueNodeV1::StateCursor(key) => Self::Cursor(cursor_key(key)?),
         })
     }
+}
+
+/// Hash of a cursor key schema, which a continuation carries and the machine compares.
+pub(super) fn cursor_key(schema: &EntrypointValueTypeV1) -> Modelled<[u8; 32]> {
+    iroha_data_model::smart_contract::entrypoint::state_key_schema_hash_v1(schema)
+        .ok_or_else(|| Unsupported::new("a cursor key schema is not canonical"))
 }
 
 fn product(fields: Vec<Layout>) -> Layout {
@@ -434,6 +444,35 @@ mod tests {
         assert!(Layout::of_entry(&[Entry::Unit, Entry::Unit]).is_err());
         assert!(Layout::of_call(&[CallTypeNodeV1::StateRoot]).is_err());
         assert!(Layout::of_call(&[CallTypeNodeV1::List { capacity: 4 }]).is_err());
+    }
+
+    #[test]
+    fn cursors_have_one_layout_bound_to_their_key_schema() {
+        let key = Type::Tuple(vec![Type::Int, Type::Name].into());
+        let schema = crate::abi_schema::state_map_key_schema(&key).expect("a key schema");
+        let expected = Layout::Cursor(cursor_key(&schema).expect("a canonical key schema"));
+        let ty = Type::Option(Box::new(Type::StateCursor(Box::new(key))));
+        assert_eq!(
+            Layout::of_type(&ty),
+            Ok(Layout::Option(Box::new(expected.clone())))
+        );
+        let call = [
+            CallTypeNodeV1::Option,
+            CallTypeNodeV1::StateCursor(schema.clone()),
+        ];
+        assert_eq!(
+            Layout::of_call(&call),
+            Ok(vec![Layout::Option(Box::new(expected.clone()))])
+        );
+        let state = [StateValueNodeV1::StateCursor(schema)];
+        assert_eq!(Layout::of_state(&state), Ok(expected.clone()));
+        assert_eq!(expected.width(), 1);
+        // Another key type is another layout.
+        let other = crate::abi_schema::state_map_key_schema(&Type::Int).expect("a key schema");
+        assert_ne!(
+            Layout::of_state(&[StateValueNodeV1::StateCursor(other)]),
+            Ok(expected)
+        );
     }
 
     #[test]

@@ -12,6 +12,11 @@
 //! Core integration is pending, including production enforcement at binding attempt
 //! creation, registration, sealing, admission, inclusion, certification and enactment.
 //! The local protocol tests run without claiming this record exists.
+//!
+//! The certificate-scoped network-bootstrap purpose of Taira
+//! ([`ParliamentNetworkBootstrapV1`](super::ParliamentNetworkBootstrapV1)) is production
+//! authority for that deployment's runtime-upgrade attempts only. It is not a qualification:
+//! it leaves this constant `None` and [`parliament_ballot_qualified_v1`] `false`.
 
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};

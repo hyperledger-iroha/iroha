@@ -389,13 +389,15 @@ pub const ACCOUNT_SIGNING_KEYS: Addition = Addition {
 /// snapshots. Its dependencies are exactly the frozen baseline.
 ///
 /// Its services (the positioned block-start pass, the signerless ballot entrypoint and the
-/// committed outputs) run on a root whose selection installs its tables.
+/// committed outputs) run on a root whose selection installs its tables. The release
+/// composes the family with its G3 result service over every compiled native services
+/// profile, and its only activation moves a root to that composition and closes timed-OVN
+/// admission (`parliament_runtime_enactment`).
 ///
 /// TODO(`specs/parliament_private_ballot_design.md` §12.2, §12.3): the proof profile is not
-/// qualified, so every attempt has the candidate-testing purpose and governance must not
-/// activate the family for binding production use. A root that runs the kernel's lifecycle
-/// services profile needs a composition for it first, and the real-peer corridor of the
-/// signerless path is still open.
+/// qualified. Production attempts exist only under a deployment's network-bootstrap
+/// authority (runtime upgrades on Taira); every other attempt has the candidate-testing
+/// purpose. The real-peer corridor of the signerless path is still open.
 pub const PARLIAMENT_ANONYMOUS: Addition = Addition {
     module: "iroha.governance.parliament.anonymous.v1",
     instructions: &[

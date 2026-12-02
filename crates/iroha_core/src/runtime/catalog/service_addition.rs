@@ -29,12 +29,17 @@ impl Composition {
 
 impl ReleaseCatalog {
     /// Compile every currently supported native service family before publishing migrations.
+    ///
+    /// With `widen_replacements`, every replaced native implementation also declares the
+    /// addition's storage; without it, each keeps exactly its predecessor's dependencies and
+    /// only the addition's own implementation declares that storage.
     pub(super) fn compose_service_addition(
         &mut self,
         module: &str,
         service: ServiceEntryV1,
         host: Option<DefinitionId>,
         event: Option<DefinitionId>,
+        widen_replacements: bool,
     ) -> Result<BTreeMap<DefinitionId, Composition>, CatalogError> {
         let Some(base) = self
             .additions
@@ -97,7 +102,9 @@ impl ReleaseCatalog {
                     &mut implementation.writes,
                     &mut implementation.scans,
                 ] {
-                    touched.extend(base.storage.values().copied());
+                    if widen_replacements {
+                        touched.extend(base.storage.values().copied());
+                    }
                     *touched = sorted(core::mem::take(touched));
                 }
                 replacements.insert(

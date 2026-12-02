@@ -182,12 +182,20 @@ authority admits. `old(…)` still denotes the entry ledger. Its result is an ar
 declared type, unless the callee's source is given (`koto verify --callee`): the host enters an
 imported seiyaku only when the destination's active code hash equals the imported artifact's, so
 when the callee's source compiles to that artifact and its specification is proved, each call that
-returns satisfies the callee's `ensures` that mention only list-free parameters, a list-free
-`result`, bound variables, literals and pure operations on them. They are commit facts of the
-caller. The callee's public `requires` are not used, because evaluating a check's error argument
-can return before the check, and neither are clauses about its durable state or the ledger. A
-callee that compiles to no artifact this seiyaku calls, or whose specification is not proved, is
-reported as `unsupported`.
+returns satisfies the callee's `ensures` that mention only parameters, `result`, the ledger, bound
+variables, literals and pure operations on them. They are commit facts of the caller.
+
+- A list parameter is the callee's copy, which it may change; it is used only under `old`, where it
+  is the caller's argument. A returned list is the caller's decoded copy.
+- A clause that reads the ledger reads, under `old`, the caller's ledger before the call. It holds
+  when that ledger had no negative balance or total, as the callee's proof assumed of its entry
+  ledger; the fact is that implication. At an outer `Err` the callee's specification already sees
+  the ledger its rollback restores (section 2). Code never reads a balance, so no callee proof
+  ties a run-time read to its entry ledger.
+
+The callee's public `requires` are not used, because evaluating a check's error argument can return
+before the check, and neither are clauses about its durable state. A callee that compiles to no
+artifact this seiyaku calls, or whose specification is not proved, is reported as `unsupported`.
 
 A quantifier over an opaque type ranges over the codes of that type's values, and one over a numeric
 type over that type's domain.
@@ -210,11 +218,22 @@ removed slot holds zero words, which need not be a value of the element type.
 
 `map.page(after:, limit:)` and `map.take(limit)` return at most `limit` items, each a distinct key
 that is present in the map when the scan runs, with its value then. The host examines the map's
-positions in key order, removed entries included, and gives a page a continuation (`next`) exactly
-when it stopped at `limit` items or at 64 positions. A page without one is therefore shorter than
-`limit`, and a page from `after: Option::none` without one holds every key present in the map.
-Which entries any other page holds and their order are not modelled; `take` returns no
-continuation, so nothing follows from its length.
+positions in key order, from the first one or from the one after the cursor's, removed entries
+included, and gives a page a continuation (`next`) exactly when it stopped at `limit` items or at
+64 positions; the continuation records the last position examined. Key order is the order of
+canonical key encodings, an uninterpreted rank per map, and a continuation's position is an
+uninterpreted function of it. So a page's items are in increasing order and above the cursor it
+started from; every present key above that cursor (or every one, from `after: Option::none`) and
+up to the position its continuation records is an item, or every one above it when there is no
+continuation, in which case the page is shorter than `limit`; and a continuation is above the
+cursor the page started from. Consecutive pages therefore share no key and, when the last has no
+continuation, hold every present key between them. Which keys come first is not modelled; `take`
+returns no continuation, so nothing follows from its length. Executed exactly (section 9.1), a page's keys,
+length and continuation are uninterpreted functions of the map's positions (those at entry, then
+every key the invocation set or removed while present, in order; values are not part of them), the
+continuation and the limit, so equal positions give the same keys; each item's value is the map's
+value at its key when the scan runs. A scan faults unless its continuation is one that this map's scans accept;
+the map's own continuations are accepted.
 
 Values are modelled as follows. `int` is an integer in `-2^511 ..= 2^511 - 1`; `decimal` and
 `quantity` are rationals that are whole multiples of `10^-28` with `quantity ≥ 0`. Checked arithmetic
@@ -363,6 +382,12 @@ amount to one balance and to the total; a burn removes it from both; an NFT tran
 owner; metadata, role, permission, transfer-control and trigger-enablement operations move no value.
 Every other operation makes the effect ledger arbitrary.
 
+The models of numeric mint, burn and transfer and of NFT transfer are also replayed against their
+Rust handlers by the conformance vectors of `formal/lean/vectors` (`formal/lean/README.md`): on each
+listed world, the handler executed through the executor either refuses with the model's class or
+leaves exactly the model's balances, totals, accounts and NFT owners, and changes no other balance
+or total. Vectors test those inputs; they do not prove that a handler refines its model.
+
 ## 9. Trust boundary
 
 A contract's invariants hold for an instance that was first deployed with this code, or that was
@@ -422,19 +447,27 @@ identifier, text and number literals; context values; asset and NFT transfer, mi
 and NFT metadata, role grants and domain registration; events; JSON construction; hashes and lengths;
 lists a function allocates, read, changed, copied and traversed, including through shared handles;
 lists, including nested ones, as public arguments and results, inside products and sums, and as
-durable scalars. A list crossing the public boundary or durable state is the allocation
+durable scalars; cursors as arguments, results and stored values; `StateMap` pages (`page` and
+`take`). A list crossing the public boundary or durable state is the allocation
 `[len][capacity][elements]` of `ivm_abi::list`: the argument record and a state decode allocate one
 per list with its active elements written, and the result table and a state encode are read back
 with the machine's checks (on the heap, the declared capacity, a length within it, active slots
 only) and compared by contents, as the source compares them. Each symbolic list length, like each
 sum tag, is decided before such a list is laid out: one path per length up to the capacity.
+A cursor is a pointer to a `StateCursorV1` frame, checked against the key schema of its type at
+every typed boundary, as the machine does. A scan is the host call of the source's page
+(`SYSCALL_STATE_SCAN`): it checks the limit, the reserved registers, the map and the continuation's
+key schema, and returns the page's keys, its continuation or null and its length, decided before it
+returns (one path per length and continuation); the number of positions it examined is not
+modelled. `SYSCALL_STATE_MAP_KEY_AT` returns the key at a position as a state record of the map's
+key schema, or null after the last key.
 A number that is not constant and becomes a machine word, such as a list position or length, is
 split into one path per value in `0..=64`; the path where it is none of them is kept out only when
 the kernel proves its facts contradictory, and that proof is reported as `every number the bytecode
 uses as a machine word is enumerated`.
 
 Not covered, and reported as `unsupported`: lists in events, JSON values and `StateMap` values;
-numbers that become machine words outside `0..=64`; cursors, pages and bounded scans; calls to another seiyaku;
+numbers that become machine words outside `0..=64`; calls to another seiyaku;
 recoverable numeric operations (`try_from`) and decimal-to-integer rounding; private (`Secret`)
 values and the zero-knowledge host calls; other ledger operations and ledger queries; JSON readers
 and generic encodings; raw state paths; bytes accessed as words; loops whose bound is not constant;

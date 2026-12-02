@@ -1951,10 +1951,15 @@ as release additions and activated by a governed change set:
   the changed `BodyInstanceId` derivation and the closure-record certificate
   binding of sections 3.3 and 3.8 belong to the anonymous family only.
 - **Purpose.** Every anonymous attempt records why it may exist: candidate
-  testing under the network's original genesis policy, or production under the
-  owner's recorded qualification. The purpose travels into its certificate. A
+  testing under the network's original genesis policy, production under the
+  owner's recorded qualification, or production under one deployment's
+  network-bootstrap authority (`NetworkBootstrap`, owner decision of
+  2026-12-02 for Taira only). The purpose travels into its certificate. A
   candidate certificate is never enacted as a production effect and never makes
-  `parliament_binding_ballot_available()` true.
+  `parliament_binding_ballot_available()` true. A network-bootstrap purpose
+  names the owner authorization digest the release compiles, decides runtime
+  upgrades only, and is not a qualification: it leaves
+  `PARLIAMENT_BALLOT_QUALIFICATION_V1` unset and SCCP's gate closed.
 - **Inactive means absent.** Until a change set activates the family, its
   instructions resolve as inactive, its tables stay empty and out of snapshots,
   no block-start item exists, and a block that carries an anonymous-ballot
@@ -1999,7 +2004,9 @@ activatable only after the fourth.
   registrant is rejected for them. A failure the node cannot decide (its proof
   profile, a pinned frame or the verifier backend) is never a verdict.
 - **Registration.** `RegisterParliamentCredential` is the only instruction of
-  a direct signed input under the network's candidate-testing selection. Core
+  a direct signed input under the network's candidate-testing selection or
+  its activated network-bootstrap authority, and the registering attempt's own
+  purpose must still hold. Core
   derives the body from the active election, the assignment from the signing
   authority's open invitation, and the body context from committed State. It
   rebuilds the election's registration ledger from the stored records, checks
@@ -2189,11 +2196,15 @@ still open (last bullet).
     are nonterminal: the same committed `max_nonterminal_attempts` that bounds
     open casting windows, so every admitted attempt has its casting position.
     An attempt beyond the cap is refused before anything is written.
-  - Core selects the purpose: the release's qualification, or the genesis
-    candidate-testing selection, or none, which refuses the creation. The
-    identifier is the family's own derivation. A retry needs its exact
+  - Core selects the purpose: the release's qualification, the deployment's
+    activated network-bootstrap authority (runtime upgrades only,
+    [taira_parliament_bootstrap_v1.md](runtime/taira_parliament_bootstrap_v1.md)),
+    or the genesis candidate-testing selection, or none, which refuses the
+    creation. A production purpose also requires the selected G3 result owner.
+    The identifier is the family's own derivation. A retry needs its exact
     predecessor, terminal and not enacted (`Rejected`, `Superseded` or
-    `ExecutionFailed`), and inherits the redraw units it used.
+    `ExecutionFailed`), inherits the redraw units it used, and keeps its
+    purpose while that authority still holds.
   - The pipeline is the proposal kind's baseline bodies followed by the
     conditional Confirmation Jury, with the kind's risk tier. The policy is
     frozen from the committed `gov.parliament_lifecycle` and

@@ -529,11 +529,11 @@ async fn write_frame_bytes<W: AsyncWrite + Unpin>(
 }
 fn cover_plan_from_config(
     config: &VpnConfig,
-    frames: usize,
+    data_frames: usize,
     seed: [u8; 32],
 ) -> Vec<VpnCoverPlanEntryV1> {
     if !config.cover.enabled {
-        return (0..frames)
+        return (0..data_frames)
             .map(|idx| VpnCoverPlanEntryV1 {
                 slot_ms: config.pacing_millis.saturating_mul(idx as u64),
                 is_cover: false,
@@ -550,7 +550,7 @@ fn cover_plan_from_config(
             .min(VPN_MAX_COVER_BURST_CELLS_V1),
         jitter_ms: config.cover.max_jitter_millis,
     }
-    .plan(seed, frames)
+    .plan_for_data(seed, data_frames)
 }
 /// Build a paced schedule that interleaves data frames with cover cells.
 ///
@@ -567,38 +567,8 @@ pub fn schedule_frames(
     if seed.iter().all(|byte| *byte == 0) {
         return Err(VpnFrameBuildError::InvalidCoverSeed);
     }
-    let data_frame_count = data_cells.len();
-    let maximum_frames = if overlay.config.cover.enabled {
-        let cover_burst = overlay
-            .config
-            .cover
-            .max_cover_burst
-            .min(VPN_MAX_COVER_BURST_CELLS_V1);
-        data_frame_count
-            .checked_mul(usize::from(cover_burst) + 1)
-            .ok_or(VpnFrameBuildError::SequenceExhausted)?
-    } else {
-        data_frame_count
-    };
-    // The deterministic plan is prefix-stable. Generate the bounded worst-case
-    // prefix once, then retain the shortest prefix containing every data slot.
-    // Rebuilding every one-frame extension made scheduling quadratic.
-    let mut plan = cover_plan_from_config(&overlay.config, maximum_frames, seed);
-    let total_frames = if data_frame_count == 0 {
-        0
-    } else {
-        let mut data_slots = 0usize;
-        plan.iter()
-            .position(|entry| {
-                if !entry.is_cover {
-                    data_slots = data_slots.saturating_add(1);
-                }
-                data_slots == data_frame_count
-            })
-            .map(|index| index + 1)
-            .ok_or(VpnFrameBuildError::SequenceExhausted)?
-    };
-    plan.truncate(total_frames);
+    let plan = cover_plan_from_config(&overlay.config, data_cells.len(), seed);
+    let total_frames = plan.len();
     let frame_count =
         u64::try_from(total_frames).map_err(|_| VpnFrameBuildError::SequenceExhausted)?;
     cover_meta
@@ -1571,8 +1541,8 @@ mod tests {
         let mut plan_capped = Vec::new();
         for byte in 0u8..=255 {
             let seed = [byte; 32];
-            plan_full = cover_plan_from_config(&cfg, frames, seed);
-            plan_capped = cover_plan_from_config(&capped, frames, seed);
+            plan_full = cover_plan_from_config(&cfg, 1, seed);
+            plan_capped = cover_plan_from_config(&capped, 1, seed);
             if plan_full != plan_capped {
                 found = true;
                 break;
@@ -1582,8 +1552,11 @@ mod tests {
             found,
             "expected to find a seed that distinguishes 1000 from 999"
         );
-        assert!(plan_full.iter().all(|entry| entry.is_cover));
-        assert!(plan_capped.iter().any(|entry| !entry.is_cover));
+        assert_eq!(plan_full.len(), frames + 1);
+        assert!(plan_full[..frames].iter().all(|entry| entry.is_cover));
+        assert!(!plan_full[frames].is_cover);
+        assert!(plan_capped.len() < plan_full.len());
+        assert!(!plan_capped.last().unwrap().is_cover);
     }
     #[test]
     fn session_records_cover_bytes_from_manual_counts() {

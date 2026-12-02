@@ -895,6 +895,10 @@
     "scope": "out",
     "reason": "ScheduleTairaReadScopeV1 verifies four validator signatures over the scoped-read permission change set. Its admission and activation use the runtime certificate and support attestations (crates/iroha_core/src/runtime/taira_read_scope.rs, specs/runtime/taira_read_scope_v1.md)."
    },
+   "taira_parliament_bootstrap": {
+    "scope": "out",
+    "reason": "ScheduleTairaParliamentBootstrapV1 verifies four validator signatures over the one anonymous Parliament activation change set. Its admission and activation use the runtime certificate and support attestations (crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs, specs/runtime/taira_parliament_bootstrap_v1.md)."
+   },
    "account_signing_key": {
     "scope": "out",
     "reason": "Off-chain signing key install, rotation and revocation (crates/iroha_core/src/smartcontracts/isi/account_signing_key.rs, specs/account_signing_keys.md). The account itself authorizes it in an ordinary controller-signed transaction; it verifies no proof and carries no ZK or FHE relation."

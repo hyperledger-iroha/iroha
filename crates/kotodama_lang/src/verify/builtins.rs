@@ -152,6 +152,40 @@ pub(super) fn expr_may_call_intrinsic(
 }
 
 /// Visit every call of a block with its target and arguments.
+/// Whether public entry checks may change durable state, lists or the ledger before the function's
+/// `old` is taken: they call something other than the check itself and pure intrinsics, or contain
+/// a block, whose statements may write.
+pub(super) fn entry_checks_may_have_effects(statements: &[TypedStatement]) -> bool {
+    let mut effects = false;
+    for statement in statements {
+        for_each_in_statement(statement, &mut |expr| {
+            effects |= match expr.kind() {
+                ExprKind::Call { target, .. } | ExprKind::NamedCall { target, .. } => !matches!(
+                    target,
+                    CallTarget::Builtin(Builtin::Require)
+                        | CallTarget::Intrinsic(
+                            CompilerIntrinsic::IsSome
+                                | CompilerIntrinsic::IsOk
+                                | CompilerIntrinsic::IsNone
+                                | CompilerIntrinsic::IsErr
+                                | CompilerIntrinsic::UnwrapOr
+                                | CompilerIntrinsic::UnwrapErrOr
+                                | CompilerIntrinsic::ListLen
+                                | CompilerIntrinsic::ListGet
+                                | CompilerIntrinsic::ListContains
+                        )
+                ),
+                ExprKind::If { .. }
+                | ExprKind::IfLet { .. }
+                | ExprKind::Match { .. }
+                | ExprKind::ListComprehension { .. } => true,
+                _ => false,
+            };
+        });
+    }
+    effects
+}
+
 pub(super) fn visit_calls(block: &TypedBlock, visit: &mut dyn FnMut(&CallTarget, &[TypedExpr])) {
     for_each_expr(block, &mut |expr| {
         if let ExprKind::Call { target, args, .. } | ExprKind::NamedCall { target, args, .. } =
@@ -754,7 +788,7 @@ pub(super) fn apply(
                 return queue(machine, state, builtin, values, expr);
             }
             if effects.emits_instructions || effects.host_side_effects {
-                state.durable.ledger = Ledger::arbitrary(&mut machine.arena, &mut machine.fresh);
+                state.durable.ledger = Ledger::unrestricted(&mut machine.arena, &mut machine.fresh);
             }
             let value = machine.unknown(&mut state, &expr.ty, builtin.source_name())?;
             Ok((state, value))

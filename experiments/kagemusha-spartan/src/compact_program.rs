@@ -200,22 +200,45 @@ pub(super) fn pack<I: ExactSizeIterator<Item = Op>>(
     Ok(result)
 }
 
+/// ZigZag the wrapping operand deltas in place for the process-local backing.
+/// Small deltas of either sign then have zero high byte planes.
+pub(super) fn fold_stored_deltas(data: &mut [u8]) -> Result<(), String> {
+    if !data.len().is_multiple_of(STRIDE) {
+        return Err("partial stored instruction planes".into());
+    }
+    let count = data.len() / STRIDE;
+    let (counts, offsets) = counts_and_offsets(&data[..count])?;
+    for (width, start) in counts.into_iter().zip(offsets) {
+        if width == 0 {
+            continue;
+        }
+        for operand in data[start..start + 8 * width].chunks_exact_mut(4 * width) {
+            for i in 0..width {
+                let delta = u32::from_le_bytes(std::array::from_fn(|b| operand[b * width + i]));
+                let folded = (delta << 1) ^ 0u32.wrapping_sub(delta >> 31);
+                for (b, byte) in folded.to_le_bytes().into_iter().enumerate() {
+                    operand[b * width + i] = byte;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn unpack(inputs: u32, constants: usize, data: &[u8]) -> Result<Vec<Op>, String> {
-    unpack_planes(inputs, constants, data, true)
+    unpack_planes::<false>(inputs, constants, data)
 }
 
-/// [`unpack`] for planes this process packed itself from an installed tape
-/// ([`pack`]): they are no decoder's input, so no enclosing decoder's
-/// allocation budget is charged for them.
-pub(super) fn unpack_own(inputs: u32, constants: usize, data: &[u8]) -> Result<Vec<Op>, String> {
-    unpack_planes(inputs, constants, data, false)
+/// Restore the process-local signed delta planes. Import already charged the
+/// public artifact to its enclosing decoder's allocation budget.
+pub(super) fn unpack_stored(inputs: u32, constants: usize, data: &[u8]) -> Result<Vec<Op>, String> {
+    unpack_planes::<true>(inputs, constants, data)
 }
 
-fn unpack_planes(
+fn unpack_planes<const STORED: bool>(
     inputs: u32,
     constants: usize,
     data: &[u8],
-    decoding: bool,
 ) -> Result<Vec<Op>, String> {
     if !data.len().is_multiple_of(STRIDE) {
         return Err("partial public program instruction planes".into());
@@ -227,7 +250,7 @@ fn unpack_planes(
     let mut rank = [0; OPCODES];
     let mut previous = [[0u32; 2]; OPCODES];
     let mut ops = Vec::new();
-    if decoding {
+    if !STORED {
         norito::core::reserve_decode_allocation(count * std::mem::size_of::<Op>())
             .map_err(|e| e.to_string())?;
     }
@@ -239,6 +262,11 @@ fn unpack_planes(
             let delta = u32::from_le_bytes(std::array::from_fn(|byte| {
                 data[offsets[tag] + (side * 4 + byte) * counts[tag] + rank[tag]]
             }));
+            let delta = if STORED {
+                (delta >> 1) ^ 0u32.wrapping_sub(delta & 1)
+            } else {
+                delta
+            };
             let value = previous[tag][side].wrapping_add(delta);
             previous[tag][side] = value;
             if relative(tag, side) {
@@ -311,6 +339,33 @@ mod tests {
         assert!(unpack(inputs, 3, &constant).is_err());
         let forward = pack(inputs, || std::iter::once(Op::Sub(inputs, 0))).unwrap();
         assert!(unpack(inputs, 3, &forward).is_err());
+    }
+
+    #[test]
+    fn stored_signed_deltas_roundtrip_through_both_signs_and_word_boundaries() {
+        // Every bit pattern of an operand delta is possible in wrapping arithmetic.
+        // A constant index may use the full u32 range on this synthetic tape.
+        let ops = [
+            Op::Const(0x7fff_ffff),
+            Op::Const(0xffff_fffe),
+            Op::Const(0),
+            Op::Const(0xffff_fffe),
+            Op::Scale(1, 0x8000_0000),
+            Op::Add(0, 1),
+            Op::Add(5, 1),
+            Op::Sub(6, 0),
+            Op::Mul(0, 7),
+        ];
+        let mut bytes = pack(1, || ops.iter().copied()).unwrap();
+        fold_stored_deltas(&mut bytes).unwrap();
+        assert_eq!(unpack_stored(1, usize::MAX, &bytes).unwrap(), ops);
+        assert!(unpack_stored(1, 7, &bytes).is_err());
+        assert!(fold_stored_deltas(&mut bytes[1..]).is_err());
+        bytes[0] = OPCODES as u8;
+        assert!(fold_stored_deltas(&mut bytes).is_err());
+        assert!(unpack_stored(1, usize::MAX, &bytes).is_err());
+        fold_stored_deltas(&mut []).unwrap();
+        assert_eq!(unpack_stored(1, 0, &[]).unwrap(), []);
     }
 
     #[test]

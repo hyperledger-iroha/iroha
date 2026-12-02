@@ -38,6 +38,7 @@ pub mod sorafs_repair;
 pub mod state_row_permission;
 pub mod state_scope_permission;
 pub mod taira_activation;
+pub mod taira_parliament_bootstrap;
 pub mod taira_read_scope;
 
 use iroha_data_model::runtime::{
@@ -118,6 +119,8 @@ pub fn activate_additions_for_testing(
     for addition in additions {
         let current = block.runtime_selection.get().clone();
         if current.active.contains(&addition.implementation)
+            || (addition.module == catalog::additions::PARLIAMENT_ANONYMOUS.module
+                && parliament_anonymous_installed(&current)?)
             || (addition.module == catalog::additions::IVM_C10.module
                 && catalog::ivm_c10::selected(&current))
             || ((addition.module == catalog::additions::RESTRICTED_DATASPACE_READ.module

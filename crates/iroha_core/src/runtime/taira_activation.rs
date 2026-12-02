@@ -12,7 +12,9 @@ use iroha_data_model::{
     NetworkId, ValidationFail,
     isi::{
         error::InstructionExecutionError, runtime_upgrade::AttestRuntimeSupportV1,
-        taira_activation::ScheduleTairaTimeIronwoodV1, taira_read_scope::ScheduleTairaReadScopeV1,
+        taira_activation::ScheduleTairaTimeIronwoodV1,
+        taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
+        taira_read_scope::ScheduleTairaReadScopeV1,
     },
     privacy::PrivacyIronwoodPoolBootstrapV1,
     runtime::{
@@ -78,6 +80,7 @@ fn sole_instruction(executable: &Executable) -> Option<&iroha_data_model::isi::I
 enum Schedule<'a> {
     TimeIronwood(&'a ScheduleTairaTimeIronwoodV1),
     ReadScope(&'a ScheduleTairaReadScopeV1),
+    ParliamentBootstrap(&'a ScheduleTairaParliamentBootstrapV1),
 }
 
 /// Rollback-owned authorization for the exact signed plan and instruction kind.
@@ -87,6 +90,8 @@ pub(crate) enum AdmittedSchedule {
     TimeIronwood([u8; 32]),
     /// Single scoped-read permission publication.
     ReadScope([u8; 32]),
+    /// The one anonymous Parliament activation.
+    ParliamentBootstrap([u8; 32]),
 }
 
 impl<'a> Schedule<'a> {
@@ -95,9 +100,12 @@ impl<'a> Schedule<'a> {
         if let Some(schedule) = instruction.downcast_ref::<ScheduleTairaTimeIronwoodV1>() {
             return Some(Self::TimeIronwood(schedule));
         }
+        if let Some(schedule) = instruction.downcast_ref::<ScheduleTairaReadScopeV1>() {
+            return Some(Self::ReadScope(schedule));
+        }
         instruction
-            .downcast_ref::<ScheduleTairaReadScopeV1>()
-            .map(Self::ReadScope)
+            .downcast_ref::<ScheduleTairaParliamentBootstrapV1>()
+            .map(Self::ParliamentBootstrap)
     }
 
     fn validate(
@@ -137,6 +145,23 @@ impl<'a> Schedule<'a> {
                 )
                 .map(AdmittedSchedule::ReadScope)
             }
+            Self::ParliamentBootstrap(schedule) => {
+                if !is_taira(chain, network) {
+                    return Err(rejected(
+                        "Parliament bootstrap authority requires the exact Taira deployment",
+                    ));
+                }
+                super::taira_parliament_bootstrap::validate_context(
+                    &schedule.certificate,
+                    world,
+                    chain,
+                    network,
+                    height,
+                    now_ms,
+                    committee,
+                )
+                .map(AdmittedSchedule::ParliamentBootstrap)
+            }
         }
     }
 }
@@ -172,7 +197,7 @@ fn validate_boundary(
     )
 }
 
-fn is_taira(chain_id: &ChainId, network: NetworkId) -> bool {
+pub(super) fn is_taira(chain_id: &ChainId, network: NetworkId) -> bool {
     #[cfg(test)]
     if fixture_deployment::accepts(chain_id, network) {
         return true;
@@ -353,6 +378,10 @@ pub(crate) fn admitted_by_boundary(
         Some(AdmittedSchedule::ReadScope(_)) => {
             instruction.as_any().is::<ScheduleTairaReadScopeV1>()
         }
+        Some(AdmittedSchedule::ParliamentBootstrap(_)) => instruction
+            .as_any()
+            .is::<ScheduleTairaParliamentBootstrapV1>(
+        ),
         None => false,
     }
 }
@@ -432,6 +461,7 @@ pub(crate) fn attests_certified_change_set(
                 .is_ok_and(|id| id == target)
         })
         || super::taira_read_scope::attests_retained(&*state.world, target)
+        || super::taira_parliament_bootstrap::attests_retained(&*state.world, target)
 }
 
 /// Whether the retained certificate authorizes bootstrapping exactly `pool` now: the certified

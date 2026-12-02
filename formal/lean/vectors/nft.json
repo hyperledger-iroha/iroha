@@ -1,0 +1,1000 @@
+{
+ "cases": [
+  {
+   "authority": 1,
+   "call": {
+    "transfer_nft": {
+     "account": 1,
+     "destination": 2,
+     "nft": 9
+    }
+   },
+   "model": "Iroha.Isi.Asset.Ownership.Nft.Native.exec",
+   "name": "nft/holder",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": [
+     8,
+     9
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "metadata": [],
+     "nfts": [
+      {
+       "id": 8,
+       "owner": 2
+      },
+      {
+       "id": 9,
+       "owner": 2
+      }
+     ],
+     "permissions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     },
+     {
+      "id": 8,
+      "owner": 2
+     }
+    ],
+    "roles": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.transfer"
+  },
+  {
+   "authority": 0,
+   "call": {
+    "transfer_nft": {
+     "account": 1,
+     "destination": 2,
+     "nft": 9
+    }
+   },
+   "model": "Iroha.Isi.Asset.Ownership.Nft.Native.exec",
+   "name": "nft/domain-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": [
+     8,
+     9
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "metadata": [],
+     "nfts": [
+      {
+       "id": 8,
+       "owner": 2
+      },
+      {
+       "id": 9,
+       "owner": 2
+      }
+     ],
+     "permissions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     },
+     {
+      "id": 8,
+      "owner": 2
+     }
+    ],
+    "roles": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.transfer"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "transfer_nft": {
+     "account": 1,
+     "destination": 2,
+     "nft": 9
+    }
+   },
+   "model": "Iroha.Isi.Asset.Ownership.Nft.Native.exec",
+   "name": "nft/not-holder",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": [
+     8,
+     9
+    ]
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     },
+     {
+      "id": 8,
+      "owner": 2
+     }
+    ],
+    "roles": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.transfer"
+  },
+  {
+   "authority": 3,
+   "call": {
+    "transfer_nft": {
+     "account": 1,
+     "destination": 2,
+     "nft": 9
+    }
+   },
+   "model": "Iroha.Isi.Asset.Ownership.Nft.Native.exec",
+   "name": "nft/unregistered-authority",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": [
+     8,
+     9
+    ]
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     },
+     {
+      "id": 8,
+      "owner": 2
+     }
+    ],
+    "roles": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.transfer"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "transfer_nft": {
+     "account": 1,
+     "destination": 2,
+     "nft": 9
+    }
+   },
+   "model": "Iroha.Isi.Asset.Ownership.Nft.Native.exec",
+   "name": "nft/grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": [
+     8,
+     9
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "metadata": [],
+     "nfts": [
+      {
+       "id": 8,
+       "owner": 2
+      },
+      {
+       "id": 9,
+       "owner": 2
+      }
+     ],
+     "permissions": [
+      {
+       "account": 2,
+       "permission": "CanTransferNft",
+       "scope": [
+        0,
+        9
+       ]
+      }
+     ],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 2,
+      "permission": "CanTransferNft",
+      "scope": [
+       0,
+       9
+      ]
+     }
+    ],
+    "metadata": [],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     },
+     {
+      "id": 8,
+      "owner": 2
+     }
+    ],
+    "roles": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.transfer"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "transfer_nft": {
+     "account": 1,
+     "destination": 2,
+     "nft": 9
+    }
+   },
+   "model": "Iroha.Isi.Asset.Ownership.Nft.Native.exec",
+   "name": "nft/grant-for-other-nft",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": [
+     8,
+     9
+    ]
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 2,
+      "permission": "CanTransferNft",
+      "scope": [
+       0,
+       8
+      ]
+     }
+    ],
+    "metadata": [],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     },
+     {
+      "id": 8,
+      "owner": 2
+     }
+    ],
+    "roles": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.transfer"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "transfer_nft": {
+     "account": 2,
+     "destination": 1,
+     "nft": 9
+    }
+   },
+   "model": "Iroha.Isi.Asset.Ownership.Nft.Native.exec",
+   "name": "nft/source-is-not-holder",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": [
+     8,
+     9
+    ]
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     },
+     {
+      "id": 8,
+      "owner": 2
+     }
+    ],
+    "roles": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.transfer"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "transfer_nft": {
+     "account": 1,
+     "destination": 2,
+     "nft": 77
+    }
+   },
+   "model": "Iroha.Isi.Asset.Ownership.Nft.Native.exec",
+   "name": "nft/unknown",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": [
+     8,
+     9,
+     77
+    ]
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     },
+     {
+      "id": 8,
+      "owner": 2
+     }
+    ],
+    "roles": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.transfer"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "transfer_nft": {
+     "account": 1,
+     "destination": 3,
+     "nft": 9
+    }
+   },
+   "model": "Iroha.Isi.Asset.Ownership.Nft.Native.exec",
+   "name": "nft/unregistered-destination",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": [
+     8,
+     9
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "metadata": [],
+     "nfts": [
+      {
+       "id": 8,
+       "owner": 2
+      },
+      {
+       "id": 9,
+       "owner": 3
+      }
+     ],
+     "permissions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     },
+     {
+      "id": 8,
+      "owner": 2
+     }
+    ],
+    "roles": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.transfer"
+  },
+  {
+   "authority": 0,
+   "call": {
+    "transfer_nft": {
+     "account": 3,
+     "destination": 2,
+     "nft": 9
+    }
+   },
+   "model": "Iroha.Isi.Asset.Ownership.Nft.Native.exec",
+   "name": "nft/unregistered-source",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": [
+     8,
+     9
+    ]
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     },
+     {
+      "id": 8,
+      "owner": 2
+     }
+    ],
+    "roles": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.transfer"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "transfer_nft": {
+     "account": 3,
+     "destination": 1,
+     "nft": 9
+    }
+   },
+   "model": "Iroha.Isi.Asset.Ownership.Nft.Native.exec",
+   "name": "nft/unregistered-source-not-holder",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": [
+     8,
+     9
+    ]
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     },
+     {
+      "id": 8,
+      "owner": 2
+     }
+    ],
+    "roles": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.transfer"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "transfer_nft": {
+     "account": 1,
+     "destination": 1,
+     "nft": 9
+    }
+   },
+   "model": "Iroha.Isi.Asset.Ownership.Nft.Native.exec",
+   "name": "nft/self",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": [
+     8,
+     9
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "metadata": [],
+     "nfts": [
+      {
+       "id": 8,
+       "owner": 2
+      },
+      {
+       "id": 9,
+       "owner": 1
+      }
+     ],
+     "permissions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     },
+     {
+      "id": 8,
+      "owner": 2
+     }
+    ],
+    "roles": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.transfer"
+  }
+ ],
+ "schema": "iroha.isi_conformance.v1"
+}

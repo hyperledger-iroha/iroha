@@ -336,6 +336,27 @@ seiyaku Loops {
 }
 
 #[test]
+fn a_ledger_after_effects_the_model_does_not_follow_may_be_negative() {
+    // The projection counts principal movements only, so after a summarized effectful call a
+    // balance of it may be below zero; only the entry ledger is a nonnegative snapshot.
+    let members = "
+    fn spend(AccountId account, AssetDefinitionId asset)
+        ensures(true)
+    {
+        ledger::asset::burn(account: account, asset_definition: asset, amount: 1);
+    }
+    kotoage fn run(AccountId account, AssetDefinitionId asset) authorize(Operator)
+        ensures(ledger::asset::balance(account: account, asset_definition: asset) >= 0)
+    {
+        spend(account, asset);
+    }";
+    let report = verify(&seiyaku(members));
+    assert!(!report.is_proved(), "{}", describe(&report));
+    let text = describe(&report);
+    assert!(!text.contains("unsupported"), "{text}");
+}
+
+#[test]
 fn ledger_effects_are_the_queued_effects() {
     let source = r"
 seiyaku Treasury {

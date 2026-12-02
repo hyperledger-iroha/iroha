@@ -798,9 +798,11 @@ impl AnonymousParliamentAttemptStateV1 {
         Ok(state)
     }
 
-    /// The purpose, the snapshot and the bindings fixed at creation.
+    /// The purpose, the snapshot and the bindings fixed at creation. A network-bootstrap
+    /// purpose decides runtime upgrades only.
     fn validate_bindings(&self) -> Result<(), AnonymousParliamentErrorV1> {
         self.purpose.validate()?;
+        self.purpose.admits(&self.proposal)?;
         self.policy.validate()?;
         // The family exists for the binding juries: every attempt ends in a Policy Jury.
         if self.policy.binding.is_none() {

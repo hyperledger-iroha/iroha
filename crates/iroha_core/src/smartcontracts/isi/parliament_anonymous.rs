@@ -13,7 +13,9 @@
 //!   authority's own. No transaction applies a lifecycle transition: the positioned
 //!   block-start pass does (`governance::parliament_anonymous::world_pass`).
 //! - [`RegisterParliamentCredentialV1`](iroha_data_model::governance::anonymous_ballot::RegisterParliamentCredentialV1) executes only as the sole instruction of a direct
-//!   signed input under the network's candidate-testing selection. The handler takes the
+//!   signed input under an anonymous purpose authority (the network's candidate-testing
+//!   selection or its activated Taira network-bootstrap certificate), and only while the
+//!   registering attempt's own purpose still holds. The handler takes the
 //!   input's one-use original, which locates the proof the credential record names, and lets
 //!   the attempt's reducer accept the authority's binding seat with its verified credential.
 //!   The reducer rebuilds the election's registration ledger from the credentials World keeps,
@@ -31,7 +33,9 @@
 //! Runtime proposals use the distinct original-signed creator in `runtime_upgrade`; generic
 //! creation cannot supply their notice or admission time. Runtime-only G3 is connected behind
 //! the certificate owner. TODO(design §12.3, slice 5): qualify production ballot authority and
-//! implement other proposal effects. This release creates candidate-testing attempts only.
+//! implement other proposal effects. This release creates candidate-testing attempts, and
+//! production runtime-upgrade attempts only under Taira's activated network-bootstrap
+//! certificate (`runtime::taira_parliament_bootstrap`) while the G3 result owner is selected.
 
 use iroha_data_model::{
     account::AccountId,
@@ -40,8 +44,8 @@ use iroha_data_model::{
             AnonymousParliamentTransitionV1, CreateAnonymousParliamentAttemptV1,
             FrozenParliamentAttemptPolicyV1, ParliamentBallotParametersV1,
             ParliamentBallotPurposeV1, ParliamentCandidateTestingPolicyV1,
-            ParliamentLifecycleParametersV1, RegisterParliamentCredentialV1,
-            SubmitAnonymousParliamentTransitionV1,
+            ParliamentLifecycleParametersV1, ParliamentNetworkBootstrapV1,
+            RegisterParliamentCredentialV1, SubmitAnonymousParliamentTransitionV1,
         },
         types::{GovernanceAttemptStatusV1, ParliamentBody, ProposalKind, RiskTierV1},
     },
@@ -140,12 +144,11 @@ fn require_parliament_manager(
     }
 }
 
-/// The purpose of an attempt created now (design §12.3): the release's qualification, or the
-/// network's committed candidate-testing selection, or none.
-fn committed_purpose(
+/// The network's committed candidate-testing selection, if genesis selected one.
+fn committed_candidate(
     state: &mut StateTransaction<'_, '_>,
-) -> Result<ParliamentBallotPurposeV1, Error> {
-    let candidate = state
+) -> Result<Option<ParliamentCandidateTestingPolicyV1>, Error> {
+    state
         .world
         .parameters()
         .custom()
@@ -160,13 +163,61 @@ fn committed_purpose(
                 }
                 ExecutionAttemptError::Rejected(reason) => refused(reason),
             }
-        })?;
-    ParliamentBallotPurposeV1::select_v1(candidate.as_ref()).ok_or_else(|| {
-        refused(
-            "no anonymous Parliament attempt may be created: the release is unqualified and \
-             genesis selected no candidate testing",
-        )
-    })
+        })
+}
+
+/// The network-bootstrap authority of this chain's activated Taira certificate, if any.
+fn committed_bootstrap(
+    state: &mut StateTransaction<'_, '_>,
+) -> Result<Option<ParliamentNetworkBootstrapV1>, Error> {
+    crate::runtime::taira_parliament_bootstrap::purpose_authority(
+        &*state.world,
+        &state.chain_id,
+        state.network_id,
+    )
+    .map_err(|original| attempt_refusal(state, ExecutionAttemptError::Deferred(original)))
+}
+
+/// The purpose of an attempt about `proposal` created now (design §12.3): the release's
+/// qualification, the network's activated network-bootstrap authority (runtime upgrades
+/// only), or its committed candidate-testing selection, or none.
+fn committed_purpose(
+    proposal: &ProposalKind,
+    state: &mut StateTransaction<'_, '_>,
+) -> Result<ParliamentBallotPurposeV1, Error> {
+    let candidate = committed_candidate(state)?;
+    let bootstrap = committed_bootstrap(state)?;
+    ParliamentBallotPurposeV1::select_v1(bootstrap.as_ref(), candidate.as_ref(), proposal)
+        .map_err(refused)
+}
+
+/// Require that the authority `purpose` was recorded under still holds for `proposal`: the
+/// same committed candidate selection, the release's qualification, or exactly the activated
+/// network-bootstrap plan. A retry keeps its predecessor's purpose this way, and a
+/// registration refuses an attempt whose authority no longer holds.
+pub(crate) fn require_recorded_purpose(
+    purpose: &ParliamentBallotPurposeV1,
+    proposal: &ProposalKind,
+    state: &mut StateTransaction<'_, '_>,
+) -> Result<(), Error> {
+    purpose.validate().map_err(refused)?;
+    purpose.admits(proposal).map_err(refused)?;
+    let holds = match purpose {
+        ParliamentBallotPurposeV1::CandidateTesting(policy) => {
+            committed_candidate(state)? == Some(*policy)
+        }
+        ParliamentBallotPurposeV1::Qualified(_) => true,
+        ParliamentBallotPurposeV1::NetworkBootstrap(bootstrap) => {
+            committed_bootstrap(state)? == Some(*bootstrap)
+        }
+    };
+    if holds {
+        Ok(())
+    } else {
+        Err(refused(
+            "the authority this anonymous Parliament attempt was created under no longer holds",
+        ))
+    }
 }
 
 /// The protocol-defined pipeline of `proposal` in the anonymous family, with its risk tier: the
@@ -255,7 +306,7 @@ fn create_attempt(
     {
         return Err(refused(reason));
     }
-    let purpose = committed_purpose(state)?;
+    let mut purpose = committed_purpose(&request.proposal, state)?;
     let content = iroha_data_model::governance::types::ProposalContentId::derive_checked_v1(
         &request.proposal,
     )
@@ -282,7 +333,8 @@ fn create_attempt(
         return Err(refused("the anonymous Parliament attempt already exists"));
     }
     // A retry continues its terminal, non-enacted predecessor and inherits the redraw
-    // units the proposal has consumed (design §8.1).
+    // units the proposal has consumed (design §8.1), and its purpose.
+    let mut inherited = None;
     let randomness_redraws_before_attempt = match previous_id {
         None => 0,
         Some(previous) => {
@@ -299,11 +351,27 @@ fn create_attempt(
                     "an anonymous Parliament retry requires a terminal non-enacted predecessor",
                 ));
             }
+            inherited = Some(*predecessor.purpose());
             predecessor
                 .randomness_redraws_used()
                 .map_err(|error| refused(format!("predecessor redraw count: {error}")))?
         }
     };
+    if let Some(inherited) = inherited {
+        require_recorded_purpose(&inherited, &request.proposal, state)?;
+        purpose = inherited;
+    }
+    // A production attempt must be able to reach its terminal G3 receipt.
+    if purpose.is_production()
+        && !crate::runtime::catalog::parliament_runtime_enactment::selected(
+            state.world.runtime_selection.get(),
+        )
+        .map_err(refused)?
+    {
+        return Err(refused(
+            "a production anonymous Parliament attempt requires the selected G3 result owner",
+        ));
+    }
     // The admission cap: one casting position per nonterminal attempt (design §9).
     let limit = casting_window_limit(&*state.world).map_err(|error| match error {
         crate::governance::parliament_anonymous::world_pass::AnonymousPassWorldErrorV1::Execution(original) => attempt_refusal(state, ExecutionAttemptError::Deferred(original)),
@@ -460,6 +528,8 @@ impl Execute for RegisterParliamentCredentialV1 {
             .get(&self.governance_attempt_id)
             .cloned()
             .ok_or_else(|| refused("unknown anonymous Parliament attempt"))?;
+        // The seat belongs to an attempt whose own frozen authority must still hold.
+        require_recorded_purpose(attempt.purpose(), attempt.proposal(), state)?;
         // An election the attempt does not hold has no credentials; the reducer refuses it.
         let records = attempt
             .accepted_assignments(self.election_attempt_id)

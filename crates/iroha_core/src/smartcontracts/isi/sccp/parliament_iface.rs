@@ -25,7 +25,9 @@ pub(crate) use crate::governance::parliament_anonymous::{
 ///
 /// TODO: Parliament workstream (design §12.3 slices 4 and 5): this stays `false` until the
 /// ballot profile is qualified, signerless execution exists and a production attempt can be
-/// certified. The positioned pass alone does not make the ballot available.
+/// certified. The positioned pass alone does not make the ballot available, and neither does
+/// a network-bootstrap purpose: it is production authority for one deployment's runtime
+/// upgrades only, never a qualification.
 #[must_use]
 pub const fn parliament_binding_ballot_available() -> bool {
     false
@@ -273,6 +275,13 @@ mod tests {
     #[test]
     fn the_binding_ballot_is_unavailable_until_the_parliament_provides_it() {
         assert!(!parliament_binding_ballot_available());
+        // The Taira network-bootstrap authority is production for runtime upgrades only; it
+        // qualifies nothing, so SCCP's launch gate stays closed.
+        assert!(
+            iroha_data_model::governance::anonymous_ballot::PARLIAMENT_BALLOT_QUALIFICATION_V1
+                .is_none()
+        );
+        assert!(!iroha_data_model::governance::anonymous_ballot::parliament_ballot_qualified_v1());
     }
 
     #[test]

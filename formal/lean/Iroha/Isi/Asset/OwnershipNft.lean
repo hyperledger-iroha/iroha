@@ -1,8 +1,8 @@
 import Iroha.Isi.Asset.Ownership
 import Iroha.Isi.Asset.Admission
 
-/-! Native NFT transfer. Receiving-account admission runs before reading domain ownership and direct
-permissions. The admission-fee implementation is supplied by the embedding; this characterization
+/-! Native NFT transfer. The executor's authority check (`can_transfer_nft`) runs first. In the
+handler, receiving-account admission runs before reading domain ownership and direct permissions. The admission-fee implementation is supplied by the embedding; this characterization
 retains the fee run and its intermediate world. The value-moving effects of that fee are explicit.
 NFT OwnerChanged, account creation and role-grant events are omitted. -/
 namespace Iroha.Isi.Asset.Ownership.Nft
@@ -37,11 +37,36 @@ def after (s : State σ) (id : Id) (src dst : AccountId) : State σ :=
   {s with ownership := replace s.ownership id src dst
           byDomain := Iroha.Isi.Asset.replace s.byDomain id true}
 
+/-- The executor's `can_transfer_nft`, before the handler: the source itself, the owner of the NFT's
+domain (an unknown domain is not found) or a holder of the exact grant. -/
+def precheck (id : Id) (actor src : AccountId) : Prog (State σ) Unit := do
+  let w ← view
+  if actor == src then pure () else
+    let domainOwner ← expect (w.fam.domainOwner id.1) .notFound
+    if domainOwner == actor then pure () else
+      -- The grant lookup reads the actor's account.
+      require (w.ledger.account actor) .notFound
+      require (w.authz.holds actor (perm id)) .unauthorized
+
+/-- The executor admits the transfer. -/
+def Permitted (w : World (State σ)) (id : Id) (actor src : AccountId) : Prop :=
+  actor = src ∨ ∃ dom, w.fam.domainOwner id.1 = some dom ∧
+    (dom = actor ∨ (w.ledger.account actor ∧ w.authz.holds actor (perm id)))
+
+theorem precheck_ok (id actor src) (w w' : World (State σ)) :
+    (precheck id actor src).run w = .ok ((),w') ↔ Permitted w id actor src ∧ w' = w := by
+  unfold precheck Permitted
+  by_cases same : actor = src
+  · subst same; simp; exact eq_comm
+  · have : (actor == src) = false := by simpa using same
+    cases hd : w.fam.domainOwner id.1 <;> simp [this, hd, same] <;> grind
+
+/-- The handler repeats the check after admission; its refusal is an invariant violation. -/
 def assign (id : Id) (actor src dst : AccountId) : Prog (State σ) Unit := do
   let w ← view
   let domainOwner ← expect (w.fam.domainOwner id.1) .notFound
   require (w.ledger.account actor) .notFound
-  require (actor == src || domainOwner == actor || w.authz.holds actor (perm id)) .unauthorized
+  require (actor == src || domainOwner == actor || w.authz.holds actor (perm id)) .policy
   let owner ← expect (w.fam.ownership.owner id) .notFound
   require (owner == src) .policy
   setFam (after w.fam id src dst)
@@ -57,6 +82,7 @@ theorem assign_ok (id actor src dst) (w w' : World (State σ)) :
 
 def exec (L : Lens σ Admission.State) (charge : Admission.Fee → Prog (State σ) Unit) (id : Id) (actor src dst : AccountId) :
     Prog (State σ) Unit := do
+  precheck id actor src
   let w ← view
   require (!w.fam.custodyByNft id) .policy
   require (!w.fam.custody dst) .policy
@@ -73,6 +99,7 @@ def admitted (L : Lens σ Admission.State) (charge : Admission.Fee → Prog (Sta
 
 theorem ok_iff (L : Lens σ Admission.State) (charge id actor src dst) (w w' : World (State σ)) :
     (exec L charge id actor src dst).run w = .ok ((),w') ↔
+    Permitted w id actor src ∧
     w.fam.custodyByNft id = false ∧ w.fam.custody dst = false ∧ w.ledger.account src ∧
     ∃ m, admitted L charge w m dst ∧
       (∃ dom, m.fam.domainOwner id.1 = some dom ∧
@@ -83,25 +110,29 @@ theorem ok_iff (L : Lens σ Admission.State) (charge id actor src dst) (w w' : W
       (Admission.exec (admissionLens L) actor dst none charge).run w = .ok (u,m) ↔ admitted L charge w m dst := by
     cases u
     exact Admission.exec_ok_iff ..
-  isi_ok [exec, assign_ok, had]
+  have hp (u : Unit) (m : World (State σ)) :
+      (precheck id actor src).run w = .ok (u,m) ↔ Permitted w id actor src ∧ m = w := by
+    cases u
+    exact precheck_ok ..
+  isi_ok [exec, hp, assign_ok, had]
 
 theorem within (L : Lens σ Admission.State) (charge : Admission.Fee → Prog (State σ) Unit) (id actor src dst)
     (hc : ∀ f, (charge f).Within Admission.effectClass) :
     (exec L charge id actor src dst).Within Admission.effectClass := by
-  unfold exec assign
+  unfold exec precheck assign
   effects [fun a d => Admission.exec_within (admissionLens L) a d none charge Admission.effectClass rfl rfl rfl hc]
 
 theorem authority (L : Lens σ Admission.State) (charge id actor src dst) (w w' : World (State σ))
     (h : (exec L charge id actor src dst).run w = .ok ((),w')) :
     ∃ m, admitted L charge w m dst ∧
       (actor = src ∨ m.fam.domainOwner id.1 = some actor ∨ m.authz.holds actor (perm id)) := by
-  obtain ⟨_,_,_,m,hm,⟨dom,hd,ha⟩,_⟩ := (ok_iff ..).mp h
+  obtain ⟨_,_,_,_,m,hm,⟨dom,hd,ha⟩,_⟩ := (ok_iff ..).mp h
   exact ⟨m,hm,by grind⟩
 
 theorem destination_owns (L : Lens σ Admission.State) (charge id actor src dst) (w w' : World (State σ))
     (h : (exec L charge id actor src dst).run w = .ok ((),w')) :
     w'.fam.ownership.owner id = some dst ∧ w'.fam.ownership.index dst id ∧ w'.fam.byDomain id := by
-  obtain ⟨_,_,_,_,_,_,_,_,rfl⟩ := (ok_iff ..).mp h
+  obtain ⟨_,_,_,_,_,_,_,_,_,rfl⟩ := (ok_iff ..).mp h
   simp [after, Ownership.replace, Iroha.Isi.Asset.replace]
 
 /-- Issuance is outside the admission fee's effect class. Its burns account for the whole change. -/

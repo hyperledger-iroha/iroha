@@ -217,7 +217,7 @@ fn registration_policy_precondition_refuses_malformed_selected_policy_without_de
         ParliamentCandidateTestingPolicyV1::parameter_id().clone(),
         iroha_primitives::json::Json::new(17_u64),
     );
-    let error = require_candidate_policy(Some(&malformed)).unwrap_err();
+    let error = require_purpose_authority(Ok(false), Some(&malformed)).unwrap_err();
     assert!(matches!(
         error,
         RegistrationSourceError::Policy(ExecutionAttemptError::Rejected(_))
@@ -226,11 +226,24 @@ fn registration_policy_precondition_refuses_malformed_selected_policy_without_de
         error.into_deferral().is_err(),
         "a malformed policy is a verdict"
     );
-    assert!(require_candidate_policy(None).is_err());
+    assert!(require_purpose_authority(Ok(false), None).is_err());
     let exact = ParliamentCandidateTestingPolicyV1::CANDIDATE_V1
         .to_custom_parameter()
         .unwrap();
-    assert!(require_candidate_policy(Some(&exact)).is_ok());
+    assert!(require_purpose_authority(Ok(false), Some(&exact)).is_ok());
+}
+
+#[test]
+fn an_activated_network_bootstrap_authority_admits_registration_without_a_candidate() {
+    // Taira's genesis selected no candidate; its activated certificate is the authority.
+    assert!(require_purpose_authority(Ok(true), None).is_ok());
+    // An unreadable authority defers instead of judging.
+    let error = require_purpose_authority(
+        Err(ExecutionDeferral::VerifierArtifactsUnavailable.into()),
+        None,
+    )
+    .unwrap_err();
+    assert!(error.into_deferral().is_ok());
 }
 
 #[test]

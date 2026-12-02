@@ -775,56 +775,6 @@ impl Machine<'_> {
         Self::limit(out)
     }
 
-    /// What every page of a `StateMap` scan satisfies: at most `limit` items, each a distinct
-    /// present key with its current value.
-    pub(super) fn page_entries(
-        &mut self,
-        state: &mut State,
-        map: &TypedExpr,
-        limit: &Poly,
-        items: &Value,
-    ) -> Modelled<()> {
-        let name = crate::semantic::typed_state_handle_name(map)
-            .ok_or_else(|| Unsupported::new("a scan of a computed StateMap"))?;
-        let symbolic = state.map(&name)?.clone();
-        let id = handle(items)?;
-        let cell = cell(state, id)?.clone();
-        let mut facts = vec![self.arena.le(&cell.len, limit)];
-        let mut keys = Vec::with_capacity(cell.items.len());
-        for (at, item) in cell.items.iter().enumerate() {
-            let Value::Product(pair) = item else {
-                return Err(Unsupported::new(
-                    "a page item that is not a key and a value",
-                ));
-            };
-            let [key, value] = pair.as_slice() else {
-                return Err(Unsupported::new(
-                    "a page item that is not a key and a value",
-                ));
-            };
-            let active = self.arena.lt(&position(at)?, &cell.len);
-            let mut parts = Vec::new();
-            key.key(&mut self.arena, &mut parts)?;
-            let mut read = Vec::new();
-            let (present, stored) = symbolic.get(&mut self.arena, &parts, &mut read)?;
-            let same = Value::equal(&mut self.arena, value, &stored)?;
-            for fact in read {
-                facts.push(fact);
-            }
-            let entry = self.arena.and(vec![present, same]);
-            facts.push(self.arena.implies(active, entry));
-            for earlier in &keys {
-                // A later active item implies the earlier ones are active.
-                let equal = Value::equal(&mut self.arena, earlier, key)?;
-                let distinct = self.arena.not(equal);
-                facts.push(self.arena.implies(active, distinct));
-            }
-            keys.push(key.clone());
-        }
-        state.path.extend(facts);
-        Ok(())
-    }
-
     /// Names of the current locals.
     fn local_names(&self, state: &State) -> BTreeSet<String> {
         state.locals.keys().cloned().collect()

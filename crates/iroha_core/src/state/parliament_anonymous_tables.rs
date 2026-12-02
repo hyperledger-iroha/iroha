@@ -303,6 +303,15 @@ pub(crate) fn validate_cut(
             }
         };
         attempt.validate(network_id).map_err(refuse)?;
+        if let iroha_data_model::governance::anonymous_ballot::ParliamentBallotPurposeV1::NetworkBootstrap(
+            bootstrap,
+        ) = attempt.purpose()
+            && !crate::runtime::taira_parliament_bootstrap::authorizes(cut, *network_id, bootstrap)
+        {
+            return Err(Invalid(format!(
+                "anonymous Parliament attempt {id:?} names no activated network-bootstrap certificate"
+            )));
+        }
         attempt
             .validate_credentials(
                 network_id,

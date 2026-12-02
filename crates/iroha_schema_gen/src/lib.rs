@@ -97,6 +97,7 @@ macro_rules! schema_types {
             // material.
             iroha_data_model::isi::taira_activation::ScheduleTairaTimeIronwoodV1,
             iroha_data_model::isi::taira_read_scope::ScheduleTairaReadScopeV1,
+            iroha_data_model::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
             iroha_data_model::smart_contract::ContractArtifactId,
             // Current finalized provider authority and signed discovery material.
             iroha_data_model::sorafs::provider_admission::discovery::ProviderDiscoveryProofV1,

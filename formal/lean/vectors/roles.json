@@ -1,0 +1,690 @@
+{
+ "cases": [
+  {
+   "authority": 1,
+   "call": {
+    "grant_role": {
+     "account": 2,
+     "role": 1
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantRole.exec",
+   "name": "role/grant-member",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [],
+     "controls": [],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      }
+     ],
+     "roles": [
+      {
+       "account": 1,
+       "role": 1
+      },
+      {
+       "account": 1,
+       "role": 2
+      },
+      {
+       "account": 2,
+       "role": 1
+      }
+     ],
+     "supplies": []
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "definitions": [],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": [
+     {
+      "id": 1,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 2,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ]
+   },
+   "variant": "Role",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "grant_role": {
+     "account": 0,
+     "role": 1
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantRole.exec",
+   "name": "role/grant-not-member",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "definitions": [],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": [
+     {
+      "id": 1,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 2,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ]
+   },
+   "variant": "Role",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "grant_role": {
+     "account": 2,
+     "role": 1
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantRole.exec",
+   "name": "role/grant-already-member",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "already_exists"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "definitions": [],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": [
+     {
+      "id": 1,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 2,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ]
+   },
+   "variant": "Role",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "grant_role": {
+     "account": 2,
+     "role": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantRole.exec",
+   "name": "role/grant-unknown-role",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "definitions": [],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": [
+     {
+      "id": 1,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 2,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ]
+   },
+   "variant": "Role",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "grant_role": {
+     "account": 3,
+     "role": 1
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantRole.exec",
+   "name": "role/grant-unregistered-account",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "definitions": [],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "definitions": [],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": [
+     {
+      "id": 1,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 2,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ]
+   },
+   "variant": "Role",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "grant_role": {
+     "account": 2,
+     "role": 2
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantRole.exec",
+   "name": "role/grant-undelegable-permission",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "definitions": [],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": [
+     {
+      "id": 1,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 2,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ]
+   },
+   "variant": "Role",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "revoke_role": {
+     "account": 2,
+     "role": 1
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RevokeRole.exec",
+   "name": "role/revoke-member",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [],
+     "controls": [],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      }
+     ],
+     "roles": [
+      {
+       "account": 1,
+       "role": 1
+      },
+      {
+       "account": 1,
+       "role": 2
+      }
+     ],
+     "supplies": []
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "definitions": [],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": [
+     {
+      "id": 1,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 2,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ]
+   },
+   "variant": "Role",
+   "wire": "iroha.revoke"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "revoke_role": {
+     "account": 2,
+     "role": 1
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RevokeRole.exec",
+   "name": "role/revoke-not-member",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "definitions": [],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": [
+     {
+      "id": 1,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 2,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ]
+   },
+   "variant": "Role",
+   "wire": "iroha.revoke"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "revoke_role": {
+     "account": 1,
+     "role": 2
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RevokeRole.exec",
+   "name": "role/revoke-by-non-member",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "definitions": [],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": [
+     {
+      "id": 1,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 2,
+      "members": [
+       1
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ]
+   },
+   "variant": "Role",
+   "wire": "iroha.revoke"
+  }
+ ],
+ "schema": "iroha.isi_conformance.v1"
+}

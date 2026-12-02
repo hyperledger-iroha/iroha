@@ -23,6 +23,8 @@ use crate::{
 pub(super) type Filter = Box<dyn Fn(usize, usize, &WireMessage) -> bool>;
 /// Event hook: `true` = the event is held (in `Cluster::held`) instead of delivered.
 pub(super) type Hook = Box<dyn Fn(Millis, usize, &Event) -> bool>;
+/// Observe the Core's ordered output under this fixture's instant-durability driver.
+pub(super) type ActionObserver = Box<dyn FnMut(Millis, usize, &Action)>;
 
 pub(super) struct Node {
     pub core: Option<Core>,
@@ -48,6 +50,7 @@ pub(super) struct Cluster {
     pub filter: Filter,
     /// Called for every event about to be delivered (after the filter).
     pub hook: Hook,
+    pub observe: Option<ActionObserver>,
     /// Events the hook held back, with their target node.
     pub held: Vec<(usize, Event)>,
     /// The builder answers `EMPTY` (an idle chain).
@@ -72,7 +75,16 @@ impl Cluster {
 
     /// `n` nodes with the given parameters; `idle`: the builder always answers `EMPTY`.
     pub fn with(n: usize, local: LocalParams, params: ChainParams, idle: bool) -> Self {
-        let v = FakeValidators::new(n, 7, None);
+        Self::with_validators(FakeValidators::new(n, 7, None), local, params, idle)
+    }
+
+    pub fn with_validators(
+        v: FakeValidators,
+        local: LocalParams,
+        params: ChainParams,
+        idle: bool,
+    ) -> Self {
+        let n = v.committee.n();
         let mut cluster = Self {
             nodes: (0..n)
                 .map(|i| Node {
@@ -95,6 +107,7 @@ impl Cluster {
             exec_delay: 20,
             filter: Box::new(|_, _, _| false),
             hook: Box::new(|_, _, _| false),
+            observe: None,
             held: Vec::new(),
             idle,
             local,
@@ -228,6 +241,9 @@ impl Cluster {
     #[allow(clippy::too_many_lines)] // one arm per action kind
     fn apply(&mut self, i: usize, actions: Vec<Action>) {
         for action in actions {
+            if let Some(observe) = &mut self.observe {
+                observe(self.now, i, &action);
+            }
             match action {
                 Action::PersistSafety(record) => {
                     self.nodes[i].record = Some(record.encode(&self.v.crypto).unwrap());

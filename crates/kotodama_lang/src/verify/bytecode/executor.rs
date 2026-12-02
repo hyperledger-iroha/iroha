@@ -31,8 +31,11 @@ pub(super) enum Stop {
     Trap(String),
     /// The path must be split on this formula first; the instruction has had no effect.
     Fork(FormulaId),
-    /// The kernel proved that no input reaches this path.
-    Unreachable(String),
+    /// The kernel proved that no input reaches this path: these of its facts are contradictory.
+    Unreachable {
+        reason: String,
+        facts: Vec<FormulaId>,
+    },
 }
 
 impl From<Unsupported> for Stop {
@@ -241,11 +244,11 @@ impl<'m, 'p> Executor<'m, 'p> {
                         });
                         continue;
                     }
-                    Err(Stop::Unreachable(reason)) => {
+                    Err(Stop::Unreachable { reason, facts }) => {
                         ends.push(Reached {
                             forks: path.forks,
                             what: End::Unreachable {
-                                path: path.state.path,
+                                path: facts,
                                 reason,
                                 at: start,
                             },
@@ -299,11 +302,11 @@ impl<'m, 'p> Executor<'m, 'p> {
                         });
                         break;
                     }
-                    Err(Stop::Unreachable(reason)) => {
+                    Err(Stop::Unreachable { reason, facts }) => {
                         ends.push(Reached {
                             forks: path.forks,
                             what: End::Unreachable {
-                                path: path.state.path,
+                                path: facts,
                                 reason,
                                 at,
                             },
@@ -548,7 +551,7 @@ impl<'m, 'p> Executor<'m, 'p> {
     }
 
     /// Length of list contents, one path per length up to the capacity.
-    fn length(&mut self, path: &Path, len: &Poly, capacity: u8) -> Stepped<usize> {
+    pub(super) fn length(&mut self, path: &Path, len: &Poly, capacity: u8) -> Stepped<usize> {
         let active = match len.as_constant() {
             Some(constant) if constant.is_integer() => u64::try_from(constant.numer()).ok(),
             Some(_) => None,
@@ -595,6 +598,11 @@ impl<'m, 'p> Executor<'m, 'p> {
             (Layout::Pointer(kind), Value::Scalar(value)) => {
                 out.push(Word::scalar(*kind, value.clone()));
             }
+            // The machine has checked the cursor's key schema.
+            (Layout::Cursor(key), Value::Scalar(value)) => out.push(Word::handle(Handle::Cursor {
+                key: *key,
+                value: value.clone(),
+            })),
             (Layout::Product(layouts), Value::Product(fields)) if layouts.len() == fields.len() => {
                 for (layout, field) in layouts.iter().zip(fields) {
                     self.encode_decided(path, layout, field, out)?;
@@ -724,6 +732,25 @@ impl<'m, 'p> Executor<'m, 'p> {
                 Word::Handle(handle) => match self.scalar(&handle, *kind)? {
                     Some(value) => Value::Scalar(value),
                     None => return trap("a pointer has another type"),
+                },
+                Word::Address(..) => {
+                    return unsupported("a raw address is used as a typed pointer");
+                }
+                Word::Const(0) => return trap("a typed pointer is null"),
+                _ => return unsupported("a typed pointer is not a pointer"),
+            },
+            Layout::Cursor(key) => match word {
+                Word::Handle(handle) => match handle.as_ref() {
+                    Handle::Cursor { key: found, value } if found == key => {
+                        Value::Scalar(value.clone())
+                    }
+                    Handle::Cursor { .. } => return trap("a cursor is one of another key schema"),
+                    Handle::Scalar { kind, .. } | Handle::Literal { kind, .. }
+                        if *kind != PointerType::NoritoBytes =>
+                    {
+                        return trap("a cursor has another pointer type");
+                    }
+                    _ => return unsupported("bytes not known to be a cursor are used as one"),
                 },
                 Word::Address(..) => {
                     return unsupported("a raw address is used as a typed pointer");

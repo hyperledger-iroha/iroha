@@ -224,6 +224,11 @@ Validation rejects unsupported versions with
     at most 256 bytes and 64 components. Guest-image member paths use the same
     64-component limit below `/inrou/`; CLI publication also rejects missing,
     non-regular, or empty kernel, rootfs, and initrd members before any upload.
+  - The Inrou application archive uses one exact ASCII spelling for each
+    directory, including directories implied by file paths. For example,
+    `App/main` and `app/config` conflict. The bundle writer checks this
+    before emitting bytes, and the host checks it before publishing the
+    extracted tree.
   - Every admitted Inrou guest-image profile must carry one concrete,
     validation-complete `published_artifact` reference. Missing and JSON `null`
     artifact representations are not V1 wire values. Its canonical

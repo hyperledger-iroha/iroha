@@ -717,6 +717,10 @@ pub fn activate_due(
                         iroha_logger::warn!(change_set = %id, %reason, "change set violates the Spartan reserve binding");
                         return false;
                     }
+                    if let Err(reason) = super::catalog::parliament_runtime_enactment::check_transition(&*wtx, &current, &applied.selection) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
                     if let Err(reason) = super::deferred_consent::check_transition(&*wtx, &current, &applied.selection) {
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
                         return false;

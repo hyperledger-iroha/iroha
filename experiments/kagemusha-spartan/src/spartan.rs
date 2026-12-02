@@ -1361,17 +1361,12 @@ fn first_phase_blinds<C: PastaCurve>(
     shape: &Shape,
     rng: &mut SpikeRng,
     circuit: &dyn Circuit<F<C>>,
-) -> Vec<F<C>> {
+) -> Zeroizing<Vec<F<C>>> {
     let rows_c = shape.rows() - circuit.fixed_rows(shape);
-    (0..shape.rows())
-        .map(|r| {
-            if r < rows_c {
-                rng.scalar()
-            } else {
-                F::<C>::ZERO
-            }
-        })
-        .collect()
+    let mut blinds = Zeroizing::new(Vec::with_capacity(shape.rows()));
+    blinds.extend((0..rows_c).map(|_| rng.scalar::<F<C>>()));
+    blinds.resize(shape.rows(), F::<C>::ZERO);
+    blinds
 }
 
 /// Shared first-phase schedule. Mask randomization precedes this function; every
@@ -1382,7 +1377,7 @@ fn commit_first_phase<C: PastaCurve>(
     w: &[&[F<C>]],
     rng: &mut SpikeRng,
     circuit: &dyn Circuit<F<C>>,
-) -> (Vec<F<C>>, Option<Vec<usize>>, Vec<Aff<C>>) {
+) -> (Zeroizing<Vec<F<C>>>, Option<Vec<usize>>, Vec<Aff<C>>) {
     let rows_c = shape.rows() - circuit.fixed_rows(shape);
     let blinds = first_phase_blinds::<C>(shape, rng, circuit);
     let bounds = circuit.row_bounds(shape);
@@ -1444,14 +1439,13 @@ fn linked_phase1_rows<C: PastaCurve>(
     rng: &mut SpikeRng,
     circuit: &dyn Circuit<F<C>>,
 ) -> (Vec<Aff<C>>, [u8; 32]) {
-    use zeroize::Zeroize as _;
     shape.check();
     // Only the rows holding product masks are copied (and zeroized).
     let mut w = crate::kern::Rows::with_fill(&wit.w, shape.cols(), fill);
     circuit.randomize_masks_rows(&mut w, rng);
-    let (mut blinds, _, rows) = commit_first_phase(shape, gens, &w.slices(), rng, circuit);
+    let (blinds, _, rows) = commit_first_phase(shape, gens, &w.slices(), rng, circuit);
     w.zeroize_owned();
-    blinds.zeroize();
+    drop(blinds);
     let mut transcript = Transcript::<C>::new(shape.label.as_bytes());
     header(&mut transcript, shape, &inst.io);
     for row in &rows {
@@ -1914,8 +1908,11 @@ fn prove_rows<C: PastaCurve>(
     };
     mark("abc");
     let mut cancel_d0: Option<C> = None;
-    let mut tail_values: Vec<Vec<F<C>>> = Vec::new();
-    let mut round_blinds: Vec<F<C>> = Vec::new();
+    // Each hiding commitment keeps its opening only until the batched IPA
+    // witness is formed. Size the blinds before writing any secret scalars.
+    let round_count = outer_off.len() + inner_off.len();
+    let mut tail_values: Vec<Zeroizing<Vec<F<C>>>> = Vec::with_capacity(round_count);
+    let mut round_blinds = Zeroizing::new(Vec::with_capacity(round_count));
     let mut outer = Vec::new();
     let mut rx: Vec<Vec<F<C>>> = Vec::new();
     let mut position = 0;
@@ -1934,29 +1931,33 @@ fn prove_rows<C: PastaCurve>(
             rel.abc_ranges(shape, &zv, &ranges, mats, out);
         };
         let values = crate::prof::time("o.round", || {
-            if old_kernels {
+            Zeroizing::new(if old_kernels {
                 round_values(&extender, &a, &b, Some(&c), Some(&e_low))
             } else if streamed {
                 crate::kern::outer_round_streamed(&basis, covered, &e_low, &corners)
             } else {
                 crate::kern::outer_round(&basis, &a, &b, &c, &e_low, i == 0 && assume_satisfied)
-            }
+            })
         });
-        let mut blind: F<C> = rng.scalar();
+        let mut blind = Zeroizing::new(rng.scalar::<F<C>>());
         let mut commitment = crate::prof::time("o.commit", || {
-            commit_values(gens, outer_off[i], &values, blind)
+            commit_values(gens, outer_off[i], &values, *blind)
         });
         match (cheat, i) {
             (Cheat::CancelRound, 0) => {
-                commitment = C::from(gens.h) * blind;
+                commitment = C::from(gens.h) * *blind;
                 cancel_d0 = Some(commitment);
             }
             (Cheat::CancelRound, 1) => {
                 // Retroactive q_0 = t_0 + J: Boolean sum 0, q_0(r_0) = t_0(r_0).
-                let q0 = forged_round(&tail_values[0], &tau[..shape.outer_blocks()[0]], &rx[0]);
+                let q0 = Zeroizing::new(forged_round(
+                    &tail_values[0],
+                    &tau[..shape.outer_blocks()[0]],
+                    &rx[0],
+                ));
                 let d0 = cancel_d0.expect("round 0 sent");
                 commitment = commitment + commit_values(gens, outer_off[0], &q0, F::<C>::ZERO) - d0;
-                blind -= round_blinds[0];
+                *blind -= round_blinds[0];
                 tail_values[0] = q0;
             }
             (Cheat::AdaptiveWitness, 0) => {
@@ -1983,7 +1984,7 @@ fn prove_rows<C: PastaCurve>(
         crate::prof::add("o.fold", fold_clock.elapsed().as_secs_f64());
         outer.push(commitment);
         tail_values.push(values);
-        round_blinds.push(blind);
+        round_blinds.push(*blind);
         rx.push(r);
         position += k;
     }
@@ -2023,23 +2024,24 @@ fn prove_rows<C: PastaCurve>(
         let extender = Extender::new(k);
         let basis = crate::kern::Basis::new(k);
         // Commits a round's values and draws its challenges.
-        let mut round = |values: &[F<C>]| -> Vec<F<C>> {
-            let blind: F<C> = rng.scalar();
+        let mut round = |values: Zeroizing<Vec<F<C>>>| -> Vec<F<C>> {
+            let blind = Zeroizing::new(rng.scalar::<F<C>>());
             let commitment = crate::prof::time("i.commit", || {
-                commit_values(gens, inner_off[i], values, blind).to_affine()
+                commit_values(gens, inner_off[i], &values, *blind).to_affine()
             });
             t.point(b"inner", &commitment);
             let r: Vec<F<C>> = inner_challenges(&mut t, shape, start, k);
             inner.push(commitment);
-            tail_values.push(values.to_vec());
-            round_blinds.push(blind);
+            tail_values.push(values);
+            round_blinds.push(*blind);
             ry.push(r.clone());
             r
         };
         let support = if old_kernels {
-            let values =
-                crate::prof::time("i.round", || round_values(&extender, &m, &z, None, None));
-            let r = round(&values);
+            let values = crate::prof::time("i.round", || {
+                Zeroizing::new(round_values(&extender, &m, &z, None, None))
+            });
+            let r = round(values);
             let fold_clock = Instant::now();
             m = fold_top(&m, &r);
             z = fold_top(&z, &r);
@@ -2116,7 +2118,7 @@ fn prove_rows<C: PastaCurve>(
     timings.relation = clock_rel.elapsed().as_secs_f64();
     let powers = gamma_powers(gamma, tail_values.len());
     let x_clock = Instant::now();
-    let mut x = vec![F::<C>::ZERO; cols];
+    let mut x = Zeroizing::new(vec![F::<C>::ZERO; cols]);
     // Rows the caller never wrote: a zero row adds nothing, a padding row its
     // weight at column 0. A layout-indexed row adds its placed cells.
     let views = zw.views();
@@ -2156,23 +2158,30 @@ fn prove_rows<C: PastaCurve>(
     for ((offset, values), power) in outer_off
         .iter()
         .chain(&inner_off)
-        .zip(&tail_values)
+        .zip(tail_values)
         .zip(&powers)
     {
-        for (p, value) in slot_positions(grid_vars(values.len())).iter().zip(values) {
+        for (p, value) in slot_positions(grid_vars(values.len()))
+            .iter()
+            .zip(values.iter())
+        {
             x[offset + p] = *power * value;
         }
     }
-    let blind: F<C> = eq_row
-        .iter()
-        .zip(&row_blinds)
-        .map(|(e, r)| *e * r)
-        .sum::<F<C>>()
-        + round_blinds
+    let blind = Zeroizing::new(
+        eq_row
             .iter()
-            .zip(&powers)
-            .map(|(b, p)| *b * p)
-            .sum::<F<C>>();
+            .zip(row_blinds.iter())
+            .map(|(e, r)| *e * r)
+            .sum::<F<C>>()
+            + round_blinds
+                .iter()
+                .zip(&powers)
+                .map(|(b, p)| *b * p)
+                .sum::<F<C>>(),
+    );
+    drop(row_blinds);
+    drop(round_blinds);
     let rounds: Vec<Aff<C>> = outer.iter().chain(&inner).copied().collect();
     let p = crate::prof::time("p.combined", || {
         combined_commitment::<C>(&rows, &rounds, eq_row, gamma)
@@ -2182,10 +2191,10 @@ fn prove_rows<C: PastaCurve>(
             gens,
             &mut t,
             &p,
-            x,
+            std::mem::take(&mut *x),
             weights,
             relation.kappa,
-            blind,
+            *blind,
             rng,
             claims,
             |us| relation.folded_weight(shape, &ch, us),
@@ -2244,31 +2253,35 @@ fn prove_rows<C: PastaCurve>(
 /// its fold reuses. The public half of z is zero beyond the public inputs,
 /// rows the build never wrote are empty, and M is public; the witness's
 /// values never decide the schedule.
-fn inner_values<S: Field, M: crate::kern::Table<S> + ?Sized, Z: crate::kern::Table<S> + ?Sized>(
+fn inner_values<
+    S: Field + zeroize::Zeroize,
+    M: crate::kern::Table<S> + ?Sized,
+    Z: crate::kern::Table<S> + ?Sized,
+>(
     basis: &crate::kern::Basis,
     k: usize,
     m: &M,
     z: &Z,
-) -> (Vec<S>, Option<crate::kern::Support>) {
+) -> (Zeroizing<Vec<S>>, Option<crate::kern::Support>) {
     let support = (m.len() >> k >= crate::kern::SEGMENT)
         .then(|| crate::prof::time("i.support", || crate::kern::support(k, m, z)));
     let values = crate::prof::time("i.round", || {
-        crate::kern::inner_round(basis, m, z, support.as_ref())
+        Zeroizing::new(crate::kern::inner_round(basis, m, z, support.as_ref()))
     });
     (values, support)
 }
 
 /// Commit an inner round and replace both folded tables. The first private
 /// table can be recomputed on read, and subsequent ones are materialized.
-fn advance_inner_round<S: Field, Z: crate::kern::Table<S>>(
+fn advance_inner_round<S: Field + zeroize::Zeroize, Z: crate::kern::Table<S>>(
     basis: &crate::kern::Basis,
     k: usize,
     matrix: &mut Vec<S>,
     witness: &Z,
-    round: &mut impl FnMut(&[S]) -> Vec<S>,
+    round: &mut impl FnMut(Zeroizing<Vec<S>>) -> Vec<S>,
 ) -> (Vec<S>, Option<crate::kern::Support>) {
     let (values, support) = inner_values(basis, k, &crate::kern::Public(matrix), witness);
-    let r = round(&values);
+    let r = round(values);
     let clock = Instant::now();
     *matrix = crate::kern::fold_top(matrix, &r, support.as_ref());
     let z = crate::kern::fold_top(witness, &r, support.as_ref());
@@ -3353,6 +3366,25 @@ mod table_tests {
 #[cfg(test)]
 mod retained_phase1_tests {
     use super::*;
+
+    #[test]
+    fn row_blinds_cover_only_the_nonfixed_prefix_on_both_curves() {
+        fn check<C: PastaCurve>() {
+            let (circuit, _, _) = phase1_tests::phased_fixture::<F<C>>(15);
+            let shape = circuit.shape;
+            let fixed = circuit.fixed_rows(&shape);
+            assert!(fixed > 0 && fixed < shape.rows());
+            let mut rng = SpikeRng::new(b"row blind order");
+            let mut reference = rng.clone();
+            let blinds = first_phase_blinds::<C>(&shape, &mut rng, &circuit);
+            let (hidden, public) = blinds.split_at(shape.rows() - fixed);
+            assert!(hidden.iter().all(|blind| *blind == reference.scalar()));
+            assert_eq!(public, vec![F::<C>::ZERO; fixed]);
+            assert_eq!(rng.scalar::<F<C>>(), reference.scalar::<F<C>>());
+        }
+        check::<iroha_pasta::Ep>();
+        check::<iroha_pasta::Eq>();
+    }
 
     /// A witness's rows as their content shows them: all zero, or (in the
     /// fixed tail) a padding row's single 1 in column 0. A prover told so

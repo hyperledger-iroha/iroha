@@ -1,0 +1,1342 @@
+{
+ "cases": [
+  {
+   "authority": 1,
+   "call": {
+    "grant_permission": {
+     "account": 2,
+     "permission": "CanMintAssetWithDefinition",
+     "scope": [
+      10
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantPermission.exec",
+   "name": "permission/grant-definition-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanManageRoles",
+       "scope": []
+      },
+      {
+       "account": 2,
+       "permission": "CanMintAssetWithDefinition",
+       "scope": [
+        10
+       ]
+      }
+     ],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "grant_permission": {
+     "account": 0,
+     "permission": "CanMintAssetWithDefinition",
+     "scope": [
+      10
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantPermission.exec",
+   "name": "permission/grant-not-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 0,
+   "call": {
+    "grant_permission": {
+     "account": 2,
+     "permission": "CanMintAssetWithDefinition",
+     "scope": [
+      10
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantPermission.exec",
+   "name": "permission/grant-domain-owner-for-definition",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "grant_permission": {
+     "account": 0,
+     "permission": "CanMintAssetWithDefinition",
+     "scope": [
+      10
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantPermission.exec",
+   "name": "permission/grant-holder-redelegates",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [
+      {
+       "account": 0,
+       "permission": "CanMintAssetWithDefinition",
+       "scope": [
+        10
+       ]
+      },
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanManageRoles",
+       "scope": []
+      },
+      {
+       "account": 2,
+       "permission": "CanMintAssetWithDefinition",
+       "scope": [
+        10
+       ]
+      }
+     ],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     },
+     {
+      "account": 2,
+      "permission": "CanMintAssetWithDefinition",
+      "scope": [
+       10
+      ]
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "grant_permission": {
+     "account": 2,
+     "permission": "CanMintAssetWithDefinition",
+     "scope": [
+      10
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantPermission.exec",
+   "name": "permission/grant-already-held",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "already_exists"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     },
+     {
+      "account": 2,
+      "permission": "CanMintAssetWithDefinition",
+      "scope": [
+       10
+      ]
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "grant_permission": {
+     "account": 3,
+     "permission": "CanMintAssetWithDefinition",
+     "scope": [
+      10
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantPermission.exec",
+   "name": "permission/grant-unregistered-destination",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "grant_permission": {
+     "account": 2,
+     "permission": "CanMintAssetWithDefinition",
+     "scope": [
+      99
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantPermission.exec",
+   "name": "permission/grant-unknown-definition",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "grant_permission": {
+     "account": 2,
+     "permission": "CanSetParameters",
+     "scope": []
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantPermission.exec",
+   "name": "permission/grant-holder-only",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanManageRoles",
+       "scope": []
+      },
+      {
+       "account": 2,
+       "permission": "CanSetParameters",
+       "scope": []
+      }
+     ],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "grant_permission": {
+     "account": 0,
+     "permission": "CanSetParameters",
+     "scope": []
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantPermission.exec",
+   "name": "permission/grant-holder-only-not-holder",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "grant_permission": {
+     "account": 2,
+     "permission": "CanManageRoles",
+     "scope": []
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantPermission.exec",
+   "name": "permission/grant-genesis-only",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 0,
+   "call": {
+    "grant_permission": {
+     "account": 2,
+     "permission": "CanRegisterNft",
+     "scope": [
+      0
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantPermission.exec",
+   "name": "permission/grant-domain-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanManageRoles",
+       "scope": []
+      },
+      {
+       "account": 2,
+       "permission": "CanRegisterNft",
+       "scope": [
+        0
+       ]
+      }
+     ],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "grant_permission": {
+     "account": 2,
+     "permission": "CanRegisterNft",
+     "scope": [
+      0
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.GrantPermission.exec",
+   "name": "permission/grant-domain-token-not-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.grant"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "revoke_permission": {
+     "account": 2,
+     "permission": "CanMintAssetWithDefinition",
+     "scope": [
+      10
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RevokePermission.exec",
+   "name": "permission/revoke-definition-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanManageRoles",
+       "scope": []
+      }
+     ],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     },
+     {
+      "account": 2,
+      "permission": "CanMintAssetWithDefinition",
+      "scope": [
+       10
+      ]
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.revoke"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "revoke_permission": {
+     "account": 2,
+     "permission": "CanMintAssetWithDefinition",
+     "scope": [
+      10
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RevokePermission.exec",
+   "name": "permission/revoke-not-held",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.revoke"
+  },
+  {
+   "authority": 0,
+   "call": {
+    "revoke_permission": {
+     "account": 2,
+     "permission": "CanMintAssetWithDefinition",
+     "scope": [
+      10
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RevokePermission.exec",
+   "name": "permission/revoke-not-permitted",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     },
+     {
+      "account": 2,
+      "permission": "CanMintAssetWithDefinition",
+      "scope": [
+       10
+      ]
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.revoke"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "revoke_permission": {
+     "account": 1,
+     "permission": "CanSetParameters",
+     "scope": []
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RevokePermission.exec",
+   "name": "permission/revoke-own-holder-only",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanManageRoles",
+       "scope": []
+      }
+     ],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "Permission",
+   "wire": "iroha.revoke"
+  }
+ ],
+ "schema": "iroha.isi_conformance.v1"
+}

@@ -5,6 +5,8 @@ network, transaction or test was run.
 
 ## 1. Renewing a capacity declaration can permanently refuse telemetry (high)
 
+**Source review** on 2026-12-01. The example proves refusal while the commitment stays at 100 GiB. A subsequent declaration that meets the owner and bond checks can replace that commitment. Permanent refusal across such changes remains unverified. [Declaration admission and ledger update](../../../crates/iroha_core/src/smartcontracts/isi/sorafs.rs#L3331)
+
 `RegisterCapacityDeclaration` assigns the accumulated declared total to the new commitment and keeps
 the accumulated utilised total (`crates/iroha_core/src/smartcontracts/isi/sorafs.rs:3409`).
 `CapacityFeeLedgerEntry::accrue` then requires utilised ≤ declared over the accumulated totals

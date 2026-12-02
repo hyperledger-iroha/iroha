@@ -9,15 +9,12 @@
 //! output, and at no point in between, which is where its memory peaks.
 //!
 //! [`Mounted::unmount`] drops a tape's register instructions.
-//! [`Mounted::try_tape`] gives the tape, deriving the register instructions
-//! again first when they are out. They are derived as installation derived
-//! them, from the same bytes: the program's own instruction planes, kept
-//! compressed from installation on (under a megabyte per million
-//! instructions, with zstd's frame checksum). Every restore is compared
-//! with a digest of the installed register instructions taken at
-//! installation: a restore that differs, or that cannot get its memory, is
-//! refused with its reason and leaves the tape out, to be restored by a
-//! later call. No evaluation ever runs on anything but the installed tape.
+//! [`Mounted::try_tape`] restores missing registers from the installed
+//! program's instruction planes. ZigZag encoding gives small positive and
+//! negative operand deltas zero high bytes before zstd compression. Restore
+//! checks the decompressed length and checksum, unfolds the deltas, and
+//! verifies the digest of the resulting registers against the installation.
+//! A refused restore leaves the tape unmounted so another caller can retry.
 //! A program whose instructions cannot be kept that way stays mounted.
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};

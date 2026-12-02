@@ -425,8 +425,13 @@ effect; its transactions stay in the nodes' queues (§5.3) and are proposed agai
   check nothing about lane signatures beyond their own nodes' lane commits, which are the core's
   commits under the pinned committee.
 - A Byzantine `G` leader can only choose *how much* of each lane to merge (not reorder or alter
-  it); honest leaders merge everything available, so every certified, fresh lane block is merged
-  within one honest `G` leader's turn.
+  it). The builder respects both the per-lane merge limit and the remaining global input
+  capacity. Given a stable rotation of `L` active lanes, a target `d` native heights ahead
+  is reached within `d × L` committed global heights if the winning proposal follows the
+  rotating builder at each needed first slot, each next certified frame is then readable
+  and fits the full budget, and the per-height consensus assumptions hold. A locked
+  re-proposal retains its original merge section. The [Lean proofs and assumptions](../formal/lean/README.md#public-multilane-consensus)
+  cover certified range agreement, ordered replay and this conditional frontier bound.
 
 ### 4.5 Storage and sync
 

@@ -346,13 +346,22 @@ impl Driver {
 
     /// The same lifecycle driver with an exact alternate proposal, used by runtime G3 tests.
     pub(super) fn for_proposal(proposal: ProposalKind, risk: RiskTierV1) -> Self {
+        Self::for_purpose_and_proposal(candidate(), proposal, risk)
+    }
+
+    /// [`Self::for_proposal`] under an explicit purpose.
+    pub(super) fn for_purpose_and_proposal(
+        purpose: ParliamentBallotPurposeV1,
+        proposal: ProposalKind,
+        risk: RiskTierV1,
+    ) -> Self {
         let snapshot =
             AnonymousGovernanceAttemptV1::new_v1(ProposalContentId::derive_v1(&proposal), 0, risk);
         let expected = GovernanceExpectedHeadV1::Absent(GovernanceExpectedHeadAbsentV1 {
             subject_id: proposal.governed_subject_id_v1().expect("proposal subject"),
         });
         let state = AnonymousParliamentAttemptStateV1::try_new(
-            candidate(),
+            purpose,
             snapshot,
             policy(),
             proposal,

@@ -341,6 +341,70 @@ pub(crate) fn expected_head(
     ))
 }
 
+/// Whether `signed` does nothing but attest a change set that Parliament scheduled: a committed
+/// G3 receipt names an `Enacted` runtime attempt whose certified action schedules exactly the
+/// change set `target`, which is still `Scheduled` and was approved at that receipt's height.
+///
+/// The universal root's runtime-upgrade lane policy asks for a Parliament module. The committed
+/// receipt is Parliament's own approval of this one change set, so it takes the module's place
+/// for its attestations and nothing else; each attestation is still verified against the
+/// committee at activation. It reads only typed committed rows, so no read is undecidable.
+pub(crate) fn attests_enacted_change_set(
+    state: &StateTransaction<'_, '_>,
+    signed: &iroha_data_model::transaction::SignedTransaction,
+) -> bool {
+    use iroha_data_model::{
+        governance::types::{GovernanceAttemptStatusV1, ProposalKind},
+        isi::runtime_upgrade::AttestRuntimeSupportV1,
+        transaction::Executable,
+    };
+    let Executable::Instructions(instructions) = signed.instructions() else {
+        return false;
+    };
+    if instructions.len() != 1 {
+        return false;
+    }
+    let Some(attest) = instructions[0]
+        .as_any()
+        .downcast_ref::<AttestRuntimeSupportV1>()
+    else {
+        return false;
+    };
+    let target = attest.attestation.attestation.change_set;
+    let Some(record) = state.world.runtime_change_sets.get(&target) else {
+        return false;
+    };
+    if record.status != ChangeSetStatusV1::Scheduled {
+        return false;
+    }
+    state
+        .world
+        .parliament_anonymous_runtime_enactments
+        .iter()
+        .filter(|(_, receipt)| {
+            receipt.status == GovernanceAttemptStatusV1::Enacted
+                && receipt.anchor.height == record.approved_height
+        })
+        .any(|(id, _)| {
+            state
+                .world
+                .parliament_anonymous_attempts
+                .get(id)
+                .is_some_and(|attempt| {
+                    attempt.attempt().status == GovernanceAttemptStatusV1::Enacted
+                        && matches!(
+                            attempt.proposal(),
+                            ProposalKind::RuntimeUpgrade(proposal)
+                                if matches!(
+                                    &proposal.action,
+                                    RuntimeUpgradeActionV1::Schedule(change)
+                                        if *change == record.change_set
+                                )
+                        )
+                })
+        })
+}
+
 /// Apply only a certificate-authorized runtime effect; the caller owns atomic rollback.
 pub(crate) fn enact(
     state: &mut StateTransaction<'_, '_>,

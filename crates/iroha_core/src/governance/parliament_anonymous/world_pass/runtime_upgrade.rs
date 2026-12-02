@@ -6,8 +6,8 @@
 //! that owner admits the complete receipt into the block's bounded
 //! [`RuntimeEnactmentResultsV1`] custody first and applies the original transaction only
 //! after admission. A root selects the owner through an exact composed services profile
-//! (`runtime::catalog::parliament_runtime_enactment`); this release composes it into no
-//! profile, so every root keeps the original unsupported-runtime refusal before effects.
+//! (`runtime::catalog::parliament_runtime_enactment`), which the family's only activation
+//! selects; a root without it keeps the original unsupported-runtime refusal before effects.
 //! The retained private preparation drops a deterministically rejected effect transaction
 //! before a fresh failure child; local refusal keeps its original retry owner intact.
 //!
@@ -18,8 +18,8 @@
 //! native block outputs stay closed. A root selects the owner only when it also installs that
 //! table, so a root that installed an older family descriptor keeps the original refusal.
 //!
-//! Activation still needs, all together: the qualified ballot authority
-//! (`PARLIAMENT_BALLOT_QUALIFICATION_V1`, P1) and the composed service.
+//! Execution still needs, all together: a production purpose (the qualified ballot authority,
+//! P1, or a deployment's network-bootstrap authority) and the composed service.
 
 use super::*;
 use crate::execution_attempt::ExecutionAttemptError;
@@ -207,6 +207,21 @@ fn with_prepared<'state, R>(
     // This existing owner verifies purpose, certification and exact governance time before
     // any caller-provided proposal, compare-and-set observation or runtime effect is used.
     attempt.certificate_for_execution(id, at)?;
+    // A network-bootstrap certificate executes only under exactly the activated plan its
+    // attempt froze; restore refuses a World without it, so this is never a verdict.
+    if let iroha_data_model::governance::anonymous_ballot::ParliamentBallotPurposeV1::NetworkBootstrap(
+        bootstrap,
+    ) = attempt.purpose()
+        && !crate::runtime::taira_parliament_bootstrap::authorizes(
+            &*tx.world,
+            tx.network_id,
+            bootstrap,
+        )
+    {
+        return Err(PassError::World(
+            "a network-bootstrap attempt names no activated bootstrap certificate",
+        ));
+    }
     let ProposalKind::RuntimeUpgrade(proposal) = attempt.proposal() else {
         return Err(PassError::World(
             "G3 runtime item names another proposal kind",
@@ -941,9 +956,17 @@ mod tests {
 
     #[test]
     fn unselected_roots_keep_the_original_g3_refusal_before_effects() {
-        // A root that installs the anonymous family but composes no result service.
+        // The family's activation selects the owner.
         let state = Rows::default().state();
-        let block = state.block(header(5, 300_000));
+        let mut block = state.block(header(5, 300_000));
+        assert!(SelectedResultOwner::of(&block).unwrap().is_some());
+        // A root that installs the anonymous family but composes no result service.
+        let mut selection = block.world.runtime_selection.get().clone();
+        selection.services_profile = crate::runtime::release_catalog()
+            .unwrap()
+            .baseline
+            .services_profile;
+        *block.world.runtime_selection.get_mut() = selection;
         assert!(
             crate::runtime::parliament_anonymous_installed(block.world.runtime_selection())
                 .unwrap()
@@ -960,5 +983,310 @@ mod tests {
         let state = crate::smartcontracts::isi::sccp::test_support::blank_state();
         let block = state.block(header(5, 300_000));
         assert!(SelectedResultOwner::of(&block).unwrap().is_none());
+    }
+
+    /// The real G3 path of a network-bootstrap certificate: the selected result owner
+    /// schedules the certified Spartan change set once, commits its receipt, and that receipt
+    /// is what lets the change set's attestations through the universal lane rule.
+    #[test]
+    fn a_network_bootstrap_certificate_schedules_spartan_once_at_g3() {
+        use crate::governance::parliament_anonymous::test_driver::{network, operator};
+        use iroha_data_model::{
+            governance::{
+                anonymous_ballot::{ParliamentBallotPurposeV1, ParliamentNetworkBootstrapV1},
+                types::RuntimeUpgradeProposal,
+            },
+            isi::runtime_upgrade::AttestRuntimeSupportV1,
+            runtime::lifecycle::{
+                ChangeSetStatusV1, RuntimeNoticeV1, RuntimeUpgradeActionV1, SupportAttestationV1,
+            },
+            transaction::{FeePaymentIntent, TransactionBuilder},
+        };
+
+        let state = Rows::default().state_on_global_root();
+        let at = GovernanceAnchorV1 {
+            height: 900_000,
+            position: 0,
+            timestamp_ms: u64::MAX / 2,
+        };
+        let mut block = state.block(header(at.height, at.timestamp_ms));
+        // Spartan, drafted against the post-bootstrap selection of this World.
+        let spartan = {
+            let tx = block.transaction();
+            let change = crate::runtime::release_catalog()
+                .unwrap()
+                .activation(
+                    crate::runtime::catalog::additions::KAGEMUSHA_SPARTAN.module,
+                    tx.world.runtime_selection.get(),
+                    &crate::runtime::change_set::PublishedDefinitions(
+                        &tx.world.runtime_definitions,
+                    ),
+                    network(),
+                    at.height + 10,
+                    [0x29; 32],
+                )
+                .expect("Spartan drafts over the family's selection");
+            drop(tx);
+            change
+        };
+        let proposal = ProposalKind::RuntimeUpgrade(RuntimeUpgradeProposal {
+            proposal_operator: operator(),
+            action: RuntimeUpgradeActionV1::Schedule(spartan.clone()),
+            notice: RuntimeNoticeV1 {
+                blocks: 2,
+                ms: 0,
+                approval_cushion_ms: 0,
+            },
+            proposed_ms: 1_000_000,
+        });
+        let mut tx = block.transaction();
+        let bootstrap = crate::runtime::taira_parliament_bootstrap::retain_for_test(
+            &mut tx,
+            operator(),
+            ChangeSetStatusV1::Activated(1),
+        );
+        let certify = |purpose| {
+            let mut driver = Driver::for_purpose_and_proposal(
+                ParliamentBallotPurposeV1::NetworkBootstrap(purpose),
+                proposal.clone(),
+                RiskTierV1::Standard,
+            )
+            .drive_to_policy_reflection();
+            assert_eq!(
+                driver.close_ballot(ParliamentBody::PolicyJury, (20, 5, 0)),
+                Ok(AnonymousBallotDecisionV1::Certified)
+            );
+            driver
+        };
+        let driver = certify(bootstrap);
+        let id = driver.id();
+        crate::state::parliament_anonymous_tables::store_attempt(
+            &mut tx.world,
+            id,
+            driver.state.clone(),
+        );
+        tx.apply();
+        assert!(live(
+            &driver.state,
+            driver.state.enactment_due_ms().unwrap()
+        ));
+
+        let mut results = RuntimeEnactmentResultsV1::new(at.height, at.timestamp_ms);
+        apply(&mut block, id, at, &mut results).expect("the bootstrap certificate executes");
+        let stored = block
+            .world
+            .parliament_anonymous_attempts
+            .get(&id)
+            .cloned()
+            .expect("stored attempt");
+        assert_eq!(stored.attempt().status, GovernanceAttemptStatusV1::Enacted);
+        let receipt = *block
+            .world
+            .parliament_anonymous_runtime_enactments
+            .get(&id)
+            .expect("committed receipt");
+        assert_eq!(receipt.anchor, at);
+        assert_eq!(receipt.status, GovernanceAttemptStatusV1::Enacted);
+        let change_id = spartan.id().unwrap();
+        let record = block
+            .world
+            .runtime_change_sets
+            .get(&change_id)
+            .cloned()
+            .expect("Spartan is scheduled");
+        assert_eq!(record.status, ChangeSetStatusV1::Scheduled);
+        assert_eq!(record.approved_height, at.height);
+        assert!(!results.is_empty());
+        // The certificate is spent: G3 never runs it again.
+        assert!(apply(&mut block, id, at, &mut results).is_err());
+
+        // The committed receipt stands in for the lane's Parliament module, for exactly this
+        // change set's attestations.
+        let key = iroha_crypto::KeyPair::random();
+        let attest = |change_set| {
+            let attestation = SupportAttestationV1 {
+                network: network(),
+                root: spartan.root,
+                change_set,
+                predecessor: spartan.predecessor,
+                successor: spartan.successor,
+                committee: [0x31; 32],
+                tested_checkpoint: at.height,
+                valid_from: at.height,
+                valid_until: spartan.effective_height + 1,
+                release: [0x32; 32],
+                validator: key.public_key().clone(),
+            }
+            .sign(key.private_key())
+            .unwrap();
+            TransactionBuilder::new(
+                network(),
+                operator(),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([AttestRuntimeSupportV1 { attestation }])
+            .sign(key.private_key())
+        };
+        let tx = block.transaction();
+        assert!(
+            crate::runtime::change_set::anonymous::attests_enacted_change_set(
+                &tx,
+                &attest(change_id)
+            )
+        );
+        assert!(
+            !crate::runtime::change_set::anonymous::attests_enacted_change_set(
+                &tx,
+                &attest(iroha_data_model::runtime::lifecycle::ChangeSetId(
+                    [0x55; 32]
+                ))
+            )
+        );
+        drop(tx);
+
+        // An attempt that froze another plan never executes: restore refuses it, and G3
+        // treats it as World corruption instead of a verdict.
+        let forged = certify(ParliamentNetworkBootstrapV1::taira_v1([0x55; 32]));
+        let mut tx = block.transaction();
+        crate::state::parliament_anonymous_tables::store_attempt(
+            &mut tx.world,
+            forged.id(),
+            forged.state.clone(),
+        );
+        tx.apply();
+        assert!(matches!(
+            with_prepared(&mut block, forged.id(), at, |_| -> Result<(), PassError> {
+                panic!("a forged bootstrap purpose reaches no result owner")
+            }),
+            Err(PassError::World(_))
+        ));
+    }
+
+    /// A nonterminal production attempt is a live obligation: a competing change set that
+    /// was scheduled before the attempt existed lapses at its height instead of removing the
+    /// family's handlers or its G3 result owner. Candidate attempts keep nothing.
+    #[test]
+    fn a_pending_production_attempt_keeps_its_g3_owner_through_competing_activations() {
+        use crate::{
+            governance::parliament_anonymous::test_driver::operator,
+            runtime::catalog::parliament_runtime_enactment::check_transition,
+        };
+        use iroha_data_model::{
+            governance::{
+                anonymous_ballot::{
+                    ParliamentBallotPurposeV1, SubmitAnonymousParliamentTransitionV1,
+                },
+                types::RuntimeUpgradeProposal,
+            },
+            runtime::{
+                definition::{RestrictionEntryV1, RestrictionV1},
+                lifecycle::{
+                    ChangeSetId, ChangeSetStatusV1, RuntimeNoticeV1, RuntimeUpgradeActionV1,
+                },
+            },
+        };
+
+        let state = Rows::default().state_on_global_root();
+        let mut block = state.block(header(10, 300_000));
+        let mut tx = block.transaction();
+        let bootstrap = crate::runtime::taira_parliament_bootstrap::retain_for_test(
+            &mut tx,
+            operator(),
+            ChangeSetStatusV1::Activated(1),
+        );
+        let current = tx.world.runtime_selection.get().clone();
+        let mut unbound = current.clone();
+        unbound
+            .bindings
+            .retain(|binding| binding.wire_id != SubmitAnonymousParliamentTransitionV1::WIRE_ID);
+        let mut unowned = current.clone();
+        unowned.services_profile = crate::runtime::release_catalog()
+            .unwrap()
+            .baseline
+            .services_profile;
+        let mut closed = current.clone();
+        let handler = closed
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == SubmitAnonymousParliamentTransitionV1::WIRE_ID)
+            .unwrap()
+            .interface;
+        closed.restrictions.push(RestrictionEntryV1 {
+            definition: handler,
+            restriction: RestrictionV1::AdmissionClosed(11),
+        });
+        closed.restrictions.sort_by_key(|entry| entry.definition);
+        let competing = [&unbound, &unowned, &closed];
+        let runtime = ProposalKind::RuntimeUpgrade(RuntimeUpgradeProposal {
+            proposal_operator: operator(),
+            action: RuntimeUpgradeActionV1::Cancel(ChangeSetId([0x69; 32])),
+            notice: RuntimeNoticeV1 {
+                blocks: 2,
+                ms: 30_000,
+                approval_cushion_ms: 0,
+            },
+            proposed_ms: 1_000_000,
+        });
+        // Nothing pending: nothing to keep.
+        for successor in competing {
+            assert!(check_transition(&*tx.world, &current, successor).is_ok());
+        }
+        // A candidate attempt never executes, so it keeps nothing either.
+        let candidate = Driver::for_proposal(runtime.clone(), RiskTierV1::Standard);
+        crate::state::parliament_anonymous_tables::store_attempt(
+            &mut tx.world,
+            candidate.id(),
+            candidate.state.clone(),
+        );
+        for successor in competing {
+            assert!(check_transition(&*tx.world, &current, successor).is_ok());
+        }
+        // A nonterminal network-bootstrap attempt keeps the family's handlers and its owner.
+        let mut production = Driver::for_purpose_and_proposal(
+            ParliamentBallotPurposeV1::NetworkBootstrap(bootstrap),
+            ProposalKind::RuntimeUpgrade(RuntimeUpgradeProposal {
+                action: RuntimeUpgradeActionV1::Cancel(ChangeSetId([0x6a; 32])),
+                ..match &runtime {
+                    ProposalKind::RuntimeUpgrade(proposal) => proposal.clone(),
+                    _ => unreachable!(),
+                }
+            }),
+            RiskTierV1::Standard,
+        );
+        crate::state::parliament_anonymous_tables::store_attempt(
+            &mut tx.world,
+            production.id(),
+            production.state.clone(),
+        );
+        for successor in competing {
+            assert!(check_transition(&*tx.world, &current, successor).is_err());
+        }
+        assert!(check_transition(&*tx.world, &current, &current).is_ok());
+        // Deprecation never stops work, so it is no stranding.
+        let mut deprecated = current.clone();
+        deprecated.restrictions.push(RestrictionEntryV1 {
+            definition: handler,
+            restriction: RestrictionV1::Deprecated(11),
+        });
+        deprecated
+            .restrictions
+            .sort_by_key(|entry| entry.definition);
+        assert!(check_transition(&*tx.world, &current, &deprecated).is_ok());
+        // Once it is terminal, it keeps nothing.
+        production = production.drive_to_policy_reflection();
+        assert!(matches!(
+            production
+                .close_ballot(ParliamentBody::PolicyJury, (5, 20, 0))
+                .unwrap(),
+            AnonymousBallotDecisionV1::Rejected(_)
+        ));
+        crate::state::parliament_anonymous_tables::store_attempt(
+            &mut tx.world,
+            production.id(),
+            production.state.clone(),
+        );
+        for successor in competing {
+            assert!(check_transition(&*tx.world, &current, successor).is_ok());
+        }
     }
 }

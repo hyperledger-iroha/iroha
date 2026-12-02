@@ -40,6 +40,14 @@ pub(super) enum Handle {
         state: String,
         key: Option<Vec<Poly>>,
     },
+    /// A scan continuation: a canonical `StateCursorV1` frame for the key schema with this hash.
+    Cursor { key: [u8; 32], value: Poly },
+    /// The keys a scan of a declared map returned: `keys[..len]`.
+    Page {
+        state: String,
+        len: usize,
+        keys: Vec<Value>,
+    },
 }
 
 /// One 64-bit word.

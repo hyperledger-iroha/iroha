@@ -24,6 +24,7 @@ use iroha_primitives::numeric_abi::{DecimalValueV1, IntValueV1, QuantityValueV1}
 use ivm_abi::{
     codec::{decode_canonical_norito, encode_canonical_norito},
     json::{JsonConstructionNodeV1, JsonConstructionSchemaV1},
+    metadata::EmbeddedStateType,
     pointer_abi::PointerType,
     state_value::{
         StateValueAtomV1, StateValueKindV1, StateValueNodeV1, StateValueRecordV1,
@@ -88,6 +89,43 @@ fn excluded(arena: &Arena, path: &[FormulaId], value: &Poly, candidate: i64) -> 
         }
     }
     false
+}
+
+/// The facts of a path about `value` alone: those whose atom is linear in the terms of `value`,
+/// such as its bounds and the values a split left out. Any of a path's facts may be left out of a
+/// proof that the path is unreachable.
+fn about(arena: &Arena, path: &[FormulaId], value: &Poly) -> Vec<FormulaId> {
+    let shape = value.linear_part();
+    let Some((first, unit)) = shape.monomials().next() else {
+        return Vec::new();
+    };
+    let Some(inverse) = unit.recip() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut pending = path.to_vec();
+    while let Some(fact) = pending.pop() {
+        let atom = match arena.formula(fact) {
+            FormulaNode::And(parts) => {
+                pending.extend(parts.iter().copied());
+                continue;
+            }
+            FormulaNode::Not(inner) => *inner,
+            _ => fact,
+        };
+        let Some(constraint) = kernel::constraint(arena, atom, true) else {
+            continue;
+        };
+        let linear = constraint.poly.linear_part();
+        let Some((_, coefficient)) = linear.monomials().find(|(monomial, _)| *monomial == first)
+        else {
+            continue;
+        };
+        if linear == shape.scale(&(coefficient * &inverse)) && !out.contains(&fact) {
+            out.push(fact);
+        }
+    }
+    out
 }
 
 /// One numeric host call.
@@ -306,6 +344,8 @@ impl Executor<'_, '_> {
             syscalls::SYSCALL_STATE_SET => self.state_set(path)?,
             syscalls::SYSCALL_STATE_DEL => self.state_del(path)?,
             syscalls::SYSCALL_STATE_HAS => self.state_has(path)?,
+            syscalls::SYSCALL_STATE_SCAN => self.scan(path)?,
+            syscalls::SYSCALL_STATE_MAP_KEY_AT => self.key_at(path)?,
             syscalls::SYSCALL_STATE_VALUE_ENCODE => self.value_encode(path)?,
             syscalls::SYSCALL_STATE_VALUE_DECODE => self.value_decode(path)?,
             syscalls::SYSCALL_BUILD_PATH_KEY_NORITO => self.map_path(path)?,
@@ -448,9 +488,14 @@ impl Executor<'_, '_> {
                 payload,
             } if *found == kind => Some(self.literal(kind, payload)?),
             Handle::Literal { .. } => None,
-            Handle::Record { .. } | Handle::Path { .. } => {
+            Handle::Record { .. }
+            | Handle::Path { .. }
+            | Handle::Cursor { .. }
+            | Handle::Page { .. } => {
                 if kind == PointerType::NoritoBytes || kind == PointerType::Blob {
-                    return unsupported("the bytes of a state record or path are used as a value");
+                    return unsupported(
+                        "the bytes of a state record, path, cursor or page are used as a value",
+                    );
                 }
                 None
             }
@@ -802,17 +847,28 @@ impl Executor<'_, '_> {
         if let Some(here) = undecided {
             return Err(Stop::Fork(here));
         }
+        // The facts about the number alone usually suffice, and other facts, such as what a page
+        // says about its whole map, only lengthen the search.
         let falsity = self.machine.arena.falsity();
-        let obligation = Obligation {
-            assumptions: path.state.path.clone(),
-            goal: falsity,
-        };
-        match kotodama_verify::prove(&mut self.machine.arena, &obligation, super::compare::LIMITS) {
-            kotodama_verify::Verdict::Proved(_) => Err(Stop::Unreachable(format!(
-                "a number that becomes a machine word is in 0..={largest}"
-            ))),
-            _ => unsupported("a number that is not constant becomes a machine word"),
+        let about = about(&self.machine.arena, &path.state.path, value);
+        for facts in [about, path.state.path.clone()] {
+            let obligation = Obligation {
+                assumptions: facts.clone(),
+                goal: falsity,
+            };
+            let verdict = kotodama_verify::prove(
+                &mut self.machine.arena,
+                &obligation,
+                super::compare::LIMITS,
+            );
+            if let kotodama_verify::Verdict::Proved(_) = verdict {
+                return Err(Stop::Unreachable {
+                    reason: format!("a number that becomes a machine word is in 0..={largest}"),
+                    facts,
+                });
+            }
         }
+        unsupported("a number that is not constant becomes a machine word")
     }
 
     fn context(&mut self, path: &mut Path, builtin: Builtin, ty: &Type) -> Stepped<()> {
@@ -833,7 +889,19 @@ impl Executor<'_, '_> {
 
     /// Durable path in a register: a declared scalar, or a key of a declared map.
     fn durable(&mut self, path: &Path, register: usize) -> Stepped<(String, Option<Vec<Poly>>)> {
-        let (state, key) = match path.get(register) {
+        let (state, key) = self.located(path, register)?;
+        let declared = path.state.durable.maps.contains_key(&state);
+        let scalar = path.state.durable.scalars.contains_key(&state);
+        match (declared, scalar, &key) {
+            (true, _, Some(_)) | (false, true, None) => Ok((state, key)),
+            (true, _, None) | (false, true, Some(_)) => trap("a path does not fit its declaration"),
+            (false, false, _) => trap("a path names no declared state"),
+        }
+    }
+
+    /// The state a path in a register names, and the map key if it names one.
+    fn located(&self, path: &Path, register: usize) -> Stepped<(String, Option<Vec<Poly>>)> {
+        Ok(match path.get(register) {
             Word::Handle(handle) => match handle.as_ref() {
                 Handle::Path { state, key } => (state.clone(), key.clone()),
                 Handle::Literal {
@@ -849,17 +917,12 @@ impl Executor<'_, '_> {
                 Handle::Literal { .. } | Handle::Scalar { .. } => {
                     return trap("a state path has another type");
                 }
-                Handle::Record { .. } => return unsupported("a state record is used as a path"),
+                Handle::Record { .. } | Handle::Cursor { .. } | Handle::Page { .. } => {
+                    return unsupported("a state record, cursor or page is used as a path");
+                }
             },
             word => return not_a_pointer(word, "a state path"),
-        };
-        let declared = path.state.durable.maps.contains_key(&state);
-        let scalar = path.state.durable.scalars.contains_key(&state);
-        match (declared, scalar, &key) {
-            (true, _, Some(_)) | (false, true, None) => Ok((state, key)),
-            (true, _, None) | (false, true, Some(_)) => trap("a path does not fit its declaration"),
-            (false, false, _) => trap("a path names no declared state"),
-        }
+        })
     }
 
     /// Source type of a durable value.
@@ -962,6 +1025,143 @@ impl Executor<'_, '_> {
         Ok(())
     }
 
+    // ----- scans --------------------------------------------------------------------------------
+
+    /// A bounded scan of a declared map: the page the source reads, with the host's checks of the
+    /// limit, the reserved registers and the continuation. Its length and whether it continues are
+    /// decided first, one path each; how many positions it examined is not modelled.
+    fn scan(&mut self, path: &mut Path) -> Stepped<()> {
+        let (state, key) = self.located(path, 10)?;
+        if key.is_some() || !path.state.durable.maps.contains_key(&state) {
+            return trap("a scan names no declared map");
+        }
+        let Word::Const(limit) = *path.get(12) else {
+            return unsupported("a page limit is not constant");
+        };
+        let Some(limit) = u8::try_from(limit)
+            .ok()
+            .filter(|limit| (1..=64).contains(limit))
+        else {
+            return trap("a page limit is outside 1..=64");
+        };
+        self.zeros(path, &[13, 14, 15])?;
+        let cursor_key = self.cursor_key(&state)?;
+        let after = match path.get(11) {
+            Word::Const(0) => None,
+            Word::Handle(handle) => match handle.as_ref() {
+                Handle::Cursor { key, value } if *key == cursor_key => Some(value.clone()),
+                Handle::Cursor { .. } => {
+                    return trap("a continuation is one of another key schema");
+                }
+                Handle::Scalar { kind, .. } | Handle::Literal { kind, .. }
+                    if *kind != PointerType::NoritoBytes =>
+                {
+                    return trap("a continuation has another pointer type");
+                }
+                _ => return unsupported("bytes not known to be a continuation are used as one"),
+            },
+            word => return not_a_pointer(word, "a continuation"),
+        };
+        let map = path.state.durable.maps[&state].clone();
+        let (page, facts) = self.machine.scan(&map, &state, after.as_ref(), limit)?;
+        remember(path, facts);
+        let Value::Product(parts) = &page else {
+            return unsupported("a page of unexpected shape");
+        };
+        let [
+            Value::List { len, items },
+            Value::Option {
+                some: continues,
+                payload: cursor,
+            },
+        ] = parts.as_slice()
+        else {
+            return unsupported("a page of unexpected shape");
+        };
+        let len = self.length(path, len, limit)?;
+        let continues = self.decide(path, *continues)?;
+        // Every decision is made, so the check is recorded once on each path.
+        if let Some(after) = &after {
+            self.machine
+                .accept_continuation(&mut path.state, &state, after);
+        }
+        let keys = items
+            .iter()
+            .map(|item| match item {
+                Value::Product(pair) if pair.len() == 2 => Ok(pair[0].clone()),
+                _ => unsupported("a page item that is not a key and a value"),
+            })
+            .collect::<Stepped<Vec<_>>>()?;
+        let next = if continues {
+            Word::handle(Handle::Cursor {
+                key: cursor_key,
+                value: cursor.scalar()?.clone(),
+            })
+        } else {
+            Word::Const(0)
+        };
+        path.set(10, Word::handle(Handle::Page { state, len, keys }));
+        path.set(11, next);
+        path.set(12, Word::Const(u64::try_from(len).unwrap_or(u64::MAX)));
+        path.set(13, Word::Unspecified);
+        Ok(())
+    }
+
+    /// The key at a position of a page, as a state record of its map's key schema, or null after
+    /// the page's last key.
+    fn key_at(&mut self, path: &mut Path) -> Stepped<()> {
+        let page = match path.get(10) {
+            Word::Handle(handle) => match handle.as_ref() {
+                Handle::Page { state, len, keys } => (state.clone(), *len, keys.clone()),
+                _ => return unsupported("bytes not known to be a page are read as one"),
+            },
+            word => return not_a_pointer(word, "a page"),
+        };
+        let (state, len, keys) = page;
+        if self.name(path, 11)? != state {
+            return unsupported("a page is read as one of another map");
+        }
+        let Word::Const(index) = *path.get(12) else {
+            return unsupported("a page position is not constant");
+        };
+        let key = usize::try_from(index)
+            .ok()
+            .filter(|index| *index < len)
+            .and_then(|index| keys.get(index));
+        let word = match key {
+            Some(key) => {
+                let ty = path.state.durable.maps[&state].key.clone();
+                let Some(schema) = crate::abi_schema::state_value_schema(&ty) else {
+                    return unsupported("a map key has no schema");
+                };
+                Word::handle(Handle::Record {
+                    schema,
+                    value: key.clone(),
+                })
+            }
+            None => Word::Const(0),
+        };
+        path.set(10, word);
+        Ok(())
+    }
+
+    /// Hash of the key schema of a declared map of the artifact, which its continuations carry.
+    fn cursor_key(&self, state: &str) -> Stepped<[u8; 32]> {
+        let declared = self
+            .image
+            .interface
+            .states
+            .iter()
+            .find(|declared| declared.name == state)
+            .map(|declared| &declared.ty);
+        let Some(EmbeddedStateType::StateMap { key, .. }) = declared else {
+            return unsupported(format!("`{state}` is not a map the artifact declares"));
+        };
+        let schema = ivm_abi::state_value::state_map_key_schema_v1(key)
+            .map_err(|_| Stop::Unsupported("a map key has no key schema".to_owned()))?;
+        Ok(super::layout::cursor_key(&schema)?)
+    }
+
     /// The state record in a register, which must have this schema.
     fn record(
         &mut self,
@@ -985,7 +1185,9 @@ impl Executor<'_, '_> {
                 Handle::Scalar { .. } | Handle::Literal { .. } => {
                     trap("a state record has another type")
                 }
-                Handle::Path { .. } => unsupported("a state path is used as a record"),
+                Handle::Path { .. } | Handle::Cursor { .. } | Handle::Page { .. } => {
+                    unsupported("a state path, cursor or page is used as a record")
+                }
             },
             word => not_a_pointer(word, "a state record"),
         }
@@ -1168,7 +1370,9 @@ impl Executor<'_, '_> {
             (Word::Const(0), Word::Handle(_)) | (Word::Handle(_), Word::Const(0)) => Word::Const(0),
             (Word::Handle(a), Word::Handle(b)) => {
                 let (Some(left), Some(right)) = (envelope_kind(&a), envelope_kind(&b)) else {
-                    return unsupported("the bytes of a state record or path are compared");
+                    return unsupported(
+                        "the bytes of a state record, path, cursor or page are compared",
+                    );
                 };
                 if left == right {
                     let (Some(a), Some(b)) = (self.scalar(&a, left)?, self.scalar(&b, right)?)
@@ -1348,7 +1552,10 @@ fn not_a_pointer<T>(word: &Word, what: &str) -> Stepped<T> {
 fn envelope_kind(handle: &Handle) -> Option<PointerType> {
     match handle {
         Handle::Scalar { kind, .. } | Handle::Literal { kind, .. } => Some(*kind),
-        Handle::Record { .. } | Handle::Path { .. } => None,
+        Handle::Record { .. }
+        | Handle::Path { .. }
+        | Handle::Cursor { .. }
+        | Handle::Page { .. } => None,
     }
 }
 

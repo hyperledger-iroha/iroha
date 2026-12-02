@@ -668,10 +668,12 @@ pub fn propose<V: StateReadOnly>(
     let mut merges = Vec::new();
     for offset in 0..active.len() {
         let record = active[(start + offset) % active.len()];
+        let Some(from) = record.merged.height.checked_add(1) else {
+            continue;
+        };
         let Some(tip) = source.tip(record.lane, &record.incarnation)? else {
             continue;
         };
-        let from = record.merged.height.saturating_add(1);
         let last = tip.min(
             record
                 .merged
@@ -756,7 +758,7 @@ fn load(
         if height <= record.active_from {
             return Err(invalid(lane, "the lane is not active yet"));
         }
-        if merge.from != record.merged.height.saturating_add(1) || merge.is_empty() {
+        if record.merged.height.checked_add(1) != Some(merge.from) || merge.is_empty() {
             return Err(invalid(
                 lane,
                 "the range does not continue the merged frontier",

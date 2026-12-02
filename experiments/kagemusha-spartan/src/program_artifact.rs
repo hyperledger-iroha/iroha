@@ -396,7 +396,7 @@ impl<F: Scalar> UniformCircuit<F> {
         bytes: &[u8],
         primary: bool,
     ) -> Result<Self, String> {
-        let p = compact::decode::<PublicProgram>(bytes)?;
+        let mut p = compact::decode::<PublicProgram>(bytes)?;
         if p.version != 3
             || p.side != if primary { 1 } else { 2 }
             || p.modulus_minus_one != (-F::ONE).to_repr()
@@ -487,7 +487,7 @@ impl<F: Scalar> UniformCircuit<F> {
         let ops = compact::unpack(p.inputs, pool.len(), &p.operations)?;
         // The planes stay with the installation, compressed: what restores
         // the register instructions when they have left memory.
-        let stored = store_planes(&p.operations).map(|frame| (frame, p.operations.len()));
+        let stored = store_planes(&mut p.operations).map(|frame| (frame, p.operations.len()));
         drop(p.operations);
         let muls = ops.iter().filter(|op| matches!(op, Op::Mul(..))).count();
         let scales = ops.iter().filter(|op| matches!(op, Op::Scale(..))).count();
@@ -631,10 +631,10 @@ impl<F: Scalar> UniformCircuit<F> {
 /// installation.
 const STORED_LEVEL: i32 = 3;
 
-/// An installed program's instruction planes ([`compact::pack`], as its
-/// artifact carries them) compressed for [`super::mounted_tape`], with
-/// zstd's checksum of the planes. None when they cannot be stored.
-pub(super) fn store_planes(planes: &[u8]) -> Option<Box<[u8]>> {
+/// Fold signed operand deltas after canonical import and compress these
+/// process-local planes with a checksum. A tape that cannot be stored stays mounted.
+pub(super) fn store_planes(planes: &mut [u8]) -> Option<Box<[u8]>> {
+    compact::fold_stored_deltas(planes).ok()?;
     let mut encoder = zstd::bulk::Compressor::new(STORED_LEVEL).ok()?;
     encoder.include_checksum(true).ok()?;
     let mut frame = Vec::new();
@@ -656,6 +656,14 @@ pub(super) fn restore_instructions(
     outputs: [Slot; 3],
 ) -> Result<Regs, super::mounted_tape::Restore> {
     use super::mounted_tape::Restore;
+    if plane_bytes > MAX_PROGRAM_BYTES
+        || zstd::zstd_safe::get_frame_content_size(frame)
+            .ok()
+            .flatten()
+            != Some(plane_bytes as u64)
+    {
+        return Err(Restore::Corrupted);
+    }
     let mut planes = Vec::new();
     planes
         .try_reserve_exact(plane_bytes)
@@ -668,7 +676,8 @@ pub(super) fn restore_instructions(
         return Err(Restore::Corrupted);
     }
     let inputs32 = u32::try_from(inputs).map_err(|_| Restore::Corrupted)?;
-    let ops = compact::unpack_own(inputs32, constants, &planes).map_err(|_| Restore::Corrupted)?;
+    let ops =
+        compact::unpack_stored(inputs32, constants, &planes).map_err(|_| Restore::Corrupted)?;
     drop(planes);
     if outputs
         .iter()

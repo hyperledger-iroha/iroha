@@ -435,8 +435,8 @@ pub trait Rel<F: Scalar>: Sync {
         self.m_table_split(shape, &ex, ra, rb, rc)
     }
     /// The first inner round over `M(r_x, .)` and `z`, the relation's last
-    /// use: its values, the challenges `challenge` draws after committing
-    /// them, and M folded by those challenges. By default from the whole
+    /// use: hand the opening values to `challenge` and fold M by the
+    /// challenges it draws after committing them. By default from the whole
     /// split table ([`Rel::m_table_split_at`]), the relation dropped first.
     fn m_first_inner(
         self: Box<Self>,
@@ -445,8 +445,11 @@ pub trait Rel<F: Scalar>: Sync {
         rabc: [F; 3],
         basis: &crate::kern::Basis,
         z: &crate::kern::ZView<'_, '_, F>,
-        challenge: &mut dyn FnMut(&[F]) -> Vec<F>,
-    ) -> crate::kern::FirstInner<F> {
+        challenge: &mut dyn FnMut(zeroize::Zeroizing<Vec<F>>) -> Vec<F>,
+    ) -> crate::kern::FirstInner<F>
+    where
+        F: zeroize::Zeroize,
+    {
         let m = crate::prof::time("i.mtable", || {
             self.m_table_split_at(shape, rx, rabc[0], rabc[1], rabc[2])
         });

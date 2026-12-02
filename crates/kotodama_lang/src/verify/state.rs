@@ -68,6 +68,11 @@ pub(super) struct SymMap {
     pub(super) present: MapId,
     pub(super) leaves: Vec<MapId>,
     pub(super) kinds: Vec<Leaf>,
+    /// The positions a bounded scan examines: those at entry, then every key this invocation wrote
+    /// or deleted, in order. A deleted key keeps its position until the block ends, and a scan
+    /// counts it (`ivm::state_scan`), so pages depend on this and not only on the present keys.
+    /// Values are not part of it; a scan returns keys.
+    pub(super) positions: Poly,
 }
 
 impl SymMap {
@@ -90,6 +95,8 @@ impl SymMap {
     ) -> Modelled<Self> {
         let kinds = Self::kinds(value)?;
         let present = arena.map_var(&fresh.name(&format!("{name}.present")), SCALAR_SORT, true);
+        let positions =
+            Poly::term(arena.var(&fresh.name(&format!("{name}.positions")), SCALAR_SORT));
         let leaves = kinds
             .iter()
             .enumerate()
@@ -107,6 +114,7 @@ impl SymMap {
             present,
             leaves,
             kinds,
+            positions,
         })
     }
 
@@ -120,6 +128,7 @@ impl SymMap {
             present: empty,
             leaves: vec![empty; kinds.len()],
             kinds,
+            positions: Poly::zero(),
         })
     }
 
@@ -185,6 +194,7 @@ impl SymMap {
         // relevant to `sum`, which requires a single numeric leaf anyway.
         let mut out = self.clone();
         out.present = arena.store(self.present, key.to_vec(), Poly::int(1));
+        out.positions = self.position(arena, "set", key);
         out.leaves = self
             .leaves
             .iter()
@@ -206,6 +216,7 @@ impl SymMap {
     pub(super) fn remove(&self, arena: &mut Arena, key: &[Poly]) -> Self {
         let mut out = self.clone();
         out.present = arena.store(self.present, key.to_vec(), Poly::zero());
+        out.positions = self.position(arena, "remove", key);
         out.leaves = self
             .leaves
             .iter()
@@ -214,9 +225,19 @@ impl SymMap {
         out
     }
 
+    /// Positions after one more write of a key.
+    fn position(&self, arena: &mut Arena, write: &str, key: &[Poly]) -> Poly {
+        let function = arena.function(&format!("positions.{write}/{}", key.len() + 1), SCALAR_SORT);
+        let mut args = Vec::with_capacity(key.len() + 1);
+        args.push(self.positions.clone());
+        args.extend_from_slice(key);
+        arena.app(function, args)
+    }
+
     fn ite(arena: &mut Arena, cond: FormulaId, then: &Self, els: &Self) -> Self {
         let mut out = then.clone();
         out.present = arena.map_ite(cond, then.present, els.present);
+        out.positions = arena.ite(cond, then.positions.clone(), els.positions.clone());
         out.leaves = then
             .leaves
             .iter()
@@ -250,10 +271,22 @@ impl Ledger {
         self.queued = arena.app(symbol, all);
     }
 
+    /// The ledger at entry: the invocation's snapshot, whose balances and totals are nonnegative.
     pub(super) fn arbitrary(arena: &mut Arena, fresh: &mut Fresh) -> Self {
+        Self::fresh(arena, fresh, true)
+    }
+
+    /// The ledger after effects the model does not follow. The projection counts principal
+    /// movements only (fees and admission charges are not in it), so after them a balance or total
+    /// of the projection can be negative.
+    pub(super) fn unrestricted(arena: &mut Arena, fresh: &mut Fresh) -> Self {
+        Self::fresh(arena, fresh, false)
+    }
+
+    fn fresh(arena: &mut Arena, fresh: &mut Fresh, nonnegative: bool) -> Self {
         Self {
-            balance: arena.map_var(&fresh.name("ledger.balance"), SCALAR_SORT, true),
-            supply: arena.map_var(&fresh.name("ledger.supply"), SCALAR_SORT, true),
+            balance: arena.map_var(&fresh.name("ledger.balance"), SCALAR_SORT, nonnegative),
+            supply: arena.map_var(&fresh.name("ledger.supply"), SCALAR_SORT, nonnegative),
             nft_owner: arena.map_var(&fresh.name("ledger.nft_owner"), SCALAR_SORT, false),
             queued: Poly::term(arena.var(&fresh.name("ledger.queued"), SCALAR_SORT)),
         }
@@ -505,5 +538,44 @@ impl State {
             path: joined_path,
             commit: joined_commit,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Positions follow which keys were written and how, in order, but not the values.
+    #[test]
+    fn positions_follow_written_keys_not_values() {
+        let mut arena = Arena::new();
+        let mut fresh = Fresh::default();
+        let map = SymMap::arbitrary(&mut arena, &mut fresh, "points", &Type::Int, &Type::Int)
+            .expect("modelled");
+        let empty = SymMap::empty(&mut arena, &Type::Int, &Type::Int).expect("modelled");
+        assert_ne!(map.positions, empty.positions);
+        let key = [Poly::int(7)];
+        let one = map
+            .set(&mut arena, &key, &Value::Scalar(Poly::int(1)))
+            .expect("stored");
+        let two = map
+            .set(&mut arena, &key, &Value::Scalar(Poly::int(2)))
+            .expect("stored");
+        assert_eq!(one.positions, two.positions);
+        assert_ne!(one.positions, map.positions);
+        // A removal leaves a position: it is not the map before the write.
+        let removed = one.remove(&mut arena, &key);
+        assert_ne!(removed.positions, map.positions);
+        assert_ne!(removed.positions, one.positions);
+        let other = map
+            .set(&mut arena, &[Poly::int(8)], &Value::Scalar(Poly::int(1)))
+            .expect("stored");
+        assert_ne!(other.positions, one.positions);
+        let cond = arena.bool_var("c");
+        let joined = SymMap::ite(&mut arena, cond, &one, &map);
+        assert_eq!(
+            joined.positions,
+            arena.ite(cond, one.positions.clone(), map.positions.clone())
+        );
     }
 }

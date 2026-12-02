@@ -46,7 +46,7 @@ mod tests {
         let grid = 3u64.pow(k as u32);
         // All these field arrays coexist in Projection::finish.
         let low = (2u64 << c.shape.sw()) >> k;
-        let final_grid = low + cube * cube + grid * cube + cube + 2 * grid;
+        let final_grid = low + cube * cube + grid;
         assert!(phases.matrix_bytes >= phases.phase1_bytes + final_grid * size_of::<F>() as u64);
         let tasks = rayon::current_num_threads() as u64;
         let rows = (PREPARATION_CHECK_ROWS as u64).min(1 << c.shape.sx);
@@ -624,11 +624,11 @@ impl<F: Scalar> UniformCircuit<F> {
             .map(|&(a, off)| off as u128 + self.arrays[a].r_count as u128)
             .fold(1, u128::max);
         // The parallel pass owns one corner cross-product per running worker
-        // and one merged matrix. Finalization extends its columns on the
-        // ternary grid while holding the unit vector, its extension and result.
+        // and one merged matrix. Finalization contracts that matrix in place
+        // while writing a single ternary grid.
         let workers = rayon::current_num_threads() as u128;
         let parallel_products = (workers + 1) * cube * cube;
-        let projected_grid = cube * cube + grid * cube + cube + 2 * grid;
+        let projected_grid = cube * cube + grid;
         // The projected table keeps its lowest corner. Its atomic run marks
         // overlap the collected word bitmap and both overlap the support scan.
         let marks = 2 * half_runs.div_ceil(64) * size_of::<u64>() as u128;

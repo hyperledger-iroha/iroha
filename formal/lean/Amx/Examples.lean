@@ -1,0 +1,110 @@
+import Amx.Settlement
+import Iroha.Isi.Witness.AmxParticipant
+import Iroha.Isi.Amx.Veto
+
+/-! Executable boundary cases using the ISI witness ledgers and abstract cryptography.
+The coordinator trace starts with zero AMX transactions and two registered data spaces.
+Only the vote and settlement examples rely on the fixture's permissive proof predicates. -/
+
+namespace Amx.Examples
+open Iroha Iroha.Isi.Amx Iroha.Isi.Witness.Amx
+
+private def initial : Sys Unit := ⟨⟨noLedger, noAuthz, twoSpaces⟩, gctx.height, gctx.time, fun _ => pbase⟩
+private def begun : Sys Unit := { initial with coordinator := after (begin gctx tx) initial.coordinator }
+private def due : Sys Unit := { begun with time := tx.expires }
+private def resolved : Sys Unit := { due with coordinator :=
+  { due.coordinator with fam := closeBlock due.coordinator.fam due.height due.time } }
+
+private theorem beginStep : SysStep crypto initial begun := by
+  have h := Prog.succeeds_iff.mp begin_succeeds
+  obtain ⟨u, v, hv⟩ := h
+  show SysStep crypto initial { initial with coordinator := after (begin gctx tx) initial.coordinator }
+  apply SysStep.begin gctx tx _ rfl rfl rfl
+  change (begin gctx tx).run ⟨noLedger, noAuthz, twoSpaces⟩ = .ok ((), after (begin gctx tx) _)
+  simp [after, hv]
+
+private theorem initiallyPending : Pending begun.coordinator.fam txBegun :=
+  ⟨newEntry gctx twoSpaces tx, by decide +kernel, rfl, rfl⟩
+
+/-- No votes arrive. The next committed block hits the exact signed time cutoff while its
+height is still below the deadline. Thereafter the example may stutter forever. -/
+private def deadlines : Nat → Sys Unit
+  | 0 => initial
+  | 1 => begun
+  | 2 => due
+  | _+3 => resolved
+
+private def deadlineTrace : Trace Unit crypto where
+  atStep := deadlines
+  next
+    | 0 => beginStep
+    | 1 => .tick begun.height tx.expires (by decide) (by decide)
+    | 2 => .close
+    | _+3 => .tick _ _ (Nat.le_refl _) (Nat.le_refl _)
+
+/-- The deadline theorem has an execution with an actual successful Begin, a durable Abort
+at time equality, and a pruned coordinator row. -/
+theorem abort_after_begin : SysReachable crypto initial resolved ∧
+    resolved.coordinator.fam.entries = [] ∧ ∀ j ≥ 3, Decided (deadlineTrace.atStep j).coordinator.fam 3 .abort := by
+  refine ⟨deadlineTrace.reaches (i := 0) (j := 3) (by decide), by decide +kernel, ?_⟩
+  have := due_close_aborts (f := due.coordinator.fam) (b := txBegun)
+    (h := due.height) (t := due.time) initiallyPending (by decide)
+  exact fun j hj => deadlineTrace.decided_later (i := 3) hj this
+
+private def idle : Trace Unit crypto where
+  atStep := fun | 0 => initial | _+1 => begun
+  next
+    | 0 => beginStep
+    | _+1 => .tick _ _ (Nat.le_refl _) (Nat.le_refl _)
+
+/-- A real Begin followed by stuttering produces no decision. Local wall-clock passage cannot
+replace the assumption that a global deadline block or a deciding vote is finalized. -/
+theorem idle_open_forever : ∀ i, Pending (idle.atStep (i+1)).coordinator.fam txBegun ∧
+    ∀ o, ¬Decided (idle.atStep (i+1)).coordinator.fam txBegun.tx o := by
+  intro i
+  exact ⟨initiallyPending, fun o => by cases o <;> decide +kernel⟩
+
+private def firstYes : World GState := after (relay gctx voteProof) begun.coordinator
+private def vote₂ (v : Option Nat) : RecordProof := ⟨.prepared ⟨3, 2, v⟩, block1⟩
+private def finalVote (ctx : GCtx) (v : Option Nat) : GState := (after (relay ctx (vote₂ v)) firstYes).fam
+
+/-- The same first Yes can be retried without adding a vote. The other participant can commit
+at the last allowed height, can veto, or can arrive exactly at expiry and be aborted at close. -/
+theorem votes_and_deadlines :
+    (after (relay gctx voteProof) firstYes).fam.entries = firstYes.fam.entries ∧
+    (finalVote { gctx with height := tx.deadline } (some 88)).written =
+      [.begun txBegun, .decision ⟨3, .commit⟩] ∧
+    (finalVote gctx none).written = [.begun txBegun, .decision ⟨3, .abort⟩] ∧
+    (finalVote { gctx with time := tx.expires } (some 88)).written = [.begun txBegun] ∧
+    (closeBlock (finalVote { gctx with time := tx.expires } (some 88)) gctx.height tx.expires).written =
+      [.begun txBegun, .decision ⟨3, .abort⟩] := by decide +kernel
+
+private def decideArgs (o : Outcome) : SettleArgs :=
+  { commitArgs with proof := { commitArgs.proof with record := .decision ⟨3, o⟩ } }
+
+/-- One rooted ledger actually debits the 40-unit leg, then pays it or refunds it. Both
+branches run the full modeled Settle and leave zero in custody. -/
+theorem release_or_refund : ∀ o,
+    (settle pctx (decideArgs o)).succeeds prepared = true ∧
+    (attempt pctx (decideArgs o) prepared).ledger.amount payerKey = (if o = .commit then 60 else 100) ∧
+    (attempt pctx (decideArgs o) prepared).ledger.amount { payerKey with account := payee } =
+      (if o = .commit then 40 else 0) ∧
+    (attempt pctx (decideArgs o) prepared).ledger.amount (custodyOf custody leg) = 0 := by
+  intro o; cases o <;> decide +kernel
+
+/-- Repeatedly submitting the same authenticated decision cannot make a permanently vetoed
+delivery succeed. The participant keeps its open Yes and its original escrow on every retry. -/
+theorem policy_veto_retries (n : Nat) :
+    Nat.repeat (attempt Veto.ctx Veto.args) n Veto.world = Veto.world := by
+  have refused := Veto.commit_vetoed_counterexample.2.2
+  have stuck : attempt Veto.ctx Veto.args Veto.world = Veto.world := by
+    unfold attempt
+    split
+    · rename_i v hv
+      exact (refused v hv).elim
+    · rfl
+  induction n with
+  | zero => rfl
+  | succ n ih => simp [Nat.repeat, ih, stuck]
+
+end Amx.Examples

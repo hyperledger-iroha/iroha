@@ -450,6 +450,23 @@ mod tests {
 
     /// A verified callee, its artifact and a caller that imports it, in a private directory.
     fn callee_project(callee: &str) -> (PathBuf, PathBuf, PathBuf) {
+        callee_project_with(callee, QUAD_CALLER)
+    }
+
+    const QUAD_CALLER: &str = r#"seiyaku Caller {
+    import seiyaku "./pool.to" as Pool;
+    view fn quad(bytes address, int amount) authorize(anyone) -> int
+        ensures(result == amount * 4)
+    {
+        let pool = Pool::at(address: address);
+        let doubled = pool.double(amount: amount);
+        doubled * 2
+    }
+}
+"#;
+
+    /// [`callee_project`] with another caller.
+    fn callee_project_with(callee: &str, caller_source: &str) -> (PathBuf, PathBuf, PathBuf) {
         let directory = tempfile_directory().expect("a private directory");
         let pool = directory.join("pool.ko");
         std::fs::write(&pool, callee).expect("write the callee");
@@ -462,21 +479,7 @@ mod tests {
             .artifact;
         std::fs::write(directory.join("pool.to"), artifact).expect("write the artifact");
         let caller = directory.join("caller.ko");
-        std::fs::write(
-            &caller,
-            r#"seiyaku Caller {
-    import seiyaku "./pool.to" as Pool;
-    view fn quad(bytes address, int amount) authorize(anyone) -> int
-        ensures(result == amount * 4)
-    {
-        let pool = Pool::at(address: address);
-        let doubled = pool.double(amount: amount);
-        doubled * 2
-    }
-}
-"#,
-        )
-        .expect("write the caller");
+        std::fs::write(&caller, caller_source).expect("write the caller");
         (directory, pool, caller)
     }
 
@@ -514,6 +517,136 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("its bytecode was not compared"), "{text}");
+        std::fs::remove_dir_all(&directory).expect("remove the directory");
+    }
+
+    const PAYER: &str = r"seiyaku Payer {
+    error enum PayError { Same = 1 }
+    kotoage fn pay(AccountId source, AccountId destination, AssetDefinitionId asset, quantity amount) authorize(anyone)
+        requires(source != destination, PayError::Same)
+        ensures(ledger::asset::balance(account: destination, asset_definition: asset) == old(ledger::asset::balance(account: destination, asset_definition: asset)) + amount)
+    {
+        ledger::asset::transfer(source: source, destination: destination, asset_definition: asset, amount: amount);
+    }
+    kotoage fn try_pay(AccountId source, AccountId destination, AssetDefinitionId asset, quantity amount, bool refuse) authorize(anyone) -> Result<int, PayError>
+        requires(source != destination, PayError::Same)
+        ensures(implies(result.is_ok(), ledger::asset::balance(account: destination, asset_definition: asset) == old(ledger::asset::balance(account: destination, asset_definition: asset)) + amount))
+    {
+        ledger::asset::transfer(source: source, destination: destination, asset_definition: asset, amount: amount);
+        if refuse { return Result::err(PayError::Same); }
+        Result::ok(1)
+    }
+}";
+
+    const ROUTER: &str = r#"seiyaku Router {
+    import seiyaku "./pool.to" as Payer;
+    kotoage fn route(bytes address, AccountId source, AccountId destination, AssetDefinitionId asset, quantity amount) authorize(anyone)
+        ensures(ledger::asset::balance(account: destination, asset_definition: asset) == old(ledger::asset::balance(account: destination, asset_definition: asset)) + amount)
+    {
+        let payer = Payer::at(address: address);
+        payer.pay(source: source, destination: destination, asset: asset, amount: amount);
+    }
+    kotoage fn try_route(bytes address, AccountId source, AccountId destination, AssetDefinitionId asset, quantity amount, bool refuse) authorize(anyone) -> bool
+        ensures(implies(result, ledger::asset::balance(account: destination, asset_definition: asset) == old(ledger::asset::balance(account: destination, asset_definition: asset)) + amount))
+    {
+        let payer = Payer::at(address: address);
+        let paid = payer.try_pay(source: source, destination: destination, asset: asset, amount: amount, refuse: refuse);
+        paid.is_ok()
+    }
+}
+"#;
+
+    #[test]
+    fn a_callee_ledger_clause_holds_after_a_call_that_returned() {
+        let (directory, payer, caller) = callee_project_with(PAYER, ROUTER);
+        let without = verify_with_callees(&caller, &[]);
+        assert!(!without.is_proved(), "{}", table(&without, "caller.ko"));
+        let with = verify_with_callees(&caller, &[&payer]);
+        assert!(with.is_proved(), "{}", table(&with, "caller.ko"));
+        std::fs::remove_dir_all(&directory).expect("remove the directory");
+        // The callee queues the transfer and may still return `Err`, which rolls it back: the
+        // caller cannot claim the payment without checking the result.
+        let unchecked = ROUTER.replace(
+            "ensures(implies(result, ledger::asset::balance",
+            "ensures(implies(true, ledger::asset::balance",
+        );
+        let (directory, payer, caller) = callee_project_with(PAYER, &unchecked);
+        let report = verify_with_callees(&caller, &[&payer]);
+        assert!(!report.is_proved(), "{}", table(&report, "caller.ko"));
+        std::fs::remove_dir_all(&directory).expect("remove the directory");
+    }
+
+    const MINTER: &str = r"seiyaku Minter {
+    error enum MintError { Bad = 1 }
+    fn noisy(AccountId account, AssetDefinitionId asset) -> MintError {
+        ledger::asset::mint(account: account, asset_definition: asset, amount: 1);
+        MintError::Bad
+    }
+    kotoage fn touch(AccountId account, AssetDefinitionId asset) authorize(anyone)
+        requires(true, noisy(account, asset))
+        ensures(ledger::asset::total_supply(asset_definition: asset) == old(ledger::asset::total_supply(asset_definition: asset)))
+    {
+    }
+}";
+
+    const TOUCHER: &str = r#"seiyaku Toucher {
+    import seiyaku "./pool.to" as Minter;
+    kotoage fn poke(bytes address, AccountId account, AssetDefinitionId asset) authorize(anyone)
+        ensures(ledger::asset::total_supply(asset_definition: asset) == old(ledger::asset::total_supply(asset_definition: asset)))
+    {
+        let minter = Minter::at(address: address);
+        minter.touch(account: account, asset: asset);
+    }
+}
+"#;
+
+    #[test]
+    fn a_callee_clause_with_old_is_not_used_after_effectful_entry_checks() {
+        // The check's error argument mints before the callee's `old` is taken, so the callee
+        // proves an unchanged total that is false of the caller's ledger before the call.
+        let (directory, minter, caller) = callee_project_with(MINTER, TOUCHER);
+        let report = verify_with_callees(&caller, &[&minter]);
+        assert!(!report.is_proved(), "{}", table(&report, "caller.ko"));
+        std::fs::remove_dir_all(&directory).expect("remove the directory");
+    }
+
+    const LISTER: &str = "seiyaku Lister { view fn first(List<int, 4> items) authorize(anyone) -> int ensures(implies(old(items).len() > 0, result == old(items).get(0).unwrap_or(0))) { items.get(0).unwrap_or(0) } view fn pair(int a) authorize(anyone) -> List<int, 4> ensures(result.len() == 2) ensures(result.get(1).unwrap_or(0) == a) { [a, a] } }";
+
+    const LIST_CALLER: &str = r#"seiyaku Caller {
+    import seiyaku "./pool.to" as Lister;
+    view fn head(bytes address) authorize(anyone) -> int
+        ensures(result == 7)
+    {
+        let lister = Lister::at(address: address);
+        let List<int, 4> items = [7, 8];
+        lister.first(items: items)
+    }
+    view fn second(bytes address, int a) authorize(anyone) -> int
+        ensures(result == a)
+    {
+        let lister = Lister::at(address: address);
+        let pair = lister.pair(a: a);
+        pair.get(1).unwrap_or(0)
+    }
+}
+"#;
+
+    #[test]
+    fn a_callee_clause_about_lists_uses_the_caller_argument_and_the_result() {
+        let (directory, lister, caller) = callee_project_with(LISTER, LIST_CALLER);
+        let without = verify_with_callees(&caller, &[]);
+        assert!(!without.is_proved(), "{}", table(&without, "caller.ko"));
+        let with = verify_with_callees(&caller, &[&lister]);
+        assert!(with.is_proved(), "{}", table(&with, "caller.ko"));
+        std::fs::remove_dir_all(&directory).expect("remove the directory");
+        // Without `old` the clause is about the callee's copy, which it may have changed.
+        let current = LISTER.replace(
+            "implies(old(items).len() > 0, result == old(items).get(0).unwrap_or(0))",
+            "implies(items.len() > 0, result == items.get(0).unwrap_or(0))",
+        );
+        let (directory, lister, caller) = callee_project_with(&current, LIST_CALLER);
+        let report = verify_with_callees(&caller, &[&lister]);
+        assert!(!report.is_proved(), "{}", table(&report, "caller.ko"));
         std::fs::remove_dir_all(&directory).expect("remove the directory");
     }
 

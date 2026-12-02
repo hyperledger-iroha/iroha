@@ -745,19 +745,39 @@ impl VpnCoverScheduleV1 {
     /// Generate a deterministic cover/data plan using the provided seed.
     #[must_use]
     pub fn plan(self, seed: [u8; 32], frames: usize) -> Vec<VpnCoverPlanEntryV1> {
-        let mut prng = DeterministicPrng::new(seed);
-        let mut entries = Vec::with_capacity(frames);
-        let mut cover_streak = 0u16;
-        for idx in 0..frames {
-            let threshold = u16::try_from(prng.next_below(1_000)).unwrap_or(0);
-            let mut is_cover = threshold < self.cover_to_data_per_mille;
-            if is_cover {
-                if cover_streak >= self.max_cover_burst {
-                    is_cover = false;
-                    cover_streak = 0;
-                } else {
-                    cover_streak = cover_streak.saturating_add(1);
+        self.slots(seed).take(frames).collect()
+    }
+
+    /// Generate the shortest prefix of the seeded schedule containing `data_frames` data slots.
+    /// A nonempty prefix ends on its last data slot. The burst cap guarantees a data slot
+    /// at least once every `max_cover_burst + 1` slots.
+    #[must_use]
+    pub fn plan_for_data(self, seed: [u8; 32], data_frames: usize) -> Vec<VpnCoverPlanEntryV1> {
+        if data_frames == 0 {
+            return Vec::new();
+        }
+        let mut entries = Vec::with_capacity(data_frames);
+        let mut remaining = data_frames;
+        for slot in self.slots(seed) {
+            entries.push(slot);
+            if !slot.is_cover {
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
                 }
+            }
+        }
+        entries
+    }
+
+    fn slots(self, seed: [u8; 32]) -> impl Iterator<Item = VpnCoverPlanEntryV1> {
+        let mut prng = DeterministicPrng::new(seed);
+        let mut cover_streak = 0u16;
+        (0u64..).map(move |idx| {
+            let is_cover = prng.next_below(1_000) < u64::from(self.cover_to_data_per_mille)
+                && cover_streak < self.max_cover_burst;
+            if is_cover {
+                cover_streak += 1;
             } else {
                 cover_streak = 0;
             }
@@ -768,22 +788,25 @@ impl VpnCoverScheduleV1 {
                 prng.next_below(jitter + 1)
             };
             let slot_ms = u64::from(self.heartbeat_ms);
-            let slot_start = slot_ms.saturating_mul(idx as u64);
+            let slot_start = slot_ms.saturating_mul(idx);
             let scheduled_ms = slot_start + jitter_offset;
-            entries.push(VpnCoverPlanEntryV1 {
+            VpnCoverPlanEntryV1 {
                 slot_ms: scheduled_ms,
                 is_cover,
-            });
-        }
-        entries
+            }
+        })
     }
 }
+const COVER_PRNG_WORDS_PER_BLOCK: usize = blake3::BLOCK_LEN / size_of::<u64>();
+
 /// Deterministic PRNG seeded by a 32-byte buffer.
 ///
 /// The generator streams bytes from a BLAKE3 XOF so all seed bits influence the
 /// schedule while keeping the output stable across platforms.
 struct DeterministicPrng {
     reader: blake3::OutputReader,
+    block: zeroize::Zeroizing<[[u8; 8]; COVER_PRNG_WORDS_PER_BLOCK]>,
+    next_word: usize,
 }
 impl DeterministicPrng {
     fn new(seed: [u8; 32]) -> Self {
@@ -792,12 +815,19 @@ impl DeterministicPrng {
         hasher.update(&seed);
         Self {
             reader: hasher.finalize_xof(),
+            block: zeroize::Zeroizing::new([[0; 8]; COVER_PRNG_WORDS_PER_BLOCK]),
+            next_word: COVER_PRNG_WORDS_PER_BLOCK,
         }
     }
     fn next_u64(&mut self) -> u64 {
-        let mut buf = [0u8; 8];
-        self.reader.fill(&mut buf);
-        u64::from_le_bytes(buf)
+        // Consume every word before asking the XOF to compress another output block.
+        if self.next_word == COVER_PRNG_WORDS_PER_BLOCK {
+            self.reader.fill(self.block.as_flattened_mut());
+            self.next_word = 0;
+        }
+        let value = u64::from_le_bytes(self.block[self.next_word]);
+        self.next_word += 1;
+        value
     }
     fn next_below(&mut self, upper: u64) -> u64 {
         if upper == 0 {
@@ -2725,6 +2755,22 @@ mod tests {
             panic!("{algorithm:?} VPN fixture key generation should succeed: {err}")
         })
     }
+    #[test]
+    fn cover_prng_matches_unbuffered_xof_across_refills() {
+        for seed in [[0; 32], [0xff; 32], core::array::from_fn(|i| i as u8)] {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"soranet-vpn-cover-prng");
+            hasher.update(&seed);
+            let mut reference = hasher.finalize_xof();
+            let mut prng = DeterministicPrng::new(seed);
+            for _ in 0..(3 * COVER_PRNG_WORDS_PER_BLOCK + 1) {
+                let mut word = [0; 8];
+                reference.fill(&mut word);
+                assert_eq!(prng.next_below(0), 0);
+                assert_eq!(prng.next_u64(), u64::from_le_bytes(word));
+            }
+        }
+    }
     fn checked_random_public_key() -> iroha_crypto::PublicKey {
         checked_random_keypair().public_key().clone()
     }
@@ -4327,6 +4373,29 @@ mod tests {
         ));
     }
     #[test]
+    fn cover_plan_for_data_stops_at_the_last_requested_data_slot() {
+        for (ratio, burst, jitter) in [
+            (0, 64, 1), (250, 8, 17), (999, 3, 0), (1_000, 64, 0), (u16::MAX, 0, u16::MAX),
+        ] {
+            let schedule = VpnCoverScheduleV1 {
+                cover_to_data_per_mille: ratio,
+                heartbeat_ms: 50,
+                max_cover_burst: burst,
+                jitter_ms: jitter,
+            };
+            for seed in [[0; 32], [0x3a; 32], [0xff; 32]] {
+                for data_frames in [0, 1, 8, 23] {
+                    let prefix = schedule.plan_for_data(seed, data_frames);
+                    let full = schedule.plan(seed, data_frames * (usize::from(burst) + 1));
+                    assert_eq!(full.get(..prefix.len()), Some(prefix.as_slice()));
+                    assert_eq!(prefix.iter().filter(|slot| !slot.is_cover).count(), data_frames);
+                    assert_eq!(prefix.last().map(|slot| slot.is_cover), (data_frames != 0).then_some(false));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cover_schedule_is_deterministic() {
         let schedule = VpnCoverScheduleV1 {
             cover_to_data_per_mille: 250,
@@ -4672,3 +4741,6 @@ mod tests {
 
 #[cfg(test)]
 mod captured_vpn_schema_tests;
+
+#[cfg(test)]
+mod cover_plan_benchmark;

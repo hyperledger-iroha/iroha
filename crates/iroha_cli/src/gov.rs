@@ -1,5 +1,6 @@
 //! Governance helpers (app API convenience). Build/submit governance transactions.
 mod anonymous_ballot;
+mod anonymous_parliament;
 mod audit;
 mod deploy;
 pub mod parliament;
@@ -48,6 +49,9 @@ pub enum Command {
     /// Anonymous Parliament ballots: credential-free submission and public board/attempt reads.
     #[command(subcommand)]
     AnonymousBallot(anonymous_ballot::AnonymousBallotCommand),
+    /// Drive an anonymous SORA Parliament runtime-upgrade attempt.
+    #[command(subcommand)]
+    AnonymousParliament(anonymous_parliament::Command),
     /// Exact Parliament-voted SoraFS operating-authority drafts and reads.
     #[command(subcommand)]
     SorafsAuthority(sorafs_authority::Command),
@@ -65,6 +69,7 @@ impl Run for Command {
             Command::Protected(cmd) => cmd.run(context),
             Command::Parliament(cmd) => cmd.run(context),
             Command::AnonymousBallot(cmd) => cmd.run(context),
+            Command::AnonymousParliament(cmd) => cmd.run(context),
             Command::SorafsAuthority(cmd) => cmd.run(context),
         }
     }

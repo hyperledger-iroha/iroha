@@ -51,6 +51,7 @@ pub use taira_dataspace_deploy::{
 };
 #[cfg(test)]
 mod deployment_genesis_fixture;
+mod taira_parliament_bootstrap;
 #[cfg(unix)]
 mod taira_public_reset;
 mod taira_read_scope;
@@ -1641,6 +1642,11 @@ fn run() -> ReportResult<std::process::ExitCode, MainError> {
     }
     if let Command::Taira(taira::Command::ReadScope(command)) = &args.command {
         reject_irrelevant_local_tool_globals(&args, "taira read-scope")?;
+        return map_command_result(command.run_without_client_config(&mut io::stdout()))
+            .map(|()| std::process::ExitCode::SUCCESS);
+    }
+    if let Command::Taira(taira::Command::ParliamentBootstrap(command)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira parliament-bootstrap")?;
         return map_command_result(command.run_without_client_config(&mut io::stdout()))
             .map(|()| std::process::ExitCode::SUCCESS);
     }

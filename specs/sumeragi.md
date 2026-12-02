@@ -3486,6 +3486,15 @@ run with the crate tests; deterministic simulator scenarios and the §13.4 mutat
 exercise safety and liveness. Whole-node and network qualification is optional engineering
 evidence, never a release-signing or deployment prerequisite; governance owns deployment policy.
 
+The [Sumeragi Lean model](../formal/lean/README.md#sumeragi-safety-and-liveness) proves
+the §7.5 cross-view agreement and lost-record bounds, prefix agreement under a
+prefix-selected committee, and validity under the honest Prepare checks. Its §8
+progress theorems cover an exact live quorum with bounded service, both at a synchronized
+view and from a finite post-GST cut with different local views and retained certificate
+custody. A separate bound covers work held by a single eligible leader.
+The linked theorem inventory records the synchronization, storage, cryptographic and
+Rust refinement obligations.
+
 ### 12.7 Reading the committed chain (application layer)
 
 Not part of the core; recorded here because application code relies on the driver's block store
@@ -3701,6 +3710,13 @@ After GST, liveness still requires enough honest original row holders and fair w
 service to deliver sufficient rows. RS16 encoding, signature-table verification, acquisition,
 storage and full-prefix proof costs must be included in native performance measurements;
 consensus metadata counts alone are not evidence of those costs or of live settlement success.
+
+The [DA/RBC Lean proofs](../formal/lean/README.md#signed-rs16-payload-availability-darbc)
+establish per-stripe readiness, same-block payload agreement, the honest historical holder
+bound for a certified block and eventual repair under the service assumptions above. A
+checked selective-delivery execution shows why fair local polling alone cannot overcome
+permanent row withholding. The proof inventory records the field-arithmetic and native
+implementation obligations.
 
 ---
 ## 13. Verification plan (deterministic simulator, scripted tests, driver conformance)

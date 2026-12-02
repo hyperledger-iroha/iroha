@@ -16,16 +16,23 @@ def transferClass : Effects := {fam := true, moves := true, burns := true, authz
 theorem prepareUser_within (a s t q) : (prepareUser a s t q).Within transferClass :=
   prepare_within transferClass rfl rfl _ _ _ _ _ _ _ _ (admit_within transferClass rfl rfl rfl rfl rfl a t.account (some (t.definition,q)))
 
+/-- The executor's `can_transfer_asset` before the handler: the holder may move its balance;
+anyone else needs a grant, whose lookup reads the authority's account
+(`authority_has_direct_permission`), so an unregistered authority is refused as not found. -/
+def transferOwner (w : W) (a : AccountId) (src : AssetKey) : Except Err AssetKey := do
+  check (a == src.account || w.ledger.account a) .notFound
+  resolvedOwner w a src
+
 def Transfer.exec (a : AccountId) (src : AssetKey) (to : AccountId) (q : Nat) : Prog State Unit := do
   let dst := AssetKey.mk to src.definition .global
-  let _ ← read (fun w => resolvedOwner w a src)
+  let _ ← read (fun w => transferOwner w a src)
   let p ← prepare a src dst q false (ordinaryReceive a dst q) .payment none
   let hash ← read (fun w => lookup w.fam.callHash .policy)
   wrap a hash p
 
 def Transfer.Transition (a : AccountId) (src : AssetKey) (to : AccountId) (q : Nat) (w v : W) : Prop :=
   let dst := AssetKey.mk to src.definition .global
-  ∃ key p m hash, resolvedOwner w a src = .ok key ∧
+  ∃ key p m hash, transferOwner w a src = .ok key ∧
     Prepared a src dst q false (ordinaryReceive a dst q) .payment none w p m ∧
     lookup m.fam.callHash .policy = .ok hash ∧
     Transcript.Wrapped transcriptLens maintenanceLens a hash [p.toTranscript] (applyPlan p false) m () v
@@ -45,10 +52,13 @@ theorem Transfer.authority (a s t q w v) (h : (Transfer.exec a s t q).run w = .o
     ∃ k, Routing.resolve w.fam.routing w.ledger s = .ok k ∧ sourceAuthority w a k := by
   obtain ⟨k,_,_,_,hk,_⟩ := (Transfer.ok ..).mp h
   cases hr : Routing.resolve w.fam.routing w.ledger s with
-  | error e => simp [resolvedOwner,hr,Bind.bind,Except.bind] at hk
+  | error e =>
+    simp only [transferOwner,resolvedOwner,hr,check,Bind.bind,Except.bind] at hk
+    split at hk <;> simp_all
   | ok v =>
     refine ⟨v,rfl,?_⟩
-    cases hs : sourceAuthority w a v <;> simp_all [resolvedOwner,check,Bind.bind,Except.bind]
+    cases hs : sourceAuthority w a v <;>
+      simp_all [transferOwner,resolvedOwner,check,Bind.bind,Except.bind] <;> split at hk <;> simp_all
 
 /-- Admission can burn a configured creation fee. Supply conservation therefore includes all
 actually executed burns in the shared event trace. The principal itself has zero supply delta. -/
@@ -123,6 +133,7 @@ isi "iroha.transfer" / "Asset" where
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn prepare_privacy_reserve_allowance_update(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_resolved_numeric_asset_transfer_policies(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_user_numeric_asset_source_authority(",
+    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_transfer_asset(",
     "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::pub(super) fn ensure_receiving_account(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn resolve_numeric_asset_transfer_scope(",
     "crates/iroha_core/src/retail_fee.rs::pub(crate) fn record_payment(",

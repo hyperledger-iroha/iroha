@@ -3,13 +3,15 @@
 //! The reader validates framing as it advances and returns success only after validating the
 //! complete archive. Each file payload is streamed through a size-bounded visitor, so callers can
 //! materialize entries without retaining the decoded archive in memory. Paths are returned as
-//! validated components so callers never need to split or normalize untrusted archive names.
+//! validated components. Each directory, including an implicit parent, has one ASCII spelling
+//! throughout the archive so the tree is portable across case-sensitive and case-insensitive hosts.
 use flate2::{Compression, GzBuilder, bufread::GzDecoder};
 use std::{
     collections::BTreeMap,
     error::Error as StdError,
     fmt,
     io::{self, Read, Write},
+    ops::Bound::{Excluded, Included, Unbounded},
 };
 use thiserror::Error;
 const TAR_BLOCK_BYTES: usize = 512;
@@ -272,6 +274,12 @@ fn validate_bundle_archive_files_for_write<'a>(
             "canonical bundle archive must contain at least one regular file",
         ));
     }
+    if files.len() > BUNDLE_ARCHIVE_PROTOCOL_MAX_ENTRIES as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "canonical bundle archive exceeds the protocol entry ceiling",
+        ));
+    }
     let mut ordered = Vec::<&BundleArchiveFile<'a>>::new();
     ordered.try_reserve_exact(files.len()).map_err(|_| {
         io::Error::new(
@@ -281,8 +289,8 @@ fn validate_bundle_archive_files_for_write<'a>(
     })?;
     ordered.extend(files);
     ordered.sort_unstable_by(|left, right| left.path.cmp(right.path));
-    let mut paths = BTreeMap::<Vec<String>, PathRecord>::new();
-    for (index, file) in ordered.iter().enumerate() {
+    let mut paths = BTreeMap::new();
+    for (entry_number, file) in (1_u32..).zip(&ordered) {
         if !matches!(file.mode, 0o644 | 0o755) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -290,18 +298,6 @@ fn validate_bundle_archive_files_for_write<'a>(
                     "canonical bundle archive file `{}` mode must be 0644 or 0755",
                     file.path
                 ),
-            ));
-        }
-        let entry_number = u32::try_from(index + 1).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "canonical bundle archive exceeds the protocol entry ceiling",
-            )
-        })?;
-        if entry_number > BUNDLE_ARCHIVE_PROTOCOL_MAX_ENTRIES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "canonical bundle archive exceeds the protocol entry ceiling",
             ));
         }
         let (path, path_components) =
@@ -328,8 +324,7 @@ fn validate_bundle_archive_files_for_write<'a>(
             mode: file.mode,
             size,
         };
-        check_path_conflicts(&paths, &entry).map_err(invalid_write_input)?;
-        insert_path(&mut paths, &entry);
+        register_path(&mut paths, &entry).map_err(invalid_write_input)?;
     }
     Ok(ordered)
 }
@@ -546,7 +541,7 @@ where
 }
 #[derive(Debug, Default)]
 struct ArchiveState {
-    paths: BTreeMap<Vec<String>, PathRecord>,
+    paths: BTreeMap<Vec<u8>, PathRecord>,
     previous_path: Option<String>,
     entry_count: u32,
     file_count: u32,
@@ -582,7 +577,7 @@ where
                 limit: limits.max_entries,
             })?;
         let entry = parse_header(&header, entry_number)?;
-        validate_entry(&state, &entry, limits)?;
+        validate_entry(&mut state, &entry, limits)?;
         visit_entry_payload(decoded, &entry, visitor)?;
         read_payload_padding(decoded, &entry)?;
         state.commit(entry, entry_number);
@@ -606,11 +601,11 @@ fn validate_terminator<R: Read>(
     require_decoded_eof(decoded)
 }
 fn validate_entry(
-    state: &ArchiveState,
+    state: &mut ArchiveState,
     entry: &BundleArchiveEntry,
     limits: BundleArchiveLimits,
 ) -> Result<(), BundleArchiveError> {
-    check_path_conflicts(&state.paths, entry)?;
+    register_path(&mut state.paths, entry)?;
     if let Some(previous) = &state.previous_path
         && entry.path.as_str() <= previous.as_str()
     {
@@ -678,7 +673,6 @@ impl ArchiveState {
             self.file_count += 1;
             self.total_file_bytes += entry.size;
         }
-        insert_path(&mut self.paths, &entry);
         self.previous_path = Some(entry.path);
         self.entry_count = entry_number;
     }
@@ -1192,66 +1186,79 @@ fn is_reserved_component(component: &[u8]) -> bool {
 }
 #[derive(Debug)]
 struct PathRecord {
-    original: Vec<String>,
+    original: String,
     kind: BundleArchiveEntryKind,
 }
-fn folded_components(components: &[String]) -> Vec<String> {
-    components
-        .iter()
-        .map(|component| component.to_ascii_lowercase())
-        .collect()
-}
-fn display_components(components: &[String]) -> String {
-    components.join("/")
-}
-fn check_path_conflicts(
-    paths: &BTreeMap<Vec<String>, PathRecord>,
+fn register_path(
+    paths: &mut BTreeMap<Vec<u8>, PathRecord>,
     entry: &BundleArchiveEntry,
 ) -> Result<(), BundleArchiveError> {
-    let folded = folded_components(&entry.path_components);
-    if let Some(existing) = paths.get(&folded) {
-        if existing.original == entry.path_components {
-            return Err(ArchiveError::DuplicatePath(entry.path.clone()).into());
-        }
-        return Err(ArchiveError::CaseFoldCollision {
-            path: entry.path.clone(),
-            existing: display_components(&existing.original),
-        }
-        .into());
+    // NUL sorts before every legal component byte. This makes a directory and all its
+    // descendants one interval, even when a sibling name starts with the same bytes.
+    let folded: Vec<u8> = entry
+        .path
+        .bytes()
+        .map(|b| if b == b'/' { 0 } else { b.to_ascii_lowercase() })
+        .collect();
+    let key = folded.as_slice();
+    let predecessor = paths
+        .range::<[u8], _>((Unbounded, Excluded(key)))
+        .next_back();
+    let successor = paths.range::<[u8], _>((Included(key), Unbounded)).next();
+    // Every shared component prefix forms an interval. If any registered path shares
+    // it, at least one neighbor does. The existing paths already agree on its spelling.
+    for (_, neighbor) in predecessor.into_iter().chain(successor) {
+        check_path_neighbor(entry, neighbor)?;
     }
-    for depth in 1..folded.len() {
-        if let Some(parent) = paths.get(&folded[..depth])
-            && parent.kind == BundleArchiveEntryKind::File
-        {
-            return Err(ArchiveError::FileParentConflict {
-                path: entry.path.clone(),
-                file: display_components(&parent.original),
-            }
-            .into());
-        }
-    }
-    if entry.kind == BundleArchiveEntryKind::File
-        && let Some((_, descendant)) = paths
-            .range(folded.clone()..)
-            .take_while(|(candidate, _)| candidate.starts_with(&folded))
-            .find(|(candidate, _)| candidate.len() > folded.len())
-    {
-        return Err(ArchiveError::FileParentConflict {
-            path: display_components(&descendant.original),
-            file: entry.path.clone(),
-        }
-        .into());
-    }
-    Ok(())
-}
-fn insert_path(paths: &mut BTreeMap<Vec<String>, PathRecord>, entry: &BundleArchiveEntry) {
     paths.insert(
-        folded_components(&entry.path_components),
+        folded,
         PathRecord {
-            original: entry.path_components.clone(),
+            original: entry.path.clone(),
             kind: entry.kind,
         },
     );
+    Ok(())
+}
+fn check_path_neighbor(
+    entry: &BundleArchiveEntry,
+    neighbor: &PathRecord,
+) -> Result<(), BundleArchiveError> {
+    for (component, other) in entry
+        .path_components
+        .iter()
+        .zip(neighbor.original.split('/'))
+    {
+        if component == other {
+            continue;
+        }
+        if component.eq_ignore_ascii_case(other) {
+            return Err(ArchiveError::CaseFoldCollision {
+                path: entry.path.clone(),
+                existing: neighbor.original.clone(),
+            }
+            .into());
+        }
+        return Ok(());
+    }
+    // All components of the shorter path matched exactly.
+    match entry.path.len().cmp(&neighbor.original.len()) {
+        std::cmp::Ordering::Equal => Err(ArchiveError::DuplicatePath(entry.path.clone()).into()),
+        std::cmp::Ordering::Greater if neighbor.kind == BundleArchiveEntryKind::File => {
+            Err(ArchiveError::FileParentConflict {
+                path: entry.path.clone(),
+                file: neighbor.original.clone(),
+            }
+            .into())
+        }
+        std::cmp::Ordering::Less if entry.kind == BundleArchiveEntryKind::File => {
+            Err(ArchiveError::FileParentConflict {
+                path: neighbor.original.clone(),
+                file: entry.path.clone(),
+            }
+            .into())
+        }
+        _ => Ok(()),
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -1838,5 +1845,8 @@ mod tests {
         let error = visit_gzip_ustar(Cursor::new(archive), limits(), |_entry, _payload| Ok(()))
             .unwrap_err();
         assert!(error.to_string().contains("unread payload bytes"));
+    }
+    mod path_tests {
+        include!("bundle_archive/path_tests.rs");
     }
 }

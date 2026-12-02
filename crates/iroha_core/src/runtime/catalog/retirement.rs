@@ -176,6 +176,7 @@ impl ReleaseCatalog {
             },
             None,
             None,
+            true,
         )?;
         Ok(())
     }

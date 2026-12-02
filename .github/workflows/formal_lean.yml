@@ -1,14 +1,24 @@
 name: Lean models and proofs
 
-# Kernel-checked models of the Iroha Special Instructions and of the Kotodama proof kernel.
-# Theorems are about the models; handler digests tie each model to its reviewed Rust source.
+# Kernel-checked models of the Iroha Special Instructions, Kotodama and Sumeragi.
+# Source digests identify reviewed Rust items. The ISI tests also replay conformance vectors.
 on:
   pull_request:
     paths:
       - "formal/lean/**"
       - "scripts/formal/isi_catalog.py"
+      - "scripts/formal/isi_conformance.py"
+      - "scripts/formal/sumeragi_contract.py"
       - "pytests/scripts/isi_catalog_test.py"
+      - "pytests/scripts/isi_conformance_test.py"
+      - "pytests/scripts/sumeragi_contract_test.py"
+      - "crates/iroha_core/tests/isi_conformance.rs"
       - "crates/kotodama_verify/**"
+      - "crates/iroha_sumeragi/src/**"
+      - "crates/iroha_primitives/src/erasure/rs16.rs"
+      - "crates/iroha_primitives/src/erasure/rs16/**"
+      - "specs/sumeragi.md"
+      - "specs/sumeragi_lanes.md"
       - "crates/iroha_core/src/**"
       - "crates/iroha_data_model/src/**"
       - "crates/iroha_executor_data_model/src/**"
@@ -43,12 +53,38 @@ jobs:
           mkdir -p "$RUNNER_TEMP/lean"
           tar --zstd -xf "$RUNNER_TEMP/${archive}.tar.zst" -C "$RUNNER_TEMP/lean" --strip-components=1
           echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+      - name: Check Sumeragi safety and liveness
+        working-directory: formal/lean
+        run: |
+          lake build Sumeragi
+          lake env leanchecker Sumeragi
+      - name: Check the Sumeragi models against their reviewed Rust sources
+        run: python3 -B scripts/formal/sumeragi_contract.py --check
       - name: Check the catalog and its Rust anchors
         run: python3 -B scripts/formal/isi_catalog.py --check
+      - name: Check that the conformance vectors are what the models compute
+        run: python3 -B scripts/formal/isi_conformance.py --check
       - name: Build the proof kernel mirror
         working-directory: formal/lean
         run: lake build Kotodama
-      - name: Exercise the checker's rejection controls
+      - name: Exercise the checkers' rejection controls
         run: |
           python3 -m pip install --disable-pip-version-check pytest
-          python3 -B -m pytest -q pytests/scripts/isi_catalog_test.py
+          python3 -B -m pytest -q pytests/scripts/isi_catalog_test.py pytests/scripts/isi_conformance_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_contract_test.py
+  conformance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: isi-conformance
+      - name: Exercise native signed-row acquisition and erasure reconstruction
+        run: |
+          cargo test --locked -p iroha_sumeragi --lib availability::
+          cargo test --locked -p iroha_primitives --lib erasure::rs16::compact::
+      - name: Replay the conformance vectors against the Rust handlers
+        run: cargo test --locked -p iroha_core --features iroha-core-tests --test isi_conformance

@@ -155,14 +155,14 @@ pub fn eq_table<F: Field>(r: &[F]) -> Vec<F> {
 fn eq_table_serial<F: Field>(r: &[F]) -> Vec<F> {
     let mut table = Vec::with_capacity(1 << r.len());
     table.push(F::ONE);
-    for &ri in r {
-        let mut next = Vec::with_capacity(table.len() * 2);
-        for value in &table {
-            let high = *value * ri;
-            next.push(*value - high);
-            next.push(high);
+    // Introduce a new most significant bit at each stage. The low branch
+    // stays in its old slot, and its high sibling goes in the appended half.
+    for &ri in r.iter().rev() {
+        for i in 0..table.len() {
+            let high = table[i] * ri;
+            table[i] -= high;
+            table.push(high);
         }
-        table = next;
     }
     table
 }
@@ -178,6 +178,38 @@ pub fn eq_eval<F: Field>(a: &[F], b: &[F]) -> F {
 mod tests {
     use super::*;
     use iroha_pasta::Fp;
+
+    #[test]
+    fn equality_tables_match_boolean_products_in_coordinate_order_on_both_fields() {
+        fn check<F: PrimeField>() {
+            for bits in [0, 1, 5, 10, 13, 14] {
+                let mut point: Vec<F> = (0..bits).map(|i| F::from(i as u64 + 4)).collect();
+                if bits >= 5 {
+                    point[1] = F::ZERO;
+                    point[bits - 2] = F::ONE;
+                }
+                let expected: Vec<F> = (0..1 << bits)
+                    .map(|index| {
+                        point
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &r)| {
+                                if index >> (bits - 1 - i) & 1 == 0 {
+                                    F::ONE - r
+                                } else {
+                                    r
+                                }
+                            })
+                            .product()
+                    })
+                    .collect();
+                assert_eq!(eq_table_serial(&point), expected);
+                assert_eq!(eq_table(&point), expected);
+            }
+        }
+        check::<iroha_pasta::Fp>();
+        check::<iroha_pasta::Fq>();
+    }
 
     #[test]
     fn quadratic_basis_reproduces_constant_linear_and_square_on_both_fields() {

@@ -535,6 +535,32 @@ fn miscompiled(source: &str, other: &str, function: &str, status: ObligationStat
     }
 }
 
+/// The artifact of another program is not proved to implement this one, whether the difference
+/// is refuted or rests on what the host returns.
+fn differs(source: &str, other: &str, function: &str, title: &str) {
+    for options in engines() {
+        let (program, _) = compiled(source, options.clone());
+        let (_, artifact) = compiled(other, options);
+        let validation = compare_with(&program, &artifact);
+        let found = validation
+            .units
+            .iter()
+            .find(|unit| unit.name == function)
+            .expect("the function is compared");
+        assert!(
+            found.obligations.iter().any(|item| {
+                item.title.contains(title)
+                    && matches!(
+                        item.status,
+                        ObligationStatus::Refuted | ObligationStatus::Unknown
+                    )
+            }),
+            "{}",
+            explain(&validation)
+        );
+    }
+}
+
 #[test]
 fn bytecode_of_another_source_is_refuted() {
     // Without its specification, so the second source builds too.
@@ -964,12 +990,12 @@ fn unmodelled_constructs_are_refused_not_skipped() {
         r"
 seiyaku Mixed {
     permission Operator;
+    event Batch { List<int, 2> items; }
     state int total;
-    state StateMap<int, int> values;
     hajimari() { total = 0; }
     kotoage fn add(int value) authorize(Operator) { total = total + value; }
-    view fn first(Option<StateCursor<int>> after) authorize(anyone) -> int {
-        values.page(after: after, limit: 2).items.len()
+    kotoage fn first(int value) authorize(Operator) {
+        emit Batch { items: [value, value] };
     }
 }
 ",
@@ -984,11 +1010,12 @@ seiyaku Mixed {
         .collect();
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].0, "first");
+    // The source stops first: an event's list is not one of its stored values.
     assert!(
         refused[0]
             .1
             .title
-            .contains("StateCursor<int>` are not compared"),
+            .contains("lists are not stored symbolically"),
         "{}",
         refused[0].1.title
     );
@@ -1158,6 +1185,138 @@ fn public_lists_are_compared() {
         "keep",
         refuted,
         "`stored`",
+    );
+}
+
+const PAGES: &str = r"
+seiyaku Pages {
+    permission Operator;
+    state StateMap<int, int> values;
+    state StateMap<(int, bool), quantity> pairs;
+    state Option<StateCursor<int>> resume;
+    hajimari() { resume = Option::none; }
+    view fn first() authorize(anyone) -> StatePage<int, int, 3> {
+        values.page(after: Option::none, limit: 3)
+    }
+    view fn resumed(Option<StateCursor<int>> cursor) authorize(anyone) -> StatePage<int, int, 2> {
+        values.page(after: cursor, limit: 2)
+    }
+    view fn tuples(Option<StateCursor<(int, bool)>> cursor) authorize(anyone) -> StatePage<(int, bool), quantity, 2> {
+        pairs.page(after: cursor, limit: 2)
+    }
+    view fn total() authorize(anyone) -> int {
+        var sum = 0;
+        for item in values.take(3) {
+            sum = sum + item.1;
+        }
+        sum
+    }
+    kotoage fn advance() authorize(Operator) -> int {
+        let page = values.page(after: resume, limit: 2);
+        resume = page.next;
+        page.items.len()
+    }
+    view fn pair() authorize(anyone) -> (int, int) {
+        let head = values.page(after: Option::none, limit: 2);
+        let tail = values.page(after: head.next, limit: 2);
+        (head.items.len(), tail.items.len())
+    }
+    kotoage fn rewritten() authorize(Operator) -> int {
+        values[0] = 1;
+        let page = values.take(1);
+        values[0] = 5;
+        var out = 0;
+        for item in page {
+            out = item.1;
+        }
+        out
+    }
+    kotoage fn written(int key) authorize(Operator) -> (int, Option<StateCursor<int>>) {
+        values[key] = 1;
+        let _ = values.remove(key + 1);
+        let page = values.page(after: Option::none, limit: 2);
+        (page.items.len(), page.next)
+    }
+}
+";
+
+/// A page is the host's function of the map's positions, the continuation and the limit: the
+/// bytecode's scan and key reads return the source's page, one path per length and continuation,
+/// and continuations cross the public boundary and durable state with their key schema checked.
+#[test]
+fn pages_and_cursors_are_compared() {
+    for options in engines() {
+        let report = report(PAGES, options);
+        let coverage = report.bytecode.expect("the comparison ran");
+        assert_eq!(
+            (coverage.validated, coverage.total),
+            (9, 9),
+            "{}",
+            describe(bytecode(&report))
+        );
+        for state in ["`resume`", "`values`"] {
+            assert!(bytecode(&report).any(|(name, item)| {
+                name == "advance"
+                    && item.title.contains(state)
+                    && item.status == ObligationStatus::Proved
+            }));
+        }
+    }
+    let replaced = |from: &str, to: &str| {
+        assert!(PAGES.contains(from), "{from}");
+        PAGES.replace(from, to)
+    };
+    // Another limit is another page.
+    miscompiled(
+        PAGES,
+        &replaced(
+            "values.page(after: cursor, limit: 2)\n",
+            "values.page(after: Option::none, limit: 2)\n",
+        ),
+        "resumed",
+        ObligationStatus::Unknown,
+        "the result is the source result",
+    );
+    miscompiled(
+        PAGES,
+        &replaced("sum = sum + item.1;", "sum = sum + item.0;"),
+        "total",
+        ObligationStatus::Unknown,
+        "the result is the source result",
+    );
+    // Whether the page continues is the host's, so a difference that needs it is `unknown`.
+    miscompiled(
+        PAGES,
+        &replaced("resume = page.next;", "resume = Option::none;"),
+        "advance",
+        ObligationStatus::Unknown,
+        "`resume`",
+    );
+    // A page's values are each side's own: a different value written before the scan is a
+    // different result, not two contradictory facts about one shared value.
+    differs(
+        PAGES,
+        &replaced("values[0] = 1;", "values[0] = 2;"),
+        "rewritten",
+        "the result is the source result",
+    );
+    // A second page from the first key again is not the page after the first one.
+    differs(
+        PAGES,
+        &replaced(
+            "values.page(after: head.next, limit: 2)",
+            "values.page(after: Option::none, limit: 2)",
+        ),
+        "pair",
+        "the result is the source result",
+    );
+    // A removal leaves a position the next scan meets.
+    miscompiled(
+        PAGES,
+        &replaced("        let _ = values.remove(key + 1);\n", ""),
+        "written",
+        ObligationStatus::Unknown,
+        "the result is the source result",
     );
 }
 

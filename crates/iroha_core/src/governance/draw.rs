@@ -3,10 +3,14 @@ use crate::governance::sortition;
 use iroha_config::parameters::actual::Governance;
 use iroha_crypto::blake2::{Blake2b512, Digest as _};
 use iroha_data_model::{NetworkId, account::AccountId, governance::types::ParliamentBody};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+mod benchmarks;
 mod checked;
+mod matching;
 pub(crate) use checked::derive_bounded_body_plan_checked_v1;
+use matching::augment_alternate_matching;
 /// Bodies selected before a narrow Policy Jury result can trigger a fresh Confirmation Jury.
 #[cfg(test)]
 const PRIMARY_PARLIAMENT_BODIES_V1: [ParliamentBody; 9] = [
@@ -238,7 +242,7 @@ fn exact_body_plan_with_cap(
         ranked_indices.push(ranked);
     }
     let unseated = vec![BTreeSet::new(); bodies.len()];
-    let capacities = vec![usize::try_from(assignment_cap).ok()?; candidates.len()];
+    let cap = usize::try_from(assignment_cap).ok()?;
     let mut total_loads = vec![0usize; candidates.len()];
     let mut matching = vec![BTreeSet::<usize>::new(); bodies.len()];
     for (body_index, (_, demand)) in demands.iter().enumerate() {
@@ -247,7 +251,7 @@ fn exact_body_plan_with_cap(
                 body_index,
                 &ranked_indices,
                 &unseated,
-                &capacities,
+                cap,
                 &mut total_loads,
                 &mut matching,
             ) {
@@ -338,48 +342,15 @@ fn try_derive_body_plan_with_cap(
     candidate_count: u32,
     assignment_cap: u32,
 ) -> Option<ParliamentDrawPlan> {
-    let mut loads: BTreeMap<AccountId, u32> = candidates
-        .iter()
-        .cloned()
-        .map(|candidate| (candidate, 0))
-        .collect();
+    let mut loads = BTreeMap::new();
     let mut selected: BTreeMap<ParliamentBody, Vec<AccountId>> = BTreeMap::new();
     for body in bodies {
         let target = sizing.target_seats(*body).min(candidates.len());
         let ranked = rankings.get(body)?;
-        let mut eligible: Vec<_> = ranked
-            .iter()
-            .enumerate()
-            .filter_map(|(rank, candidate)| {
-                let load = loads.get(candidate).copied().unwrap_or(0);
-                (load < assignment_cap).then_some((
-                    load,
-                    same_matter_overlap(*body, candidate, &selected),
-                    rank,
-                    candidate.clone(),
-                ))
-            })
-            .collect();
-        eligible.sort_by(|left, right| {
-            (left.0, left.1, left.2, &left.3).cmp(&(right.0, right.1, right.2, &right.3))
-        });
-        let chosen_set: BTreeSet<_> = eligible
-            .into_iter()
-            .take(target)
-            .map(|(_, _, _, candidate)| candidate)
-            .collect();
-        let members: Vec<_> = ranked
-            .iter()
-            .filter(|candidate| chosen_set.contains(*candidate))
-            .cloned()
-            .collect();
-        if members.len() != target {
-            return None;
-        }
+        let members =
+            select_primary_members(*body, ranked, target, assignment_cap, &loads, &selected)?;
         for member in &members {
-            let load = loads
-                .get_mut(member)
-                .expect("selected candidates originate in the frozen snapshot");
+            let load = loads.entry(member.clone()).or_insert(0);
             *load = load.saturating_add(1);
         }
         selected.insert(*body, members);
@@ -413,6 +384,71 @@ fn try_derive_body_plan_with_cap(
         rosters,
         assignment_cap,
     })
+}
+
+/// Select by (primary load, same-matter overlap, beacon rank) and emit in beacon order.
+/// Each rank identifies one distinct member of the frozen snapshot. The load map
+/// contains exactly the citizens already holding at least one primary seat.
+fn select_primary_members(
+    body: ParliamentBody,
+    ranked: &[AccountId],
+    target: usize,
+    cap: u32,
+    loads: &BTreeMap<AccountId, u32>,
+    selected: &BTreeMap<ParliamentBody, Vec<AccountId>>,
+) -> Option<Vec<AccountId>> {
+    if cap == 0 {
+        return (target == 0).then(Vec::new);
+    }
+    // A citizen with no primary assignments has zero overlap with every body.
+    // Their ranks appear first in the selection order, tied on both other keys.
+    let mut winners: Vec<_> = ranked
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| !loads.contains_key(*candidate))
+        .map(|(rank, _)| rank)
+        .take(target)
+        .collect();
+    let remaining = target - winners.len();
+    if remaining != 0 {
+        if cap == 1 {
+            return None;
+        }
+        // Invert the related rosters once so even a dense draw never scans every
+        // related seat for each eligible citizen.
+        let mut overlaps = BTreeMap::<&AccountId, u8>::new();
+        for related in same_matter_bodies(body) {
+            if let Some(members) = selected.get(related) {
+                for member in members {
+                    *overlaps.entry(member).or_default() += 1;
+                }
+            }
+        }
+        let mut assigned: Vec<_> = ranked
+            .iter()
+            .enumerate()
+            .filter_map(|(rank, candidate)| {
+                let &load = loads.get(candidate)?;
+                (load < cap).then(|| (load, overlaps.get(candidate).copied().unwrap_or(0), rank))
+            })
+            .collect();
+        if assigned.len() < remaining {
+            return None;
+        }
+        if assigned.len() > remaining {
+            // Ranks are unique, so the prefix is the exact set from a full sort.
+            assigned.select_nth_unstable(remaining);
+            assigned.truncate(remaining);
+        }
+        winners.extend(assigned.into_iter().map(|(_, _, rank)| rank));
+        winners.sort_unstable();
+    }
+    Some(
+        winners
+            .into_iter()
+            .map(|rank| ranked[rank].clone())
+            .collect(),
+    )
 }
 
 /// Reserve a capacity-bounded, duplicate-free alternate matching.
@@ -459,13 +495,11 @@ fn derive_alternates_with_cap(
         primary_indices.push(member_indices);
     }
 
-    let mut capacities = Vec::with_capacity(candidates.len());
-    let mut total_loads = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        let primary_load = primary_loads.get(candidate).copied().unwrap_or(0);
-        capacities.push(assignment_cap.saturating_sub(primary_load) as usize);
-        total_loads.push(primary_load as usize);
-    }
+    let cap = usize::try_from(assignment_cap).ok()?;
+    let mut total_loads: Vec<_> = candidates
+        .iter()
+        .map(|candidate| primary_loads.get(candidate).copied().unwrap_or(0) as usize)
+        .collect();
     let mut matching = vec![BTreeSet::<usize>::new(); bodies.len()];
     for (body_index, target) in alternate_targets.into_iter().enumerate() {
         while matching[body_index].len() < target {
@@ -473,7 +507,7 @@ fn derive_alternates_with_cap(
                 body_index,
                 &ranked_indices,
                 &primary_indices,
-                &capacities,
+                cap,
                 &mut total_loads,
                 &mut matching,
             ) {
@@ -494,94 +528,9 @@ fn derive_alternates_with_cap(
     Some(result)
 }
 
-/// Add one alternate reservation through a deterministic alternating path.
-fn augment_alternate_matching(
-    root_body: usize,
-    ranked_indices: &[Vec<usize>],
-    primary_indices: &[BTreeSet<usize>],
-    capacities: &[usize],
-    total_loads: &mut [usize],
-    matching: &mut [BTreeSet<usize>],
-) -> bool {
-    let body_count = matching.len();
-    let mut parents = vec![None; body_count.saturating_add(capacities.len())];
-    parents[root_body] = Some(root_body);
-    let mut queue = VecDeque::from([root_body]);
-    let mut terminal_candidate = None;
-
-    while let Some(node) = queue.pop_front() {
-        if node < body_count {
-            let mut eligible = ranked_indices[node]
-                .iter()
-                .enumerate()
-                .filter(|(_, candidate)| {
-                    !primary_indices[node].contains(candidate)
-                        && !matching[node].contains(candidate)
-                })
-                .map(|(rank, candidate)| (total_loads[*candidate], rank, *candidate))
-                .collect::<Vec<_>>();
-            eligible.sort_unstable();
-            for (_, _, candidate) in eligible {
-                let candidate_node = body_count + candidate;
-                if capacities[candidate] == 0 || parents[candidate_node].is_some() {
-                    continue;
-                }
-                parents[candidate_node] = Some(node);
-                let alternate_load = matching
-                    .iter()
-                    .filter(|assignments| assignments.contains(&candidate))
-                    .count();
-                if alternate_load < capacities[candidate] {
-                    terminal_candidate = Some(candidate_node);
-                    break;
-                }
-                queue.push_back(candidate_node);
-            }
-            if terminal_candidate.is_some() {
-                break;
-            }
-        } else {
-            let candidate = node - body_count;
-            for (owner_body, assignments) in matching.iter().enumerate() {
-                if assignments.contains(&candidate) && parents[owner_body].is_none() {
-                    parents[owner_body] = Some(node);
-                    queue.push_back(owner_body);
-                }
-            }
-        }
-    }
-
-    let Some(mut candidate_node) = terminal_candidate else {
-        return false;
-    };
-    loop {
-        let body = parents[candidate_node].expect("candidate on an alternating path has a parent");
-        let candidate = candidate_node - body_count;
-        if body != root_body {
-            let previous_candidate_node =
-                parents[body].expect("intermediate body on an alternating path has a parent");
-            let previous_candidate = previous_candidate_node - body_count;
-            assert!(matching[body].remove(&previous_candidate));
-            total_loads[previous_candidate] = total_loads[previous_candidate]
-                .checked_sub(1)
-                .expect("matched alternate contributes one candidate load");
-            candidate_node = previous_candidate_node;
-        }
-        assert!(matching[body].insert(candidate));
-        total_loads[candidate] = total_loads[candidate].saturating_add(1);
-        if body == root_body {
-            break;
-        }
-    }
-    true
-}
-
-fn same_matter_overlap(
-    body: ParliamentBody,
-    candidate: &AccountId,
-    selected: &BTreeMap<ParliamentBody, Vec<AccountId>>,
-) -> u8 {
-    let related: &[ParliamentBody] = match body {
+/// Previously selected bodies whose memberships count toward same-matter overlap.
+fn same_matter_bodies(body: ParliamentBody) -> &'static [ParliamentBody] {
+    match body {
         ParliamentBody::CoordinationCouncil => &[ParliamentBody::ReviewPanel],
         ParliamentBody::MpcCommittee | ParliamentBody::FmaCommittee => &[
             ParliamentBody::ReviewPanel,
@@ -605,14 +554,7 @@ fn same_matter_overlap(
         | ParliamentBody::AgendaCouncil
         | ParliamentBody::InterestPanel
         | ParliamentBody::ReviewPanel => &[],
-    };
-    related.iter().fold(0u8, |overlap, related_body| {
-        overlap.saturating_add(u8::from(
-            selected
-                .get(related_body)
-                .is_some_and(|members| members.contains(candidate)),
-        ))
-    })
+    }
 }
 pub(crate) fn body_committee_size(cfg: &Governance, body: ParliamentBody) -> usize {
     match body {
@@ -799,6 +741,68 @@ mod tests {
 
         fn alternates(&self, body: ParliamentBody) -> usize {
             self.0.get(&body).map_or(0, |sizes| sizes.1)
+        }
+    }
+
+    #[test]
+    fn primary_selection_matches_a_full_sort_for_every_seat_count_and_cap() {
+        use ParliamentBody::{AgendaCouncil, CoordinationCouncil, PolicyJury, ReviewPanel};
+
+        let accounts: Vec<_> = (1..=9).map(mk_account).collect();
+        let members = |indices: &[usize]| {
+            indices
+                .iter()
+                .map(|&i| accounts[i].clone())
+                .collect::<Vec<_>>()
+        };
+        let selected = BTreeMap::from([
+            (AgendaCouncil, members(&[0, 1, 4, 6])),
+            (ReviewPanel, members(&[1, 2, 4, 5])),
+            (CoordinationCouncil, members(&[2, 3, 4, 5])),
+        ]);
+        let mut loads = BTreeMap::new();
+        for member in selected.values().flatten() {
+            *loads.entry(member.clone()).or_insert(0_u32) += 1;
+        }
+        // The policy jury shares a matter with Review and Coordination. Agenda
+        // assignments contribute load only. Two citizens have never served.
+        for shift in 0..accounts.len() {
+            let mut ranked = accounts.clone();
+            ranked.rotate_left(shift);
+            if shift % 2 == 1 {
+                ranked.reverse();
+            }
+            for cap in 0..=4 {
+                let mut scored: Vec<_> = ranked
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(rank, account)| {
+                        let load = loads.get(account).copied().unwrap_or(0);
+                        let overlap = [ReviewPanel, CoordinationCouncil]
+                            .iter()
+                            .filter(|body| selected[*body].contains(account))
+                            .count();
+                        (load < cap).then_some((load, overlap, rank))
+                    })
+                    .collect();
+                scored.sort_unstable();
+                for target in 0..=ranked.len() + 1 {
+                    let expected = (scored.len() >= target).then(|| {
+                        let mut chosen: Vec<_> =
+                            scored[..target].iter().map(|&(_, _, rank)| rank).collect();
+                        chosen.sort_unstable();
+                        chosen
+                            .into_iter()
+                            .map(|rank| ranked[rank].clone())
+                            .collect()
+                    });
+                    assert_eq!(
+                        select_primary_members(PolicyJury, &ranked, target, cap, &loads, &selected),
+                        expected,
+                        "shift {shift}, target {target}, cap {cap}"
+                    );
+                }
+            }
         }
     }
 
@@ -1002,17 +1006,17 @@ mod tests {
 
     #[test]
     fn alternate_matching_reassigns_an_earlier_reservation() {
-        let ranked = vec![vec![0, 1], vec![0, 1]];
-        let primary = vec![BTreeSet::new(), BTreeSet::from([1])];
-        let capacities = [1, 1];
-        let mut loads = [0, 0];
-        let mut matching = vec![BTreeSet::new(), BTreeSet::new()];
+        let ranked = vec![vec![0, 1]; 3];
+        let primary = vec![BTreeSet::new(), BTreeSet::from([1]), BTreeSet::from([0])];
+        let cap = 2;
+        let mut loads = [1, 1];
+        let mut matching = vec![BTreeSet::new(); 3];
 
         assert!(augment_alternate_matching(
             0,
             &ranked,
             &primary,
-            &capacities,
+            cap,
             &mut loads,
             &mut matching,
         ));
@@ -1021,13 +1025,13 @@ mod tests {
             1,
             &ranked,
             &primary,
-            &capacities,
+            cap,
             &mut loads,
             &mut matching,
         ));
         assert_eq!(matching[0], BTreeSet::from([1]));
         assert_eq!(matching[1], BTreeSet::from([0]));
-        assert_eq!(loads, [1, 1]);
+        assert_eq!(loads, [2, 2]);
     }
 
     #[test]

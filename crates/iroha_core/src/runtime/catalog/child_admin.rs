@@ -74,6 +74,7 @@ impl ReleaseCatalog {
             },
             None,
             None,
+            true,
         )?;
         if !self.child_admin_compositions.is_empty() {
             self.child_foundation = Some(self.build_child_foundation()?);

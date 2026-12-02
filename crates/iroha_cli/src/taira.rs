@@ -195,6 +195,8 @@ pub enum Command {
     TimeIronwood(crate::taira_time_ironwood::TimeIronwood),
     /// Prepare, sign and assemble the scoped-read permission activation on Taira.
     ReadScope(crate::taira_read_scope::ReadScope),
+    /// Prepare, sign and assemble the one anonymous Parliament activation on Taira.
+    ParliamentBootstrap(crate::taira_parliament_bootstrap::ParliamentBootstrap),
     /// Prepare, submit, or recover exactly one authorized public-reset child.
     WriteCanary(WriteCanary),
     /// Generate the canonical deploy-mode Inrou canary workspace from `AArch64` guest assets.
@@ -230,6 +232,9 @@ impl Run for Command {
             Self::ReadScope(_) => {
                 eyre::bail!("`taira read-scope` must run before client configuration is loaded")
             }
+            Self::ParliamentBootstrap(_) => eyre::bail!(
+                "`taira parliament-bootstrap` must run before client configuration is loaded"
+            ),
             Self::WriteCanary(cmd) => cmd.run(context),
             Self::InrouWorkspace(cmd) => cmd.run(context),
             Self::InrouStage(cmd) => cmd.run(context),

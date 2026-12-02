@@ -407,3 +407,98 @@ fn runtime_retry_reuses_exact_terminal_proposal_metadata_at_the_later_clock() {
     );
     assert_eq!(tx.world.runtime_selection.get().id().unwrap(), selected);
 }
+
+/// Taira's runtime creator after the bootstrap: no account holds the permission, the activated
+/// certificate's named proposer stands in for it for this creator only, and the attempt takes
+/// the plan-bound network-bootstrap purpose.
+#[test]
+fn the_certified_proposer_stands_in_for_the_permission_from_activation() {
+    use iroha_data_model::{
+        governance::anonymous_ballot::ParliamentBallotPurposeV1,
+        runtime::lifecycle::ChangeSetStatusV1,
+    };
+    for (status, admitted) in [
+        (ChangeSetStatusV1::Scheduled, false),
+        (ChangeSetStatusV1::Lapsed(3), false),
+        (ChangeSetStatusV1::Activated(3), true),
+    ] {
+        // Taira: genesis selected no candidate testing.
+        let state = state(world(false, None));
+        let mut block = state.block(header(HEIGHT, NOW_MS));
+        let mut tx = block.transaction();
+        setup(&mut tx, 100);
+        tx.world.account_permissions.remove(ALICE_ID.clone());
+        let bootstrap = crate::runtime::taira_parliament_bootstrap::retain_for_test(
+            &mut tx,
+            ALICE_ID.clone(),
+            status,
+        );
+        let instruction = request(&tx);
+        arm(&mut tx, &signed(instruction.clone()), true);
+        let outcome = instruction.execute(&ALICE_ID, &mut tx);
+        if !admitted {
+            let error = outcome.unwrap_err().to_string();
+            assert!(error.contains("CanProposeRuntimeChangeSet"), "{error}");
+            continue;
+        }
+        outcome.expect("the certified proposer creates the runtime attempt");
+        let attempts: Vec<_> = tx.world.parliament_anonymous_attempts.iter().collect();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            attempts[0].1.purpose(),
+            &ParliamentBallotPurposeV1::NetworkBootstrap(bootstrap)
+        );
+        // The authority decides runtime upgrades only: the generic creator refuses others.
+        let error = run(&mut tx, &ALICE_ID, super::create(0x31, 0)).expect_err("runtime only");
+        assert!(error.contains("runtime upgrade"), "{error}");
+    }
+}
+
+#[test]
+fn only_the_named_proposer_stands_in_and_production_needs_the_result_owner() {
+    use iroha_data_model::runtime::lifecycle::ChangeSetStatusV1;
+    let state = state(world(false, None));
+    let mut block = state.block(header(HEIGHT, NOW_MS));
+    let mut tx = block.transaction();
+    setup(&mut tx, 100);
+    tx.world.account_permissions.remove(ALICE_ID.clone());
+    crate::runtime::taira_parliament_bootstrap::retain_for_test(
+        &mut tx,
+        iroha_test_samples::BOB_ID.clone(),
+        ChangeSetStatusV1::Activated(3),
+    );
+    let instruction = request(&tx);
+    arm(&mut tx, &signed(instruction.clone()), true);
+    let error = instruction
+        .execute(&ALICE_ID, &mut tx)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("CanProposeRuntimeChangeSet"), "{error}");
+
+    // With the permission but a root that selects no G3 result owner, a production attempt
+    // is refused before anything is stored: it could never reach its terminal receipt.
+    tx.world.account_permissions.insert(
+        ALICE_ID.clone(),
+        std::collections::BTreeSet::from([Permission::from(CanProposeRuntimeChangeSet)]),
+    );
+    let mut selection = tx.world.runtime_selection.get().clone();
+    selection.services_profile = crate::runtime::release_catalog()
+        .unwrap()
+        .baseline
+        .services_profile;
+    *tx.world.runtime_selection.get_mut() = selection;
+    let instruction = request(&tx);
+    arm(&mut tx, &signed(instruction.clone()), true);
+    let error = instruction
+        .execute(&ALICE_ID, &mut tx)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("selected G3 result owner"), "{error}");
+    assert!(
+        tx.world
+            .parliament_anonymous_attempts
+            .iter()
+            .next()
+            .is_none()
+    );
+}

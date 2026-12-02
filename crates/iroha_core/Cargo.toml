@@ -400,6 +400,12 @@ name = "iroha_core_group_05"
 path = "tests/grouped/group_05.rs"
 required-features = ["iroha-core-tests"]
 
+# The instruction handlers against the Lean models' conformance vectors (formal/lean/vectors).
+[[test]]
+name = "isi_conformance"
+path = "tests/isi_conformance.rs"
+required-features = ["iroha-core-tests"]
+
 # Isolated allocator injection must not affect the grouped integration harnesses.
 [[test]]
 name = "world_original_shell"
@@ -412,3 +418,8 @@ path = "tests/scalar_snapshot_allocation.rs"
 [[test]]
 name = "musubi_projection_rejection_allocation"
 path = "tests/musubi_projection_rejection_allocation.rs"
+
+[[test]]
+name = "isi_findings"
+path = "tests/isi_findings.rs"
+required-features = ["iroha-core-tests"]

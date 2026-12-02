@@ -1,7 +1,9 @@
 //! The one-use direct signed original of an anonymous credential registration (design §3.2).
 //!
 //! `RegisterParliamentCredentialV1` executes only as the sole instruction of a direct signed
-//! input of this network under its candidate-testing selection. The executor arms the original
+//! input of this network under an anonymous purpose authority: its candidate-testing selection
+//! or its activated Taira network-bootstrap certificate. The handler then requires the
+//! authority of the registration's own attempt. The executor arms the original
 //! right before the instruction executes, and the handler consumes it once: it yields the
 //! locator of the signed input that carries the proof, which the credential record keeps
 //! instead of the 160,148-byte proof. Contracts, callbacks, user executors and nested
@@ -43,8 +45,8 @@ pub(super) type DirectRegistrationCapture =
 pub(crate) enum RegistrationSourceError {
     /// The registration has no admissible original.
     Rejected(&'static str),
-    /// The committed candidate-testing selection does not decode: rejected, or locally
-    /// deferred.
+    /// The committed candidate-testing selection does not decode, or the network-bootstrap
+    /// authority cannot be read now: rejected, or locally deferred.
     Policy(ExecutionAttemptError<&'static str>),
 }
 
@@ -70,10 +72,18 @@ impl core::fmt::Display for RegistrationSourceError {
     }
 }
 
-/// A committed selected policy must decode exactly; absence never selects a default.
-fn require_candidate_policy(
+/// The root needs an anonymous purpose authority: an activated network-bootstrap certificate,
+/// or a committed candidate selection, which must decode exactly; absence never selects a
+/// default.
+fn require_purpose_authority(
+    bootstrap: Result<bool, ExecutionDeferred>,
     parameter: Option<&CustomParameter>,
 ) -> Result<(), RegistrationSourceError> {
+    if bootstrap.map_err(|original| {
+        RegistrationSourceError::Policy(ExecutionAttemptError::Deferred(original))
+    })? {
+        return Ok(());
+    }
     let parameter = parameter.ok_or(RegistrationSourceError::Rejected(
         "candidate registration was not selected by genesis",
     ))?;
@@ -87,8 +97,18 @@ fn require_candidate_policy(
 }
 
 impl StateTransaction<'_, '_> {
+    /// Whether this root holds the activated network-bootstrap authority.
+    fn network_bootstrap_authority(&self) -> Result<bool, ExecutionDeferred> {
+        crate::runtime::taira_parliament_bootstrap::purpose_authority(
+            &*self.world,
+            &self.chain_id,
+            self.network_id,
+        )
+        .map(|authority| authority.is_some())
+    }
+
     /// Arm the original registration right before the executor runs it: the sole instruction
-    /// of a direct signed input of this network, under its candidate-testing selection.
+    /// of a direct signed input of this network, under an anonymous purpose authority.
     pub(crate) fn arm_direct_parliament_registration(
         &mut self,
         signed: &SignedTransaction,
@@ -109,7 +129,8 @@ impl StateTransaction<'_, '_> {
         {
             return;
         }
-        if let Err(error) = require_candidate_policy(
+        if let Err(error) = require_purpose_authority(
+            self.network_bootstrap_authority(),
             self.world
                 .parameters
                 .get()
@@ -148,7 +169,7 @@ impl StateTransaction<'_, '_> {
     /// signed input that carries its proof.
     ///
     /// No caller-provided height, input position or proof can replace the original, and the
-    /// candidate-testing selection must still be committed.
+    /// anonymous purpose authority must still hold.
     ///
     /// # Errors
     /// [`RegistrationSourceError`] when the registration has no admissible original.
@@ -168,7 +189,8 @@ impl StateTransaction<'_, '_> {
         {
             return Err(Rejected("registration original source changed"));
         }
-        require_candidate_policy(
+        require_purpose_authority(
+            self.network_bootstrap_authority(),
             self.world
                 .parameters
                 .get()

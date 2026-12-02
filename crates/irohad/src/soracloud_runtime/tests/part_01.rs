@@ -951,14 +951,73 @@ fn portable_vm_bundle_block_stage_verifies_and_pads_before_replacement() -> Resu
             .all(|byte| *byte == 0)
     );
     fs::write(&cache_path, b"substituted-bundle")?;
-    let _ = stage_portable_vm_bundle_block_device(
+    let error = stage_portable_vm_bundle_block_device(
         &materialization_dir,
         &cache_path,
         expected_hash,
         u64::MAX,
     )
     .expect_err("substituted bundle must fail before replacing the verified block device");
+    let diagnostic = format!("{error:#}");
+    assert!(diagnostic.contains(&cache_path.display().to_string()));
+    assert!(diagnostic.contains(&expected_hash.to_string()));
+    assert!(diagnostic.contains(&Hash::new(b"substituted-bundle").to_string()));
     assert_eq!(fs::read(staged)?, staged_bytes);
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn portable_vm_bundle_block_stage_preserves_sector_and_stream_boundaries() -> Result<()> {
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let materialization_dir = secure_test_inrou_disk_directory(&temp_dir)?;
+    let cache_path = temp_dir.path().join("bundle.tgz");
+    let sector = INROU_PORTABLE_BLOCK_SECTOR_BYTES;
+    for length in [sector - 1, sector, sector + 1, 128 * 1024 + 17] {
+        let payload: Vec<u8> = (0..length).map(|offset| (offset % 251) as u8).collect();
+        fs::write(&cache_path, &payload)?;
+        let (staged, exact_bytes) = stage_portable_vm_bundle_block_device(
+            &materialization_dir,
+            &cache_path,
+            Hash::new(&payload),
+            length as u64,
+        )?;
+        assert_eq!(exact_bytes, length as u64);
+        let block = fs::read(staged)?;
+        assert_eq!(block.len(), length.next_multiple_of(sector));
+        assert_eq!(&block[..length], &payload);
+        assert!(block[length..].iter().all(|&byte| byte == 0));
+    }
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn portable_vm_bundle_block_stage_failure_preserves_published_file() -> Result<()> {
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let materialization_dir = secure_test_inrou_disk_directory(&temp_dir)?;
+    let cache_path = temp_dir.path().join("bundle.tgz");
+    let published = materialization_dir
+        .path()
+        .join(INROU_PORTABLE_BUNDLE_BLOCK_MEMBER);
+    fs::write(&published, b"previous block")?;
+    let payload = vec![42; 128 * 1024 + 1];
+    let mut padded = payload.clone();
+    padded.resize(
+        payload
+            .len()
+            .next_multiple_of(INROU_PORTABLE_BLOCK_SECTOR_BYTES),
+        0,
+    );
+    for (bytes, hash, limit) in [
+        (&[][..], Hash::new([]), u64::MAX),
+        (&payload[..], Hash::new(&payload), payload.len() as u64 - 1),
+        (&payload[..], Hash::new(&padded), u64::MAX),
+    ] {
+        fs::write(&cache_path, bytes)?;
+        stage_portable_vm_bundle_block_device(&materialization_dir, &cache_path, hash, limit)
+            .expect_err("a rejected input must not replace the published block");
+        assert_eq!(fs::read(&published)?, b"previous block");
+        assert_eq!(fs::read_dir(materialization_dir.path())?.count(), 2);
+    }
     Ok(())
 }
 #[cfg(unix)]

@@ -4713,6 +4713,7 @@ fn enforce_lane_policies(
     }
     if runtime_upgrade_present
         && !crate::runtime::taira_activation::attests_certified_change_set(state_transaction, tx)
+        && !crate::runtime::change_set::anonymous::attests_enacted_change_set(state_transaction, tx)
     {
         let module_name = manifest_status
             .as_ref()

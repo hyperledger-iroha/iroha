@@ -110,6 +110,7 @@ impl ReleaseCatalog {
             },
             Some(host),
             Some(event),
+            true,
         )?;
         Ok(())
     }

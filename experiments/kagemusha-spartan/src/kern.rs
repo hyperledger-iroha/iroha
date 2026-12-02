@@ -36,6 +36,7 @@
 
 use ff::Field;
 use rayon::prelude::*;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::grid::{boolean_positions, pow3};
 
@@ -1481,11 +1482,9 @@ pub unsafe trait Generate<F> {
     fn run<S: Entries<F>>(&self, sink: &S, tail: bool) -> Option<Vec<F>>;
 }
 
-/// The first inner round: its values, its challenges, `M(r_x, .)` folded by
-/// them and the round's support (which the caller's fold of `z` reuses).
+/// The first inner round's challenges, folded `M(r_x, .)` and support, which
+/// the caller's fold of `z` reuses. The commitment callback owns the values.
 pub struct FirstInner<F> {
-    #[cfg(test)]
-    pub values: Vec<F>,
     pub r: Vec<F>,
     pub m: Vec<F>,
     pub support: Option<Support>,
@@ -1493,32 +1492,28 @@ pub struct FirstInner<F> {
 
 /// The first inner round over a whole [`Split`] `M(r_x, .)`: `challenge`
 /// commits the round's values and draws its challenges.
-pub fn first_inner_split<F: Field, Z: Table<F> + ?Sized>(
+pub fn first_inner_split<F: Field + zeroize::Zeroize, Z: Table<F> + ?Sized>(
     basis: &Basis,
     m: Split<F>,
     z: &Z,
-    challenge: &mut dyn FnMut(&[F]) -> Vec<F>,
+    challenge: &mut dyn FnMut(zeroize::Zeroizing<Vec<F>>) -> Vec<F>,
 ) -> FirstInner<F> {
     let k = basis.k;
     let support = (m.len() >> k >= SEGMENT)
         .then(|| crate::prof::time("i.support", || crate::kern::support(k, &m, z)));
-    let values = crate::prof::time("i.round", || inner_round(basis, &m, z, support.as_ref()));
-    let r = challenge(&values);
+    let values = crate::prof::time("i.round", || {
+        zeroize::Zeroizing::new(inner_round(basis, &m, z, support.as_ref()))
+    });
+    let r = challenge(values);
     let m = crate::prof::time("i.fold", || m.into_folded(&r, support.as_ref()));
-    FirstInner {
-        #[cfg(test)]
-        values,
-        r,
-        m,
-        support,
-    }
+    FirstInner { r, m, support }
 }
 
 /// [`first_inner_split`] without the table: the relation computes the dense
 /// half again for every corner but the lowest. The round's values are
 /// bilinear in the tables, so for `P[h][h'] = sum_j M(h, j) z(h', j)` (linear
 /// in M) each grid value is `sum_{h, h'} B[g][h] B[g][h'] P[h][h']`, where
-/// `B` extends corners to `{0, 1, inf}^k`: the first pass adds every entry
+/// `B` extends corners to `{0, 1, 2}^k`. The first pass adds every entry
 /// into its worker's `P` in any order, marks the runs holding a nonzero
 /// (public) entry, which are the zero runs [`support`] reads, and keeps the
 /// lowest corner in the folded table's place. After the challenges the
@@ -1526,12 +1521,12 @@ pub fn first_inner_split<F: Field, Z: Table<F> + ?Sized>(
 /// of the other corners, which equals the fold under any support (a corner a
 /// run's mask leaves out is zero in M). Field arithmetic is exact: the
 /// values, masks and folded table equal the split table's.
-pub fn first_inner_streamed<F: Field, Z: Table<F> + ?Sized, G: Generate<F>>(
+pub fn first_inner_streamed<F: Field + zeroize::Zeroize, Z: Table<F> + ?Sized, G: Generate<F>>(
     basis: &Basis,
     half: usize,
     z: &Z,
     generate: &G,
-    challenge: &mut dyn FnMut(&[F]) -> Vec<F>,
+    challenge: &mut dyn FnMut(zeroize::Zeroizing<Vec<F>>) -> Vec<F>,
 ) -> FirstInner<F> {
     let k = basis.k;
     assert!(half.is_power_of_two() && (1..=5).contains(&k) && (2 * half) >> k > 0);
@@ -1549,15 +1544,13 @@ pub fn first_inner_streamed<F: Field, Z: Table<F> + ?Sized, G: Generate<F>>(
     };
     let support = ((2 * half) >> k >= SEGMENT)
         .then(|| crate::prof::time("i.support", || crate::kern::support(k, &zeros, z)));
-    let r = challenge(&values);
+    let r = challenge(values);
     let folding = Folding::new(half, &r, lowest, &nonzero);
     if folding.sweeps() > 0 {
         crate::prof::time("i.mfold", || generate.run(&folding, false));
     }
     FirstInner {
         m: folding.finish(&tail),
-        #[cfg(test)]
-        values,
         r,
         support,
     }
@@ -1565,7 +1558,7 @@ pub fn first_inner_streamed<F: Field, Z: Table<F> + ?Sized, G: Generate<F>>(
 
 /// Pass one: `P[h][h'] += M(h, j) z(h', j)` per entry, z read at public
 /// positions and never tested; the lowest corner's entries kept.
-struct Projection<'z, F, Z: ?Sized> {
+struct Projection<'z, F: Zeroize, Z: ?Sized> {
     z: &'z Z,
     cube: usize,
     low_bits: usize,
@@ -1575,13 +1568,41 @@ struct Projection<'z, F, Z: ?Sized> {
     z_live: Vec<u32>,
     /// Per run of [`SEGMENT`] dense entries: whether one is nonzero.
     nonzero: Vec<std::sync::atomic::AtomicU64>,
-    sums: std::sync::Mutex<Vec<F>>,
+    sums: std::sync::Mutex<Zeroizing<Vec<F>>>,
     /// The lowest corner `M(0, .)`, in the folded table's place.
     lowest: std::sync::Mutex<Vec<F>>,
     lowest_ptr: Shared<F>,
 }
 
-impl<'z, F: Field, Z: Table<F> + ?Sized> Projection<'z, F, Z> {
+/// Evaluate the same multilinear basis on both indices of a corner product
+/// matrix, on the complete ternary grid. Along one axis, evaluation at 0 or
+/// 1 picks the matching diagonal quadrant. At 2 the multilinear weights are
+/// (-1, 2), so contracting that axis yields Q00 - 2(Q01 + Q10) + 4 Q11.
+/// Store this third result in Q01, then recurse on the three disjoint
+/// quadrants. All indexing depends only on the public round width.
+fn product_grid<F: Field>(matrix: &mut [F], stride: usize, side: usize, grid: &mut [F]) {
+    if side == 1 {
+        grid[0] = matrix[0];
+        return;
+    }
+    let half = side / 2;
+    let bottom = half * stride;
+    for row in 0..half {
+        for col in 0..half {
+            let i = row * stride + col;
+            let cross = matrix[i + half] + matrix[bottom + i];
+            matrix[i + half] = matrix[i] + (matrix[bottom + i + half].double() - cross).double();
+        }
+    }
+    let third = grid.len() / 3;
+    let (zero, rest) = grid.split_at_mut(third);
+    let (one, two) = rest.split_at_mut(third);
+    product_grid(matrix, stride, half, zero);
+    product_grid(&mut matrix[bottom + half..], stride, half, one);
+    product_grid(&mut matrix[half..], stride, half, two);
+}
+
+impl<'z, F: Field + Zeroize, Z: Table<F> + ?Sized> Projection<'z, F, Z> {
     fn new(k: usize, half: usize, z: &'z Z) -> Self {
         let (cube, low) = (1usize << k, (2 * half) >> k);
         let seg = SEGMENT.min(low);
@@ -1607,7 +1628,7 @@ impl<'z, F: Field, Z: Table<F> + ?Sized> Projection<'z, F, Z> {
             nonzero: (0..half.div_ceil(SEGMENT).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            sums: std::sync::Mutex::new(vec![F::ZERO; cube * cube]),
+            sums: std::sync::Mutex::new(Zeroizing::new(vec![F::ZERO; cube * cube])),
         }
     }
 
@@ -1625,11 +1646,11 @@ impl<'z, F: Field, Z: Table<F> + ?Sized> Projection<'z, F, Z> {
 
     /// The public half's entries joined: the round's grid values, the
     /// nonzero runs and the lowest corner.
-    fn finish(&self, basis: &Basis, tail: &[F]) -> (Vec<F>, Vec<u64>, Vec<F>) {
+    fn finish(self, basis: &Basis, tail: &[F]) -> (Zeroizing<Vec<F>>, Vec<u64>, Vec<F>) {
         let (cube, grid) = (basis.cube, basis.grid);
         assert_eq!(cube, self.cube, "the round's variables");
         let half = (cube / 2) << self.low_bits;
-        let mut sums = std::mem::take(&mut *self.sums.lock().unwrap());
+        let mut sums = self.sums.lock().unwrap();
         for (t, &value) in tail.iter().enumerate() {
             if !value.is_zero_vartime() {
                 let (h, j) = (
@@ -1639,41 +1660,26 @@ impl<'z, F: Field, Z: Table<F> + ?Sized> Projection<'z, F, Z> {
                 self.add(&mut sums[h * cube..(h + 1) * cube], j, value);
             }
         }
-        // B's columns: the corners' unit vectors extended.
-        let mut columns = vec![F::ZERO; grid * cube];
-        let (mut unit, mut ext) = (vec![F::ZERO; cube], vec![F::ZERO; grid]);
-        for h in 0..cube {
-            unit.fill(F::ZERO);
-            unit[h] = F::ONE;
-            basis.extend(&unit, &mut ext);
-            for (g, value) in ext.iter().enumerate() {
-                columns[g * cube + h] = *value;
-            }
-        }
-        let mut acc: Vec<F> = (0..grid)
-            .map(|g| {
-                let b = &columns[g * cube..(g + 1) * cube];
-                (0..cube)
-                    .map(|h| b[h] * (0..cube).map(|h2| b[h2] * sums[h * cube + h2]).sum::<F>())
-                    .sum()
-            })
-            .collect();
-        basis.to_grid(&mut acc);
+        let mut acc = Zeroizing::new(vec![F::ZERO; grid]);
+        product_grid(&mut sums, cube, cube, &mut acc);
         let nonzero = self
             .nonzero
             .iter()
             .map(|w| w.load(std::sync::atomic::Ordering::Relaxed))
             .collect();
-        let lowest = std::mem::take(&mut *self.lowest.lock().unwrap());
+        let lowest = self.lowest.into_inner().unwrap();
         (acc, nonzero, lowest)
     }
 }
 
-impl<F: Field, Z: Table<F> + ?Sized> Entries<F> for Projection<'_, F, Z> {
+impl<F: Field + Zeroize, Z: Table<F> + ?Sized> Entries<F> for Projection<'_, F, Z> {
     /// The worker's `P` and the run it marked last.
-    type Local = (Vec<F>, usize);
+    type Local = (Zeroizing<Vec<F>>, usize);
     fn local(&self) -> Self::Local {
-        (vec![F::ZERO; self.cube * self.cube], usize::MAX)
+        (
+            Zeroizing::new(vec![F::ZERO; self.cube * self.cube]),
+            usize::MAX,
+        )
     }
     fn put(&self, (sums, last): &mut Self::Local, pos: usize, value: F) {
         let h = pos >> self.low_bits;
@@ -1699,7 +1705,7 @@ impl<F: Field, Z: Table<F> + ?Sized> Entries<F> for Projection<'_, F, Z> {
     }
     fn absorb(&self, (sums, _): Self::Local) {
         let mut total = self.sums.lock().unwrap();
-        total.iter_mut().zip(sums).for_each(|(t, s)| *t += s);
+        total.iter_mut().zip(sums.iter()).for_each(|(t, s)| *t += s);
     }
 }
 
@@ -1840,6 +1846,87 @@ mod tests {
     use crate::fs::SpikeRng;
     use crate::grid::{Extender, eq_table};
     use iroha_pasta::Fp;
+
+    // Independently extend each unit corner, evaluate the full bilinear form,
+    // and interpolate its leading coefficients back to the ordinary grid.
+    fn dense_product_grid<F: Field>(basis: &Basis, matrix: &[F]) -> Vec<F> {
+        let (cube, grid) = (basis.cube, basis.grid);
+        let mut columns = vec![F::ZERO; grid * cube];
+        let mut unit = vec![F::ZERO; cube];
+        let mut ext = vec![F::ZERO; grid];
+        for h in 0..cube {
+            unit[h] = F::ONE;
+            basis.extend(&unit, &mut ext);
+            unit[h] = F::ZERO;
+            for (row, &value) in columns.chunks_exact_mut(cube).zip(&ext) {
+                row[h] = value;
+            }
+        }
+        let mut result: Vec<F> = columns
+            .chunks_exact(cube)
+            .map(|b| {
+                matrix
+                    .chunks_exact(cube)
+                    .zip(b)
+                    .map(|(row, &w)| w * row.iter().zip(b).map(|(&p, &v)| p * v).sum::<F>())
+                    .sum()
+            })
+            .collect();
+        basis.to_grid(&mut result);
+        result
+    }
+
+    #[test]
+    fn contracted_corner_products_match_dense_bilinear_grid() {
+        fn check<F: crate::fs::Scalar>() {
+            let mut rng = SpikeRng::new(b"projected corner products");
+            for k in 0..=5 {
+                let basis = Basis::new(k);
+                // Independent entries also cover asymmetric cross terms.
+                let mut matrix: Vec<F> =
+                    (0..basis.cube * basis.cube).map(|_| rng.scalar()).collect();
+                let expected = dense_product_grid(&basis, &matrix);
+                let mut actual = vec![F::ZERO; basis.grid];
+                product_grid(&mut matrix, basis.cube, basis.cube, &mut actual);
+                assert_eq!(actual, expected, "round width {k}");
+            }
+        }
+        check::<iroha_pasta::Fp>();
+        check::<iroha_pasta::Fq>();
+    }
+
+    #[test]
+    #[ignore = "host timing of the first inner sumcheck grid"]
+    fn measure_corner_product_grid() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut rng = SpikeRng::new(b"projected grid timing");
+        for k in [3, 4, 5] {
+            let basis = Basis::new(k);
+            let matrix: Vec<Fp> = (0..basis.cube * basis.cube).map(|_| rng.scalar()).collect();
+            let mut dense = Vec::new();
+            let mut contracted = Vec::new();
+            for _ in 0..31 {
+                let start = Instant::now();
+                black_box(dense_product_grid(&basis, black_box(&matrix)));
+                dense.push(start.elapsed());
+
+                // The prover already owns its merged matrix at this point.
+                let mut owned = matrix.clone();
+                let start = Instant::now();
+                let mut result = vec![Fp::ZERO; basis.grid];
+                product_grid(black_box(&mut owned), basis.cube, basis.cube, &mut result);
+                black_box(result);
+                contracted.push(start.elapsed());
+            }
+            dense.sort_unstable();
+            contracted.sort_unstable();
+            println!(
+                "k={k} median dense {:?}, contracted {:?}",
+                dense[15], contracted[15]
+            );
+        }
+    }
 
     #[test]
     fn mutable_rows_reuse_authored_values_and_preserve_implicit_layout() {
@@ -2387,7 +2474,7 @@ mod tests {
     /// layout, io spanning several public corners, with and without support.
     #[test]
     fn streamed_first_round_equals_the_split_table_on_both_fields() {
-        fn check<F: crate::fs::Scalar>() {
+        fn check<F: crate::fs::Scalar + zeroize::Zeroize>() {
             use crate::r1cs::RowFill;
             let mut rng = SpikeRng::new(b"kern streamed first round");
             let mut cases = 0;
@@ -2481,20 +2568,19 @@ mod tests {
                         };
                         let mut seen = Vec::new();
                         let table = listed_split(half, &listed);
-                        let split = first_inner_split(&basis, table, &zv, &mut |v| {
-                            seen.push(v.to_vec());
-                            challenge_of(v)
-                        });
-                        let streamed = first_inner_streamed(&basis, half, &zv, &listed, &mut |v| {
-                            seen.push(v.to_vec());
-                            challenge_of(v)
-                        });
+                        let mut commit = |v: zeroize::Zeroizing<Vec<F>>| {
+                            let challenge = challenge_of(&v);
+                            seen.push(v);
+                            challenge
+                        };
+                        let split = first_inner_split(&basis, table, &zv, &mut commit);
+                        let streamed =
+                            first_inner_streamed(&basis, half, &zv, &listed, &mut commit);
                         let label = format!(
                             "rows {rows} cols {cols} k {k} {pattern} io {io_len} tail {m_tail}"
                         );
                         assert_eq!(seen.len(), 2, "{label}: one commitment each");
                         assert_eq!(seen[0], seen[1], "{label}: committed values");
-                        assert_eq!(streamed.values, split.values, "{label}: values");
                         assert_eq!(streamed.r, split.r, "{label}: challenges");
                         assert_eq!(streamed.support, split.support, "{label}: masks");
                         assert_eq!(streamed.m, split.m, "{label}: folded M");
@@ -2503,7 +2589,7 @@ mod tests {
                         let m_full = listed_split(half, &listed).to_full();
                         let z_full: Vec<F> = (0..2 * half).map(|i| zv.get(i)).collect();
                         let dense_round = inner_round(&basis, &m_full, &z_full, None);
-                        assert_eq!(streamed.values, dense_round, "{label}");
+                        assert_eq!(seen[1].as_slice(), dense_round, "{label}");
                         assert_eq!(streamed.m, fold_top(&m_full, &streamed.r, None), "{label}");
                         let live = listed.dense.iter().any(|(_, v)| !v.is_zero_vartime());
                         if pattern == "z-zero" && live {

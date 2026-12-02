@@ -167,6 +167,9 @@ pub struct ReleaseCatalog {
     retirement_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     c10_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     child_admin_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
+    /// The anonymous Parliament family with its G3 result service, by predecessor services
+    /// profile (`parliament_runtime_enactment`).
+    parliament_anonymous_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     /// Fixed signed-genesis child recipe, compiled once with the immutable catalog.
     child_foundation: Option<(
         RootSelectionV1,
@@ -223,6 +226,7 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
             SubmitPrivacyIronwoodProofV1,
         },
         taira_activation::ScheduleTairaTimeIronwoodV1,
+        taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
         taira_read_scope::ScheduleTairaReadScopeV1,
     };
     !matches!(
@@ -232,6 +236,7 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
             | SchedulePrivacyIronwoodLimitsUpdateV1::WIRE_ID
             | ScheduleTairaTimeIronwoodV1::WIRE_ID
             | ScheduleTairaReadScopeV1::WIRE_ID
+            | ScheduleTairaParliamentBootstrapV1::WIRE_ID
     )
 }
 
@@ -617,6 +622,7 @@ impl ReleaseCatalog {
             retirement_compositions: BTreeMap::new(),
             c10_compositions: BTreeMap::new(),
             child_admin_compositions: BTreeMap::new(),
+            parliament_anonymous_compositions: BTreeMap::new(),
             child_foundation: None,
             generic_carriers: None,
             parameter_additions: BTreeMap::new(),
@@ -927,6 +933,9 @@ impl ReleaseCatalog {
         catalog.compile_contract_lifecycle()?;
         catalog.compile_retirement()?;
         catalog.compile_ivm_c10()?;
+        // Before Spartan, which composes every native ledger owner: a root that activated the
+        // anonymous Parliament family can still draft the Spartan addition.
+        catalog.compile_parliament_anonymous()?;
         catalog.compile_kagemusha_spartan()?;
         catalog.compile_child_admin()?;
         // A signed child foundation must be able to add retirement after its
@@ -1353,6 +1362,15 @@ impl ReleaseCatalog {
         effective_height: u64,
         qualification: [u8; 32],
     ) -> Result<ChangeSetV1, CatalogError> {
+        if module == additions::PARLIAMENT_ANONYMOUS.module {
+            return self.draft_parliament_anonymous(
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
         if module == additions::CHILD_ADMIN.module {
             return self.draft_child_admin(
                 current,

@@ -1,0 +1,1745 @@
+{
+ "cases": [
+  {
+   "authority": 1,
+   "call": {
+    "set_transfer_availability": {
+     "account": 2,
+     "definition": 10,
+     "expected_revision": 0,
+     "incoming": false,
+     "outgoing": true,
+     "reason": "audit"
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Availability.run",
+   "name": "controls/availability-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [
+      "2/10:rev=1,in=false,out=true,reason=audit,black=false,hold=-,limits=[],usages=[],updated=2"
+     ],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.availability.set"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "set_transfer_availability": {
+     "account": 2,
+     "definition": 10,
+     "expected_revision": 1,
+     "incoming": false,
+     "outgoing": true,
+     "reason": null
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Availability.run",
+   "name": "controls/availability-wrong-revision",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.availability.set"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "set_transfer_availability": {
+     "account": 2,
+     "definition": 10,
+     "expected_revision": 0,
+     "incoming": true,
+     "outgoing": true,
+     "reason": null
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Availability.run",
+   "name": "controls/availability-unchanged",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.availability.set"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "set_transfer_availability": {
+     "account": 2,
+     "definition": 10,
+     "expected_revision": 0,
+     "incoming": false,
+     "outgoing": true,
+     "reason": " audit"
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Availability.run",
+   "name": "controls/availability-malformed-reason",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.availability.set"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "set_transfer_availability": {
+     "account": 2,
+     "definition": 10,
+     "expected_revision": 0,
+     "incoming": true,
+     "outgoing": false,
+     "reason": null
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Availability.run",
+   "name": "controls/availability-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [
+      "2/10:rev=1,in=true,out=false,reason=-,black=false,hold=-,limits=[],usages=[],updated=2"
+     ],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [
+      {
+       "account": 2,
+       "permission": "CanSetAssetTransferAvailability",
+       "scope": [
+        2,
+        10
+       ]
+      }
+     ],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 2,
+      "permission": "CanSetAssetTransferAvailability",
+      "scope": [
+       2,
+       10
+      ]
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.availability.set"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "set_transfer_availability": {
+     "account": 2,
+     "definition": 10,
+     "expected_revision": 0,
+     "incoming": true,
+     "outgoing": false,
+     "reason": null
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Availability.run",
+   "name": "controls/availability-not-permitted",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.availability.set"
+  },
+  {
+   "authority": 0,
+   "call": {
+    "set_transfer_availability": {
+     "account": 2,
+     "definition": 10,
+     "expected_revision": 0,
+     "incoming": true,
+     "outgoing": false,
+     "reason": null
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Availability.run",
+   "name": "controls/availability-domain-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.availability.set"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "set_transfer_availability": {
+     "account": 3,
+     "definition": 10,
+     "expected_revision": 0,
+     "incoming": false,
+     "outgoing": true,
+     "reason": null
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Availability.run",
+   "name": "controls/availability-unregistered-account",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.availability.set"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "set_transfer_availability": {
+     "account": 2,
+     "definition": 99,
+     "expected_revision": 0,
+     "incoming": false,
+     "outgoing": true,
+     "reason": null
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Availability.run",
+   "name": "controls/availability-unknown-definition",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11,
+     99
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.availability.set"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "set_transfer_blacklist": {
+     "account": 2,
+     "blacklisted": true,
+     "definition": 10
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Blacklist.run",
+   "name": "controls/blacklist-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [
+      "2/10:rev=0,in=true,out=true,reason=-,black=true,hold=-,limits=[],usages=[],updated=2"
+     ],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.blacklist.set"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "set_transfer_blacklist": {
+     "account": 2,
+     "blacklisted": true,
+     "definition": 10
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Blacklist.run",
+   "name": "controls/blacklist-not-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.blacklist.set"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "set_transfer_blacklist": {
+     "account": 2,
+     "blacklisted": false,
+     "definition": 10
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Blacklist.run",
+   "name": "controls/blacklist-clear",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.blacklist.set"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "set_holding_limit": {
+     "account": 2,
+     "definition": 10,
+     "limit": "50"
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Holding.run",
+   "name": "controls/holding-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [
+      "2/10:rev=0,in=true,out=true,reason=-,black=false,hold=50,limits=[],usages=[],updated=2"
+     ],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.holding_limit.set"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "set_holding_limit": {
+     "account": 2,
+     "definition": 11,
+     "limit": "0.5"
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Holding.run",
+   "name": "controls/holding-fraction-at-scale-0",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "spec"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.holding_limit.set"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "set_holding_limit": {
+     "account": 2,
+     "definition": 10,
+     "limit": "5"
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Holding.run",
+   "name": "controls/holding-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [
+      "2/10:rev=0,in=true,out=true,reason=-,black=false,hold=5,limits=[],usages=[],updated=2"
+     ],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [
+      {
+       "account": 2,
+       "permission": "CanSetAssetHoldingLimit",
+       "scope": [
+        2,
+        10
+       ]
+      }
+     ],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 2,
+      "permission": "CanSetAssetHoldingLimit",
+      "scope": [
+       2,
+       10
+      ]
+     }
+    ],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.holding_limit.set"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "set_holding_limit": {
+     "account": 2,
+     "definition": 10,
+     "limit": null
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Holding.run",
+   "name": "controls/holding-clear",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.holding_limit.set"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "30",
+       "window": "month"
+      },
+      {
+       "cap": "1",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "controls/limits-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [
+      "2/10:rev=0,in=true,out=true,reason=-,black=false,hold=-,limits=[day:1,month:30],usages=[],updated=2"
+     ],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 2,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "10",
+       "window": "week"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "controls/limits-not-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "1",
+       "window": "day"
+      },
+      {
+       "cap": "2",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "controls/limits-duplicate-window",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 1,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": null,
+       "window": "week"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "controls/limits-uncapped",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "nfts": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [],
+     "metadata": [],
+     "nfts": [],
+     "permissions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [],
+    "nfts": [],
+    "roles": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  }
+ ],
+ "schema": "iroha.isi_conformance.v1"
+}

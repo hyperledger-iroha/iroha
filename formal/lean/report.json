@@ -5717,6 +5717,8 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Burn<Quantity, Asset>",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_burn_asset_initial(",
+    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_asset_definition(",
+    "crates/iroha_core/src/validation_fee_rewards.rs::pub(crate) fn ensure_reward_custody_debit(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_debit(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn apply_prechecked_numeric_asset_debit_exact(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn apply_with_supply_quantity_candidate<T>(",
@@ -5738,7 +5740,7 @@
      "id": "Iroha.Isi.Asset.Numeric.Burn.ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (k : Iroha.AssetKey) (q : Nat) (w w' : Iroha.World Iroha.Isi.Asset.Numeric.State),\n  (Iroha.Isi.Asset.Numeric.Burn.exec a k q).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Asset.Numeric.supplyAuthority w a k false = true ∧\n      ∃ s, Iroha.Isi.Asset.Numeric.ordinaryBurnPre w k q = Except.ok s ∧ Iroha.Isi.Asset.Numeric.DebitSuccess s q w w'",
+     "title": "∀ (a : Iroha.AccountId) (k : Iroha.AssetKey) (q : Nat) (w w' : Iroha.World Iroha.Isi.Asset.Numeric.State),\n  (Iroha.Isi.Asset.Numeric.Burn.exec a k q).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Asset.Numeric.ownerKnown w a k false = true ∧\n      Iroha.Isi.Asset.Numeric.supplyAuthority w a k false = true ∧\n        ∃ s, Iroha.Isi.Asset.Numeric.ordinaryBurnPre w k q = Except.ok s ∧ Iroha.Isi.Asset.Numeric.DebitSuccess s q w w'",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -6053,6 +6055,7 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Mint<Quantity, Asset>",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_mint_asset(",
+    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_asset_definition(",
     "crates/iroha_core/src/state.rs::pub fn mintable_for(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn assert_can_mint_cached(",
     "crates/iroha_core/src/state/fastpq_quantity_capture.rs::pub(crate) fn asset_definition_metadata_mut(",
@@ -6077,7 +6080,7 @@
      "id": "Iroha.Isi.Asset.Numeric.Mint.ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (k : Iroha.AssetKey) (q : Nat) (w v : Iroha.World Iroha.Isi.Asset.Numeric.State),\n  (Iroha.Isi.Asset.Numeric.Mint.exec a k q).run w = Except.ok ((), v) ↔\n    Iroha.Isi.Asset.Numeric.supplyAuthority w a k true = true ∧ Iroha.Isi.Asset.Numeric.Mint.Transition a k q w v",
+     "title": "∀ (a : Iroha.AccountId) (k : Iroha.AssetKey) (q : Nat) (w v : Iroha.World Iroha.Isi.Asset.Numeric.State),\n  (Iroha.Isi.Asset.Numeric.Mint.exec a k q).run w = Except.ok ((), v) ↔\n    Iroha.Isi.Asset.Numeric.ownerKnown w a k true = true ∧\n      Iroha.Isi.Asset.Numeric.supplyAuthority w a k true = true ∧ Iroha.Isi.Asset.Numeric.Mint.Transition a k q w v",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -6511,6 +6514,8 @@
    "model": "Iroha.Isi.Asset.Ownership.Nft.Native.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/nft.rs::impl Execute for Transfer<Account, NftId, Account>",
+    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_transfer_nft(",
+    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_domain(",
     "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(crate) fn ensure_nft_unreserved(",
     "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(crate) fn ensure_nft_destination_unreserved(",
     "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::pub(super) fn ensure_receiving_account(",
@@ -6521,7 +6526,7 @@
      "id": "Iroha.Isi.Asset.Ownership.Nft.Native.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (id : Iroha.Isi.Asset.Ownership.Nft.Id) (actor src dst : Iroha.AccountId)\n  (w w' : Iroha.Isi.Asset.Ownership.Nft.Native.W),\n  (Iroha.Isi.Asset.Ownership.Nft.Native.exec id actor src dst).run w = Except.ok ((), w') ↔\n    w.fam.custodyByNft id = false ∧\n      w.fam.custody dst = false ∧\n        w.ledger.account src = true ∧\n          ∃ m,\n            Iroha.Isi.Asset.Ownership.Nft.admitted Iroha.Isi.Asset.Numeric.admissionLens\n                (Iroha.Isi.Asset.Ownership.Nft.Native.charge actor dst) w m dst ∧\n              (∃ dom,\n                  m.fam.domainOwner id.fst = some dom ∧\n                    (actor = src ∨ dom = actor ∨ m.authz.holds actor (Iroha.Isi.Asset.Ownership.Nft.perm id) = true)) ∧\n                m.ledger.account actor = true ∧\n                  m.fam.ownership.owner id = some src ∧\n                    w' =\n                      { ledger := m.ledger, authz := m.authz,\n                        fam := Iroha.Isi.Asset.Ownership.Nft.after m.fam id src dst }",
+     "title": "∀ (id : Iroha.Isi.Asset.Ownership.Nft.Id) (actor src dst : Iroha.AccountId)\n  (w w' : Iroha.Isi.Asset.Ownership.Nft.Native.W),\n  (Iroha.Isi.Asset.Ownership.Nft.Native.exec id actor src dst).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Asset.Ownership.Nft.Permitted w id actor src ∧\n      w.fam.custodyByNft id = false ∧\n        w.fam.custody dst = false ∧\n          w.ledger.account src = true ∧\n            ∃ m,\n              Iroha.Isi.Asset.Ownership.Nft.admitted Iroha.Isi.Asset.Numeric.admissionLens\n                  (Iroha.Isi.Asset.Ownership.Nft.Native.charge actor dst) w m dst ∧\n                (∃ dom,\n                    m.fam.domainOwner id.fst = some dom ∧\n                      (actor = src ∨\n                        dom = actor ∨ m.authz.holds actor (Iroha.Isi.Asset.Ownership.Nft.perm id) = true)) ∧\n                  m.ledger.account actor = true ∧\n                    m.fam.ownership.owner id = some src ∧\n                      w' =\n                        { ledger := m.ledger, authz := m.authz,\n                          fam := Iroha.Isi.Asset.Ownership.Nft.after m.fam id src dst }",
      "location": null,
      "axioms": [
       "Classical.choice",

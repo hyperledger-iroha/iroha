@@ -964,6 +964,13 @@ are activated first, as for every addition that rebinds. No storage is installed
 upgrade does not select the addition. Clients
 that name the derived identity (`MultisigRegister::from_spec`) work before and after it.
 
+The [four-validator integration test](../integration_tests/tests/child_runtime_admin.rs) starts an
+independently signed child data space. Two of its three administrators schedule the change, and
+all four validators attest. Each validator confirms the selected implementation, applies the signed
+registration and returns the expected controller and policy. The test verifies each peer’s
+certified history from genesis through the registration block. Run the local qualification with
+`IROHA_TEST_REQUIRE_NETWORK=1 cargo test -p integration_tests --test core_api child_runtime_admin::four_validators_activate_derived_multisig_registration -- --exact`.
+
 ## Torii
 
 | Route | Result |

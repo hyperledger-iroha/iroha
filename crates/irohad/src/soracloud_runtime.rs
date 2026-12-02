@@ -17342,38 +17342,75 @@ fn stage_portable_vm_bundle_block_device(
     expected_hash: Hash,
     maximum_bytes: u64,
 ) -> eyre::Result<(PathBuf, u64)> {
-    let mut bundle_bytes =
-        read_and_verify_cached_artifact(bundle_cache_path, expected_hash, maximum_bytes).map_err(
-            |error| {
-                eyre::eyre!(
-                    "verify PortableVm block-device bundle {}: {}",
-                    bundle_cache_path.display(),
-                    error.message
-                )
-            },
-        )?;
-    if bundle_bytes.is_empty() {
+    let (mut source, fingerprint) = open_soracloud_artifact_for_validation(bundle_cache_path)?;
+    let exact_bytes = fingerprint.bytes;
+    if exact_bytes == 0 {
         eyre::bail!("PortableVm bundle block device cannot be empty");
     }
-    let exact_bytes = u64::try_from(bundle_bytes.len())
-        .wrap_err("PortableVm bundle length does not fit into u64")?;
-    let padded_bytes = bundle_bytes
-        .len()
-        .checked_add(INROU_PORTABLE_BLOCK_SECTOR_BYTES - 1)
-        .ok_or_else(|| eyre::eyre!("PortableVm bundle block-device length overflow"))?
-        / INROU_PORTABLE_BLOCK_SECTOR_BYTES
-        * INROU_PORTABLE_BLOCK_SECTOR_BYTES;
-    bundle_bytes.resize(padded_bytes, 0);
+    if exact_bytes > maximum_bytes {
+        eyre::bail!(
+            "PortableVm bundle length {exact_bytes} exceeds the {maximum_bytes}-byte limit"
+        );
+    }
+    let padded_bytes = exact_bytes
+        .checked_next_multiple_of(INROU_PORTABLE_BLOCK_SECTOR_BYTES as u64)
+        .ok_or_else(|| eyre::eyre!("PortableVm bundle block-device length overflow"))?;
     let bundle_path = materialization_dir
         .path()
         .join(INROU_PORTABLE_BUNDLE_BLOCK_MEMBER);
-    write_inrou_bytes_at(
+    write_inrou_atomic_file_at(
         materialization_dir,
         OsStr::new(INROU_PORTABLE_BUNDLE_BLOCK_MEMBER),
-        &bundle_bytes,
         true,
+        |staging| {
+            // Hash precisely the bytes copied to the private staging inode.
+            let actual_hash = Hash::new_from_writer(|hasher| {
+                let mut buffer = vec![0_u8; 64 * 1024];
+                let mut remaining = exact_bytes;
+                while remaining != 0 {
+                    let length = remaining.min(buffer.len() as u64) as usize;
+                    let chunk = &mut buffer[..length];
+                    source.read_exact(chunk)?;
+                    hasher.write_all(chunk)?;
+                    staging.write_all(chunk)?;
+                    remaining -= length as u64;
+                }
+                if source.read(&mut buffer[..1])? != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "PortableVm bundle grew during staging",
+                    ));
+                }
+                Ok(())
+            })?;
+            validate_opened_soracloud_artifact_after_read(
+                &source,
+                bundle_cache_path,
+                &fingerprint,
+                exact_bytes,
+            )
+            .map_err(io::Error::other)?;
+            if actual_hash != expected_hash {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "PortableVm bundle {} failed hash verification: expected {expected_hash}, found {actual_hash}",
+                        bundle_cache_path.display()
+                    ),
+                ));
+            }
+            // Extending this newly created file zero-fills only the final partial sector.
+            staging.set_len(padded_bytes)?;
+            Ok(((), padded_bytes))
+        },
     )
-    .wrap_err_with(|| format!("stage verified bundle block {}", bundle_path.display()))?;
+    .wrap_err_with(|| {
+        format!(
+            "stage PortableVm bundle {} as {}",
+            bundle_cache_path.display(),
+            bundle_path.display()
+        )
+    })?;
     Ok((bundle_path, exact_bytes))
 }
 #[cfg(any(target_os = "linux", test))]

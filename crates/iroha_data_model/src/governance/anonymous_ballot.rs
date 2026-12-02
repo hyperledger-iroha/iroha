@@ -143,7 +143,10 @@ pub use self::{
         FrozenParliamentAttemptPolicyV1, FrozenSortitionPolicyV1, RequiredBodyPolicyV1,
     },
     progress::{AdvanceToNativeSlotErrorV1, AdvanceToNativeSlotV1},
-    purpose::{ParliamentBallotPurposeErrorV1, ParliamentBallotPurposeV1},
+    purpose::{
+        ParliamentBallotPurposeErrorV1, ParliamentBallotPurposeV1, ParliamentNetworkBootstrapV1,
+        TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
+    },
     qualification::{
         BallotQualificationRecordV1, BallotSecurityContractV1, BallotSecurityTupleV1,
         BallotServiceContractV1, PARLIAMENT_BALLOT_QUALIFICATION_V1,

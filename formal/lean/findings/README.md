@@ -2,8 +2,9 @@
 
 Defects that the instruction models exhibit, one file per family. Each entry names the Rust location,
 a concrete triggering state, the theorem or counterexample that shows it and a proposed fix. The
-theorems are about the models. Entries marked **Reproduced** or **Not reproduced** were run against
-the Rust on 2026-12-01; the others were not run. Baseline handlers are frozen: an entry marked
+theorems are about the models. Each dated result states the execution path it covers. The original
+runtime retirement note uses **Not reproduced** for a certified-chain experiment that was never
+completed. That note leaves the model claim open. **Source review** records a code observation. Baseline handlers are frozen: an entry marked
 **Fixed** names the release addition that fixes it, and a root is exposed until its governance
 activates that addition. All other handlers are unchanged.
 
@@ -133,3 +134,5 @@ activates that addition. All other handlers are unchanged.
 - Anyone can exhaust a manifest's successor budget (medium)
 - Capacity telemetry is not bound to consensus time (medium)
 - SoraDNS publication ignores the council threshold and current signers (medium, genesis only today)
+- Caller-supplied epochs can record an expired or future alias binding (lower severity)
+- Saturated content chunk reference counts can lose references (lower severity)

@@ -3,10 +3,23 @@
 //! The host enters an imported seiyaku only when the destination's active code hash equals the
 //! imported artifact's (`specs/kotodama_grammar.md`, imported contract interfaces). A callee source
 //! that compiles to exactly that artifact and whose specification is proved therefore describes
-//! every call that returns. Its `ensures` that speak only about parameters and `result`, none of
-//! them a list, become commit facts of the caller after the call; they say nothing about the
-//! callee's durable state, which the caller cannot read, or about the ledger. Its public `requires`
-//! are not used: evaluating the error argument of a check can return before the check.
+//! every call that returns. Its `ensures` become commit facts of the caller after the call when
+//! they speak only about parameters, `result` and the ledger:
+//!
+//! - A list parameter is a copy the callee may change, so it is used only under `old`, where it is
+//!   the caller's argument. A returned list is the caller's decoded copy.
+//! - The callee's proof starts from a ledger whose balances and totals are nonnegative. A clause
+//!   about the ledger therefore holds after the call when the caller's ledger before it was
+//!   nonnegative; `old` reads that ledger. At an outer `Err` the callee's own specification
+//!   already sees the ledger its rollback restores. Code reads balances only from the
+//!   invocation's snapshot, which the model keeps apart from the projected ledger, so the callee's
+//!   proof cannot tie a read to its entry ledger.
+//! - The callee's `old` is the state after its public entry checks, whose error arguments are
+//!   evaluated even when the check passes. A clause with `old` is used only when those checks can
+//!   change nothing; otherwise its `old` is not the caller's state before the call.
+//!
+//! The callee's durable state, which the caller cannot read, is never used. Its public `requires`
+//! are not used either: evaluating the error argument of a check can return before the check.
 
 use super::{Machine, Outcomes};
 use crate::{
@@ -21,10 +34,11 @@ use std::collections::BTreeMap;
 use super::super::{
     CalleeSpecification,
     spec::SpecContext,
-    state::{Durable, State},
-    value::{Modelled, Value},
+    state::{Durable, Ledger, State},
+    value::{Modelled, SCALAR_SORT, Value},
 };
 use super::lists::contains_list;
+use kotodama_verify::term::{FormulaId, Poly};
 
 impl Machine<'_> {
     /// The proved callee whose artifact this call enters, and the function it calls.
@@ -40,12 +54,14 @@ impl Machine<'_> {
     ///
     /// `values` are the evaluated arguments in evaluation order: `order[k]` is the argument slot of
     /// `values[k]`; slot zero is the receiver and slot `j + 1` the callee's `j`th parameter.
+    /// `priors` are the caller's ledgers before each call.
     pub(super) fn callee_clauses(
         &mut self,
         outcomes: Outcomes,
         method: &ContractMethod,
         order: &[usize],
         values: &[Vec<Value>],
+        priors: &[Ledger],
     ) -> Modelled<Outcomes> {
         let Some((callee, name)) = self.callee_function(method) else {
             return Ok(outcomes);
@@ -53,8 +69,16 @@ impl Machine<'_> {
         let Some(function) = public_function(&callee, &name) else {
             return Ok(outcomes);
         };
+        let checks = function
+            .body
+            .statements
+            .get(..function.spec.entry_checks)
+            .unwrap_or(&[]);
+        let entry_effects = super::super::builtins::entry_checks_may_have_effects(checks);
         let mut out = Vec::with_capacity(outcomes.len());
-        for ((mut state, result), arguments) in outcomes.into_iter().zip(values) {
+        for (((mut state, result), arguments), prior) in
+            outcomes.into_iter().zip(values).zip(priors)
+        {
             let mut locals = BTreeMap::new();
             let mut types = BTreeMap::new();
             for (value, slot) in arguments.iter().zip(order) {
@@ -67,7 +91,7 @@ impl Machine<'_> {
                 locals.insert(param.name.clone(), value.clone());
                 types.insert(param.name.clone(), param.ty.clone());
             }
-            let result_usable = !contains_list(function.ret_ty.as_ref().unwrap_or(&Type::Unit));
+            // The caller's lists hold the arguments, which the call copied, and the decoded result.
             let view = State {
                 locals,
                 handles: BTreeMap::new(),
@@ -76,15 +100,21 @@ impl Machine<'_> {
                     maps: BTreeMap::new(),
                     ledger: state.durable.ledger.clone(),
                 },
-                lists: BTreeMap::new(),
+                lists: state.lists.clone(),
                 path: Vec::new(),
                 commit: Vec::new(),
             };
+            let mut entry = view.clone();
+            entry.durable.ledger = prior.clone();
+            let mut guard = None;
             for clause in &function.spec.ensures {
-                if !usable(&clause.condition, &types, result_usable, &mut Vec::new()) {
+                let mut shape = Shape::default();
+                if !usable(&clause.condition, &types, &mut Vec::new(), &mut shape)
+                    || (shape.old && entry_effects)
+                {
                     continue;
                 }
-                let mut context = SpecContext::new(&view, &view, Some(&result));
+                let mut context = SpecContext::new(&view, &entry, Some(&result));
                 let Ok(formula) = self
                     .spec(&clause.condition, &mut context)
                     .and_then(|value| value.boolean())
@@ -94,13 +124,54 @@ impl Machine<'_> {
                 let mut parts = context.into_facts();
                 parts.push(formula);
                 // A callee's postcondition may rest on its own commit facts.
-                let fact = self.arena.and(parts);
+                let mut fact = self.arena.and(parts);
+                if shape.ledger {
+                    let guard = match guard {
+                        Some(guard) => guard,
+                        None => {
+                            let made = self.nonnegative(prior);
+                            guard = Some(made);
+                            made
+                        }
+                    };
+                    fact = self.arena.implies(guard, fact);
+                }
                 state.commit.push(fact);
             }
             out.push((state, result));
         }
         Ok(out)
     }
+}
+
+impl Machine<'_> {
+    /// The caller's ledger before the call has no negative balance or total, as the callee's proof
+    /// assumed of its entry ledger.
+    fn nonnegative(&mut self, prior: &Ledger) -> FormulaId {
+        let zero = Poly::zero();
+        let account = self.arena.bound(SCALAR_SORT);
+        let definition = self.arena.bound(SCALAR_SORT);
+        let held = self.arena.select(
+            prior.balance,
+            vec![Poly::term(account), Poly::term(definition)],
+        );
+        let held = self.arena.le(&zero, &held);
+        let balances = self.arena.forall(vec![account, definition], held);
+        let total = self.arena.bound(SCALAR_SORT);
+        let issued = self.arena.select(prior.supply, vec![Poly::term(total)]);
+        let issued = self.arena.le(&zero, &issued);
+        let supplies = self.arena.forall(vec![total], issued);
+        self.arena.and(vec![balances, supplies])
+    }
+}
+
+/// What a usable clause mentions.
+#[derive(Default)]
+struct Shape {
+    /// The clause reads the ledger.
+    ledger: bool,
+    /// The clause reads the entry state through `old`.
+    old: bool,
 }
 
 /// The public function of a callee with this name.
@@ -119,16 +190,28 @@ fn public_function<'c>(callee: &'c CalleeSpecification, name: &str) -> Option<&'
         })
 }
 
-/// Whether a callee clause mentions only list-free parameters, `result` when it is list-free,
-/// bound variables, literals and pure operations on them.
+/// Whether a callee clause mentions only parameters (a list one only under `old`), `result`, the
+/// ledger, bound variables, literals and pure operations on them.
 fn usable(
     expr: &TypedExpr,
     params: &BTreeMap<String, Type>,
-    result: bool,
     bound: &mut Vec<String>,
+    shape: &mut Shape,
 ) -> bool {
-    let all = |items: &[TypedExpr], bound: &mut Vec<String>| {
-        items.iter().all(|item| usable(item, params, result, bound))
+    clause(expr, params, bound, shape, false)
+}
+
+fn clause(
+    expr: &TypedExpr,
+    params: &BTreeMap<String, Type>,
+    bound: &mut Vec<String>,
+    shape: &mut Shape,
+    old: bool,
+) -> bool {
+    let each = |items: &[TypedExpr], bound: &mut Vec<String>, shape: &mut Shape| {
+        items
+            .iter()
+            .all(|item| clause(item, params, bound, shape, old))
     };
     match expr.kind() {
         ExprKind::VariantCode(_)
@@ -139,33 +222,37 @@ fn usable(
         | ExprKind::Bytes(_)
         | ExprKind::OptionNone => true,
         ExprKind::Ident(name) => {
-            bound.contains(name) || params.get(name).is_some_and(|ty| !contains_list(ty))
+            bound.contains(name) || params.get(name).is_some_and(|ty| old || !contains_list(ty))
         }
-        ExprKind::SpecResult => result,
+        ExprKind::SpecResult => true,
+        ExprKind::Old(inner) => {
+            shape.old = true;
+            clause(inner, params, bound, shape, true)
+        }
         ExprKind::Binary { left, right, .. } => {
-            usable(left, params, result, bound) && usable(right, params, result, bound)
+            clause(left, params, bound, shape, old) && clause(right, params, bound, shape, old)
         }
         ExprKind::Unary { expr: inner, .. } | ExprKind::NumericCast { expr: inner } => {
-            usable(inner, params, result, bound)
+            clause(inner, params, bound, shape, old)
         }
         ExprKind::Conditional {
             cond,
             then_expr,
             else_expr,
         } => {
-            usable(cond, params, result, bound)
-                && usable(then_expr, params, result, bound)
-                && usable(else_expr, params, result, bound)
+            clause(cond, params, bound, shape, old)
+                && clause(then_expr, params, bound, shape, old)
+                && clause(else_expr, params, bound, shape, old)
         }
         ExprKind::OptionSome { value }
         | ExprKind::ResultOk { value }
-        | ExprKind::ResultErr { error: value } => usable(value, params, result, bound),
-        ExprKind::Tuple(items) => all(items, bound),
+        | ExprKind::ResultErr { error: value } => clause(value, params, bound, shape, old),
+        ExprKind::Tuple(items) => each(items, bound, shape),
         ExprKind::StructLiteral { fields, .. } => fields
             .iter()
-            .all(|(_, value)| usable(value, params, result, bound)),
+            .all(|(_, value)| clause(value, params, bound, shape, old)),
         ExprKind::Member { object, .. } => {
-            typed_state_handle_name(expr).is_none() && usable(object, params, result, bound)
+            typed_state_handle_name(expr).is_none() && clause(object, params, bound, shape, old)
         }
         ExprKind::Call {
             target: CallTarget::Intrinsic(intrinsic),
@@ -179,16 +266,26 @@ fn usable(
                     | CompilerIntrinsic::IsErr
                     | CompilerIntrinsic::UnwrapOr
                     | CompilerIntrinsic::UnwrapErrOr
-            ) && all(args, bound)
+                    | CompilerIntrinsic::ListLen
+                    | CompilerIntrinsic::ListGet
+                    | CompilerIntrinsic::ListContains
+            ) && each(args, bound, shape)
         }
         ExprKind::Spec {
             op: SpecOp::Implies,
             args,
-        } => all(args, bound),
+        } => each(args, bound, shape),
+        ExprKind::Spec {
+            op: SpecOp::LedgerBalance | SpecOp::LedgerTotalSupply | SpecOp::LedgerNftOwner,
+            args,
+        } => {
+            shape.ledger = true;
+            each(args, bound, shape)
+        }
         ExprKind::Quantified { binders, body, .. } => {
             let depth = bound.len();
             bound.extend(binders.iter().map(|(name, _)| name.clone()));
-            let usable = usable(body, params, result, bound);
+            let usable = clause(body, params, bound, shape, old);
             bound.truncate(depth);
             usable
         }

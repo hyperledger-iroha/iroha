@@ -12,8 +12,10 @@ def routedSupply (w : W) (k : AssetKey) : Except Err AssetKey := do
   ordinaryRetail w k
   return k
 
+/-- `ensure_reward_custody_debit`: an absent balance reads as zero, and a debit beyond it is an
+invariant violation ("insufficient fee custody balance"), not a numeric error. -/
 def rewardDebit (w : W) (k : AssetKey) (q : Nat) : Except Err Unit := do
-  let remaining ← lookup (checkedSub (w.ledger.amount k) q) .arithmetic
+  let remaining ← lookup (checkedSub (w.ledger.amount k) q) .policy
   reserveFloor w.fam.custody w.ledger k remaining
 
 def ordinaryBurnPre (w : W) (k : AssetKey) (q : Nat) : Except Err AssetKey := do
@@ -64,8 +66,19 @@ theorem debit_within (c : Effects) (hf : c.fam = true) (hm : c.moves = true) (hb
   effects [read_within, settle_within c hf hm, mutate_within c hf, Prog.Within.modifyFam hf,
     fun k q => Prog.Within.burn (σ := State) (c := c) k q hb]
 
+/-- The executor reads the definition's owner before it consults any permission
+(`authority_owns_asset_definition`), so an unknown definition is refused as not found; a
+permission lookup then reads the authority's account (`authority_has_direct_permission`), so an
+unregistered authority that does not own the definition is refused as not found too. Genesis skips
+the executor's check, and a burn by the holder of the balance never reaches either lookup. -/
+def ownerKnown (w : W) (a : AccountId) (k : AssetKey) (issue : Bool) : Bool :=
+  w.fam.maintenance.controls.genesis || (!issue && k.account == a) ||
+    ((w.ledger.spec k.definition).isSome &&
+      (w.fam.maintenance.controls.owner k.definition == some a || w.ledger.account a))
+
 def Burn.exec (a : AccountId) (k : AssetKey) (q : Nat) : Prog State Unit := do
   let w ← view
+  require (ownerKnown w a k false) .notFound
   require (supplyAuthority w a k false) .unauthorized
   let s ← readResult (ordinaryBurnPre w k q)
   debit s q
@@ -87,7 +100,8 @@ theorem debit_ok (s q w v) :
 
 theorem Burn.ok (a k q w w') :
     (Burn.exec a k q).run w = .ok ((),w') ↔
-    supplyAuthority w a k false ∧ ∃ s, ordinaryBurnPre w k q = .ok s ∧ DebitSuccess s q w w' := by
+    ownerKnown w a k false ∧ supplyAuthority w a k false ∧
+      ∃ s, ordinaryBurnPre w k q = .ok s ∧ DebitSuccess s q w w' := by
   isi_ok [Burn.exec,readResult_ok,debit_ok]
 
 def burnClass : Effects := {fam := true, moves := true, burns := true}
@@ -97,7 +111,7 @@ theorem Burn.within (a k q) : (Burn.exec a k q).Within burnClass := by
   effects [readResult_within,debit_within burnClass rfl rfl rfl]
 
 theorem Burn.authority (a k q w w') (h : (Burn.exec a k q).run w = .ok ((),w')) :
-    supplyAuthority w a k false := ((Burn.ok ..).mp h).1
+    supplyAuthority w a k false := ((Burn.ok ..).mp h).2.1
 
 theorem Burn.conservation (a k q w w') (h : (Burn.exec a k q).run w = .ok ((),w')) :
     ∃ s k', ∃ m : W, ordinaryBurnPre w k q = .ok s ∧
@@ -105,7 +119,7 @@ theorem Burn.conservation (a k q w w') (h : (Burn.exec a k q).run w = .ok ((),w'
       (settle k').run w = .ok ((),m) ∧ w'.ledger.supply k'.definition + q = w.ledger.supply k'.definition ∧
       w'.ledger.amount k' + q = m.ledger.amount k' ∧
       ∀ d, d ≠ k'.definition → w'.ledger.supply d = w.ledger.supply d := by
-  obtain ⟨_,s,hpre,k',m,n,l,hresolve,hs,_,hb,ho⟩ := (Burn.ok ..).mp h
+  obtain ⟨_,_,s,hpre,k',m,n,l,hresolve,hs,_,hb,ho⟩ := (Burn.ok ..).mp h
   have hs' := (settle_within Effects.transfers rfl rfl k').supply_eq rfl rfl rfl hs
   obtain ⟨_,_,rfl⟩ := mutate_ok.mp ho
   obtain ⟨hq,ht,_,_,_,_,supply,bal⟩ := Ledger.burn_ok hb
@@ -127,6 +141,8 @@ theorem Burn.zero_supply {a k w v} (h : (Burn.exec a k 0).run w = .ok ((),v)) :
 isi "iroha.burn" / "Asset" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Burn<Quantity, Asset>",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_burn_asset_initial(",
+    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_asset_definition(",
+    "crates/iroha_core/src/validation_fee_rewards.rs::pub(crate) fn ensure_reward_custody_debit(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_debit(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn apply_prechecked_numeric_asset_debit_exact(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn apply_with_supply_quantity_candidate<T>(",

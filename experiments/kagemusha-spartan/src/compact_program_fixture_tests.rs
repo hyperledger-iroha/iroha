@@ -138,3 +138,37 @@ fn compact_eight_actual_programs_match_signed_ssa_and_carrier_budget() {
     );
     assert!(bytes.len() < 10 * 1024 * 1024);
 }
+
+/// Measure the installed backing for each of the ten selected wallet tapes
+/// and compare restored instructions with the independent transport decoder.
+#[test]
+#[ignore = "requires a retained five-kind program bundle"]
+fn five_kind_signed_delta_backing_sizes() {
+    let dir =
+        std::path::PathBuf::from(std::env::var_os("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS").unwrap());
+    let bytes = std::fs::read(dir.join("program-bundle.norito")).unwrap();
+    let bundle = crate::native::ProgramBundleV2::decode(&bytes).unwrap();
+    let mut plain = zstd::bulk::Compressor::new(STORED_LEVEL).unwrap();
+    plain.include_checksum(true).unwrap();
+    let (mut original_size, mut stored_size) = (0, 0);
+    for (side, programs) in [("primary", bundle.primary), ("secondary", bundle.secondary)] {
+        for (kind, bytes) in programs.into_iter().enumerate() {
+            let p: PublicProgram = compact::decode(&bytes).unwrap();
+            let mut planes = p.operations;
+            let constants = p.constants.len() / 32;
+            let expected = compact::unpack(p.inputs, constants, &planes).unwrap();
+            let old = plain.compress(&planes).unwrap().len();
+            let frame = store_planes(&mut planes).unwrap();
+            let restored = zstd::bulk::decompress(&frame, planes.len()).unwrap();
+            assert_eq!(
+                compact::unpack_stored(p.inputs, constants, &restored).unwrap(),
+                expected
+            );
+            eprintln!("{side} kind {kind}: {old} -> {} backing bytes", frame.len());
+            original_size += old;
+            stored_size += frame.len();
+        }
+    }
+    eprintln!("ten wallet tapes: {original_size} -> {stored_size} backing bytes");
+    assert!(stored_size < original_size);
+}

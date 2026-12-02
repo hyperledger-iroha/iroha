@@ -47,7 +47,7 @@ use iroha_data_model::{
     },
     sns::{DATASPACE_ALIAS_SUFFIX_ID, NameSelectorV1},
     sumeragi_finality::{FinalityValidator, SumeragiFinalityVerifier},
-    transaction::FeePaymentIntent,
+    transaction::{FeePaymentIntent, SignedTransaction},
 };
 use iroha_genesis::GenesisBuilder;
 use iroha_model_base::{chain::ChainId, domain::DomainId, topology::DataSpaceId};
@@ -310,6 +310,25 @@ fn submit(client: &Client, instruction: impl Into<InstructionBox>) -> Result<u64
         .ok_or_else(|| eyre!("applied child transaction has no committed height"))
 }
 
+fn applied_on_every_validator(network: &Network, hash: HashOf<SignedTransaction>) -> Result<u64> {
+    let mut agreed = None;
+    for peer in network.validators() {
+        let receipt = peer
+            .client()
+            .wait_for_transaction_applied_local(hash, TransactionWaitOptions::default())
+            .wrap_err_with(|| format!("{} did not apply {hash}", peer.mnemonic()))?;
+        let height = receipt
+            .block_height
+            .ok_or_else(|| eyre!("{} omitted the block height for {hash}", peer.mnemonic()))?;
+        ensure!(
+            *agreed.get_or_insert(height) == height,
+            "{} returned a different block height for {hash}",
+            peer.mnemonic()
+        );
+    }
+    agreed.ok_or_else(|| eyre!("no validators observed {hash}"))
+}
+
 fn reject(client: &Client, instruction: impl Into<InstructionBox>, reason: &str) -> Result<()> {
     let error = submit(client, instruction).expect_err("invalid child action must not apply");
     ensure!(
@@ -413,9 +432,11 @@ fn assert_record(
 ) -> Result<()> {
     for peer in network.validators() {
         let view = harness::runtime_view(peer)?;
-        let record = view
-            .record(id)
-            .ok_or_else(|| eyre!("child record missing"))?;
+        let record = view.record(id).ok_or_else(|| {
+            let known: Vec<_> = view.records.iter().map(|(id, _)| id.as_str()).collect();
+            eyre!("{} is missing child change {id}, expected {status:?} with {supports} attestations, selection={}, recorded={known:?}",
+                peer.mnemonic(), view.selection_id_hex)
+        })?;
         ensure!(
             view.selection_id_hex == selection.to_string()
                 && record.status == status
@@ -434,10 +455,8 @@ fn carry(network: &Network, client: &Client, target: u64) -> Result<()> {
             Instant::now() < deadline,
             "child did not reach activation height"
         );
-        submit(
-            client,
-            Log::new(Level::INFO, format!("child admin carrier toward {target}")),
-        )?;
+        let carrier = Log::new(Level::INFO, format!("child admin carrier toward {target}"));
+        applied_on_every_validator(network, client.submit(carrier, fee())?)?;
     }
     harness::await_height_on_every_peer(network, target)
 }
@@ -460,8 +479,7 @@ fn support(
             .downcast_ref::<AttestChildRuntimeSupportV1>()
             .ok_or_else(|| eyre!("child node drafted a universal support instruction"))?;
         ensure!(support.attestation.attestation.root == RootScopeV1::DataSpace(home()));
-        let height = submit(client, instruction)?;
-        harness::await_height_on_every_peer(network, height)?;
+        applied_on_every_validator(network, client.submit(instruction, fee())?)?;
         assert_record(
             network,
             id,
@@ -717,8 +735,9 @@ fn four_validators_activate_derived_multisig_registration() -> Result<()> {
         },
         usize::from(initial.threshold),
     )?;
-    let scheduled_at = submit(&client, schedule)?;
-    harness::await_height_on_every_peer(&network, scheduled_at)?;
+    let schedule_hash = client.submit(schedule, fee())?;
+    let scheduled_at = applied_on_every_validator(&network, schedule_hash)?;
+    eprintln!("CHILD_MULTISIG_SCHEDULE tx={schedule_hash} height={scheduled_at} change_set={id}");
     assert_record(&network, id, ChangeSetStatusV1::Scheduled, original, 0)?;
     support(&network, &client, id, original, 4)?;
     carry(&network, &client, change.effective_height)?;
