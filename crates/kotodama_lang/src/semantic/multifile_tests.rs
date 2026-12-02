@@ -52,6 +52,52 @@ fn shared_program(root: &str, fragment: &str) -> ResolvedProgram {
 }
 
 #[test]
+fn canonical_and_partial_editor_hir_retain_resolver_ranges_and_targets() {
+    let fragment = "fn twice(int _ value) -> int { value + value }";
+    let context = SemanticContext::new();
+    for (root, succeeds) in [
+        (
+            "seiyaku Check { view fn good() authorize(anyone) -> int { twice(2) } }",
+            true,
+        ),
+        (
+            "seiyaku Check { state int counter; view fn bad() authorize(anyone) -> int { counter = twice(2); counter } }",
+            false,
+        ),
+    ] {
+        let resolved = shared_program(root, fragment);
+        let (result, _, editor) =
+            context.analyze_editor(&resolved, BTreeMap::new(), BTreeMap::new());
+        assert_eq!(result.is_ok(), succeeds);
+        let arenas = resolved
+            .arenas()
+            .map(|arena| (arena.source(), arena))
+            .collect::<BTreeMap<_, _>>();
+        assert!(
+            editor
+                .iter()
+                .any(|node| node.id.source == SourceId(11) && node.target.is_some())
+        );
+        assert!(
+            editor
+                .iter()
+                .any(|node| node.id.source == SourceId(29) && node.target.is_some())
+        );
+        assert!(editor.windows(2).all(|pair| pair[0].id < pair[1].id));
+        for node in &editor {
+            let resolved = arenas[&node.id.source].node(node.id.local).unwrap();
+            assert_eq!(
+                (node.source, node.target),
+                (resolved.source, resolved.target)
+            );
+        }
+        if let Ok(typed) = result {
+            assert_eq!(editor, typed.hir_nodes.into_values().collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
 fn sibling_bindings_and_hir_nodes_keep_distinct_source_authority() {
     let program = shared_program(
         "seiyaku Shared { view fn answer(bool ready) authorize(anyone) -> int { if ready { twice(21) } else { 0 } } }",
@@ -134,6 +180,7 @@ fn sibling_arena_cannot_authorize_forged_source_identity() {
             Some(HirId(0)),
             crate::resolved::ResolvedNodeKind::Expression,
             Some(unknown),
+            |_, _| unreachable!("a foreign arena cannot supply a node"),
         )
         .expect_err("unknown arena cannot borrow another file's node id");
     assert_eq!(error.code, "E_INTERNAL_RESOLUTION");
