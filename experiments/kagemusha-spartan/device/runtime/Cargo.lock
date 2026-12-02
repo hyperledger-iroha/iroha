@@ -1495,6 +1495,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
+name = "graviola"
+version = "0.4.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc0377ccc5ef095424121430046e475cf06658e23475b1af526655cfad0b86b2"
+dependencies = [
+ "cfg-if",
+ "getrandom 0.4.3",
+]
+
+[[package]]
 name = "group"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2098,6 +2108,7 @@ dependencies = [
  "fastpq_isi",
  "fiat-crypto",
  "ghash",
+ "graviola",
  "group 0.13.0",
  "hex",
  "hex-literal",
@@ -2214,6 +2225,7 @@ dependencies = [
  "rayon",
  "rustix",
  "thiserror",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2427,8 +2439,6 @@ name = "iroha_schema_derive"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "darling",
- "iroha_derive",
- "manyhow",
  "proc-macro2",
  "quote",
  "syn 3.0.9",
@@ -2733,6 +2743,7 @@ checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
+ "hybrid-array",
 ]
 
 [[package]]
@@ -4224,6 +4235,7 @@ version = "2.0.0-rc.2.0"
 dependencies = [
  "blake3",
  "hkdf",
+ "keccak 0.2.2",
  "ml-dsa",
  "ml-kem",
  "rand 0.10.3",
