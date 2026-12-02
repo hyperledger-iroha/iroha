@@ -1,0 +1,174 @@
+name: Verify source contracts and the Linux descriptor lifetime
+on:
+  push:
+    branches: [codex/ci-5688-linux-fixture-source-checks]
+    paths: [.github/workflows/linux_fixture_source_checks.yml]
+
+permissions:
+  contents: read
+
+env:
+  NODE_PACKAGES: iroha,iroha_cli,iroha_cli_docs,iroha_cli_lib,iroha_config,iroha_contract_deploy,iroha_core,iroha_deploy,iroha_futures,iroha_genesis,iroha_kagami,iroha_logger,iroha_managed_ipc,iroha_monitor,iroha_p2p,iroha_release_bundle,iroha_sumeragi,iroha_swarm,iroha_test_samples,iroha_torii,iroha_torii_shared,iroha_wallet,irohad,irohad_lib
+  CARGO_TERM_COLOR: always
+  TEST_NETWORK_TMP_DIR: /tmp
+  NEXTEST_PROFILE: ci
+  IROHA_CLI_DIR: ${{ github.workspace }}/test
+
+jobs:
+  ci_image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.validate.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2dfb01a56af1c958b39f6a7c93debad26d9d25e6
+          persist-credentials: false
+      - name: Require a qualified image digest before starting any CI container
+        id: validate
+        shell: bash
+        env:
+          IROHA_CI_IMAGE: ${{ vars.IROHA_CI_IMAGE }}
+        run: |
+          python3 -I -S scripts/validate_release_image_bases.py \
+            --builder "$IROHA_CI_IMAGE" --runtime "$IROHA_CI_IMAGE"
+          printf 'image=%s\n' "$IROHA_CI_IMAGE" >> "$GITHUB_OUTPUT"
+
+  filesystem:
+    name: Filesystem foundation and exact descriptor lifetime
+    needs: ci_image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2dfb01a56af1c958b39f6a7c93debad26d9d25e6
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: rust-lane-1.99.1-foundation
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
+      - name: Run the original Linux library suite and exact descriptor test
+        shell: bash ci/run_core_test_step.sh {0}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p iroha_fs --lib
+          cargo test --locked -p iroha_fs --lib -- sealed_batch::tool_image::tests::sealed_tool_binding_holds_exact_duplicate_cloexec_until_command_release --exact | tee /tmp/iroha-fs-exact-test.log
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' /tmp/iroha-fs-exact-test.log
+
+  source_contracts:
+    name: Verify the original repository source contract suite
+    runs-on: ubuntu-24.04
+    # The full guard suite exceeded 100 minutes locally; it runs alongside compilation.
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2dfb01a56af1c958b39f6a7c93debad26d9d25e6
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.11"
+      - name: Install pinned router-test dependency
+        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3
+      - name: Verify build-efficiency provenance before resolving dependencies
+        run: python3 -I -S scripts/check_build_efficiency_provenance.py
+      - name: Verify repository source contracts and inventories
+        run: |
+          python3 -m pytest -q \
+            pytests/scripts/check_cargo_feature_hygiene_test.py \
+            scripts/tests/panic_recovery_boundaries_test.py \
+            scripts/tests/release_feature_graph_test.py \
+            scripts/tests/release_prebuilt_provenance_test.py \
+            pytests/scripts/check_workspace_target_inventory_test.py \
+            scripts/tests/cargo_fast_test.py \
+            scripts/tests/profile_cargo_build_test.py \
+            scripts/tests/profile_rustc_test.py \
+            scripts/tests/profile_build_script_probes_test.py \
+            scripts/tests/check_compile_memory_budget_test.py \
+            scripts/tests/apply_norito_schema_identities_test.py \
+            scripts/tests/norito_schema_capture_test.py \
+            scripts/tests/check_musubi_fixture_owner_test.py \
+            scripts/tests/check_compile_time_table_assets_test.py \
+            scripts/tests/check_build_efficiency_provenance_test.py \
+            scripts/tests/check_jni_sdk_android_pairs_test.py \
+            scripts/tests/check_kotlin_jni_test.py \
+            scripts/tests/check_dependency_budget_test.py \
+            scripts/tests/sdk_operation_inventory_test.py \
+            scripts/tests/check_compile_unit_budget_test.py \
+            scripts/tests/check_generated_artifacts_test.py \
+            scripts/tests/regenerate_kotodama_goldens_test.py \
+            scripts/tests/check_nexus_provisioning_templates_test.py \
+            scripts/tests/check_zk_delivery_plan_test.py \
+            scripts/tests/check_fhe_ownership_map_test.py \
+            scripts/tests/fhe_bgv_cost_model_test.py \
+            scripts/tests/check_zk_x509_presentation_interval_test.py \
+            scripts/tests/check_zk_x509_proof_geometry_test.py \
+            scripts/tests/check_zk_resource_contract_test.py \
+            scripts/tests/check_zk_runtime_validity_test.py \
+            scripts/tests/check_zk_feature_parity_test.py \
+            scripts/tests/check_zk_operation_inventory_test.py \
+            scripts/tests/check_durable_workflow_contract_test.py \
+            scripts/tests/check_operation_contract_test.py \
+            scripts/tests/check_zk_economic_invariants_test.py \
+            scripts/tests/check_zk_primitive_workloads_test.py \
+            scripts/tests/check_state_commitment_candidates_test.py \
+            scripts/tests/linux_resource_harness_ci_test.py \
+            pytests/scripts/iso_xsd_fixture_verify_test.py \
+            pytests/scripts/iso_xsd_profile_catalog_include_test.py
+          python3 scripts/check_cargo_feature_hygiene.py
+          python3 -I -S scripts/check_panic_recovery_boundaries.py
+          python3 -I -S scripts/check_release_feature_graph.py
+          python3 -I -S scripts/check_no_vendored_halo2.py
+          python3 scripts/check_workspace_target_inventory.py
+          python3 scripts/check_compile_time_table_assets.py
+          python3 -I -S scripts/check_jni_sdk_android_pairs.py
+          python3 scripts/check_dependency_budget.py
+          python3 scripts/check_dependency_budget.py --check-boundaries
+          python3 scripts/sdk_operation_inventory.py
+          python3 -I -S scripts/check_telemetry_metric_catalog_v2.py
+          python3 -I -S scripts/check_telemetry_metric_catalog_v2.py --self-test
+          python3 -m unittest \
+            scripts.tests.check_no_vendored_halo2_test \
+            scripts.tests.connect_gating_fixture_compaction_source_test \
+            scripts.tests.developer_executable_retirement_source_test \
+            scripts.tests.integration_target_consolidation_source_test \
+            scripts.tests.isi_instruction_box_macro_source_test \
+            scripts.tests.ivm_vector_metal_compaction_source_test \
+            scripts.tests.kotodama_ir_compaction_source_test \
+            scripts.tests.kotodama_typed_case_registry_source_test \
+            scripts.tests.native_prover_retirement_source_test \
+            scripts.tests.norito_codec_contracts_test \
+            scripts.tests.norito_scratch_retirement_source_test \
+            scripts.tests.obsolete_developer_test_retirement_source_test \
+            scripts.tests.shared_proc_macro_emitter_source_test
+          python3 scripts/check_generated_artifacts.py
+          python3 scripts/check_nexus_provisioning_templates.py
+          python3 -I -S scripts/check_zk_delivery_plan.py
+          python3 -I -S scripts/check_zk_x509_presentation_interval.py
+          python3 -I -S scripts/check_zk_x509_proof_geometry.py
+          python3 -I -S scripts/check_zk_resource_contract.py
+          python3 -I -S scripts/check_zk_runtime_validity.py
+          python3 -I -S scripts/check_zk_operation_inventory.py
+          python3 -I -S scripts/check_durable_workflow_contract.py
+          python3 -I -S scripts/check_operation_contract.py
+          python3 -I -S scripts/check_zk_economic_invariants.py
+          python3 -I -S scripts/check_zk_primitive_workloads.py
+          python3 -I -S scripts/check_state_commitment_candidates.py
+          python3 -I -S scripts/check_fhe_ownership_map.py
+          python3 -I -S scripts/fhe_bgv_cost_model.py
+          python3 -I -S crates/iroha_fhe/tests/vectors/bgv_reference.py --check
+
