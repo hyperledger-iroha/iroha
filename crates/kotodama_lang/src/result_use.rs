@@ -158,9 +158,9 @@ struct Shape {
 }
 impl Shape {
     fn typed(ty: &Type) -> Self {
-        match resolve_struct_type(ty) {
+        match ty {
             Type::Result(ok, error) => {
-                let mut shape = Self::product([Self::typed(&ok), Self::typed(&error)]);
+                let mut shape = Self::product([Self::typed(ok), Self::typed(error)]);
                 shape.results.insert(Vec::new());
                 shape
             }
@@ -168,15 +168,15 @@ impl Shape {
             Type::Struct { fields, .. } => {
                 Self::product(fields.iter().map(|(_, ty)| Self::typed(ty)))
             }
-            Type::Option(item) => Self::product([Self::typed(&item)]),
+            Type::Option(item) => Self::product([Self::typed(item)]),
             Type::List(item, capacity) => {
                 let mut shape = Self::default();
-                let mask = if capacity == 64 {
+                let mask = if *capacity == 64 {
                     u64::MAX
                 } else {
                     (1_u64 << capacity) - 1
                 };
-                shape.insert(Part::Slots(mask), Self::typed(&item));
+                shape.insert(Part::Slots(mask), Self::typed(item));
                 shape
             }
             _ => Self::default(),
@@ -1411,6 +1411,48 @@ impl Flow {
         Ok(Shape::typed(&value.ty))
     }
 }
+/// A product can hide a Result in any field. Checking products in the full flow
+/// keeps this preliminary predicate independent of expanded shared type graphs.
+fn could_contain_result(mut ty: &Type) -> bool {
+    loop {
+        match ty {
+            Type::Option(inner) | Type::List(inner, _) => ty = inner,
+            Type::Struct { .. } | Type::Tuple(_) | Type::Result(..) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// With no source of an obligation, joins and projections can only propagate an
+/// empty set. Logical clauses consume existing bindings and introduce none.
+fn could_create_obligation(parameters: &[TypedParam], body: &TypedBlock) -> bool {
+    if parameters
+        .iter()
+        .any(|parameter| could_contain_result(&parameter.ty))
+    {
+        return true;
+    }
+    let mut found = false;
+    crate::semantic::visit_body_nodes(body, &mut |node| {
+        if !found {
+            found = match node {
+                crate::semantic::TypedBodyNode::Expression(expr) => {
+                    matches!(
+                        expr.kind(),
+                        ExprKind::ResultOk { .. } | ExprKind::ResultErr { .. }
+                    ) || could_contain_result(&expr.ty)
+                }
+                crate::semantic::TypedBodyNode::Pattern(pattern) => pattern
+                    .payload_type
+                    .as_ref()
+                    .is_some_and(could_contain_result),
+                crate::semantic::TypedBodyNode::Clause(_) => false,
+            };
+        }
+    });
+    found
+}
+
 /// Check result obligations and locate the first failure in source.
 ///
 /// A failure that names a binding points at the statement that declared the
@@ -1422,6 +1464,9 @@ pub(crate) fn check_with_diagnostic(
     specification: &TypedSpec,
     durable: BTreeSet<String>,
 ) -> Result<(), Box<(SemanticError, Option<SemanticDiagnostic>)>> {
+    if !could_create_obligation(parameters, body) {
+        return Ok(());
+    }
     // Publishing a Result to durable state consumes the local value. State
     // names cannot be shadowed, so these resolver-owned names are unambiguous.
     let mut flow = Flow {
@@ -1869,6 +1914,66 @@ mod tests {
                 assert_eq!(flow.exits[0].pending.len(), 1);
                 assert_eq!(flow.exits[0].pending.first().unwrap().name, "result");
             }
+        }
+    }
+    #[test]
+    fn obligation_sources_include_each_typed_pattern_and_nested_result() {
+        let empty = || TypedBlock::new(Vec::new(), None);
+        let literal = || TypedExpr {
+            expr: ExprKind::IntLiteral("0".parse().unwrap()),
+            ty: Type::Int,
+        };
+        let result = Type::Result(Box::new(Type::Int), Box::new(Type::Int));
+        assert!(!could_contain_result(&Type::List(Box::new(Type::Int), 64)));
+        assert!(could_contain_result(&Type::Option(Box::new(Type::List(
+            Box::new(result.clone()),
+            2
+        )))));
+        assert!(!could_create_obligation(&[], &empty()));
+
+        // A synthesized pattern payload may be the only occurrence visible to
+        // the flow checker before its binding is either consumed or dropped.
+        let pattern = TypedSumPattern {
+            pattern: crate::ast::SumPattern {
+                variant: crate::ast::SumVariant::OptionSome,
+                binding: Some(crate::ast::PatternBinding::Name("pending".into())),
+            },
+            variant_code: None,
+            payload_type: Some(result),
+        };
+        let statement = TypedStatement::IfLet {
+            pattern: pattern.clone(),
+            value: literal(),
+            then_branch: empty(),
+            else_branch: None,
+        };
+        assert!(could_create_obligation(
+            &[],
+            &TypedBlock::new(vec![statement], None)
+        ));
+        for kind in [
+            ExprKind::IfLet {
+                value: Box::new(literal()),
+                pattern: pattern.clone(),
+                then_branch: empty(),
+                else_branch: empty(),
+            },
+            ExprKind::Match {
+                value: Box::new(literal()),
+                arms: vec![crate::semantic::TypedMatchArm {
+                    pattern,
+                    body: empty(),
+                }],
+            },
+        ] {
+            let branch = TypedExpr {
+                expr: kind,
+                ty: Type::Int,
+            };
+            assert!(could_create_obligation(
+                &[],
+                &TypedBlock::new(Vec::new(), Some(Box::new(branch)))
+            ));
         }
     }
     #[test]

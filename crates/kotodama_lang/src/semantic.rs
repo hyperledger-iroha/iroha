@@ -79,7 +79,7 @@ mod value_traits;
 
 pub use super::ast::SpecOp;
 pub use call_target::{CallTarget, CompilerIntrinsic, ContractMethod};
-pub(crate) use specification::visit_expressions;
+pub(crate) use specification::{Node as TypedBodyNode, visit_body_nodes, visit_expressions};
 pub use specification::{TypedClause, TypedInvariant, TypedSpec};
 use trigger_lowering::analyze_trigger;
 use value_traits::render_source_type_name;
@@ -167,6 +167,19 @@ struct FunctionSummary {
     specification_calls: IndexSet<String>,
     /// Diagnostic-only source sites for the effects and calls above.
     sites: effect_sites::EffectSites,
+}
+impl FunctionSummary {
+    fn from_body(context: &SemanticContext, body: &TypedBlock) -> Self {
+        let direct_effects = block_effects(context, body);
+        let calls = collect_called_functions(context, body);
+        let sites = effect_sites::effect_sites(context, body, direct_effects, &calls);
+        Self {
+            direct_effects,
+            calls,
+            specification_calls: IndexSet::new(),
+            sites,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedParam {
@@ -2868,12 +2881,8 @@ fn validate_linked_program_inline(
                 .map(|param| param.name.clone())
                 .collect(),
         );
-        let summary = FunctionSummary {
-            direct_effects: block_effects(&context, &function.body),
-            calls: collect_called_functions(&context, &function.body),
-            specification_calls: specification::called_functions(&context, function),
-            sites: effect_sites::effect_sites(&context, &function.body),
-        };
+        let mut summary = FunctionSummary::from_body(&context, &function.body);
+        summary.specification_calls = specification::called_functions(&context, function);
         context
             .function_summaries
             .borrow_mut()
@@ -5930,12 +5939,7 @@ fn analyze_function(
             });
         }
     }
-    let mut summary = FunctionSummary {
-        direct_effects: block_effects(context, &body),
-        calls: collect_called_functions(context, &body),
-        specification_calls: IndexSet::new(),
-        sites: effect_sites::effect_sites(context, &body),
-    };
+    let mut summary = FunctionSummary::from_body(context, &body);
     let function = TypedFunction {
         name: func.name.clone(),
         params: param_names,
