@@ -1,0 +1,84 @@
+name: Measure signed compiler and List workloads
+on:
+  push:
+    branches: [codex/ci-5688-compiler-list-evidence]
+    paths: [.github/workflows/signed_compiler_list_evidence.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  paired:
+    name: Compare the registered compiler and List benchmarks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-perf
+      CRITERION_HOME: ${{ github.workspace }}/target-kotodama-perf/criterion
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: diagnostic
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: .github/scripts/qualify_compiler_list.py
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          ref: e1e5c7688e15394a558450859072238f3553efe1
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: baseline
+          ref: fc09b635df385d0488067f09baaa92a8d16fa124
+          persist-credentials: false
+      - name: Reserve build capacity and install native dependencies
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang cmake pkg-config protobuf-compiler libssl-dev libudev-dev
+          python3 -I -S candidate/ci/provision_hosted_build_swap.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - name: Authenticate and verify the official candidate artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IBS diagnostic/.github/scripts/qualify_compiler_list.py authenticate
+      - name: Compile and identify the authenticated original IVM benchmark
+        working-directory: baseline
+        env: &frozen
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-baseline
+          KOTODAMA_BASELINE_ROOT: ${{ github.workspace }}/baseline
+          RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py
+        run: |
+          cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama --no-run --message-format=json-render-diagnostics > ../report/frozen-build.jsonl
+          python3 -IBS ../diagnostic/.github/scripts/qualify_compiler_list.py base-receipt
+      - name: Measure the original Cargo invocation
+        working-directory: baseline
+        env: *frozen
+        run: cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama -- --save-baseline base
+      - name: Preserve the original estimates and clear current slots
+        run: python3 -IBS diagnostic/.github/scripts/qualify_compiler_list.py clear
+      - name: Replay the original candidate Cargo invocation on this VM
+        run: python3 -IBS diagnostic/.github/scripts/qualify_compiler_list.py candidate
+      - name: Evaluate all 19 registered compiler and List rows
+        run: python3 -IBS diagnostic/.github/scripts/qualify_compiler_list.py compare
+      - name: Retain measurements and source receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-compiler-list-comparison-${{ github.run_id }}-${{ github.run_attempt }}
+          path: report
+          if-no-files-found: error
+          retention-days: 14
