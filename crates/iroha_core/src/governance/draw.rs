@@ -120,7 +120,14 @@ pub(crate) fn derive_bounded_body_plan_v1(
     maximum_cap: u32,
 ) -> Option<ParliamentDrawPlan> {
     let candidates = candidate_snapshot(candidates);
-    let rankings = body_rankings(network_id, pulse_height, future_beacon, &candidates, bodies);
+    let rankings = body_rankings(
+        sizing,
+        network_id,
+        pulse_height,
+        future_beacon,
+        &candidates,
+        bodies,
+    );
     bounded_plan_from_rankings(
         sizing,
         &candidates,
@@ -185,15 +192,17 @@ fn candidate_snapshot(candidates: &[AccountId]) -> Vec<&AccountId> {
 /// `rankings[body_index][rank]` is a position in the common candidate snapshot.
 /// Rows follow the supplied body order, including on retries at a different cap.
 fn body_rankings(
+    sizing: &dyn ParliamentDrawSizingV1,
     network_id: &NetworkId,
     epoch: u64,
     beacon: &[u8; 32],
     candidates: &[&AccountId],
     bodies: &[ParliamentBody],
 ) -> Vec<Vec<usize>> {
+    let limit = ranking_limit(sizing, candidates.len(), bodies);
     bodies
         .iter()
-        .map(|body| ranked_body_candidates(network_id, epoch, beacon, candidates, *body))
+        .map(|body| ranked_body_candidates(network_id, epoch, beacon, candidates, *body, limit))
         .collect()
 }
 
@@ -264,6 +273,33 @@ fn exact_body_plan_with_cap(
     })
 }
 
+/// Total clamped demand, including the alternates of every body in draw order.
+fn invitation_count(
+    sizing: &dyn ParliamentDrawSizingV1,
+    candidate_count: usize,
+    bodies: &[ParliamentBody],
+) -> usize {
+    bodies.iter().fold(0usize, |total, body| {
+        let primary = sizing.target_seats(*body).min(candidate_count);
+        let alternates = sizing
+            .alternates(*body)
+            .min(candidate_count.saturating_sub(primary));
+        total.saturating_add(primary.saturating_add(alternates))
+    })
+}
+
+/// If D invitations fit under cap one, at most D−1 citizens have an invitation
+/// before the next choice. Each body's first D distinct candidates therefore
+/// contain the same first free citizen as its full ranking. Denser draws keep
+/// all candidates for load balancing and alternating paths.
+fn ranking_limit(
+    sizing: &dyn ParliamentDrawSizingV1,
+    candidates: usize,
+    bodies: &[ParliamentBody],
+) -> usize {
+    invitation_count(sizing, candidates, bodies).min(candidates)
+}
+
 /// Return the smallest feasible simultaneous assignment cap for `bodies`.
 #[must_use]
 fn smallest_feasible_assignment_cap(
@@ -274,13 +310,7 @@ fn smallest_feasible_assignment_cap(
     if candidate_count == 0 || bodies.is_empty() {
         return 0;
     }
-    let required_invitations = bodies.iter().fold(0usize, |total, body| {
-        let primary = sizing.target_seats(*body).min(candidate_count);
-        let alternates = sizing
-            .alternates(*body)
-            .min(candidate_count.saturating_sub(primary));
-        total.saturating_add(primary.saturating_add(alternates))
-    });
+    let required_invitations = invitation_count(sizing, candidate_count, bodies);
     let cap = required_invitations
         .div_ceil(candidate_count)
         .min(bodies.len());
@@ -297,7 +327,7 @@ fn derive_body_plan(
     maximum_cap: u32,
 ) -> Option<ParliamentDrawPlan> {
     let candidate_count = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
-    let rankings = body_rankings(network_id, epoch, beacon, candidates, bodies);
+    let rankings = body_rankings(sizing, network_id, epoch, beacon, candidates, bodies);
     let minimum_cap = smallest_feasible_assignment_cap(sizing, candidates.len(), bodies);
     (minimum_cap..=maximum_cap).find_map(|assignment_cap| {
         try_derive_body_plan_with_cap(
@@ -546,6 +576,7 @@ fn ranked_body_candidates(
     beacon: &[u8; 32],
     candidates: &[&AccountId],
     body: ParliamentBody,
+    limit: usize,
 ) -> Vec<usize> {
     // The seed binds the network, the pulse (height and output) and the body role only.
     // Requests of different governance attempts that share a pulse, candidate snapshot, body
@@ -556,27 +587,54 @@ fn ranked_body_candidates(
     // proposals of one epoch window, at the price of a proposal-multiplicity grinding
     // channel (submit many proposals, keep the favourable draw). Unchanged until decided.
     let seed = sortition::compute_seed(network_id, epoch, beacon, body_seed_domain(body));
-    let scored = candidates
-        .iter()
-        .enumerate()
-        .map(|(index, &account)| {
-            (
-                scored_output(&seed, body_input_domain(body), account),
-                index,
-            )
-        })
-        .collect();
-    ranked_indices(candidates, scored)
+    let Ok(ranked) = ranked_indices(candidates, limit, |index| {
+        Ok::<_, std::convert::Infallible>(scored_output(
+            &seed,
+            body_input_domain(body),
+            candidates[index],
+        ))
+    });
+    ranked
 }
 
-/// Rank the distinct snapshot entries by descending beacon score, breaking ties by account.
-fn ranked_indices(candidates: &[&AccountId], mut scored: Vec<([u8; 32], usize)>) -> Vec<usize> {
-    scored.sort_unstable_by(|(left_score, left), (right_score, right)| {
+/// Score every canonical account in order and keep the exact ranked prefix.
+fn ranked_indices<E>(
+    candidates: &[&AccountId],
+    limit: usize,
+    mut score: impl FnMut(usize) -> Result<[u8; 32], E>,
+) -> Result<Vec<usize>, E> {
+    let compare = |(left_score, left): &([u8; 32], usize),
+                   (right_score, right): &([u8; 32], usize)| {
         right_score
             .cmp(left_score)
             .then_with(|| candidates[*left].cmp(candidates[*right]))
-    });
-    scored.into_iter().map(|(_, index)| index).collect()
+    };
+
+    if limit == 0 {
+        // Zero demand still owes the caller every checked account encoding in order.
+        for index in 0..candidates.len() {
+            score(index)?;
+        }
+        return Ok(Vec::new());
+    }
+    let capacity = candidates.len().min(limit.saturating_mul(2));
+    let mut scored = Vec::with_capacity(capacity);
+    for index in 0..candidates.len() {
+        if scored.len() == capacity {
+            // Discard the less preferred half. Adding later candidates cannot
+            // promote any discarded entry into the final prefix.
+            scored.select_nth_unstable_by(limit, compare);
+            scored.truncate(limit);
+        }
+        scored.push((score(index)?, index));
+    }
+    if scored.len() > limit {
+        scored.select_nth_unstable_by(limit, compare);
+        scored.truncate(limit);
+    }
+    scored.sort_unstable_by(compare);
+    // Collect from a borrow so the returned indices have their own compact allocation.
+    Ok(scored.iter().map(|&(_, index)| index).collect())
 }
 #[cfg(test)]
 mod tests {
@@ -613,8 +671,80 @@ mod tests {
         let accounts: Vec<_> = (1..=3).map(mk_account).collect();
         let mut candidates = candidate_snapshot(&accounts);
         candidates.reverse();
-        let scores = vec![([1; 32], 1), ([1; 32], 2), ([2; 32], 0)];
-        assert_eq!(ranked_indices(&candidates, scores), [0, 2, 1]);
+        let scores = [[2; 32], [1; 32], [1; 32]];
+        assert_eq!(
+            ranked_indices(&candidates, 3, |index| Ok::<_, ()>(scores[index])).unwrap(),
+            [0, 2, 1]
+        );
+    }
+
+    #[test]
+    fn prefixes_match_a_full_sort_at_score_ties_and_batch_boundaries() {
+        let accounts: Vec<_> = (1..=23).map(mk_account).collect();
+        let mut snapshot = candidate_snapshot(&accounts);
+        snapshot.reverse();
+        for mask in [0, 1, 3, 7, 255] {
+            let score = |index: usize| [((index * 37 + 5) & mask) as u8; 32];
+            let mut expected: Vec<_> = (0..snapshot.len()).collect();
+            expected.sort_by(|&a, &b| {
+                score(b)
+                    .cmp(&score(a))
+                    .then_with(|| snapshot[a].cmp(snapshot[b]))
+            });
+
+            for limit in 0..=snapshot.len() {
+                let mut visited = Vec::new();
+                let prefix = ranked_indices(&snapshot, limit, |index| {
+                    visited.push(index);
+                    Ok::<_, ()>(score(index))
+                })
+                .expect("infallible fixture scores");
+                assert_eq!(prefix, expected[..limit]);
+                assert!(visited.into_iter().eq(0..snapshot.len()));
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_scoring_preserves_the_first_error_even_at_zero_demand() {
+        let accounts: Vec<_> = (1..=13).map(mk_account).collect();
+        let snapshot = candidate_snapshot(&accounts);
+        for limit in 0..=snapshot.len() {
+            for fail_at in 0..snapshot.len() {
+                let mut visited = Vec::new();
+                let result = ranked_indices(&snapshot, limit, |index| {
+                    visited.push(index);
+                    if index == fail_at {
+                        Err(index)
+                    } else {
+                        Ok([0; 32])
+                    }
+                });
+                assert_eq!(result, Err(fail_at));
+                assert!(visited.into_iter().eq(0..=fail_at));
+            }
+        }
+    }
+
+    #[test]
+    fn ranking_limit_counts_all_invitations_and_clamps_to_the_pool() {
+        let bodies = [
+            ParliamentBody::RulesCommittee,
+            ParliamentBody::AgendaCouncil,
+        ];
+        for (seats, alternates, expected) in [
+            (0, 0, 0),
+            (2, 0, 4),
+            (2, 1, 6),
+            (2, 3, 10),
+            (4, 3, 10),
+            (usize::MAX, usize::MAX, 10),
+        ] {
+            let sizing = Sizes(bodies.map(|body| (body, (seats, alternates))).into());
+            assert_eq!(ranking_limit(&sizing, 10, &bodies), expected);
+            assert_eq!(ranking_limit(&sizing, 0, &bodies), 0);
+            assert_eq!(ranking_limit(&sizing, 10, &[]), 0);
+        }
     }
 
     #[test]
@@ -914,7 +1044,14 @@ mod tests {
         let snapshot: BTreeSet<_> = accounts.iter().cloned().collect();
         let snapshot_refs: Vec<_> = accounts.iter().collect();
         for body in bodies {
-            let ranking = ranked_body_candidates(&network_id, 29, &pulse, &snapshot_refs, body);
+            let ranking = ranked_body_candidates(
+                &network_id,
+                29,
+                &pulse,
+                &snapshot_refs,
+                body,
+                accounts.len(),
+            );
             assert_eq!(ranking.len(), accounts.len());
             assert_eq!(
                 ranking
@@ -940,14 +1077,35 @@ mod tests {
         assert_ne!(first_attempt, other_output);
         assert_ne!(first_attempt, other_height);
         for body in bodies {
-            let ranking = ranked_body_candidates(&network_id, 29, &pulse, &snapshot_refs, body);
-            assert_ne!(
-                ranking,
-                ranked_body_candidates(&network_id, 29, &[0xC4; 32], &snapshot_refs, body)
+            let ranking = ranked_body_candidates(
+                &network_id,
+                29,
+                &pulse,
+                &snapshot_refs,
+                body,
+                accounts.len(),
             );
             assert_ne!(
                 ranking,
-                ranked_body_candidates(&network_id, 32, &pulse, &snapshot_refs, body)
+                ranked_body_candidates(
+                    &network_id,
+                    29,
+                    &[0xC4; 32],
+                    &snapshot_refs,
+                    body,
+                    accounts.len()
+                )
+            );
+            assert_ne!(
+                ranking,
+                ranked_body_candidates(
+                    &network_id,
+                    32,
+                    &pulse,
+                    &snapshot_refs,
+                    body,
+                    accounts.len()
+                )
             );
         }
     }

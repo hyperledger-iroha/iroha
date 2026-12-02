@@ -43,6 +43,7 @@ pub(crate) fn derive_bounded_body_plan_checked_v1(
     maximum_cap: u32,
 ) -> Result<Option<ParliamentDrawPlan>, DecodeAttemptError> {
     let candidates = candidate_snapshot(candidates);
+    let limit = ranking_limit(sizing, candidates.len(), bodies);
     let mut rankings = Vec::with_capacity(bodies.len());
     for body in bodies {
         let seed = sortition::compute_seed(
@@ -51,11 +52,9 @@ pub(crate) fn derive_bounded_body_plan_checked_v1(
             future_beacon,
             body_seed_domain(*body),
         );
-        let mut scored = Vec::with_capacity(candidates.len());
-        for (index, &account) in candidates.iter().enumerate() {
-            scored.push((score(&seed, body_input_domain(*body), account)?, index));
-        }
-        rankings.push(ranked_indices(&candidates, scored));
+        rankings.push(ranked_indices(&candidates, limit, |index| {
+            score(&seed, body_input_domain(*body), candidates[index])
+        })?);
     }
     Ok(bounded_plan_from_rankings(
         sizing,
