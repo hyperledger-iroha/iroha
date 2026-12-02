@@ -960,21 +960,17 @@ fn a_signed_schedule_passes_ordinary_admission_once_and_a_bad_one_stays_unbound(
     assert_eq!(fixture.chain.commit_at(time, vec![ordinary]), [true]);
 }
 
-/// The keyed `state.nexus` cell commits four configured quota ceilings, and the pipeline cell the
-/// quarantine cycle cap. Taira's seats leave all five at their defaults. The release that restores
-/// this State after the transition writes these exact values as frozen constants, so a changed
-/// default here would give a keyed root that release cannot reproduce.
+/// The two keyed policy cells must preserve the bytes committed by release R. The original
+/// Nexus quotas now occupy immutable V1 slots, and the pipeline encodes its gas budget in the
+/// same u64 slot as the predecessor's cycle ceiling.
 #[test]
-fn the_quota_ceilings_the_keyed_root_commits_default_to_the_values_the_successor_freezes() {
-    use iroha_config::parameters::{actual, defaults};
-    let uploaded = actual::NexusUploadedModels::default();
-    assert_eq!(uploaded.max_plaintext_bytes_per_model, 68_719_476_736_u64);
-    assert_eq!(uploaded.max_chunk_count_per_model, 16_384_u32);
-    let da = actual::Da::default();
-    assert_eq!(da.ingest_quota_max_count_per_account.get(), 1_024_u64);
-    assert_eq!(
-        da.ingest_quota_max_bytes_per_account.get(),
-        68_719_476_736_u64
-    );
-    assert_eq!(defaults::pipeline::QUARANTINE_TX_MAX_CYCLES, 0_u64);
+fn the_keyed_policy_cells_retain_the_five_public_release_default_values() {
+    use iroha_config::parameters::actual::{NexusConsensusQuotaSlotsV1, Pipeline};
+
+    let slots = NexusConsensusQuotaSlotsV1::FROZEN;
+    assert_eq!(slots.max_plaintext_bytes_per_model, 68_719_476_736_u64);
+    assert_eq!(slots.max_chunk_count_per_model, 16_384_u32);
+    assert_eq!(slots.ingest_quota_max_count_per_account, 1_024_u64);
+    assert_eq!(slots.ingest_quota_max_bytes_per_account, 68_719_476_736_u64);
+    assert_eq!(Pipeline::default().quarantine_tx_max_gas, 0_u64);
 }
