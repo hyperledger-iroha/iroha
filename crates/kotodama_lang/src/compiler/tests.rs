@@ -5058,7 +5058,7 @@ fn optimized_ir_dynamic_provenance_must_match_the_emitted_state_schema() {
             base: ir::Temp(4),
             after: ir::Temp(5),
             limit: ir::Temp(6),
-            dynamic_access_hint,
+            dynamic_access_hint: Box::new(dynamic_access_hint),
         }
     }
     fn hint(key_type: &str) -> DynamicAccessHint {
