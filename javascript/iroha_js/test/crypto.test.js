@@ -1,7 +1,7 @@
 import { kaigiScalarBytesV1, sampleKaigiBlindingV1 } from "../src/kaigiScalarV1.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -992,6 +992,16 @@ test("standalone ML-DSA-87 binds the FIPS seed and application context", async (
     "33f49649f05ec2fc3b050007b18ade043bbc8d1c0ded03a269d540486daaa5f4");
   const context = Buffer.from("iroha:transaction:ml-dsa-87:authorization:v1");
   const message = Buffer.from("message");
+  const vectors = JSON.parse(readFileSync(
+    new URL("../../../crates/soranet_pq/tests/fixtures/acvp/vectors.json", import.meta.url), "utf8",
+  ));
+  const vector = vectors.vector_sets.find((set) => set.source === "ML-DSA-keyGen-FIPS204")
+    .testGroups.find((group) => group.parameterSet === "ML-DSA-87").tests
+    .find((entry) => entry.tcId === 51);
+  assert.equal(vector.seed.toLowerCase(), seed.toString("hex"));
+  const imported = mlDsa87.fromPrivateKey(Buffer.from(vector.sk, "hex"));
+  assert.deepEqual(imported.publicKey, Buffer.from(vector.pk, "hex"));
+  assert.equal(mlDsa87.verify(key.publicKey, context, message, imported.sign(context, message)), true);
   const signature = key.sign(context, message);
   assert.equal(signature.length, 4627);
   assert.equal(mlDsa87.verify(key.publicKey, context, message, signature), true);

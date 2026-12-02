@@ -1100,36 +1100,36 @@ pub struct JsMlDsa87KeyPair {
     inner: iroha_crypto::mldsa87::KeyPair,
 }
 
+/// Generate a fresh key pair with operating-system entropy.
+#[napi(js_name = "mlDsa87Generate")]
+pub fn mldsa87_generate() -> napi::Result<JsMlDsa87KeyPair> {
+    let inner = iroha_crypto::mldsa87::KeyPair::generate().map_err(norito_to_napi)?;
+    Ok(JsMlDsa87KeyPair { inner })
+}
+
+/// Derive from an exact 32-byte FIPS 204 seed.
+#[napi(js_name = "mlDsa87FromFipsSeed")]
+#[allow(clippy::needless_pass_by_value)]
+pub fn mldsa87_from_fips_seed(seed: Uint8Array) -> napi::Result<JsMlDsa87KeyPair> {
+    let seed = seed
+        .as_ref()
+        .try_into()
+        .map_err(|_| napi::Error::from_reason("ML-DSA-87 FIPS seed must be 32 bytes"))?;
+    let inner = iroha_crypto::mldsa87::KeyPair::from_fips_seed(seed).map_err(norito_to_napi)?;
+    Ok(JsMlDsa87KeyPair { inner })
+}
+
+/// Import a validated expanded private key.
+#[napi(js_name = "mlDsa87FromPrivateKey")]
+#[allow(clippy::needless_pass_by_value)]
+pub fn mldsa87_from_private_key(private_key: Uint8Array) -> napi::Result<JsMlDsa87KeyPair> {
+    let inner = iroha_crypto::mldsa87::KeyPair::from_secret_key(private_key.as_ref())
+        .map_err(norito_to_napi)?;
+    Ok(JsMlDsa87KeyPair { inner })
+}
+
 #[napi]
 impl JsMlDsa87KeyPair {
-    /// Generate a fresh key pair with operating-system entropy.
-    #[napi(factory)]
-    pub fn generate() -> napi::Result<Self> {
-        let inner = iroha_crypto::mldsa87::KeyPair::generate().map_err(norito_to_napi)?;
-        Ok(Self { inner })
-    }
-
-    /// Derive from an exact 32-byte FIPS 204 seed.
-    #[napi(factory)]
-    #[allow(clippy::needless_pass_by_value)]
-    pub fn from_fips_seed(seed: Uint8Array) -> napi::Result<Self> {
-        let seed = seed
-            .as_ref()
-            .try_into()
-            .map_err(|_| napi::Error::from_reason("ML-DSA-87 FIPS seed must be 32 bytes"))?;
-        let inner = iroha_crypto::mldsa87::KeyPair::from_fips_seed(seed).map_err(norito_to_napi)?;
-        Ok(Self { inner })
-    }
-
-    /// Import a validated expanded private key.
-    #[napi(factory)]
-    #[allow(clippy::needless_pass_by_value)]
-    pub fn from_private_key(private_key: Uint8Array) -> napi::Result<Self> {
-        let inner = iroha_crypto::mldsa87::KeyPair::from_secret_key(private_key.as_ref())
-            .map_err(norito_to_napi)?;
-        Ok(Self { inner })
-    }
-
     /// Raw FIPS 204 verification key.
     #[napi(getter)]
     pub fn public_key(&self) -> Buffer {
@@ -1146,25 +1146,25 @@ impl JsMlDsa87KeyPair {
             .map_err(norito_to_napi)?;
         Ok(Buffer::from(signature.as_bytes().to_vec()))
     }
+}
 
-    /// Verify a detached signature with only its raw public key.
-    #[napi]
-    #[allow(clippy::needless_pass_by_value)]
-    pub fn verify(
-        public_key: Uint8Array,
-        context: Uint8Array,
-        message: Uint8Array,
-        signature: Uint8Array,
-    ) -> napi::Result<bool> {
-        use iroha_crypto::mldsa87::{PublicKey, Signature, VerificationError};
-        let key = PublicKey::from_bytes(public_key.as_ref()).map_err(norito_to_napi)?;
-        let result = Signature::from_bytes(signature.as_ref())
-            .and_then(|signature| key.verify(context.as_ref(), message.as_ref(), signature));
-        match result {
-            Ok(()) => Ok(true),
-            Err(VerificationError::Signature) => Ok(false),
-            Err(error) => Err(norito_to_napi(error)),
-        }
+/// Verify a detached signature with only its raw public key.
+#[napi(js_name = "mlDsa87Verify")]
+#[allow(clippy::needless_pass_by_value)]
+pub fn mldsa87_verify(
+    public_key: Uint8Array,
+    context: Uint8Array,
+    message: Uint8Array,
+    signature: Uint8Array,
+) -> napi::Result<bool> {
+    use iroha_crypto::mldsa87::{PublicKey, Signature, VerificationError};
+    let key = PublicKey::from_bytes(public_key.as_ref()).map_err(norito_to_napi)?;
+    let result = Signature::from_bytes(signature.as_ref())
+        .and_then(|signature| key.verify(context.as_ref(), message.as_ref(), signature));
+    match result {
+        Ok(()) => Ok(true),
+        Err(VerificationError::Signature) => Ok(false),
+        Err(error) => Err(norito_to_napi(error)),
     }
 }
 

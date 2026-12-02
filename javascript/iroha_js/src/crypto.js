@@ -1371,11 +1371,11 @@ export function _createCryptoApi(nativeRuntime) {
 
 /** Standalone native FIPS 204 functions using exact raw keys and an explicit context. */
 export const mlDsa87 = Object.freeze({
-  generate: () => resolveNativeRuntimeBinding(defaultNativeRuntime).MlDsa87KeyPair.generate(),
-  fromFipsSeed: (seed) => resolveNativeRuntimeBinding(defaultNativeRuntime).MlDsa87KeyPair.fromFipsSeed(seed),
-  fromPrivateKey: (key) => resolveNativeRuntimeBinding(defaultNativeRuntime).MlDsa87KeyPair.fromPrivateKey(key),
+  generate: () => resolveNativeRuntimeBinding(defaultNativeRuntime).mlDsa87Generate(),
+  fromFipsSeed: (seed) => resolveNativeRuntimeBinding(defaultNativeRuntime).mlDsa87FromFipsSeed(seed),
+  fromPrivateKey: (key) => resolveNativeRuntimeBinding(defaultNativeRuntime).mlDsa87FromPrivateKey(key),
   verify: (key, context, message, signature) =>
-    resolveNativeRuntimeBinding(defaultNativeRuntime).MlDsa87KeyPair.verify(key, context, message, signature),
+    resolveNativeRuntimeBinding(defaultNativeRuntime).mlDsa87Verify(key, context, message, signature),
 });
 
 export function supportedCryptoAlgorithms() {
