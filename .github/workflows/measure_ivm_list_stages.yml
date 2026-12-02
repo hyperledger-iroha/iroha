@@ -1,0 +1,76 @@
+name: Diagnose signed IVM List stages on Linux
+on:
+  push:
+    branches: [codex/ci-5688-ivm-list-linux-stages]
+    paths: [.github/workflows/measure_ivm_list_stages.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  paired:
+    name: Compare original, combined and specialized List operations
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-perf
+      CRITERION_HOME: ${{ github.workspace }}/target-kotodama-perf/criterion
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: diagnostic
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            .github/scripts/measure_ivm_list_stages.py
+            .github/scripts/measure_ivm_list_stages.rs
+            .github/scripts/measure_ivm_list_scall.rs
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          ref: c4057b22f89297c6c6e7a79833a76b9d6cfb27d4
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out the historical source anonymously
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q baseline
+          git -C baseline fetch --depth=1 --no-tags https://github.com/hyperledger-iroha/iroha.git fc09b635df385d0488067f09baaa92a8d16fa124
+          git -C baseline checkout -q --detach FETCH_HEAD
+          test "$(git -C baseline rev-parse HEAD)" = fc09b635df385d0488067f09baaa92a8d16fa124
+      - name: Reserve build capacity and install native dependencies
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang cmake pkg-config protobuf-compiler libssl-dev libudev-dev
+          python3 -I -S candidate/ci/provision_hosted_build_swap.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - name: Build and run the frozen release benchmarks
+        run: python3 -IBS diagnostic/.github/scripts/measure_ivm_list_stages.py frozen
+      - name: Build and run the signed combined release benchmarks
+        run: python3 -IBS diagnostic/.github/scripts/measure_ivm_list_stages.py combined
+      - name: Build and run the signed generic dispatch release benchmarks
+        run: python3 -IBS diagnostic/.github/scripts/measure_ivm_list_stages.py generic
+      - name: Compare release stage timings and validate both dispatch paths
+        run: python3 -IBS diagnostic/.github/scripts/measure_ivm_list_stages.py compare
+      - name: Retain source receipts and all registered and stage samples
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-ivm-list-stages-${{ github.run_id }}-${{ github.run_attempt }}
+          path: report
+          if-no-files-found: error
+          retention-days: 14
