@@ -1,0 +1,20 @@
+{
+  "ivm": {
+    "id": 15561576014,
+    "job": 143138951114,
+    "zip": "62ffbd4daa9be3601b1d278a33ed1194d75369fa33e6e50b436c45ab42864a22",
+    "manifest": "6e03265a5068b847ee41075ea79c593f1310eb223f4ec837d8242cf2e29d40a3"
+  },
+  "core": {
+    "id": 15564781696,
+    "job": 143138951489,
+    "zip": "9aaed53d3a77c7e85cd0358edc69200bf78eb83fe9f001decc60943e10b7e818",
+    "manifest": "6dfc75311d6f412d78bfb7bfc23eb68dad8d48e3dfc78f0691b839e67f3c3898"
+  },
+  "queries": {
+    "id": 15565267456,
+    "job": 143138951512,
+    "zip": "2559576bab7a6c815a12e0fb038e511d255cba13b21555fb2c54f672692bfe7d",
+    "manifest": "d7769689d34efc2d1239a31faea6950a3b6783ac20142a1708bbd0ca5631fcf2"
+  }
+}
