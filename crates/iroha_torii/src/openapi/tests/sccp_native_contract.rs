@@ -54,7 +54,7 @@ fn sccp_external_network_contract_matches_the_registered_profiles() {
 
     let document = canonical_document();
     let schemas = &document["components"]["schemas"];
-    let keys = SCCP_ROUTE_NETWORKS_V1.map(|network| network.profile_key());
+    let keys = SCCP_ROUTE_NETWORKS_V1.map(|network| Value::from(network.profile_key()));
     let names = SCCP_ROUTE_NETWORKS_V1
         .map(|network| norito::json::to_value(&network).unwrap()["network"].clone());
     assert_eq!(
@@ -79,8 +79,8 @@ fn sccp_external_network_contract_matches_the_registered_profiles() {
         .find(|parameter| parameter["name"].as_str() == Some("network"))
         .unwrap();
     assert_eq!(
-        selector["schema"]["enum"],
-        norito::json::to_value(&keys).unwrap()
+        selector["schema"]["enum"].as_array().unwrap().as_slice(),
+        &keys[..]
     );
 }
 
