@@ -178,7 +178,16 @@ partition per data space does not change it.
 
 A call to another seiyaku leaves this contract's durable state unchanged (it cannot be re-entered)
 and makes the effect ledger arbitrary from that point, because the callee may queue anything its own
-authority admits. `old(…)` still denotes the entry ledger.
+authority admits. `old(…)` still denotes the entry ledger. Its result is an arbitrary value of the
+declared type, unless the callee's source is given (`koto verify --callee`): the host enters an
+imported seiyaku only when the destination's active code hash equals the imported artifact's, so
+when the callee's source compiles to that artifact and its specification is proved, each call that
+returns satisfies the callee's `ensures` that mention only list-free parameters, a list-free
+`result`, bound variables, literals and pure operations on them. They are commit facts of the
+caller. The callee's public `requires` are not used, because evaluating a check's error argument
+can return before the check, and neither are clauses about its durable state or the ledger. A
+callee that compiles to no artifact this seiyaku calls, or whose specification is not proved, is
+reported as `unsupported`.
 
 A quantifier over an opaque type ranges over the codes of that type's values, and one over a numeric
 type over that type's domain.
@@ -200,9 +209,12 @@ a list it received. A traversal or comprehension whose body may `pop` is `unsupp
 removed slot holds zero words, which need not be a value of the element type.
 
 `map.page(after:, limit:)` and `map.take(limit)` return at most `limit` items, each a distinct key
-that is present in the map when the scan runs, with its value then. Which entries a page holds,
-their order, and whether the scan reached the end are not modelled: the scan examines at most 64
-positions, removed entries included, so a short page need not be the last.
+that is present in the map when the scan runs, with its value then. The host examines the map's
+positions in key order, removed entries included, and gives a page a continuation (`next`) exactly
+when it stopped at `limit` items or at 64 positions. A page without one is therefore shorter than
+`limit`, and a page from `after: Option::none` without one holds every key present in the map.
+Which entries any other page holds and their order are not modelled; `take` returns no
+continuation, so nothing follows from its length.
 
 Values are modelled as follows. `int` is an integer in `-2^511 ..= 2^511 - 1`; `decimal` and
 `quantity` are rationals that are whole multiples of `10^-28` with `quantity ≥ 0`. Checked arithmetic
@@ -294,6 +306,7 @@ checker are separate implementations of one specification.
 | `koto verify --emit-lean <dir>` | write every proved obligation with its certificate as Lean theorems |
 | `koto verify --lean <project>` | check every certificate with the pinned Lean of the `formal/lean` project and record it as a checker |
 | `koto verify --bytecode` | also compile the unit with the ordinary pipeline and compare every public function with its bytecode (section 9); exit nonzero unless all are proved |
+| `koto verify --callee <source>` | verify the source of an imported seiyaku first and use its clauses at the calls to the artifact it compiles to (section 3); repeatable; with `--bytecode` the callee's bytecode is compared too |
 | `koto build` | proves a specified unit first; see section 1. It does not compare bytecode |
 | `koto check` | type-checks specifications without proving them |
 
@@ -364,6 +377,11 @@ producing bytecode that implements the source. It does not rely on the search, o
 anything a contract author wrote. It says nothing about fees, availability, key custody, the
 soundness of cryptography, or properties nobody specified.
 
+The use of a callee's clauses also relies on the callee's own proof and trust boundary, which the
+report lists as an assumption: its instances were deployed with the code its source compiles to or
+upgraded by a proved `kaizen`, and, unless its bytecode was compared, its compiler output
+implements its source.
+
 ### 9.1 Bytecode correspondence (Level 3)
 
 `koto verify --bytecode` replaces the trust in the compiler by a check of its output: translation
@@ -402,13 +420,20 @@ bounds, private calls; products, `Option`, `Result`, enums and nominal errors as
 results and stored values; durable scalars and `StateMap` read, write, removal and membership;
 identifier, text and number literals; context values; asset and NFT transfer, mint and burn, account
 and NFT metadata, role grants and domain registration; events; JSON construction; hashes and lengths;
-lists a function allocates, read, changed, copied and traversed, including through shared handles.
-A number that is not constant and becomes a machine word, such as a list position, is split into
-one path per value in `0..=64`; the path where it is none of them is kept out only when the kernel
-proves its facts contradictory, and that proof is reported as `every number the bytecode uses as a
-machine word is enumerated`.
+lists a function allocates, read, changed, copied and traversed, including through shared handles;
+lists, including nested ones, as public arguments and results, inside products and sums, and as
+durable scalars. A list crossing the public boundary or durable state is the allocation
+`[len][capacity][elements]` of `ivm_abi::list`: the argument record and a state decode allocate one
+per list with its active elements written, and the result table and a state encode are read back
+with the machine's checks (on the heap, the declared capacity, a length within it, active slots
+only) and compared by contents, as the source compares them. Each symbolic list length, like each
+sum tag, is decided before such a list is laid out: one path per length up to the capacity.
+A number that is not constant and becomes a machine word, such as a list position or length, is
+split into one path per value in `0..=64`; the path where it is none of them is kept out only when
+the kernel proves its facts contradictory, and that proof is reported as `every number the bytecode
+uses as a machine word is enumerated`.
 
-Not covered, and reported as `unsupported`: lists as public arguments, results or durable state;
+Not covered, and reported as `unsupported`: lists in events, JSON values and `StateMap` values;
 numbers that become machine words outside `0..=64`; cursors, pages and bounded scans; calls to another seiyaku;
 recoverable numeric operations (`try_from`) and decimal-to-integer rounding; private (`Secret`)
 values and the zero-knowledge host calls; other ledger operations and ledger queries; JSON readers

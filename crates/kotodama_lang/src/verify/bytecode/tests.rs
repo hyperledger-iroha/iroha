@@ -965,10 +965,11 @@ fn unmodelled_constructs_are_refused_not_skipped() {
 seiyaku Mixed {
     permission Operator;
     state int total;
+    state StateMap<int, int> values;
     hajimari() { total = 0; }
     kotoage fn add(int value) authorize(Operator) { total = total + value; }
-    view fn first(List<int, 4> items) authorize(anyone) -> int {
-        items.len()
+    view fn first(Option<StateCursor<int>> after) authorize(anyone) -> int {
+        values.page(after: after, limit: 2).items.len()
     }
 }
 ",
@@ -987,7 +988,7 @@ seiyaku Mixed {
         refused[0]
             .1
             .title
-            .contains("`List<int, 4>` are not compared"),
+            .contains("StateCursor<int>` are not compared"),
         "{}",
         refused[0].1.title
     );
@@ -996,7 +997,8 @@ seiyaku Mixed {
 }
 
 /// Lists a function allocates are compared like every other value: mutation through shared
-/// handles, the bounded operations and their rejections, traversal and durable snapshots.
+/// handles, the bounded operations and their rejections, traversal, and durable state, which holds
+/// contents that each read allocates anew.
 #[test]
 fn local_lists_are_compared() {
     let report = report(
@@ -1058,7 +1060,9 @@ seiyaku Lists {
             .map(|(_, item)| item.status)
             .max_by_key(|status| *status != ObligationStatus::Proved)
     };
-    for name in ["alias", "shapes", "live", "fallible", "checked"] {
+    for name in [
+        "hajimari", "alias", "shapes", "live", "fallible", "checked", "store",
+    ] {
         assert_eq!(
             status(name),
             Some(ObligationStatus::Proved),
@@ -1066,20 +1070,95 @@ seiyaku Lists {
             describe(bytecode(&report))
         );
     }
-    // Outside the comparison: stored lists.
-    for name in ["hajimari", "store"] {
-        assert_eq!(
-            status(name),
-            Some(ObligationStatus::Unsupported),
-            "{name}: {}",
-            describe(bytecode(&report))
-        );
-    }
-    assert_eq!((coverage.validated, coverage.total), (5, 7));
+    assert_eq!((coverage.validated, coverage.total), (7, 7));
+    // The stored list is compared by its contents.
+    assert!(bytecode(&report).any(|(name, item)| {
+        name == "store"
+            && item
+                .title
+                .contains("`saved` is left as the source leaves it")
+            && item.status == ObligationStatus::Proved
+    }));
     // A position that is not constant is split into its values; the rest is proved unreachable.
     assert!(bytecode(&report).any(|(name, item)| name == "checked"
         && item.title.contains("is enumerated")
         && item.status == ObligationStatus::Proved));
+}
+
+const BOUNDARY: &str = r"
+seiyaku Boundary {
+    permission Operator;
+    state List<int, 3> stored;
+    hajimari() { stored = [1]; }
+    view fn append(List<int, 3> items, int value) authorize(anyone) -> (bool, List<int, 3>) {
+        var output = items;
+        let pushed = output.try_push(value);
+        (pushed.is_ok(), output)
+    }
+    view fn same(List<int, 4> items) authorize(anyone) -> List<int, 4> {
+        items
+    }
+    view fn nested(List<List<int, 2>, 2> rows) authorize(anyone) -> (int, Option<List<int, 2>>) {
+        (rows.len(), rows.get(0))
+    }
+    view fn present(Option<List<int, 2>> items) authorize(anyone) -> Option<List<int, 2>> {
+        items
+    }
+    kotoage fn keep(List<int, 3> items) authorize(Operator) -> List<int, 3> {
+        let previous = stored;
+        stored = items;
+        previous
+    }
+}
+";
+
+/// Lists cross the public boundary as allocations the host materializes from the argument record
+/// and reads back from the result table: one path per length, compared by contents.
+#[test]
+fn public_lists_are_compared() {
+    for options in engines() {
+        let report = report(BOUNDARY, options);
+        let coverage = report.bytecode.expect("the comparison ran");
+        assert_eq!(
+            (coverage.validated, coverage.total),
+            (6, 6),
+            "{}",
+            describe(bytecode(&report))
+        );
+        assert!(bytecode(&report).any(|(name, item)| {
+            name == "keep"
+                && item
+                    .title
+                    .contains("`stored` is left as the source leaves it")
+                && item.status == ObligationStatus::Proved
+        }));
+    }
+    let refuted = ObligationStatus::Refuted;
+    let replaced = |from: &str, to: &str| {
+        assert!(BOUNDARY.contains(from), "{from}");
+        BOUNDARY.replace(from, to)
+    };
+    miscompiled(
+        BOUNDARY,
+        &replaced("output.try_push(value)", "output.try_push(value + 1)"),
+        "append",
+        refuted,
+        "the result is the source result",
+    );
+    miscompiled(
+        BOUNDARY,
+        &replaced("(rows.len(), rows.get(0))", "(rows.len(), rows.get(1))"),
+        "nested",
+        refuted,
+        "the result is the source result",
+    );
+    miscompiled(
+        BOUNDARY,
+        &replaced("stored = items;", "stored = previous;"),
+        "keep",
+        refuted,
+        "`stored`",
+    );
 }
 
 #[test]

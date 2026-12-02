@@ -170,6 +170,12 @@ fn position(index: usize) -> Modelled<Poly> {
 }
 
 impl Machine<'_> {
+    /// The value with every handle replaced by the contents of its cell, for the other checkers
+    /// of the verifier: an encoded argument or result, or a value compared with bytecode.
+    pub(in crate::verify) fn contents(state: &State, value: &Value) -> Modelled<Value> {
+        contents(state, value)
+    }
+
     /// A new list.
     pub(super) fn allocate(
         &mut self,

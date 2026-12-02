@@ -190,6 +190,12 @@ impl<'m, 'p> Executor<'m, 'p> {
             .image
             .index(pc)
             .ok_or_else(|| Unsupported::new("the entry is outside the instruction stream"))?;
+        // The host materializes every argument into allocations of its own.
+        let arguments = arguments
+            .iter()
+            .map(|value| Machine::contents(entry, value))
+            .collect::<Modelled<Vec<_>>>()?;
+        let arguments = arguments.as_slice();
         let mut state = entry.clone();
         state.locals.clear();
         state.handles.clear();
@@ -502,31 +508,59 @@ impl<'m, 'p> Executor<'m, 'p> {
 
     // ----- values -------------------------------------------------------------------------------
 
-    /// The first undecided sum tag of a value, which must be decided before it is laid out.
-    fn undecided(&self, path: &Path, layout: &Layout, value: &Value) -> Option<FormulaId> {
-        let sum = |tag: FormulaId, branches: [(bool, &Value); 2]| match self.decided(path, tag) {
-            None => Some(tag),
-            Some(tag) => branches
-                .into_iter()
-                .filter(|(branch, _)| *branch == tag)
-                .find_map(|(branch, value)| self.undecided(path, layout.branch(branch)?, value)),
-        };
+    /// Decide every sum tag and list length of a value, which must be decided before it is laid
+    /// out. Splits the path, without any effect, at the first one it does not decide.
+    fn settle(&mut self, path: &Path, layout: &Layout, value: &Value) -> Stepped<()> {
         match (layout, value) {
-            (Layout::Product(layouts), Value::Product(fields)) => layouts
-                .iter()
-                .zip(fields)
-                .find_map(|(layout, field)| self.undecided(path, layout, field)),
-            (Layout::Option(_), Value::Option { some, payload }) => {
-                sum(*some, [(true, payload), (true, payload)])
+            (Layout::Product(layouts), Value::Product(fields)) => {
+                for (layout, field) in layouts.iter().zip(fields) {
+                    self.settle(path, layout, field)?;
+                }
             }
-            (Layout::Result(..), Value::Result { ok, value, error }) => {
-                sum(*ok, [(true, value), (false, error)])
+            (Layout::Option(some), Value::Option { some: tag, payload }) => {
+                if self.decide(path, *tag)? {
+                    self.settle(path, some, payload)?;
+                }
             }
-            _ => None,
+            (
+                Layout::Result(ok, error),
+                Value::Result {
+                    ok: tag,
+                    value,
+                    error: failure,
+                },
+            ) => {
+                if self.decide(path, *tag)? {
+                    self.settle(path, ok, value)?;
+                } else {
+                    self.settle(path, error, failure)?;
+                }
+            }
+            (Layout::List { element, capacity }, Value::List { len, items }) => {
+                let active = self.length(path, len, *capacity)?;
+                for item in items.iter().take(active) {
+                    self.settle(path, element, item)?;
+                }
+            }
+            _ => {}
         }
+        Ok(())
     }
 
-    /// Lay a value out, allocating its sums.
+    /// Length of list contents, one path per length up to the capacity.
+    fn length(&mut self, path: &Path, len: &Poly, capacity: u8) -> Stepped<usize> {
+        let active = match len.as_constant() {
+            Some(constant) if constant.is_integer() => u64::try_from(constant.numer()).ok(),
+            Some(_) => None,
+            None => Some(self.enumerated(path, len, u64::from(capacity))?),
+        };
+        active
+            .filter(|active| *active <= u64::from(capacity))
+            .and_then(|active| usize::try_from(active).ok())
+            .ok_or_else(|| Stop::Unsupported("a list is longer than its capacity".to_owned()))
+    }
+
+    /// Lay a value out, allocating its sums and lists.
     pub(super) fn encode(
         &mut self,
         path: &mut Path,
@@ -534,9 +568,7 @@ impl<'m, 'p> Executor<'m, 'p> {
         value: &Value,
         out: &mut Vec<Word>,
     ) -> Stepped<()> {
-        if let Some(tag) = self.undecided(path, layout, value) {
-            return Err(Stop::Fork(tag));
-        }
+        self.settle(path, layout, value)?;
         self.encode_decided(path, layout, value, out)
     }
 
@@ -578,9 +610,41 @@ impl<'m, 'p> Executor<'m, 'p> {
                 let payload = if tag { value } else { error };
                 out.push(self.sum(path, layout, tag, Some(payload.as_ref()))?);
             }
+            (Layout::List { element, capacity }, Value::List { len, items }) => {
+                out.push(self.list(path, element, *capacity, len, items)?);
+            }
             _ => return unsupported("a value does not fit its layout"),
         }
         Ok(())
+    }
+
+    /// Allocate one list as the machine does: the header and the active elements are written,
+    /// the inactive slots are left as the heap gives them.
+    fn list(
+        &mut self,
+        path: &mut Path,
+        element: &Layout,
+        capacity: u8,
+        len: &Poly,
+        items: &[Value],
+    ) -> Stepped<Word> {
+        let active = self.length(path, len, capacity)?;
+        let Some(items) = items.get(..active) else {
+            return unsupported("a list has fewer slots than its length");
+        };
+        let mut words = vec![
+            Word::Const(u64::try_from(active).unwrap_or(u64::MAX)),
+            Word::Const(u64::from(capacity)),
+        ];
+        for item in items {
+            self.encode_decided(path, element, item, &mut words)?;
+        }
+        let region = path.allocate(Access::Heap, Layout::list_bytes(element, capacity)?);
+        for (index, word) in words.into_iter().enumerate() {
+            let offset = signed(index)? * WORD;
+            path.regions[region].words.insert(offset, word);
+        }
+        Ok(Word::Address(Space::Region(region), 0))
     }
 
     /// Allocate one sum.
@@ -698,8 +762,85 @@ impl<'m, 'p> Executor<'m, 'p> {
                     error: Box::new(error),
                 }
             }
+            Layout::List { element, capacity } => {
+                let (active, words) = self.read_list(path, element, *capacity, &word)?;
+                let mut words = words.into_iter();
+                let mut items = Vec::with_capacity(usize::from(*capacity));
+                for _ in 0..active {
+                    items.push(self.decode(path, element, &mut words)?);
+                }
+                for _ in active..usize::from(*capacity) {
+                    items.push(element.placeholder(&mut self.machine.arena));
+                }
+                Value::List {
+                    len: Poly::int(signed(active)?),
+                    items,
+                }
+            }
             Layout::Product(_) => return unsupported("a nested product"),
         })
+    }
+
+    /// Length and active element words of a list, with the checks the machine makes: the whole
+    /// allocation is on the heap, the header names the capacity of the type, and the length is
+    /// within it. Inactive slots are not read.
+    fn read_list(
+        &mut self,
+        path: &Path,
+        element: &Layout,
+        capacity: u8,
+        word: &Word,
+    ) -> Stepped<(usize, Vec<Word>)> {
+        let Word::Address(Space::Region(region), 0) = word else {
+            return match word {
+                Word::Address(..) => unsupported("a list does not start at its allocation"),
+                Word::Const(0) => trap("a list is null"),
+                _ => unsupported("a list is not a heap allocation"),
+            };
+        };
+        let allocation = &path.regions[*region];
+        if allocation.access != Access::Heap {
+            return unsupported("a list outside the heap");
+        }
+        if allocation.bytes < Layout::list_bytes(element, capacity)? {
+            return unsupported("a list reaches past its allocation");
+        }
+        // The heap is zero where nothing was written.
+        let at = |index: i64| {
+            allocation
+                .words
+                .get(&(index * WORD))
+                .cloned()
+                .unwrap_or(Word::Const(0))
+        };
+        match at(1) {
+            Word::Const(found) if found == u64::from(capacity) => {}
+            Word::Const(_) => return trap("a list header names another capacity"),
+            _ => return unsupported("a list capacity is not constant"),
+        }
+        let len = at(0);
+        let active = match &len {
+            Word::Const(len) if *len > u64::from(capacity) => {
+                return trap("a list is longer than its capacity");
+            }
+            Word::Const(len) => usize::try_from(*len).unwrap_or(usize::MAX),
+            Word::Number(_) | Word::Bool(_) => {
+                let Some(len) = self.number(&len) else {
+                    return unsupported("a list length is not a number");
+                };
+                let within = self.machine.arena.le(&len, &Poly::int(i64::from(capacity)));
+                if !self.decide(path, within)? {
+                    return trap("a list is longer than its capacity");
+                }
+                self.length(path, &len, capacity)?
+            }
+            _ => return unsupported("a list length is not a number"),
+        };
+        let width = signed(element.width())?;
+        let words = (0..signed(active)? * width)
+            .map(|index| at(2 + index))
+            .collect();
+        Ok((active, words))
     }
 
     /// Tag and active payload words of a sum.
@@ -765,9 +906,7 @@ impl<'m, 'p> Executor<'m, 'p> {
             return unsupported("the entry takes another number of arguments");
         }
         for (layout, value) in layouts.iter().zip(arguments) {
-            if let Some(tag) = self.undecided(path, layout, value) {
-                return Err(Stop::Fork(tag));
-            }
+            self.settle(path, layout, value)?;
         }
         let mut words = Vec::new();
         for (layout, value) in layouts.iter().zip(arguments) {

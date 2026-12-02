@@ -32,7 +32,9 @@ use std::{
     ops::Range,
 };
 
+mod callees;
 mod lists;
+mod pages;
 
 /// Largest number of simultaneous symbolic outcomes of one function.
 const MAX_OUTCOMES: usize = 256;
@@ -205,6 +207,8 @@ pub(super) struct Machine<'p> {
     list_mutators: BTreeSet<String>,
     /// Functions that may `pop` from a list.
     list_poppers: BTreeSet<String>,
+    /// Proved specifications of the seiyaku this one calls.
+    pub(super) callees: Vec<super::CalleeSpecification>,
 }
 
 pub(super) type Outcomes = Vec<(State, Value)>;
@@ -240,6 +244,7 @@ impl<'p> Machine<'p> {
             list_poppers: lists::functions_calling(program, &|intrinsic| {
                 intrinsic == CompilerIntrinsic::ListPop
             }),
+            callees: Vec::new(),
         }
     }
 
@@ -2006,14 +2011,16 @@ impl<'p> Machine<'p> {
                 let ordered: Vec<&TypedExpr> = order.iter().map(|index| &args[*index]).collect();
                 let view = builtins::is_view_method(method);
                 let mut out = Vec::new();
-                for (mut state, _) in self.eval_all(state, &ordered)? {
+                let mut arguments = Vec::new();
+                for (mut state, values) in self.eval_all(state, &ordered)? {
                     if !view {
                         state.durable.ledger = Ledger::arbitrary(&mut self.arena, &mut self.fresh);
                     }
                     let value = self.unknown(&mut state, &expr.ty, "contract_result")?;
                     out.push((state, value));
+                    arguments.push(values);
                 }
-                Ok(out)
+                self.callee_clauses(out, method, order, &arguments)
             }
             CallTarget::Intrinsic(intrinsic) => {
                 self.intrinsic(state, *intrinsic, args, order, expr)
@@ -2429,8 +2436,9 @@ impl<'p> Machine<'p> {
             | I::ListTryPush
             | I::ListPop => self.list_intrinsic(state, intrinsic, args, expr),
             I::StatePage | I::StateTake => {
-                // A bounded scan returns some of the current entries: which ones, in which order
-                // and whether it reached the end are not modelled.
+                // A bounded scan returns some of the current entries; which ones and in which
+                // order are not modelled, except that a page from the first key without a
+                // continuation holds all of them.
                 let mut out = Vec::new();
                 for (mut state, values) in self.eval_all(state, &[&args[1], &args[2]])? {
                     let mark = self.fresh.mark();
@@ -2440,9 +2448,12 @@ impl<'p> Machine<'p> {
                         (Value::Product(fields), I::StatePage) => fields.first().cloned(),
                         _ => Some(value.clone()),
                     };
+                    let limit = values[1].scalar()?.clone();
                     if let Some(items) = items {
-                        let limit = values[1].scalar()?.clone();
                         self.page_entries(&mut state, &args[0], &limit, &items)?;
+                    }
+                    if intrinsic == I::StatePage {
+                        self.page_completeness(&mut state, &args[0], (&values[0], &limit), &value)?;
                     }
                     out.push((state, value));
                 }

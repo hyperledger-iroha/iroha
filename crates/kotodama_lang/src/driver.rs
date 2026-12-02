@@ -563,6 +563,30 @@ impl BuildDriver {
             BuildError::Compile(crate::session::compiler_worker_unavailable_diagnostic(None))
         })?
     }
+    /// Verify a seiyaku that the verified one calls, as [`Self::verify_project`] does, and bind its
+    /// specification to the code hash of the artifact it compiles to.
+    ///
+    /// # Errors
+    /// Returns the source graph or front-end diagnostics when the callee does not check.
+    pub fn verify_callee(
+        &self,
+        graph: SourceLinkRequest,
+        options: &crate::verify::VerificationOptions,
+    ) -> Result<crate::verify::CalleeSpecification, BuildError> {
+        crate::session::run_with_compiler_stack(move || {
+            let _chain_discriminant = self.session.enter_chain_discriminant();
+            let linked = self
+                .graph
+                .link(graph, self.session.linker_options())
+                .map_err(BuildError::SourceGraph)?;
+            self.session
+                .callee_specification(linked.program, None, options)
+                .map_err(BuildError::Compile)
+        })
+        .map_err(|_| {
+            BuildError::Compile(crate::session::compiler_worker_unavailable_diagnostic(None))
+        })?
+    }
     /// Validate one reusable package through this driver's shared graph.
     pub fn validate_package_project(
         &self,

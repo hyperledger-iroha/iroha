@@ -4,7 +4,10 @@
 //! state schemas of the artifact and from the typed source. A function is compared only when they
 //! agree.
 
-use super::super::value::{Modelled, Unsupported, Value};
+use super::{
+    super::value::{Modelled, Unsupported, Value},
+    word::WORD,
+};
 use crate::semantic::{Type, resolve_struct_type, type_name};
 use ivm_abi::{
     call::CallTypeNodeV1,
@@ -31,6 +34,8 @@ pub(super) enum Layout {
     Option(Box<Layout>),
     /// One pointer to `[tag][payload]`.
     Result(Box<Layout>, Box<Layout>),
+    /// One pointer to `[len][capacity][element words...]` (`ivm_abi::list::ListLayoutV1`).
+    List { element: Box<Layout>, capacity: u8 },
 }
 
 impl Layout {
@@ -50,6 +55,17 @@ impl Layout {
             (Self::Result(_, error), false) => Some(error),
             _ => None,
         }
+    }
+
+    /// Bytes of a list allocation: the two header words and every slot of the capacity.
+    pub(super) fn list_bytes(element: &Self, capacity: u8) -> Modelled<i64> {
+        let words = i64::try_from(element.width())
+            .ok()
+            .and_then(|width| width.checked_mul(i64::from(capacity)))
+            .and_then(|slots| slots.checked_add(2))
+            .and_then(|words| words.checked_mul(WORD))
+            .ok_or_else(|| Unsupported::new("a list allocation is too large"))?;
+        Ok(words)
     }
 
     /// Payload words a sum allocation reserves.
@@ -83,6 +99,10 @@ impl Layout {
                 ok: arena.falsity(),
                 value: Box::new(ok.placeholder(arena)),
                 error: Box::new(error.placeholder(arena)),
+            },
+            Self::List { element, capacity } => Value::List {
+                len: Poly::zero(),
+                items: (0..*capacity).map(|_| element.placeholder(arena)).collect(),
             },
         }
     }
@@ -121,6 +141,10 @@ impl Layout {
                 Box::new(Self::of_type(ok)?),
                 Box::new(Self::of_type(error)?),
             ),
+            Type::List(element, capacity) => Self::List {
+                element: Box::new(Self::of_type(element)?),
+                capacity: *capacity,
+            },
             other => Self::Pointer(pointer_type(other).ok_or_else(|| {
                 Unsupported::new(format!(
                     "values of type `{}` are not compared with bytecode",
@@ -183,14 +207,17 @@ impl Layout {
                 node.pointer_type()
                     .ok_or_else(|| Unsupported::new("a callable schema has an unknown leaf"))?,
             ),
-            CallTypeNodeV1::List { .. }
-            | CallTypeNodeV1::StateCursor(_)
+            CallTypeNodeV1::List { capacity } => Self::List {
+                element: Box::new(Self::take_call(rest)?),
+                capacity: *capacity,
+            },
+            CallTypeNodeV1::StateCursor(_)
             | CallTypeNodeV1::StateRoot
             | CallTypeNodeV1::Pointer(_)
             | CallTypeNodeV1::SecretNumeric(_)
             | CallTypeNodeV1::PendingAction => {
                 return Err(Unsupported::new(
-                    "a function takes or returns a list, cursor, state handle, secret or pending \
+                    "a function takes or returns a cursor, state handle, secret or pending \
                      action, which are not compared with bytecode",
                 ));
             }
@@ -314,9 +341,13 @@ impl Layout {
                 kind.pointer_type()
                     .ok_or_else(|| Unsupported::new("a state schema has an unknown leaf"))?,
             ),
-            StateValueNodeV1::List { .. } | StateValueNodeV1::StateCursor(_) => {
+            StateValueNodeV1::List { element, capacity } => Self::List {
+                element: Box::new(Self::of_state(&element.nodes)?),
+                capacity: *capacity,
+            },
+            StateValueNodeV1::StateCursor(_) => {
                 return Err(Unsupported::new(
-                    "stored lists and cursors are not compared with bytecode",
+                    "stored cursors are not compared with bytecode",
                 ));
             }
         })
@@ -402,7 +433,51 @@ mod tests {
         assert!(Layout::of_state(&[StateValueNodeV1::Unit, StateValueNodeV1::Unit]).is_err());
         assert!(Layout::of_entry(&[Entry::Unit, Entry::Unit]).is_err());
         assert!(Layout::of_call(&[CallTypeNodeV1::StateRoot]).is_err());
-        assert!(Layout::of_type(&Type::List(Box::new(Type::Int), 4)).is_err());
+        assert!(Layout::of_call(&[CallTypeNodeV1::List { capacity: 4 }]).is_err());
+    }
+
+    #[test]
+    fn lists_have_one_layout_and_one_allocation() {
+        let ty = Type::List(Box::new(Type::Tuple(vec![Type::Int, Type::Bool].into())), 3);
+        let element = Layout::Product(vec![Layout::Pointer(PointerType::Int), Layout::Bool]);
+        let expected = Layout::List {
+            element: Box::new(element.clone()),
+            capacity: 3,
+        };
+        assert_eq!(Layout::of_type(&ty), Ok(expected.clone()));
+        let call = [
+            CallTypeNodeV1::List { capacity: 3 },
+            CallTypeNodeV1::Tuple(2),
+            CallTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+            CallTypeNodeV1::Leaf(EntrypointValueKindV1::Bool),
+        ];
+        assert_eq!(Layout::of_call(&call), Ok(vec![expected.clone()]));
+        let state = [StateValueNodeV1::List {
+            element: Box::new(ivm_abi::state_value::StateValueSchemaV1 {
+                nodes: vec![
+                    StateValueNodeV1::Tuple { arity: 2 },
+                    StateValueNodeV1::Leaf(StateValueKindV1::Int),
+                    StateValueNodeV1::Leaf(StateValueKindV1::Bool),
+                ],
+            }),
+            capacity: 3,
+        }];
+        assert_eq!(Layout::of_state(&state), Ok(expected.clone()));
+        // One handle word; `[len][capacity]` and three slots of two words.
+        assert_eq!(expected.width(), 1);
+        assert_eq!(Layout::list_bytes(&element, 3), Ok((2 + 3 * 2) * WORD));
+        let mut arena = Arena::new();
+        let Value::List { len, items } = expected.placeholder(&mut arena) else {
+            panic!("a list");
+        };
+        assert_eq!(len, Poly::zero());
+        assert_eq!(items.len(), 3);
+        // Lists in an event payload stay outside the comparison.
+        let event = [
+            Entry::List(ivm_abi::entrypoint::EntrypointListTypeNodeV1 { capacity: 3 }),
+            Entry::Leaf(EntrypointValueKindV1::Int),
+        ];
+        assert!(Layout::of_entry(&event).is_err());
     }
 
     #[test]
