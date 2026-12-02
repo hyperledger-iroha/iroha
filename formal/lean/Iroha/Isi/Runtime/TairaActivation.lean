@@ -177,6 +177,6 @@ theorem keyed_preserves_other_receipts {c index step who cert} {w w' : World Sta
     (h : (scheduleKeyed c index step who cert).run w = .ok ((), w')) (other : Activation)
     (different : other ≠ step.slot) : w'.fam.receipts other = w.fam.receipts other := by
   obtain ⟨_, _, _, rfl⟩ := (keyed_ok ..).1 h
-  simp [tairaAfter, put, different, Ne.symm different, enactAfter]
+  simp [tairaAfter, put, different, enactAfter]
 
 end Iroha.Isi.Runtime.ChangeSets

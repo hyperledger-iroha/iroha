@@ -3,8 +3,8 @@
  "subject": {
   "kind": "isi_catalog",
   "name": "Iroha Special Instructions",
-  "registered": 453,
-  "covered": 453
+  "registered": 455,
+  "covered": 454
  },
  "checkers": [
   {
@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3606,
+  "proved": 3612,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -6255,6 +6255,7 @@
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn prepare_privacy_reserve_allowance_update(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_resolved_numeric_asset_transfer_policies(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_user_numeric_asset_source_authority(",
+    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_transfer_asset(",
     "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::pub(super) fn ensure_receiving_account(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn resolve_numeric_asset_transfer_scope(",
     "crates/iroha_core/src/retail_fee.rs::pub(crate) fn record_payment(",
@@ -42337,6 +42338,93 @@
      "kind": "witness",
      "status": "proved",
      "title": "(Iroha.Isi.Runtime.ChangeSets.attest Iroha.Isi.Witness.RuntimeChangeSet.crypto { id := 1 }\n        (Iroha.Isi.Witness.RuntimeChangeSet.attestation Iroha.Isi.Runtime.ChangeSets.Root.universal)).succeeds\n    (Iroha.Isi.Witness.RuntimeChangeSet.withRecord Iroha.Isi.Witness.RuntimeChangeSet.universalSet) =\n  true",
+     "location": null,
+     "axioms": [],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.runtime.taira_keyed_state.schedule.v1",
+   "kind": "Runtime",
+   "model": "Iroha.Isi.Runtime.ChangeSets.scheduleKeyed",
+   "rust": [
+    "crates/iroha_core/src/runtime/taira_keyed_state.rs::impl Execute for ScheduleTairaKeyedStateV1 {",
+    "crates/iroha_core/src/runtime/taira_keyed_state.rs::pub(crate) fn prepare_signed_boundary(",
+    "crates/iroha_core/src/runtime/taira_keyed_state.rs::fn validate_context(",
+    "crates/iroha_core/src/runtime/keyed_state.rs::pub fn taira_next_change_set(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit<S>("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.keyed_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (c : Iroha.Isi.Runtime.ChangeSets.Crypto) (index : List Nat) (step : Iroha.Isi.Runtime.ChangeSets.KeyedStep)\n  (who : Iroha.AccountId) (cert : Iroha.Isi.Runtime.ChangeSets.Certificate)\n  (w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.State),\n  (Iroha.Isi.Runtime.ChangeSets.scheduleKeyed c index step who cert).run w = Except.ok ((), w') ↔\n    w.fam.boundary = some (step.slot, cert.plan) ∧\n      Iroha.Isi.Runtime.ChangeSets.Enactable c index cert.changeSet w.fam ∧\n        c.framed cert = true ∧\n          w' =\n            { ledger := w.ledger, authz := w.authz,\n              fam := Iroha.Isi.Runtime.ChangeSets.tairaAfter step.slot cert w.fam }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.keyed_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (c : Iroha.Isi.Runtime.ChangeSets.Crypto) (index : List Nat) (step : Iroha.Isi.Runtime.ChangeSets.KeyedStep)\n  (who : Iroha.AccountId) (cert : Iroha.Isi.Runtime.ChangeSets.Certificate),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Runtime.ChangeSets.scheduleKeyed c index step who cert)",
+     "location": null,
+     "axioms": [],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.keyed_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Crypto} {index : List Nat} {step : Iroha.Isi.Runtime.ChangeSets.KeyedStep}\n  {who : Iroha.AccountId} {cert : Iroha.Isi.Runtime.ChangeSets.Certificate}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.State},\n  (Iroha.Isi.Runtime.ChangeSets.scheduleKeyed c index step who cert).run w = Except.ok ((), w') →\n    w.fam.boundary = some (step.slot, cert.plan)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.keyed_receipt",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Crypto} {index : List Nat} {step : Iroha.Isi.Runtime.ChangeSets.KeyedStep}\n  {who : Iroha.AccountId} {cert : Iroha.Isi.Runtime.ChangeSets.Certificate}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.State},\n  (Iroha.Isi.Runtime.ChangeSets.scheduleKeyed c index step who cert).run w = Except.ok ((), w') →\n    w'.fam.receipts step.slot = some cert",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.keyed_preserves_other_receipts",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Crypto} {index : List Nat} {step : Iroha.Isi.Runtime.ChangeSets.KeyedStep}\n  {who : Iroha.AccountId} {cert : Iroha.Isi.Runtime.ChangeSets.Certificate}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.State},\n  (Iroha.Isi.Runtime.ChangeSets.scheduleKeyed c index step who cert).run w = Except.ok ((), w') →\n    ∀ (other : Iroha.Isi.Runtime.ChangeSets.Activation),\n      other ≠ step.slot → w'.fam.receipts other = w.fam.receipts other",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.RuntimeChangeSet.keyedKernel_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Runtime.ChangeSets.scheduleKeyed Iroha.Isi.Witness.RuntimeChangeSet.crypto []\n        Iroha.Isi.Runtime.ChangeSets.KeyedStep.kernel { id := 1 }\n        Iroha.Isi.Witness.RuntimeChangeSet.certificate).succeeds\n    (Iroha.Isi.Witness.RuntimeChangeSet.armed Iroha.Isi.Runtime.ChangeSets.Activation.kernelAdoption) =\n  true",
      "location": null,
      "axioms": [],
      "counterexample": null,
