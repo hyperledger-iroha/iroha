@@ -281,47 +281,39 @@ An authenticated second build in the same pipeline must report every source as
 `fresh` and preserve every generated file's modification time, proving that a
 no-op graph performs zero compilation and zero rewrites.
 
-Capture the untouched baseline and candidate serially on the same GitHub-hosted
-Ubuntu 24.04 VM. Give each checkout its own Cargo target directory so Cargo
-compiles each revision's binaries. Set `CRITERION_HOME` to one shared absolute
-directory for the samples. Each checkout runs its own revision-native benchmark
-source; the candidate harness is never copied into the baseline checkout.
+The Kotodama performance workflow measures the candidate and three historical
+checkouts serially on one GitHub-hosted Ubuntu 24.04 VM. Each revision has its
+own Cargo target. Criterion writes the samples into a shared `CRITERION_HOME`.
+The workflow clears the historical `new` samples before timing the candidate.
 
-The source-evidenced comparison revision is the reset anchor
-`fc09b635df385d0488067f09baaa92a8d16fa124`. Its native sources contain all 46
-required workload identities. Its original `Cargo.lock` is present and pinned
-by SHA-256
-`0ddb3f3938cf32035371317100674cd1601c3cb41232237f7a7d28b3aeab6222`.
-Rust 1.99.1 diagnoses the original `manyhow::bail!` expansion in
-`iroha_version_derive` and ambiguous import visibility in the original
-`iroha_data_model` re-exports. During baseline compilation, a compiler
-wrapper verifies the revision, package tree and compiler, then reports
-each diagnostic as a warning in the affected crate.
+| Workloads | Historical revision | Criterion slot |
+| --- | --- | --- |
+| 39 compiler and runtime workloads | `fc09b635df385d0488067f09baaa92a8d16fa124` (August 20) | `base` |
+| Five typed ledger queries | `71ff9dce58863adc5f6a2278a53362c7ea437e37` (first buildable merge with the corrected predicate decoder) | `query-base` |
+| Dirty reset and prepared execution | `5b5d64dd58fa0aa39f2a388a3e1b276b14f51e23` (full-image erasure) | `erasure-base` |
+
+The August revision predates mandatory full-image erasure. Its two disposal
+medians also appear in the report and raw samples. The September fixture
+returns the dirty VM's template to Criterion so its disposal occurs after
+timing. Destruction of the VM and the complete image overwrite remain inside
+the measured operation. The checker compares both full benchmark invocations,
+including their setup, with the candidate. The historical query fixture grants
+its reader the permission to query all ledger data before measurement.
+
+The workflow authenticates each checkout and lockfile, builds the historical
+benchmarks with Rust 1.99.1 and records the compiled inputs for each adjusted
+fixture. The September telemetry derive crate reports the historical macro’s
+trailing semicolon as a warning. The wrapper verifies the proc-macro source,
+manifest and compiler before adjusting that lint. To check the resulting
+samples, run the following in the candidate
+checkout with the three recorded revisions available locally.
 
 ```console
-# Set CRITERION_HOME to the same absolute path for both checkouts.
-# In the base checkout with Rust 1.99.1:
-export KOTODAMA_BASELINE_ROOT="$PWD"
-export RUSTC_WRAPPER=/path/to/candidate/scripts/kotodama_baseline_rustc.py
-export CARGO_TARGET_DIR=/path/to/base/build
-cargo bench --locked -p ivm --bench bench_kotodama -- --save-baseline base
-cargo bench --locked -p iroha_core --bench kotodama_runtime_cache -- --save-baseline base
-cargo bench --locked -p iroha_core --features bench,iroha-core-tests --bench queries -- \
-  typed_core_query_ --save-baseline base
-
-# Remove only Criterion `new` directories so candidate evidence cannot be reused.
-find "$CRITERION_HOME" -type d -name new -prune -exec rm -rf {} +
-
-# In the candidate checkout:
-unset KOTODAMA_BASELINE_ROOT RUSTC_WRAPPER
-export CARGO_TARGET_DIR=/path/to/candidate/build
-cargo bench --locked -p ivm --bench bench_kotodama -- --save-baseline candidate
-cargo bench --locked -p iroha_core --bench kotodama_runtime_cache -- --save-baseline candidate
-cargo bench --locked -p iroha_core --features bench,iroha-core-tests --bench queries -- \
-  typed_core_query_ --save-baseline candidate
 python3 scripts/check_kotodama_perf.py \
   --criterion-dir "$CRITERION_HOME" \
-  --baseline-root /path/to/base/checkout \
+  --baseline-root /path/to/august-checkout \
+  --query-baseline-root /path/to/query-checkout \
+  --erasure-baseline-root /path/to/erasure-checkout \
   --threshold 0.05
 ```
 
@@ -336,21 +328,16 @@ name to its mode or family declaration. The typed-query contract separately
 requires exact base/candidate equality for the full-entity `QueryResponse`
 generator and its encoded-byte measurement after accounting for the checked
 query constructor and renamed asset-definition query. Inflating the raw comparator
-cannot make the projection-size assertion pass. Its threshold cannot be
-loosened above 5%; a stable release runner may set a tighter threshold with
-`--threshold`.
-Before any comparison it also requires `--baseline-root` to resolve to the
-exact selected Git commit, rejects tracked-source drift, and hashes a regular,
-non-symlink `Cargo.lock` against the independently authenticated policy digest.
-There is no portable `--baseline` or candidate `--write-baseline` path: timing
-samples are runner-local, and a candidate sample is never baseline evidence.
+cannot make the projection-size assertion pass. A stable release runner can use `--threshold`
+to tighten the 5% limit.
 
-The `.github/workflows/kotodama_perf.yml` definition checks out the pinned
-baseline and candidate and measures both on one runner with Criterion's named
-baseline. Timing samples are deliberately runner-local; they are not portable
-across CPU models or loaded hosts. The policy requires every workload in both
-source sets and rejects missing, duplicated, renamed, or source-drifted
-identities. It never manufactures a candidate self-baseline.
+Each historical checkout must match its pinned revision and tracked sources.
+The checker verifies each original `Cargo.lock` against its SHA-256 digest,
+requires all 46 workload identities, and rejects a median in a historical
+slot assigned to another workload. The `iroha.kotodama.performance.v3` receipt
+records the two August disposal medians alongside the 46 enforcing comparisons.
+The workflow binds the original and effective fixtures to the exact executables
+that produced the samples.
 
 Parse, semantic, lowering, code-generation, List, Quantity, Decimal,
 runtime-phase, query, and runtime identities all receive the five-percent

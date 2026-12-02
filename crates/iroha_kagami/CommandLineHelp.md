@@ -855,7 +855,7 @@ Generate cryptographic key pairs and optional validator Proofs-of-Possession
 
   Default value: `ed25519`
 
-  Possible values: `ed25519`, `secp256k1`, `ml-dsa`, `ml-dsa-87`, `gost3410-2012-256-paramset-a`, `gost3410-2012-256-paramset-b`, `gost3410-2012-256-paramset-c`, `gost3410-2012-512-paramset-a`, `gost3410-2012-512-paramset-b`, `bls_normal`, `bls_small`
+  Possible values: `ed25519`, `secp256k1`, `ml-dsa`, `gost3410-2012-256-paramset-a`, `gost3410-2012-256-paramset-b`, `gost3410-2012-256-paramset-c`, `gost3410-2012-512-paramset-a`, `gost3410-2012-512-paramset-b`, `bls_normal`, `bls_small`
 
 * `--seed-hex <HEX>` — A 32-byte secret key-generation seed encoded as 64 hexadecimal characters.
 
@@ -1162,7 +1162,7 @@ Generate per-client CLI configs from a base client.toml
 ###### **Options:**
 
 * `--base-config <PATH>` — Base client config to copy the chain, exact network identity, account network context, Torii URL, and credentials from
-* `--out-dir <DIR>` — Output directory for generated client configs (default: <base-config-dir>/clients)
+* `--out-dir <DIR>` — Output directory for generated client configs (defaults to the clients subdirectory beside the base config)
 * `--seed-hex <HEX>` — A 32-byte secret master seed encoded as 64 hexadecimal characters.
 
    Per-client keys are derived with an explicit domain and client name. Omit this option for independent operating-system-random keys.

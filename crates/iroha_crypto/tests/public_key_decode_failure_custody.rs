@@ -85,7 +85,6 @@ fn algorithms() -> &'static [Algorithm] {
         Algorithm::Ed25519,
         Algorithm::Secp256k1,
         Algorithm::MlDsa,
-        Algorithm::MlDsa87,
         #[cfg(feature = "bls")]
         Algorithm::BlsNormal,
         #[cfg(feature = "bls")]
@@ -105,10 +104,6 @@ fn algorithms() -> &'static [Algorithm] {
     ]
 }
 fn key(algorithm: Algorithm) -> PublicKey {
-    #[cfg(not(feature = "pqc"))]
-    if algorithm == Algorithm::MlDsa87 {
-        return PublicKey::from_bytes(algorithm, &[0x5b; 2592]).unwrap();
-    }
     #[cfg(not(feature = "pqc"))]
     if algorithm == Algorithm::MlDsa {
         return PublicKey::from_bytes(algorithm, &[0x5b; 1952]).unwrap();
@@ -156,7 +151,7 @@ fn invalid_payloads(algorithm: Algorithm, payload: &[u8]) -> Vec<Vec<u8>> {
             );
             cases.push(vec![0xff; 33]);
         }
-        Algorithm::MlDsa | Algorithm::MlDsa87 => {}
+        Algorithm::MlDsa => {}
         #[cfg(feature = "bls")]
         Algorithm::BlsNormal | Algorithm::BlsSmall => {
             let mut identity = vec![0; payload.len()];

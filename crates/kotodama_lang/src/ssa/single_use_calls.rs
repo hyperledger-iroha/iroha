@@ -346,6 +346,7 @@ fn move_body(
             phi.inputs.sort_by_key(|input| input.predecessor.0);
         }
     }
+    let lookup = |value| values.get(&value).copied();
     let mut inputs = Vec::new();
     for block in &mut callee.blocks {
         block.label = labels[&block.label.0];
@@ -367,10 +368,10 @@ fn move_body(
                     src: argument_values[name.as_str()],
                 };
             } else {
-                rewrite_instruction_values(instruction.as_ir_mut(), &values)?;
+                rewrite_instruction_values(instruction.as_ir_mut(), lookup)?;
             }
         }
-        rewrite_terminator_values(block.terminator.as_ir_mut(), &values)?;
+        rewrite_terminator_values(block.terminator.as_ir_mut(), lookup)?;
         match block.terminator.as_ir_mut() {
             Terminator::Jump(target) => *target = labels[&target.0],
             Terminator::Branch {

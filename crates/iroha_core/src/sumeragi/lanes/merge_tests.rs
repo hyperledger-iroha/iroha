@@ -45,6 +45,9 @@ use crate::{
     },
 };
 
+#[path = "merge_tests/governed_signing.rs"]
+mod governed_signing;
+
 const LANE: LaneId = LaneId::new(2);
 const GENESIS_MS: u64 = 10_000;
 

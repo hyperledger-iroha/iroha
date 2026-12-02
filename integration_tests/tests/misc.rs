@@ -105,7 +105,18 @@ async fn misc_status_endpoints_smoke() -> Result<()> {
         .header("Accept", "application/x-norito")
         .send()
         .await?;
-    assert!(resp.status().is_success());
+    ensure!(
+        resp.status() == reqwest::StatusCode::OK,
+        "Norito status returned HTTP {} with reject code {:?}",
+        resp.status(),
+        resp.headers().get("x-iroha-reject-code"),
+    );
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/x-norito")
+    );
     let bytes = resp.bytes().await?;
     let _: Status = norito::decode_from_bytes(&bytes)?;
     Ok(())

@@ -100,9 +100,7 @@ impl ResolvedHirPhase {
     pub fn type_effect(self) -> Result<TypedEffectHirPhase, DiagnosticBundle> {
         let diagnostic_name = self.source_name.clone();
         run_phase(diagnostic_name.as_deref(), move || {
-            let resolved =
-                Arc::try_unwrap(self.program).unwrap_or_else(|shared| shared.as_ref().clone());
-            let program = self.session.type_effect_compilation_unit(resolved)?;
+            let program = self.session.type_effect_compilation_unit(self.program)?;
             Ok(TypedEffectHirPhase {
                 compiler: self.compiler,
                 program: Arc::new(program),
@@ -123,11 +121,9 @@ impl TypedEffectHirPhase {
     pub fn lower_ir(self) -> Result<LoweredIrPhase, DiagnosticBundle> {
         let diagnostic_name = self.source_name.clone();
         run_phase(diagnostic_name.as_deref(), move || {
-            let typed =
-                Arc::try_unwrap(self.program).unwrap_or_else(|shared| shared.as_ref().clone());
             let program = self
                 .compiler
-                .lower_typed_program(typed, self.source_name.as_deref())?;
+                .lower_typed_program(self.program, self.source_name.as_deref())?;
             Ok(LoweredIrPhase {
                 compiler: self.compiler,
                 program,
@@ -256,6 +252,36 @@ mod tests {
         assert_eq!(phased.manifest, ordinary.manifest);
         assert_eq!(phased.report, ordinary.report);
     }
+    #[test]
+    fn lowered_phases_share_the_immutable_typed_source() {
+        let source = "seiyaku Shared { view fn value() authorize(anyone) -> int { return 7; } }";
+        let parsed = SourcePhase::new(CompilerOptions::c10(), source, Some("shared.ko".to_owned()))
+            .parse()
+            .unwrap();
+        let resolved = parsed.resolve().unwrap();
+        let typed = resolved.clone().type_effect().unwrap();
+        let other = resolved.type_effect().unwrap();
+        let original = Arc::clone(&typed.program);
+        let lowered = typed.lower_ir().unwrap();
+        assert!(Arc::ptr_eq(&original, &lowered.program.typed));
+        let compile = |lowered: LoweredIrPhase| {
+            lowered
+                .construct_ssa()
+                .unwrap()
+                .optimize()
+                .unwrap()
+                .destroy_ssa()
+                .unwrap()
+                .emit()
+                .unwrap()
+        };
+        let first = compile(lowered);
+        let second = compile(other.lower_ir().unwrap());
+        assert_eq!(first.artifact, second.artifact);
+        assert_eq!(first.manifest, second.manifest);
+        assert_eq!(first.report, second.report);
+    }
+
     #[test]
     fn phase_sequence_handoffs_from_a_small_caller_at_the_depth_boundary() {
         let depth = crate::source::MAX_NESTING_DEPTH - 2;

@@ -20,7 +20,7 @@
     "kind": "seiyaku",
     "name": "SakuraAuction",
     "source": "auction.ko",
-    "source_hash": "083400ce5422a098c96947baec29c411c32e9970214a80b36adba3e95e04716f"
+    "source_hash": "32099281f61bc277d0103acc9631529a82e639228429fcbcc26b8ca002ac6139"
   },
   "totals": {
     "proved": 17,
@@ -45,7 +45,7 @@
           "location": {
             "column": 23,
             "file": "auction.ko",
-            "line": 13
+            "line": 18
           },
           "status": "proved",
           "title": "covered: sum(escrowed) >= highest"
@@ -62,7 +62,7 @@
           "location": {
             "column": 23,
             "file": "auction.ko",
-            "line": 14
+            "line": 19
           },
           "status": "proved",
           "title": "leading: implies(highest > 0, escrowed.get(leader).unwrap_or(0) == highest)"
@@ -85,7 +85,7 @@
           "location": {
             "column": 17,
             "file": "auction.ko",
-            "line": 28
+            "line": 33
           },
           "status": "proved",
           "title": "highest == amount"
@@ -102,7 +102,7 @@
           "location": {
             "column": 17,
             "file": "auction.ko",
-            "line": 29
+            "line": 34
           },
           "status": "proved",
           "title": "leader == context::authority()"
@@ -126,14 +126,14 @@
           "location": {
             "column": 17,
             "file": "auction.ko",
-            "line": 30
+            "line": 35
           },
           "status": "refuted",
           "title": "sum(escrowed) == old(sum(escrowed)) + amount"
         },
         {
           "certificate": {
-            "digest": "915526d670c2f5fe3c329d2a53210665eda10245a4436a277fc6fbeacea38ab5",
+            "digest": "6e40201c47be5e410f36e146fa55e3c3c93628b77b96328ae138ee700ea1bd65",
             "nodes": 41
           },
           "counterexample": null,
@@ -143,7 +143,7 @@
           "location": {
             "column": 23,
             "file": "auction.ko",
-            "line": 13
+            "line": 18
           },
           "status": "proved",
           "title": "covered: sum(escrowed) >= highest"
@@ -160,7 +160,7 @@
           "location": {
             "column": 23,
             "file": "auction.ko",
-            "line": 14
+            "line": 19
           },
           "status": "proved",
           "title": "leading: implies(highest > 0, escrowed.get(leader).unwrap_or(0) == highest)"
@@ -183,7 +183,7 @@
           "location": {
             "column": 17,
             "file": "auction.ko",
-            "line": 42
+            "line": 52
           },
           "status": "proved",
           "title": "escrowed.get(context::authority()).unwrap_or(0) == 0"
@@ -200,14 +200,14 @@
           "location": {
             "column": 17,
             "file": "auction.ko",
-            "line": 43
+            "line": 53
           },
           "status": "proved",
           "title": "highest == old(highest)"
         },
         {
           "certificate": {
-            "digest": "cccb6a94bb295bae6a7e8108d1e206dca95c322c6dc8f8adaa4bfb68d1af16d9",
+            "digest": "f7a16b9e4e653c97710617490c0ad40b62aa8ab53cfafbce42243818e854564d",
             "nodes": 47
           },
           "counterexample": null,
@@ -217,14 +217,14 @@
           "location": {
             "column": 23,
             "file": "auction.ko",
-            "line": 13
+            "line": 18
           },
           "status": "proved",
           "title": "covered: sum(escrowed) >= highest"
         },
         {
           "certificate": {
-            "digest": "1c94c1d2f16a8a555d4016022882049ec451a888e0b45a727b2d7641232ae485",
+            "digest": "8ad983e6eead5d85030135e0b0992d4d46126e3249e1b90096a4a8c4c0bb8923",
             "nodes": 48
           },
           "counterexample": null,
@@ -234,7 +234,7 @@
           "location": {
             "column": 23,
             "file": "auction.ko",
-            "line": 14
+            "line": 19
           },
           "status": "proved",
           "title": "leading: implies(highest > 0, escrowed.get(leader).unwrap_or(0) == highest)"
@@ -257,7 +257,7 @@
           "location": {
             "column": 17,
             "file": "auction.ko",
-            "line": 54
+            "line": 69
           },
           "status": "proved",
           "title": "closed"
@@ -277,16 +277,16 @@
           "id": "SakuraAuction::close/ensures/1",
           "kind": "ensures",
           "location": {
-            "column": 17,
+            "column": 13,
             "file": "auction.ko",
-            "line": 55
+            "line": 71
           },
           "status": "refuted",
           "title": "ledger::asset::balance(account: seller, asset_definition: currency) == old(ledger::asset::balance(account: seller, asset_definition: currency)) + old(highest)"
         },
         {
           "certificate": {
-            "digest": "28c1964973692fa2487e97f15786b860a9e8ad12dde98efda92e59900d983a37",
+            "digest": "8e6df27b4b95c801b8c0e4ec8eee1fca3b45730a59c83fc81e783e87ccb598f9",
             "nodes": 24
           },
           "counterexample": null,
@@ -296,7 +296,7 @@
           "location": {
             "column": 23,
             "file": "auction.ko",
-            "line": 13
+            "line": 18
           },
           "status": "proved",
           "title": "covered: sum(escrowed) >= highest"
@@ -313,7 +313,7 @@
           "location": {
             "column": 23,
             "file": "auction.ko",
-            "line": 14
+            "line": 19
           },
           "status": "proved",
           "title": "leading: implies(highest > 0, escrowed.get(leader).unwrap_or(0) == highest)"
@@ -349,7 +349,7 @@
           "location": {
             "column": 17,
             "file": "auction.ko",
-            "line": 67
+            "line": 90
           },
           "status": "proved",
           "title": "result > blocks"
@@ -366,7 +366,7 @@
           "location": {
             "column": 23,
             "file": "auction.ko",
-            "line": 13
+            "line": 18
           },
           "status": "proved",
           "title": "covered: sum(escrowed) >= highest"
@@ -383,7 +383,7 @@
           "location": {
             "column": 23,
             "file": "auction.ko",
-            "line": 14
+            "line": 19
           },
           "status": "proved",
           "title": "leading: implies(highest > 0, escrowed.get(leader).unwrap_or(0) == highest)"
@@ -403,7 +403,7 @@
           "location": {
             "column": 17,
             "file": "auction.ko",
-            "line": 73
+            "line": 96
           },
           "status": "unknown",
           "title": "implies(size > 0 && days > 0, result >= size)"

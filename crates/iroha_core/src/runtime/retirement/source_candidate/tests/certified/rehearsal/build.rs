@@ -126,8 +126,8 @@ pub(super) fn rehearse() {
     let mut child = CertifiedTestChain::start(child_config).unwrap();
     let parent_change = retirement_change(&parent, &aliases);
     let child_change = retirement_change(&child, &aliases);
-    activate_parent(&mut parent, parent_change);
-    activate_child(&mut child, child_change);
+    activate_parent(&mut parent, parent_change, &aliases);
+    activate_child(&mut child, child_change, &aliases);
     for name in ["parent", "child"] {
         fs::create_dir_all(directory.join(name).join("snapshots")).unwrap();
         fs::create_dir(directory.join(name).join("kura")).unwrap();

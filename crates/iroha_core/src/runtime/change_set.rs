@@ -405,6 +405,11 @@ fn check_transition_support_after_keyed(
             self.added.get(id).or_else(|| self.published.definition(id))
         }
     }
+    super::release_catalog()
+        .and_then(|catalog| {
+            catalog.validate_public_lane_signing_selection(&applied.selection, &change_set.root)
+        })
+        .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
     if change_set.transitions.iter().any(|transition| {
         matches!(
             transition,
@@ -722,6 +727,14 @@ pub fn activate_due(
                         return false;
                     }
                     if let Err(reason) = super::native_amx_capture::check_transition(&*wtx, &current, &applied.selection) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    if let Err(reason) = crate::resource_coherence::check_authorization_transition(&*wtx, &current, &applied.selection, height) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    if let Err(reason) = super::mldsa87_transaction_key_state::check_transition(&*wtx, &current, &applied.selection) {
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
                         return false;
                     }

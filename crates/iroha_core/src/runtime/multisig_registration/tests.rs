@@ -6,8 +6,8 @@ use iroha_data_model::{
 };
 
 use crate::runtime::catalog::additions::{
-    CHILD_ADMIN, DEFERRED_CONSENT, IVM_C10, KAGEMUSHA_SPARTAN, NATIVE_ESCROW_CAPTURE,
-    RESTRICTED_DATASPACE_READ, RUNTIME_LIFECYCLE,
+    CHILD_ADMIN, DEFERRED_CONSENT, IVM_C10, KAGEMUSHA_SPARTAN, MLDSA87_TRANSACTION_KEYS,
+    NATIVE_ESCROW_CAPTURE, RESTRICTED_DATASPACE_READ, RUNTIME_LIFECYCLE,
 };
 
 fn network() -> NetworkId {
@@ -111,6 +111,7 @@ fn the_successor_composes_with_the_other_additions_in_both_orders() {
             IVM_C10.module,
             CHILD_ADMIN.module,
             KAGEMUSHA_SPARTAN.module,
+            MLDSA87_TRANSACTION_KEYS.module,
         ] {
             let Ok(other) = activate(catalog, module, &family) else {
                 // Some services additions require an earlier one; the order below covers them.

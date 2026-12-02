@@ -395,6 +395,7 @@ test("package publishes the exact general-purpose subpath inventory", () => {
     "./contract-payload",
     "./crypto",
     "./game",
+    "./game-proof-worker",
     "./instruction-builders",
     "./ivm-artifact",
     "./kotodama-compiler",

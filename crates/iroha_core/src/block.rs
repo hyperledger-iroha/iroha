@@ -3235,6 +3235,7 @@ pub(crate) mod valid {
         tx_params: iroha_data_model::parameter::TransactionParameters,
         crypto_policy:
             Option<&'policy iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1>,
+        external_signing_definition: Option<iroha_data_model::runtime::definition::DefinitionId>,
         pipeline_cfg: iroha_config::parameters::actual::Pipeline,
         pipeline_parallelism: crate::state::PipelineParallelism,
         aggregate_lane: LaneId,
@@ -5524,6 +5525,17 @@ pub(crate) mod valid {
                 max_clock_drift,
                 tx_params,
                 crypto_policy,
+                external_signing_definition:
+                    crate::runtime::mldsa87_transaction::selected_definition(
+                        state.selection_for_validation(soft_fork),
+                        block.header().height().get(),
+                    )
+                    .map_err(|_| {
+                        BlockValidationError::ExecutionDeferred(
+                            ivm::ExecutionDeferral::LocalInvariantViolation.into(),
+                        )
+                    })?,
+
                 pipeline_cfg,
                 pipeline_parallelism: pipeline_parallelism.clone(),
                 aggregate_lane,
@@ -6097,6 +6109,7 @@ pub(crate) mod valid {
         fn precheck_bls_transaction_signatures(
             signed_txs: &[&SignedTransaction],
             prepared_txs: &[PreparedBlockTransaction],
+            governed: &BTreeSet<usize>,
             cap: usize,
             prechecked_signature_results: &mut [Option<
                 Result<(), iroha_data_model::transaction::signed::TransactionSignatureError>,
@@ -6133,6 +6146,10 @@ pub(crate) mod valid {
                     iroha_crypto::Algorithm::BlsSmall => true,
                     _ => continue,
                 };
+                // An enrolled BLS controller supplies a governed proof with its own verifier.
+                if governed.contains(&idx) {
+                    continue;
+                }
                 let h = prepared.metadata.payload_hash;
                 let mut msg = [0_u8; 32];
                 msg.copy_from_slice(h.as_ref());
@@ -6379,6 +6396,25 @@ pub(crate) mod valid {
                 return Err(BlockValidationError::MerkleRootMismatch);
             }
             let is_genesis_block = block.header().is_genesis();
+            // The index here is in the compact signed-transaction vector: sealed reveals
+            // contribute one, while commitments and anonymous ballots contribute none.
+            let mut governed = BTreeSet::new();
+            if !is_genesis_block && static_data.external_signing_definition.is_some() {
+                let signed = block
+                    .external_entrypoints_slice()
+                    .iter()
+                    .filter(|entry| Self::signed_transaction_from_entrypoint(entry).is_some());
+                for (index, entry) in signed.enumerate() {
+                    if let TransactionEntrypoint::External(tx) = entry
+                        && tx
+                            .metadata()
+                            .get(iroha_data_model::transaction::mldsa87::DEFINITION_METADATA_KEY)
+                            .is_some()
+                    {
+                        governed.insert(index);
+                    }
+                }
+            }
             let mut prechecked_signature_results: Vec<
                 Option<
                     Result<(), iroha_data_model::transaction::signed::TransactionSignatureError>,
@@ -6392,6 +6428,7 @@ pub(crate) mod valid {
                 Self::precheck_bls_transaction_signatures(
                     &signed_txs,
                     prepared_txs,
+                    &governed,
                     pipeline_cfg.signature_batch_max_bls,
                     &mut prechecked_signature_results,
                     metrics,
@@ -6513,7 +6550,7 @@ pub(crate) mod valid {
                     .enumerate()
                 {
                     let signature = tx.signature().payload().payload();
-                    if ed25519_prechecked[idx] {
+                    if ed25519_prechecked[idx] || governed.contains(&idx) {
                         continue;
                     }
                     if signature.len() != crate::tx::ED25519_SIGNATURE_LENGTH {
@@ -6606,9 +6643,21 @@ pub(crate) mod valid {
                         "ordinary static validation has no original crypto policy",
                     ));
                 };
-                let stateless = if let Some(prechecked_signature_result) =
-                    prechecked_signature_result
+                let stateless = if let Some(definition) = static_data
+                    .external_signing_definition
+                    .filter(|_| governed.contains(&idx))
                 {
+                    AcceptedTransaction::validate_selected_in_block(
+                        tx,
+                        definition,
+                        network_id,
+                        max_clock_drift,
+                        tx_params,
+                        crypto_policy,
+                        validation_time,
+                        &prepared.metadata,
+                    )
+                } else if let Some(prechecked_signature_result) = prechecked_signature_result {
                     AcceptedTransaction::validate_with_now_with_signature_result_and_prepared_metadata(
                             tx,
                             network_id,
@@ -9588,7 +9637,8 @@ mod event {
                 return None;
             }
             BlockValidationError::TransactionAccept(fail) => match fail {
-                AcceptTransactionFail::CryptoImplementationUnavailable(_) => return None,
+                AcceptTransactionFail::CryptoImplementationUnavailable(_)
+                | AcceptTransactionFail::AuthorizationDeferred(_) => return None,
                 AcceptTransactionFail::TransactionLimit(_)
                 | AcceptTransactionFail::SignedAttachments(_)
                 | AcceptTransactionFail::SignatureVerification(_)

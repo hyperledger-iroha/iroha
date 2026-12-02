@@ -66,6 +66,7 @@ use iroha_data_model::governance::{
 use iroha_data_model::nexus::AUTOSCALE_META_CREATED_HEIGHT;
 use iroha_data_model::nft_market::{NftCustodyRecordV1, NftSaleRecordV1};
 use iroha_data_model::smart_contract::ContractArtifactId;
+use iroha_data_model::transaction::mldsa87_enrollment::MlDsa87TransactionKeyRecordV1;
 use iroha_data_model::{
     IntoKeyValue,
     account::{
@@ -1278,6 +1279,7 @@ macro_rules! with_world_overlay_fields {
             game_partitions,
             account_signing_keys,
             account_signing_key_reservations,
+            mldsa87_transaction_keys,
             runtime_obligations,
             runtime_deferred_consents,
             runtime_amx_captures,
@@ -4377,6 +4379,8 @@ pub struct WorldData {
     /// Off-chain signing key of each account that registered one
     /// (`iroha.account.signing_key.v1` addition).
     pub(crate) account_signing_keys: Storage<AccountId, AccountSigningKeyRecordV1>,
+    /// ML-DSA-87 transaction key digest and replay generation for each enrolled account.
+    pub(crate) mldsa87_transaction_keys: Storage<AccountId, MlDsa87TransactionKeyRecordV1>,
     /// Every key that is or was an account's off-chain signing key, so none is reused,
     /// keyed by the single-key `AccountId` the key would control.
     pub(crate) account_signing_key_reservations: Storage<AccountId, AccountSigningKeyReservationV1>,
@@ -5496,6 +5500,9 @@ pub struct WorldBlockFields<'world> {
     pub(crate) game_partitions: StorageField<'world, Hash, GamePartitionStateV1>,
     /// Off-chain signing key of each account that registered one.
     pub(crate) account_signing_keys: StorageField<'world, AccountId, AccountSigningKeyRecordV1>,
+    /// ML-DSA-87 transaction key digest and replay generation for each enrolled account.
+    pub(crate) mldsa87_transaction_keys:
+        StorageField<'world, AccountId, MlDsa87TransactionKeyRecordV1>,
     /// Every key that is or was an account's off-chain signing key.
     pub(crate) account_signing_key_reservations:
         StorageField<'world, AccountId, AccountSigningKeyReservationV1>,
@@ -6846,6 +6853,7 @@ impl WorldBlock<'_> {
             game_partitions,
             account_signing_keys,
             account_signing_key_reservations,
+            mldsa87_transaction_keys,
             runtime_obligations,
             runtime_deferred_consents,
             runtime_amx_captures,
@@ -7421,6 +7429,9 @@ pub struct WorldTransaction<'block, 'world> {
     /// Off-chain signing key of each account that registered one.
     pub(crate) account_signing_keys:
         StorageTransaction<'block, AccountId, AccountSigningKeyRecordV1>,
+    /// ML-DSA-87 transaction key digest and replay generation for each enrolled account.
+    pub(crate) mldsa87_transaction_keys:
+        StorageTransaction<'block, AccountId, MlDsa87TransactionKeyRecordV1>,
     /// Every key that is or was an account's off-chain signing key.
     pub(crate) account_signing_key_reservations:
         StorageTransaction<'block, AccountId, AccountSigningKeyReservationV1>,
@@ -9804,6 +9815,9 @@ pub struct WorldView<'world> {
     pub(crate) game_partitions: StorageView<'world, Hash, GamePartitionStateV1>,
     /// Off-chain signing key of each account that registered one.
     pub(crate) account_signing_keys: StorageView<'world, AccountId, AccountSigningKeyRecordV1>,
+    /// ML-DSA-87 transaction key digest and replay generation for each enrolled account.
+    pub(crate) mldsa87_transaction_keys:
+        StorageView<'world, AccountId, MlDsa87TransactionKeyRecordV1>,
     /// Every key that is or was an account's off-chain signing key.
     pub(crate) account_signing_key_reservations:
         StorageView<'world, AccountId, AccountSigningKeyReservationV1>,
@@ -15379,6 +15393,8 @@ pub struct StateTransaction<'block, 'state> {
     /// Fixed-size original native forgery source; admission and direct execution are required.
     sccp_forgery_entrypoint_binding: Option<sccp_forgery_entrypoint::SccpForgeryEntrypointBinding>,
     sccp_pause_source: Option<sccp_pause_entrypoint::PauseSource>,
+    /// One-use original controller authorization for the exact key enrollment operation.
+    pub(crate) mldsa87_enrollment: Option<crate::runtime::mldsa87_transaction::DirectEnrollment>,
     /// One-shot direct native frame; contracts and callbacks cannot inherit this marker.
     pub(crate) current_direct_sccp_forgery: bool,
     /// Storage-only ordinal of a directly signed AMX instruction; grants no authority.
@@ -16012,6 +16028,21 @@ impl<'state> StateView<'state> {
     }
 }
 impl<'state> StateQueryView<'state> {
+    /// Original root whose signing definitions admit a candidate or same-height replacement.
+    pub(crate) fn selection_for_validation(
+        &self,
+        replacement: bool,
+    ) -> &iroha_data_model::runtime::definition::RootSelectionV1 {
+        if replacement {
+            self.selection_before_latest_block
+                .get()
+                .as_ref()
+                .unwrap_or_else(|| self.world.runtime_selection.get())
+        } else {
+            self.world.runtime_selection.get()
+        }
+    }
+
     /// Borrow the policy for this original current or same-height replacement cut.
     pub(crate) fn crypto_admission_policy_for_validation(
         &self,
@@ -22316,6 +22347,8 @@ macro_rules! world_ro_accessors {
             storage game_partitions: Hash => GamePartitionStateV1;
             /// Off-chain signing key of each account that registered one.
             storage account_signing_keys: AccountId => AccountSigningKeyRecordV1;
+            /// ML-DSA-87 transaction key digest and replay generation for each enrolled account.
+            storage mldsa87_transaction_keys: AccountId => MlDsa87TransactionKeyRecordV1;
             /// Every key that is or was an account's off-chain signing key.
             storage account_signing_key_reservations: AccountId => AccountSigningKeyReservationV1;
             /// Obligations registered through the kernel (read-only).
@@ -26288,6 +26321,7 @@ impl WorldTransaction<'_, '_> {
             game_partitions: _,
             account_signing_keys: _,
             account_signing_key_reservations: _,
+            mldsa87_transaction_keys: _,
             runtime_obligations: _,
             runtime_deferred_consents: _,
             runtime_amx_captures: _,
@@ -26769,6 +26803,7 @@ impl WorldTransaction<'_, '_> {
         self.game_partitions.apply();
         self.account_signing_keys.apply();
         self.account_signing_key_reservations.apply();
+        self.mldsa87_transaction_keys.apply();
         self.runtime_obligations.apply();
         self.runtime_deferred_consents.apply();
         self.runtime_amx_captures.apply();
@@ -40491,6 +40526,7 @@ impl<'state> StateBlock<'state> {
         if let Some(witness) = &self.exec_witness {
             self.verify_sumeragi_lane_state_witness(witness.wire())?;
             self.verify_lifecycle_runtime_witness(witness.wire())?;
+            self.verify_public_lane_signing_witness(witness.wire())?;
             if !witness.fastpq_batches.is_empty() {
                 return Err("ordinary captured witness contains prebuilt FASTPQ batches".into());
             }
@@ -40962,6 +40998,7 @@ impl<'state> StateBlock<'state> {
             kagemusha_load_entrypoint_binding: None,
             sccp_forgery_entrypoint_binding: None,
             sccp_pause_source: None,
+            mldsa87_enrollment: None,
             current_direct_sccp_forgery: false,
             current_direct_kagemusha_load_instruction_index: None,
             current_direct_amx_instruction_index: None,
@@ -41188,7 +41225,7 @@ impl<'state> StateBlock<'state> {
         allow(dead_code, reason = "TODO: wire native state publication")
     )]
     /// Stage fixture metadata without publishing State or granting finality.
-    /// Production callers use [`Self::apply_without_execution_with_sumeragi_commit`].
+    /// The node applies committed blocks with their Sumeragi commit certificate and committee.
     #[cfg(any(test, feature = "iroha-core-tests"))]
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::needless_pass_by_value)]

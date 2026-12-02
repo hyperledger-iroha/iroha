@@ -57,8 +57,6 @@ private func governancePublicKeyShapeV1(
         return payload.count == 96
     case .mlDsa:
         return payload.count == 1_952 && payload.contains(where: { $0 != 0 })
-    case .mlDsa87:
-        return payload.count == 2_592 && payload.contains(where: { $0 != 0 })
     case .gost2012_256A, .gost2012_256B, .gost2012_256C:
         return payload.count == 64 && payload.contains(where: { $0 != 0 })
     case .gost2012_512A, .gost2012_512B:
@@ -111,7 +109,6 @@ func governancePublicKeyOrderV1(
     case 0xea: algorithm = .blsNormal
     case 0xeb: algorithm = .blsSmall
     case 0xee: algorithm = .mlDsa
-    case 0x1212: algorithm = .mlDsa87
     case 0x1200: algorithm = .gost2012_256A
     case 0x1201: algorithm = .gost2012_256B
     case 0x1202: algorithm = .gost2012_256C

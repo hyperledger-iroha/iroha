@@ -35,43 +35,74 @@ pub(crate) const MAX_COMPILER_WORKERS: usize = 2;
 thread_local! {
     static COMPILER_WORKER_ACTIVE: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
-    static COMPILER_WORKER_SPAWNS: Cell<usize> = const { Cell::new(0) };
+    static COMPILER_WORKER_HANDOFFS: Cell<usize> = const { Cell::new(0) };
 }
 
 struct CompilerWorkerGate {
-    active: Mutex<usize>,
+    busy: Mutex<[bool; MAX_COMPILER_WORKERS]>,
     ready: Condvar,
+    pools: [OnceLock<rayon::ThreadPool>; MAX_COMPILER_WORKERS],
 }
 
 impl CompilerWorkerGate {
-    fn acquire(&'static self) -> CompilerWorkerPermit {
-        let mut active = self
-            .active
+    const fn new() -> Self {
+        Self {
+            busy: Mutex::new([false; MAX_COMPILER_WORKERS]),
+            ready: Condvar::new(),
+            pools: [const { OnceLock::new() }; MAX_COMPILER_WORKERS],
+        }
+    }
+
+    fn acquire(&self) -> CompilerWorkerPermit<'_> {
+        let mut busy = self
+            .busy
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        while *active >= MAX_COMPILER_WORKERS {
-            active = self
+        loop {
+            if let Some(index) = busy.iter().position(|occupied| !occupied) {
+                busy[index] = true;
+                return CompilerWorkerPermit { gate: self, index };
+            }
+            busy = self
                 .ready
-                .wait(active)
+                .wait(busy)
                 .unwrap_or_else(|poison| poison.into_inner());
         }
-        *active = active.saturating_add(1);
-        CompilerWorkerPermit { gate: self }
     }
 }
 
-struct CompilerWorkerPermit {
-    gate: &'static CompilerWorkerGate,
+struct CompilerWorkerPermit<'gate> {
+    gate: &'gate CompilerWorkerGate,
+    index: usize,
 }
 
-impl Drop for CompilerWorkerPermit {
+impl CompilerWorkerPermit<'_> {
+    fn pool(&self) -> Result<&rayon::ThreadPool, CompilerWorkerUnavailable> {
+        // Only this permit can initialize or submit a request to its slot. A
+        // parallel operation inside the compiler cannot pick up another request
+        // while the first request holds its locks and uses its bounded stack.
+        let slot = &self.gate.pools[self.index];
+        if let Some(pool) = slot.get() {
+            return Ok(pool);
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .stack_size(COMPILER_STACK_BYTES)
+            .thread_name(|_| "kotodama-compiler".to_owned())
+            .build()
+            .map_err(|_| CompilerWorkerUnavailable)?;
+        Ok(slot.get_or_init(|| pool))
+    }
+}
+
+impl Drop for CompilerWorkerPermit<'_> {
     fn drop(&mut self) {
-        let mut active = self
+        let mut busy = self
             .gate
-            .active
+            .busy
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        *active = active.saturating_sub(1);
+        busy[self.index] = false;
         self.gate.ready.notify_one();
     }
 }
@@ -93,7 +124,7 @@ impl Drop for CompilerWorkerMarker {
     }
 }
 
-static COMPILER_WORKER_GATE: OnceLock<CompilerWorkerGate> = OnceLock::new();
+static COMPILER_WORKER_GATE: CompilerWorkerGate = CompilerWorkerGate::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CompilerWorkerUnavailable;
@@ -103,13 +134,13 @@ pub(crate) fn compiler_worker_active() -> bool {
 }
 
 #[cfg(test)]
-pub(crate) fn reset_compiler_worker_spawn_count() {
-    COMPILER_WORKER_SPAWNS.with(|count| count.set(0));
+pub(crate) fn reset_compiler_worker_handoff_count() {
+    COMPILER_WORKER_HANDOFFS.with(|count| count.set(0));
 }
 
 #[cfg(test)]
-pub(crate) fn compiler_worker_spawn_count() -> usize {
-    COMPILER_WORKER_SPAWNS.with(Cell::get)
+pub(crate) fn compiler_worker_handoff_count() -> usize {
+    COMPILER_WORKER_HANDOFFS.with(Cell::get)
 }
 
 pub(crate) fn run_with_compiler_stack<T, F>(operation: F) -> Result<T, CompilerWorkerUnavailable>
@@ -121,27 +152,32 @@ where
         return Ok(operation());
     }
     #[cfg(test)]
-    COMPILER_WORKER_SPAWNS.with(|count| count.set(count.get().saturating_add(1)));
-    let _permit = COMPILER_WORKER_GATE
-        .get_or_init(|| CompilerWorkerGate {
-            active: Mutex::new(0),
-            ready: Condvar::new(),
-        })
-        .acquire();
-    let inherited_chain_discriminant = chain_discriminant();
+    COMPILER_WORKER_HANDOFFS.with(|count| count.set(count.get().saturating_add(1)));
+    let permit = COMPILER_WORKER_GATE.acquire();
+    let pool = permit.pool()?;
+    let inherited = chain_discriminant();
+    let run = move || {
+        let _worker = CompilerWorkerMarker::enter();
+        let _chain = ChainDiscriminantGuard::enter(inherited);
+        operation()
+    };
+    if rayon::current_thread_index().is_none() {
+        return Ok(pool.install(run));
+    }
+
+    // A Rayon worker that calls another pool's install can service its own
+    // queue while waiting, including code that needs a lock held by the caller.
+    // Keep that caller blocked and hand off the borrowed request from a small
+    // scoped thread. Each occupied slot can host at most one such coordinator.
+    let run: Box<dyn FnOnce() -> T + Send + '_> = Box::new(run);
     std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("kotodama-compiler".to_owned())
-            .stack_size(COMPILER_STACK_BYTES)
-            .spawn_scoped(scope, || {
-                let _marker = CompilerWorkerMarker::enter();
-                let _chain_discriminant =
-                    ChainDiscriminantGuard::enter(inherited_chain_discriminant);
-                operation()
-            })
+        let coordinator = std::thread::Builder::new()
+            .name("kotodama-compiler-dispatch".to_owned())
+            .stack_size(512 * 1024)
+            .spawn_scoped(scope, move || pool.install(move || Box::new(run())))
             .map_err(|_| CompilerWorkerUnavailable)?;
-        match worker.join() {
-            Ok(result) => Ok(result),
+        match coordinator.join() {
+            Ok(result) => Ok(*result),
             Err(payload) => std::panic::resume_unwind(payload),
         }
     })
@@ -626,10 +662,10 @@ impl CompilerSession {
     /// Type- and effect-check one resolved-HIR source with this session's policy.
     pub(crate) fn type_effect_compilation_unit(
         &self,
-        resolved: ResolvedCompilationUnit,
+        resolved: impl std::borrow::Borrow<ResolvedCompilationUnit>,
     ) -> Result<TypedProgram, DiagnosticBundle> {
         let _chain_discriminant = self.enter_chain_discriminant();
-        self.type_effect_compilation_unit_ref(&resolved)
+        self.type_effect_compilation_unit_ref(resolved.borrow())
     }
     fn type_effect_compilation_unit_ref(
         &self,
@@ -1837,6 +1873,81 @@ mod tests {
         assert_eq!(inner, outer);
         assert_eq!(observed, inherited);
     }
+    #[test]
+    fn compiler_slots_reuse_distinct_workers_after_unwinding() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let gate = CompilerWorkerGate::new();
+        let first = gate.acquire();
+        let other = gate.acquire();
+        let worker = first
+            .pool()
+            .unwrap()
+            .install(|| std::thread::current().id());
+        let second = other
+            .pool()
+            .unwrap()
+            .install(|| std::thread::current().id());
+        assert_ne!(worker, second);
+        let error = catch_unwind(AssertUnwindSafe(move || {
+            first
+                .pool()
+                .unwrap()
+                .install(|| std::panic::panic_any(17_u8));
+        }));
+        assert_eq!(*error.unwrap_err().downcast::<u8>().unwrap(), 17);
+        let reused = gate.acquire();
+        assert_eq!(
+            reused
+                .pool()
+                .unwrap()
+                .install(|| std::thread::current().id()),
+            worker
+        );
+    }
+
+    #[test]
+    fn foreign_rayon_caller_blocks_without_reentering_its_own_queue() {
+        use std::{
+            sync::{Arc, mpsc},
+            time::Duration,
+        };
+
+        let foreign = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let lock = Arc::new(Mutex::new(()));
+        let (observed, observation) = mpsc::channel();
+        let value = String::from("borrowed input");
+        let returned = foreign.install(|| {
+            let guard = lock.lock().unwrap();
+            let borrowed = value.as_str();
+            let (completed, completion) = mpsc::channel();
+            let lock = lock.clone();
+            rayon::spawn(move || {
+                observed.send(lock.try_lock().is_ok()).unwrap();
+                let _ = completed.send(());
+            });
+            let result = run_with_compiler_stack(move || {
+                assert!(matches!(
+                    completion.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ));
+                borrowed
+            })
+            .unwrap();
+            drop(guard);
+            result
+        });
+        assert_eq!(returned, value.as_str());
+        assert!(observation.recv_timeout(Duration::from_secs(10)).unwrap());
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            foreign.install(|| run_with_compiler_stack(|| std::panic::panic_any(23_u8)))
+        }));
+        assert_eq!(*panic.unwrap_err().downcast::<u8>().unwrap(), 23);
+    }
+
     #[test]
     fn session_chain_discriminant_accepts_exact_taira_account_and_rejects_mismatch() {
         const TAIRA_RECIPIENT: &str =

@@ -1605,10 +1605,8 @@ fn verify_signature_hex(
     let signature = match algorithm {
         Algorithm::Ed25519 => iroha_crypto::ed25519_parse_signature(&signature_bytes)
             .map_err(|_| TryReadError::SignatureMalformed(signature_hex.to_owned()))?,
-        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => {
-            iroha_crypto::mldsa_parse_signature(suite, &signature_bytes)
-                .map_err(|_| TryReadError::SignatureMalformed(signature_hex.to_owned()))?
-        }
+        Algorithm::MlDsa => iroha_crypto::mldsa65_parse_signature(&signature_bytes)
+            .map_err(|_| TryReadError::SignatureMalformed(signature_hex.to_owned()))?,
         _ => Signature::try_from_bytes(&signature_bytes)
             .map_err(|_| TryReadError::SignatureMalformed(signature_hex.to_owned()))?,
     };
@@ -6145,6 +6143,9 @@ mod world_through_selection_tests {
         test_catalog,
     };
 
+    // The carrier kernel installs its physical backing separately from release additions.
+    const GENERIC_BACKING_MEMBER: &str = "runtime_generic_values";
+
     #[test]
     fn a_snapshot_leaves_out_the_world_members_its_selection_does_not_install() {
         let names = |json: &str| -> Vec<String> {
@@ -6175,9 +6176,9 @@ mod world_through_selection_tests {
             names(&written),
             names(&full)
                 .into_iter()
-                .filter(|key| !release_added.contains(key))
+                .filter(|key| key != GENERIC_BACKING_MEMBER && !release_added.contains(key))
                 .collect::<Vec<_>>(),
-            "the baseline installs every member but those this release's additions add"
+            "the baseline omits release additions and the uninstalled carrier backing"
         );
 
         test_catalog::with_additions(&[LOG], || {
@@ -6197,7 +6198,7 @@ mod world_through_selection_tests {
                 .collect();
             let expected: Vec<String> = names(&full)
                 .into_iter()
-                .filter(|key| !added.contains(&key.as_str()))
+                .filter(|key| key != GENERIC_BACKING_MEMBER && !added.contains(&key.as_str()))
                 .collect();
             assert_eq!(
                 names(&written),
@@ -6228,11 +6229,16 @@ mod world_through_selection_tests {
                 &mut written,
             )
             .expect("write a World before its nested addition activates");
-            let (full, written) = (members(&full), members(&written));
+            let (mut full, written) = (members(&full), members(&written));
+            let backing = full
+                .iter()
+                .position(|(key, _)| key == GENERIC_BACKING_MEMBER)
+                .expect("the complete World includes the carrier backing");
+            full.remove(backing);
             assert_eq!(
                 written.iter().map(|(key, _)| key).collect::<Vec<_>>(),
                 full.iter().map(|(key, _)| key).collect::<Vec<_>>(),
-                "every top-level member stays, in canonical order"
+                "every installed top-level member stays in canonical order"
             );
             for ((key, before), (_, after)) in full.iter().zip(&written) {
                 if key != "triggers" {

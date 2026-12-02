@@ -149,6 +149,7 @@ schema_json::test_enum_with_norito_rename_all
 schema_json::test_enum_codec_attr
 struct_with_generic_bounds::check_generic
 struct_with_named_fields::named_fields
+struct_with_named_fields::derived_field_descriptors_preserve_identifiers_and_generic_types
 struct_with_unnamed_fields::unnamed
 transparent_types::transparent_types
 """.splitlines()

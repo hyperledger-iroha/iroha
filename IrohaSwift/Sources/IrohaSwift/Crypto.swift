@@ -13,7 +13,6 @@ public enum SigningAlgorithm: UInt8, CaseIterable, Sendable {
     case gost2012_512A = 8
     case gost2012_512B = 9
     case sm2 = 10
-    case mlDsa87 = 11
 
     public var noritoDiscriminant: UInt8 { rawValue }
 
@@ -42,8 +41,6 @@ public enum SigningAlgorithm: UInt8, CaseIterable, Sendable {
             return "bls_small"
         case .mlDsa:
             return "ml-dsa"
-        case .mlDsa87:
-            return "ml-dsa-87"
         case .gost2012_256A:
             return "gost3410-2012-256-paramset-a"
         case .gost2012_256B:
@@ -581,16 +578,13 @@ public struct SigningKey {
                                     metadata: metadata)
     }
 
-    /// Wrap an ML-DSA-65 or ML-DSA-87 keypair for Iroha protocol signing.
+    /// Wrap an ML-DSA-65 keypair for Iroha protocol signing.
     public static func mldsa(_ keypair: MlDsaKeypair,
                              metadata: SigningMetadata = SigningMetadata()) throws -> SigningKey {
-        let algorithm: SigningAlgorithm
-        switch keypair.suite {
-        case .mlDsa65: algorithm = .mlDsa
-        case .mlDsa87: algorithm = .mlDsa87
-        case .mlDsa44: throw MlDsaError.unsupportedProtocolSuite
+        guard keypair.suite == .mlDsa65 else {
+            throw MlDsaError.unsupportedProtocolSuite
         }
-        let signingKey = try nativeSigningKey(algorithm: algorithm,
+        let signingKey = try nativeSigningKey(algorithm: .mlDsa,
                                               privateKey: keypair.secretKey,
                                               metadata: metadata)
         guard try signingKey.publicKey() == keypair.publicKey else {
@@ -715,8 +709,6 @@ private enum MultihashPrivateKey {
             return .blsSmall
         case 0x130b:
             return .mlDsa
-        case 0x1319:
-            return .mlDsa87
         case 0x130c:
             return .gost2012_256A
         case 0x130d:
@@ -1041,6 +1033,7 @@ public struct Sm2Keypair: Sendable {
 public enum MlDsaError: Error, LocalizedError, Sendable {
     case bridgeUnavailable
     case invalidKeyLength
+    case contextTooLong
     case invalidSignatureLength
     case unsupportedProtocolSuite
     case inconsistentKeypair
@@ -1054,10 +1047,12 @@ public enum MlDsaError: Error, LocalizedError, Sendable {
             return NoritoNativeBridge.bridgeUnavailableMessage("ML-DSA support is unavailable.")
         case .invalidKeyLength:
             return "ML-DSA keys do not match the expected length for this suite."
+        case .contextTooLong:
+            return "ML-DSA context must be at most 255 bytes."
         case .invalidSignatureLength:
             return "ML-DSA signatures must match the suite's signature length."
         case .unsupportedProtocolSuite:
-            return "Iroha protocol signing requires ML-DSA-65 or ML-DSA-87."
+            return "The V1 generic transaction signing key requires ML-DSA-65."
         case .inconsistentKeypair:
             return "The ML-DSA public key does not match the supplied secret key."
         case .generateFailed:
@@ -1132,13 +1127,16 @@ public struct MlDsaKeypair: Sendable {
         return try MlDsaKeypair(suite: suite, publicKey: pair.publicKey, secretKey: pair.secretKey)
     }
 
-    public func sign(message: Data) throws -> Data {
+    /// Sign under the supplied FIPS 204 application context.
+    public func sign(message: Data, context: Data = Data()) throws -> Data {
+        guard context.count <= 255 else { throw MlDsaError.contextTooLong }
         guard NoritoNativeBridge.shared.mldsaSupported else {
             throw MlDsaError.bridgeUnavailable
         }
         guard let signature = NoritoNativeBridge.shared.mldsaSign(
             suiteId: suite.rawValue,
             secretKey: secretKey,
+            context: context,
             message: message,
             signatureLength: params.signatureLength
         ) else {
@@ -1147,8 +1145,20 @@ public struct MlDsaKeypair: Sendable {
         return signature
     }
 
-    public func verify(message: Data, signature: Data) throws -> Bool {
-        guard signature.count == params.signatureLength else {
+    /// Verify under the same FIPS 204 application context used for signing.
+    public func verify(message: Data, signature: Data, context: Data = Data()) throws -> Bool {
+        try Self.verify(suite: suite, publicKey: publicKey, message: message, signature: signature, context: context)
+    }
+
+    /// Verify a detached FIPS 204 signature using the suite's public key.
+    public static func verify(suite: MlDsaSuite, publicKey: Data, message: Data,
+                              signature: Data, context: Data = Data()) throws -> Bool {
+        let parameters = suite.parameters()
+        guard context.count <= 255 else { throw MlDsaError.contextTooLong }
+        guard publicKey.count == parameters.publicKeyLength else {
+            throw MlDsaError.invalidKeyLength
+        }
+        guard signature.count == parameters.signatureLength else {
             throw MlDsaError.invalidSignatureLength
         }
         guard NoritoNativeBridge.shared.mldsaSupported else {
@@ -1157,6 +1167,7 @@ public struct MlDsaKeypair: Sendable {
         guard let result = NoritoNativeBridge.shared.mldsaVerify(
             suiteId: suite.rawValue,
             publicKey: publicKey,
+            context: context,
             message: message,
             signature: signature
         ) else {

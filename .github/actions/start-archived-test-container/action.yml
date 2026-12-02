@@ -1,15 +1,19 @@
-name: Start the privacy test container
+name: Start the archived test container
 description: Start the qualified container with hosted swap and the pinned nextest executable.
 inputs:
   image:
     description: Immutable Rust CI image validated by the preflight.
     required: true
+  openssh-client:
+    description: Mount the verified OpenSSH client when running the CLI package tests.
+    default: 'false'
 runs:
   using: composite
   steps:
     - uses: ./.github/actions/start-core-test-container
       with:
         image: ${{ inputs.image }}
+        openssh-client: ${{ inputs.openssh-client }}
     - name: Install the verified Linux nextest binary in the test container
       shell: bash
       working-directory: ${{ runner.temp }}

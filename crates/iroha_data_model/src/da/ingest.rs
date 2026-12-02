@@ -1472,8 +1472,8 @@ impl DaIngestReceipt {
             iroha_crypto::Algorithm::Ed25519 => {
                 Some(iroha_crypto::ed25519_parse_signature(signature))
             }
-            suite @ (iroha_crypto::Algorithm::MlDsa | iroha_crypto::Algorithm::MlDsa87) => {
-                Some(iroha_crypto::mldsa_parse_signature(suite, signature))
+            iroha_crypto::Algorithm::MlDsa => {
+                Some(iroha_crypto::mldsa65_parse_signature(signature))
             }
             _ => None,
         };

@@ -262,21 +262,3 @@ fn fixed_encoding_error_only_materializes_completed_public_diagnostics() {
         assert_eq!(error.to_string(), error.into_error().to_string());
     }
 }
-
-#[test]
-fn mldsa_envelope_uses_the_signers_suite() {
-    for (suite, other) in [
-        (Algorithm::MlDsa, Algorithm::MlDsa87),
-        (Algorithm::MlDsa87, Algorithm::MlDsa),
-    ] {
-        let bytes = vec![1; suite.signature_payload_len()];
-        assert_eq!(
-            crate::mldsa_parse_signature(suite, &bytes)
-                .unwrap()
-                .payload(),
-            bytes
-        );
-        assert!(crate::mldsa_parse_signature(other, &bytes).is_err());
-        assert!(crate::mldsa_parse_signature(Algorithm::Ed25519, &bytes).is_err());
-    }
-}

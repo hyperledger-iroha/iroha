@@ -1095,7 +1095,7 @@ mod tests {
         assert_eq!(invariant.kind, "invariant");
         assert_eq!(
             invariant.location.as_ref().unwrap().to_string(),
-            "savings.ko:8:22"
+            "savings.ko:11:22"
         );
         let certificate = invariant.certificate.as_ref().unwrap();
         assert!(certificate.nodes > 1);
@@ -1197,7 +1197,7 @@ mod tests {
             ("\"nodes\": 1", "\"nodes\": -1", "nodes"),
             ("\"digest\": \"", "\"digest\": \"Z", "digest"),
             ("\"digest\"", "\"md5\"", "certificate.digest"),
-            ("\"line\": 8", "\"line\": 0", "location.line"),
+            ("\"line\": 11", "\"line\": 0", "location.line"),
             ("\"column\": 22", "\"column\": null", "location.column"),
             (
                 "\"status\": \"checked\"",

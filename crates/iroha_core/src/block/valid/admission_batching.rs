@@ -117,6 +117,11 @@ fn validate_admission(
     let parameters = view.world().transaction_admission_parameters();
     let pipeline = view.pipeline().clone();
     let snapshot = super::StaticValidationData {
+        external_signing_definition: crate::runtime::mldsa87_transaction::selected_definition(
+            view.world().runtime_selection(),
+            block.header().height().get(),
+        )
+        .unwrap(),
         expected_block_height: block.header().height().get().try_into().unwrap(),
         max_clock_drift: parameters.sumeragi().max_clock_drift(),
         tx_params: parameters.transaction(),
@@ -254,6 +259,55 @@ fn enable_bls_batching(state: &mut iroha_core::state::State) {
     let mut cfg = state.view().pipeline().clone();
     cfg.signature_batch_max_bls = 16;
     state.set_pipeline(cfg);
+}
+#[cfg(feature = "bls")]
+#[test]
+fn selected_bls_controller_and_ordinary_bls_batch_use_their_own_verifiers() {
+    use iroha_data_model::transaction::{FeePaymentIntent, mldsa87::SigningMember};
+    let (mut state, authority, network, owner) = setup_world_with_account(Algorithm::BlsNormal);
+    enable_bls_batching(&mut state);
+    crate::runtime::activate_additions_for_testing(
+        &state.world,
+        crate::runtime::catalog::additions::MLDSA87_TRANSACTION_KEYS.module,
+    )
+    .unwrap();
+    let definition = crate::runtime::mldsa87_transaction::selected_definition(
+        state.view().world().runtime_selection(),
+        2,
+    )
+    .unwrap()
+    .unwrap();
+    let key = iroha_crypto::mldsa87::KeyPair::from_seed(&[77; 32]).unwrap();
+    let created_ms = 1_651_234_567;
+    let mut builder = TransactionBuilder::new(
+        network,
+        authority.clone(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    );
+    builder.set_creation_time(Duration::from_millis(created_ms));
+    let selected = builder
+        .with_instructions([Log::new(Level::INFO, "selected BLS controller".into())])
+        .sign_with_mldsa87_definition(
+            definition,
+            &[SigningMember::MlDsa87 {
+                signer: owner.public_key(),
+                generation: std::num::NonZeroU64::MIN,
+                key: &key,
+            }],
+        )
+        .unwrap();
+    let make_block = |signer: &KeyPair| {
+        let classic =
+            mk_tx_with_creation_time(&network, &authority, "original", created_ms, signer, &owner);
+        presigned_block_with_creation_after_txs(&owner, vec![classic, selected.clone()])
+    };
+    assert!(validate_admission(&make_block(&owner), &state, &authority).is_ok());
+    let unrelated = checked_random_keypair_with_algorithm(Algorithm::BlsNormal);
+    assert_invalid_signature(&validate_admission(
+        &make_block(&unrelated),
+        &state,
+        &authority,
+    ));
 }
 /// BLS same-message group duplicate payloads: constructing two identical transactions
 /// is rejected by admission (duplicate payload). This still exercises same-message

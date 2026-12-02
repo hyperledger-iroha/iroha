@@ -25,15 +25,15 @@ class MultisigSignature private constructor(
         require(curveId != 0x01 || Ed25519PublicKeyAdmission.isValid(_publicKey)) {
             "invalid Ed25519 public key: expected a canonical point in the prime-order subgroup"
         }
-        MlDsaPublicKeyAdmission.rejection(curveId, _publicKey)?.let { throw IllegalArgumentException(it) }
+        require(curveId != 0x02 || MlDsaPublicKeyAdmission.isValid(_publicKey)) {
+            "invalid ML-DSA-65 public key: expected ${MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH} nonzero bytes"
+        }
         require(SignatureAdmission.isValidForCurveId(curveId, _signature)) {
             when (curveId) {
                 0x01 ->
                     "invalid Ed25519 signature: expected ${SignatureAdmission.ED25519_SIGNATURE_LENGTH} nonzero bytes"
                 0x02 ->
                     "invalid ML-DSA-65 signature: expected ${SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH} nonzero bytes"
-                0x10 ->
-                    "invalid ML-DSA-87 signature: expected ${SignatureAdmission.ML_DSA_87_SIGNATURE_LENGTH} nonzero bytes"
                 else -> "signature must not be empty"
             }
         }
@@ -71,7 +71,6 @@ class MultisigSignature private constructor(
             0x0D -> 8
             0x0E -> 9
             0x0F -> 10
-            0x10 -> 11
             else -> -1
         }
     }

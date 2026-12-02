@@ -775,17 +775,24 @@ def test_source_seal_rejects_out_of_root_symlinks_on_create_and_extract(
     (source / "link").symlink_to("../escape")
     path_list = tmp_path / "paths.bin"
     module.write_source_path_list(path_list, ["link"])
-    manifest = module.workspace_source_manifest_from_path_list(source, path_list)
-    with pytest.raises(module.SourceSealError, match="POSIX descriptor-relative" if os.name == "nt" else "out-of-root symlink"):
-        module.create_source_seal(
-            source, path_list, tmp_path / "unsafe.seal", manifest
-        )
+    archive = tmp_path / "unsafe.seal"
+    if os.name == "nt":
+        manifest = _fixture_manifest([(b"link", b"L", 0o777, b"../escape")])
+        error = "POSIX descriptor-relative"
+    else:
+        manifest = module.workspace_source_manifest_from_path_list(source, path_list)
+        error = "out-of-root symlink"
+    with pytest.raises(module.SourceSealError, match=error):
+        module.create_source_seal(source, path_list, archive, manifest)
+    assert not archive.exists()
 
     (source / "link").unlink()
     (source / "link").symlink_to("safe")
-    safe_manifest = module.workspace_source_manifest_from_path_list(
-        source, path_list
-    )
+    safe_manifest = _fixture_manifest([
+        (b"link", b"L", stat.S_IMODE((source / "link").lstat().st_mode), b"safe"),
+    ])
+    if os.name != "nt":
+        assert module.workspace_source_manifest_from_path_list(source, path_list) == safe_manifest
     malicious = tmp_path / "malicious.seal"
     malicious.write_bytes(
         _seal_bytes(module, [(b"link", b"L", 0o777, b"../../escape")])
@@ -815,23 +822,25 @@ def test_source_seal_rejects_chained_symlink_escape_before_extract(
     (source / "a" / "link").symlink_to("x/../../outside")
     path_list = tmp_path / "paths.bin"
     module.write_source_path_list(path_list, ["a/link", "a/x"])
-    manifest = module.workspace_source_manifest_from_path_list(source, path_list)
-
+    records = [
+        (b"a/link", b"L", 0o777, b"x/../../outside"),
+        (b"a/x", b"L", 0o777, b"../b"),
+    ]
     archive = tmp_path / "unsafe.seal"
-    with pytest.raises(module.SourceSealError, match="POSIX descriptor-relative" if os.name == "nt" else "chained out-of-root symlink"):
+    if os.name == "nt":
+        # Windows refuses POSIX archive creation before inspecting the graph.
+        # Build its input digest from the same wire fixture used for admission.
+        manifest = _fixture_manifest(records)
+        error = "POSIX descriptor-relative"
+    else:
+        manifest = module.workspace_source_manifest_from_path_list(source, path_list)
+        error = "chained out-of-root symlink"
+    with pytest.raises(module.SourceSealError, match=error):
         module.create_source_seal(source, path_list, archive, manifest)
     assert not archive.exists()
 
     malicious = tmp_path / "malicious.seal"
-    malicious.write_bytes(
-        _seal_bytes(
-            module,
-            [
-                (b"a/link", b"L", 0o777, b"x/../../outside"),
-                (b"a/x", b"L", 0o777, b"../b"),
-            ],
-        )
-    )
+    malicious.write_bytes(_seal_bytes(module, records))
     destination = tmp_path / "destination"
     destination.mkdir()
     with pytest.raises(module.SourceSealError, match="chained out-of-root symlink"):

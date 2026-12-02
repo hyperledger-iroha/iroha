@@ -284,10 +284,13 @@ A lane member executes a lane block `B` at lane height `x` as follows; `Valid(R)
 2. Monotone anchors: `anchor_height ≥` the anchor of lane block `x − 1` (from its `R` preimage).
 3. The lane is active at the anchor: `active_from ≤ anchor_height` and not
    (`closing = Some(c)` with `anchor_height ≥ c`).
-4. Every entrypoint is for this network and its original signature verifies: the signed
-   transaction for external/reveal inputs, or the signed commitment for a commitment.
-   Limits, expiry and every
-   state check belong to merge execution (§4.3), where `G`'s parameters of the merge height apply.
+4. Every entrypoint belongs to this network. Its original signature verifies for an unmarked
+   external input, sealed commitment or sealed reveal. For a marked external input, authenticate
+   the public-lane signing rule at this exact global anchor. With the independently selected hook,
+   verify the marked definition and all member proofs. Authenticated absence preserves the original
+   signature rule, including the original meaning of the metadata. An unavailable anchor witness
+   leaves the check pending. Limits, expiry, crypto policy and enrolled member generations belong
+   to global merge and ordered execution (§4.3). [Governed signing](transaction_mldsa87_authorization.md)
 5. No transaction hash appears earlier in `B`, or in one of the last `W = 64` lane blocks
    (`LANE_DEDUP_WINDOW`) whose anchor is at least `a(B) − A` — a block `G` may still merge fresh
    together with `B`. Once every earlier carrier is stale for `B`, the transaction may be carried
@@ -300,7 +303,7 @@ A lane member executes a lane block `B` at lane height `x` as follows; `Valid(R)
 
 Admission is a pure function of the lane block, the lane's own chain (its previous anchor and the
 last `W` blocks with their anchors) and permanent facts of `G` (the anchor block's hash and time,
-and this lane's record fields, which never change once set),
+the certified signing rule for a marked external input and this lane's admitted incarnation),
 so every honest lane member computes the same `R_x` whenever it executes. Before caching a
 fresh `Valid`, the lane executor applies `sumeragi.md` CT1: with `certified = false`, it returns
 local `Failed(ClockAhead)` while its effective timestamp exceeds the injected local Unix clock
@@ -308,8 +311,7 @@ plus `record.params.max_clock_drift_ms`. That allowance is bounded by CT4 and pi
 entire incarnation. It retains the original available body, one decoded batch and authenticated
 admission facts, and rejoins the anchor identity on retry. This timing refusal is never `Invalid`.
 A genuine certified re-proposal, CommitQC preparation and authenticated stored recovery bypass
-the local guard; they reproduce the same deterministic result. Pure admission never reads
-world state and never checks routing: routing is decided at merge (§4.3 step 3), where `G`'s
+the local guard; they reproduce the same deterministic result. Pure admission uses the original certified anchor facts. Routing is decided at merge (§4.3 step 3), where `G`'s
 state is the single authority, so a lane's result cannot depend on how recent a node's view of
 the lane set is.
 
@@ -384,7 +386,11 @@ recomputes the floor from the lane blocks; a different declaration makes the blo
    all merged lanes; commitments are duplicates by commitment digest. A commitment's
    `reveal_after_height` must be strictly greater than `h`. Other stateless refusals are a
    signed creation time at or after the block time, or failure of the original network,
-   signature, limit or expiry checks at that time. Commitments have no signed creation time.
+   signature, limit or expiry checks at that time. If global admission interprets a marked
+   external transaction under its selected signing definition, the carrier's original anchor
+   must also certify that definition for this lane. A mismatched anchor drops the marked input
+   while the frontier advances. Missing local anchor evidence defers the merge.
+   Commitments have no signed creation time.
    Dropping instead of invalidating keeps a lane committee from blocking `G` with a
    transaction `G` refuses. Every other original carrier executes and its outcome (accepted /
    rejected with reason, fees as usual) is committed in `R_h`. The original salt, reveal window

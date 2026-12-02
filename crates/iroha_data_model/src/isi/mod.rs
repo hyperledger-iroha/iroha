@@ -301,6 +301,7 @@ impl_direct_instruction_box!(crate::isi::asset_fi_context::AssertAssetFiTransfer
 impl_direct_instruction_box!(crate::isi::retail_daily_limit::BindRetailIdentityV1);
 impl_direct_instruction_box!(crate::isi::retail_daily_limit::RetailMonetaryMovementV1);
 impl_direct_instruction_box!(crate::isi::account_signing_key::SetAccountSigningKeyV1);
+impl_direct_instruction_box!(crate::isi::mldsa87_transaction_key::SetMlDsa87TransactionKeyV1);
 impl_direct_instruction_box!(
     crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1,
     crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1,
@@ -2382,6 +2383,8 @@ pub mod kagemusha_wallet;
 pub mod kaigi;
 /// Mint and burn instruction variants and helpers.
 pub mod mint_burn;
+/// Original-member enrollment of a governed ML-DSA-87 transaction key.
+pub mod mldsa87_transaction_key;
 /// Musubi package registry instructions.
 pub mod musubi;
 /// Nexus lane governance instructions.
@@ -2656,7 +2659,7 @@ pub mod error {
     use iroha_data_model_derive::model;
     use iroha_schema::IntoSchema;
     use norito::codec::{Decode, Encode};
-    use std::{boxed::Box, fmt::Debug, format, string::String, vec::Vec};
+    use std::{boxed::Box, fmt::Debug, format, string::String};
     #[model]
     mod model {
         use super::*;

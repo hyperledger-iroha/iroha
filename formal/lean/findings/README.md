@@ -78,8 +78,8 @@ activates that addition. All other handlers are unchanged.
 
 ## [registry](registry.md)
 
-- Multisig registration rekeys an identity that nobody proved to control (fixed)
-- Any account may change the TTL of an existing multisig registration (fixed)
+- Multisig registration rekeys an identity that nobody proved to control (predecessor selection, fixed by governed activation)
+- Any account may change the TTL of an existing multisig registration (predecessor selection, fixed by governed activation)
 - Initial executor denies issuer-only retail enrollment
 - First direct permission insertion reports pre-existing membership
 - Domain retirement retains asset-definition aliases

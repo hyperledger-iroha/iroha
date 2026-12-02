@@ -121,103 +121,108 @@ impl Clone for Type {
             List(u8),
         }
 
-        let mut pending = vec![Pending::Type(self)];
+        let mut pending = Vec::new();
+        let mut operation = Pending::Type(self);
         let mut values = Vec::new();
-        while let Some(operation) = pending.pop() {
-            match operation {
+        loop {
+            let value = match operation {
                 Pending::Type(ty) => match ty {
-                    Self::ContractRef(contract) => {
-                        values.push(Self::ContractRef(Arc::clone(contract)))
-                    }
-                    Self::Int => values.push(Self::Int),
-                    Self::Decimal => values.push(Self::Decimal),
-                    Self::Quantity => values.push(Self::Quantity),
-                    Self::Bool => values.push(Self::Bool),
-                    Self::String => values.push(Self::String),
-                    Self::Bytes => values.push(Self::Bytes),
-                    Self::DataSpaceId => values.push(Self::DataSpaceId),
-                    Self::AxtDescriptor => values.push(Self::AxtDescriptor),
-                    Self::AxtAnchoredSpendV1 => values.push(Self::AxtAnchoredSpendV1),
-                    Self::ProofBlob => values.push(Self::ProofBlob),
-                    Self::SoracloudRequest => values.push(Self::SoracloudRequest),
-                    Self::SoracloudResponse => values.push(Self::SoracloudResponse),
-                    Self::AccountId => values.push(Self::AccountId),
-                    Self::AssetDefinitionId => values.push(Self::AssetDefinitionId),
-                    Self::AssetId => values.push(Self::AssetId),
-                    Self::NftId => values.push(Self::NftId),
-                    Self::DomainId => values.push(Self::DomainId),
-                    Self::Name => values.push(Self::Name),
-                    Self::Json => values.push(Self::Json),
-                    Self::Unit => values.push(Self::Unit),
-                    Self::PendingAction => values.push(Self::PendingAction),
-                    Self::Enum(descriptor) => {
-                        values.push(Self::Enum(Arc::clone(descriptor)));
-                    }
-                    Self::ErrorEnum(descriptor) => {
-                        values.push(Self::ErrorEnum(Arc::clone(descriptor)));
-                    }
+                    Self::ContractRef(contract) => Self::ContractRef(Arc::clone(contract)),
+                    Self::Int => Self::Int,
+                    Self::Decimal => Self::Decimal,
+                    Self::Quantity => Self::Quantity,
+                    Self::Bool => Self::Bool,
+                    Self::String => Self::String,
+                    Self::Bytes => Self::Bytes,
+                    Self::DataSpaceId => Self::DataSpaceId,
+                    Self::AxtDescriptor => Self::AxtDescriptor,
+                    Self::AxtAnchoredSpendV1 => Self::AxtAnchoredSpendV1,
+                    Self::ProofBlob => Self::ProofBlob,
+                    Self::SoracloudRequest => Self::SoracloudRequest,
+                    Self::SoracloudResponse => Self::SoracloudResponse,
+                    Self::AccountId => Self::AccountId,
+                    Self::AssetDefinitionId => Self::AssetDefinitionId,
+                    Self::AssetId => Self::AssetId,
+                    Self::NftId => Self::NftId,
+                    Self::DomainId => Self::DomainId,
+                    Self::Name => Self::Name,
+                    Self::Json => Self::Json,
+                    Self::Unit => Self::Unit,
+                    Self::PendingAction => Self::PendingAction,
+                    Self::Enum(descriptor) => Self::Enum(Arc::clone(descriptor)),
+                    Self::ErrorEnum(descriptor) => Self::ErrorEnum(Arc::clone(descriptor)),
                     Self::Secret(inner) => {
                         pending.push(Pending::Secret);
-                        pending.push(Pending::Type(inner));
+                        operation = Pending::Type(inner);
+                        continue;
                     }
                     Self::StateMap(key, value) => {
                         pending.push(Pending::StateMap);
                         pending.push(Pending::Type(value));
-                        pending.push(Pending::Type(key));
+                        operation = Pending::Type(key);
+                        continue;
                     }
                     Self::StateCursor(inner) => {
                         pending.push(Pending::StateCursor);
-                        pending.push(Pending::Type(inner));
+                        operation = Pending::Type(inner);
+                        continue;
                     }
                     Self::Option(inner) => {
                         pending.push(Pending::Option);
-                        pending.push(Pending::Type(inner));
+                        operation = Pending::Type(inner);
+                        continue;
                     }
                     Self::Result(ok, error) => {
                         pending.push(Pending::Result);
                         pending.push(Pending::Type(error));
-                        pending.push(Pending::Type(ok));
+                        operation = Pending::Type(ok);
+                        continue;
                     }
                     Self::List(element, capacity) => {
                         pending.push(Pending::List(*capacity));
-                        pending.push(Pending::Type(element));
+                        operation = Pending::Type(element);
+                        continue;
                     }
-                    Self::Tuple(items) => values.push(Self::Tuple(items.clone())),
-                    Self::Struct { name, fields } => values.push(Self::Struct {
+                    Self::Tuple(items) => Self::Tuple(items.clone()),
+                    Self::Struct { name, fields } => Self::Struct {
                         name: name.clone(),
                         fields: Arc::clone(fields),
-                    }),
-                    Self::NamedStruct(name) => values.push(Self::NamedStruct(name.clone())),
+                    },
+                    Self::NamedStruct(name) => Self::NamedStruct(name.clone()),
                 },
                 Pending::Secret => {
                     let inner = values.pop().expect("visited secret type child");
-                    values.push(Self::Secret(Box::new(inner)));
+                    Self::Secret(Box::new(inner))
                 }
                 Pending::StateMap => {
                     let value = values.pop().expect("visited state-map value type");
                     let key = values.pop().expect("visited state-map key type");
-                    values.push(Self::StateMap(Box::new(key), Box::new(value)));
+                    Self::StateMap(Box::new(key), Box::new(value))
                 }
                 Pending::StateCursor => {
                     let inner = values.pop().expect("visited cursor key type");
-                    values.push(Self::StateCursor(Box::new(inner)));
+                    Self::StateCursor(Box::new(inner))
                 }
                 Pending::Option => {
                     let inner = values.pop().expect("visited option type child");
-                    values.push(Self::Option(Box::new(inner)));
+                    Self::Option(Box::new(inner))
                 }
                 Pending::Result => {
                     let error = values.pop().expect("visited result error type");
                     let ok = values.pop().expect("visited result success type");
-                    values.push(Self::Result(Box::new(ok), Box::new(error)));
+                    Self::Result(Box::new(ok), Box::new(error))
                 }
                 Pending::List(capacity) => {
                     let element = values.pop().expect("visited list element type");
-                    values.push(Self::List(Box::new(element), capacity));
+                    Self::List(Box::new(element), capacity)
                 }
-            }
+            };
+            let Some(next) = pending.pop() else {
+                return value;
+            };
+            values.push(value);
+            operation = next;
         }
-        values.pop().expect("type traversal produces one root")
     }
 }
 

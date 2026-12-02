@@ -270,7 +270,6 @@
     "\"compiler-owned ListError schema encodes\"",
     "\"constant `{value}` is outside the signed 64-bit range required by this host boundary\"",
     "\"constant `{value}` is outside the unsigned 64-bit range required by this host boundary\"",
-    "\"constructed a positional call\"",
     "\"copy block\"",
     "\"decimal literal reached lowering with non-decimal type {}\"",
     "\"direct builtin {} has no syscall in the canonical registry\"",
@@ -413,6 +412,7 @@
     "direct_syscall_lowering_is_exhaustively_registry_driven_and_fail_closed",
     "lower_simple_function",
     "mixed_calls_evaluate_in_source_order_and_permute_only_temp_references",
+    "nested_named_calls_keep_their_captured_operands_in_separate_scopes",
     "named_list_intrinsic_evaluates_source_order_before_abi_slots",
     "named_quantity_intrinsic_evaluates_dynamic_arguments_in_source_order",
     "require_lowers_declared_error_code_into_abort_ir",
@@ -428,6 +428,8 @@
     "propagation_reallocates_failure_when_the_success_layout_changes",
     "typed_query_page_lowers_to_one_host_call_and_two_typed_handles",
     "native_json_lowers_to_one_schema_bound_build_and_one_word_table",
+    "data_refs_retain_canonical_decimal_text_across_the_host_word_boundary",
+    "list_stores_keep_leaf_handles_and_flatten_even_single_field_products",
     "list_layout_flattens_nested_sum_handles_to_one_word",
     "list_len_and_enumerate_materialize_source_int_values",
     "list_get_converts_an_arbitrary_width_index_only_after_bounds_proof",
@@ -520,6 +522,7 @@
     "direct_syscall_lowering_is_exhaustively_registry_driven_and_fail_closed",
     "lower_simple_function",
     "mixed_calls_evaluate_in_source_order_and_permute_only_temp_references",
+    "nested_named_calls_keep_their_captured_operands_in_separate_scopes",
     "named_list_intrinsic_evaluates_source_order_before_abi_slots",
     "named_quantity_intrinsic_evaluates_dynamic_arguments_in_source_order",
     "require_lowers_declared_error_code_into_abort_ir",
@@ -537,6 +540,8 @@
     "propagation_reallocates_failure_when_the_success_layout_changes",
     "typed_query_page_lowers_to_one_host_call_and_two_typed_handles",
     "native_json_lowers_to_one_schema_bound_build_and_one_word_table",
+    "data_refs_retain_canonical_decimal_text_across_the_host_word_boundary",
+    "list_stores_keep_leaf_handles_and_flatten_even_single_field_products",
     "list_layout_flattens_nested_sum_handles_to_one_word",
     "list_len_and_enumerate_materialize_source_int_values",
     "list_get_converts_an_arbitrary_width_index_only_after_bounds_proof",
@@ -1837,7 +1842,7 @@
     [
       "lower_expr",
       "emit_data_ref_into",
-      "emit_data_ref_into(ctx,t,kind,n.to_string())"
+      "emit_data_ref_into(ctx,t,kind,literal)"
     ],
     [
       "lower_expr",
@@ -1958,7 +1963,7 @@
   "map_fallback_routes": [],
   "take2_routing_sha256": "b1650954f4a7561a74585cf95f8896cbf504b7a828e957ddb4caaf2cc2d06c11",
   "source": {
-    "bytes": 437484,
-    "sha256": "f6691ac18f6b3c3f4b8a6a0b33b1deda661c717dace04fb8c2cb433e46c12b24"
+    "bytes": 441049,
+    "sha256": "e514e5e795bf8443df4eef86cc79657ef8a94260dd707f966c8fd7c44ec7c80d"
   }
 }

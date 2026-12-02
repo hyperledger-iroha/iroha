@@ -3,10 +3,13 @@
 pub mod error;
 /// Executable payloads backing transactions and triggers.
 pub mod executable;
+/// Enrollment records for the governed ML-DSA-87 transaction definition.
+pub mod mldsa87_enrollment;
 /// Transaction submission receipts.
 pub mod receipt;
 /// Signed transaction forms and helpers.
 pub mod signed;
+pub use signed::mldsa87;
 /// Ordered intent descriptors and signed inline attachment occurrences.
 pub mod signed_attachments;
 pub use crate::trigger::{DataTriggerSequence, DataTriggerStep};

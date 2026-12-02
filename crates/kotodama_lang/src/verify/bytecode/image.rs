@@ -246,8 +246,8 @@ impl Image {
             .get(parsed.code_offset..)
             .ok_or("the executable stream is out of range")?;
         let mut decoded = Vec::with_capacity(code.len() / 4);
-        for (at, bytes) in code.chunks_exact(4).enumerate() {
-            let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        for (at, &bytes) in code.as_chunks::<4>().0.iter().enumerate() {
+            let word = u32::from_le_bytes(bytes);
             let op = match engine {
                 IvmEngine::C10 => decode_c10(at, word),
                 IvmEngine::Baseline => decode_baseline(at, word),

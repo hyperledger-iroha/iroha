@@ -332,10 +332,10 @@ mod tests {
         let children = std::iter::repeat_with(leaf)
             .take(16_384)
             .collect::<Vec<_>>();
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned = children.clone();
         assert_eq!(children, cloned);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
     }
 
     #[test]

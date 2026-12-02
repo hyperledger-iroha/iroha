@@ -2782,8 +2782,16 @@
    "reason": "FIPS 204 ML-DSA polynomial arithmetic modulo 8380417 with the standard's zeta table, Montgomery form and rounding decomposition. The signature algorithm specifies it; it keeps its algorithm-specific owner.",
    "symbols": [
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "montgomery_reduce"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "ntt"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "invntt_tomont"},
+    {
+     "path": "crates/soranet_pq/src/mldsa_primitives.rs",
+     "symbol": "scalar_ntt",
+     "cfg": ["any(test, not(all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")))"]
+    },
+    {
+     "path": "crates/soranet_pq/src/mldsa_primitives.rs",
+     "symbol": "scalar_invntt_tomont",
+     "cfg": ["any(test, not(all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")))"]
+    },
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_pointwise_montgomery"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_add"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_sub"},
@@ -12313,7 +12321,17 @@
      "kind": "test",
      "literals": ["registered_hkdf_identifier_app"],
      "test_only": true
-    }
+    },
+    {"path": "formal/lean/Iroha/Isi/Identity/Claim.lean", "kind": "source_anchor", "literals": ["hkdf_identifier_execution_metadata_v1"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/Policy.lean", "kind": "source_anchor", "literals": ["g.backend == .hkdf"]},
+    {
+     "path": "formal/lean/Iroha/Isi/Identity/State.lean",
+     "kind": "source_anchor",
+     "literals": ["inductive Backend where | hkdf | bfvAffine | bfvProgrammed"]
+    },
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "kind": "source_anchor", "literals": ["def prog : Program := ⟨5, alice, .hkdf"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "kind": "source_anchor", "literals": ["⟨5, alice, .hkdf, false, .hkdf"]},
+    {"path": "formal/lean/report.json", "kind": "source_anchor", "literals": ["Iroha.Isi.Identity.Backend.hkdf"]}
    ],
    "consumer_evidence": [
     {
@@ -12415,8 +12433,13 @@
     {"path": "crates/iroha_crypto/src/kex/x25519.rs", "purpose": "X25519 session key derivation."},
     {
      "path": "crates/iroha_crypto/src/lib.rs",
-     "purpose": "Documentation of ML-DSA seed expansion on KeyPair.",
-     "evidence": "domain-separated HKDF-SHA-512 expansion"
+     "purpose": "KeyPair delegates ML-DSA-65 key generation from a seed to the ML-DSA-65 seed expansion owner.",
+     "evidence": "mldsa_seed::mldsa65::keypair_from_seed("
+    },
+    {
+     "path": "crates/iroha_crypto/src/mldsa87.rs",
+     "purpose": "ML-DSA-87 key generation expands secret seed material into a FIPS 204 seed under its suite-specific HKDF info.",
+     "evidence": "iroha:ml-dsa-87:fips204:keypair"
     },
     {"path": "crates/iroha_crypto/src/mldsa_seed.rs", "purpose": "ML-DSA key-generation seed expansion."},
     {"path": "crates/iroha_crypto/src/signature/bls/implementation.rs", "purpose": "BLS key-generation seed extraction."},
@@ -13063,6 +13086,16 @@
    "registered": false,
    "purpose": "Vendored upstream source metadata or generated table; preserved transport dependency, not a RAM-LFE artifact.",
    "evidence": {"path": "vendor/nearby/verify_source.py", "literal": "UPSTREAM.json"}
+  },
+  {
+   "path": "formal/lean/anchors.json",
+   "kind": "source_checked_inventory",
+   "evidence": {"path": "scripts/formal/isi_catalog.py", "literal": "ANCHORS = LEAN / \"anchors.json\""}
+  },
+  {
+   "path": "formal/lean/report.json",
+   "kind": "source_checked_inventory",
+   "evidence": {"path": "scripts/formal/isi_catalog.py", "literal": "REPORT = LEAN / \"report.json\""}
   }
  ],
  "generated_sdk_code": {
@@ -13111,6 +13144,7 @@
     {"path": "crates/iroha_crypto/src/hybrid.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},
     {"path": "crates/iroha_crypto/src/hybrid/fixed_owner_tests.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\"", "test"], "test_only": true},
     {"path": "crates/iroha_crypto/src/kex/x25519.rs", "patterns": ["hkdf"]},
+    {"path": "crates/iroha_crypto/src/mldsa87.rs", "patterns": ["hkdf"]},
     {"path": "crates/iroha_crypto/src/mldsa_seed.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},
     {"path": "crates/iroha_crypto/src/signature/bls/implementation.rs", "patterns": ["hkdf"], "cfg": ["feature = \"bls\""]},
     {"path": "crates/iroha_crypto/src/soranet/blinding.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},
@@ -15136,11 +15170,17 @@
    "component": "soranet_pq",
    "role": "distinct_arithmetic",
    "tasks": [],
-   "summary": "FIPS 204 ML-DSA polynomial arithmetic. The NEON source contains separate forward and inverse transforms. The crate currently calls the scalar module.",
+   "summary": "FIPS 204 ML-DSA polynomial arithmetic. With pqc enabled, simd selects the Arm NEON forward and inverse transforms on AArch64 targets with NEON. Other PQC builds use the scalar transforms. Verification supports streamed and caller-prepared public keys.",
    "files": [
     {"path": "crates/soranet_pq/src/mldsa_backend.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
-    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "patterns": ["ntt"]}
+    {
+     "path": "crates/soranet_pq/src/mldsa_ntt_neon.rs",
+     "patterns": ["ntt"],
+     "cfg": ["all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")", "feature = \"pqc\""]
+    },
+    {"path": "crates/soranet_pq/src/mldsa/prepared.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
+    {"path": "crates/soranet_pq/src/mldsa_verify.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]}
    ]
   },
   {
@@ -15962,8 +16002,7 @@
     {"path": "scripts/tests/soracloud_fhe_proof_validation_matrix_source_test.py", "patterns": ["bfv", "fhe"], "test_only": true},
     {"path": "scripts/tests/soracloud_full_bootstrap_proof_case_matrix_source_test.py", "patterns": ["bfv", "fhe"], "test_only": true},
     {"path": "scripts/zk_ams_prefix_nonzero_vectors_v1.py", "patterns": ["mkhe", "rns"]},
-    {"path": "scripts/zk_ams_security_estimator_v1.py", "patterns": ["mkhe"]},
-    {"path": "pytests/scripts/rust_ci_test.py", "patterns": ["fhe"], "test_only": true}
+    {"path": "scripts/zk_ams_security_estimator_v1.py", "patterns": ["mkhe"]}
    ]
   },
   {
@@ -16266,6 +16305,98 @@
    "tasks": ["C.8", "B.2"],
    "summary": "Ordinary acyclic FastPQ to iroha_fhe dependency and explicit integration-test registration for the canonical RNS relation.",
    "files": [{"path": "crates/fastpq_prover/Cargo.toml", "patterns": ["fhe", "rns"]}]
+  },
+  {
+   "id": "formal.lean.root",
+   "component": "formal/lean",
+   "role": "tooling",
+   "tasks": ["V.1"],
+   "summary": "The Lean build root imports the SoraCloud FHE instruction model.",
+   "files": [{"path": "formal/lean/Iroha.lean", "patterns": ["fhe"]}]
+  },
+  {
+   "id": "formal.lean.identity",
+   "component": "formal/lean",
+   "role": "tooling",
+   "tasks": ["R.6", "R.4"],
+   "summary": "Identity instruction models and their witnesses specify RAM-LFE program policy, plaintext HKDF selection and refusal of unsupported backends.",
+   "files": [
+    {"path": "formal/lean/Iroha/Isi/Identity/Catalog.lean", "patterns": ["ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/Claim.lean", "patterns": ["hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/Policy.lean", "patterns": ["hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/State.lean", "patterns": ["bfv", "hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "patterns": ["hkdf"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "patterns": ["hkdf", "ram_lfe"]}
+   ]
+  },
+  {
+   "id": "formal.lean.privacy_keys",
+   "component": "formal/lean",
+   "role": "tooling",
+   "tasks": ["C.5", "V.1"],
+   "summary": "Privacy registry and world-key models describe supported proof systems and the FHE/BFV key policy.",
+   "files": [
+    {"path": "formal/lean/Iroha/Isi/Privacy/Registry.lean", "patterns": ["mkhe"]},
+    {"path": "formal/lean/Iroha/Isi/Privacy/WorldKeyValidation.lean", "patterns": ["bfv", "fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Privacy/WorldKeys.lean", "patterns": ["fhe"]}
+   ]
+  },
+  {
+   "id": "formal.lean.bootle_witness",
+   "component": "formal/lean",
+   "role": "tooling",
+   "tasks": ["C.2", "P.13"],
+   "summary": "The issuer-policy witness uses the Bootle-Lantern negacyclic matrix convention.",
+   "files": [{"path": "formal/lean/Iroha/Isi/Witness/PrivacyBootle.lean", "patterns": ["negacyclic"]}]
+  },
+  {
+   "id": "formal.lean.registry_permissions",
+   "component": "formal/lean",
+   "role": "tooling",
+   "tasks": ["C.6", "C.7"],
+   "summary": "Registry models specify issuance, delegation and role membership for the SoraCloud FHE governance permission.",
+   "files": [
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionBuiltins.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionGrants.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionPolicy.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionRoles.lean", "patterns": ["fhe"]}
+   ]
+  },
+  {
+   "id": "formal.lean.soracloud",
+   "component": "formal/lean",
+   "role": "tooling",
+   "tasks": ["C.6", "C.7", "C.9"],
+   "summary": "The SoraCloud models and service witness specify service state, decryption policy and the first-release refusal of FHE registration, rotation and execution.",
+   "files": [
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Admit.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Base.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Decryption.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Deploy.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Family.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/FamilyReach.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Fhe.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/HostingTypes.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/LeaseRules.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Materials.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Reach.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/ServiceTypes.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/StateMutation.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Upgrade.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Witness.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/SoracloudService.lean", "patterns": ["fhe"]}
+   ]
+  },
+  {
+   "id": "formal.lean.corpus",
+   "component": "formal/lean",
+   "role": "inventory",
+   "tasks": ["V.1"],
+   "summary": "The Lean corpus records Rust source anchors and generated theorem, definition and witness names for the audited instruction models.",
+   "files": [
+    {"path": "formal/lean/anchors.json", "patterns": ["fhe", "mkhe", "ram_lfe"]},
+    {"path": "formal/lean/report.json", "patterns": ["fhe", "hkdf", "mkhe", "ram_lfe"]}
+   ]
   }
  ]
 }

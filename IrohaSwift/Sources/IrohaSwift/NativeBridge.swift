@@ -121,8 +121,8 @@ enum NoritoBridgeLoader {
     static let mldsaRequiredSymbols = [
         "soranet_mldsa_parameters",
         "soranet_mldsa_generate_keypair",
-        "soranet_mldsa_sign",
-        "soranet_mldsa_verify"
+        "soranet_mldsa_sign_with_context",
+        "soranet_mldsa_verify_with_context"
     ]
     static let chainDiscriminantScopeRequiredSymbols = [
         "connect_norito_chain_discriminant_scope_enter",
@@ -1239,11 +1239,13 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UInt32,
         UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafeMutablePointer<UInt8>?, UInt
     ) -> Int32
 
     private typealias MldsaVerifyFn = @convention(c) (
         UInt32,
+        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt
@@ -2001,8 +2003,8 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         let staticHandle = dlopen(nil, RTLD_NOW | RTLD_GLOBAL)
         guard let mldsaParameters = staticHandle.flatMap({ dlsym($0, "soranet_mldsa_parameters") }),
               let mldsaGenerateKeypair = staticHandle.flatMap({ dlsym($0, "soranet_mldsa_generate_keypair") }),
-              let mldsaSign = staticHandle.flatMap({ dlsym($0, "soranet_mldsa_sign") }),
-              let mldsaVerify = staticHandle.flatMap({ dlsym($0, "soranet_mldsa_verify") }) else {
+              let mldsaSign = staticHandle.flatMap({ dlsym($0, "soranet_mldsa_sign_with_context") }),
+              let mldsaVerify = staticHandle.flatMap({ dlsym($0, "soranet_mldsa_verify_with_context") }) else {
             self.loadedBridgeAbiVersion = nil
             NSLog("[NoritoNativeBridge] missing canonical ML-DSA exports")
             return
@@ -2869,12 +2871,12 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             } else {
                 self.mldsaGenerateKeypairFn = nil
             }
-            if let mldsaSignSymbol = dlsym(handle, "soranet_mldsa_sign") {
+            if let mldsaSignSymbol = dlsym(handle, "soranet_mldsa_sign_with_context") {
                 self.mldsaSignFn = unsafeBitCast(mldsaSignSymbol, to: MldsaSignFn.self)
             } else {
                 self.mldsaSignFn = nil
             }
-            if let mldsaVerifySymbol = dlsym(handle, "soranet_mldsa_verify") {
+            if let mldsaVerifySymbol = dlsym(handle, "soranet_mldsa_verify_with_context") {
                 self.mldsaVerifyFn = unsafeBitCast(mldsaVerifySymbol, to: MldsaVerifyFn.self)
             } else {
                 self.mldsaVerifyFn = nil
@@ -3317,7 +3319,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             return isSm2Available && hasAlgorithmEncoders && canParseSm2TransactionAuthority()
         case .secp256k1:
             return secp256k1Supported && hasAlgorithmEncoders
-        case .mlDsa, .mlDsa87:
+        case .mlDsa:
             return mldsaSupported && hasAlgorithmEncoders
         case .blsNormal, .blsSmall,
              .gost2012_256A, .gost2012_256B, .gost2012_256C,
@@ -6314,68 +6316,50 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
-    func mldsaSign(suiteId: UInt8, secretKey: Data, message: Data, signatureLength: Int) -> Data? {
+    func mldsaSign(suiteId: UInt8, secretKey: Data, context: Data, message: Data, signatureLength: Int) -> Data? {
         #if canImport(Darwin)
         guard let mldsaSignFn else { return nil }
         var signature = Data(repeating: 0, count: signatureLength)
-        let status = secretKey.withUnsafeBytes { skBuffer -> Int32 in
-            guard let skBase = skBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return message.withUnsafeBytes { msgBuffer -> Int32 in
-                guard let msgBase = msgBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                return signature.withUnsafeMutableBytes { sigBuffer -> Int32 in
-                    guard let sigBase = sigBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                    return mldsaSignFn(
-                        UInt32(suiteId),
-                        skBase,
-                        UInt(secretKey.count),
-                        msgBase,
-                        UInt(message.count),
-                        sigBase,
-                        UInt(signatureLength)
-                    )
+        let status = secretKey.withUnsafeBytes { sk in
+            context.withUnsafeBytes { ctx in
+                message.withUnsafeBytes { msg in
+                    signature.withUnsafeMutableBytes { sig in
+                        mldsaSignFn(UInt32(suiteId),
+                                    sk.bindMemory(to: UInt8.self).baseAddress, UInt(sk.count),
+                                    ctx.bindMemory(to: UInt8.self).baseAddress, UInt(ctx.count),
+                                    msg.bindMemory(to: UInt8.self).baseAddress, UInt(msg.count),
+                                    sig.bindMemory(to: UInt8.self).baseAddress, UInt(sig.count))
+                    }
                 }
             }
         }
-        guard status == 0 else { return nil }
-        return signature
+        return status == 0 ? signature : nil
         #else
         return nil
         #endif
     }
 
-    func mldsaVerify(suiteId: UInt8, publicKey: Data, message: Data, signature: Data) -> Bool? {
+    func mldsaVerify(suiteId: UInt8, publicKey: Data, context: Data = Data(), message: Data, signature: Data) -> Bool? {
         #if canImport(Darwin)
-        if let detachedResult = verifyDetached(
-            algorithm: .mlDsa,
-            publicKey: publicKey,
-            message: message,
-            signature: signature
-        ) {
-            return detachedResult
-        }
         guard let mldsaVerifyFn else { return nil }
-        let status = publicKey.withUnsafeBytes { pkBuffer -> Int32 in
-            guard let pkBase = pkBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return message.withUnsafeBytes { msgBuffer -> Int32 in
-                guard let msgBase = msgBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                return signature.withUnsafeBytes { sigBuffer -> Int32 in
-                    guard let sigBase = sigBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                    return mldsaVerifyFn(
-                        UInt32(suiteId),
-                        pkBase,
-                        UInt(publicKey.count),
-                        msgBase,
-                        UInt(message.count),
-                        sigBase,
-                        UInt(signature.count)
-                    )
+        let status = publicKey.withUnsafeBytes { pk in
+            context.withUnsafeBytes { ctx in
+                message.withUnsafeBytes { msg in
+                    signature.withUnsafeBytes { sig in
+                        mldsaVerifyFn(UInt32(suiteId),
+                                      pk.bindMemory(to: UInt8.self).baseAddress, UInt(pk.count),
+                                      ctx.bindMemory(to: UInt8.self).baseAddress, UInt(ctx.count),
+                                      msg.bindMemory(to: UInt8.self).baseAddress, UInt(msg.count),
+                                      sig.bindMemory(to: UInt8.self).baseAddress, UInt(sig.count))
+                    }
                 }
             }
         }
-        if status < 0 {
-            return nil
+        switch status {
+        case 0: return true
+        case -4, -6: return false // Invalid encoding or failed signature verification.
+        default: return nil
         }
-        return status == 0
         #else
         return nil
         #endif

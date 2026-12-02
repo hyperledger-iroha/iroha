@@ -966,3 +966,69 @@ fn native_cleanup_reservation_uses_only_the_matching_cuts_outstanding_locks() {
         ));
     }
 }
+
+#[test]
+fn governed_mldsa87_activation_and_restore_require_the_selected_action_geometry() {
+    use iroha_data_model::parameter::system::resource_coherence::TransactionAuthorizationGeometry;
+    let block = iroha_data_model::parameter::system::SumeragiParameters::default()
+        .max_block_bytes()
+        .get();
+    let world = scheduled_world([block; 3]);
+    let baseline = world.runtime_selection.view().get().clone();
+    let action = world
+        .view()
+        .privacy_consensus_policy()
+        .current_limits
+        .max_action_bytes;
+    let signatures = world.view().parameters().transaction().max_signatures();
+    let original = maximal_action_transaction_bytes(action, signatures).unwrap();
+    set_caps(&world, original, block);
+    validate_restored_policy(&world.view(), 2).unwrap();
+    crate::runtime::activate_additions_for_testing(
+        &world,
+        crate::runtime::catalog::additions::MLDSA87_TRANSACTION_KEYS.module,
+    )
+    .unwrap();
+    let selected = world.runtime_selection.view().get().clone();
+    let definition = crate::runtime::mldsa87_transaction::selected_definition(&selected, 3)
+        .unwrap()
+        .unwrap();
+    let required = TransactionAuthorizationGeometry::MlDsa87(definition)
+        .maximal_action_transaction_bytes(action, signatures)
+        .unwrap();
+    let shortfall = |cap| ResourceCoherenceError::PrivacyActionContextExceedsTransaction {
+        max_action_bytes: action,
+        max_signatures: signatures.get(),
+        required_transaction_bytes: required,
+        max_transaction_bytes: cap,
+    };
+    let transition_error = |cap| {
+        format!(
+            "selected transaction resource limits at height 3: {}",
+            shortfall(cap)
+        )
+    };
+    assert_eq!(
+        check_authorization_transition(&world.view(), &baseline, &selected, 3),
+        Err(transition_error(original))
+    );
+    assert_eq!(
+        validate_restored_policy(&world.view(), 2),
+        Err(PolicyCoherenceError::Effective(
+            SuccessorResourceCoherenceError::AtHeight {
+                effective_height: 3,
+                error: shortfall(original)
+            }
+        ))
+    );
+    assert!(check_authorization_transition(&world.view(), &selected, &baseline, 3).is_ok());
+    set_caps(&world, required - 1, block);
+    assert_eq!(
+        check_authorization_transition(&world.view(), &baseline, &selected, 3),
+        Err(transition_error(required - 1))
+    );
+    set_caps(&world, required, block);
+    check_authorization_transition(&world.view(), &baseline, &selected, 3).unwrap();
+    validate_final_policy(&world.view(), 2).unwrap();
+    validate_restored_policy(&world.view(), 2).unwrap();
+}

@@ -87,7 +87,7 @@ fn signerless_acceptance_has_no_stateless_verdict_and_no_lane_carries_a_ballot()
     }
     // A lane block that carries one is refused with a verdict.
     assert!(matches!(
-        StatelessChecks::new(network).check(&entry, 0),
+        StatelessChecks::new(network).check(&entry, 0, crate::sumeragi::lanes::LaneTransactionAuthorization::Original),
         Err(ExecutionAttemptError::Rejected(reason))
             if reason == "an anonymous ballot executes only on the global chain"
     ));

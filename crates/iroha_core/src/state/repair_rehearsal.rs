@@ -238,7 +238,7 @@ fn authenticate<'a>(
     input: &'a TransactionEntrypoint,
 ) -> Result<AcceptedTransaction<'a>, String> {
     let parameters = block.world.parameters.get();
-    let accepted = AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+    let accepted = AcceptedTransaction::accept_borrowed_at_root(
         input,
         &block.network_id,
         parameters.sumeragi().max_clock_drift(),
@@ -248,6 +248,8 @@ fn authenticate<'a>(
             .map_err(|error| error.to_string())?,
         block._curr_block.creation_time(),
         false,
+        block.world.runtime_selection.get(),
+        block._curr_block.height().get(),
     )
     .map_err(crate::tx::execution_attempt_from_admission_failure)
     .map_err(|error| error.to_string())?;

@@ -117,6 +117,8 @@ client = create_torii_client(
 )
 ```
 
+The native extension exposes `iroha_python.MlDsa87KeyPair` for standalone FIPS 204 signing. Use `from_fips_seed(seed)` with a 32-byte seed, or `from_private_key(raw)` to import an expanded key. Sign with `pair.sign(context, message)` and verify with `MlDsa87KeyPair.verify(pair.public_key, context, message, signature)`.
+
 ### First-release defaults
 
 - Torii base URLs are origins, request paths stay on that origin, and redirects

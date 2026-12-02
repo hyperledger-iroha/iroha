@@ -297,6 +297,14 @@ export function sm2PublicKeyMultihash() {
   return unsupported("sm2PublicKeyMultihash");
 }
 
+/** The raw ML-DSA-87 suite requires the native crypto backend. */
+export const mlDsa87 = Object.freeze({
+  generate: () => unsupported("mlDsa87.generate"),
+  fromFipsSeed: () => unsupported("mlDsa87.fromFipsSeed"),
+  fromPrivateKey: () => unsupported("mlDsa87.fromPrivateKey"),
+  verify: () => unsupported("mlDsa87.verify"),
+});
+
 export function signSm2() {
   return unsupported("signSm2");
 }

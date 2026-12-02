@@ -166,7 +166,8 @@ isi "iroha.set_parameter" / "Custom" where
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_alias_dataspace_bootstrap_grant(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_hijiri_parameters(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_da_ingest_admission_policy(",
-    "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events("]
+    "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events(",
+    "crates/iroha_core/src/state/parameter_publication.rs::pub(crate) fn install_parameter_change("]
   model := setCustom
   characterization := [setCustom_ok]
   effects := [setCustom_within]

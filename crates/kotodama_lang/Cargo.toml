@@ -24,6 +24,7 @@ ivm_artifact_admission = { path = "../ivm_artifact_admission" }
 kotodama_surface = { path = "../kotodama_surface" }
 kotodama_verify = { path = "../kotodama_verify" }
 norito = { path = "../norito", default-features = false, features = ["node-codec"] }
+rayon.workspace = true
 
 [[test]]
 name = "kotodama_integration"

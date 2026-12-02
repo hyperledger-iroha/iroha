@@ -153,13 +153,60 @@ fn committed_authority(
     Ok(committed)
 }
 
-/// Scope review of only the two new typed instruction carriers. Normal execution still consumes
+/// Scope review of signed child administration and explicitly rebound retirement. Administration consumes
 /// the exact direct source and verifies the certificate or current validator signature.
 pub(crate) fn review_scope(
     instruction: &iroha_data_model::isi::InstructionBox,
     state: &mut StateTransaction<'_, '_>,
 ) -> Option<Result<(), ValidationFail>> {
     let any = instruction.as_any();
+    use iroha_data_model::isi::{
+        runtime_boundary::RaiseRuntimeStartupFloorV1, runtime_retirement::RetireRuntimeDefinitionV1,
+    };
+    let retirement = if let Some(raise) = any.downcast_ref::<RaiseRuntimeStartupFloorV1>() {
+        Some((
+            RaiseRuntimeStartupFloorV1::WIRE_ID,
+            Some(raise.floor.network),
+        ))
+    } else if any.is::<RetireRuntimeDefinitionV1>() {
+        Some((RetireRuntimeDefinitionV1::WIRE_ID, None))
+    } else {
+        None
+    };
+    if let Some((wire, floor_network)) = retirement {
+        // Already-selected ordinary floor and retirement bindings retain their original scope.
+        // Native execution checks the binding and its restrictions again before dispatch.
+        let selection = state.world.runtime_selection.get();
+        let index = selection
+            .bindings
+            .binary_search_by(|b| b.wire_id.as_str().cmp(wire))
+            .ok()?;
+        let id = selection.bindings[index].implementation;
+        let catalog = match super::release_catalog() {
+            Ok(catalog) => catalog,
+            Err(error) => return Some(Err(ValidationFail::NotPermitted(error.to_string()))),
+        };
+        if catalog.native_module(&id) != Some(super::catalog::child_retirement::MODULE)
+            || catalog.definitions.get(&id) != state.world.runtime_definitions.get(&id)
+        {
+            return None;
+        }
+        if !core::ptr::eq(selection, state.world.runtime_selection.canonical()) {
+            return Some(Err(ValidationFail::NotPermitted(
+                "child retirement requires the ordinary root execution context".into(),
+            )));
+        }
+        return Some((|| {
+            let authority = committed_authority(state)
+                .map_err(|error| ValidationFail::NotPermitted(error.to_string()))?;
+            if floor_network.is_some_and(|network| network != authority.root.network) {
+                return Err(ValidationFail::NotPermitted(
+                    "startup floor names another child network".into(),
+                ));
+            }
+            Ok(())
+        })());
+    }
     let expected = if let Some(action) = any.downcast_ref::<AuthorizeChildRuntimeActionV1>() {
         Some((
             action.certificate.plan.root.network,

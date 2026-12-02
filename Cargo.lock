@@ -5640,6 +5640,7 @@ dependencies = [
  "iroha_core_zk",
  "iroha_crypto",
  "iroha_data_model",
+ "iroha_deploy",
  "iroha_executor_data_model",
  "iroha_fs",
  "iroha_genesis",
@@ -5654,8 +5655,10 @@ dependencies = [
  "nix 0.31.3",
  "norito",
  "rand 0.10.3",
+ "rcgen",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -6330,6 +6333,7 @@ dependencies = [
  "kotodama_surface",
  "kotodama_verify",
  "norito",
+ "rayon",
 ]
 
 [[package]]
@@ -12573,9 +12577,9 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.9.1"
+version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
  "zeroize_derive",
 ]

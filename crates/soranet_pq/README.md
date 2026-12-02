@@ -414,6 +414,8 @@ cbindgen --config crates/soranet_pq/cbindgen.toml \
          --output crates/soranet_pq/include/soranet_pq.h
 ```
 
+The C entry points `soranet_mldsa_sign_with_context` and `soranet_mldsa_verify_with_context` take a FIPS 204 context of 0 through 255 bytes. The context has its own pointer and length. The sign and verify functions without a context argument use the empty context.
+
 The generated header exposes the `soranet_mlkem_*` and `soranet_mldsa_*` entry
 points alongside the shared error codes used throughout the C ABI. Buffer
 lengths use `size_t` on every platform. Writable buffers and scalar outputs

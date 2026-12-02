@@ -866,8 +866,18 @@ continues to require its receipt carrier at the registry's exact current cursor.
 
 The ignored Core tests in
 `runtime/retirement/source_candidate/tests/certified/rehearsal` implement one concrete isolated
-rehearsal for the unused account signing-key native owner. The original test keeps the reviewed
-source handles and genuine parent/registered-child retirement joins alive while it stages a
+rehearsal for the unused account signing-key native owner. The founded child submits a signed
+schedule under its genesis administrator policy to activate `iroha.runtime.child_retirement.v1`.
+The draft includes the retirement service when needed and rebinds the startup-floor and
+finalization instructions together. A restriction on either predecessor prevents rebinding.
+The original instruction bindings continue to refuse private roots. The child floor requires
+the signatures of every current validator over the local network and committed block.
+Finalization requires a permanent governed exclusion, a sufficient effective floor, and no
+remaining execution or obligation dependency. The child approves missing descriptors and
+authorizes the exclusions through separate signed schedules.
+
+The original test keeps the reviewed source handles and genuine parent/registered-child
+retirement joins alive while it stages a
 separate source tree, builds its Core test binary, and invokes the candidate-linked consumer.
 Only the extracted `account_signing_key/execute.rs` is omitted. Exact reviewed edits remove its
 module and dispatch hooks and executable-support advertising; the public reader, instruction and

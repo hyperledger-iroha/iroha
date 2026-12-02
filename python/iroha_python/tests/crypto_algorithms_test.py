@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from array import array
+from hashlib import sha256
 from typing import Any
 
 import pytest
@@ -16,7 +17,6 @@ from iroha_python.crypto import (
     GOST_3410_2012_512_PARAMSET_A_ALGORITHM,
     GOST_3410_2012_512_PARAMSET_B_ALGORITHM,
     ML_DSA_ALGORITHM,
-    ML_DSA_87_ALGORITHM,
     PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES,
     PRIVACY_COMPILED_PROFILE_CATALOG_VALIDATION_STATUS_V1,
     PRIVACY_REQUIRED_BRIDGE_ABI_VERSION,
@@ -54,7 +54,6 @@ EXPECTED_ALGORITHMS = (
     BLS_NORMAL_ALGORITHM,
     BLS_SMALL_ALGORITHM,
     SM2_ALGORITHM,
-    ML_DSA_87_ALGORITHM,
 )
 
 
@@ -825,3 +824,23 @@ def test_vega_device_digest_preserves_compiled_profile_unavailability(
             bytes([0xC3]) * 32,
         )
     assert "invalid Vega device-authentication statement" not in str(error.value)
+
+def test_standalone_mldsa87_uses_fips_seed_and_explicit_context() -> None:
+    # ACVP ML-DSA-keyGen-FIPS204, test case 51.
+    from iroha_python import MlDsa87KeyPair
+
+    seed = bytes.fromhex("a16f5b0796703e2d1a0140a35cbf36efabe70e752ba59b6a9a0e9c4b05302f73")
+    pair = MlDsa87KeyPair.from_fips_seed(seed)
+    assert sha256(pair.public_key).hexdigest() == "33f49649f05ec2fc3b050007b18ade043bbc8d1c0ded03a269d540486daaa5f4"
+    context = b"iroha:transaction:ml-dsa-87:authorization:v1"
+    signature = pair.sign(context, b"message")
+    assert len(signature) == 4627
+    assert MlDsa87KeyPair.verify(pair.public_key, context, b"message", signature)
+    assert not MlDsa87KeyPair.verify(pair.public_key, b"", b"message", signature)
+    assert not MlDsa87KeyPair.verify(pair.public_key, context, b"changed", signature)
+    assert not MlDsa87KeyPair.verify(pair.public_key, context, b"message", signature[:-1])
+    assert len(MlDsa87KeyPair.generate().public_key) == 2592
+    with pytest.raises(ValueError):
+        MlDsa87KeyPair.from_private_key(bytes(4896))
+    with pytest.raises(ValueError):
+        pair.sign(bytes(256), b"")

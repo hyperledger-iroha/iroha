@@ -734,63 +734,79 @@ impl Function {
         Ok(changed)
     }
     fn into_ir(self) -> Result<ir::Function, String> {
-        let mut values = BTreeSet::new();
+        // Verification establishes one definition per value. Assign temporaries in ascending
+        // value order without allocating by the largest identity in a sparse function.
+        let slots = value_index_capacity(&self.blocks);
+        let mut indexed = vec![None; slots];
+        let mut sparse = Vec::new();
+        let mut mark = |value: Value| {
+            if let Some(slot) = indexed.get_mut(value.0) {
+                *slot = Some(Temp(0));
+            } else {
+                sparse.push(value);
+            }
+        };
+        let mut output_lengths = Vec::with_capacity(self.blocks.len());
         for block in &self.blocks {
             for phi in &block.phis {
-                values.insert(phi.destination);
-                values.extend(phi.inputs.iter().map(|input| input.value));
+                mark(phi.destination);
             }
+            let mut source = None;
+            let mut output_len = block.instructions.len();
             for instruction in &block.instructions {
-                visit_instr_uses(instruction.as_ir(), |encoded| {
-                    values.insert(Value::decode(encoded));
-                });
-                visit_instr_defs(instruction.as_ir(), |encoded| {
-                    values.insert(Value::decode(encoded));
-                });
+                output_len += usize::from(source != instruction.1);
+                source = instruction.1;
+                visit_instr_defs(instruction.as_ir(), |encoded| mark(Value::decode(encoded)));
             }
-            visit_terminator_uses(block.terminator.as_ir(), |encoded| {
-                values.insert(Value::decode(encoded));
-            });
+            output_lengths.push(output_len + usize::from(source != block.terminator.1));
         }
-        let value_temps = values
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| (value, Temp(index)))
-            .collect::<BTreeMap<_, _>>();
-        let mut next_temp = value_temps.len();
+        let mut indexed_count = 0;
+        for slot in indexed.iter_mut().flatten() {
+            *slot = Temp(indexed_count);
+            indexed_count += 1;
+        }
+        sparse.sort_unstable();
+        let lookup = |value: Value| match indexed.get(value.0) {
+            Some(slot) => *slot,
+            None => sparse
+                .binary_search(&value)
+                .ok()
+                .map(|i| Temp(indexed_count + i)),
+        };
+        let mut next_temp = indexed_count + sparse.len();
         let mut edge_copies = BTreeMap::<(usize, usize), Vec<(Temp, Temp)>>::new();
         for block in &self.blocks {
             for phi in &block.phis {
-                let destination = value_temp(&value_temps, phi.destination)?;
+                let destination = value_temp(lookup, phi.destination)?;
                 for input in &phi.inputs {
                     edge_copies
                         .entry((input.predecessor.0, block.label.0))
                         .or_default()
-                        .push((destination, value_temp(&value_temps, input.value)?));
+                        .push((destination, value_temp(lookup, input.value)?));
                 }
             }
         }
         let mut blocks = self
             .blocks
             .into_iter()
-            .map(|block| {
-                let mut instructions = Vec::new();
+            .zip(output_lengths)
+            .map(|(block, output_len)| {
+                let mut instructions = Vec::with_capacity(output_len);
                 let mut source = None;
                 for instruction in block.instructions {
                     if source != instruction.1 {
                         source = instruction.1;
                         instructions.push(ir::Instr::Source(source));
                     }
-                    instructions.push(instruction.into_ir());
-                }
-                for instruction in &mut instructions {
-                    rewrite_instruction_values(instruction, &value_temps)?;
+                    let mut operation = instruction.into_ir();
+                    rewrite_instruction_values(&mut operation, lookup)?;
+                    instructions.push(operation);
                 }
                 if source != block.terminator.1 {
                     instructions.push(ir::Instr::Source(block.terminator.1));
                 }
                 let mut terminator = block.terminator.into_ir();
-                rewrite_terminator_values(&mut terminator, &value_temps)?;
+                rewrite_terminator_values(&mut terminator, lookup)?;
                 Ok(ir::BasicBlock {
                     label: block.label,
                     instrs: instructions,
@@ -885,7 +901,7 @@ impl Function {
                 .iter()
                 .map(|block| (block.label, block.terminator.as_ir())),
         )?;
-        let mut definitions = HashMap::<Value, DefinitionSite>::new();
+        let mut definitions = DefinitionSites::new(&self.blocks);
         for (block_index, block) in self.blocks.iter().enumerate() {
             let mut phi_variables = HashSet::with_capacity(block.phis.len());
             let expected_predecessors = cfg.predecessor_labels(block_index);
@@ -902,12 +918,7 @@ impl Function {
                         block.label, phi.variable
                     ));
                 }
-                insert_definition(
-                    &mut definitions,
-                    phi.destination,
-                    block_index,
-                    DefinitionPosition::Phi,
-                )?;
+                definitions.insert(phi.destination, block_index, DefinitionPosition::Phi)?;
                 let actual_predecessors = phi
                     .inputs
                     .iter()
@@ -925,13 +936,13 @@ impl Function {
                 let mut failure = None;
                 visit_instr_defs(instruction.as_ir(), |encoded| {
                     if failure.is_none() {
-                        failure = insert_definition(
-                            &mut definitions,
-                            Value::decode(encoded),
-                            block_index,
-                            DefinitionPosition::Instruction(instruction_index),
-                        )
-                        .err();
+                        failure = definitions
+                            .insert(
+                                Value::decode(encoded),
+                                block_index,
+                                DefinitionPosition::Instruction(instruction_index),
+                            )
+                            .err();
                     }
                 });
                 if let Some(error) = failure {
@@ -1854,15 +1865,12 @@ fn ensure_entry_preheader(function: &mut ir::Function) -> Result<(), String> {
     function.entry = label;
     Ok(())
 }
-fn value_temp(values: &BTreeMap<Value, Temp>, value: Value) -> Result<Temp, String> {
-    values
-        .get(&value)
-        .copied()
-        .ok_or_else(|| format!("missing lowering temporary for SSA value {value:?}"))
+fn value_temp(lookup: impl Fn(Value) -> Option<Temp>, value: Value) -> Result<Temp, String> {
+    lookup(value).ok_or_else(|| format!("missing lowering temporary for SSA value {value:?}"))
 }
 fn rewrite_instruction_values(
     instruction: &mut ir::Instr,
-    values: &BTreeMap<Value, Temp>,
+    lookup: impl Fn(Value) -> Option<Temp>,
 ) -> Result<(), String> {
     let mut expected_uses = 0usize;
     let mut expected_definitions = 0usize;
@@ -1873,7 +1881,7 @@ fn rewrite_instruction_values(
         if failure.is_some() {
             return;
         }
-        match value_temp(values, Value::decode(*encoded)) {
+        match value_temp(&lookup, Value::decode(*encoded)) {
             Ok(temp) => *encoded = temp,
             Err(error) => failure = Some(error),
         }
@@ -1898,7 +1906,7 @@ fn rewrite_instruction_values(
 }
 fn rewrite_terminator_values(
     terminator: &mut ir::Terminator,
-    values: &BTreeMap<Value, Temp>,
+    lookup: impl Fn(Value) -> Option<Temp>,
 ) -> Result<(), String> {
     let mut expected = 0usize;
     visit_terminator_uses(terminator, |_| expected += 1);
@@ -1909,7 +1917,7 @@ fn rewrite_terminator_values(
         if failure.is_some() {
             return;
         }
-        match value_temp(values, Value::decode(*encoded)) {
+        match value_temp(&lookup, Value::decode(*encoded)) {
             Ok(temp) => *encoded = temp,
             Err(error) => failure = Some(error),
         }
@@ -2025,28 +2033,59 @@ enum UsePosition {
     Terminator,
     Edge,
 }
-fn insert_definition(
-    definitions: &mut HashMap<Value, DefinitionSite>,
-    value: Value,
-    block: usize,
-    position: DefinitionPosition,
-) -> Result<(), String> {
-    if definitions
-        .insert(value, DefinitionSite { block, position })
-        .is_some()
-    {
-        return Err(format!("SSA value {value:?} is defined more than once"));
+/// Bound an SSA value index by the input size even when optimization leaves large gaps.
+fn value_index_capacity(blocks: &[BasicBlock]) -> usize {
+    blocks
+        .iter()
+        .map(|block| block.phis.len() + block.instructions.len())
+        .sum()
+}
+
+/// Renaming normally assigns consecutive values. Bound the index by the
+/// instruction and Phi count so sparse values from optimization or multi-result
+/// instructions never make the verifier allocate by operand identity.
+struct DefinitionSites {
+    indexed: Vec<Option<DefinitionSite>>,
+    sparse: HashMap<Value, DefinitionSite>,
+}
+impl DefinitionSites {
+    fn new(blocks: &[BasicBlock]) -> Self {
+        Self {
+            indexed: vec![None; value_index_capacity(blocks)],
+            sparse: HashMap::new(),
+        }
     }
-    Ok(())
+    fn insert(
+        &mut self,
+        value: Value,
+        block: usize,
+        position: DefinitionPosition,
+    ) -> Result<(), String> {
+        let site = DefinitionSite { block, position };
+        let previous = match self.indexed.get_mut(value.0) {
+            Some(slot) => slot.replace(site),
+            None => self.sparse.insert(value, site),
+        };
+        if previous.is_some() {
+            return Err(format!("SSA value {value:?} is defined more than once"));
+        }
+        Ok(())
+    }
+    fn get(&self, value: Value) -> Option<DefinitionSite> {
+        match self.indexed.get(value.0) {
+            Some(slot) => *slot,
+            None => self.sparse.get(&value).copied(),
+        }
+    }
 }
 fn verify_use(
-    definitions: &HashMap<Value, DefinitionSite>,
+    definitions: &DefinitionSites,
     cfg: &Cfg,
     value: Value,
     use_block: usize,
     use_position: UsePosition,
 ) -> Result<(), String> {
-    let Some(definition) = definitions.get(&value).copied() else {
+    let Some(definition) = definitions.get(value) else {
         return Err(format!("SSA value {value:?} is used without a definition"));
     };
     if definition.block != use_block {
@@ -2305,6 +2344,12 @@ impl Cfg {
     }
 }
 fn place_phi_variables(blocks: &[ir::BasicBlock], cfg: &Cfg) -> Vec<BTreeSet<usize>> {
+    let mut result = vec![BTreeSet::new(); blocks.len()];
+    // Phi placement can only add variables at a dominance frontier. On a
+    // graph without joins, renaming alone establishes reaching definitions.
+    if cfg.dominance_frontier.iter().all(BTreeSet::is_empty) {
+        return result;
+    }
     let live_in = lowering_liveness(blocks, cfg);
     let mut definition_blocks = BTreeMap::<usize, BTreeSet<usize>>::new();
     for (block_index, block) in blocks.iter().enumerate() {
@@ -2317,7 +2362,6 @@ fn place_phi_variables(blocks: &[ir::BasicBlock], cfg: &Cfg) -> Vec<BTreeSet<usi
             });
         }
     }
-    let mut result = vec![BTreeSet::new(); blocks.len()];
     for (variable, definitions) in definition_blocks {
         let mut work = definitions.clone();
         while let Some(block) = work.pop_first() {
@@ -3520,6 +3564,230 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn sparse_ssa_definitions_use_sorted_dense_indices_for_every_operand() {
+        let high = Value(usize::MAX).encoded();
+        let low = Value(0).encoded();
+        let program = Program {
+            functions: vec![SsaFunction {
+                name: "sparse".to_owned(),
+                params: Vec::new(),
+                entry: Label(0),
+                location: SourceLocation { line: 1, column: 1 },
+                blocks: vec![SsaBlock {
+                    label: Label(0),
+                    phis: Vec::new(),
+                    instructions: vec![
+                        ValueInstruction::new(Instr::Const {
+                            dest: high,
+                            value: 1,
+                        }),
+                        ValueInstruction::new(Instr::Const {
+                            dest: low,
+                            value: 2,
+                        }),
+                    ],
+                    terminator: ValueTerminator::new(Terminator::Return2(high, low)),
+                }],
+            }],
+        };
+        let block = &program.into_ir().unwrap().functions[0].blocks[0];
+        assert_eq!(
+            block.instrs,
+            [
+                Instr::Const {
+                    dest: Temp(1),
+                    value: 1
+                },
+                Instr::Const {
+                    dest: Temp(0),
+                    value: 2
+                }
+            ]
+        );
+        assert_eq!(block.terminator, Terminator::Return2(Temp(1), Temp(0)));
+    }
+
+    #[test]
+    fn de_ssa_compacts_gapped_values_and_retains_source_changes() {
+        use crate::source::{SourceId, SourceRange, TextRange};
+
+        let source = Some(SourceRange::new(SourceId(1), TextRange::new(10, 20)));
+        let constants = [
+            (usize::MAX, None),
+            (3, source),
+            (0, source),
+            (usize::MAX - 1, None),
+            (5, None),
+            (2, source),
+        ];
+        let block = SsaBlock {
+            label: Label(1),
+            phis: Vec::new(),
+            instructions: constants
+                .into_iter()
+                .enumerate()
+                .map(|(value, (id, source))| {
+                    ValueInstruction(
+                        Instr::Const {
+                            dest: Temp(id),
+                            value: value as i64,
+                        },
+                        source,
+                    )
+                })
+                .collect(),
+            terminator: ValueTerminator(Terminator::Return2(Temp(usize::MAX), Temp(2)), None),
+        };
+        let program = Program {
+            functions: vec![SsaFunction {
+                name: "gapped".into(),
+                params: Vec::new(),
+                blocks: vec![block],
+                entry: Label(1),
+                location: SourceLocation { line: 1, column: 1 },
+            }],
+        };
+        let lowered = program.into_ir().expect("verified gapped values");
+        let block = &lowered.functions[0].blocks[0];
+        assert_eq!(
+            block.instrs,
+            [
+                Instr::Const {
+                    dest: Temp(5),
+                    value: 0
+                },
+                Instr::Source(source),
+                Instr::Const {
+                    dest: Temp(2),
+                    value: 1
+                },
+                Instr::Const {
+                    dest: Temp(0),
+                    value: 2
+                },
+                Instr::Source(None),
+                Instr::Const {
+                    dest: Temp(4),
+                    value: 3
+                },
+                Instr::Const {
+                    dest: Temp(3),
+                    value: 4
+                },
+                Instr::Source(source),
+                Instr::Const {
+                    dest: Temp(1),
+                    value: 5
+                },
+                Instr::Source(None),
+            ]
+        );
+        assert_eq!(block.terminator, Terminator::Return2(Temp(5), Temp(1)));
+    }
+
+    #[test]
+    fn verification_checks_duplicate_and_missing_values_at_both_index_boundaries() {
+        let mut program = Program::from_ir(IrProgram {
+            functions: vec![function(vec![BasicBlock {
+                label: Label(0),
+                instrs: vec![
+                    Instr::Const {
+                        dest: Temp(0),
+                        value: 3,
+                    },
+                    Instr::Const {
+                        dest: Temp(1),
+                        value: 5,
+                    },
+                ],
+                terminator: Terminator::Return2(Temp(0), Temp(1)),
+            }])],
+        })
+        .unwrap();
+        for value in [1, 2, usize::MAX] {
+            let block = &mut program.functions[0].blocks[0];
+            block.instructions[0] = ValueInstruction::new(Instr::Const {
+                dest: Temp(0),
+                value: 3,
+            });
+            block.instructions[1] = ValueInstruction::new(Instr::Const {
+                dest: Temp(value),
+                value: 5,
+            });
+            block.terminator = ValueTerminator::new(Terminator::Return2(Temp(0), Temp(value)));
+            program.verify().unwrap();
+
+            program.functions[0].blocks[0].instructions[0] = ValueInstruction::new(Instr::Const {
+                dest: Temp(value),
+                value: 3,
+            });
+            assert!(
+                program
+                    .verify()
+                    .unwrap_err()
+                    .contains("defined more than once")
+            );
+
+            let block = &mut program.functions[0].blocks[0];
+            block.instructions[0] = ValueInstruction::new(Instr::Const {
+                dest: Temp(0),
+                value: 3,
+            });
+            block.instructions[1] = ValueInstruction::new(Instr::Const {
+                dest: Temp(3),
+                value: 5,
+            });
+            assert!(
+                program
+                    .verify()
+                    .unwrap_err()
+                    .contains("used without a definition")
+            );
+        }
+    }
+
+    #[test]
+    fn separate_branch_returns_only_see_their_own_reaching_definitions() {
+        let make = |other_value| IrProgram {
+            functions: vec![function(vec![
+                BasicBlock {
+                    label: Label(0),
+                    instrs: vec![Instr::Const {
+                        dest: Temp(0),
+                        value: 1,
+                    }],
+                    terminator: Terminator::Branch {
+                        cond: Temp(0),
+                        then_bb: Label(1),
+                        else_bb: Label(2),
+                    },
+                },
+                BasicBlock {
+                    label: Label(1),
+                    instrs: vec![Instr::Const {
+                        dest: Temp(1),
+                        value: 7,
+                    }],
+                    terminator: Terminator::Return(Some(Temp(1))),
+                },
+                BasicBlock {
+                    label: Label(2),
+                    instrs: Vec::new(),
+                    terminator: Terminator::Return(Some(other_value)),
+                },
+            ])],
+        };
+        let program = Program::from_ir(make(Temp(0))).unwrap();
+        assert_eq!(program.phi_count(), 0);
+        assert_eq!(program.into_ir().unwrap().functions[0].blocks.len(), 3);
+        assert!(
+            Program::from_ir(make(Temp(1)))
+                .unwrap_err()
+                .contains("used before definition")
+        );
+    }
+
     fn named_function(name: &str, blocks: Vec<BasicBlock>) -> Function {
         let mut function = function(blocks);
         function.name = name.to_owned();

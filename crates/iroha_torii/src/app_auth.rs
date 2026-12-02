@@ -140,7 +140,7 @@ const CANONICAL_REQUEST_WITNESS_MAX_SIGNATURES_V1: usize = 64;
 pub const CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1: usize = 3 * 1024 * 1024 / 4;
 /// Largest detached signature payload supported by the canonical V1 verifier.
 pub const CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1: usize =
-    Algorithm::MlDsa87.signature_payload_len();
+    Algorithm::MlDsa.signature_payload_len();
 /// HTTP request types used for canonical signing.
 pub use axum::http::{Method, Uri};
 #[cfg(test)]
@@ -1515,8 +1515,8 @@ fn checked_app_auth_signature_from_bytes(
                 )))
             })
         }
-        Ok(suite @ (Algorithm::MlDsa | Algorithm::MlDsa87)) => {
-            iroha_crypto::mldsa_parse_signature(suite, signature_bytes).map_err(|err| {
+        Ok(Algorithm::MlDsa) => {
+            iroha_crypto::mldsa65_parse_signature(signature_bytes).map_err(|err| {
                 crate::Error::Query(ValidationFail::NotPermitted(format!(
                     "invalid {signature_context}: ML-DSA signature failed admission: {err}"
                 )))
@@ -1555,15 +1555,13 @@ fn validate_app_auth_signature_for_signer(
                     "invalid {signature_context}: Ed25519 signature failed admission: {err}"
                 )))
             }),
-        Ok(suite @ (Algorithm::MlDsa | Algorithm::MlDsa87)) => {
-            iroha_crypto::mldsa_parse_signature(suite, signature.payload())
-                .map(|_| ())
-                .map_err(|err| {
-                    crate::Error::Query(ValidationFail::NotPermitted(format!(
-                        "invalid {signature_context}: ML-DSA signature failed admission: {err}"
-                    )))
-                })
-        }
+        Ok(Algorithm::MlDsa) => iroha_crypto::mldsa65_parse_signature(signature.payload())
+            .map(|_| ())
+            .map_err(|err| {
+                crate::Error::Query(ValidationFail::NotPermitted(format!(
+                    "invalid {signature_context}: ML-DSA signature failed admission: {err}"
+                )))
+            }),
         _ => Ok(()),
     }
 }

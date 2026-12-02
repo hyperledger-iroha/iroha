@@ -9,7 +9,7 @@ use norito::{
     derive::{JsonDeserialize, JsonSerialize},
     json,
 };
-use std::{borrow::ToOwned, string::String, vec::Vec};
+use std::{borrow::ToOwned, string::String};
 #[derive(Debug, IntoSchema)]
 pub enum CustomInstructionBox {
     MintAssetForAllAccounts(MintAssetForAllAccounts),

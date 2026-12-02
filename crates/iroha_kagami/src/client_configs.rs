@@ -44,7 +44,7 @@ pub struct Args {
     /// Base client config to copy the chain, exact network identity, account network context, Torii URL, and credentials from.
     #[arg(long, value_name = "PATH")]
     base_config: PathBuf,
-    /// Output directory for generated client configs (default: <base-config-dir>/clients).
+    /// Output directory for generated client configs (defaults to the clients subdirectory beside the base config).
     #[arg(long, value_name = "DIR")]
     out_dir: Option<PathBuf>,
     /// A 32-byte secret master seed encoded as 64 hexadecimal characters.

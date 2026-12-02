@@ -19,7 +19,6 @@ class SigningAlgorithmTest {
             8 to "gost3410-2012-512-paramset-a",
             9 to "gost3410-2012-512-paramset-b",
             10 to "sm2",
-            11 to "ml-dsa-87",
         )
 
         assertEquals(expected, SigningAlgorithm.entries.associate { it.bridgeCode to it.wireName })
@@ -39,7 +38,6 @@ class SigningAlgorithmTest {
             SigningAlgorithm.GOST_2012_512_B,
             SigningAlgorithm.fromAlgorithmName("GOST3410-2012-512-PARAMSET-B"),
         )
-        assertEquals(SigningAlgorithm.ML_DSA_87, SigningAlgorithm.fromAlgorithmName("ML_DSA_87"))
         assertEquals(SigningAlgorithm.SM2, SigningAlgorithm.fromAlgorithmName("sm-2"))
     }
 
@@ -71,6 +69,7 @@ class SigningAlgorithmTest {
             "ml\uFF0Ddsa",
             "mldsa44",
             "ML-DSA-44",
+            "ML_DSA_87",
             "Ml.DsA/44",
             "ML-DSA-4-4",
             "ML-DSA-４４",

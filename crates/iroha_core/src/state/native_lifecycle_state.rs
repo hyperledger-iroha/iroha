@@ -13,6 +13,60 @@ use iroha_data_model::{
 };
 
 impl StateBlock<'_> {
+    /// Final anchor fact emitted only by the separately activated public-lane hook.
+    pub(super) fn public_lane_signing_anchor(&self) -> Result<Option<[u8; 72]>, String> {
+        let height = self._curr_block.height().get();
+        if height == 1 {
+            return Ok(None);
+        }
+        let definition = crate::runtime::mldsa87_transaction::public_lane_definition(
+            self.world.runtime_selection.get(),
+            height,
+        )
+        .map_err(|error| error.to_string())?;
+        let Some(definition) = definition else {
+            return Ok(None);
+        };
+        let tip = self.native_execution_tip_value().ok_or_else(|| {
+            "public-lane signing requires the authenticated native parent".to_owned()
+        })?;
+        Ok(matches!(
+            tip.root_scope(),
+            iroha_data_model::block::consensus::SumeragiRootScope::Global
+        )
+        .then(|| {
+            iroha_data_model::execution_witness::public_lane_signing_anchor_v1(
+                &self.network_id,
+                height,
+                definition,
+            )
+        }))
+    }
+
+    /// Cached evidence must still match the final effective height and selected signing hook.
+    pub(super) fn verify_public_lane_signing_witness(
+        &self,
+        witness: &ExecWitness,
+    ) -> Result<(), String> {
+        use iroha_data_model::execution_witness::PUBLIC_LANE_SIGNING_WITNESS_KEY_V1 as KEY;
+        let expected = self.public_lane_signing_anchor()?;
+        let mut writes = witness
+            .writes
+            .iter()
+            .filter(|w| w.key.first() == KEY.first());
+        match (expected, writes.next()) {
+            (None, None) => Ok(()),
+            (Some(bytes), Some(write))
+                if write.key == KEY && write.value == bytes && writes.next().is_none() =>
+            {
+                Ok(())
+            }
+            _ => Err(
+                "execution witness differs from the selected public-lane signing definition".into(),
+            ),
+        }
+    }
+
     pub(super) fn lifecycle_runtime_anchor(
         &self,
     ) -> Result<Option<[u8; LIFECYCLE_RUNTIME_ANCHOR_BYTES]>, String> {
@@ -66,6 +120,88 @@ mod tests {
             3_000,
             0,
         )
+    }
+
+    #[test]
+    fn public_lane_anchor_is_owned_by_the_global_post_state_and_rejects_substitution() {
+        use iroha_data_model::{
+            execution_witness::{
+                PUBLIC_LANE_SIGNING_WITNESS_KEY_V1, public_lane_signing_anchor_v1,
+            },
+            runtime::definition::DefinitionId,
+        };
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+        chain.commit_at(2_000, vec![]);
+        let mut block = chain.state().block(header(&chain));
+        assert_eq!(block.public_lane_signing_anchor().unwrap(), None);
+        let catalog = crate::runtime::release_catalog().unwrap();
+        let activate = |module, before| {
+            catalog
+                .activation(
+                    module,
+                    before,
+                    &catalog.definitions,
+                    chain.network_id(),
+                    3,
+                    [1; 32],
+                )
+                .unwrap()
+                .apply(before, &catalog.definitions)
+                .unwrap()
+                .selection
+        };
+        let root = activate("iroha.transaction.mldsa87.v1", &catalog.baseline);
+        let selected = crate::runtime::mldsa87_transaction::selected_definition(&root, 3)
+            .unwrap()
+            .unwrap();
+        let both = activate("iroha.sumeragi.public_lane.mldsa87.v1", &root);
+        *block.world.runtime_selection.get_mut() = root.clone();
+        assert_eq!(block.public_lane_signing_anchor().unwrap(), None);
+        *block.world.runtime_selection.get_mut() = both;
+        let value = public_lane_signing_anchor_v1(&chain.network_id(), 3, selected);
+        assert_eq!(block.public_lane_signing_anchor().unwrap(), Some(value));
+        let original = ExecKv {
+            key: PUBLIC_LANE_SIGNING_WITNESS_KEY_V1.to_vec(),
+            value: value.to_vec(),
+        };
+        let witness = |writes| ExecWitness {
+            writes,
+            ..ExecWitness::default()
+        };
+        assert!(
+            block
+                .verify_public_lane_signing_witness(&witness(vec![original.clone()]))
+                .is_ok()
+        );
+        assert!(
+            block
+                .verify_public_lane_signing_witness(&witness(vec![]))
+                .is_err()
+        );
+        assert!(
+            block
+                .verify_public_lane_signing_witness(&witness(vec![
+                    original.clone(),
+                    original.clone()
+                ]))
+                .is_err()
+        );
+        let mut changed = original.clone();
+        changed.value =
+            public_lane_signing_anchor_v1(&chain.network_id(), 3, DefinitionId([0x73; 32]))
+                .to_vec();
+        assert!(
+            block
+                .verify_public_lane_signing_witness(&witness(vec![changed]))
+                .is_err()
+        );
+        *block.world.runtime_selection.get_mut() = root;
+        assert!(
+            block
+                .verify_public_lane_signing_witness(&witness(vec![original]))
+                .is_err()
+        );
     }
 
     #[test]

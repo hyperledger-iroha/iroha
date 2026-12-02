@@ -1931,21 +1931,21 @@ impl TransactionGossiper {
             let route = candidate.route;
             let advertised_plan = candidate.plan;
             let entrypoint_hash = candidate.entrypoint_hash;
-            let accepted = if let Some(err) = candidate.precheck_rejection.take() {
-                Err(err)
-            } else {
+            let accepted =
                 AcceptedTransaction::accept_gossip_entrypoint_with_payload_and_prepared_metadata(
                     candidate.entrypoint,
                     Arc::clone(&candidate.payload),
                     candidate.entrypoint_hash,
-                    self.state.network_id_ref(),
+                    state,
                     max_clock_drift,
                     tx_limits,
                     crypto_policy,
                     candidate.prepared.as_ref(),
-                    candidate.ed25519_prechecked,
-                )
-            };
+                    candidate
+                        .precheck_rejection
+                        .take()
+                        .map_or(Ok(candidate.ed25519_prechecked), Err),
+                );
             match accepted {
                 Ok(tx) => {
                     let advertised_route = RoutingDecision::new(route.lane_id, route.dataspace_id);

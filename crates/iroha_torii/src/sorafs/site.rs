@@ -861,9 +861,19 @@ mod tests {
         }
     }
     fn write_secure_fixture(bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().expect("create temporary site binding directory");
-        let canonical_dir = fs::canonicalize(dir.path()).expect("canonical temporary directory");
-        let path = canonical_dir.join("bindings.json");
+        // Shared temporary roots (such as /tmp) deliberately fail the loader's ancestor policy.
+        let dir = [
+            Some(std::env::temp_dir()),
+            std::env::current_dir().ok(),
+            std::env::home_dir(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|root| root.canonicalize().ok())
+        .filter(|root| pin_binding_ancestors(&root.join("bindings.json")).is_ok())
+        .find_map(|root| tempfile::tempdir_in(root).ok())
+        .expect("create site binding fixture under secure ancestors");
+        let path = dir.path().join("bindings.json");
         fs::write(&path, bytes).expect("write site bindings fixture");
         #[cfg(unix)]
         {

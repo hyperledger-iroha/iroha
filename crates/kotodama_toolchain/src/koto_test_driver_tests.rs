@@ -4617,7 +4617,9 @@ fn durable_list_reads_and_writes_are_snapshots() {
     // Reads in one block and a read after a write must not share the handle of another read or
     // of the written list.
     let temp = TestTempDir::new();
-    let path = temp.write("durable_lists.ko", r#"
+    let path = temp.write(
+        "durable_lists.ko",
+        r#"
 seiyaku Lists {
     state List<int, 4> saved;
     hajimari() { saved = []; }
@@ -4641,7 +4643,8 @@ seiyaku Lists {
         test::assert_eq(actual: observed, expected: (1, 1, 1, 2));
     }
 }
-"#);
+"#,
+    );
     let suite = discover_suite(&path).expect("discover durable lists");
     let compiled = compile_suite(&suite, false).expect("compile durable lists");
     let results = execute_suite(&compiled, TraceMode::Off, 1).expect("run durable lists");

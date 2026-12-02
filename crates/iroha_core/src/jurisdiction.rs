@@ -6,7 +6,9 @@
 //! - An attestation guard that enforces dataspace/committee/signer/expiry rules and verifies signatures.
 //! - A small in-memory retention store for attestation history (indexed per dataspace and epoch) to
 //!   support audit replay and evidence retrieval.
-use iroha_crypto::{Algorithm, HashOf, Signature, ed25519_parse_signature, mldsa_parse_signature};
+use iroha_crypto::{
+    Algorithm, HashOf, Signature, ed25519_parse_signature, mldsa65_parse_signature,
+};
 use iroha_data_model::jurisdiction::{
     JdgAttestation, JdgCommitteeId, JdgSdnKeyRecord, JdgSdnPolicy, JdgSdnRegistry,
     JdgSdnRegistryError, JdgSdnValidationError, JdgSignatureScheme,
@@ -597,9 +599,7 @@ impl JdgAttestationGuard {
                     )?;
                     let signature = match signer.try_algorithm() {
                         Ok(Algorithm::Ed25519) => ed25519_parse_signature(raw_sig),
-                        Ok(suite @ (Algorithm::MlDsa | Algorithm::MlDsa87)) => {
-                            mldsa_parse_signature(suite, raw_sig)
-                        }
+                        Ok(Algorithm::MlDsa) => mldsa65_parse_signature(raw_sig),
                         _ => Signature::try_from_bytes(raw_sig).map_err(Into::into),
                     }
                     .map_err(|_| JdgAttestationGuardError::SignatureInvalid { index: sig_idx })?;

@@ -14,7 +14,12 @@ mod authority_admission;
 use crate::execution_attempt::{ExecutionAttemptError, ExecutionDeferred};
 #[cfg(any(test, feature = "iroha-core-tests"))]
 use crate::queue::evaluate_policy_plan_with_nexus_and_world_at_block_height;
+use crate::runtime::mldsa87_transaction;
 use crate::state::network_policy_routes::CapturedNetworkPolicyRoute;
+use iroha_data_model::{
+    crypto_admission_policy::CryptoAdmissionPolicyV1, runtime::definition::DefinitionId,
+    transaction::mldsa87,
+};
 
 use crate::{
     compliance::{LaneComplianceContext, LaneComplianceEvaluation},
@@ -239,6 +244,9 @@ pub(crate) fn execution_attempt_from_admission_failure(
         Err(completed) => completed,
     };
     ExecutionAttemptError::Rejected(match fail {
+        AcceptTransactionFail::AuthorizationDeferred(reason) => {
+            return ExecutionAttemptError::Deferred(reason.into());
+        }
         AcceptTransactionFail::CryptoImplementationUnavailable(original) => {
             return ExecutionAttemptError::Deferred(
                 ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
@@ -742,8 +750,14 @@ const CONTRACT_SUBJECT_DIRECT_SIGN_REJECTION: &str =
     "deployed contract subjects cannot originate signed transactions directly";
 /// Prefix used in transaction-limit rejection reasons when the signature cap is exceeded.
 pub const SIGNATURE_LIMIT_REASON_PREFIX: &str = "Too many signatures in payload";
-#[derive(Clone, Debug)]
-enum SignatureCheck {
+type EnrollmentCheck<'a> = &'a dyn Fn(&mldsa87::VerifiedAuthorization<'_>) -> bool;
+
+enum SignatureCheck<'a> {
+    Governed {
+        definition: DefinitionId,
+        policy: &'a CryptoAdmissionPolicyV1,
+        enrolled: Option<EnrollmentCheck<'a>>,
+    },
     Verify,
     PrecheckedSingleEd25519,
     Override(Result<(), TransactionSignatureError>),
@@ -1068,6 +1082,8 @@ pub enum AcceptTransactionFail {
     SignedAttachments(#[source] SignedAttachmentErrorV1),
     /// Failure during signature verification
     SignatureVerification(#[source] SignatureVerificationFail),
+    /// Local inability to verify the selected transaction signing definition: {0}
+    AuthorizationDeferred(ivm::error::ExecutionDeferral),
     /// Required local cryptographic implementation unavailable: {0}
     CryptoImplementationUnavailable(#[source] iroha_crypto::UnsupportedImplementation),
     /// Transaction expired at `{expires_at_ms}` ms since Unix epoch (current time `{now_ms}` ms)
@@ -1118,6 +1134,7 @@ impl AcceptTransactionFail {
                 .into_local_refusal()
                 .map(ExecutionDeferred::from)
                 .map_err(Self::SignedAttachments),
+            Self::AuthorizationDeferred(reason) => Ok(reason.into()),
             Self::CryptoImplementationUnavailable(original) => {
                 Ok(ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into())
             }
@@ -1237,6 +1254,43 @@ impl DecodedVersionedSignedTransaction {
             admission_policy,
             now,
             &self.prepared,
+        )?;
+        enforce_nts_health_for_time_sensitive(&self.tx, nts_snapshot)?;
+        Ok(
+            AcceptedTransaction::from_external_with_prepared_metadata(self.tx, self.prepared)
+                .with_validation_time(now),
+        )
+    }
+    /// Admit this canonical external frame against its committed root and signing members.
+    ///
+    /// # Errors
+    /// Returns the original admission failure or missing local verifier.
+    pub fn into_accepted_on_state(
+        self,
+        state: &crate::state::State,
+        max_clock_drift: Duration,
+        limits: TransactionParameters,
+        policy: &CryptoAdmissionPolicyV1,
+        ed25519_precheck: Result<bool, AcceptTransactionFail>,
+    ) -> Result<AcceptedTransaction<'static>, AcceptTransactionFail> {
+        let (now, nts_snapshot) = capture_network_admission();
+        let check = ed25519_precheck.map(|checked| {
+            if checked {
+                SignatureCheck::PrecheckedSingleEd25519
+            } else {
+                SignatureCheck::Verify
+            }
+        });
+        AcceptedTransaction::validate_at_root(
+            &self.tx,
+            state,
+            state.network_id_ref(),
+            max_clock_drift,
+            limits,
+            policy,
+            now,
+            check,
+            Some(&self.prepared),
         )?;
         enforce_nts_health_for_time_sensitive(&self.tx, nts_snapshot)?;
         Ok(
@@ -1828,12 +1882,175 @@ impl<'tx> AcceptedTransaction<'tx> {
                     && tx.signature().payload().payload().len() == ED25519_SIGNATURE_LENGTH
         )
     }
+    pub(crate) fn governed_signature_failure(
+        tx: &SignedTransaction,
+        error: mldsa87::Error,
+    ) -> AcceptTransactionFail {
+        use ivm::error::ExecutionDeferral;
+        let code = match &error {
+            mldsa87::Error::Transaction(original) => {
+                return Self::signature_admission_failure(tx, original);
+            }
+            mldsa87::Error::Classic(original) => {
+                if let Some(unavailable) = original.unsupported_implementation() {
+                    return AcceptTransactionFail::CryptoImplementationUnavailable(unavailable);
+                }
+                SignatureRejectionCode::InvalidSignature
+            }
+            mldsa87::Error::MlDsa87(iroha_crypto::mldsa87::VerificationError::Unavailable) => {
+                return AcceptTransactionFail::AuthorizationDeferred(
+                    ExecutionDeferral::VerifierArtifactsUnavailable,
+                );
+            }
+            mldsa87::Error::Encoding(error) => {
+                let reason = match error {
+                    norito::Error::AllocationFailed { .. } => {
+                        ExecutionDeferral::AllocationUnavailable
+                    }
+                    _ => ExecutionDeferral::LocalInvariantViolation,
+                };
+                return AcceptTransactionFail::AuthorizationDeferred(reason);
+            }
+            mldsa87::Error::ClassicPolicy => SignatureRejectionCode::AlgorithmNotPermitted,
+            mldsa87::Error::MlDsa87(_) => SignatureRejectionCode::InvalidSignature,
+            _ => SignatureRejectionCode::MalformedSignature,
+        };
+        AcceptTransactionFail::SignatureVerification(SignatureVerificationFail::new(
+            tx.signature().clone(),
+            code,
+            error.to_string(),
+        ))
+    }
+
+    fn verify_governed(
+        tx: &SignedTransaction,
+        definition: DefinitionId,
+        policy: &CryptoAdmissionPolicyV1,
+        enrolled: Option<EnrollmentCheck<'_>>,
+    ) -> Result<(), AcceptTransactionFail> {
+        let proof =
+            mldsa87::verify_authorization(tx, definition, |algorithm| policy.allows(algorithm))
+                .map_err(|error| Self::governed_signature_failure(tx, error))?;
+        if enrolled.is_some_and(|check| !check(&proof)) {
+            return Err(AcceptTransactionFail::SignatureVerification(
+                SignatureVerificationFail::new(
+                    tx.signature().clone(),
+                    SignatureRejectionCode::UnknownSigner,
+                    "ML-DSA-87 signing member has no matching active enrollment",
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verify an external transaction under the current committed root, including live enrollment.
+    #[allow(clippy::too_many_arguments)]
+    fn validate_at_root(
+        tx: &SignedTransaction,
+        state: &crate::state::State,
+        expected_network_id: &NetworkId,
+        max_clock_drift: Duration,
+        limits: TransactionParameters,
+        policy: &CryptoAdmissionPolicyV1,
+        now: Duration,
+        baseline_check: Result<SignatureCheck<'_>, AcceptTransactionFail>,
+        prepared: Option<&PreparedTransactionMetadata>,
+    ) -> Result<(), AcceptTransactionFail> {
+        if tx
+            .metadata()
+            .get(mldsa87::DEFINITION_METADATA_KEY)
+            .is_some()
+        {
+            let view = state.query_view();
+            let next_height = u64::try_from(view.height())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            if let Some(definition) = mldsa87_transaction::selected_definition(
+                view.world().runtime_selection(),
+                next_height,
+            )
+            .map_err(|_| {
+                AcceptTransactionFail::AuthorizationDeferred(
+                    ivm::ExecutionDeferral::LocalInvariantViolation,
+                )
+            })? {
+                let parameters = view.world().transaction_admission_parameters();
+                let policy = parameters.require_crypto_policy().map_err(|_| {
+                    AcceptTransactionFail::AuthorizationDeferred(
+                        ivm::ExecutionDeferral::CryptoAdmissionPolicyUnavailable,
+                    )
+                })?;
+                let enrolled = |proof: &mldsa87::VerifiedAuthorization<'_>| {
+                    mldsa87_transaction::enrolled(proof, view.world())
+                };
+                return Self::validate_with_now_and_signature_check(
+                    tx,
+                    expected_network_id,
+                    parameters.sumeragi().max_clock_drift(),
+                    parameters.transaction(),
+                    policy,
+                    now,
+                    SignatureCheck::Governed {
+                        definition,
+                        policy,
+                        enrolled: Some(&enrolled),
+                    },
+                    prepared,
+                );
+            }
+        }
+        Self::validate_with_now_and_signature_check(
+            tx,
+            expected_network_id,
+            max_clock_drift,
+            limits,
+            policy,
+            now,
+            baseline_check?,
+            prepared,
+        )
+    }
+
+    /// Validate selected member proofs at a block's stateless boundary. Ordered
+    /// execution checks their enrolled generations on the live transaction overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn validate_selected_in_block(
+        tx: &SignedTransaction,
+        definition: DefinitionId,
+        network: &NetworkId,
+        drift: Duration,
+        limits: TransactionParameters,
+        policy: &CryptoAdmissionPolicyV1,
+        now: Duration,
+        prepared: &PreparedTransactionMetadata,
+    ) -> Result<(), AcceptTransactionFail> {
+        Self::validate_with_now_and_signature_check(
+            tx,
+            network,
+            drift,
+            limits,
+            policy,
+            now,
+            SignatureCheck::Governed {
+                definition,
+                policy,
+                enrolled: None,
+            },
+            Some(prepared),
+        )
+    }
+
     fn verify_signature_for_check(
         tx: &SignedTransaction,
-        signature_check: SignatureCheck,
+        signature_check: SignatureCheck<'_>,
         prepared: Option<&PreparedTransactionMetadata>,
     ) -> Result<(), AcceptTransactionFail> {
         match signature_check {
+            SignatureCheck::Governed {
+                definition,
+                policy,
+                enrolled,
+            } => return Self::verify_governed(tx, definition, policy, enrolled),
             SignatureCheck::Override(result) => {
                 return result.map_err(|error| Self::signature_admission_failure(tx, &error));
             }
@@ -2221,7 +2438,7 @@ impl<'tx> AcceptedTransaction<'tx> {
         limits: TransactionParameters,
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
         now: Duration,
-        signature_check: SignatureCheck,
+        signature_check: SignatureCheck<'_>,
         prepared: Option<&PreparedTransactionMetadata>,
     ) -> Result<(), AcceptTransactionFail> {
         reject_retired_heartbeat_metadata(tx).map_err(AcceptTransactionFail::TransactionLimit)?;
@@ -2256,20 +2473,26 @@ impl<'tx> AcceptedTransaction<'tx> {
                 now_ms: now.as_millis(),
             });
         }
-        Self::ensure_signing_allowed(tx, admission_policy)?;
-        Self::verify_signature_for_check(tx, signature_check, prepared)?;
-        let signature_count = tx.signature_count();
-        Self::ensure_signature_limit(signature_count, &limits)?;
-        let tx_encoded_len = Self::signed_encoded_len_for_limit_with_prepared(tx, prepared);
-        let max_tx_bytes = limits.max_tx_bytes().get();
-        if tx_encoded_len > max_tx_bytes {
-            return Err(AcceptTransactionFail::TransactionLimit(
-                TransactionLimitError {
-                    reason: format!(
-                        "Transaction size {tx_encoded_len} bytes exceeds limit {max_tx_bytes} bytes"
-                    ),
-                },
-            ));
+        let check_framing = || {
+            Self::ensure_signature_limit(tx.signature_count(), &limits)?;
+            let size = Self::signed_encoded_len_for_limit_with_prepared(tx, prepared);
+            let cap = limits.max_tx_bytes().get();
+            if size > cap {
+                return Err(AcceptTransactionFail::TransactionLimit(
+                    TransactionLimitError {
+                        reason: format!("Transaction size {size} bytes exceeds limit {cap} bytes"),
+                    },
+                ));
+            }
+            Ok(())
+        };
+        if matches!(signature_check, SignatureCheck::Governed { .. }) {
+            check_framing()?;
+            Self::verify_signature_for_check(tx, signature_check, prepared)?;
+        } else {
+            Self::ensure_signing_allowed(tx, admission_policy)?;
+            Self::verify_signature_for_check(tx, signature_check, prepared)?;
+            check_framing()?;
         }
         validate_signed_attachments(tx)?;
         let decompressed_len = tx.attachments().map_or(
@@ -2746,6 +2969,59 @@ impl<'tx> AcceptedTransaction<'tx> {
         )?;
         Ok(Self::from_entrypoint(Cow::Borrowed(tx)).with_validation_time(validation_time))
     }
+
+    /// Authenticate an ordinary external carrier under its root's signing definition.
+    /// The ordered execution overlay checks the member table after earlier entries apply.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accept_borrowed_at_root(
+        tx: &'tx TransactionEntrypoint,
+        network: &NetworkId,
+        drift: Duration,
+        limits: TransactionParameters,
+        policy: &CryptoAdmissionPolicyV1,
+        now: Duration,
+        baseline_prechecked: bool,
+        selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+        height: u64,
+    ) -> Result<Self, AcceptTransactionFail> {
+        if let TransactionEntrypoint::External(signed) = tx
+            && signed
+                .metadata()
+                .get(mldsa87::DEFINITION_METADATA_KEY)
+                .is_some()
+            && let Some(definition) = mldsa87_transaction::selected_definition(selection, height)
+                .map_err(|_| {
+                    AcceptTransactionFail::AuthorizationDeferred(
+                        ivm::ExecutionDeferral::LocalInvariantViolation,
+                    )
+                })?
+        {
+            AcceptedTransaction::validate_with_now_and_signature_check(
+                signed,
+                network,
+                drift,
+                limits,
+                policy,
+                now,
+                SignatureCheck::Governed {
+                    definition,
+                    policy,
+                    enrolled: None,
+                },
+                None,
+            )?;
+            return Ok(Self::from_entrypoint(Cow::Borrowed(tx)).with_validation_time(now));
+        }
+        Self::accept_borrowed_entrypoint_at_time(
+            tx,
+            network,
+            drift,
+            limits,
+            policy,
+            now,
+            baseline_prechecked,
+        )
+    }
 }
 impl AcceptedTransaction<'static> {
     fn validate_entrypoint_with_now(
@@ -2947,6 +3223,42 @@ impl AcceptedTransaction<'static> {
         }
         .with_validation_time(now))
     }
+    /// Admit a submitted carrier using the original root's external signing definitions.
+    ///
+    /// # Errors
+    /// Returns the original admission failure or missing local verifier.
+    pub fn accept_entrypoint_on_state(
+        tx: TransactionEntrypoint,
+        state: &crate::state::State,
+        max_clock_drift: Duration,
+        limits: TransactionParameters,
+        policy: &CryptoAdmissionPolicyV1,
+    ) -> Result<Self, AcceptTransactionFail> {
+        let TransactionEntrypoint::External(signed) = tx else {
+            return Self::accept_entrypoint(
+                tx,
+                state.network_id_ref(),
+                max_clock_drift,
+                limits,
+                policy,
+            );
+        };
+        let (now, nts_snapshot) = capture_network_admission();
+        Self::validate_at_root(
+            &signed,
+            state,
+            state.network_id_ref(),
+            max_clock_drift,
+            limits,
+            policy,
+            now,
+            Ok(SignatureCheck::Verify),
+            None,
+        )?;
+        enforce_nts_health_for_time_sensitive(&signed, nts_snapshot)?;
+        Ok(Self::from_external_with_hot_cache(signed).with_validation_time(now))
+    }
+
     /// Admit a test-chain or queue fixture at one explicit validation instant.
     ///
     /// Fixtures run the same chain, signature, crypto-policy, clock, and limit checks as
@@ -2992,59 +3304,42 @@ impl AcceptedTransaction<'static> {
         tx: TransactionEntrypoint,
         entrypoint_bytes: Arc<Vec<u8>>,
         entrypoint_hash: HashOf<TransactionEntrypoint>,
-        expected_network_id: &NetworkId,
+        state: &crate::state::State,
         max_clock_drift: Duration,
         limits: TransactionParameters,
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
         prepared: Option<&PreparedTransactionMetadata>,
-        single_ed25519_prechecked: bool,
+        ed25519_precheck: Result<bool, AcceptTransactionFail>,
     ) -> Result<Self, AcceptTransactionFail> {
         let (now, nts_snapshot) = capture_network_admission();
-        match &tx {
-            TransactionEntrypoint::External(signed) => {
-                if let Some(prepared) = prepared {
-                    if single_ed25519_prechecked {
-                        Self::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
-                            signed,
-                            expected_network_id,
-                            max_clock_drift,
-                            limits,
-                            admission_policy,
-                            now,
-                            prepared,
-                        )?;
-                    } else {
-                        Self::validate_with_now_and_prepared_metadata(
-                            signed,
-                            expected_network_id,
-                            max_clock_drift,
-                            limits,
-                            admission_policy,
-                            now,
-                            prepared,
-                        )?;
-                    }
+        if let TransactionEntrypoint::External(signed) = &tx {
+            let check = ed25519_precheck.map(|checked| {
+                if checked {
+                    SignatureCheck::PrecheckedSingleEd25519
                 } else {
-                    Self::validate_entrypoint_with_now(
-                        &tx,
-                        expected_network_id,
-                        max_clock_drift,
-                        limits,
-                        admission_policy,
-                        now,
-                    )?;
+                    SignatureCheck::Verify
                 }
-            }
-            _ => {
-                Self::validate_entrypoint_with_now(
-                    &tx,
-                    expected_network_id,
-                    max_clock_drift,
-                    limits,
-                    admission_policy,
-                    now,
-                )?;
-            }
+            });
+            Self::validate_at_root(
+                signed,
+                state,
+                state.network_id_ref(),
+                max_clock_drift,
+                limits,
+                admission_policy,
+                now,
+                check,
+                prepared,
+            )?;
+        } else {
+            Self::validate_entrypoint_with_now(
+                &tx,
+                state.network_id_ref(),
+                max_clock_drift,
+                limits,
+                admission_policy,
+                now,
+            )?;
         }
         enforce_nts_health_for_entrypoint(&tx, nts_snapshot)?;
         let accepted = Self::from_entrypoint_with_cached_entrypoint_bytes(
@@ -3432,6 +3727,45 @@ impl StateBlock<'_> {
             .map_err(|error| {
                 ExecutionAttemptError::from(TransactionRejectionReason::Validation(error))
             })?;
+        }
+        if external_entrypoint
+            && genesis.is_none()
+            && signed
+                .metadata()
+                .get(mldsa87::DEFINITION_METADATA_KEY)
+                .is_some()
+        {
+            let selection = state_transaction.world.runtime_selection.get();
+            let selected = mldsa87_transaction::selected_definition(
+                selection,
+                state_transaction.block_height(),
+            )
+            .map_err(|_| {
+                ExecutionAttemptError::Deferred(
+                    ivm::ExecutionDeferral::LocalInvariantViolation.into(),
+                )
+            })?;
+            let policy = state_transaction.crypto_admission_policy().map_err(|_| {
+                ExecutionAttemptError::Deferred(
+                    ivm::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
+                )
+            })?;
+            if let Some(definition) = selected {
+                let enrolled = |proof: &mldsa87::VerifiedAuthorization<'_>| {
+                    mldsa87_transaction::enrolled(proof, &*state_transaction.world)
+                };
+                AcceptedTransaction::verify_governed(signed, definition, policy, Some(&enrolled))
+                    .map_err(execution_attempt_from_admission_failure)?;
+            } else {
+                AcceptedTransaction::ensure_signing_allowed(signed, policy)
+                    .map_err(execution_attempt_from_admission_failure)?;
+                AcceptedTransaction::verify_signature_for_check(
+                    signed,
+                    SignatureCheck::Verify,
+                    None,
+                )
+                .map_err(execution_attempt_from_admission_failure)?;
+            }
         }
         let admission = Self::validate_stateful_admission(
             signed,
@@ -5426,8 +5760,8 @@ pub(crate) fn enforce_fraud_policy(
                 iroha_crypto::ed25519_parse_signature(signature_bytes)
                     .map_err(|err| signature_parse_rejection(err.to_string()))?
             }
-            suite @ (iroha_crypto::Algorithm::MlDsa | iroha_crypto::Algorithm::MlDsa87) => {
-                iroha_crypto::mldsa_parse_signature(suite, signature_bytes)
+            iroha_crypto::Algorithm::MlDsa => {
+                iroha_crypto::mldsa65_parse_signature(signature_bytes)
                     .map_err(|err| signature_parse_rejection(err.to_string()))?
             }
             _ => iroha_crypto::Signature::try_from_bytes(signature_bytes).map_err(|err| {
@@ -5700,6 +6034,115 @@ pub mod tests {
             Algorithm::Secp256k1,
         ])
         .expect("this stateless transaction fixture explicitly selects its two algorithms")
+    }
+
+    #[test]
+    fn governed_signatures_bind_the_live_original_and_resist_stale_batch_prechecks() {
+        use iroha_data_model::transaction::mldsa87::{SigningMember, public_key_digest};
+        use iroha_data_model::transaction::mldsa87_enrollment::MlDsa87TransactionKeyRecordV1 as Record;
+        use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
+
+        let policy = transaction_fixture_policy();
+        let world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
+        let baseline = world.runtime_selection.view().get().clone();
+        assert_eq!(
+            mldsa87_transaction::selected_definition(&baseline, 1).unwrap(),
+            None
+        );
+        crate::runtime::activate_additions_for_testing(
+            &world,
+            crate::runtime::catalog::additions::MLDSA87_TRANSACTION_KEYS.module,
+        )
+        .unwrap();
+        let selection = world.runtime_selection.view().get().clone();
+        let definition = mldsa87_transaction::selected_definition(&selection, 1)
+            .unwrap()
+            .unwrap();
+        let state = State::new_for_testing(
+            world,
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            policy.clone().into_parameter().unwrap(),
+            state.world.sccp_committee_generations.allocation_budget(),
+        )
+        .unwrap();
+        parameters.commit();
+        let network = state.network_id_ref();
+        let builder = TransactionBuilder::new(
+            *network,
+            ALICE_ID.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "enrolled signer".into())]);
+        let key = iroha_crypto::mldsa87::KeyPair::from_seed(&[14; 32]).unwrap();
+        let member = SigningMember::MlDsa87 {
+            signer: ALICE_KEYPAIR.public_key(),
+            generation: NonZeroU64::MIN,
+            key: &key,
+        };
+        let signed = builder
+            .clone()
+            .sign_with_mldsa87_definition(definition, &[member])
+            .unwrap();
+        assert!(signed.verify_signature().is_err());
+        let limits = state.transaction_admission_parameters().transaction();
+        let check = |tx: &SignedTransaction| {
+            AcceptedTransaction::validate_at_root(
+                tx,
+                &state,
+                network,
+                Duration::ZERO,
+                limits,
+                &policy,
+                tx.creation_time(),
+                Ok(SignatureCheck::Override(Ok(()))),
+                None,
+            )
+        };
+        assert!(
+            matches!(check(&signed), Err(AcceptTransactionFail::SignatureVerification(failure)) if failure.code() == SignatureRejectionCode::UnknownSigner)
+        );
+        let record = Record::successor(None, 0, Some(public_key_digest(key.public_key()))).unwrap();
+        let mut rows = state.world.mldsa87_transaction_keys.block();
+        rows.insert(ALICE_ID.clone(), record);
+        rows.commit();
+        check(&signed).unwrap();
+
+        let signed_classic = builder
+            .with_mldsa87_definition(definition)
+            .unwrap()
+            .try_sign(ALICE_KEYPAIR.private_key())
+            .unwrap();
+        assert!(signed_classic.verify_signature().is_ok());
+        assert!(matches!(
+            check(&signed_classic),
+            Err(AcceptTransactionFail::SignatureVerification(_))
+        ));
+        let prepared = AcceptedTransaction::prepare_signed_metadata(&signed);
+        AcceptedTransaction::validate_selected_in_block(
+            &signed,
+            definition,
+            network,
+            Duration::ZERO,
+            limits,
+            &policy,
+            signed.creation_time(),
+            &prepared,
+        )
+        .unwrap();
+        let mut rows = state.world.mldsa87_transaction_keys.block();
+        rows.insert(
+            ALICE_ID.clone(),
+            Record::successor(Some(record), 1, None).unwrap(),
+        );
+        rows.commit();
+        assert!(
+            matches!(check(&signed), Err(AcceptTransactionFail::SignatureVerification(failure)) if failure.code() == SignatureRejectionCode::UnknownSigner)
+        );
     }
 
     fn checked_signature_of<T: norito::codec::Encode>(
@@ -7698,38 +8141,6 @@ pub mod tests {
                 assert_eq!(fail.code(), SignatureRejectionCode::AlgorithmNotPermitted);
             }
             other => panic!("expected AlgorithmNotPermitted rejection, got {other:?}"),
-        }
-    }
-    #[test]
-    fn mldsa_policy_distinguishes_parameter_sets_at_transaction_admission() {
-        use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
-        for (selected, excluded) in [
-            (Algorithm::MlDsa, Algorithm::MlDsa87),
-            (Algorithm::MlDsa87, Algorithm::MlDsa),
-        ] {
-            let keypair = checked_random_tx_keypair_with_algorithm(selected);
-            let tx = TransactionBuilder::new(
-                test_network_id(),
-                AccountId::new(keypair.public_key().clone()),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "selected ML-DSA suite".into())])
-            .sign(keypair.private_key());
-            let (_clock, time) = TimeSource::new_mock(tx.creation_time());
-            let admit = |algorithm| {
-                AcceptedTransaction::accept_with_time_source(
-                    tx.clone(),
-                    &test_network_id(),
-                    Duration::ZERO,
-                    TransactionParameters::default(),
-                    &CryptoAdmissionPolicyV1::new(vec![algorithm]).unwrap(),
-                    &time,
-                )
-            };
-            assert!(admit(selected).is_ok());
-            assert!(matches!(admit(excluded),
-                Err(AcceptTransactionFail::SignatureVerification(fail))
-                if fail.code() == SignatureRejectionCode::AlgorithmNotPermitted));
         }
     }
     #[test]

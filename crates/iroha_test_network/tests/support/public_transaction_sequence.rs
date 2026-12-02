@@ -30,12 +30,28 @@ pub(super) async fn submit_and_observe(
     preceding_applied_height: u64,
 ) -> Result<u64> {
     ensure!(
-        observers.len() == 4,
-        "public transaction observation requires four validators"
-    );
-    ensure!(
         (1..=3).contains(&sequence),
         "public transaction sequence must be one through three"
+    );
+    submit_log_and_observe(
+        client,
+        observers,
+        format!("strict Taira public transaction {sequence}"),
+        preceding_applied_height,
+    )
+    .await
+}
+
+/// Submit the quoted, signed log and confirm its exact hash and height in all four peers.
+pub(super) async fn submit_log_and_observe(
+    client: &Client,
+    observers: &[Client],
+    message: String,
+    preceding_applied_height: u64,
+) -> Result<u64> {
+    ensure!(
+        observers.len() == 4,
+        "public transaction observation requires four validators"
     );
     ensure!(
         preceding_applied_height >= 1,
@@ -47,10 +63,7 @@ pub(super) async fn submit_and_observe(
     let client = builder.build()?;
     let account = client.account_client()?;
     let mut payload = account.prepare_transaction(AccountTransactionDraft::new(
-        vec![InstructionBox::from(Log::new(
-            Level::INFO,
-            format!("strict Taira public transaction {sequence}"),
-        ))],
+        vec![InstructionBox::from(Log::new(Level::INFO, message))],
         FeePaymentIntent::authority(Vec::new(), None),
         Metadata::default(),
     ))?;

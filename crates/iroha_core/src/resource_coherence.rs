@@ -3,7 +3,9 @@
 use std::num::NonZeroU32;
 
 use iroha_data_model::parameter::system::resource_coherence::{
-    SuccessorResourceCoherenceError, validate_successor_resource_limits,
+    SuccessorResourceCoherenceError, TransactionAuthorizationGeometry,
+    validate_privacy_action_context_with_authorization,
+    validate_successor_resource_limits_with_authorization,
 };
 
 use crate::{execution_attempt::ExecutionAttemptError, state::WorldReadOnly};
@@ -88,7 +90,14 @@ pub fn validate_final_policy(
         committed_height,
     )
     .map_err(|error| error.map_rejection(|_| PolicyCoherenceError::PrivateSettlementPolicy))?;
-    validate_successor_resource_limits(
+    let definition_at =
+        crate::runtime::mldsa87_transaction::selected_definition_at(world.runtime_selection())
+            .map_err(|_| {
+                ExecutionAttemptError::Deferred(
+                    ivm::ExecutionDeferral::LocalInvariantViolation.into(),
+                )
+            })?;
+    validate_successor_resource_limits_with_authorization(
         committed_height,
         parameters.transaction().max_tx_bytes(),
         parameters.transaction().max_signatures(),
@@ -104,6 +113,12 @@ pub fn validate_final_policy(
             .iter()
             .next()
             .is_some(),
+        |height| {
+            definition_at(height).map_or(
+                TransactionAuthorizationGeometry::Original,
+                TransactionAuthorizationGeometry::MlDsa87,
+            )
+        },
     )
     .map_err(PolicyCoherenceError::from)?;
     Ok(())
@@ -150,7 +165,14 @@ pub fn validate_restored_policy(
         committed_height,
     )
     .map_err(|error| error.map_rejection(|_| PolicyCoherenceError::PrivateSettlementPolicy))?;
-    validate_successor_resource_limits(
+    let definition_at =
+        crate::runtime::mldsa87_transaction::selected_definition_at(world.runtime_selection())
+            .map_err(|_| {
+                ExecutionAttemptError::Deferred(
+                    ivm::ExecutionDeferral::LocalInvariantViolation.into(),
+                )
+            })?;
+    validate_successor_resource_limits_with_authorization(
         committed_height,
         parameters.transaction().max_tx_bytes(),
         parameters.transaction().max_signatures(),
@@ -166,7 +188,54 @@ pub fn validate_restored_policy(
             .iter()
             .next()
             .is_some(),
+        |height| {
+            definition_at(height).map_or(
+                TransactionAuthorizationGeometry::Original,
+                TransactionAuthorizationGeometry::MlDsa87,
+            )
+        },
     )
     .map_err(PolicyCoherenceError::from)?;
+    Ok(())
+}
+
+/// A newly active authorization must fit the privacy action at activation and at every
+/// already committed later change to its envelope limits. Closing an authorization only
+/// reduces the admission geometry. The existing cleanup cap remains mandatory for live locks.
+pub(crate) fn check_authorization_transition(
+    world: &impl WorldReadOnly,
+    before: &iroha_data_model::runtime::definition::RootSelectionV1,
+    after: &iroha_data_model::runtime::definition::RootSelectionV1,
+    height: u64,
+) -> Result<(), String> {
+    use crate::runtime::mldsa87_transaction::selected_definition_at;
+    let before_at = selected_definition_at(before).map_err(|error| error.to_string())?;
+    let after_at = selected_definition_at(after).map_err(|error| error.to_string())?;
+    let policy = world.privacy_consensus_policy();
+    let pending = policy.pending_update.as_ref();
+    let boundaries = std::iter::once(height).chain(
+        pending
+            .map(|p| p.effective_at_height)
+            .filter(|h| *h > height),
+    );
+    for h in boundaries {
+        let Some(definition) = after_at(h) else {
+            continue;
+        };
+        if before_at(h).is_some() {
+            continue;
+        }
+        let limits = pending
+            .filter(|p| p.effective_at_height <= h)
+            .map_or(&policy.current_limits, |p| &p.next_limits);
+        let tx = world.parameters().transaction();
+        validate_privacy_action_context_with_authorization(
+            tx.max_tx_bytes(),
+            tx.max_signatures(),
+            limits,
+            TransactionAuthorizationGeometry::MlDsa87(definition),
+        )
+        .map_err(|error| format!("selected transaction resource limits at height {h}: {error}"))?;
+    }
     Ok(())
 }

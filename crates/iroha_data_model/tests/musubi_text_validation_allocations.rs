@@ -508,11 +508,7 @@ mod signature_custody {
         #[cfg(feature = "sm")]
         values.push(Algorithm::Sm2);
         #[cfg(all(feature = "pqc", feature = "bls", feature = "gost", feature = "sm"))]
-        assert_eq!(
-            values.len(),
-            11,
-            "all algorithms within the Musubi V1 signature bound must execute"
-        );
+        assert_eq!(values.len(), 11, "all shipping algorithms must execute");
         values
     }
 
@@ -686,8 +682,16 @@ mod signature_custody {
     #[cfg(feature = "pqc")]
     #[test]
     fn mldsa87_approval_exceeds_the_musubi_v1_signature_bound() {
-        let pair = KeyPair::try_from_seed(vec![0x87; 32], Algorithm::MlDsa87).unwrap();
-        let fixture = fixtures(AccountId::new(pair.public_key().clone()), &[pair]);
+        let owner = KeyPair::try_from_seed(vec![0x87; 32], Algorithm::Ed25519).unwrap();
+        let mut fixture = fixtures(AccountId::new(owner.public_key().clone()), &[owner]);
+        let enrolled_key = iroha_crypto::mldsa87::KeyPair::from_seed(&[0x87; 32]).unwrap();
+        let signed = enrolled_key
+            .sign(b"MUSUBI V1 rejection control", b"approval")
+            .unwrap();
+        let raw = Signature::from_bytes(signed.as_bytes());
+        fixture.provider.approvals[0].signature = SignatureOf::from_signature(raw.clone());
+        fixture.ingress.approvals[0].signature = SignatureOf::from_signature(raw.clone());
+        fixture.delegation.approvals[0].signature = SignatureOf::from_signature(raw);
         assert_measured(
             &fixture,
             [Err("Musubi approval signature payload length is invalid"); 3],

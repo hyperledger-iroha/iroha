@@ -144,7 +144,6 @@ object AccountOnboardingReceiptVerifier {
         0x0D -> SigningAlgorithm.GOST_2012_512_A
         0x0E -> SigningAlgorithm.GOST_2012_512_B
         0x0F -> SigningAlgorithm.SM2
-        0x10 -> SigningAlgorithm.ML_DSA_87
         else -> null
     }
 

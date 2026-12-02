@@ -2009,10 +2009,12 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
     );
     assert_eq!(
         selections.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-        ["B", "B+A", "B+G", "B+G+A", "B+G+K", "B+G+K+A", "Ironwood"]
+        [
+            "B", "B+A", "B+G", "B+G+A", "B+G+K", "B+G+K+A", "Ironwood", "B+M"
+        ]
     );
     let family = State::native_world_schema_hashes_v1().unwrap();
-    assert_eq!(family.len(), 7);
+    assert_eq!(family.len(), 8);
     assert!(family.windows(2).all(|pair| pair[0] < pair[1]));
     for (_, selection) in &selections {
         selection.check_closure(&catalog.definitions).unwrap();
@@ -2138,7 +2140,7 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
 #[ignore = "native generator for portable schema literals"]
 fn print_qualified_native_world_schema_family_v1() {
     let family = State::native_world_schema_hashes_v1().unwrap();
-    assert_eq!(family.len(), 7);
+    assert_eq!(family.len(), 8);
     println!("pub fn native_world_schema_family_v1() -> Vec<Hash> {{");
     println!("    vec![");
     for schema in family {
@@ -2181,14 +2183,21 @@ fn authority_schema_family_verifies_original_certified_cuts_for_each_supported_p
         crate::runtime::ironwood::test_activation::schedule_change(chain, time_ms, change)
     };
     let selections = native_world_schema_selections_v1().unwrap();
-    for (prefix, plain, with_authority) in [
-        (Vec::<&str>::new(), 0, 1),
+    for (prefix, plain, successor, target) in [
+        (Vec::<&str>::new(), 0, SORAFS_AUTHORITY.module, 1),
+        (
+            Vec::<&str>::new(),
+            0,
+            crate::runtime::catalog::additions::MLDSA87_TRANSACTION_KEYS.module,
+            7,
+        ),
         (
             vec![
                 ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module,
                 GAME_PARTITIONS.module,
             ],
             2,
+            SORAFS_AUTHORITY.module,
             3,
         ),
         (
@@ -2198,6 +2207,7 @@ fn authority_schema_family_verifies_original_certified_cuts_for_each_supported_p
                 ACCOUNT_SIGNING_KEYS.module,
             ],
             4,
+            SORAFS_AUTHORITY.module,
             5,
         ),
     ] {
@@ -2231,7 +2241,7 @@ fn authority_schema_family_verifies_original_certified_cuts_for_each_supported_p
                 )
                 .unwrap();
         }
-        let activation = schedule(&chain, SORAFS_AUTHORITY.module, time_ms);
+        let activation = schedule(&chain, successor, time_ms);
         let family = State::native_world_schema_hashes_v1().unwrap();
         let budget = AllocationBudget::new(64 * 1024 * 1024);
         let mut retained = Vec::new();
@@ -2289,7 +2299,7 @@ fn authority_schema_family_verifies_original_certified_cuts_for_each_supported_p
         );
         assert_eq!(
             retained[1].0.schema_hash,
-            selection_schema(&selections[with_authority].1).unwrap()
+            selection_schema(&selections[target].1).unwrap()
         );
         assert_ne!(retained[0].0.schema_hash, retained[1].0.schema_hash);
         for (snapshot, block) in &retained {

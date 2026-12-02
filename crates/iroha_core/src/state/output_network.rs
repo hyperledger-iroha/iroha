@@ -157,7 +157,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                 .map(|()| AcceptedTransaction::new_unchecked_entrypoint(Cow::Borrowed(input)))
                 .map_err(execution_attempt_from_admission_failure)
             } else {
-                AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+                AcceptedTransaction::accept_borrowed_at_root(
                     input,
                     &self.state.network_id,
                     parameters.sumeragi().max_clock_drift(),
@@ -169,6 +169,8 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                     })?,
                     validation_time,
                     signatures_prechecked,
+                    self.state.world.runtime_selection.get(),
+                    source.header().height().get(),
                 )
                 .map_err(execution_attempt_from_admission_failure)
             };

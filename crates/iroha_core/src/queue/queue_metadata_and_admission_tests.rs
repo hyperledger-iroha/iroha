@@ -59,12 +59,12 @@ fn queue_reuses_gossip_payload_without_side_cache() {
         entrypoint,
         Arc::clone(&payload),
         entrypoint_hash,
-        &queue_test_network_id(),
+        &state,
         Duration::from_millis(10),
         tx_limits,
         &admission_policy,
         None,
-        false,
+        Ok(false),
     )
     .expect("accept gossip entrypoint with cached payload");
     let hash = tx.hash_as_entrypoint();

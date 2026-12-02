@@ -1775,7 +1775,6 @@ private fun musubiAlgorithmOrderV1(curveId: Int): Int = when (curveId and 0xff) 
     0x0d -> 8
     0x0e -> 9
     0x0f -> 10
-    0x10 -> 11
     else -> throw IllegalArgumentException(
         "Musubi package recovery owner uses an unsupported signing algorithm",
     )
@@ -1793,7 +1792,6 @@ private fun musubiAlgorithmStaticNameV1(curveId: Int): String = when (curveId an
     0x0d -> "gost3410-2012-512-paramset-a"
     0x0e -> "gost3410-2012-512-paramset-b"
     0x0f -> "sm2"
-    0x10 -> "ml-dsa-87"
     else -> throw IllegalArgumentException(
         "Musubi package recovery owner uses an unsupported signing algorithm",
     )

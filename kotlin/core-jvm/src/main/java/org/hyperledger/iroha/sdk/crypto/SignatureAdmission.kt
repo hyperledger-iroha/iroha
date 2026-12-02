@@ -8,15 +8,11 @@ object SignatureAdmission {
     /** Canonical detached ML-DSA-65 signature length. */
     const val ML_DSA_65_SIGNATURE_LENGTH: Int = 3_309
 
-    /** Canonical detached ML-DSA-87 signature length. */
-    const val ML_DSA_87_SIGNATURE_LENGTH: Int = 4_627
-
     /** Returns `true` when [signature] has the canonical shape for [algorithm]. */
     @JvmStatic
     fun isValid(algorithm: SigningAlgorithm, signature: ByteArray?): Boolean = when (algorithm) {
         SigningAlgorithm.ED25519 -> hasFixedNonzeroShape(signature, ED25519_SIGNATURE_LENGTH)
         SigningAlgorithm.ML_DSA -> hasFixedNonzeroShape(signature, ML_DSA_65_SIGNATURE_LENGTH)
-        SigningAlgorithm.ML_DSA_87 -> hasFixedNonzeroShape(signature, ML_DSA_87_SIGNATURE_LENGTH)
         else -> signature != null
     }
 
@@ -25,7 +21,6 @@ object SignatureAdmission {
     fun isValidForCurveId(curveId: Int, signature: ByteArray?): Boolean = when (curveId) {
         0x01 -> hasFixedNonzeroShape(signature, ED25519_SIGNATURE_LENGTH)
         0x02 -> hasFixedNonzeroShape(signature, ML_DSA_65_SIGNATURE_LENGTH)
-        0x10 -> hasFixedNonzeroShape(signature, ML_DSA_87_SIGNATURE_LENGTH)
         else -> signature != null && signature.isNotEmpty()
     }
 

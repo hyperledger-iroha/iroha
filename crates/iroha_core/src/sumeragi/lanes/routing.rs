@@ -99,6 +99,44 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
         Ok(Some(crate::queue::RoutingDecision::new(lane, dataspace)))
     }
 
+    /// Resolve a newly proposed carrier, including a direct global rescue on a public route.
+    /// A certified lane carrier has already passed its own historical anchor and uses `route`
+    /// for the ordinary merge-time topology check.
+    pub(crate) fn new_carrier_route(
+        &self,
+        tx: &dyn TransactionRoutingView,
+        height: u64,
+    ) -> Result<Option<LaneId>, crate::execution_attempt::ExecutionDeferred> {
+        let route = self.route(tx, height)?;
+        let Some(lane) = route.filter(|lane| *lane != GLOBAL_LANE) else {
+            return Ok(route);
+        };
+        let Some(payload) = marked_external_payload(tx) else {
+            return Ok(route);
+        };
+        let selection = self.world.runtime_selection();
+        use crate::runtime::mldsa87_transaction::{public_lane_definition, selected_definition};
+        let read_error = |_| {
+            crate::execution_attempt::ExecutionDeferred::from(
+                ivm::ExecutionDeferral::LocalInvariantViolation,
+            )
+        };
+        let root = selected_definition(selection, height).map_err(read_error)?;
+        let anchor =
+            public_lane_definition(selection, height.saturating_sub(1)).map_err(read_error)?;
+        Ok(match (root, anchor) {
+            (None, None) => route,
+            (Some(signature), Some(proven))
+                if signature == proven
+                    && iroha_data_model::transaction::mldsa87::requested_definition(payload)
+                        .is_ok_and(|requested| requested == Some(signature)) =>
+            {
+                Some(lane)
+            }
+            _ => None,
+        })
+    }
+
     /// The default-route lanes at `height`: lane `0` and the admitted elastic lanes, ascending.
     #[must_use]
     pub fn shards(&self, height: u64) -> Vec<LaneId> {
@@ -260,6 +298,48 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
         };
         Ok(Some(shards[default_shard(authority, shards.len())]))
     }
+}
+
+fn marked_external_payload(
+    tx: &dyn TransactionRoutingView,
+) -> Option<&iroha_data_model::transaction::TransactionPayload> {
+    tx.external_signing_payload().filter(|payload| {
+        payload
+            .metadata
+            .get(iroha_data_model::transaction::mldsa87::DEFINITION_METADATA_KEY)
+            .is_some()
+    })
+}
+
+/// Check selected external signing against the same native route used by proposal construction.
+/// The ordinary account grammar accepts opaque metadata without consulting lane history.
+pub(crate) fn check_new_signing_route(
+    view: &crate::state::StateView<'_>,
+    tx: &dyn TransactionRoutingView,
+) -> Result<(), crate::queue::RoutingResolveError> {
+    use crate::queue::RoutingResolveError;
+    if marked_external_payload(tx).is_none() {
+        return Ok(());
+    }
+    let selection = view.world().runtime_selection();
+    let tip = u64::try_from(view.height()).unwrap_or(u64::MAX);
+    let height = tip.saturating_add(1);
+    let selected =
+        crate::runtime::mldsa87_transaction::selected_definition_at(selection).map_err(|_| {
+            RoutingResolveError::Deferred(ivm::ExecutionDeferral::LocalInvariantViolation.into())
+        })?;
+    if selected(tip).is_none() && selected(height).is_none() {
+        return Ok(());
+    }
+    let routing = RoutingSnapshot::of(view).map_err(RoutingResolveError::Deferred)?;
+    routing
+        .inputs(view.world())
+        .new_carrier_route(tx, height)
+        .map_err(RoutingResolveError::Deferred)?
+        .ok_or_else(|| RoutingResolveError::OrdinaryRouteUnavailable {
+            reason: "the external signing definition is unavailable on this native route".into(),
+        })?;
+    Ok(())
 }
 
 /// Routing inputs owned for one pass over many transactions: read once from a state view.
@@ -616,6 +696,84 @@ mod tests {
                 |tx| inputs.route(tx, 20).expect("completed routing read") == Some(GLOBAL_LANE)
             )
         );
+    }
+
+    #[test]
+    fn newly_carried_signing_requires_public_activation_and_historical_topology_is_independent() {
+        use iroha_data_model::runtime::definition::{
+            DefinitionId, RestrictionEntryV1, RestrictionV1,
+        };
+        use iroha_data_model::transaction::mldsa87::DEFINITION_METADATA_KEY;
+        let catalog = crate::runtime::release_catalog().unwrap();
+        let transaction = tx(1);
+        let plain = transaction.external().unwrap().payload();
+        let network = *plain.network_id().unwrap();
+        let activate = |module, before| {
+            catalog
+                .activation(module, before, &catalog.definitions, network, 4, [1; 32])
+                .unwrap()
+                .apply(before, &catalog.definitions)
+                .unwrap()
+                .selection
+        };
+        let root = activate("iroha.transaction.mldsa87.v1", &catalog.baseline);
+        let signature = crate::runtime::mldsa87_transaction::selected_definition(&root, 4)
+            .unwrap()
+            .unwrap();
+        let enabled = activate("iroha.sumeragi.public_lane.mldsa87.v1", &root);
+        let mut closed = enabled.clone();
+        closed.restrictions.push(RestrictionEntryV1 {
+            definition: catalog.public_lane_signing_hook(signature).unwrap(),
+            restriction: RestrictionV1::CompletionOnly(5),
+        });
+        closed.restrictions.sort_by_key(|r| r.definition);
+        let mut marked = plain.clone();
+        marked.metadata.insert(
+            DEFINITION_METADATA_KEY.parse().unwrap(),
+            signature.to_string().as_str(),
+        );
+        let mut other = plain.clone();
+        other.metadata.insert(
+            DEFINITION_METADATA_KEY.parse().unwrap(),
+            DefinitionId([0x41; 32]).to_string().as_str(),
+        );
+        let fixed = lanes(vec![record(3, 3, None)]);
+        let policy = policy(vec![SumeragiLaneRoute {
+            lane: LaneId::new(3),
+            account: None,
+            instruction: Some("Log".into()),
+        }]);
+        let dataspaces = DataSpaceCatalog::default();
+        let lane = Some(LaneId::new(3));
+        for (selection, height, expected, wrong) in [
+            (&catalog.baseline, 6, lane, lane),
+            (&root, 6, None, None),
+            (&enabled, 6, lane, None),
+            (&closed, 5, lane, None),
+            (&closed, 6, None, None),
+        ] {
+            let world = test_support::world(SumeragiRootScope::Global);
+            let mut block = world.block();
+            *block.runtime_selection.get_mut() = selection.clone();
+            block.commit();
+            let view = world.view();
+            let inputs = RoutingInputs {
+                root_scope: committed_root_scope(&view),
+                policy: Some(&policy),
+                lanes: &fixed,
+                dataspaces: &dataspaces,
+                world: &view,
+                ledger_time_ms: 0,
+            };
+            assert_eq!(inputs.new_carrier_route(plain, height).unwrap(), lane);
+            assert_eq!(inputs.new_carrier_route(&marked, height).unwrap(), expected);
+            assert_eq!(inputs.new_carrier_route(&other, height).unwrap(), wrong);
+            assert_eq!(inputs.route(&marked, height).unwrap(), lane);
+            assert_eq!(
+                inputs.new_carrier_route(&marked, 2).unwrap(),
+                Some(GLOBAL_LANE)
+            );
+        }
     }
 
     #[test]

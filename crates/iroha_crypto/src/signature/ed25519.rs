@@ -712,7 +712,7 @@ impl Ed25519Sha512 {
             any(target_arch = "aarch64", target_arch = "x86_64")
         ))]
         // Graviola's debug CPU probes allocate while checking environment overrides.
-        // Use the stack-only strict equation below for borrowed admission in debug builds.
+        // Borrowed admission uses the fixed-storage strict equation below in debug builds.
         if !cfg!(debug_assertions) && native::available() {
             return native::verify_borrowed(key_payload, signature, message);
         }

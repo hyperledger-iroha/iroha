@@ -33,11 +33,14 @@ on:
       - "crates/irohad/src/soracloud_runtime.rs"
       - "scripts/check_kotodama_perf.py"
       - "scripts/kotodama_baseline_rustc.py"
+      - "scripts/kotodama_candidate_benches.py"
+      - "pytests/scripts/kotodama_candidate_benches_test.py"
       - "ci/provision_hosted_build_swap.py"
       - "scripts/check_kotodama_docs.py"
       - "scripts/regenerate_kotodama_goldens.py"
       - "scripts/ivm_artifacts.tsv"
       - "pytests/scripts/check_kotodama_perf_test.py"
+      - "pytests/scripts/kotodama_baseline_rustc_test.py"
       - "pytests/scripts/check_kotodama_docs_test.py"
       - "pytests/scripts/regenerate_kotodama_goldens_test.py"
       - "**/*.ko"
@@ -116,8 +119,9 @@ jobs:
         run: npm run test:native-provenance --prefix javascript/iroha_js
 
   representative-regression:
-    # Criterion samples are host-local. Build and time the original baseline
-    # and candidate sequentially during one hosted VM allocation.
+    name: Measure representative performance
+    needs: prepare-candidate
+    # All three authenticated references and the candidate are measured on this VM.
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
@@ -127,12 +131,14 @@ jobs:
       CRITERION_HOME: ${{ github.workspace }}/target-kotodama-perf/criterion
       RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
-      - name: Check out candidate
+      - &checkout-candidate
+        name: Check out candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: candidate
 
-      - name: Reserve build capacity and install native dependencies
+      - &benchmark-capacity
+        name: Reserve build capacity and install native dependencies
         shell: bash
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
@@ -150,11 +156,33 @@ jobs:
           ref: fc09b635df385d0488067f09baaa92a8d16fa124
           path: baseline
 
+      - name: Read the pinned query and erasure references
+        id: historical-references
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import runpy
+          policy = runpy.run_path("candidate/scripts/check_kotodama_perf.py")
+          print(f"query_revision={policy['QUERY_BASELINE_SHA']}")
+          print(f"erasure_revision={policy['ERASURE_BASELINE_SHA']}")
+          PY
+
+      - name: Check out query comparison base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.historical-references.outputs.query_revision }}
+          path: query-baseline
+
+      - name: Check out the full-image erasure reference
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.historical-references.outputs.erasure_revision }}
+          path: erasure-baseline
+
       - name: Require regular revision lockfiles
         shell: bash
         run: |
           set -euo pipefail
-          for lock in candidate/Cargo.lock baseline/Cargo.lock; do
+          for lock in candidate/Cargo.lock baseline/Cargo.lock query-baseline/Cargo.lock erasure-baseline/Cargo.lock; do
             if [[ ! -f "$lock" || -L "$lock" ]]; then
               echo "::error file=$lock::required revision Cargo.lock is missing, non-regular, or a symlink" >&2
               exit 1
@@ -176,12 +204,16 @@ jobs:
         with:
           cache-workspace-crates: "false"
           workspaces: |
-            candidate -> ../target-kotodama-perf
             baseline -> ../target-kotodama-baseline
+            query-baseline -> ../target-kotodama-query-baseline
+            erasure-baseline -> ../target-kotodama-erasure-baseline
 
       - name: Test regression checker
         working-directory: candidate
-        run: python3 pytests/scripts/check_kotodama_perf_test.py
+        run: |
+          python3 pytests/scripts/check_kotodama_perf_test.py
+          python3 pytests/scripts/kotodama_baseline_rustc_test.py
+          python3 pytests/scripts/kotodama_candidate_benches_test.py
 
       # Rust build caches may retain Criterion output from an older workflow
       # run. Performance evidence must be produced by this exact base/candidate
@@ -190,8 +222,7 @@ jobs:
         run: rm -rf "$CARGO_TARGET_DIR/criterion"
 
       # Benchmark sources are revision-native. The policy also requires the
-      # exact selected Git commit and the policy-pinned digest of that
-      # revision's original Cargo.lock before any timing comparison.
+      # selected Git commits and their original lockfiles before timing.
       - name: Require authenticated baseline provenance
         run: |
           python3 - <<'PY'
@@ -217,12 +248,54 @@ jobs:
               baseline_root=Path("baseline"),
               candidate_sources=candidate_sources,
           )
+          policy["validate_query_baseline_provenance"](
+              query_baseline_root=Path("query-baseline"),
+              candidate_sources=candidate_sources,
+          )
           PY
+
+      - name: Verify the historical VM erasure fixture and its drop timing
+        run: |
+          python3 -B candidate/scripts/kotodama_baseline_rustc.py --prepare-erasure-fixture \
+            erasure-baseline "$RUNNER_TEMP/kotodama-erasure-bench.rs"
 
       - name: Prepare the authorized reader for the five frozen query workloads
         run: |
           python3 -B candidate/scripts/kotodama_baseline_rustc.py --prepare-query-fixture \
-            baseline "$RUNNER_TEMP/kotodama-baseline-queries.rs"
+            query-baseline "$RUNNER_TEMP/kotodama-baseline-queries.rs"
+
+      - name: Download candidate ivm bench
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.prepare-candidate.outputs.ivm_id }}
+          path: ${{ runner.temp }}/kotodama-candidate/ivm
+          merge-multiple: true
+
+      - name: Download candidate core bench
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.prepare-candidate.outputs.core_id }}
+          path: ${{ runner.temp }}/kotodama-candidate/core
+          merge-multiple: true
+
+      - name: Download candidate queries bench
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.prepare-candidate.outputs.queries_id }}
+          path: ${{ runner.temp }}/kotodama-candidate/queries
+          merge-multiple: true
+
+      - name: Qualify candidate builds for the measuring VM
+        id: selected
+        working-directory: candidate
+        env:
+          IVM_MANIFEST: ${{ needs.prepare-candidate.outputs.ivm_sha256 }}
+          CORE_MANIFEST: ${{ needs.prepare-candidate.outputs.core_sha256 }}
+          QUERY_MANIFEST: ${{ needs.prepare-candidate.outputs.queries_sha256 }}
+        run: |
+          python3 -I -S scripts/kotodama_candidate_benches.py select \
+            "$RUNNER_TEMP/kotodama-candidate" "$RUNNER_TEMP/kotodama-selected" "$GITHUB_SHA" \
+            "$IVM_MANIFEST" "$CORE_MANIFEST" "$QUERY_MANIFEST"
 
       - name: Measure base revision
         working-directory: baseline
@@ -231,19 +304,78 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-baseline
           KOTODAMA_BASELINE_ROOT: ${{ github.workspace }}/baseline
-          KOTODAMA_BASELINE_QUERY_FIXTURE: ${{ runner.temp }}/kotodama-baseline-queries.rs
           RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py
         run: |
           cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama -- --save-baseline base
           cargo bench --locked --jobs 1 -p iroha_core --bench kotodama_runtime_cache -- --save-baseline base
+
+      # Keep the dependency cache warm and free this completed checkout's local
+      # build artifacts before compiling the next revision. Samples are outside
+      # the historical targets, in the single job's Criterion home.
+      - name: Release original workspace build artifacts
+        working-directory: baseline
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-baseline
+        run: &release-historical-workspace |
+          python3 - <<'PY'
+          import json
+          import subprocess
+
+          metadata = subprocess.check_output([
+              "cargo", "metadata", "--locked", "--no-deps", "--format-version", "1",
+          ])
+          members = [package["name"] for package in json.loads(metadata)["packages"]]
+          if not members:
+              raise SystemExit("missing historical workspace package inventory")
+          subprocess.run([
+              "cargo", "clean", "--release", *(f"--package={member}" for member in members),
+          ], check=True)
+          PY
+          df -h .
+
+      - name: Measure query base revision
+        working-directory: query-baseline
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-query-baseline
+          KOTODAMA_BASELINE_ROOT: ${{ github.workspace }}/query-baseline
+          KOTODAMA_BASELINE_QUERY_FIXTURE: ${{ runner.temp }}/kotodama-baseline-queries.rs
+          RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py
+        run: |
           cargo bench --locked --jobs 1 -p iroha_core --features bench,iroha-core-tests --bench queries --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/frozen-query-build.jsonl"
           python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --record-query-artifact \
             "$RUNNER_TEMP/frozen-query-build.jsonl" "$RUNNER_TEMP/frozen-query-artifact.json"
-          cargo bench --locked --jobs 1 --message-format=json-render-diagnostics -p iroha_core --features bench,iroha-core-tests --bench queries -- typed_core_query_ --save-baseline base > "$RUNNER_TEMP/frozen-query-measurement.log"
+          cargo bench --locked --jobs 1 --message-format=json-render-diagnostics -p iroha_core --features bench,iroha-core-tests --bench queries -- typed_core_query_ --save-baseline query-base > "$RUNNER_TEMP/frozen-query-measurement.log"
           python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --verify-measured-query \
             "$RUNNER_TEMP/frozen-query-measurement.log" "$RUNNER_TEMP/frozen-query-artifact.json"
 
-      # Criterion writes a `new` sample even while saving the named `base`.
+      - name: Release query workspace build artifacts
+        working-directory: query-baseline
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-query-baseline
+        run: *release-historical-workspace
+
+      - name: Measure full-image erasure reference
+        working-directory: erasure-baseline
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-erasure-baseline
+          KOTODAMA_BASELINE_ROOT: ${{ github.workspace }}/erasure-baseline
+          KOTODAMA_ERASURE_BENCH_FIXTURE: ${{ runner.temp }}/kotodama-erasure-bench.rs
+          RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py
+        run: |
+          cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/erasure-build.jsonl"
+          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --record-erasure-artifact \
+            "$RUNNER_TEMP/erasure-build.jsonl" "$RUNNER_TEMP/erasure-artifact.json"
+          cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama --message-format=json-render-diagnostics -- '^kotodama_runtime_phase_(dirty_reset|execute_prepared)$' --save-baseline erasure-base > "$RUNNER_TEMP/erasure-measurement.log"
+          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --verify-measured-erasure \
+            "$RUNNER_TEMP/erasure-measurement.log" "$RUNNER_TEMP/erasure-artifact.json"
+
+      - name: Release historical erasure build artifacts
+        working-directory: erasure-baseline
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-erasure-baseline
+        run: *release-historical-workspace
+
+      # Criterion writes a `new` sample alongside each named reference slot.
       # Delete those current slots so a benchmark omitted by the candidate
       # cannot pass by reusing the base revision's or a cached run's evidence.
       - name: Clear base current samples
@@ -260,13 +392,32 @@ jobs:
           PY
 
       - name: Measure candidate revision
+        id: candidate-measurement
         working-directory: candidate
+        shell: bash
+        env:
+          IVM_MANIFEST: ${{ steps.selected.outputs.ivm_sha256 }}
+          CORE_MANIFEST: ${{ steps.selected.outputs.core_sha256 }}
+          QUERY_MANIFEST: ${{ steps.selected.outputs.queries_sha256 }}
         run: |
-          cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama -- --save-baseline candidate
-          cargo bench --locked --jobs 1 -p iroha_core --bench kotodama_runtime_cache -- --save-baseline candidate
-          cargo bench --locked --jobs 1 -p iroha_core --features bench,iroha-core-tests --bench queries -- typed_core_query_ --save-baseline candidate
+          set -euo pipefail
+          test ! -e "$CARGO_TARGET_DIR/release"
+          prepared="$RUNNER_TEMP/kotodama-selected"
+          python3 -I -S scripts/kotodama_candidate_benches.py measure ivm "$prepared/ivm" "$GITHUB_SHA" "$IVM_MANIFEST" "$prepared/ivm-measurement.json"
+          python3 -I -S scripts/kotodama_candidate_benches.py measure core "$prepared/core" "$GITHUB_SHA" "$CORE_MANIFEST" "$prepared/core-measurement.json"
+          python3 -I -S scripts/kotodama_candidate_benches.py measure queries "$prepared/queries" "$GITHUB_SHA" "$QUERY_MANIFEST" "$prepared/queries-measurement.json"
+
+      - name: Retain the exact candidate executables and measurement receipts
+        if: ${{ !cancelled() && steps.candidate-measurement.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: kotodama-measured-candidates-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kotodama-selected
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Enforce five-percent ceiling
+        id: ceiling
         working-directory: candidate
         shell: bash
         run: |
@@ -277,11 +428,24 @@ jobs:
           python3 scripts/check_kotodama_perf.py \
             --criterion-dir ../target-kotodama-perf/criterion \
             --baseline-root ../baseline \
+            --query-baseline-root ../query-baseline \
+            --erasure-baseline-root ../erasure-baseline \
             --candidate-root . \
             --expected-candidate-commit "${{ github.sha }}" \
             --json-output "$evidence/report.json" \
             --threshold 0.05 \
             2>&1 | tee "$evidence/checker.log"
+
+      - name: Retain samples from a failed comparison
+        if: ${{ failure() && steps.ceiling.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: kotodama-failed-comparison-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target-kotodama-perf/criterion
+            target-kotodama-perf/kotodama-perf-evidence/checker.log
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Seal complete performance evidence
         shell: bash
@@ -309,7 +473,19 @@ jobs:
           git -C candidate rev-parse --verify HEAD > "$evidence/candidate-head.txt"
           git -C baseline rev-parse --verify HEAD > "$evidence/baseline-head.txt"
           cp -- "$RUNNER_TEMP/frozen-query-artifact.json" "$evidence/frozen-query-artifact.json"
-          cp -- baseline/crates/iroha_core/benches/queries.rs "$evidence/baseline-queries-original.rs"
+          for lane in ivm core queries; do
+            cp -- "$RUNNER_TEMP/kotodama-candidate/$lane/manifest.json" "$evidence/candidate-$lane-producer.json"
+            cp -- "$RUNNER_TEMP/kotodama-selected/$lane/manifest.json" "$evidence/candidate-$lane-build.json"
+            cp -- "$RUNNER_TEMP/kotodama-selected/$lane-selection.json" "$evidence/candidate-$lane-selection.json"
+            cp -- "$RUNNER_TEMP/kotodama-selected/$lane-measurement.json" "$evidence/candidate-$lane-measurement.json"
+            cp -- "$RUNNER_TEMP/kotodama-selected/$lane/dep-info" "$evidence/candidate-$lane.d"
+          done
+          git -C erasure-baseline rev-parse --verify HEAD > "$evidence/erasure-baseline-head.txt"
+          cp -- "$RUNNER_TEMP/erasure-artifact.json" "$evidence/erasure-artifact.json"
+          cp -- erasure-baseline/crates/ivm/benches/bench_kotodama.rs "$evidence/erasure-bench-original.rs"
+          cp -- "$RUNNER_TEMP/kotodama-erasure-bench.rs" "$evidence/erasure-bench-effective.rs"
+          git -C query-baseline rev-parse --verify HEAD > "$evidence/query-baseline-head.txt"
+          cp -- query-baseline/crates/iroha_core/benches/queries.rs "$evidence/baseline-queries-original.rs"
           cp -- "$RUNNER_TEMP/kotodama-baseline-queries.rs" "$evidence/baseline-queries-effective.rs"
           python3 - <<'PY'
           import hashlib
@@ -342,6 +518,12 @@ jobs:
                   "incremental": os.environ["CARGO_INCREMENTAL"],
                   "target_dir": os.environ["CARGO_TARGET_DIR"],
                   "baseline_target_dir": str(Path(os.environ["GITHUB_WORKSPACE"]) / "target-kotodama-baseline"),
+                  "erasure_baseline_target_dir": str(Path(os.environ["GITHUB_WORKSPACE"]) / "target-kotodama-erasure-baseline"),
+                  "erasure_benchmark_artifact": json.loads((evidence / "erasure-artifact.json").read_text()),
+                  "erasure_rustc_warnings": {
+                      "iroha_telemetry_derive": "-Wsemicolon-in-expressions-from-non-local-macros",
+                  },
+                  "query_baseline_target_dir": str(Path(os.environ["GITHUB_WORKSPACE"]) / "target-kotodama-query-baseline"),
                   "criterion_home": os.environ["CRITERION_HOME"],
                   "baseline_query_fixture": json.loads((evidence / "frozen-query-artifact.json").read_text()),
                   "baseline_rustc_warnings": {
@@ -389,6 +571,80 @@ jobs:
           include-hidden-files: true
           retention-days: 90
 
+  prepare-candidate:
+    name: Prepare candidate benchmark (${{ matrix.lane }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [ivm, core, queries]
+    outputs:
+      ivm_id: ${{ steps.publish.outputs.ivm_id }}
+      ivm_sha256: ${{ steps.build.outputs.ivm_sha256 }}
+      core_id: ${{ steps.publish.outputs.core_id }}
+      core_sha256: ${{ steps.build.outputs.core_sha256 }}
+      queries_id: ${{ steps.publish.outputs.queries_id }}
+      queries_sha256: ${{ steps.build.outputs.queries_sha256 }}
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-perf
+      CRITERION_HOME: ${{ github.workspace }}/target-kotodama-perf/criterion
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - *checkout-candidate
+      - *benchmark-capacity
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - name: Compile the locked candidate bench and capture its Cargo launch
+        id: build
+        working-directory: candidate
+        env:
+          LANE: ${{ matrix.lane }}
+        run: python3 -I -S scripts/kotodama_candidate_benches.py prepare "$LANE" "$RUNNER_TEMP/prepared-bench" "$GITHUB_SHA"
+      - name: Upload the compiled candidate bench
+        id: archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: kotodama-candidate-${{ matrix.lane }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/prepared-bench
+          if-no-files-found: error
+          retention-days: 7
+      - name: Record the immutable artifact ID for this matrix lane
+        id: publish
+        env:
+          LANE: ${{ matrix.lane }}
+          ARTIFACT_ID: ${{ steps.archive.outputs.artifact-id }}
+        run: echo "${LANE}_id=$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+
+  release-artifacts:
+    needs: representative-regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-release
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - *checkout-candidate
+      - *benchmark-capacity
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-workspace-crates: "false"
+          workspaces: candidate -> ../target-kotodama-release
+
       - name: Build canonical Kotodama release tools
         working-directory: candidate
         run: cargo build --locked -p kotodama_toolchain --bin koto -p ivm_artifact_admission --features ivm_artifact_admission/dev-tools --bin ivm_artifact_admit
@@ -419,3 +675,18 @@ jobs:
           --check
           --koto "$KOTODAMA_RELEASE_TOOLS/koto"
           --admission-tool "$KOTODAMA_RELEASE_TOOLS/ivm_artifact_admit"
+
+  performance-and-release-gate:
+    # Preserve the original required check across both runner allocations.
+    name: representative-regression
+    needs: [representative-regression, release-artifacts]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require performance and artifact checks
+        env:
+          MEASUREMENTS: ${{ needs.representative-regression.result }}
+          RELEASE_ARTIFACTS: ${{ needs.release-artifacts.result }}
+        run: |
+          test "$MEASUREMENTS" = success && test "$RELEASE_ARTIFACTS" = success

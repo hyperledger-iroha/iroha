@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the sole Kotlin JNI source ownership and ABI guard."""
+"""Tests for the part_3, confidential and standalone FIPS signer JNI source boundaries."""
 
 from __future__ import annotations
 
@@ -31,6 +31,32 @@ class JniSdkAndroidPairGuardTests(unittest.TestCase):
         self.assertEqual(13, result.privacy_count)
         self.assertEqual(GUARD.EXPECTED_ABI_DIGEST, result.abi_digest)
         self.assertEqual(GUARD.EXPECTED_ATTRIBUTE_DIGEST, result.attribute_digest)
+
+    def test_standalone_fips_sdk_and_rust_descriptors_are_exact(self) -> None:
+        rust = GUARD.JNI_SOURCE.with_name("mldsa87.rs").read_text()
+        kotlin = GUARD.MLDSA87_KOTLIN.read_text()
+        GUARD.audit_mldsa87_source(rust, kotlin)
+        for old, new in (
+            ('#[unsafe(no_mangle)]', '#[inline]'),
+            ('pub extern "system"', 'pub extern "C"'),
+            ('nativeVerify(', 'nativeVerifyV2('),
+            ('public_key: JByteArray', 'public_key: JClass'),
+            ('context: JByteArray', 'message: JByteArray'),
+            (') -> jboolean', ') -> jbyteArray'),
+        ):
+            with self.subTest(rust=old), self.assertRaises(GUARD.AuditError):
+                self.assertIn(old, rust)
+                GUARD.audit_mldsa87_source(rust.replace(old, new, 1), kotlin)
+        for old, new in (
+            ('package org.hyperledger.iroha.sdk.crypto', 'package org.hyperledger.iroha.android.crypto'),
+            ('@JvmStatic private external fun nativeSign', 'private external fun nativeSign'),
+            ('nativePublicKeyFromFipsSeed(seed: ByteArray)', 'nativePublicKeyFromFipsSeed(seed: Long)'),
+            ('nativeSign(seed: ByteArray, context: ByteArray', 'nativeSign(context: ByteArray, seed: ByteArray'),
+            ('nativeVerify(', 'nativeVerifyV2('),
+        ):
+            with self.subTest(kotlin=old), self.assertRaises(GUARD.AuditError):
+                self.assertIn(old, kotlin)
+                GUARD.audit_mldsa87_source(rust, kotlin.replace(old, new))
 
     def test_rejects_current_symbol_drift(self) -> None:
         mutated = SOURCE.replace("NativeSignerBridge_nativeSignDetached(",

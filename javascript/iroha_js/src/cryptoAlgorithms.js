@@ -4,7 +4,6 @@ export const CRYPTO_ALGORITHMS = Object.freeze({
   ED25519: "ed25519",
   SECP256K1: "secp256k1",
   ML_DSA: "ml-dsa",
-  ML_DSA_87: "ml-dsa-87",
   BLS_NORMAL: "bls_normal",
   BLS_SMALL: "bls_small",
   GOST_2012_256_A: "gost3410-2012-256-paramset-a",

@@ -254,7 +254,7 @@ iroha_parliament_ballot = { workspace = true, features = ["test-fixtures"] }
 kotodama_lang = { workspace = true }
 iroha_core_zk = { workspace = true, default-features = false, features = ["test-utils"] }
 iroha_crypto = { workspace = true, default-features = false, features = ["bfv-test-fixtures"] }
-iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "test-fixtures", "privacy-exact12-conformance"] }
+iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "test-fixtures", "privacy-exact12-conformance", "pqc"] }
 crossbeam-epoch = "=0.9.21"
 futures = { workspace = true, features = ["std", "async-await"] }
 tokio = { workspace = true, features = ["test-util"] }

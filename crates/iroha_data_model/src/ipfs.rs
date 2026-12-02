@@ -4,7 +4,7 @@ use iroha_data_model_derive::model;
 use iroha_model_base::error::ParseError;
 use iroha_primitives::conststr::ConstString;
 use norito::{Decode, codec::Encode};
-use std::{str::FromStr, string::String, vec::Vec};
+use std::{str::FromStr, string::String};
 #[model]
 mod model {
     use super::*;

@@ -17,12 +17,38 @@ fn validate_header(
     base: u64,
     layout: ListLayoutV1,
 ) -> Result<u64, VMError> {
+    check_header_range(vm, base, layout)?;
+    read_header(base, layout, |addr| vm.load_u64(addr))
+}
+
+fn validate_exclusive_header(
+    vm: &mut dyn crate::host::SyscallContext,
+    base: u64,
+    layout: ListLayoutV1,
+) -> Result<u64, VMError> {
+    check_header_range(vm, base, layout)?;
+    read_header(base, layout, |addr| vm.load_u64_exclusive(addr))
+}
+
+fn check_header_range(
+    vm: &dyn crate::host::SyscallContext,
+    base: u64,
+    layout: ListLayoutV1,
+) -> Result<(), VMError> {
     if !base.is_multiple_of(LIST_WORD_BYTES_V1) {
         return Err(layout_error());
     }
     vm.ensure_owned_heap_range(base, layout.allocation_bytes().map_err(|_| layout_error())?)?;
-    let len = vm.load_u64(base)?;
-    let encoded_capacity = vm.load_u64(
+    Ok(())
+}
+
+fn read_header(
+    base: u64,
+    layout: ListLayoutV1,
+    mut word: impl FnMut(u64) -> Result<u64, VMError>,
+) -> Result<u64, VMError> {
+    let len = word(base)?;
+    let encoded_capacity = word(
         base.checked_add(LIST_WORD_BYTES_V1)
             .ok_or_else(layout_error)?,
     )?;
@@ -172,7 +198,7 @@ pub fn try_set_words(
     if u64::try_from(element.len()).map_err(|_| layout_error())? != layout.element_words() {
         return Err(layout_error());
     }
-    let len = validate_header(vm, base, layout)?;
+    let len = validate_exclusive_header(vm, base, layout)?;
     if index >= len {
         return Ok(false);
     }
@@ -193,7 +219,7 @@ pub fn try_push_words(
     if u64::try_from(element.len()).map_err(|_| layout_error())? != layout.element_words() {
         return Err(layout_error());
     }
-    let len = validate_header(vm, base, layout)?;
+    let len = validate_exclusive_header(vm, base, layout)?;
     if len == u64::from(layout.capacity()) {
         return Ok(false);
     }
@@ -208,7 +234,7 @@ pub fn pop_words(
     base: u64,
     layout: ListLayoutV1,
 ) -> Result<Option<Vec<u64>>, VMError> {
-    let len = validate_header(vm, base, layout)?;
+    let len = validate_exclusive_header(vm, base, layout)?;
     let Some(index) = len.checked_sub(1) else {
         return Ok(None);
     };
@@ -229,9 +255,27 @@ pub fn contains_words(
     if u64::try_from(element.len()).map_err(|_| layout_error())? != layout.element_words() {
         return Err(layout_error());
     }
-    Ok(read_words(vm, base, layout)?
-        .iter()
-        .any(|candidate| candidate == element))
+    let len = validate_header(vm, base, layout)?;
+    let mut found = false;
+    for index in 0..len {
+        let offset = layout
+            .present_slot_offset(len, index)
+            .map_err(|_| layout_error())?;
+        let slot = base.checked_add(offset).ok_or_else(layout_error)?;
+        let mut equal = true;
+        for (word_index, expected) in element.iter().enumerate() {
+            let offset = u64::try_from(word_index)
+                .map_err(|_| layout_error())?
+                .checked_mul(LIST_WORD_BYTES_V1)
+                .ok_or_else(layout_error)?;
+            let address = slot.checked_add(offset).ok_or_else(layout_error)?;
+            // All active words contribute read evidence and can defer independently.
+            let word = vm.load_u64(address)?;
+            equal &= word == *expected;
+        }
+        found |= equal;
+    }
+    Ok(found)
 }
 /// Return the fixed byte offset of the list capacity word.
 #[must_use]
@@ -245,6 +289,105 @@ mod tests {
     use crate::IVM;
     use crate::error::VmTrap;
     use crate::memory::Memory;
+
+    #[test]
+    fn contains_reads_the_suffix_after_an_early_match_and_retains_its_refusal() {
+        use crate::error::VmDeferral;
+        use iroha_allocation::{AllocationBudget, AllocationRefusal};
+        let pool = AllocationBudget::new(64 << 20);
+        let mut vm = IVM::try_new_with_memory_budget(17, &pool).expect("funded VM");
+        let layout = ListLayoutV1::try_new(6, 2).expect("two-word layout");
+        let base = allocate_words(&mut vm, layout, &[vec![10, 20], vec![99, 75], vec![81, 19]])
+            .expect("list");
+        let original_writes = vm
+            .memory
+            .try_write_log_snapshot()
+            .expect("initial history")
+            .len();
+        let rows = 4 * size_of::<crate::AccessRange>();
+        let limit = pool.reserved_bytes() + rows;
+        pool.set_limit_bytes(limit);
+        assert!(matches!(
+            contains_words(&vm, base, layout, &[10, 20]),
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(AllocationRefusal::Capacity {
+                requested_bytes, reserved_bytes, limit_bytes, ..
+            }))) if requested_bytes == 2 * rows && reserved_bytes == limit && limit_bytes == limit
+        ));
+        assert_eq!(vm.remaining_gas(), 17);
+        pool.set_limit_bytes(64 << 20);
+        let expected = |words| {
+            (0..words)
+                .map(|word| crate::AccessRange {
+                    addr: base + 8 * word,
+                    len: 8,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            &*vm.memory
+                .try_read_log_snapshot()
+                .expect("accepted read prefix"),
+            expected(4)
+        );
+        vm.memory.clear_tracking();
+        assert!(contains_words(&vm, base, layout, &[10, 20]).expect("first element"));
+        assert!(!contains_words(&vm, base, layout, &[99, 20]).expect("no matching pair"));
+        let mut reads = expected(8);
+        reads.extend(expected(8));
+        assert_eq!(
+            &*vm.memory.try_read_log_snapshot().expect("all reads"),
+            reads
+        );
+        assert!(
+            vm.memory
+                .try_write_log_snapshot()
+                .expect("read-only")
+                .is_empty()
+        );
+        assert_eq!(original_writes, 8);
+        assert_eq!(vm.remaining_gas(), 17);
+    }
+
+    #[test]
+    fn exclusive_list_header_load_refuses_without_publishing_an_element() {
+        use crate::error::VmDeferral;
+        use iroha_allocation::{AllocationBudget, AllocationRefusal};
+        let pool = AllocationBudget::new(64 << 20);
+        let mut vm = IVM::try_new_with_memory_budget(19, &pool).expect("funded VM");
+        let layout = ListLayoutV1::try_new(2, 1).expect("one-word layout");
+        let base = allocate_words(&mut vm, layout, &[vec![11]]).expect("list");
+        for _ in 0..3 {
+            assert_eq!(vm.load_u64(base).expect("prime read rows"), 1);
+        }
+        let limit = pool.reserved_bytes();
+        pool.set_limit_bytes(limit);
+        let result = try_set_words(&mut vm, base, layout, 0, &[23]);
+        assert!(matches!(
+            result,
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(AllocationRefusal::Capacity {
+                requested_bytes, reserved_bytes, limit_bytes, ..
+            }))) if requested_bytes == 8 * size_of::<crate::AccessRange>()
+                && reserved_bytes == limit
+                && limit_bytes == limit
+        ));
+        pool.set_limit_bytes(64 << 20);
+        assert_eq!(
+            &*vm.memory
+                .try_read_log_snapshot()
+                .expect("original accepted rows"),
+            [crate::AccessRange { addr: base, len: 8 }; 4]
+        );
+        let writes = vm.memory.try_write_log_snapshot().expect("no new store");
+        assert_eq!(writes.len(), 3);
+        assert_eq!(writes[2].bytes(), 11u64.to_le_bytes());
+        assert!(try_set_words(&mut vm, base, layout, 0, &[23]).expect("admitted retry"));
+        assert_eq!(
+            get_words(&vm, base, layout, 0).expect("new value"),
+            Some(vec![23])
+        );
+        assert_eq!(vm.remaining_gas(), 19);
+    }
+
     #[test]
     fn list_roundtrip_uses_one_owned_allocation() {
         let mut vm = IVM::new(0);

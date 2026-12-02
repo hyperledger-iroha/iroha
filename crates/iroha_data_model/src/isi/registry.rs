@@ -495,8 +495,8 @@ mod tests {
     }
     #[test]
     fn source_has_one_bounded_typed_codec_registration_inventory() {
-        // 410 frozen assignments and 43 additions with tolerant decoding.
-        const EXPECTED_TYPED_CODEC_REGISTRARS: usize = 453;
+        // 410 frozen assignments and 44 additions with tolerant decoding.
+        const EXPECTED_TYPED_CODEC_REGISTRARS: usize = 454;
         let registry_source = include_str!("registry.rs");
         let production = registry_source
             .split("\n#[cfg(test)]\nmod tests")
@@ -675,6 +675,7 @@ mod tests {
                 "iroha.sorafs.authority.attempt.create.v1",
                 "iroha.sorafs.authority.propose.v1",
                 "iroha.sorafs.bootstrap.repair.apply.v1",
+                "iroha.transaction.mldsa87.key.set.v1",
                 crate::ivm_c10::RegisterTriggerC10V1::WIRE_ID,
             ],
             "instructions added after the frozen baseline changed"

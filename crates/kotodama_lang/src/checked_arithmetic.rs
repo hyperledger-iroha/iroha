@@ -249,7 +249,7 @@ fn value_type(value: &ConstantNumeric) -> Type {
     }
 }
 fn ensure_int_v1(value: BigInt) -> Result<BigInt, ConstantNumericError> {
-    if value.to_twos_bytes().len() > MAX_MANTISSA_BYTES {
+    if value.twos_byte_len() > MAX_MANTISSA_BYTES {
         return Err(ConstantNumericError::Int(BigIntError::Overflow));
     }
     Ok(value)

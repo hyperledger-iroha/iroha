@@ -62,6 +62,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.kernel.generic_carriers.v1",
             r"iroha.keyed-state.carrier-radix-blake3.v1",
             r"iroha.runtime.child_admin.v1",
+            r"iroha.runtime.child_retirement.v1",
             r"iroha.runtime.generic_carrier_artifacts.v1",
             r"iroha.runtime.generic_carriers.v1",
             r"ivm.generic_carriers.v1",
@@ -78,9 +79,10 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Immutable definition closures for carrier kernel execution, physical backing invariants, the selected keyed commitment profile and child administration.",
+        reason: "Immutable definition closures for carrier kernel execution, physical backing invariants, the selected keyed commitment profile and private-root administration and retirement.",
         literals: &[
             r"iroha carrier keyed State commitment profile v1",
+            r"iroha:child-retirement:v1:direct-local-floor-and-governed-exclusion:",
             r"iroha:kernel:generic-carriers:v1:compact-schema-bound-record:strict-byte-key-order:descriptor-ivm:sole-original-external-instructions:public-methods-no-caller-identity:original-signed-fee-and-actual-gas-including-semantic-rejection:no-captured-deferred-reveal-or-contract-relay:capability-storage:existing-corehost-ordered-rollback:keyed-state",
             r"iroha:runtime:carrier-backing:v1:definition-id:bare-key:canonical-record",
             r"iroha:runtime:child-admin:v1:genesis-root-explicit-threshold-policy-nonce-sole-native-signed-source-schedule-cancel-rotate",
@@ -216,6 +218,14 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::WitnessKey,
         reason: "Fixed native-only execution-witness key for the selected lifecycle service; its 104-byte value binds network, height, frozen execution and final runtime selection identifiers through ordinary_writes_root",
         literals: &[r"\0iroha:runtime:lifecycle-selection:v1"],
+    },
+    OtherDomains {
+        usage: Use::WitnessKey,
+        reason: "Fixed native public-lane signing witness key, including its reserved tag. Its 72-byte value binds the global network, height and selected transaction-signing definition in ordinary_writes_root.",
+        literals: &[
+            r"\0iroha:sumeragi:public-lane:transaction-authorization:v1",
+            r"\xdeiroha:sumeragi:public-lane:transaction-authorization:v1",
+        ],
     },
     OtherDomains {
         usage: Use::Record,
@@ -365,6 +375,42 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"asset_uid_usage_v1/",
             r"sc/native/asset_escrow_scope_v1/",
             r"sc/native/asset_fi_transfer_receipt_v1/",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Immutable ML-DSA-87 transaction enrollment module and instruction wire identifiers used by the governed catalog and dispatch registry.",
+        literals: &[
+            r"iroha.transaction.mldsa87.key.set.v1",
+            r"iroha.transaction.mldsa87.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Governed catalog addition that selects the public-lane signature hook for the original transaction-signing definition.",
+        literals: &[r"iroha.sumeragi.public_lane.mldsa87.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Immutable reference closure of the public-lane signature hook. Its identity binds intrinsic verification and the authenticated global execution context for that verification.",
+        literals: &[
+            r"iroha:sumeragi:public-lane:mldsa87:v1:certified-global-poststate:unique-native-de-witness:network-height-signing-definition:external-intrinsic-only:ordered-merge-enrollment\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Immutable reference closure for the root-wide ML-DSA-87 transaction authorization and signer reservation service.",
+        literals: &[
+            r"iroha.transaction_authorization.mldsa87.v1:external-only:original-member-enrollment:compare-and-set-generation:key-digest:kind0-classic:kind1-generation-key-signature:weighted-canonical-members:primary-first:exact-definition-marker:ordered-generation-check:selected-resource-reserve",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Digest of one enrolled ML-DSA-87 public key, and the FIPS 204 context and signing prehash binding one transaction to its original member, key generation and selected definition.",
+        literals: &[
+            r"iroha:transaction:ml-dsa-87:authorization:v1",
+            r"iroha:transaction:ml-dsa-87:enrollment-key:v1\0",
+            r"iroha:transaction:ml-dsa-87:signing:v1\0",
         ],
     },
     OtherDomains {

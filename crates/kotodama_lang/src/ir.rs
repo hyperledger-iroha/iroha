@@ -1258,7 +1258,7 @@ pub enum DataRefKind {
     Quantity,
 }
 fn pointer_kind_for_type(ty: &Type) -> Option<DataRefKind> {
-    match semantic::resolve_struct_type(ty) {
+    match ty {
         Type::AccountId => Some(DataRefKind::Account),
         Type::AssetDefinitionId => Some(DataRefKind::AssetDef),
         Type::AssetId => Some(DataRefKind::AssetId),
@@ -1943,15 +1943,23 @@ fn store_list_element(
     element: Temp,
     element_ty: &Type,
 ) {
-    let word_types = runtime_value_word_types(element_ty);
-    let mut words = Vec::with_capacity(word_types.len());
-    collect_function_value_words(ctx, element, element_ty, &mut words);
-    if words.len() != word_types.len() {
-        ctx.record_error("internal error: List element word count mismatch".into());
-        return;
-    }
+    // Products flatten into their constituent words. Every other List element
+    // already is its complete ABI word, including validated sum and List handles.
+    let mut flattened;
+    let words = if matches!(element_ty, Type::Struct { .. } | Type::Tuple(_)) {
+        let expected = runtime_value_word_types(element_ty).len();
+        flattened = Vec::with_capacity(expected);
+        collect_function_value_words(ctx, element, element_ty, &mut flattened);
+        if flattened.len() != expected {
+            ctx.record_error("internal error: List element word count mismatch".into());
+            return;
+        }
+        &flattened[..]
+    } else {
+        std::slice::from_ref(&element)
+    };
     let slot = emit_list_slot_base(ctx, list, index, words.len());
-    for (word_index, word) in words.into_iter().enumerate() {
+    for (word_index, &word) in words.iter().enumerate() {
         let address = emit_list_word_address(ctx, slot, word_index);
         ctx.current_instr(Instr::Store64 {
             address,
@@ -6627,34 +6635,179 @@ fn lower_named_call(
             }
         }
     }
-    // Re-enter the ordinary call lowering path with the validated ABI-ordered
-    // expressions. The Vec allocation belongs to the compiler only; its
-    // backing storage stays stable while the scoped pointer-to-temp cache is
-    // active.
-    let positional = TypedExpr {
-        expr: semantic::ExprKind::Call {
-            target: target.clone(),
-            args: args.to_vec(),
-        },
-        ty: result_ty.clone(),
-    };
-    let positional_args = match positional.kind() {
-        semantic::ExprKind::Call { args, .. } => args,
-        _ => unreachable!("constructed a positional call"),
-    };
+    // The typed call owns its ABI-ordered arguments for the whole lowering
+    // operation. Their addresses identify captured expressions in this scope.
     let scope = captured
         .into_iter()
         .enumerate()
-        .filter_map(|(index, temp)| {
-            temp.map(|temp| (std::ptr::from_ref(&positional_args[index]), temp))
-        })
+        .filter_map(|(index, temp)| temp.map(|temp| (std::ptr::from_ref(&args[index]), temp)))
         .collect();
     ctx.prelowered_argument_scopes.push(scope);
-    let value = lower_expr(ctx, &positional, vars);
+    let value = lower_call(ctx, result_ty, target, args, vars);
     ctx.prelowered_argument_scopes
         .pop()
         .expect("named argument cache scope must be balanced");
     value
+}
+fn lower_call(
+    ctx: &mut LowerCtx,
+    result_ty: &Type,
+    target: &semantic::CallTarget,
+    args: &[TypedExpr],
+    vars: &mut HashMap<String, Temp>,
+) -> Temp {
+    match target {
+        semantic::CallTarget::User(name) => lower_user_call(ctx, name, args, result_ty, vars),
+        semantic::CallTarget::Contract(method) => {
+            lower_contract_call(ctx, method, args, result_ty, vars)
+        }
+        semantic::CallTarget::Intrinsic(intrinsic) => {
+            let name = *intrinsic;
+            if name == CompilerIntrinsic::ContractAt {
+                return lower_expr(ctx, &args[0], vars);
+            }
+            if name == CompilerIntrinsic::EmitEvent {
+                return lower_event_emission(ctx, args, vars);
+            }
+            if let Some(value) = lower_state_page_intrinsic(ctx, name, args, result_ty, vars) {
+                return value;
+            }
+            if let Some(value) = lower_numeric_round_intrinsic(ctx, name, args, vars) {
+                return value;
+            }
+            if let Some(value) = lower_decimal_to_int_intrinsic(ctx, name, args, vars) {
+                return value;
+            }
+            if let Some(value) = lower_list_intrinsic(ctx, name, args, result_ty, vars) {
+                return value;
+            }
+            if let Some(value) = lower_sum_type_call(ctx, name, args, result_ty, vars) {
+                return value;
+            }
+            ctx.record_error(format!(
+                "internal error: unhandled typed intrinsic `{name}`"
+            ));
+            emit_i64_const(ctx, 0)
+        }
+        semantic::CallTarget::Builtin(builtin) => match builtin {
+            Builtin::TestInvokeEntrypoint | Builtin::TestInvokeEntrypointAs => {
+                let (actor, target_index) = if *builtin == Builtin::TestInvokeEntrypointAs {
+                    let actor = match args[0].kind() {
+                        semantic::ExprKind::String(value) => lower_blob_literal(ctx, value),
+                        _ => panic!("invoke_entrypoint_as actor must be a literal string"),
+                    };
+                    (Some(actor), 1)
+                } else {
+                    (None, 0)
+                };
+                let entrypoint = match args[target_index].kind() {
+                    semantic::ExprKind::String(value) => lower_blob_literal(ctx, value),
+                    _ => panic!("runtime entrypoint must be a literal string"),
+                };
+                let (payload, argument_words) =
+                    lower_test_argument_record(ctx, &args[target_index + 1], vars);
+                emit_test_call_site(ctx, args.get(target_index + 2), vars);
+                match result_ty {
+                    semantic::Type::Unit => {
+                        ctx.current_instr(Instr::InvokeEntrypointAs {
+                            dest: None,
+                            actor,
+                            entrypoint,
+                            payload,
+                            argument_words,
+                        });
+                        emit_i64_const(ctx, 0)
+                    }
+                    aggregate if function_value_word_types(aggregate).is_some() => {
+                        let word_types = function_value_word_types(aggregate)
+                            .expect("aggregate return word types checked");
+                        let dests: Vec<Temp> = word_types.iter().map(|_| ctx.new_temp()).collect();
+                        ctx.current_instr(Instr::InvokeEntrypointAsMulti {
+                            dests: dests.clone(),
+                            actor,
+                            entrypoint,
+                            payload,
+                            argument_words,
+                        });
+                        let mut index = 0_usize;
+                        let value =
+                            rebuild_function_value_from_words(ctx, aggregate, &dests, &mut index)
+                                .expect("validated aggregate return must rebuild from ABI words");
+                        debug_assert_eq!(index, dests.len());
+                        value
+                    }
+                    _ => {
+                        let dest = ctx.new_temp();
+                        ctx.current_instr(Instr::InvokeEntrypointAs {
+                            dest: Some(dest),
+                            actor,
+                            entrypoint,
+                            payload,
+                            argument_words,
+                        });
+                        dest
+                    }
+                }
+            }
+            Builtin::TestExpectRejectAs | Builtin::TestExpectAnyRejectAs => {
+                let actor = match args[0].kind() {
+                    semantic::ExprKind::String(value) => lower_blob_literal(ctx, value),
+                    _ => panic!("expect_reject_as actor must be a literal string"),
+                };
+                let entrypoint = match args[1].kind() {
+                    semantic::ExprKind::String(value) => lower_blob_literal(ctx, value),
+                    _ => panic!("expect_reject_as entrypoint must be a literal string"),
+                };
+                let (payload, argument_words) = lower_test_argument_record(ctx, &args[2], vars);
+                let expectation = lower_expr(ctx, &args[3], vars);
+                emit_test_call_site(ctx, args.get(4), vars);
+                ctx.current_instr(Instr::ExpectRejectAs {
+                    actor,
+                    entrypoint,
+                    payload,
+                    argument_words,
+                    expectation,
+                });
+                emit_i64_const(ctx, 0)
+            }
+            Builtin::TestActorAccount => {
+                let actor = match args[0].kind() {
+                    semantic::ExprKind::String(value) => lower_blob_literal(ctx, value),
+                    _ => panic!("actor_account actor must be a literal string"),
+                };
+                emit_test_call_site(ctx, args.get(1), vars);
+                let dest = ctx.new_temp();
+                ctx.current_instr(Instr::ActorAccount { dest, actor });
+                dest
+            }
+            Builtin::TestActorPublicKey => {
+                let actor = match args[0].kind() {
+                    semantic::ExprKind::String(value) => lower_blob_literal(ctx, value),
+                    _ => panic!("actor_public_key actor must be a literal string"),
+                };
+                emit_test_call_site(ctx, args.get(1), vars);
+                let dest = ctx.new_temp();
+                ctx.current_instr(Instr::ActorPublicKey { dest, actor });
+                dest
+            }
+            Builtin::TestActorSign => {
+                let actor = match args[0].kind() {
+                    semantic::ExprKind::String(value) => lower_blob_literal(ctx, value),
+                    _ => panic!("actor_sign actor must be a literal string"),
+                };
+                let message = lower_expr(ctx, &args[1], vars);
+                emit_test_call_site(ctx, args.get(2), vars);
+                let dest = ctx.new_temp();
+                ctx.current_instr(Instr::ActorSign {
+                    dest,
+                    actor,
+                    message,
+                });
+                dest
+            }
+            builtin => lower_surface_builtin_call(ctx, *builtin, args, result_ty, vars),
+        },
+    }
 }
 fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, Temp>) -> Temp {
     if let Some(temp) = ctx.prelowered_argument(expr) {
@@ -6746,7 +6899,12 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                     ));
                     DataRefKind::Int
                 });
-            emit_data_ref_into(ctx, t, kind, n.to_string());
+            // Ordinary word-sized literals have the same canonical decimal text
+            // as arbitrary-precision values and can use the integer formatter.
+            let literal = n
+                .try_to_i64()
+                .map_or_else(|| n.to_string(), |value| value.to_string());
+            emit_data_ref_into(ctx, t, kind, literal);
             t
         }
         semantic::ExprKind::DecimalLiteral { value, .. } => {
@@ -7163,160 +7321,7 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
             args,
             evaluation_order,
         } => lower_named_call(ctx, &expr.ty, name, args, evaluation_order, vars),
-        semantic::ExprKind::Call { target, args } => match target {
-            semantic::CallTarget::User(name) => lower_user_call(ctx, name, args, &expr.ty, vars),
-            semantic::CallTarget::Contract(method) => {
-                lower_contract_call(ctx, method, args, &expr.ty, vars)
-            }
-            semantic::CallTarget::Intrinsic(intrinsic) => {
-                let name = *intrinsic;
-                if name == CompilerIntrinsic::ContractAt {
-                    return lower_expr(ctx, &args[0], vars);
-                }
-                if name == CompilerIntrinsic::EmitEvent {
-                    return lower_event_emission(ctx, args, vars);
-                }
-                if let Some(value) = lower_state_page_intrinsic(ctx, name, args, &expr.ty, vars) {
-                    return value;
-                }
-                if let Some(value) = lower_numeric_round_intrinsic(ctx, name, args, vars) {
-                    return value;
-                }
-                if let Some(value) = lower_decimal_to_int_intrinsic(ctx, name, args, vars) {
-                    return value;
-                }
-                if let Some(value) = lower_list_intrinsic(ctx, name, args, &expr.ty, vars) {
-                    return value;
-                }
-                if let Some(value) = lower_sum_type_call(ctx, name, args, &expr.ty, vars) {
-                    return value;
-                }
-                ctx.record_error(format!(
-                    "internal error: unhandled typed intrinsic `{name}`"
-                ));
-                emit_i64_const(ctx, 0)
-            }
-            semantic::CallTarget::Builtin(builtin) => match builtin {
-                Builtin::TestInvokeEntrypoint | Builtin::TestInvokeEntrypointAs => {
-                    let (actor, target_index) = if *builtin == Builtin::TestInvokeEntrypointAs {
-                        let actor = match args[0].kind() {
-                            semantic::ExprKind::String(value) => lower_blob_literal(ctx, value),
-                            _ => panic!("invoke_entrypoint_as actor must be a literal string"),
-                        };
-                        (Some(actor), 1)
-                    } else {
-                        (None, 0)
-                    };
-                    let entrypoint = match args[target_index].kind() {
-                        semantic::ExprKind::String(value) => lower_blob_literal(ctx, value),
-                        _ => panic!("runtime entrypoint must be a literal string"),
-                    };
-                    let (payload, argument_words) =
-                        lower_test_argument_record(ctx, &args[target_index + 1], vars);
-                    emit_test_call_site(ctx, args.get(target_index + 2), vars);
-                    match &expr.ty {
-                        semantic::Type::Unit => {
-                            ctx.current_instr(Instr::InvokeEntrypointAs {
-                                dest: None,
-                                actor,
-                                entrypoint,
-                                payload,
-                                argument_words,
-                            });
-                            emit_i64_const(ctx, 0)
-                        }
-                        aggregate if function_value_word_types(aggregate).is_some() => {
-                            let word_types = function_value_word_types(aggregate)
-                                .expect("aggregate return word types checked");
-                            let dests: Vec<Temp> =
-                                word_types.iter().map(|_| ctx.new_temp()).collect();
-                            ctx.current_instr(Instr::InvokeEntrypointAsMulti {
-                                dests: dests.clone(),
-                                actor,
-                                entrypoint,
-                                payload,
-                                argument_words,
-                            });
-                            let mut index = 0_usize;
-                            let value = rebuild_function_value_from_words(
-                                ctx, aggregate, &dests, &mut index,
-                            )
-                            .expect("validated aggregate return must rebuild from ABI words");
-                            debug_assert_eq!(index, dests.len());
-                            value
-                        }
-                        _ => {
-                            let dest = ctx.new_temp();
-                            ctx.current_instr(Instr::InvokeEntrypointAs {
-                                dest: Some(dest),
-                                actor,
-                                entrypoint,
-                                payload,
-                                argument_words,
-                            });
-                            dest
-                        }
-                    }
-                }
-                Builtin::TestExpectRejectAs | Builtin::TestExpectAnyRejectAs => {
-                    let actor = match args[0].kind() {
-                        semantic::ExprKind::String(value) => lower_blob_literal(ctx, value),
-                        _ => panic!("expect_reject_as actor must be a literal string"),
-                    };
-                    let entrypoint = match args[1].kind() {
-                        semantic::ExprKind::String(value) => lower_blob_literal(ctx, value),
-                        _ => panic!("expect_reject_as entrypoint must be a literal string"),
-                    };
-                    let (payload, argument_words) = lower_test_argument_record(ctx, &args[2], vars);
-                    let expectation = lower_expr(ctx, &args[3], vars);
-                    emit_test_call_site(ctx, args.get(4), vars);
-                    ctx.current_instr(Instr::ExpectRejectAs {
-                        actor,
-                        entrypoint,
-                        payload,
-                        argument_words,
-                        expectation,
-                    });
-                    emit_i64_const(ctx, 0)
-                }
-                Builtin::TestActorAccount => {
-                    let actor = match args[0].kind() {
-                        semantic::ExprKind::String(value) => lower_blob_literal(ctx, value),
-                        _ => panic!("actor_account actor must be a literal string"),
-                    };
-                    emit_test_call_site(ctx, args.get(1), vars);
-                    let dest = ctx.new_temp();
-                    ctx.current_instr(Instr::ActorAccount { dest, actor });
-                    dest
-                }
-                Builtin::TestActorPublicKey => {
-                    let actor = match args[0].kind() {
-                        semantic::ExprKind::String(value) => lower_blob_literal(ctx, value),
-                        _ => panic!("actor_public_key actor must be a literal string"),
-                    };
-                    emit_test_call_site(ctx, args.get(1), vars);
-                    let dest = ctx.new_temp();
-                    ctx.current_instr(Instr::ActorPublicKey { dest, actor });
-                    dest
-                }
-                Builtin::TestActorSign => {
-                    let actor = match args[0].kind() {
-                        semantic::ExprKind::String(value) => lower_blob_literal(ctx, value),
-                        _ => panic!("actor_sign actor must be a literal string"),
-                    };
-                    let message = lower_expr(ctx, &args[1], vars);
-                    emit_test_call_site(ctx, args.get(2), vars);
-                    let dest = ctx.new_temp();
-                    ctx.current_instr(Instr::ActorSign {
-                        dest,
-                        actor,
-                        message,
-                    });
-                    dest
-                }
-                builtin => lower_surface_builtin_call(ctx, *builtin, args, &expr.ty, vars),
-            },
-        },
+        semantic::ExprKind::Call { target, args } => lower_call(ctx, &expr.ty, target, args, vars),
         semantic::ExprKind::Index { .. } => {
             // Typed source lowering never contains an rvalue map index: an
             // absent durable key must be represented by Option<V>. Keep this
@@ -8254,6 +8259,38 @@ mod tests {
         assert_eq!(calls[3].1, [initial, first, second]);
     }
     #[test]
+    fn nested_named_calls_keep_their_captured_operands_in_separate_scopes() {
+        let src = "fn a() -> int { 1 } fn b() -> int { 2 } fn c() -> int { 3 }
+            fn pair(int left, int right) -> int { left + right }
+            fn run() -> int { pair(right: pair(right: a(), left: b()), left: c()) }";
+        let typed = analyze(&parse(src).unwrap()).unwrap();
+        let ir = lower(&typed).unwrap();
+        let run = ir.functions.iter().find(|f| f.name == "run").unwrap();
+        let calls = run
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instrs)
+            .filter_map(|instruction| {
+                if let Instr::Call {
+                    callee,
+                    args,
+                    dest: Some(dest),
+                } = instruction
+                {
+                    Some((callee.as_str(), args.as_slice(), *dest))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            calls.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(),
+            ["a", "b", "pair", "c", "pair"]
+        );
+        assert_eq!(calls[2].1, [calls[1].2, calls[0].2]);
+        assert_eq!(calls[4].1, [calls[3].2, calls[2].2]);
+    }
+    #[test]
     fn named_list_intrinsic_evaluates_source_order_before_abi_slots() {
         let source = include_str!("ir/fixtures/v1/i002.ko");
         let lowered = lower(
@@ -8920,6 +8957,72 @@ mod tests {
                 .all(|instruction| !matches!(instruction, Instr::JsonObject { .. }))
         );
     }
+    #[test]
+    fn data_refs_retain_canonical_decimal_text_across_the_host_word_boundary() {
+        let mut context = LowerCtx::new(Type::Unit, 64, HashMap::new(), HashMap::new());
+        let block = context.new_label();
+        context.start_block(block);
+        let wide = format!("-{}", "9".repeat(1200));
+        for text in [
+            "0",
+            "-1",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "9223372036854775808",
+            "-9223372036854775809",
+            &wide,
+        ] {
+            let literal = TypedExpr {
+                expr: semantic::ExprKind::IntLiteral(text.parse().expect("bounded integer")),
+                ty: Type::Int,
+            };
+            let value = lower_expr(&mut context, &literal, &mut HashMap::new());
+            assert!(matches!(
+                context.current.as_ref().unwrap().instrs.last(),
+                Some(Instr::DataRef { dest, kind: DataRefKind::Int, value: digits })
+                    if *dest == value && digits == text
+            ));
+        }
+        assert!(context.error.is_none());
+    }
+
+    #[test]
+    fn list_stores_keep_leaf_handles_and_flatten_even_single_field_products() {
+        for (ty, words, leaf) in [
+            (Type::Int, 1, true),
+            (Type::Option(Box::new(Type::Int)), 1, true),
+            (Type::List(Box::new(Type::Int), 8), 1, true),
+            (Type::Tuple(vec![Type::Int].into()), 1, false),
+            (Type::Tuple(vec![Type::Int, Type::Bool].into()), 2, false),
+            (Type::Tuple(vec![].into()), 1, false),
+        ] {
+            let mut context = LowerCtx::new(Type::Unit, 64, HashMap::new(), HashMap::new());
+            let block = context.new_label();
+            context.start_block(block);
+            let list = context.new_temp();
+            let index = context.new_temp();
+            let element = context.new_temp();
+            store_list_element(&mut context, list, index, element, &ty);
+            let values = context
+                .current
+                .as_ref()
+                .unwrap()
+                .instrs
+                .iter()
+                .filter_map(|instruction| {
+                    if let Instr::Store64 { value, .. } = instruction {
+                        Some(*value)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(values.len(), words);
+            assert_eq!(values.contains(&element), leaf);
+            assert!(context.error.is_none());
+        }
+    }
+
     #[test]
     fn list_layout_flattens_nested_sum_handles_to_one_word() {
         let nested = Type::List(

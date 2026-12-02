@@ -136,7 +136,7 @@ function validatePublicKeyShapeForCurve(curveId, keyBytes, context = "public key
       { details: { curveId: entry.id, length: keyBytes.length, expectedLength } },
     );
   }
-  if ((entry.id === CurveId.MLDSA || entry.id === CurveId.MLDSA87) && keyBytes.every((byte) => byte === 0)) {
+  if (entry.id === CurveId.MLDSA && keyBytes.every((byte) => byte === 0)) {
     throw new AccountAddressError(
       AccountAddressErrorCode.INVALID_PUBLIC_KEY,
       `invalid ${entry.algorithm} ${context}: public key must not be all-zero`,

@@ -25,6 +25,9 @@ pub mod lifecycle_activation;
 pub mod lifecycle_preflight;
 pub(crate) mod lifecycle_support;
 pub mod migration;
+pub(crate) mod mldsa87_transaction;
+pub use mldsa87_transaction::transaction_authorization_geometry;
+pub(crate) mod mldsa87_transaction_key_state;
 pub(crate) mod multisig_registration;
 pub(crate) mod native_amx_capture;
 pub(crate) mod native_escrow_capture;
@@ -110,6 +113,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::RUNTIME_RETIREMENT.module
         || through == catalog::additions::CHILD_ADMIN.module
         || through == catalog::additions::MULTISIG_REGISTRATION.module
+        || through == catalog::additions::MLDSA87_TRANSACTION_KEYS.module
     {
         &catalog.additions[last..=last]
     } else {
@@ -129,6 +133,17 @@ pub fn activate_additions_for_testing(
                                 == Some(addition.module)
                     })
                 }))
+            || (addition.module == catalog::additions::MLDSA87_TRANSACTION_KEYS.module
+                && catalog
+                    .service_enabled(
+                        current.services_profile,
+                        iroha_data_model::transaction::mldsa87::SERVICE_NAME,
+                        iroha_crypto::Hash::new(
+                            iroha_data_model::transaction::mldsa87::SERVICE_CLOSURE,
+                        )
+                        .into(),
+                    )
+                    .map_err(|error| error.to_string())?)
             || (addition.module == catalog::additions::SORAFS_AUTHORITY.module
                 && sorafs_authority_enabled(&current).map_err(|error| error.to_string())?)
         {
@@ -293,6 +308,7 @@ pub fn draftable_modules() -> Result<Vec<&'static str>, CatalogError> {
         .chain([
             iroha_data_model::runtime::keyed_state::PROFILE_NAME,
             catalog::parameters::MODULE,
+            catalog::child_retirement::MODULE,
             content_publish_permission::MODULE,
             state_scope_permission::MODULE,
         ])
@@ -317,10 +333,23 @@ pub fn draft_addition(
 ) -> Result<iroha_data_model::runtime::lifecycle::ChangeSetV1, CatalogError> {
     let change =
         draft_addition_for_selection(world, network, module, effective_height, qualification)?;
-    draft_scope::bind(world, network, change).map_err(|error| CatalogError::Addition {
-        module: module.into(),
-        reason: error.to_string(),
-    })
+    let change =
+        draft_scope::bind(world, network, change).map_err(|error| CatalogError::Addition {
+            module: module.into(),
+            reason: error.to_string(),
+        })?;
+    if module == catalog::child_retirement::MODULE
+        && !matches!(
+            change.root,
+            iroha_data_model::runtime::lifecycle::RootScopeV1::DataSpace(_)
+        )
+    {
+        return Err(CatalogError::Addition {
+            module: module.into(),
+            reason: "child retirement scope requires a founded private root".into(),
+        });
+    }
+    Ok(change)
 }
 
 fn draft_addition_for_selection(
@@ -488,7 +517,11 @@ pub(crate) fn resolve_executing(
         || {
             if let Some(step) = execution::native_step(state_transaction, instruction) {
                 Some(step)
-            } else if obligations::registry::captures_executing(state_transaction, instruction) {
+            } else if mldsa87_transaction_key_state::completes_enrollment(
+                state_transaction,
+                instruction,
+            ) || obligations::registry::captures_executing(state_transaction, instruction)
+            {
                 Some(obligations::Step::Complete)
             } else {
                 obligations::step(instruction, &state_transaction.world)

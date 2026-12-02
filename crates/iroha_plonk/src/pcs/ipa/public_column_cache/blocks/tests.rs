@@ -274,59 +274,53 @@ fn scratch_budgets_and_shared_contention_preserve_exact_arithmetic() {
 }
 
 fn cancel_active<C: PastaCurve>() {
-    use std::{
-        sync::atomic::{AtomicBool, Ordering},
-        time::{Duration, Instant},
-    };
+    use std::time::Duration;
+
     let owner = PinnedParams::<C>::derive(14).unwrap();
     let values = vec![-C::ScalarExt::ONE; 16_384];
     let shared = SharedMemoryBudget::new(64 << 20);
     let token = CancellationToken::new();
-    let done = AtomicBool::new(false);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .build()
         .unwrap();
-    let (started, observed) = std::sync::mpsc::channel();
+    let column =
+        crate::pcs::ipa::HashedPublicColumn::with_canonical_sink(&values, |_| {}, Some(&token))
+            .unwrap();
     std::thread::scope(|scope| {
-        let task = scope.spawn(|| {
-            let result = pool.install(|| {
+        let mut worker_budget = shared.clone();
+        let admissions = worker_budget.pause_reservations_for_testing();
+        let (owner, column, token) = (&owner, &column, &token);
+        let task = scope.spawn(move || {
+            pool.install(|| {
                 let partial = CommitmentProbe::start_partial();
-                started
-                    .send(crate::pcs::ipa::commit::test_observation::partial_observation().unwrap())
-                    .unwrap();
-                let column = crate::pcs::ipa::HashedPublicColumn::with_canonical_sink(
-                    &values,
-                    |_| {},
-                    Some(&token),
-                )
-                .unwrap();
                 let result = owner.commit_hashed_with_shared_budget(
-                    &column,
+                    column,
                     MemoryBudget::DEFAULT,
-                    &shared,
-                    Some(&token),
+                    &worker_budget,
+                    Some(token),
                 );
                 (result, partial.calls())
-            });
-            done.store(true, Ordering::Release);
-            result
+            })
         });
-        let calls = observed.recv_timeout(Duration::from_secs(20)).unwrap();
-        let until = Instant::now() + Duration::from_secs(20);
-        while (shared.in_use_bytes() == 0 || calls.load(Ordering::Relaxed) < 2)
-            && !done.load(Ordering::Acquire)
-            && Instant::now() < until
-        {
-            std::thread::yield_now();
+        // Each sender holds a different Rayon worker at its first real scratch
+        // admission. The timeout reports a stalled kernel; an admission cannot
+        // be missed if the controller is descheduled.
+        let mut held = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let Ok(event) = admissions.recv_timeout(Duration::from_secs(60)) else {
+                break;
+            };
+            held.push(event);
         }
-        let active = shared.in_use_bytes() > 0 && calls.load(Ordering::Relaxed) >= 2;
+        let workers = held.len();
+        let charged: usize = held.iter().map(|(bytes, _)| bytes).sum();
+        let live = shared.in_use_bytes();
         token.cancel();
+        drop((admissions, held));
         let (result, calls) = task.join().unwrap();
-        assert!(
-            active && calls >= 2,
-            "cancel actually entered parallel partial MSM workers"
-        );
+        assert_eq!(workers, 2, "two workers must enter the actual partial MSM");
+        assert!(calls >= 2 && charged > 0 && live >= charged);
         assert_eq!(result, Err(MsmError::Cancelled));
     });
     assert_eq!(shared.in_use_bytes(), 0, "all partial workers joined");

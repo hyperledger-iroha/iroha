@@ -79,6 +79,35 @@ pub(super) fn lane<'a>(
         iroha_data_model::nexus::MAX_ACTIVE_EXECUTION_LANES,
     )
 }
+/// Compare the fixed original identity and the admission interval without decoding the committee.
+pub(super) fn matches_admitted_lane(
+    bytes: &[u8],
+    lane: &iroha_data_model::sumeragi_lanes::SumeragiLaneRecord,
+    height: u64,
+) -> Result<bool, norito::Error> {
+    fn matches<T: ncore::SerializePayload>(value: &T, bytes: &[u8]) -> Result<bool, norito::Error> {
+        match norito::codec::verify_exact_payload(value, bytes) {
+            Ok(()) => Ok(true),
+            Err(norito::Error::NonCanonicalEncoding) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    let row = fields::<13>(bytes)?;
+    let [id] = fields::<1>(row[1])?;
+    let [dataspace] = fields::<1>(row[2])?;
+    let closing = super::custody::optional_height(row[8])?;
+    Ok(matches(&lane.da_layout, row[0])?
+        && matches(&lane.params, row[4])?
+        && matches(&lane.committee, row[5])?
+        && id == lane.lane.as_u32().to_le_bytes()
+        && dataspace == lane.dataspace.as_u64().to_le_bytes()
+        && identity(row[3])? == lane.incarnation
+        && row[6] == lane.created_at.to_le_bytes()
+        && row[7] == lane.active_from.to_le_bytes()
+        && row[9] == lane.anchor_freshness.to_le_bytes()
+        && height >= lane.active_from
+        && closing.is_none_or(|at| height < at))
+}
 /// Select a retained original incarnation, including after its live lane record is removed.
 pub(super) fn custody<'a>(
     payload: &'a [u8],

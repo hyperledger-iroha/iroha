@@ -391,6 +391,18 @@ fn assert_captured_payload_service_name(
     );
     body
 }
+fn workspace_fixture(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join(path)
+}
+#[test]
+fn embedded_manifest_templates_match_the_versioned_manifests() {
+    let (container, service) = embedded_manifest_templates().expect("embedded SoraCloud manifests");
+    assert_eq!(container, fixture_container());
+    assert_eq!(service, fixture_service());
+}
 fn fixture_container() -> SoraContainerManifestV1 {
     load_json(&workspace_fixture(DEFAULT_CONTAINER_MANIFEST)).expect("container fixture")
 }

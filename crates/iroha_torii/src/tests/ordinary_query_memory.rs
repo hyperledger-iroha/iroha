@@ -800,26 +800,22 @@ mod ordinary_query_memory_tests {
             bytes_per_permit: pool.bytes_per_permit,
             pool_generation: pool.generation(),
         };
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
         let worker = tokio::task::spawn_blocking(move || {
             entered_tx.send(()).expect("signal worker entry");
             release_rx.recv().expect("release worker");
             drop(reservation);
+            finished_tx.send(()).expect("signal reservation release");
         });
-        entered_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("worker entered");
+        entered_rx.await.expect("worker entered");
         worker.abort();
+        drop(worker);
         assert_eq!(pool.available_bytes(), 8);
         release_tx.send(()).expect("release detached worker");
-        for _ in 0..100 {
-            if pool.available_bytes() == 16 {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("detached blocking worker did not release its reservation");
+        finished_rx.await.expect("detached worker finished");
+        assert_eq!(pool.available_bytes(), 16);
     }
     #[cfg(feature = "connect")]
     #[tokio::test]

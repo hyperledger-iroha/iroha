@@ -84,38 +84,52 @@ mod tests {
         // the right of each original equation. -1 sets bit 254 of the scalar.
         let g1 = G1Projective::generator();
         let g2 = G2Projective::generator();
-        let [a, b, c] = [2, 5, 11_u64].map(|n| (g1 * Scalar::from(n)).to_affine());
-        let [g, h, v, pk] = [1, 3, 7, 13_u64].map(|n| (g2 * Scalar::from(n)).to_affine());
+        let [message_h0, message_h1, sigma] =
+            [2, 5, 11_u64].map(|n| (g1 * Scalar::from(n)).to_affine());
+        let [generator, generator_h, generator_v, public_share] =
+            [1, 3, 7, 13_u64].map(|n| (g2 * Scalar::from(n)).to_affine());
         let zero = Scalar::from(0_u64);
         let one = Scalar::from(1_u64);
-        for (zs, zr, zu, challenge) in [
+        for (z_s, z_r, z_u, challenge) in [
             (zero, zero, zero, zero),
             (one, zero, -one, one),
             (-one, one, zero, -one),
             (Scalar::from(5_u64), Scalar::from(9_u64), -one, zero),
         ] {
-            let y = (G1Projective::from(a) * zs + G1Projective::from(b) * zr
-                - G1Projective::from(c) * challenge)
+            let expected_y = (G1Projective::from(message_h0) * z_s
+                + G1Projective::from(message_h1) * z_r
+                - G1Projective::from(sigma) * challenge)
                 .to_affine();
-            let x = (G2Projective::from(g) * zs
-                + G2Projective::from(h) * zr
-                + G2Projective::from(v) * zu
-                - G2Projective::from(pk) * challenge)
+            let expected_x = (G2Projective::from(generator) * z_s
+                + G2Projective::from(generator_h) * z_r
+                + G2Projective::from(generator_v) * z_u
+                - G2Projective::from(public_share) * challenge)
                 .to_affine();
             without_allocations(|| {
                 for actual in [
-                    super::g1([a, b, c], [zs, zr, -challenge]),
-                    g1_with_scratch([a, b, c], [zs, zr, -challenge], &mut []),
+                    super::g1([message_h0, message_h1, sigma], [z_s, z_r, -challenge]),
+                    g1_with_scratch(
+                        [message_h0, message_h1, sigma],
+                        [z_s, z_r, -challenge],
+                        &mut [],
+                    ),
                 ] {
-                    assert_eq!(actual, y);
-                    assert_ne!(actual, (G1Projective::from(y) + g1).to_affine());
+                    assert_eq!(actual, expected_y);
+                    assert_ne!(actual, (G1Projective::from(expected_y) + g1).to_affine());
                 }
                 for actual in [
-                    super::g2([g, h, v, pk], [zs, zr, zu, -challenge]),
-                    g2_with_scratch([g, h, v, pk], [zs, zr, zu, -challenge], &mut []),
+                    super::g2(
+                        [generator, generator_h, generator_v, public_share],
+                        [z_s, z_r, z_u, -challenge],
+                    ),
+                    g2_with_scratch(
+                        [generator, generator_h, generator_v, public_share],
+                        [z_s, z_r, z_u, -challenge],
+                        &mut [],
+                    ),
                 ] {
-                    assert_eq!(actual, x);
-                    assert_ne!(actual, (G2Projective::from(x) + g2).to_affine());
+                    assert_eq!(actual, expected_x);
+                    assert_ne!(actual, (G2Projective::from(expected_x) + g2).to_affine());
                 }
             });
         }

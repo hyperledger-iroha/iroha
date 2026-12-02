@@ -4,7 +4,7 @@ use iroha_core::smartcontracts::ivm::cache::IvmCache;
 use iroha_crypto::Hash;
 use iroha_model_base::name::Name;
 use iroha_primitives::{json::Json, numeric_abi::IntValueV1};
-use ivm::{ProgramMetadata, host::DefaultHost, pointer_abi::PointerType};
+use ivm::{IvmProfileId, ProgramMetadata, host::DefaultHost, pointer_abi::PointerType};
 use kotodama_lang::compiler::Compiler;
 use std::collections::BTreeMap;
 // Timing the cache path must not be coupled to the evolving deterministic
@@ -18,7 +18,8 @@ fn benchmark_program() -> Vec<u8> {
         .expect("compile benchmark contract")
 }
 fn entrypoint_pc(program: &[u8], name: &str) -> u64 {
-    let metadata = ProgramMetadata::parse(program).expect("parse benchmark metadata");
+    let metadata = ProgramMetadata::parse_for_profile(program, IvmProfileId::BASELINE_ABI_V1)
+        .expect("parse benchmark metadata");
     let entrypoint = metadata
         .contract_interface
         .as_ref()
@@ -43,7 +44,8 @@ fn pointer_tlv(pointer_type: PointerType, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 fn argument_host(program: &[u8]) -> DefaultHost {
-    let metadata = ProgramMetadata::parse(program).expect("parse benchmark metadata");
+    let metadata = ProgramMetadata::parse_for_profile(program, IvmProfileId::BASELINE_ABI_V1)
+        .expect("parse benchmark metadata");
     let schema = metadata
         .contract_interface
         .as_ref()

@@ -2097,6 +2097,8 @@ if (recovery) {
   );
 }
 
+The native `@iroha/iroha-js/crypto` subpath exports `mlDsa87` for standalone FIPS 204 signatures. Use `mlDsa87.fromFipsSeed(seed)` with a 32-byte seed or `mlDsa87.fromPrivateKey(raw)` with an expanded private key. Sign with `key.sign(context, message)` and verify with `mlDsa87.verify(key.publicKey, context, message, signature)`.
+
 ### Iterating NFTs, RWAs, and account assets
 
 Torii collections iterate with opaque cursors (see

@@ -4034,14 +4034,15 @@ pub(crate) fn validate_taikai_ssm(
                 },
             )?;
         }
-        Ok(suite @ (iroha_crypto::Algorithm::MlDsa | iroha_crypto::Algorithm::MlDsa87)) => {
-            iroha_crypto::mldsa_parse_signature(suite, signing_manifest.signature.payload())
-                .map_err(|err| {
+        Ok(iroha_crypto::Algorithm::MlDsa) => {
+            iroha_crypto::mldsa65_parse_signature(signing_manifest.signature.payload()).map_err(
+                |err| {
                     taikai_ingest::bad_request(
                         META_TAIKAI_SSM,
                         format!("publisher signature material malformed: {err}"),
                     )
-                })?;
+                },
+            )?;
         }
         _ => {}
     }

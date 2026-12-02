@@ -29,7 +29,7 @@ object CanonicalRequestSigner {
     const val CANONICAL_REQUEST_MAX_PATH_BYTES_V1 = 64 * 1024
     const val CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1 = 36 * 1024
     /** Maximum canonical signature size, including supported post-quantum signatures. */
-    const val CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1 = 4_627
+    const val CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1 = 3309
     private const val BODY_WITNESS_BASE64 = "witness_base64"
 
     private val NONCE_RANDOM = SecureRandom()

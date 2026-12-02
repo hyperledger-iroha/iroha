@@ -50,6 +50,15 @@ use std::{
 };
 use tempfile::TempDir;
 
+/// Stop the sole remaining fixture Kura and retain only the cleanup owner of its original store.
+pub(crate) fn stopped_temporary_store(kura: Arc<Kura>) -> TempDir {
+    Arc::into_inner(kura)
+        .expect("all live chain and publication owners have stopped")
+        .temp_store_dir
+        .take()
+        .expect("this Kura owns a temporary fixture store")
+}
+
 /// Original executed native carriers, retained without changing their signed body or QC.
 fn native_storage_frames(count: usize) -> Vec<iroha_data_model::block::SharedSignedBlock> {
     assert!(count > 0);

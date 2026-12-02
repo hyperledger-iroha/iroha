@@ -40,6 +40,50 @@ pub const MAX_TRANSACTION_SIGNER_BYTES: u64 = 14_470;
 /// transaction within the protocol transport limit. Derived and pinned by the same test.
 pub const MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES: u64 = 7_193;
 
+/// Measured signer contribution of the explicitly selected authorization member format.
+pub const SELECTED_MLDSA87_SIGNER_BYTES: u64 = 22_309;
+
+/// Measured fixed framing of that format, including its signed definition marker and primary proof.
+pub const SELECTED_MLDSA87_ACTION_FRAMING_BYTES: u64 = 15_149;
+
+/// Authorization that the execution root admits at one effective height.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransactionAuthorizationGeometry {
+    /// The original eleven-algorithm V1 signature grammar.
+    Original,
+    /// The explicitly selected definition can carry enrolled member proofs.
+    MlDsa87(crate::runtime::definition::DefinitionId),
+}
+
+impl TransactionAuthorizationGeometry {
+    /// Maximum additional canonical bytes per required signer.
+    #[must_use]
+    pub const fn signer_bytes(self) -> u64 {
+        match self {
+            Self::Original => MAX_TRANSACTION_SIGNER_BYTES,
+            Self::MlDsa87(_) => SELECTED_MLDSA87_SIGNER_BYTES,
+        }
+    }
+
+    /// Maximum complete transaction bytes for this action and signer count, or overflow.
+    #[must_use]
+    pub fn maximal_action_transaction_bytes(
+        self,
+        max_action_bytes: u32,
+        max_signatures: NonZeroU64,
+    ) -> Option<u64> {
+        let framing = match self {
+            Self::Original => MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES,
+            Self::MlDsa87(_) => SELECTED_MLDSA87_ACTION_FRAMING_BYTES,
+        };
+        max_signatures
+            .get()
+            .checked_mul(self.signer_bytes())?
+            .checked_add(framing)?
+            .checked_add(u64::from(max_action_bytes))
+    }
+}
+
 /// A concrete incompatibility between byte limits selected for the same height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ResourceCoherenceError {
@@ -230,6 +274,38 @@ pub fn validate_successor_resource_limits(
     private: Option<&PrivateSettlementPolicyV1>,
     original_private_obligations: bool,
 ) -> Result<(), SuccessorResourceCoherenceError> {
+    validate_successor_resource_limits_with_authorization(
+        committed_height,
+        max_transaction_bytes,
+        max_signatures,
+        next_max_block_bytes,
+        after_next_max_block_bytes,
+        privacy,
+        private,
+        original_private_obligations,
+        |_| TransactionAuthorizationGeometry::Original,
+    )
+}
+
+/// Check all affected successor boundaries under the authorization admitted at each height.
+///
+/// # Errors
+/// Returns the effective height and the invalid active chain or privacy limit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the policy limits and authorization are independently committed"
+)]
+pub fn validate_successor_resource_limits_with_authorization(
+    committed_height: u64,
+    max_transaction_bytes: NonZeroU64,
+    max_signatures: NonZeroU64,
+    next_max_block_bytes: NonZeroU32,
+    after_next_max_block_bytes: NonZeroU32,
+    privacy: &PrivacyConsensusPolicyV1,
+    private: Option<&PrivateSettlementPolicyV1>,
+    original_private_obligations: bool,
+    geometry_at: impl Fn(u64) -> TransactionAuthorizationGeometry,
+) -> Result<(), SuccessorResourceCoherenceError> {
     privacy
         .validate_at_committed_height(committed_height)
         .map_err(
@@ -280,7 +356,12 @@ pub fn validate_successor_resource_limits(
             .map_or(&privacy.current_limits, |pending| &pending.next_limits);
         validate_privacy_chain_limits(max_transaction_bytes, cap, limits)
             .and_then(|()| {
-                validate_privacy_action_context(max_transaction_bytes, max_signatures, limits)
+                validate_privacy_action_context_with_authorization(
+                    max_transaction_bytes,
+                    max_signatures,
+                    limits,
+                    geometry_at(effective_height),
+                )
             })
             .and_then(|()| {
                 let limits = private
@@ -369,11 +450,8 @@ pub fn maximal_action_transaction_bytes(
     max_action_bytes: u32,
     max_signatures: NonZeroU64,
 ) -> Option<u64> {
-    max_signatures
-        .get()
-        .checked_mul(MAX_TRANSACTION_SIGNER_BYTES)?
-        .checked_add(MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES)?
-        .checked_add(u64::from(max_action_bytes))
+    TransactionAuthorizationGeometry::Original
+        .maximal_action_transaction_bytes(max_action_bytes, max_signatures)
 }
 
 /// Check that one maximal privacy action and its required context fit the transaction cap.
@@ -388,13 +466,30 @@ pub fn validate_privacy_action_context(
     max_signatures: NonZeroU64,
     privacy: &PrivacyConsensusLimitsV1,
 ) -> Result<(), ResourceCoherenceError> {
+    validate_privacy_action_context_with_authorization(
+        max_transaction_bytes,
+        max_signatures,
+        privacy,
+        TransactionAuthorizationGeometry::Original,
+    )
+}
+
+/// Check one maximal action using the authorization effective at this height.
+///
+/// # Errors
+/// Returns the exact required canonical transaction size, or arithmetic overflow.
+pub fn validate_privacy_action_context_with_authorization(
+    max_transaction_bytes: NonZeroU64,
+    max_signatures: NonZeroU64,
+    privacy: &PrivacyConsensusLimitsV1,
+    geometry: TransactionAuthorizationGeometry,
+) -> Result<(), ResourceCoherenceError> {
     let max_action_bytes = privacy.max_action_bytes;
-    let required_transaction_bytes =
-        maximal_action_transaction_bytes(max_action_bytes, max_signatures).ok_or_else(|| {
-            ResourceCoherenceError::PrivacyActionContextOverflow {
-                max_action_bytes,
-                max_signatures: max_signatures.get(),
-            }
+    let required_transaction_bytes = geometry
+        .maximal_action_transaction_bytes(max_action_bytes, max_signatures)
+        .ok_or_else(|| ResourceCoherenceError::PrivacyActionContextOverflow {
+            max_action_bytes,
+            max_signatures: max_signatures.get(),
         })?;
     if required_transaction_bytes > max_transaction_bytes.get() {
         return Err(
@@ -908,6 +1003,77 @@ mod tests {
         assert_eq!(
             validate_privacy_chain_limits(tx(1024), lower, &pending),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn selected_resource_limits_check_the_exact_height_and_keep_the_original_cleanup_reserve() {
+        let geometry = TransactionAuthorizationGeometry::MlDsa87(
+            crate::runtime::definition::DefinitionId([0x7b; 32]),
+        );
+        let privacy = PrivacyConsensusPolicyV1 {
+            current_limits: PrivacyConsensusLimitsV1::taira_default(),
+            pending_update: None,
+        };
+        let action = privacy.current_limits.max_action_bytes;
+        let cap = geometry
+            .maximal_action_transaction_bytes(action, signatures())
+            .unwrap();
+        let original = maximal_action_transaction_bytes(action, signatures()).unwrap();
+        assert!(cap > original);
+        let validate = |cap, selected_height, live| {
+            validate_successor_resource_limits_with_authorization(
+                2,
+                tx(cap),
+                signatures(),
+                NonZeroU32::MAX,
+                NonZeroU32::MAX,
+                &privacy,
+                None,
+                live,
+                |height| {
+                    if selected_height == Some(height) {
+                        geometry
+                    } else {
+                        TransactionAuthorizationGeometry::Original
+                    }
+                },
+            )
+        };
+        assert_eq!(validate(original, None, false), Ok(()));
+        assert_eq!(validate(cap, Some(3), true), Ok(()));
+        assert_eq!(validate(cap, Some(4), true), Ok(()));
+        assert_eq!(
+            validate(cap - 1, Some(4), false),
+            Err(SuccessorResourceCoherenceError::AtHeight {
+                effective_height: 4,
+                error: ResourceCoherenceError::PrivacyActionContextExceedsTransaction {
+                    max_action_bytes: action,
+                    max_signatures: signatures().get(),
+                    required_transaction_bytes: cap,
+                    max_transaction_bytes: cap - 1,
+                },
+            })
+        );
+        assert!(
+            geometry
+                .maximal_action_transaction_bytes(action, NonZeroU64::MAX)
+                .is_none()
+        );
+
+        // A selected registration always had to fit the native four-MiB carrier ceiling.
+        // Its full reservation remains available after authorization closure, irrespective
+        // of any smaller limit for future new carriers.
+        let mut private = PrivateSettlementPolicyV1::protocol_default().current_limits;
+        private.max_carrier_bytes = 1;
+        let floor = crate::privacy::PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1;
+        assert_eq!(
+            validate_private_settlement_continuation_context(tx(floor), signatures(), &private),
+            Ok(())
+        );
+        assert!(
+            matches!(validate_private_settlement_continuation_context(tx(floor-1),signatures(),&private),
+            Err(ResourceCoherenceError::PrivateSettlementCleanupExceedsTransaction {required_transaction_bytes, ..}) if required_transaction_bytes == floor)
         );
     }
 

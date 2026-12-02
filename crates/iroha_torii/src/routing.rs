@@ -9860,10 +9860,9 @@ pub fn accept_transaction_for_ingress(
             )
         }
     };
-    let network_id = *state.network_id_ref();
-    match iroha_core::tx::AcceptedTransaction::accept_entrypoint(
+    match iroha_core::tx::AcceptedTransaction::accept_entrypoint_on_state(
         tx,
-        &network_id,
+        state,
         max_clock_drift,
         tx_limits,
         crypto_policy,
@@ -10000,19 +9999,13 @@ pub fn accept_decoded_signed_transaction_for_ingress_with_precheck(
             authority_label,
         )
     };
-    let network_id = *state.network_id_ref();
-    let accepted = if let Some(err) = precheck_rejection {
-        Err(err)
-    } else if single_ed25519_prechecked {
-        tx.into_accepted_after_single_ed25519_precheck(
-            &network_id,
-            max_clock_drift,
-            tx_limits,
-            crypto_policy,
-        )
-    } else {
-        tx.into_accepted(&network_id, max_clock_drift, tx_limits, crypto_policy)
-    };
+    let accepted = tx.into_accepted_on_state(
+        state,
+        max_clock_drift,
+        tx_limits,
+        crypto_policy,
+        precheck_rejection.map_or(Ok(single_ed25519_prechecked), Err),
+    );
     match accepted {
         Ok(tx) => {
             #[cfg(feature = "telemetry")]

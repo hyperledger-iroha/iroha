@@ -68,7 +68,7 @@ enum ToriiIdentifierOwnerContract {
     }
     static func signature(_ value: String, field: String) throws -> String {
         let hex = try lowerHex(value, field: field)
-        guard hex.utf8.count <= 2 * MlDsaSuite.mlDsa87.parameters().signatureLength else {
+        guard hex.utf8.count <= 2 * 3309 else {
             throw ToriiClientError.invalidPayload("\(field) exceeds the canonical signature bound.")
         }
         return hex

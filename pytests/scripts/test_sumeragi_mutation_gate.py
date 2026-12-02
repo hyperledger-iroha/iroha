@@ -4527,11 +4527,14 @@ def test_detached_native_amx_source_has_exact_transfer_mutation_and_control():
     record = tracker_source.split("pub fn verify_record(", 1)[1].split("/// Apply a handoff proof", 1)[0]
     assert "result_scope: CertifiedResultScope" in constructor
     assert "instance,result_scope,current:anchor,previous:None," in re.sub(r"\s+", "", constructor)
-    assert "CertifiedResultV1::decode(&block.result_preimage,self.result_scope)" in re.sub(r"\s+", "", verifier)
+    verifier = re.sub(r"\s+", "", verifier)
+    assert "letmutvalidation=EpochValidationScope::new();" in verifier
+    assert "ifnorito::core::decode_limits_active(){validation=EpochValidationScope::new();}" in verifier
+    assert "CertifiedResultV1::decode_with_validation(&block.result_preimage,self.result_scope,&mutvalidation,)" in verifier
     assert "&self,proof:&AmxRecordProofV1" in re.sub(r"\s+", "", record)
     assert "self.verify_record_with_contexts(proof, &[])" in record
     assert "let verified = self.verify_block_with_contexts(&proof.block, decision_contexts)?;" in record
-    assert "self.verify_block_with_contexts(block, &[])" in verifier
+    assert "self.verify_block_with_contexts(block,&[])" in verifier
     assert "root == verified.commitment().execution.ordinary_writes_root" in record
     model = (ROOT / "crates/iroha_data_model/src/sumeragi_amx/tests.rs").read_text()
     scope = model.split("fn native_certified_result_scope_is_original_tracker_authority_and_survives_codec(", 1)[1].split("#[test]", 1)[0]
@@ -7023,11 +7026,15 @@ def test_native_cursor_output_retention_has_original_owner_and_causal_control():
     assert "ProofError::Deferred(_)" in mutation and "self.projecting = None;" in mutation
     compact = re.sub(r"\s+", "", source)
     for obligation in (
-        "projecting: Option<OutputRead>", "original.finish_output(view, budget, deadline, current)?",
+        "projecting: Option<OutputRead>", "original.finish_output(view, budget, deadline, current, typed)?",
         "if original.native_height == target", "drop(completed)",
         "checkpoint: Option<SumeragiFinalityCheckpoint>", "carrier: Option<Carrier>",
         "admit_verification_slot(budget).map_err(ProofError::from)?",
-        "coherent_height(view)? != current", "authenticated.block().hash() != *hash",
+        "let cut = captured_cut(view, typed)?;",
+        "if !typed { return coherent_height(view).map(Cut::Continue); }",
+        "let captured = match cut { Cut::Continue(count) => count, Cut::Break(cut) => cut.height, };",
+        "if captured != current || authenticated.height() != *height || authenticated.block().hash() != *hash",
+        "if let Some(cut) = completed? { return Ok(Projection::Superseded(cut)); }",
         "receipt.result() != authenticated.result()", "receipt.id().0.as_ref() != authenticated.context_id().as_ref()",
         "read_frame(durable.clone(), *height, authenticated.root_scope())",
         "receipt.block_hash() != authenticated.block().hash()", "receipt.core_hash() != authenticated.core_hash()",
@@ -8832,7 +8839,12 @@ def test_native_lane_merge_preserves_original_entrypoint_after_certificate_admis
     assert "view.has_entrypoint(hash)" in owner
     assert "cached.replay_alias.is_some_and(|alias|view.has_entrypoint(alias))" in re.sub(r"\s+", "", owner)
     assert "Some(reveal.signed_transaction().hash_as_entrypoint())" in owner
-    assert "accept_borrowed_entrypoint_at_time" in owner
+    assert "AcceptedTransaction::accept_borrowed_at_root(tx,&self.network,self.max_clock_drift,self.limits,self.policy,now,false,self.selection,block.header().height().get(),)" in re.sub(r"\s+", "", owner)
+    admission = (root / "tx.rs").read_text().split("fn accept_borrowed_at_root(", 1)[1].split("\n    }\n", 1)[0]
+    admission = re.sub(r"\s+", "", admission)
+    assert "ifletTransactionEntrypoint::External(signed)=tx" in admission
+    assert "mldsa87_transaction::selected_definition(selection,height)" in admission
+    assert "Self::accept_borrowed_entrypoint_at_time(tx,network,drift,limits,policy,now,baseline_prechecked,)" in admission
     for obligation in ("assert_stored_source(&fixture, 2", "assert_proposed_source(&fixture, &wrong)",
                        "sealed transaction reveal does not match commitment", "assert_merged_source(&fixture, 6",
                        "signed.hash_as_entrypoint()", "fixture.record().merged.height, 4"):
@@ -10213,7 +10225,13 @@ def test_p2p_constructor_mutation_owns_exact_refusal_controls_and_source_order()
     assert compact.index("super::writer_partitions(maximum,limits)?") < compact.index(late)
     assert 'letpeer_matches=source.peer==*peer.id();' in compact
     assert 'letpeer_matches=transport.source.peer==*peer.id();' in compact
-    assert "record::encrypted_len::<E>(0)?>64" in compact
+    reading = "Reading::new(ncore::archived_payload_align::<T>(),record::encrypted_len::<E>(0)?,)?"
+    assert compact.index("if!peer_matches{") < compact.index(reading) < compact.index(late)
+    stream = re.sub(r"\s+", "", (root / "src/peer/receive_credit/stream.rs").read_text())
+    assert ("ifcrypto_overhead>MAX_CRYPTO_OVERHEAD||!payload_align.is_power_of_two()"
+            "||payload_align-1>ENVELOPE_BYTES-crypto_overhead{returnErr(Error::Format);}") in stream
+    layout = (root / "src/peer/receive_credit.rs").read_text()
+    assert "const MAX_CRYPTO_OVERHEAD: usize = 64;" in layout
     manifest = (root / "Cargo.toml").read_text()
     assert "mutation-testing = []" in manifest and "/mutation-testing" not in manifest
     build = (root / "build.rs").read_text()

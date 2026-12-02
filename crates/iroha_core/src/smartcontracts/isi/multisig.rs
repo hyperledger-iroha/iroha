@@ -511,6 +511,10 @@ fn rekey_account_id(
     new_account: &AccountId,
     home_domain: Option<&iroha_model_base::domain::DomainId>,
 ) -> Result<(), InstructionExecutionError> {
+    crate::runtime::mldsa87_transaction_key_state::guard_account_removal(
+        &*state_transaction.world,
+        old_account,
+    )?;
     super::sorafs_authority::guard_account_removal(&state_transaction.world, old_account)?;
     // A controller change cannot silently create a new retail identity or
     // discard an existing issuer attestation. A future owner-governed rekey
@@ -4516,6 +4520,94 @@ mod tests {
                 &tx, &action,
             ),
             "the migrated provenance must stay unauthorized without a live direct capability"
+        );
+    }
+
+    #[test]
+    fn account_departure_retains_mldsa87_controller_and_replay_generation() {
+        use iroha_data_model::{
+            isi::Unregister,
+            transaction::mldsa87_enrollment::MlDsa87TransactionKeyRecordV1 as Record,
+        };
+        use iroha_test_samples::{ALICE_ID, BOB_ID};
+
+        let member = new_account_id(&checked_keypair());
+        let destination = new_account_id(&checked_keypair());
+        let mut world = World::with(
+            [],
+            [
+                Account::new(ALICE_ID.clone()).build(&ALICE_ID),
+                Account::new(BOB_ID.clone()).build(&BOB_ID),
+                Account::new(member.clone()).build(&member),
+            ],
+            [],
+        );
+        crate::smartcontracts::isi::domain::monetary_test_support::install(&mut world);
+        crate::runtime::activate_additions_for_testing(
+            &world,
+            crate::runtime::catalog::additions::MLDSA87_TRANSACTION_KEYS.module,
+        )
+        .unwrap();
+        tx!(state, block, tx, world, "ml-dsa-87-controller-departure");
+        let key = Some(Hash::new(b"original enrollment"));
+        let live = Record::successor(None, 0, key).unwrap();
+        tx.world
+            .mldsa87_transaction_keys
+            .insert(member.clone(), live);
+        let remove = |tx: &mut StateTransaction<'_, '_>, who: &AccountId| {
+            Unregister::account(who.clone()).execute(&ALICE_ID, tx)
+        };
+        let refusal = "must revoke its active ML-DSA-87 transaction key";
+        assert!(
+            remove(&mut tx, &member)
+                .unwrap_err()
+                .to_string()
+                .contains(refusal)
+        );
+        assert!(
+            rekey_account_id(&mut tx, &member, &destination, None)
+                .unwrap_err()
+                .to_string()
+                .contains(refusal)
+        );
+        assert!(tx.world.account(&member).is_ok());
+        assert!(tx.world.account(&destination).is_err());
+
+        rekey_account_id(&mut tx, &BOB_ID, &destination, None).expect("unrelated rekey");
+        remove(&mut tx, &destination).expect("unrelated removal");
+        assert_eq!(
+            tx.world.mldsa87_transaction_keys().get(&member),
+            Some(&live)
+        );
+
+        let revoked = Record::successor(Some(live), 1, None).unwrap();
+        tx.world
+            .mldsa87_transaction_keys
+            .insert(member.clone(), revoked);
+        remove(&mut tx, &member).expect("revoked original may leave");
+        Register::account(Account::new(member.clone()))
+            .execute(&ALICE_ID, &mut tx)
+            .expect("original may register again");
+        let retained = tx.world.mldsa87_transaction_keys().get(&member).copied();
+        assert_eq!(retained, Some(revoked));
+        assert!(Record::successor(retained, 0, key).is_none());
+        assert_eq!(
+            Record::successor(retained, 2, key)
+                .unwrap()
+                .generation
+                .get(),
+            3
+        );
+        rekey_account_id(&mut tx, &member, &destination, None).expect("revoked original may rekey");
+        assert_eq!(
+            tx.world.mldsa87_transaction_keys().get(&member),
+            Some(&revoked)
+        );
+        assert!(
+            tx.world
+                .mldsa87_transaction_keys()
+                .get(&destination)
+                .is_none()
         );
     }
 

@@ -696,7 +696,8 @@ fn require_cut(
 
 /// Derive only the explicitly qualified native storage paths through real catalog changes.
 ///
-/// B is the baseline, G game partitions, K account signing keys, and A SoraFS authority.
+/// B is the baseline, G game partitions, K account signing keys, A SoraFS authority,
+/// and M the separately governed ML-DSA-87 transaction enrollment table.
 /// The endorsed-proposal addition is a required interface predecessor but adds no storage.
 /// Repair changes only the kernel, so its corresponding paths have the same schema. Neither
 /// Ironwood+A nor lifecycle+A is inferred. No subset/powerset of compiled tables is accepted.
@@ -708,7 +709,8 @@ fn native_world_schema_selections_v1() -> Result<
     String,
 > {
     use crate::runtime::catalog::additions::{
-        ACCOUNT_SIGNING_KEYS, ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS, SORAFS_AUTHORITY,
+        ACCOUNT_SIGNING_KEYS, ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS,
+        MLDSA87_TRANSACTION_KEYS, SORAFS_AUTHORITY,
     };
     use iroha_data_model::runtime::definition::{
         DefinitionDescriptorV1, DefinitionId, RootSelectionV1,
@@ -791,6 +793,12 @@ fn native_world_schema_selections_v1() -> Result<
         ));
     }
     selections.push(("Ironwood", ironwood.selection.clone()));
+    let (enrollment, _) = advance(
+        &catalog.baseline,
+        &published,
+        MLDSA87_TRANSACTION_KEYS.module,
+    )?;
+    selections.push(("B+M", enrollment));
     Ok(selections)
 }
 

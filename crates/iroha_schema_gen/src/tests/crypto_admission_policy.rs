@@ -24,3 +24,22 @@ fn crypto_admission_policy_export_contains_the_exact_single_set_schema() {
     assert_eq!(fields.declarations.len(), 1);
     assert_eq!(fields.declarations[0].name, "allowed_algorithms");
 }
+
+#[test]
+fn governed_enrollment_exports_its_own_schema_roots() {
+    use iroha_data_model::{
+        isi::mldsa87_transaction_key::SetMlDsa87TransactionKeyV1,
+        transaction::mldsa87_enrollment::MlDsa87TransactionKeyRecordV1,
+    };
+    let exported = crate::build_schemas();
+    assert_eq!(
+        exported.get::<SetMlDsa87TransactionKeyV1>(),
+        SetMlDsa87TransactionKeyV1::schema().get::<SetMlDsa87TransactionKeyV1>()
+    );
+    assert_eq!(
+        exported.get::<MlDsa87TransactionKeyRecordV1>(),
+        MlDsa87TransactionKeyRecordV1::schema().get::<MlDsa87TransactionKeyRecordV1>()
+    );
+    assert!(exported.get::<SetMlDsa87TransactionKeyV1>().is_some());
+    assert!(exported.get::<MlDsa87TransactionKeyRecordV1>().is_some());
+}

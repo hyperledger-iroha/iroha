@@ -263,15 +263,17 @@ jobs:
   norito_rpc_verify:
     needs: ci_image
     runs-on: ubuntu-latest
-    container:
-      image: ${{ needs.ci_image.outputs.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-on-failure: "true"
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
       - name: Norito-RPC fixture parity
-        run: cargo run --locked -p xtask --features dev-tools --bin xtask -- norito-rpc-verify
+        shell: bash ci/run_core_test_step.sh {0}
+        run: cargo run --locked --jobs 1 -p xtask --features dev-tools --bin xtask -- norito-rpc-verify
 
   numeric_v1_architecture_parity:
     name: Numeric V1 parity (${{ matrix.runner }})
@@ -336,6 +338,8 @@ jobs:
       binary_free_matrix: ${{ steps.classify.outputs.binary_free_matrix }}
       has_standard_rust: ${{ steps.classify.outputs.has_standard_rust }}
       has_swap_rust: ${{ steps.classify.outputs.has_swap_rust }}
+      has_node_rust: ${{ steps.classify.outputs.has_node_rust }}
+      node_packages: ${{ steps.classify.outputs.node_packages }}
       has_privacy_rust: ${{ steps.classify.outputs.has_privacy_rust }}
       privacy_packages: ${{ steps.classify.outputs.privacy_packages }}
       privacy_compile_unit_budget: ${{ steps.classify.outputs.privacy_compile_unit_budget }}
@@ -366,7 +370,7 @@ jobs:
         run: |
           python3 -I -S scripts/check_build_efficiency_provenance.py
           python3 scripts/rust_ci.py validate
-          python3 -m pytest -q pytests/scripts/rust_ci_test.py scripts/tests/hosted_build_swap_test.py
+          python3 -m pytest -q pytests/scripts/rust_ci_test.py scripts/tests/hosted_build_swap_test.py scripts/tests/node_test_archives_test.py
       - name: Classify the PR reverse-dependency closure
         id: classify
         env:
@@ -599,6 +603,7 @@ jobs:
       - uses: ./.github/actions/start-core-test-container
         with:
           image: ${{ needs.ci_image.outputs.image }}
+          openssh-client: ${{ contains(format(',{0},', matrix.packages), ',iroha_cli_lib,') }}
       - name: Enforce data-model compile-unit budget
         if: matrix.compile_unit_budget
         run: >-
@@ -631,6 +636,14 @@ jobs:
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"
           --checks clippy,build,test,doc
+
+  rust_node:
+    if: needs.rust_changes.outputs.has_node_rust == 'true'
+    needs: [rust_changes, ci_image]
+    uses: ./.github/workflows/rust_node_tests.yml
+    with:
+      packages: ${{ needs.rust_changes.outputs.node_packages }}
+      image: ${{ needs.ci_image.outputs.image }}
 
   rust_privacy:
     if: needs.rust_changes.outputs.has_privacy_rust == 'true'
@@ -709,14 +722,17 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: test-network-${{ matrix.lane }}
-          path: ${{ env.TEST_NETWORK_TMP_DIR }}/irohad_test_network_*
+          # Peer configuration and custody files share the same directories as the logs.
+          path: |
+            ${{ env.TEST_NETWORK_TMP_DIR }}/irohad_test_network_*/*/run-*-stdout.log
+            ${{ env.TEST_NETWORK_TMP_DIR }}/irohad_test_network_*/*/run-*-stderr.log
           if-no-files-found: ignore
           retention-days: 3
 
   rust_required:
     name: Required affected Rust validation
     if: always()
-    needs: [rust_changes, rust_source_guards, rust_affected, rust_affected_swap, rust_privacy, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]
+    needs: [rust_changes, rust_source_guards, rust_affected, rust_affected_swap, rust_node, rust_privacy, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate dynamic Rust lane results
@@ -728,6 +744,8 @@ jobs:
           STANDARD_SELECTED: ${{ needs.rust_changes.outputs.has_standard_rust }}
           SWAP_RESULT: ${{ needs.rust_affected_swap.result }}
           SWAP_SELECTED: ${{ needs.rust_changes.outputs.has_swap_rust }}
+          NODE_RESULT: ${{ needs.rust_node.result }}
+          NODE_SELECTED: ${{ needs.rust_changes.outputs.has_node_rust }}
           PRIVACY_RESULT: ${{ needs.rust_privacy.result }}
           PRIVACY_SELECTED: ${{ needs.rust_changes.outputs.has_privacy_rust }}
           NETWORK_RESULT: ${{ needs.rust_network.result }}
@@ -753,12 +771,13 @@ jobs:
             esac
           }
           pool_selected=false
-          if [[ "$STANDARD_SELECTED" == true || "$SWAP_SELECTED" == true || "$PRIVACY_SELECTED" == true ]]; then
+          if [[ "$STANDARD_SELECTED" == true || "$SWAP_SELECTED" == true || "$NODE_SELECTED" == true || "$PRIVACY_SELECTED" == true ]]; then
             pool_selected=true
           fi
           test "$BINARY_FREE_SELECTED" = "$pool_selected"
           check_result "$STANDARD_SELECTED" "$STANDARD_RESULT"
           check_result "$SWAP_SELECTED" "$SWAP_RESULT"
+          check_result "$NODE_SELECTED" "$NODE_RESULT"
           check_result "$PRIVACY_SELECTED" "$PRIVACY_RESULT"
           check_result "$NETWORK_SELECTED" "$NETWORK_RESULT"
           check_result "$BUILD_SELECTED" "$BUILD_RESULT"
@@ -1152,7 +1171,8 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.ci_image.outputs.image }}
-    timeout-minutes: 120
+    # Allow a cold daemon and test build before the serial four-validator cases.
+    timeout-minutes: 150
     env:
       CARGO_TARGET_DIR: target/sora-parliament-lifecycle
       SORA_PARLIAMENT_ALERT_EVIDENCE_DIR: target/sora-parliament-alert-evidence

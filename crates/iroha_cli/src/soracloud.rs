@@ -536,10 +536,6 @@ const TAIRA_INROU_CANARY_HTTP_SERVICE_ENV_V1: &str = "HTTP_SERVICE_NAME";
 const TAIRA_INROU_CANARY_BUNDLE_MEMBER_V1: &str = "app/server.py";
 const TAIRA_INROU_CANARY_SERVER_SOURCE_V1: &[u8] =
     include_bytes!("soracloud/taira_inrou_canary_server_v1.py");
-const TAIRA_INROU_CANARY_CONTAINER_TEMPLATE_V1: &str =
-    include_str!("../../../fixtures/soracloud/sora_container_manifest_v1.json");
-const TAIRA_INROU_CANARY_SERVICE_TEMPLATE_V1: &str =
-    include_str!("../../../fixtures/soracloud/sora_service_manifest_v1.json");
 const TAIRA_INROU_CANARY_KERNEL_PATH_V1: &str = "/inrou/aarch64/vmlinux";
 const TAIRA_INROU_CANARY_ROOTFS_PATH_V1: &str = "/inrou/aarch64/rootfs.ext4";
 const TAIRA_INROU_CANARY_INITRD_PATH_V1: &str = "/inrou/aarch64/initrd.img";
@@ -1093,13 +1089,8 @@ impl InitArgs {
             .wrap_err("invalid --service-name for soracloud scaffold")?;
         let service_version =
             require_exact_nonempty_arg("--service-version", &self.service_version)?;
-        let mut container = UnpublishedContainerManifestV1::from_non_inrou_manifest(load_json::<
-            SoraContainerManifestV1,
-        >(
-            &workspace_fixture(DEFAULT_CONTAINER_MANIFEST),
-        )?)?;
-        let mut service =
-            load_json::<SoraServiceManifestV1>(&workspace_fixture(DEFAULT_SERVICE_MANIFEST))?;
+        let (container, mut service) = embedded_manifest_templates()?;
+        let mut container = UnpublishedContainerManifestV1::from_non_inrou_manifest(container)?;
         apply_init_template_defaults(self.template, &service_name, &mut service, &mut container);
         service.service_name = service_name;
         service.service_version = service_version;
@@ -1769,10 +1760,7 @@ impl AppInitArgs {
         let static_site_dist_dir = self.resolve_static_site_dist_dir("web/dist")?;
         let manifest_path = self.output_dir.join("app_manifest.json");
         ensure_can_write(&manifest_path, self.overwrite)?;
-        let mut container =
-            load_json::<SoraContainerManifestV1>(&workspace_fixture(DEFAULT_CONTAINER_MANIFEST))?;
-        let mut service =
-            load_json::<SoraServiceManifestV1>(&workspace_fixture(DEFAULT_SERVICE_MANIFEST))?;
+        let (mut container, mut service) = embedded_manifest_templates()?;
         let api_service_name: Name = format!("{app_name}_api")
             .parse()
             .wrap_err("invalid derived api service name for soracloud app scaffold")?;
@@ -6864,12 +6852,8 @@ fn canonical_taira_inrou_canary_bundle_payload() -> Result<Vec<u8>> {
 }
 fn canonical_taira_inrou_canary_deploy_bundle() -> Result<(UnpublishedDeploymentBundleV1, Vec<u8>)>
 {
-    let mut container = UnpublishedContainerManifestV1::from_non_inrou_manifest(
-        json::from_str(TAIRA_INROU_CANARY_CONTAINER_TEMPLATE_V1)
-            .wrap_err("decode the embedded Taira Inrou container template")?,
-    )?;
-    let mut service: SoraServiceManifestV1 = json::from_str(TAIRA_INROU_CANARY_SERVICE_TEMPLATE_V1)
-        .wrap_err("decode the embedded Taira Inrou service template")?;
+    let (container, mut service) = embedded_manifest_templates()?;
+    let mut container = UnpublishedContainerManifestV1::from_non_inrou_manifest(container)?;
     let service_name: Name = TAIRA_INROU_CANARY_SERVICE_NAME_V1
         .parse()
         .wrap_err("parse the canonical Taira Inrou service name")?;
@@ -21860,11 +21844,16 @@ fn ensure_can_write(path: &Path, overwrite: bool) -> Result<()> {
     }
     Ok(())
 }
-fn workspace_fixture(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join(path)
+fn embedded_manifest_templates() -> Result<(SoraContainerManifestV1, SoraServiceManifestV1)> {
+    let container = json::from_str(include_str!(
+        "../../../fixtures/soracloud/sora_container_manifest_v1.json"
+    ))
+    .wrap_err("decode the embedded SoraCloud container template")?;
+    let service = json::from_str(include_str!(
+        "../../../fixtures/soracloud/sora_service_manifest_v1.json"
+    ))
+    .wrap_err("decode the embedded SoraCloud service template")?;
+    Ok((container, service))
 }
 fn service_handler(
     handler_name: &str,
@@ -22025,13 +22014,8 @@ fn build_split_app_live_service_bundle(
     host: &str,
     app_version: &str,
 ) -> Result<UnpublishedDeploymentBundleV1> {
-    let mut container = UnpublishedContainerManifestV1::from_non_inrou_manifest(load_json::<
-        SoraContainerManifestV1,
-    >(
-        &workspace_fixture(DEFAULT_CONTAINER_MANIFEST),
-    )?)?;
-    let mut service =
-        load_json::<SoraServiceManifestV1>(&workspace_fixture(DEFAULT_SERVICE_MANIFEST))?;
+    let (container, mut service) = embedded_manifest_templates()?;
+    let mut container = UnpublishedContainerManifestV1::from_non_inrou_manifest(container)?;
     let service_name: Name = format!("{app_name}_live")
         .parse()
         .wrap_err("invalid split-app live service name")?;
@@ -22077,10 +22061,7 @@ fn build_split_app_vault_service_bundle(
     host: &str,
     app_version: &str,
 ) -> Result<SoraDeploymentBundleV1> {
-    let mut container =
-        load_json::<SoraContainerManifestV1>(&workspace_fixture(DEFAULT_CONTAINER_MANIFEST))?;
-    let mut service =
-        load_json::<SoraServiceManifestV1>(&workspace_fixture(DEFAULT_SERVICE_MANIFEST))?;
+    let (mut container, mut service) = embedded_manifest_templates()?;
     let service_name: Name = format!("{app_name}_vault")
         .parse()
         .wrap_err("invalid split-app vault service name")?;

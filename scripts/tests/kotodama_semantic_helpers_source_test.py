@@ -240,10 +240,18 @@ def validate_source(source: str, owners: dict[Path, str] | None = None) -> None:
     ):
         _require(token not in helper_region + effect_region, f"forbidden helper token: {token}")
 
-    _require(
-        production.count("direct_effects: block_effects(") == 2,
-        "effect summaries no longer use the unified walker exactly twice",
-    )
+    summary = _region(production, "impl FunctionSummary {", "pub struct TypedParam {")
+    for expression in (
+        "let direct_effects = block_effects(context, body);",
+        "let calls = collect_called_functions(context, body);",
+        "let sites = effect_sites::effect_sites(context, body, direct_effects, &calls);",
+    ):
+        _require(summary.count(expression) == 1, f"function summary traversal changed: {expression}")
+    for call in (
+        "FunctionSummary::from_body(&context, &function.body)",
+        "FunctionSummary::from_body(context, &body)",
+    ):
+        _require(production.count(call) == 1, f"function summary route changed: {call}")
     for old_name in (
         "block_contains_host_side_effects",
         "block_contains_instruction_emission",
@@ -350,8 +358,23 @@ class KotodamaSemanticHelpersSourceTest(unittest.TestCase):
             ),
             "split effect walk": _replace_once(
                 source,
-                "direct_effects: block_effects(&context, &function.body)",
-                "direct_effects: block_contains_host_side_effects(&function.body)",
+                "let direct_effects = block_effects(context, body);",
+                "let direct_effects = block_contains_host_side_effects(body);",
+            ),
+            "linked summary bypass": _replace_once(
+                source,
+                "FunctionSummary::from_body(&context, &function.body)",
+                "FunctionSummary::default()",
+            ),
+            "pre-link summary bypass": _replace_once(
+                source,
+                "FunctionSummary::from_body(context, &body)",
+                "FunctionSummary::default()",
+            ),
+            "lost diagnostic site inputs": _replace_once(
+                source,
+                "effect_sites::effect_sites(context, body, direct_effects, &calls)",
+                "effect_sites::EffectSites::default()",
             ),
         }
         for label, mutated in mutations.items():

@@ -1097,7 +1097,7 @@ fn ironwood_schema_policy_selects_only_qualified_candidates_and_does_not_replace
 #[test]
 fn native_schema_policy_expands_only_qualified_installation_anchors() {
     let family = super::native_world_schema_family_v1();
-    assert_eq!(family.len(), 7);
+    assert_eq!(family.len(), 8);
     assert!(family.windows(2).all(|pair| pair[0] < pair[1]));
     for anchor in &family {
         assert_eq!(super::native_world_schemas_for_anchor_v1(*anchor), family);

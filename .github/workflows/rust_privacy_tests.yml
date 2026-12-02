@@ -40,7 +40,7 @@ jobs:
         with:
           cache-on-failure: "true"
           shared-key: rust-lane-1.99.1-execution-privacy
-      - uses: ./.github/actions/start-privacy-test-container
+      - uses: ./.github/actions/start-archived-test-container
         with:
           image: ${{ inputs.image }}
       - name: Enforce data-model compile-unit budget
@@ -108,12 +108,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/start-privacy-test-container
+      - uses: ./.github/actions/start-archived-test-container
         with:
           image: ${{ inputs.image }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: ${{ matrix.index == 'other' && 'execution-nextest-archive' || 'privacy-nextest-archive' }}
+          name: ${{ startsWith(matrix.index, 'other-') && 'execution-nextest-archive' || 'privacy-nextest-archive' }}
           path: privacy-ci-input
       - name: Run the selected partition and retain its test identities
         env:
@@ -126,17 +126,16 @@ jobs:
               --env CARGO_BUILD_WARNINGS=deny --env IROHA_CLI_DIR --env RUSTDOCFLAGS
               --env RAYON_NUM_THREADS=2 iroha-core-tests cargo nextest)
           selection=(--profile default --ignore-default-filter --workspace-remap "$GITHUB_WORKSPACE")
-          if [[ "$INDEX" == other ]]; then
+          if [[ "$INDEX" == other-* ]]; then
             selection+=(--archive-file privacy-ci-input/other.tar.zst)
-            receipt=other
           else
-            selection+=(--archive-file privacy-ci-input/tests.tar.zst --partition "$PARTITION")
-            receipt="partition-$INDEX"
+            selection+=(--archive-file privacy-ci-input/tests.tar.zst)
           fi
+          selection+=(--partition "$PARTITION")
           # Each native prover has its own Rayon pool on this four-vCPU host.
           "${ci[@]}" run "${selection[@]}" --extract-to "$GITHUB_WORKSPACE" --test-threads 2 --retries 0 --no-tests=fail --no-fail-fast
           mkdir -p privacy-test-receipt
-          "${ci[@]}" list "${selection[@]}" --message-format json > "privacy-test-receipt/$receipt.json"
+          "${ci[@]}" list "${selection[@]}" --message-format json > "privacy-test-receipt/partition-$INDEX.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: privacy-coverage-${{ matrix.index }}

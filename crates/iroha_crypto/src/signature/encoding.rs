@@ -1,9 +1,6 @@
 //! Borrowed canonical signature encoding checks, separate from retention and verification.
 
-use crate::{
-    Error, ML_DSA_65_SIGNATURE_BYTES, ML_DSA_87_SIGNATURE_BYTES, ParseError, Signature,
-    SignaturePayloadError,
-};
+use crate::{Error, ML_DSA_65_SIGNATURE_BYTES, ParseError, Signature, SignaturePayloadError};
 
 /// Fixed rejection of raw signature encoding, without a copy or diagnostic allocation.
 ///
@@ -62,27 +59,15 @@ pub fn ed25519_validate_signature_encoding(payload: &[u8]) -> Result<(), Signatu
 
 /// Check raw ML-DSA-65 signature encoding without retaining its bytes.
 ///
-/// Checks the FIPS 204 byte length and the common nonzero-payload rule. This does not verify a message or enable ML-DSA verification in a
+/// Uses the owned parser's exact length and configured native detached-encoding
+/// relation. This does not verify a message or enable ML-DSA verification in a
 /// build without its backend. No decode capacity or heap backing is acquired.
 ///
 /// # Errors
 /// Rejects an empty/all-zero payload or an invalid ML-DSA-65 encoding.
 pub fn mldsa65_validate_signature_encoding(payload: &[u8]) -> Result<(), SignatureEncodingError> {
-    validate_mldsa_envelope(payload, ML_DSA_65_SIGNATURE_BYTES)
-}
-
-/// Check the fixed width and nonzero payload of an ML-DSA-87 signature before retention.
-///
-/// # Errors
-/// Rejects an empty or all-zero payload, or a length other than 4,627 bytes.
-/// Full FIPS 204 signature decoding is performed during message verification.
-pub fn mldsa87_validate_signature_encoding(payload: &[u8]) -> Result<(), SignatureEncodingError> {
-    validate_mldsa_envelope(payload, ML_DSA_87_SIGNATURE_BYTES)
-}
-
-fn validate_mldsa_envelope(payload: &[u8], expected: usize) -> Result<(), SignatureEncodingError> {
     Signature::validate_payload(payload).map_err(SignatureEncodingError::Payload)?;
-    if payload.len() != expected {
+    if payload.len() != ML_DSA_65_SIGNATURE_BYTES {
         return Err(SignatureEncodingError::Malformed);
     }
     Ok(())

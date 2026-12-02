@@ -589,6 +589,46 @@ pub unsafe extern "C" fn soranet_mldsa_sign(
     signature_out: *mut c_uchar,
     signature_len: usize,
 ) -> c_int {
+    // SAFETY: the original caller contract applies to every range; the empty context is valid.
+    unsafe {
+        soranet_mldsa_sign_with_context(
+            suite_id,
+            secret_key,
+            secret_key_len,
+            std::ptr::null(),
+            0,
+            message,
+            message_len,
+            signature_out,
+            signature_len,
+        )
+    }
+}
+/// Produce an ML-DSA signature for the supplied message.
+/// Cryptographic failure after output preflight clears the exact signature output buffer.
+/// The supplied FIPS 204 context can be up to 255 bytes.
+///
+/// # Safety
+/// Input pointers must reference valid buffers and the signature buffer must
+/// match the suite length. Every range must be non-wrapping. A signature output
+/// that overlaps any input is permitted as input to the preflight and
+/// returns `SORANET_PQ_ERR_BUFFER_OVERLAP` before Rust references are formed. Read-only input ranges may overlap each other. Context and message pointers
+/// may be null only when their respective lengths are zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soranet_mldsa_sign_with_context(
+    suite_id: c_uint,
+    secret_key: *const c_uchar,
+    secret_key_len: usize,
+    context: *const c_uchar,
+    context_len: usize,
+    message: *const c_uchar,
+    message_len: usize,
+    signature_out: *mut c_uchar,
+    signature_len: usize,
+) -> c_int {
+    if context_len > usize::from(u8::MAX) {
+        return ERR_LENGTH_MISMATCH;
+    }
     let suite = match mldsa_suite_from_id(suite_id) {
         Ok(value) => value,
         Err(code) => return code,
@@ -598,6 +638,10 @@ pub unsafe extern "C" fn soranet_mldsa_sign(
             Ok(range) => range,
             Err(code) => return code,
         };
+    let context_range = match checked_input_range(context, context_len) {
+        Ok(range) => range,
+        Err(code) => return code,
+    };
     let message_range = match checked_input_range(message, message_len) {
         Ok(range) => range,
         Err(code) => return code,
@@ -608,12 +652,13 @@ pub unsafe extern "C" fn soranet_mldsa_sign(
             Err(code) => return code,
         };
     if let Err(code) = ensure_disjoint(secret_range, signature_range)
+        .and_then(|()| ensure_disjoint(context_range, signature_range))
         .and_then(|()| ensure_disjoint(message_range, signature_range))
     {
         return code;
     }
     // SAFETY: the input ranges and exact output were preflighted, and the
-    // writable signature is disjoint from both live inputs.
+    // writable signature is disjoint from all live inputs.
     let secret =
         match unsafe { read_input_exact(secret_key, secret_key_len, suite.secret_key_len()) } {
             Ok(bytes) => bytes,
@@ -625,13 +670,18 @@ pub unsafe extern "C" fn soranet_mldsa_sign(
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
-    // SAFETY: the exact output was preflighted as disjoint from both inputs.
+    // SAFETY: the context range passed preflight and every overlapping input is read-only.
+    let context = match unsafe { read_input(context, context_len) } {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    // SAFETY: the exact output was preflighted as disjoint from all inputs.
     let signature_buf =
         match unsafe { write_output_exact(signature_out, signature_len, suite.signature_len()) } {
             Ok(buf) => buf,
             Err(code) => return code,
         };
-    match sign_mldsa_from_os(suite, secret, &[], message) {
+    match sign_mldsa_from_os(suite, secret, context, message) {
         Ok(signature) => {
             signature_buf.copy_from_slice(signature.as_bytes());
             0
@@ -659,11 +709,50 @@ pub unsafe extern "C" fn soranet_mldsa_verify(
     signature: *const c_uchar,
     signature_len: usize,
 ) -> c_int {
+    // SAFETY: the original caller contract applies to every range; the empty context is valid.
+    unsafe {
+        soranet_mldsa_verify_with_context(
+            suite_id,
+            public_key,
+            public_key_len,
+            std::ptr::null(),
+            0,
+            message,
+            message_len,
+            signature,
+            signature_len,
+        )
+    }
+}
+/// Verify an ML-DSA signature.
+/// The supplied FIPS 204 context can be up to 255 bytes.
+///
+/// # Safety
+/// Inputs must reference valid encodings with lengths matching the selected
+/// suite, and each range must be representable without wrapping the address
+/// space. Read-only input ranges may overlap each other; context and message pointers
+/// may be null only when their respective lengths are zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soranet_mldsa_verify_with_context(
+    suite_id: c_uint,
+    public_key: *const c_uchar,
+    public_key_len: usize,
+    context: *const c_uchar,
+    context_len: usize,
+    message: *const c_uchar,
+    message_len: usize,
+    signature: *const c_uchar,
+    signature_len: usize,
+) -> c_int {
+    if context_len > usize::from(u8::MAX) {
+        return ERR_LENGTH_MISMATCH;
+    }
     let suite = match mldsa_suite_from_id(suite_id) {
         Ok(value) => value,
         Err(code) => return code,
     };
     if let Err(code) = checked_input_range_exact(public_key, public_key_len, suite.public_key_len())
+        .and_then(|_| checked_input_range(context, context_len))
         .and_then(|_| checked_input_range(message, message_len))
         .and_then(|_| checked_input_range_exact(signature, signature_len, suite.signature_len()))
     {
@@ -685,7 +774,12 @@ pub unsafe extern "C" fn soranet_mldsa_verify(
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
-    match verify_mldsa(suite, pk, &[], message, sig) {
+    // SAFETY: the context range passed preflight and every overlapping input is read-only.
+    let context = match unsafe { read_input(context, context_len) } {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    match verify_mldsa(suite, pk, context, message, sig) {
         Ok(()) => 0,
         Err(err) => map_mldsa_error(&err),
     }
@@ -1568,6 +1662,104 @@ mod tests {
         };
         assert_eq!(rc, ERR_NULL_POINTER);
     }
+    #[test]
+    fn ffi_contextual_mldsa87_binds_context_and_preflights_outputs() {
+        let suite = MlDsaSuite::MlDsa87;
+        let id = c_uint::from(suite.suite_id());
+        let (public, private) = ffi_mldsa_keypair(suite);
+        let context = [0x51_u8; 255];
+        let message = b"context-bound";
+        let mut signature = vec![0; suite.signature_len()];
+        // SAFETY: all allocations live for the calls, including the intentional
+        // alias tested below, which must be rejected before any Rust borrow.
+        let rc = unsafe {
+            soranet_mldsa_sign_with_context(
+                id,
+                private.as_ptr(),
+                private.len(),
+                context.as_ptr(),
+                context.len(),
+                message.as_ptr(),
+                message.len(),
+                signature.as_mut_ptr(),
+                signature.len(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: each pointer refers to its stated live allocation.
+        unsafe {
+            assert_eq!(
+                soranet_mldsa_verify_with_context(
+                    id,
+                    public.as_ptr(),
+                    public.len(),
+                    context.as_ptr(),
+                    context.len(),
+                    message.as_ptr(),
+                    message.len(),
+                    signature.as_ptr(),
+                    signature.len()
+                ),
+                0
+            );
+            assert_eq!(
+                soranet_mldsa_verify(
+                    id,
+                    public.as_ptr(),
+                    public.len(),
+                    message.as_ptr(),
+                    message.len(),
+                    signature.as_ptr(),
+                    signature.len()
+                ),
+                ERR_VERIFICATION_FAILED
+            );
+            assert_eq!(
+                soranet_mldsa_sign_with_context(
+                    id,
+                    private.as_ptr(),
+                    private.len(),
+                    signature.as_ptr(),
+                    1,
+                    message.as_ptr(),
+                    message.len(),
+                    signature.as_mut_ptr(),
+                    signature.len()
+                ),
+                ERR_BUFFER_OVERLAP
+            );
+            let oversized = [1; 256];
+            assert_eq!(
+                soranet_mldsa_sign_with_context(
+                    id,
+                    private.as_ptr(),
+                    private.len(),
+                    oversized.as_ptr(),
+                    oversized.len(),
+                    message.as_ptr(),
+                    message.len(),
+                    signature.as_mut_ptr(),
+                    signature.len()
+                ),
+                ERR_LENGTH_MISMATCH
+            );
+            assert_eq!(
+                soranet_mldsa_verify_with_context(
+                    id,
+                    public.as_ptr(),
+                    public.len(),
+                    oversized.as_ptr(),
+                    oversized.len(),
+                    message.as_ptr(),
+                    message.len(),
+                    signature.as_ptr(),
+                    signature.len()
+                ),
+                ERR_LENGTH_MISMATCH
+            );
+        }
+    }
+
     #[test]
     fn ffi_mldsa_sign_and_verify() {
         let suite = MlDsaSuite::MlDsa44;

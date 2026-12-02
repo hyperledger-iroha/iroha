@@ -322,6 +322,9 @@ fn check_historical_replay_retirement(case: ReplayRetirementCase) {
         task::{Context, Waker},
     };
 
+    // Genesis and proposal execution retire older generations into the same pool.
+    // Keep their epoch refunds from consuming the replay owner's one-shot waiter.
+    let _state_retirement = crossbeam_epoch::pin();
     publication_tests::with_worker(move |chain, worker, blocks, events| {
         let state = Arc::clone(&worker.context.state);
         let budget = state.ivm_execution_budget();
