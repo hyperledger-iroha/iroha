@@ -53,12 +53,9 @@ fn sealed_tool_binding_holds_exact_duplicate_cloexec_until_command_release() {
         let test = format!(
             "{module}::sealed_tool_binding_holds_exact_duplicate_cloexec_until_command_release"
         );
-        let output = crate::ProcessCommand::new(std::env::current_exe().unwrap())
-            .unwrap()
-            .args(["--exact", &test])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
+        let mut child = crate::ProcessCommand::new(std::env::current_exe().unwrap()).unwrap();
+        child.args(["--exact", &test]).env(CHILD, "1");
+        let output = child.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("1 passed; 0 failed; 0 ignored;"),

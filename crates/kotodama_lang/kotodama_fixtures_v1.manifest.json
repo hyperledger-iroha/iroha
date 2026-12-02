@@ -4542,6 +4542,7 @@
         "named_binding_moves_nonaggregate_initializer_into_its_statement",
         "typed_aggregate_traits_are_spawn_free_for_flat_width",
         "tuple_projections_share_the_parent_schema_and_its_secret_classification",
+        "clone_preserves_order_and_shared_fields_in_a_nested_type",
         "semantic_type_and_expression_traits_are_iterative_at_the_depth_boundary",
         "public_semantic_apis_handoff_from_a_small_caller",
         "large_shared_struct_references_and_expression_checks_reuse_one_canonical_dag",
@@ -4811,7 +4812,7 @@
         "user_lowering_names_do_not_bypass_effect_analysis",
         "lazy_error_helpers_do_not_definitely_initialize_state"
       ],
-      "test_names_sha256": "9697e97ef0e07894772ace931ca98014bda544ca7241e62b06cf65f7f67bd725"
+      "test_names_sha256": "8b343fa31bf73f019c980eca217d089a7fe58933ffe1ea09ae91ac8b4363477e"
     },
     {
       "external_fixtures": [],
@@ -4941,5 +4942,5 @@
       "test_names_sha256": "be9c65a0d4d4e89d6324213718fb7c26f18ecef5ece89b1adb05e5a79e8713b8"
     }
   ],
-  "test_inventory_sha256": "da7fcb8af96ecdfa155d631354f35a13c20dcd96786c92b535cab4807204fafc"
+  "test_inventory_sha256": "8140adce79ea4505770782bcf486c871d6a5d4e8a382989117d6f599baf94ecc"
 }

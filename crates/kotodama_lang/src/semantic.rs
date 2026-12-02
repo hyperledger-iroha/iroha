@@ -16234,6 +16234,33 @@ mod tests {
     }
 
     #[test]
+    fn clone_preserves_order_and_shared_fields_in_a_nested_type() {
+        let fields: Arc<[(String, Type)]> = Arc::from([("quantity".to_owned(), Type::Quantity)]);
+        let ty = Type::Result(
+            Box::new(Type::Option(Box::new(Type::Struct {
+                name: "Position".to_owned(),
+                fields: Arc::clone(&fields),
+            }))),
+            Box::new(Type::StateMap(
+                Box::new(Type::Name),
+                Box::new(Type::List(Box::new(Type::Int), 8)),
+            )),
+        );
+        let copy = ty.clone();
+        assert_eq!(ty, copy);
+        let Type::Result(ok, _) = &copy else {
+            panic!("expected Result")
+        };
+        let Type::Option(inner) = ok.as_ref() else {
+            panic!("expected Option")
+        };
+        let Type::Struct { fields: copied, .. } = inner.as_ref() else {
+            panic!("expected Position")
+        };
+        assert!(Arc::ptr_eq(&fields, copied));
+    }
+
+    #[test]
     fn semantic_type_and_expression_traits_are_iterative_at_the_depth_boundary() {
         let mut ty = Type::Int;
         for _ in 0..crate::source::MAX_NESTING_DEPTH {
