@@ -708,7 +708,7 @@ pub struct SemanticContext {
     resolved_arenas: RefCell<BTreeMap<SourceId, Arc<crate::resolved::ResolvedArena>>>,
     resolved_declaration_sources: RefCell<BTreeMap<String, SourceRange>>,
     resolved_binding_types: RefCell<BTreeMap<(SourceId, crate::resolved::BindingId), Type>>,
-    typed_hir_nodes: RefCell<BTreeMap<TypedHirNodeId, Type>>,
+    typed_hir_nodes: RefCell<BTreeMap<TypedHirNodeId, TypedHirNode>>,
     pending_diagnostic: RefCell<Option<crate::semantic_diagnostics::SemanticDiagnostic>>,
     /// Unannotated locals of the current function and their `let` statements.
     inferred_locals: RefCell<HashMap<String, crate::source::SourceRange>>,
@@ -1207,28 +1207,18 @@ impl SemanticContext {
             .filter(|((source, _), _)| retain_editor_facts && *source == primary_source)
             .map(|((_, id), ty)| (*id, ty.clone()))
             .collect();
-        let arenas = self.resolved_arenas.borrow();
-        let nodes = self
-            .typed_hir_nodes
-            .borrow()
-            .iter()
-            .filter(|_| retain_editor_facts)
-            .filter_map(|(id, ty)| {
-                let node = arenas.get(&id.source)?.node(id.local)?;
-                Some(TypedHirNode {
-                    id: *id,
-                    source: node.source,
-                    target: node.target,
-                    ty: ty.clone(),
-                })
-            })
-            .collect();
-        drop(arenas);
+        let partial_nodes = self.typed_hir_nodes.take();
+        let nodes = if !retain_editor_facts {
+            Vec::new()
+        } else if let Ok(program) = &result {
+            program.hir_nodes.values().cloned().collect()
+        } else {
+            partial_nodes.into_values().collect()
+        };
         self.resolved_arenas.borrow_mut().clear();
         self.source_files.borrow_mut().clear();
         self.resolved_declaration_sources.borrow_mut().clear();
         self.resolved_binding_types.borrow_mut().clear();
-        self.typed_hir_nodes.borrow_mut().clear();
         self.required_list_capacity.borrow_mut().take();
         (
             result.map(|mut typed| {
@@ -1340,12 +1330,13 @@ impl SemanticContext {
             message: "resolved node does not identify an authority source arena".into(),
         })
     }
-    fn resolved_node(
+    fn resolved_node<T>(
         &self,
         id: Option<HirId>,
         kind: crate::resolved::ResolvedNodeKind,
         source: Option<crate::source::SourceRange>,
-    ) -> Result<Option<crate::resolved::ResolvedNode>, SemanticError> {
+        project: impl FnOnce(SourceId, &crate::resolved::ResolvedNode) -> T,
+    ) -> Result<Option<T>, SemanticError> {
         let Some(arena) = self.arena_for_source(source)? else {
             return Ok(None);
         };
@@ -1353,7 +1344,7 @@ impl SemanticContext {
             code: "E_INTERNAL_RESOLUTION",
             message: "production semantic input contains an unwrapped AST node".into(),
         })?;
-        let node = arena.node(id).cloned().ok_or_else(|| SemanticError {
+        let node = arena.node(id).ok_or_else(|| SemanticError {
             code: "E_INTERNAL_RESOLUTION",
             message: format!(
                 "resolved-HIR node {} is absent from its authority arena",
@@ -1369,7 +1360,7 @@ impl SemanticContext {
                 ),
             });
         }
-        Ok(Some(node))
+        Ok(Some(project(arena.source(), node)))
     }
     fn expression_target(
         &self,
@@ -1380,8 +1371,9 @@ impl SemanticContext {
                 expression.hir_id(),
                 crate::resolved::ResolvedNodeKind::Expression,
                 expression.source(),
+                |_, node| node.target,
             )?
-            .and_then(|node| node.target))
+            .flatten())
     }
     fn validate_statement_node(
         &self,
@@ -1391,6 +1383,7 @@ impl SemanticContext {
             statement.hir_id(),
             crate::resolved::ResolvedNodeKind::Statement,
             statement.source(),
+            |_, node| node.clone(),
         )
     }
     fn validate_type_node(
@@ -1401,6 +1394,7 @@ impl SemanticContext {
             ty.hir_id(),
             crate::resolved::ResolvedNodeKind::Type,
             ty.source(),
+            |_, node| node.clone(),
         )
     }
     fn validate_value_target(
@@ -1823,26 +1817,28 @@ impl SemanticContext {
             expression.hir_id(),
             crate::resolved::ResolvedNodeKind::Expression,
             expression.source(),
+            |source, node| TypedHirNode {
+                id: TypedHirNodeId {
+                    source,
+                    local: node.id,
+                },
+                source: node.source,
+                target: node.target,
+                ty: ty.clone(),
+            },
         )?
         else {
             return Ok(());
         };
-        let mut typed = self.typed_hir_nodes.borrow_mut();
-        let arena = self
-            .arena_for_source(expression.source())?
-            .expect("resolved node requires arena");
-        let id = TypedHirNodeId {
-            source: arena.source(),
-            local: node.id,
-        };
-        if let Some(previous) = typed.insert(id, ty.clone())
-            && resolve_struct_type(&previous) != resolve_struct_type(ty)
+        let id = node.id;
+        if let Some(previous) = self.typed_hir_nodes.borrow_mut().insert(id, node)
+            && &previous.ty != ty
         {
             return Err(SemanticError {
                 code: "E_INTERNAL_RESOLUTION",
                 message: format!(
                     "HIR node {} acquired inconsistent semantic types",
-                    node.id.0
+                    id.local.0
                 ),
             });
         }
@@ -2337,8 +2333,9 @@ fn measure_expanded_type(
     named: &HashMap<String, ExpandedTypeResources>,
 ) -> ExpandedTypeResources {
     let mut resources = ExpandedTypeResources::default();
-    let mut pending = vec![(ty, 1_usize)];
-    while let Some((current, depth)) = pending.pop() {
+    let mut pending = Vec::new();
+    let mut root = Some((ty, 1_usize));
+    while let Some((current, depth)) = root.take().or_else(|| pending.pop()) {
         match current {
             Type::NamedStruct(name) => {
                 let contribution = named
@@ -4017,26 +4014,7 @@ fn analyze_with_context(
         });
     }
     validate_scalar_state_initialization(context, &items, &states)?;
-    let arenas = context.resolved_arenas.borrow();
-    let hir_nodes = context
-        .typed_hir_nodes
-        .borrow()
-        .iter()
-        .filter_map(|(id, ty)| {
-            let node = arenas.get(&id.source)?.node(id.local)?;
-            Some((
-                *id,
-                TypedHirNode {
-                    id: *id,
-                    source: node.source,
-                    target: node.target,
-                    ty: ty.clone(),
-                },
-            ))
-        })
-        .collect();
-    drop(arenas);
-    let typed_program = TypedProgram {
+    let mut typed_program = TypedProgram {
         unit: program.unit.clone(),
         items,
         permissions,
@@ -4060,7 +4038,7 @@ fn analyze_with_context(
         triggers,
         invariants,
         message_entries: Vec::new(),
-        hir_nodes,
+        hir_nodes: BTreeMap::new(),
         source_files: BTreeMap::new(),
         test_support_enabled: context.test_builtins_enabled,
     };
@@ -4069,6 +4047,9 @@ fn analyze_with_context(
     crate::secret::validate_program(&typed_program, context.zk_enabled)?;
     effect_sites::enforce_permission_requirements(context, &typed_program.items)?;
     specification::enforce(context, &typed_program.items, &typed_program.invariants)?;
+    // A failed policy check still leaves every successfully typed expression
+    // available to the editor. A complete program takes the same retained nodes.
+    typed_program.hir_nodes = context.typed_hir_nodes.take();
     Ok(typed_program)
 }
 
