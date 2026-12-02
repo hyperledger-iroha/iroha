@@ -129,6 +129,16 @@ pub trait SyscallContext: sealed::Sealed {
     /// Read a public guest word through the VM’s tracked access path.
     fn load_u64(&self, addr: u64) -> Result<u64, VMError>;
 
+    /// Validate the public compiler-owned bounded List and read its length.
+    fn bounded_list_len(
+        &self,
+        base: u64,
+        layout: crate::list::ListLayoutV1,
+    ) -> Result<u64, VMError> {
+        crate::list::check_header_range(self, base, layout)?;
+        crate::list::read_header(base, layout, |address| self.load_u64(address))
+    }
+
     /// Read one public word while the host owns this context exclusively.
     fn load_u64_exclusive(&mut self, addr: u64) -> Result<u64, VMError> {
         self.load_u64(addr)
@@ -324,6 +334,19 @@ impl SyscallContext for IVM {
 
     fn ensure_owned_heap_range(&self, address: u64, len: u64) -> Result<(), VMError> {
         IVM::ensure_owned_heap_range(self, address, len)
+    }
+
+    #[inline]
+    fn bounded_list_len(
+        &self,
+        base: u64,
+        layout: crate::list::ListLayoutV1,
+    ) -> Result<u64, VMError> {
+        crate::list::check_header_range(self, base, layout)?;
+        if let Some((len, capacity)) = self.memory.try_read_prepaid_header(base) {
+            return crate::list::validate_header_words(layout, len, capacity);
+        }
+        crate::list::read_header(base, layout, |address| self.load_u64(address))
     }
 
     fn load_u64(&self, addr: u64) -> Result<u64, VMError> {

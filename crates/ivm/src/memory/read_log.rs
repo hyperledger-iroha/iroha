@@ -84,6 +84,20 @@ impl ReadLog {
         }
     }
 
+    /// Append two ordinary scalar rows when both already have backing in this owner.
+    pub(super) fn try_append_reserved_pair(
+        &mut self,
+        first: AccessRange,
+        second: AccessRange,
+    ) -> bool {
+        if self.rows.capacity() - self.rows.len() < 2 {
+            return false;
+        }
+        self.rows.push_reserved(first);
+        self.rows.push_reserved(second);
+        true
+    }
+
     /// Prepare new backing without publishing it or changing existing rows.
     pub(super) fn prepare_growth(&self) -> Result<Option<Rows>, VMError> {
         if self.len() < self.rows.capacity() {

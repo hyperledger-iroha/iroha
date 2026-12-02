@@ -148,6 +148,26 @@ impl WriteLog {
         }
     }
 
+    /// Commit an unobserved local write while the prepared entry stays in its owning frame.
+    #[inline]
+    pub(super) fn try_commit_local(
+        &mut self,
+        addr: u64,
+        bytes: &[u8],
+        commit: impl FnOnce(),
+    ) -> Result<bool, VMError> {
+        if self.active_budget.is_some() {
+            return Ok(false);
+        }
+        let entry = WriteLogEntry {
+            addr,
+            bytes: self.rows.prepare_local(bytes)?,
+        };
+        commit();
+        self.record_prepared(entry);
+        Ok(true)
+    }
+
     /// Publish exactly one prepared entry without another allocation or refusal.
     #[inline]
     pub(super) fn record_prepared(&mut self, entry: WriteLogEntry) {

@@ -530,13 +530,17 @@ impl MemoryReservation {
             !*self.retained.get_mut() && !*self.shared_tracked.get_mut() && !self.unmeasured
         );
         let mut stats = self.budget.0.lock().expect("memory accounting lock");
+        Self::set_unpublished_bytes(&mut stats, &mut self.bytes, bytes);
+    }
+
+    fn set_unpublished_bytes(stats: &mut MemoryStats, current: &mut usize, bytes: usize) {
         // Returning charge from an unpublished active owner cannot raise the aggregate peak.
-        if bytes <= self.bytes {
-            stats.active_bytes -= self.bytes - bytes;
-            self.bytes = bytes;
+        if bytes <= *current {
+            stats.active_bytes -= *current - bytes;
+            *current = bytes;
             return;
         }
-        let active_bytes = (stats.active_bytes - self.bytes)
+        let active_bytes = (stats.active_bytes - *current)
             .checked_add(bytes)
             .expect("measured allocation total fits host address space");
         let total = active_bytes
@@ -544,7 +548,34 @@ impl MemoryReservation {
             .expect("measured allocation total fits host address space");
         stats.active_bytes = active_bytes;
         stats.peak_reserved_bytes = stats.peak_reserved_bytes.max(total);
-        self.bytes = bytes;
+        *current = bytes;
+    }
+
+    fn finish_boxed<T>(&mut self, values: Vec<T>, bytes: usize) -> Box<[T]> {
+        debug_assert!(
+            !*self.retained.get_mut() && !*self.shared_tracked.get_mut() && !self.unmeasured
+        );
+        let overlap = self
+            .bytes
+            .checked_add(bytes)
+            .expect("two addressable allocations fit host address space");
+        if values.len() == values.capacity() {
+            // Vec guarantees that an exact-capacity conversion moves neither its elements
+            // nor its allocation. The accounting lock spans only this ownership transfer.
+            debug_assert_eq!(bytes, self.bytes);
+            let mut stats = self.budget.0.lock().expect("memory accounting lock");
+            Self::set_unpublished_bytes(&mut stats, &mut self.bytes, overlap);
+            let boxed = values.into_boxed_slice();
+            Self::set_unpublished_bytes(&mut stats, &mut self.bytes, bytes);
+            boxed
+        } else {
+            // Resizing may call the allocator; keep the old backing and the replacement
+            // charged throughout the conversion and let other budget users run.
+            self.resize_unpublished(overlap);
+            let boxed = values.into_boxed_slice();
+            self.resize_unpublished(bytes);
+            boxed
+        }
     }
 
     fn resize_active(&mut self, bytes: usize) {
@@ -883,13 +914,7 @@ impl<T: Copy> OwnedAllocation<T> {
         initialize(&mut values);
         // `into_boxed_slice` may hold the Vec and exact-sized Box at once.
         // Prepay that overlap, then reconcile the final owner's exact size.
-        reservation.resize_unpublished(
-            vec_bytes
-                .checked_add(bytes)
-                .expect("two addressable allocations fit host address space"),
-        );
-        let values = values.into_boxed_slice();
-        reservation.resize_unpublished(bytes);
+        let values = reservation.finish_boxed(values, bytes);
         Ok(Self {
             values,
             reservation,
@@ -1285,6 +1310,34 @@ mod tests {
         assert_eq!(&*retried, &[7; 8]);
         drop((first, retried, rows));
         assert_eq!(pool.stats().measured_resident_bytes(), 0);
+    }
+
+    #[test]
+    fn exact_and_spare_box_transfers_hold_the_original_active_and_retained_charges() {
+        for capacity in [8, 37] {
+            let pool = MemoryBudget::new(128);
+            let retained = pool.reserve(13);
+            assert!(retained.try_retain());
+            let unrelated = pool.reserve(17);
+            let mut values = Vec::<u8>::with_capacity(capacity);
+            values.extend_from_slice(b"contents");
+            let allocation = values.as_ptr();
+            let bytes = values.len();
+            let backing = values.capacity();
+            assert_eq!(backing, capacity);
+            let mut owner = pool.reserve(backing);
+            let boxed = owner.finish_boxed(values, bytes);
+            assert_eq!(&*boxed, b"contents");
+            if backing == bytes {
+                assert_eq!(boxed.as_ptr(), allocation);
+            }
+            let stats = pool.stats();
+            assert_eq!(stats.active_bytes, 17 + bytes);
+            assert_eq!(stats.retained_bytes, 13);
+            assert_eq!(stats.peak_reserved_bytes, 30 + backing + bytes);
+            drop((boxed, owner, unrelated, retained));
+            assert_eq!(pool.stats().measured_resident_bytes(), 0);
+        }
     }
 
     #[test]

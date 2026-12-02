@@ -24,6 +24,64 @@ fn bytes(log: &WriteLog) -> usize {
 }
 
 #[test]
+fn scalar_commit_preserves_original_row_and_payload_admission_before_guest_bytes() {
+    let pool = TestMemoryBudget::new(4096);
+    let mut log = log(&pool);
+    let mut guest = [0_u8; 8];
+    let bytes = 11_u64.to_le_bytes();
+    refuse_next_owned_vec_growth_for_test();
+    let allocation_refused = |r| {
+        matches!(
+            r,
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                ExecutionDeferral::AllocationUnavailable
+            )))
+        )
+    };
+    assert!(allocation_refused(
+        log.try_commit_local(64, &bytes, || guest = bytes)
+    ));
+    assert!(log.is_empty());
+    assert_eq!(guest, [0; 8]);
+    assert_eq!(pool.stats().active_bytes, 0);
+    refuse_next_owned_allocation_for_test();
+    assert!(allocation_refused(
+        log.try_commit_local(64, &bytes, || guest = bytes)
+    ));
+    assert!(log.is_empty());
+    assert_eq!(guest, [0; 8]);
+    let row_bytes = log.rows.capacity() * size_of::<WriteLogEntry>();
+    assert_eq!(pool.stats().active_bytes, row_bytes);
+    let scrubbed = SCRUBBED_ENTRIES.get();
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = log.try_commit_local(64, &bytes, || std::panic::resume_unwind(Box::new(())));
+        }))
+        .is_err()
+    );
+    assert_eq!(SCRUBBED_ENTRIES.get(), scrubbed + 1);
+    assert!(log.is_empty());
+    assert_eq!(pool.stats().active_bytes, row_bytes);
+    assert!(log.try_commit_local(64, &bytes, || guest = bytes).unwrap());
+    assert_eq!(guest, bytes);
+    assert_eq!(log.rows[0].address(), 64);
+    assert_eq!(log.rows[0].bytes(), &bytes);
+    assert_eq!(pool.stats().active_bytes, row_bytes + bytes.len());
+    let active = AllocationBudget::new(128);
+    let mut funded = WriteLog::with_memory_budget(&active);
+    assert!(
+        !funded
+            .try_commit_local(64, &[0; 8], || guest = [0; 8])
+            .unwrap()
+    );
+    assert_eq!(guest, bytes);
+    assert!(funded.is_empty());
+    assert_eq!(active.reserved_bytes(), 0);
+    drop(log);
+    assert_eq!(pool.stats().measured_resident_bytes(), 0);
+}
+
+#[test]
 fn prepared_entry_carries_payload_charge_until_recorded_or_dropped() {
     let budget = TestMemoryBudget::new(4096);
     let mut log = log(&budget);

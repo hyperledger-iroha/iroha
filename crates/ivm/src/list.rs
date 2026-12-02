@@ -17,8 +17,7 @@ fn validate_header(
     base: u64,
     layout: ListLayoutV1,
 ) -> Result<u64, VMError> {
-    check_header_range(vm, base, layout)?;
-    read_header(base, layout, |addr| vm.load_u64(addr))
+    vm.bounded_list_len(base, layout)
 }
 
 fn validate_exclusive_header(
@@ -30,8 +29,8 @@ fn validate_exclusive_header(
     read_header(base, layout, |addr| vm.load_u64_exclusive(addr))
 }
 
-fn check_header_range(
-    vm: &dyn crate::host::SyscallContext,
+pub(crate) fn check_header_range(
+    vm: &(impl crate::host::SyscallContext + ?Sized),
     base: u64,
     layout: ListLayoutV1,
 ) -> Result<(), VMError> {
@@ -42,7 +41,7 @@ fn check_header_range(
     Ok(())
 }
 
-fn read_header(
+pub(crate) fn read_header(
     base: u64,
     layout: ListLayoutV1,
     mut word: impl FnMut(u64) -> Result<u64, VMError>,
@@ -52,6 +51,15 @@ fn read_header(
         base.checked_add(LIST_WORD_BYTES_V1)
             .ok_or_else(layout_error)?,
     )?;
+    validate_header_words(layout, len, encoded_capacity)
+}
+
+#[inline]
+pub(crate) fn validate_header_words(
+    layout: ListLayoutV1,
+    len: u64,
+    encoded_capacity: u64,
+) -> Result<u64, VMError> {
     if encoded_capacity != u64::from(layout.capacity()) || len > encoded_capacity {
         return Err(layout_error());
     }

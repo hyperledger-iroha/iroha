@@ -1050,6 +1050,40 @@ impl Memory {
         }
         recorder.record_read(pc, bytes, DiagnosticMemoryAccessKind::InstructionFetch)
     }
+    /// The caller has validated the full List backing and its privacy. A shared
+    /// borrow keeps the bytes stable. Every cold or fallible case uses scalar reads.
+    pub(crate) fn try_read_prepaid_header(&self, first: u64) -> Option<(u64, u64)> {
+        #[cfg(test)]
+        if REFUSE_NEXT_READ_TRACKING.get() {
+            return None;
+        }
+        if self.diagnostic_access_recorder.is_some() || !first.is_multiple_of(8) {
+            return None;
+        }
+        let second = first.checked_add(8)?;
+        self.check_perm(first, 8, Perm::READ).ok()?;
+        self.check_perm(second, 8, Perm::READ).ok()?;
+        let start = usize::try_from(first).ok()?;
+        let (length_bytes, tail) = self.data.get(start..)?.split_first_chunk::<8>()?;
+        let (capacity_bytes, _) = tail.split_first_chunk::<8>()?;
+        if !self.read_log.lock().try_append_reserved_pair(
+            AccessRange {
+                addr: first,
+                len: 8,
+            },
+            AccessRange {
+                addr: second,
+                len: 8,
+            },
+        ) {
+            return None;
+        }
+        Some((
+            u64::from_le_bytes(*length_bytes),
+            u64::from_le_bytes(*capacity_bytes),
+        ))
+    }
+
     /// Load a 64-bit value from memory.
     #[inline]
     pub fn load_u64(&self, addr: u64) -> Result<u64, VMError> {
@@ -1208,7 +1242,8 @@ impl Memory {
         Ok(())
     }
     /// Store a 64-bit value into memory.
-    #[inline]
+    // Keep the two ownership paths in one scalar-store body for native and host callers.
+    #[inline(never)]
     pub fn store_u64(&mut self, addr: u64, value: u64) -> Result<(), VMError> {
         if unlikely(!addr.is_multiple_of(8)) {
             return Err(VMError::Trap(VmTrap::MisalignedAccess {
@@ -1218,6 +1253,26 @@ impl Memory {
         self.check_perm(addr, 8, Perm::WRITE)?;
         let output_cursor = self.checked_output_append_cursor(addr, 8)?;
         let bytes = value.to_le_bytes();
+        // With exclusive access, an unobserved local write can publish its prepared
+        // row directly after the infallible guest update. Frames and finite admission
+        // keep their original bookkeeping and deferred-refund path.
+        if self.diagnostic_access_recorder.is_none()
+            && self.call_frames.is_empty()
+            && self.call_frames.allocation_budget().is_none()
+            && let Ok(start) = usize::try_from(addr)
+            && let Some(end) = start.checked_add(bytes.len())
+            && let Some(destination) = self.data.get_mut(start..end)
+            && self
+                .write_log
+                .get_mut()
+                .try_commit_local(addr, &bytes, || {
+                    self.output_cursor = output_cursor;
+                    destination.copy_from_slice(&bytes);
+                })?
+        {
+            self.update_merkle(start, bytes.len());
+            return Ok(());
+        }
         let tracking = self.prepare_write_tracking(addr, &bytes)?;
         self.output_cursor = output_cursor;
         self.data[addr as usize..addr as usize + 8].copy_from_slice(&bytes);
@@ -1643,11 +1698,16 @@ impl Memory {
                 crate::error::ExecutionDeferral::AllocationUnavailable,
             ))
         };
+        let range = usize::try_from(addr)
+            .ok()
+            .and_then(|start| start.checked_add(bytes.len()).map(|end| start..end));
+        if self.diagnostic_access_recorder.is_none() && range.is_some() {
+            return self.with_exclusive_write_log(|log| log.prepare(addr, bytes));
+        }
         let copied = self.with_exclusive_write_log(|log| log.prepare(addr, bytes))?;
-        let start = usize::try_from(addr).map_err(|_| unavailable())?;
-        let end = start.checked_add(bytes.len()).ok_or_else(unavailable)?;
+        let range = range.ok_or_else(unavailable)?;
         if let Some(recorder) = &self.diagnostic_access_recorder {
-            let previous = self.data.get(start..end).ok_or_else(unavailable)?;
+            let previous = self.data.get(range).ok_or_else(unavailable)?;
             recorder.record_write(addr, previous, bytes, DiagnosticMemoryAccessKind::Write)?;
         }
         Ok(copied)
@@ -1718,6 +1778,87 @@ mod tests {
     use crate::error::{VmDeferral, VmTrap};
     use crate::merkle_utils::compute_memory_leaf_digest;
     use iroha_crypto::{Hash, HashOf, MerkleProof};
+
+    #[test]
+    fn prepaid_header_pair_preserves_rows_and_scalar_refusals() {
+        let pool = AllocationBudget::new(64 << 20);
+        let mut memory = Memory::new_with_stack_limit_funded(Memory::MIN_STACK_SIZE, &pool)
+            .expect("fund memory image");
+        let address = Memory::STACK_START;
+        memory.store_u64(address, 2).unwrap();
+        memory.store_u64(address + 8, 9).unwrap();
+        let row = size_of::<AccessRange>();
+        let first = AccessRange {
+            addr: address,
+            len: 8,
+        };
+        let second = AccessRange {
+            addr: address + 8,
+            len: 8,
+        };
+        assert_eq!(memory.try_read_prepaid_header(address), None);
+        assert!(memory.read_log.lock().is_empty());
+        memory.load_u8(address).unwrap();
+        let occupied = pool.reserved_bytes();
+        pool.set_limit_bytes(occupied);
+        assert_eq!(memory.try_read_prepaid_header(address), Some((2, 9)));
+        assert_eq!(&memory.read_log.lock()[1..], &[first, second]);
+        assert_eq!(pool.reserved_bytes(), occupied);
+        // One slot remains. The full header cannot be recorded as one operation:
+        // the first scalar read must publish before the second refuses growth.
+        assert_eq!(memory.try_read_prepaid_header(address), None);
+        assert_eq!(memory.load_u64(address).unwrap(), 2);
+        assert!(matches!(memory.load_u64(address + 8),
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(
+                iroha_allocation::AllocationRefusal::Capacity {
+                   requested_bytes,reserved_bytes,limit_bytes, ..
+                }
+            ))) if requested_bytes == 8 * row && reserved_bytes == occupied && limit_bytes == occupied
+        ));
+        assert_eq!(&memory.read_log.lock()[1..], &[first, second, first]);
+        assert_eq!(pool.reserved_bytes(), occupied);
+        drop(memory);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn tracked_or_unreadable_header_leaves_its_original_scalar_prefix() {
+        let mut memory = Memory::new();
+        let first = Memory::OUTPUT_START + Memory::OUTPUT_SIZE - 8;
+        memory.load_u8(first).unwrap();
+        memory.clear_tracking();
+        assert_eq!(memory.try_read_prepaid_header(first), None);
+        assert!(memory.read_log.lock().is_empty());
+        memory.load_u64(first).expect("last readable word");
+        assert!(matches!(memory.load_u64(first + 8), Err(VMError::Trap(
+            VmTrap::MemoryAccessViolation {addr,perm:Perm::READ}
+        )) if u64::from(addr) == first + 8));
+        assert_eq!(
+            &**memory.read_log.lock(),
+            &[AccessRange {
+                addr: first,
+                len: 8
+            }]
+        );
+        memory.clear_tracking();
+        let base = Memory::STACK_START;
+        REFUSE_NEXT_READ_TRACKING.set(true);
+        assert_eq!(memory.try_read_prepaid_header(base), None);
+        assert!(matches!(
+            memory.load_u64(base),
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::AllocationUnavailable
+            )))
+        ));
+        assert!(memory.read_log.lock().is_empty());
+        assert_eq!(memory.try_read_prepaid_header(base), Some((0, 0)));
+        memory.clear_tracking();
+        let budget = AllocationBudget::new(1 << 20);
+        let recorder = DiagnosticMemoryAccessRecorder::try_new(8, &budget).unwrap();
+        memory.install_diagnostic_access_recorder(recorder).unwrap();
+        assert_eq!(memory.try_read_prepaid_header(base), None);
+        assert!(memory.read_log.lock().is_empty());
+    }
 
     #[test]
     fn concurrent_prepaid_reads_and_growth_keep_each_callers_rows_in_order() {
