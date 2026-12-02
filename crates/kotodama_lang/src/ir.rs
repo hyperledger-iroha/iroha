@@ -1992,7 +1992,7 @@ fn lower_list_literal(
     list_ty: &Type,
     vars: &mut HashMap<String, Temp>,
 ) -> Temp {
-    let Some((element_ty, _)) = list_layout_for_type(list_ty) else {
+    let Some((element_ty, layout)) = list_layout_for_type(list_ty) else {
         ctx.record_error("internal error: typed List literal lacks List type".into());
         return emit_i64_const(ctx, 0);
     };
@@ -2001,6 +2001,29 @@ fn lower_list_literal(
         list_ty,
         u64::try_from(elements.len()).unwrap_or(u64::MAX),
     );
+    // A scalar literal and its flat List store share one block: its value,
+    // index, byte stride, slot multiply/add, data offset/add, and final store.
+    // Reserve that straight-line prefix together without projecting across a
+    // control-flow edge or beyond the bounded layout's declared capacity.
+    if let Some(block) = &mut ctx.current {
+        let scalar_prefix = elements
+            .iter()
+            .take(usize::from(layout.capacity()))
+            .take_while(|element| {
+                matches!(
+                    element.kind(),
+                    semantic::ExprKind::IntLiteral(_) | semantic::ExprKind::Bool(_)
+                )
+            })
+            .count();
+        let instructions = scalar_prefix * 8;
+        if instructions > block.instrs.capacity() - block.instrs.len() {
+            // Leave room for ordinary instructions following the initializer.
+            // Without modest tail space, the next statement can immediately
+            // double an exact reservation for the entire literal.
+            block.instrs.reserve_exact(instructions + instructions / 8);
+        }
+    }
     for (index, element) in elements.iter().enumerate() {
         let value = lower_expr(ctx, element, vars);
         let index = emit_i64_const(ctx, i64::try_from(index).unwrap_or(i64::MAX));
