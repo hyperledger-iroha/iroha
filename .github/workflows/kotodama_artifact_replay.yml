@@ -1,0 +1,76 @@
+name: Qualify canonical Kotodama release artifacts
+on:
+  push:
+    branches: [codex/ci-5688-kotodama-artifact-replay]
+    paths: [.github/workflows/kotodama_artifact_replay.yml]
+permissions:
+  contents: read
+jobs:
+  release-artifacts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-release
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f34359994f51baa38564c0b00db5437fdbeb57c7
+          persist-credentials: false
+          path: candidate
+      - name: Reserve build capacity and install native dependencies
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang cmake pkg-config protobuf-compiler libssl-dev libudev-dev
+          python3 -I -S candidate/ci/provision_hosted_build_swap.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-workspace-crates: "false"
+          workspaces: candidate -> ../target-kotodama-release
+
+      - name: Build canonical Kotodama release tools
+        working-directory: candidate
+        run: cargo build --locked -p kotodama_toolchain --bin koto -p ivm_artifact_admission --features ivm_artifact_admission/dev-tools --bin ivm_artifact_admit
+
+      - name: Stage single-link release tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_dir="$(mktemp -d "$RUNNER_TEMP/kotodama-tools.XXXXXXXX")"
+          for tool in koto ivm_artifact_admit; do
+            original="$CARGO_TARGET_DIR/debug/$tool"
+            test -f "$original" && test ! -L "$original"
+            install -m 700 -- "$original" "$tool_dir/$tool"
+            cmp -- "$original" "$tool_dir/$tool"
+          done
+          echo "KOTODAMA_RELEASE_TOOLS=$tool_dir" >> "$GITHUB_ENV"
+
+      - name: Compile every Kotodama documentation source
+        working-directory: candidate
+        run: >-
+          python3 scripts/check_kotodama_docs.py
+          --koto "$KOTODAMA_RELEASE_TOOLS/koto"
+
+      - name: Enforce complete artifact release gate
+        working-directory: candidate
+        run: >-
+          python3 scripts/regenerate_kotodama_goldens.py
+          --check
+          --koto "$KOTODAMA_RELEASE_TOOLS/koto"
+          --admission-tool "$KOTODAMA_RELEASE_TOOLS/ivm_artifact_admit"
+
