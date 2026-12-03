@@ -810,5 +810,9 @@ uint32_t IrohadConfig::getProposalDelay() const {
 }
 
 uint32_t IrohadConfig::getProposalCreationTimeout() const {
-  return proposal_creation_timeout.value_or(3000ul);
+  // max_rounds_delay is the deprecated predecessor of
+  // proposal_creation_timeout — honor it as a fallback so that old
+  // configs keep their timing semantics.
+  return proposal_creation_timeout.value_or(
+      max_round_delay_ms.value_or(3000ul));
 }

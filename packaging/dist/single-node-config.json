@@ -5,7 +5,7 @@
   "database": { "type": "rocksdb", "path": "rocksdb" },
   "max_proposal_size" : 10,
   "vote_delay" : 5000,
-  "mst_enable" : false,
+  "mst_enable" : true,
   "mst_expiration_time" : 1440,
   "max_rounds_delay": 3000,
   "proposal_creation_timeout": 3000,

@@ -41,12 +41,10 @@ alamamış `multisignature transaction'ları
 kadar yaymaktır.
 
 .. note::
-    Peer'lar arası multisignature (MST) transaction yayılımı yalnızca
-    düğüm yapılandırmasında ``mst_enable`` ``true`` olarak
-    ayarlandığında çalışır (bkz. :ref:`configuration`). Bayrak
-    kapalıyken MST transaction'ları her peer'da yerel olarak
-    çalışmaya devam eder, ancak peer'lar bekleyen MST
-    transaction'larını birbirleriyle değiştirmez.
+    Bekleyen multisignature transaction'ları yalnızca bellekte
+    tutulur — düğümün yeniden başlatılması bunları siler ve eksik
+    imzaların yeniden gönderilmesi gerekir (bkz.
+    :ref:`configuration`).
 
 Peer Communication Service
 --------------------------

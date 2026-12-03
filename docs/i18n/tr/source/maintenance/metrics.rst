@@ -66,7 +66,4 @@ imza bekleyen MST'ler için sayaçlar sağlar:
   # TYPE number_of_pending_mst_transactions gauge
   number_of_pending_mst_transactions 0
 
-Bu ölçerler yerel bekleyen-MST önbelleğini yansıtır — yapılandırmada
-``mst_enable`` ``true`` olarak ayarlanmış eşlerde (bkz.
-:ref:`configuration`) en kullanışlıdır; orada MST durumu eşler
-arasında paylaşılır.
+Bu ölçerler düğümün yerel bekleyen-MST önbelleğini yansıtır.

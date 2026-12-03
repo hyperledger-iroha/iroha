@@ -34,10 +34,10 @@ jobs:
         ## hosted runner has ~16GB RAM and no swap. Best-effort only.
         run: |
           if ! swapon --show 2>/dev/null | grep -q .; then
-            fallocate -l 8G /swapfile 2>/dev/null \
-              || dd if=/dev/zero of=/swapfile bs=1M count=8192 status=none
-            chmod 600 /swapfile
-            mkswap /swapfile && swapon /swapfile \
+            sudo fallocate -l 8G /swapfile 2>/dev/null \
+              || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192 status=none
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile && sudo swapon /swapfile \
               || echo "::warning::swap setup failed"
           fi
           free -h || true

@@ -159,20 +159,25 @@ Ortamla ilgili parametreler
     yavaşsa, eşlerin yanıt vermesi için daha fazla
     zaman tanımak amacıyla artırın.
 
-- ``mst_enable``, Iroha'da çoklu imza işlemi ağ
-  aktarımını etkinleştirir veya devre dışı bırakır.
-  MST motorunun bayrak ``false`` olarak ayarlandığında
-  bile her eş için her zaman çalıştığını unutmayın.
-  Bayrak yalnızca MST işlemleri hakkında bilgileri
-  eşler arasında paylaşmaya izin verir.
+- ``mst_enable``, çoklu imzalı işlem (MST) desteğini
+  etkinleştirir veya devre dışı bırakır. Devre dışı
+  bırakıldığında, yeterli imzaya sahip olmayan işlemler
+  sıralama hizmetinde toplanmaz ve ek imza beklemek yerine
+  ``MST_EXPIRED`` durumuyla bildirilir. Varsayılan değer
+  ``true`` değeridir.
 
 - ``mst_expiration_time``, tam imzalanmamış bir
   işlemin (veya toplu) süresi dolmuş sayıldığı süreyi
-  (dakika cinsinden) belirten isteğe bağlı bir
+  dakika cinsinden belirten isteğe bağlı bir
   parametredir. Varsayılan değer 1440'tır.
 
-- ``proposal_creation_timeout`` (eski adı
-  ``max_rounds_delay``)\* sıralama hizmetinin bir
+  .. note:: Ek imzaları bekleyen işlemler yalnızca
+    bellekte tutulur. Düğümün yeniden başlatılması
+    bunları siler — eksik imzaların yeniden
+    gönderilmesi gerekir. Süresi dolan toplular
+    ``MST_EXPIRED`` işlem durumuyla bildirilir.
+
+- ``proposal_creation_timeout``\* sıralama hizmetinin bir
   teklifi oluştururken — yani ``max_proposal_size``'a
   kadar işlem toplarken — bir teklif isteğine
   yanıt vermeden önce beklediği maksimum süreyi
@@ -192,6 +197,8 @@ Ortamla ilgili parametreler
     NB: boşta kalma süresinden sonraki ilk işlem bu
     nedenle biraz gecikebilir. İkinci ve sonraki
     bloklar daha hızlı işlenecektir.
+
+- ``max_rounds_delay``, geriye dönük uyumluluk için korunan ``proposal_creation_timeout`` için kullanımdan kaldırılmış bir takma addır: ``proposal_creation_timeout`` ayarlanmadıysa değeri kullanılır. Yeni yapılandırmalarda ``proposal_creation_timeout`` kullanılmalıdır.
 
 - ``stale_stream_max_rounds``, hiçbir durum güncellemesi
   bildirilmezken açık durum akışını kaç tur boyunca
@@ -246,8 +253,8 @@ Kullandığımız yapılandırma:
 
   "max_proposal_size" : 10000,
   "vote_delay" : 1000,
-  "mst_enable" : true,
-  "mst_expiration_time": 1440,
+    "mst_enable" : true,
+"mst_expiration_time": 1440,
   "proposal_creation_timeout": 500,
   "stale_stream_max_rounds": 100000
 

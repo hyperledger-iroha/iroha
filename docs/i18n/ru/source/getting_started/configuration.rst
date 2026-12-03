@@ -29,8 +29,9 @@
 - ``internal_port`` — gRPC-порт между пирами (по умолчанию ``10001``)
 - ``max_proposal_size`` — максимальное число транзакций в блоке/предложении
 - ``vote_delay`` / ``proposal_creation_timeout`` — тайминги консенсуса
-- ``mst_enable`` / ``mst_expiration_time`` — поддержка мультиподписных
-  транзакций (см. :ref:`architecture`)
+- ``mst_enable`` / ``mst_expiration_time`` — поддержка
+  мультиподписных транзакций и время истечения транзакций,
+  ожидающих подписей (см. :ref:`architecture`)
 - ``metrics`` / ``healthcheck_port`` — эндпоинты наблюдаемости
 
 Полный справочник параметров

@@ -102,7 +102,8 @@ auto OnDemandOrderingInit::createService(
         proposal_factory,
     std::shared_ptr<iroha::ametsuchi::TxPresenceCache> tx_cache,
     const logger::LoggerManagerTreePtr &ordering_log_manager,
-    std::chrono::minutes mst_expiration_time) {
+    std::chrono::minutes mst_expiration_time,
+    bool mst_enabled) {
   ordering_service_ = std::make_shared<OnDemandOrderingServiceImpl>(
       max_number_of_transactions,
       max_proposal_pack,
@@ -110,7 +111,8 @@ auto OnDemandOrderingInit::createService(
       std::move(tx_cache),
       ordering_log_manager->getChild("Service")->getLogger(),
       3,
-      mst_expiration_time);
+      mst_expiration_time,
+      mst_enabled);
   return ordering_service_;
 }
 
@@ -133,7 +135,8 @@ OnDemandOrderingInit::initOrderingGate(
     std::shared_ptr<iroha::network::GenericClientFactory> client_factory,
     std::chrono::milliseconds proposal_creation_timeout,
     bool syncing_mode,
-    std::chrono::minutes mst_expiration_time) {
+    std::chrono::minutes mst_expiration_time,
+    bool mst_enabled) {
   std::shared_ptr<OnDemandOrderingService> ordering_service;
   if (!syncing_mode) {
     ordering_service = createService(max_number_of_transactions,
@@ -141,7 +144,8 @@ OnDemandOrderingInit::initOrderingGate(
                                      proposal_factory,
                                      tx_cache,
                                      ordering_log_manager,
-                                     mst_expiration_time);
+                                     mst_expiration_time,
+                                     mst_enabled);
     service = std::make_shared<transport::OnDemandOsServerGrpc>(
         ordering_service,
         std::move(transaction_factory),

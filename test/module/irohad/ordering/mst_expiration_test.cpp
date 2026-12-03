@@ -153,3 +153,47 @@ TEST(MstExpirationTest, OrderingServiceForwardsExpirationTime) {
 
   ASSERT_EQ(expired.size(), 1u);
 }
+
+/**
+ * @given OnDemandOrderingServiceImpl constructed with mst_enabled=false
+ * @when an unsigned batch is submitted via onBatches
+ * @then it is not collected in the MST cache and kOnMstExpiredBatches is
+ * emitted immediately, without waiting for the expiration tick
+ */
+TEST(MstExpirationTest, OrderingServiceHonorsMstDisabled) {
+  SubscriptionGuard guard;
+  std::vector<BatchPtr> expired;
+  ExpiredBatchesCollector collector(expired);
+
+  auto tx_cache =
+      std::make_unique<NiceMock<iroha::ametsuchi::MockTxPresenceCache>>();
+  ON_CALL(
+      *tx_cache,
+      check(
+          testing::Matcher<const shared_model::interface::TransactionBatch &>(
+              _)))
+      .WillByDefault(Return(
+          std::vector<iroha::ametsuchi::TxCacheStatusType>{
+              iroha::ametsuchi::tx_cache_status_responses::Missing()}));
+
+  auto service = std::make_shared<
+      iroha::ordering::OnDemandOrderingServiceImpl>(
+      20,
+      10,
+      std::make_unique<
+          shared_model::proto::ProtoProposalFactory<
+              shared_model::validation::MockValidator<
+                  shared_model::interface::Proposal>>>(
+          iroha::test::kTestsValidatorsConfig),
+      std::move(tx_cache),
+      getTestLogger("MstExpirationTest"),
+      5,
+      std::chrono::minutes(24 * 60),
+      false);
+
+  service->onBatches({signOnce(makeUnsignedBatch())});
+
+  waitForExpiry(expired);
+
+  ASSERT_EQ(expired.size(), 1u);
+}

@@ -66,7 +66,4 @@
   # TYPE number_of_pending_mst_transactions gauge
   number_of_pending_mst_transactions 0
 
-Эти метрики отражают локальный кэш ожидающих MST — они наиболее
-полезны на пирах с ``mst_enable``, установленным в ``true`` в
-конфигурации (см. :ref:`configuration`), где состояние MST
-разделяется между пирами.
+Эти метрики отражают локальный кэш ожидающих MST узла.

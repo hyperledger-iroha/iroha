@@ -64,6 +64,4 @@
   # TYPE number_of_pending_mst_transactions gauge
   number_of_pending_mst_transactions 0
 
-これらのゲージはローカルの保留中 MST キャッシュを反映します —
-設定で ``mst_enable`` が ``true`` に設定されたピア（:ref:`configuration`
-参照）で最も有用です。そこでは MST 状態がピア間で共有されます。
+これらのゲージはノードのローカルな保留中 MST キャッシュを反映します。

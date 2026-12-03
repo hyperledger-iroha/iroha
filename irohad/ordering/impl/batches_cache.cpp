@@ -115,9 +115,11 @@ namespace iroha::ordering {
     assert(count(from.batches_) == from.tx_count_);
   }
 
-  BatchesCache::BatchesCache(std::chrono::minutes const &expiration_range)
+  BatchesCache::BatchesCache(std::chrono::minutes const &expiration_range,
+                             bool mst_enabled)
       : mst_state_(
-            std::make_shared<utils::ReadWriteObject<MSTState, std::mutex>>()) {
+            std::make_shared<utils::ReadWriteObject<MSTState, std::mutex>>()),
+        mst_enabled_(mst_enabled) {
     getSubscription()->dispatcher()->repeat(
         SubscriptionEngineHandlers::kNotifications,
         std::chrono::seconds(10ull),  /// repeat task execution period
@@ -235,8 +237,11 @@ namespace iroha::ordering {
       removeMSTCache(batch);
       notifyEngine(std::make_tuple(
           std::make_pair(EventTypes::kOnMstPreparedBatches, batch)));
-    } else
+    } else if (mst_enabled_)
       insertMSTCache(batch);
+    else
+      notifyEngine(std::make_tuple(std::make_pair(
+          EventTypes::kOnMstExpiredBatches, batch)));
 
     return batches_cache_.getTxsCount();
   }

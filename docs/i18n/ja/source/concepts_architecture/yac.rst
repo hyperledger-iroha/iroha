@@ -94,4 +94,4 @@ syncing peer（:doc:`../deploy/syncing-node` 参照）はラウンドに
 - :doc:`architecture` — 全体的なアーキテクチャ（ordering、WSV、
   Torii）
 - :doc:`../deploy/flags` — コンセンサスに影響するフラグ
-  （``mst_enable`` 、``proposal_creation_timeout`` など）
+  （``mst_expiration_time`` 、``proposal_creation_timeout`` など）

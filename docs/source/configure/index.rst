@@ -96,21 +96,30 @@ Environment-specific parameters
 
     **This parameter only affects consensus mechanism.** If your network is fast - you are good and this parameter does not effect your network much. But if your network is on a slower side, increase it to give more time for the peers to respond.
 
-- ``mst_enable`` enables or disables multisignature transaction network
-  transport in Iroha.
-  Note that MST engine always works for any peer even when the flag is set to
-  ``false``.
-  The flag only allows sharing information about MST transactions among the
-  peers.
+- ``mst_enable`` enables or disables multisignature transaction (MST)
+  support. When disabled, transactions that do not carry enough signatures
+  are not collected in the ordering service and are reported with the
+  ``MST_EXPIRED`` status instead of waiting for additional signatures.
+  The default value is ``true``.
 
 - ``mst_expiration_time`` is an optional parameter specifying the time period
-  in which a not fully signed transaction (or a batch) is considered expired
-  (in minutes).
+  in minutes in which a not fully signed transaction (or a batch) is
+  considered expired.
   The default value is 1440.
 
-- ``proposal_creation_timeout`` (previously named ``max_rounds_delay``)\* is an optional parameter specifying the maximum time (in milliseconds) the ordering service waits while assembling a proposal — i.e. collecting transactions up to ``max_proposal_size`` — before answering a proposal request.
+  .. note:: Transactions waiting for additional signatures are kept in
+    memory only. A node restart discards them — the missing signatures
+    have to be submitted again. Expired batches are reported with the
+    ``MST_EXPIRED`` transaction status.
+
+- ``proposal_creation_timeout``\* is an optional parameter specifying the maximum time (in milliseconds) the ordering service waits while assembling a proposal — i.e. collecting transactions up to ``max_proposal_size`` — before answering a proposal request.
   The default value is 3000.
   A second, derived timeout — the network deadline for ``RequestProposal`` RPCs between peers — is computed automatically as ``2 × proposal_creation_timeout`` and is not separately configurable.
+
+- ``max_rounds_delay`` is a deprecated alias for
+  ``proposal_creation_timeout`` kept for backward compatibility: if
+  ``proposal_creation_timeout`` is not set, its value is used instead.
+  New configurations should use ``proposal_creation_timeout``.
 
     **This parameter affects resource consumption.** When you can expect Iroha to stay idle for longer periods of time and would like to save some resources, increase this value - it will make Iroha check for new transactions more rarely. NB: the first transaction after idle period might be a little delayed due to that. Second and further blocks will be processed quicker.
 

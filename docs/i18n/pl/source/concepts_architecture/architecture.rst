@@ -42,12 +42,10 @@ jeszcze wystarczającej liczby podpisów, aby osiągnąć `kworum
 <glossary.html#quorum>`_, dopóki ono nie zostanie osiągnięte.
 
 .. note::
-    Rozsyłanie transakcji multisignature (MST) między peerami działa
-    tylko gdy ``mst_enable`` jest ustawione na ``true`` w
-    konfiguracji węzła (zobacz :ref:`configuration`). Przy
-    wyłączonej fladze transakcje MST nadal działają lokalnie na
-    każdym peerze, ale peerowie nie wymieniają się oczekującymi
-    transakcjami MST.
+    Oczekujące transakcje multisignature są przechowywane
+    wyłącznie w pamięci — restart węzła je usuwa, a brakujące
+    podpisy muszą zostać przesłane ponownie (zobacz
+    :ref:`configuration`).
 
 Peer Communication Service
 --------------------------

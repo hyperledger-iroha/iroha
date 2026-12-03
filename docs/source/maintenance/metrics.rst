@@ -57,6 +57,4 @@ exposes counters for MSTs waiting for signatures:
   # TYPE number_of_pending_mst_transactions gauge
   number_of_pending_mst_transactions 0
 
-These gauges reflect the local pending-MST cache — they are most useful
-on peers with ``mst_enable`` set to ``true`` in the configuration (see
-:ref:`configuration`), where MST state is shared between peers.
+These gauges reflect the local pending-MST cache of the node.

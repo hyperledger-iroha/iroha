@@ -64,7 +64,5 @@ udostępnia liczniki dla MST oczekujących na podpisy:
   # TYPE number_of_pending_mst_transactions gauge
   number_of_pending_mst_transactions 0
 
-Te liczniki odzwierciedlają lokalną pamięć podręczną pending-MST —
-są najbardziej przydatne na peerach z ``mst_enable`` ustawionym
-na ``true`` w konfiguracji (zobacz :ref:`configuration`), gdzie
-stan MST jest współdzielony między peerami.
+Te liczniki odzwierciedlają lokalną pamięć podręczną pending-MST
+węzła.

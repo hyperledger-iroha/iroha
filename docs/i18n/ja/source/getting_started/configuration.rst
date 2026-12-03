@@ -33,7 +33,8 @@ JSON ファイルで設定されます（初回起動時は ``--genesis_block`` 
 - ``vote_delay`` / ``proposal_creation_timeout`` — コンセンサスの
   タイミング
 - ``mst_enable`` / ``mst_expiration_time`` — マルチシグ
-  トランザクションのサポート（:ref:`architecture` 参照）
+  トランザクションサポートと署名待ちトランザクションの
+  有効期限（:ref:`architecture` 参照）
 - ``metrics`` / ``healthcheck_port`` — オブザーバビリティの
   エンドポイント
 

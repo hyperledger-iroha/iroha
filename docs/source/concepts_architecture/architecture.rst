@@ -31,11 +31,9 @@ It is an internal gRPC service that sends and receives messages from other peers
 Its mission is to send out `multisignature transactions <glossary.html#multisignature-transactions>`_ that have not received enough signatures to reach the `quorum <glossary.html#quorum>`_ until it is reached.
 
 .. note::
-    Multisignature (MST) transaction propagation between peers only works
-    when ``mst_enable`` is set to ``true`` in the node configuration
-    (see :ref:`configuration`). With the flag off, MST transactions still
-    work locally on each peer, but peers do not exchange pending MST
-    transactions with each other.
+    Pending multisignature transactions are kept in memory only —
+    a node restart discards them and the missing signatures have to
+    be submitted again (see :ref:`configuration`).
 
 Peer Communication Service
 --------------------------

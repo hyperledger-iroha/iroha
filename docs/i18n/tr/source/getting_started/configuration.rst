@@ -33,8 +33,9 @@ Temel ayarlar
 - ``max_proposal_size`` — blok/öneri başına maksimum işlem sayısı
 - ``vote_delay`` / ``proposal_creation_timeout`` — konsensüs
   zamanlamaları
-- ``mst_enable`` / ``mst_expiration_time`` — çoklu imza işlemleri
-  desteği (bkz. :ref:`architecture`)
+- ``mst_enable`` / ``mst_expiration_time`` — çoklu imza
+  işlemleri desteği ve imza bekleyen işlemlerin geçerlilik
+  süresi (bkz. :ref:`architecture`)
 - ``metrics`` / ``healthcheck_port`` — gözlemlenebilirlik
   uç noktaları
 

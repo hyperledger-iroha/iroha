@@ -92,4 +92,4 @@ Ayrıca bakınız
 
 - :doc:`architecture` — genel mimari (ordering, WSV, Torii)
 - :doc:`../deploy/flags` — konsensüsü etkileyen bayraklar
-  (``mst_enable``, ``proposal_creation_timeout`` vb.)
+  (``mst_expiration_time``, ``proposal_creation_timeout`` vb.)

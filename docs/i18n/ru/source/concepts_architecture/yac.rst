@@ -86,4 +86,4 @@ ordering-пиров, и обновляет свой WSV. Это позволяе
 
 - :doc:`architecture` — общая архитектура (ordering, WSV, Torii)
 - :doc:`../deploy/flags` — флаги, влияющие на консенсус
-  (``mst_enable``, ``proposal_creation_timeout`` и др.)
+  (``mst_expiration_time``, ``proposal_creation_timeout`` и др.)

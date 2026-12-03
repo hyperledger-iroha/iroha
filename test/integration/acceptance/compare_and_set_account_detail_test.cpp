@@ -21,8 +21,9 @@ class CompareAndSetAccountDetailTest
     : public AcceptanceFixture,
       public testing::WithParamInterface<iroha::StorageType> {
  public:
-  // Postgres requires kSetDetail (or self-target) plus a detail-read
-  // permission; RocksDB checks kGetMyAccDetail instead of kSetDetail.
+  // Both executors require a detail-read permission plus write
+  // permission (kSetDetail role / kSetMyAccountDetail grantable /
+  // self-target) — grant both to keep the test storage-agnostic.
   auto makeUserWithPerms(const interface::RolePermissionSet &perms = {
                              interface::permissions::Role::kSetDetail,
                              interface::permissions::Role::kGetMyAccDetail}) {

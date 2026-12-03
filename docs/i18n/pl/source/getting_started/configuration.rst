@@ -30,7 +30,8 @@ Kluczowe ustawienia
 - ``max_proposal_size`` — maksymalna liczba transakcji na blok/propozycję
 - ``vote_delay`` / ``proposal_creation_timeout`` — timingi konsensusu
 - ``mst_enable`` / ``mst_expiration_time`` — obsługa transakcji
-  wielopodpisowych (zobacz :ref:`architecture`)
+  wielopodpisowych i czas wygaśnięcia transakcji oczekujących
+  na podpisy (zobacz :ref:`architecture`)
 - ``metrics`` / ``healthcheck_port`` — endpointy obserwowalności
 
 Pełna referencja parametrów

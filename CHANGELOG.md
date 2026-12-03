@@ -35,6 +35,12 @@ for commits after the `1.6.0` tag, `1.6.1` for the tagged release).
   OpenSSL 3.x, soci 4.x)
 - CI: GitHub Actions updated (Node 24 runners, `$GITHUB_OUTPUT`,
   disk-space cleanup before CPack, shared vcpkg deps job)
+- Previously dead configuration options are now wired: `mst_enable`
+  toggles multisignature transaction (MST) support in the ordering
+  service (disabled → under-signed batches get `MST_EXPIRED`
+  immediately), `mst_expiration_time` controls the MST expiration
+  (previously hardcoded to 24h), and `max_rounds_delay` is honored as
+  a deprecated fallback for `proposal_creation_timeout`
 
 ### Removed
 
@@ -42,6 +48,47 @@ for commits after the `1.6.0` tag, `1.6.1` for the tagged release).
 - `housekeeping/` scripts (targeted defunct Soramitsu CI)
 - `utils/` scripts (superseded by the `iroha1-python` fork;
   genesis parsing moved there as `iroha.genesis`)
+
+### Fixed
+
+- `GET /healthcheck` no longer crashes the node on `std::optional`
+  dereference before the first status update (assertion failure in
+  debug builds, UB in release)
+- Torii query cache-hit path now includes `query_hash` in the
+  response (previously aborted in debug builds)
+- RocksDB command executor now rejects `SetSettingValue` outside
+  genesis when `do_validation` is set, matching the Postgres
+  executor
+- RocksDB `CompareAndSetAccountDetail` permission check aligned
+  with Postgres: detail-read permission is always required and
+  write permission (`kSetDetail` role, `kSetMyAccountDetail`
+  grantable or self-target) is required for non-self targets —
+  previously a read permission alone authorized the write
+- Synchronizing nodes no longer hit assertion failures / infinite
+  resync loops: `yac_gate_impl`, `synchronizer_impl` and
+  `proposal_cache` tolerate out-of-order and multi-round block
+  downloads, and `downloadAndCommitMissingBlocks` resumes from the
+  actual committed height
+- `mst_expiration_time` configuration value now reaches
+  `BatchesCache` (was parsed but ignored — expiry was hardcoded to
+  24h)
+- ametsuchi honors `kMustNotExist` on `kPut` operations
+- `compare_and_set_account_detail` acceptance test coverage
+  (Postgres + RocksDB)
+
+### Tests
+
+- Acceptance tests: `compare_and_set_account_detail`,
+  `set_account_detail`, role append/detach, `set_setting_value`
+- `healthcheck_test` — first coverage of the gRPC `Healthcheck` RPC
+  and the HTTP `/healthcheck` endpoint
+- `multi_node_test` — real 2/3/4/5/7-node clusters including fault
+  tolerance (phantom peers) and late-joiner synchronization
+- `restart_test` — node restart with `StartupWsvDataPolicy::kReuse`
+  recovers committed state
+- `mst_expiration_test` — MST batch expiry honors configured
+  expiration range
+- Numerous unit/converter test modernizations
 
 ## Notes
 

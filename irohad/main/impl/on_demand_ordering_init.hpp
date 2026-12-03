@@ -110,7 +110,8 @@ namespace iroha::ordering {
         std::shared_ptr<ametsuchi::TxPresenceCache> tx_cache,
         const logger::LoggerManagerTreePtr &ordering_log_manager,
         std::chrono::minutes mst_expiration_time =
-            std::chrono::minutes(24 * 60));
+            std::chrono::minutes(24 * 60),
+        bool mst_enabled = true);
 
    public:
     /// Constructor.
@@ -154,7 +155,8 @@ namespace iroha::ordering {
         std::chrono::milliseconds proposal_creation_timeout,
         bool syncing_mode,
         std::chrono::minutes mst_expiration_time =
-            std::chrono::minutes(24 * 60));
+            std::chrono::minutes(24 * 60),
+        bool mst_enabled = true);
 
     iroha::ordering::RoundSwitch processSynchronizationEvent(
         synchronizer::SynchronizationEvent event);

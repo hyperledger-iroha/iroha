@@ -2022,6 +2022,29 @@ namespace iroha::ametsuchi {
   }
 
   /**
+   * @given command and read-only detail permission
+   * @when trying to set kv on another account detail
+   * @then corresponding error code is returned
+   */
+  TEST_F(CompareAndSetAccountDetail, ReadPermIsNotEnough) {
+    addOnePerm(shared_model::interface::permissions::Role::kGetMyAccDetail,
+               account_id);
+
+    auto cmd_result =
+        execute(*mock_command_factory->constructCompareAndSetAccountDetail(
+                    account2_id, "key", "value", std::nullopt, true),
+                false,
+                account_id);
+
+    std::vector<std::string> query_args{account2_id, "key", "value"};
+    CHECK_ERROR_CODE_AND_MESSAGE(cmd_result, 2, query_args);
+
+    auto kv = getAccountDetail(account2_id);
+    ASSERT_TRUE(kv);
+    ASSERT_EQ(kv.get(), "{}");
+  }
+
+  /**
    * @given command
    * @when trying to set kv to non-existing account
    * @then corresponding error code is returned

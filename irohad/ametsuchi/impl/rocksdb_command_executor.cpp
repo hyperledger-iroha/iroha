@@ -442,22 +442,36 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
       staticSplitId<2>(creator_account_id);
   auto const &[account_name, domain_id] = staticSplitId<2>(command.accountId());
 
-  GrantablePermissionSet granted_account_permissions;
-  RDB_TRY_GET_VALUE(
-      opt_permissions,
-      forGrantablePermissions<kDbOperation::kGet, kDbEntry::kCanExist>(
-          common,
-          creator_account_name,
-          creator_domain_id,
-          command.accountId()));
-  if (opt_permissions)
-    granted_account_permissions = *opt_permissions;
+  if (do_validation) {
+    // reading the old value requires the same detail-read permission as
+    // GetAccountDetail
+    RDB_ERROR_CHECK(checkPermissions(domain_id,
+                                     creator_domain_id,
+                                     command.accountId(),
+                                     creator_account_id,
+                                     creator_permissions,
+                                     Role::kGetAllAccDetail,
+                                     Role::kGetDomainAccDetail,
+                                     Role::kGetMyAccDetail));
 
-  if (do_validation)
-    RDB_ERROR_CHECK(checkPermissions(creator_permissions,
-                                     granted_account_permissions,
-                                     Role::kGetMyAccDetail,
-                                     Grantable::kSetMyAccountDetail));
+    if (command.accountId() != creator_account_id) {
+      GrantablePermissionSet granted_account_permissions;
+      RDB_TRY_GET_VALUE(
+          opt_permissions,
+          forGrantablePermissions<kDbOperation::kGet, kDbEntry::kCanExist>(
+              common,
+              creator_account_name,
+              creator_domain_id,
+              command.accountId()));
+      if (opt_permissions)
+        granted_account_permissions = *opt_permissions;
+
+      RDB_ERROR_CHECK(checkPermissions(creator_permissions,
+                                       granted_account_permissions,
+                                       Role::kSetDetail,
+                                       Grantable::kSetMyAccountDetail));
+    }
+  }
 
   std::string_view const creator_id = !creator_account_id.empty()
       ? creator_account_id
