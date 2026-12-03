@@ -255,6 +255,10 @@
       {
         "discriminant": 11,
         "tag": "MlDsa87"
+      },
+      {
+        "discriminant": 12,
+        "tag": "AigisSig2Sm3"
       }
     ]
   },

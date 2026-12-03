@@ -40,17 +40,16 @@ pub(crate) fn expand(parts: &[&[u8]], out: &mut [u8]) {
     }
 }
 
-/// PQMagic's sampler suffix starts at zero. Matrix and noise expansion use a
-/// first page, then a distinct suffix for additional bytes. Continuing the SM3
-/// counter on the second page avoids the reference C sampler's finite buffer.
+/// SM3 expansion under the reference sampler's one-byte page suffix.
 struct Stream<'a> {
     input: &'a [u8],
     label: &'a [u8],
     page: u8,
+    last_page: u8,
     page_size: usize,
+    next_page_size: usize,
     pos: usize,
     block: [u8; 32],
-    challenge_pages: bool,
 }
 
 impl Drop for Stream<'_> {
@@ -65,22 +64,22 @@ impl<'a> Stream<'a> {
             input,
             label,
             page: 0,
+            last_page: 0,
             page_size,
+            next_page_size: page_size,
             pos: 0,
             block: [0; 32],
-            challenge_pages: false,
         }
     }
 
-    fn byte(&mut self) -> u8 {
+    fn byte(&mut self) -> Option<u8> {
         if self.pos == self.page_size {
+            if self.page == self.last_page {
+                return None;
+            }
             self.page += 1;
             self.pos = 0;
-            // The C challenge advances a one-byte suffix every 136 bytes.
-            // Its last distinct suffix can be squeezed further without reuse.
-            if !self.challenge_pages || self.page == u8::MAX {
-                self.page_size = usize::MAX;
-            }
+            self.page_size = self.next_page_size;
         }
         let offset = self.pos % 32;
         if offset == 0 {
@@ -90,36 +89,53 @@ impl<'a> Stream<'a> {
             );
         }
         self.pos += 1;
-        self.block[offset]
+        Some(self.block[offset])
+    }
+
+    fn extend_if_needed(&mut self, threshold: usize, bytes: usize) {
+        if self.page_size - self.pos < threshold {
+            self.last_page = 1;
+            self.next_page_size = bytes;
+        }
     }
 }
 
-pub(crate) fn matrix(rho: &[u8]) -> Matrix {
-    std::array::from_fn(|row| {
-        std::array::from_fn(|col| {
+pub(crate) fn matrix(rho: &[u8]) -> Option<Matrix> {
+    let mut result = [[[0; N]; L]; K];
+    for (row, polys) in result.iter_mut().enumerate() {
+        for (col, poly) in polys.iter_mut().enumerate() {
             let label = [(row + (col << 4)) as u8];
             let mut stream = Stream::new(rho, &label, 1008);
-            std::array::from_fn(|_| {
+            for (i, coefficient) in poly.iter_mut().enumerate() {
+                if i == 225 {
+                    stream.extend_if_needed(258, 168);
+                }
                 loop {
-                    let value =
-                        i32::from_le_bytes([stream.byte(), stream.byte(), stream.byte() & 0x3f, 0]);
+                    let value = i32::from_le_bytes([
+                        stream.byte()?,
+                        stream.byte()?,
+                        stream.byte()? & 0x3f,
+                        0,
+                    ]);
                     if value < Q {
-                        break value;
+                        *coefficient = value;
+                        break;
                     }
                 }
-            })
-        })
-    })
+            }
+        }
+    }
+    Some(result)
 }
 
-pub(crate) fn noise_vectors(seed: &[u8]) -> ([Poly; L], [Poly; K]) {
-    let s1 = std::array::from_fn(|row| {
+pub(crate) fn noise_vectors(seed: &[u8]) -> Option<([Poly; L], [Poly; K])> {
+    let mut s1 = Zeroizing::new([[0; N]; L]);
+    for (row, coeffs) in s1.iter_mut().enumerate() {
         let label = [row as u8];
         let mut stream = Stream::new(seed, &label, 272);
-        let mut coeffs = [0; N];
         let mut pos = 0;
         while pos < N {
-            let word = u32::from_le_bytes([stream.byte(), stream.byte(), stream.byte(), 0]);
+            let word = u32::from_le_bytes([stream.byte()?, stream.byte()?, stream.byte()?, 0]);
             for shift in (0..24).step_by(3) {
                 let digit = ((word >> shift) & 7).cast_signed();
                 if digit <= 4 {
@@ -131,35 +147,33 @@ pub(crate) fn noise_vectors(seed: &[u8]) -> ([Poly; L], [Poly; K]) {
                 }
             }
         }
-        coeffs
-    });
-    let s2 = std::array::from_fn(|row| {
+    }
+    let mut s2 = Zeroizing::new([[0; N]; K]);
+    for (row, coeffs) in s2.iter_mut().enumerate() {
         let label = [(row + L) as u8];
         let mut stream = Stream::new(seed, &label, 272);
-        let mut coeffs = [0; N];
-        // The reference fills 223 coefficients first and discards any unused
-        // high nibble of that byte before filling the remaining 33.
-        {
-            let (first, last) = coeffs.split_at_mut(223);
-            for dst in [first, last] {
-                let mut out = dst.iter_mut();
-                let mut slot = out.next();
-                while slot.is_some() {
-                    let byte = stream.byte();
-                    for digit in [byte & 15, byte >> 4] {
-                        if digit <= 10
-                            && let Some(coeff) = slot.take()
-                        {
-                            *coeff = 5 - i32::from(digit);
-                            slot = out.next();
-                        }
+        // The reference discards the unused nibble when the first 223 coefficients are full.
+        let (first, last) = coeffs.split_at_mut(223);
+        for dst in [first, last] {
+            let mut out = dst.iter_mut();
+            let mut slot = out.next();
+            while slot.is_some() {
+                let byte = stream.byte()?;
+                for digit in [byte & 15, byte >> 4] {
+                    if digit <= 10
+                        && let Some(coeff) = slot.take()
+                    {
+                        *coeff = 5 - i32::from(digit);
+                        slot = out.next();
                     }
                 }
             }
+            if stream.page == 0 {
+                stream.extend_if_needed(85, 136);
+            }
         }
-        coeffs
-    });
-    (s1, s2)
+    }
+    Some((*s1, *s2))
 }
 
 pub(crate) fn mask(key: &[u8], mu: &[u8], nonce: u16) -> Poly {
@@ -179,7 +193,7 @@ pub(crate) fn mask(key: &[u8], mu: &[u8], nonce: u16) -> Poly {
     poly
 }
 
-pub(crate) fn challenge(mu: &[u8; 48], high: &[Poly; K]) -> Poly {
+pub(crate) fn challenge(mu: &[u8; 48], high: &[Poly; K]) -> Option<Poly> {
     let mut input = [0; 48 + K * 96];
     input[..48].copy_from_slice(mu);
     for (poly, bytes) in high.iter().zip(input[48..].chunks_exact_mut(96)) {
@@ -197,17 +211,40 @@ pub(crate) fn challenge(mu: &[u8; 48], high: &[Poly; K]) -> Poly {
         }
     }
     let mut stream = Stream::new(&input, &[], 136);
-    stream.challenge_pages = true;
-    let mut signs = u64::from_le_bytes(std::array::from_fn(|_| stream.byte()));
+    stream.last_page = u8::MAX;
+    let mut sign_bytes = [0; 8];
+    for byte in &mut sign_bytes {
+        *byte = stream.byte()?;
+    }
+    let mut signs = u64::from_le_bytes(sign_bytes);
     let mut poly = [0; N];
     for i in N - 60..N {
-        let mut b = usize::from(stream.byte());
+        let mut b = usize::from(stream.byte()?);
         while b > i {
-            b = usize::from(stream.byte());
+            b = usize::from(stream.byte()?);
         }
         poly[i] = poly[b];
         poly[b] = 1 - 2 * (signs & 1) as i32;
         signs >>= 1;
     }
-    poly
+    Some(poly)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_stream_extends_only_when_the_reference_requests_an_extra_page() {
+        let mut stream = Stream::new(b"seed", b"label", 32);
+        stream.extend_if_needed(32, 1);
+        assert!((0..32).all(|_| stream.byte().is_some()));
+        assert_eq!(stream.byte(), None);
+        stream.extend_if_needed(1, 1);
+        assert_eq!(
+            stream.byte(),
+            Some(digest(0, &[b"seed", b"label", &[1]])[0])
+        );
+        assert_eq!(stream.byte(), None);
+    }
 }

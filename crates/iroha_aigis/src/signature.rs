@@ -26,12 +26,12 @@ struct ExpandedKey {
     t0: [Poly; K],
 }
 
-fn derive(seed: &[u8; SEED_BYTES]) -> ([u8; PUBLIC_KEY_BYTES], Matrix, ExpandedKey) {
+fn derive(seed: &[u8; SEED_BYTES]) -> Option<([u8; PUBLIC_KEY_BYTES], Matrix, ExpandedKey)> {
     let mut material = Zeroizing::new([0; 96]);
     expand(&[seed], material.as_mut());
     let rho = &material[32..64];
-    let matrix = matrix(rho);
-    let (s1, s2) = noise_vectors(&material[..32]);
+    let matrix = matrix(rho)?;
+    let (s1, s2) = noise_vectors(&material[..32])?;
     let mut key = ExpandedKey {
         key: material[64..].try_into().expect("32-byte signing seed"),
         s1: s1.map(ntt),
@@ -48,12 +48,12 @@ fn derive(seed: &[u8; SEED_BYTES]) -> ([u8; PUBLIC_KEY_BYTES], Matrix, ExpandedK
         key.s2[row] = ntt(key.s2[row]);
         key.t0[row] = ntt(key.t0[row]);
     }
-    (pk, matrix, key)
+    valid_public_key(&pk).then_some((pk, matrix, key))
 }
 
-/// Derive the canonical Aigis-Sig2 public key from the private 32-byte seed.
-pub fn public_key(seed: &[u8; SEED_BYTES]) -> [u8; PUBLIC_KEY_BYTES] {
-    derive(seed).0
+/// Derive the public key, returning `None` if sampling exhausts its reference bounds or yields an inadmissible key.
+pub fn public_key(seed: &[u8; SEED_BYTES]) -> Option<[u8; PUBLIC_KEY_BYTES]> {
+    Some(derive(seed)?.0)
 }
 
 fn transcript(pk: &[u8], context: &[u8], message: &[u8]) -> [u8; 48] {
@@ -64,7 +64,7 @@ fn transcript(pk: &[u8], context: &[u8], message: &[u8]) -> [u8; 48] {
     mu
 }
 
-/// Sign with PQMagic's empty context. Returns `None` if the mask nonce space is exhausted.
+/// Sign with PQMagic's empty context. Returns `None` if a reference sampler or the mask nonce space is exhausted.
 pub fn sign(seed: &[u8; SEED_BYTES], message: &[u8]) -> Option<[u8; SIGNATURE_BYTES]> {
     sign_with_context(seed, &[], message)
 }
@@ -74,7 +74,7 @@ fn sign_with_context(
     context: &[u8],
     message: &[u8],
 ) -> Option<[u8; SIGNATURE_BYTES]> {
-    let (pk, matrix, key) = derive(seed);
+    let (pk, matrix, key) = derive(seed)?;
     let mu = transcript(&pk, context, message);
     for nonce in (0..=u16::MAX).step_by(L) {
         let y = Zeroizing::new(array::from_fn::<Poly, L, _>(|i| {
@@ -85,7 +85,7 @@ fn sign_with_context(
             row_product(&matrix[row], &y_hat)
         }));
         let high = Zeroizing::new(w.map(|row| row.map(|x| decompose(x).0)));
-        let c = challenge(&mu, &high);
+        let c = challenge(&mu, &high)?;
         let c_hat = ntt(c);
         let z = Zeroizing::new(array::from_fn::<Poly, L, _>(|row| {
             let cs1 = Zeroizing::new(multiply(&c_hat, &key.s1[row]));
@@ -241,7 +241,9 @@ fn verify_with_context(pk: &[u8], context: &[u8], message: &[u8], sig: &[u8]) ->
     let Some(parsed) = unpack_signature(sig) else {
         return false;
     };
-    let matrix = matrix(&pk[..32]);
+    let Some(matrix) = matrix(&pk[..32]) else {
+        return false;
+    };
     let c_hat = ntt(parsed.c);
     let high = array::from_fn(|row| {
         let az = row_product(&matrix[row], &parsed.z_hat);
@@ -256,7 +258,7 @@ fn verify_with_context(pk: &[u8], context: &[u8], message: &[u8], sig: &[u8]) ->
             }
         })
     });
-    challenge(&transcript(pk, context, message), &high) == parsed.c
+    challenge(&transcript(pk, context, message), &high) == Some(parsed.c)
 }
 
 #[cfg(test)]
@@ -272,7 +274,7 @@ mod tests {
             let (ctx, bytes) = bytes.split_at(5);
             let (message, bytes) = bytes.split_at(59);
             let (pk, signature) = bytes.split_at(PUBLIC_KEY_BYTES);
-            assert_eq!(&public_key(seed), pk);
+            assert_eq!(&public_key(seed).unwrap(), pk);
             assert!(verify_with_context(pk, ctx, message, signature));
             assert_eq!(&sign_with_context(seed, ctx, message).unwrap(), signature);
             assert!(!verify(pk, message, signature));
@@ -285,7 +287,7 @@ mod tests {
         let (pk, sig) = fixture.split_at(PUBLIC_KEY_BYTES);
         let seed = array::from_fn(|i| i as u8);
         let message = b"Iroha Aigis-Sig2 SM3";
-        assert_eq!(&public_key(&seed), pk);
+        assert_eq!(&public_key(&seed).unwrap(), pk);
         assert_eq!(&sign(&seed, message).unwrap(), sig);
         assert!(verify(pk, message, sig));
     }
@@ -293,11 +295,11 @@ mod tests {
     #[test]
     fn signatures_bind_key_message_and_canonical_representation() {
         let seed = [29; 32];
-        let pk = public_key(&seed);
+        let pk = public_key(&seed).unwrap();
         let message = b"";
         let sig = sign(&seed, message).unwrap();
         assert!(verify(&pk, message, &sig));
-        assert!(!verify(&public_key(&[28; 32]), message, &sig));
+        assert!(!verify(&public_key(&[28; 32]).unwrap(), message, &sig));
         assert!(!verify(&pk, b"changed", &sig));
         assert!(!verify(&pk[..1311], message, &sig));
         assert!(!verify(&pk, message, &sig[1..]));

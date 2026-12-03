@@ -4190,6 +4190,7 @@ private func musubiMaintainerAlgorithmOrderV1(_ algorithm: String) throws -> UIn
     case "bls_small": return 3
     case "mldsa", "ml-dsa": return 4
     case "ml-dsa-87": return 11
+    case "aigis-sig2-sm3": return 12
     case "gost3410-2012-256-paramset-a": return 5
     case "gost3410-2012-256-paramset-b": return 6
     case "gost3410-2012-256-paramset-c": return 7

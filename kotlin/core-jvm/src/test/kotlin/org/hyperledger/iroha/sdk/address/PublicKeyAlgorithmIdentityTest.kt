@@ -24,11 +24,12 @@ class PublicKeyAlgorithmIdentityTest {
         14 to "gost3410-2012-512-paramset-b",
         15 to "sm2",
         16 to "ml-dsa-87",
+        17 to "aigis-sig2-sm3",
     )
 
     @Test
     fun everyPublishedCurveHasExactlyItsCanonicalSigningAlgorithmName() {
-        assertEquals(12, algorithms.size)
+        assertEquals(13, algorithms.size)
         for ((curve, algorithm) in algorithms) {
             assertEquals(algorithm, algorithmForCurveId(curve), "curve $curve")
             assertEquals(curve, curveIdForAlgorithm(algorithm).toInt() and 0xff, algorithm)
@@ -50,6 +51,11 @@ class PublicKeyAlgorithmIdentityTest {
                 val key = NativeAccountFixtures.bytes(vector["public_key"] as String)
                 assertEquals(2_592, key.size)
                 byteArrayOf(2, 2, 16, 0x0a, 0x20) + key
+            } else if (curve == 17) {
+                val fixture = generateSequence(File(".").canonicalFile) { it.parentFile }
+                    .map { File(it, "crates/iroha_aigis/tests/fixtures/empty-context.bin") }.first(File::isFile)
+                val key = fixture.readBytes().copyOfRange(0, 1_312)
+                byteArrayOf(2, 2, 17, 0x05, 0x20) + key
             } else {
                 val vector = NativeAccountFixtures.positives.single { it["name"] == algorithm }
                 NativeAccountFixtures.bytes(vector["canonical_address_hex"] as String)
@@ -63,6 +69,12 @@ class PublicKeyAlgorithmIdentityTest {
                 val compact = compactPublicKeyPayload(curve, single.publicKey)
                 assertEquals(11, compact.first().toInt())
                 assertEquals(16, assertNotNull(decodeCompactPublicKeyPayload(compact)).curveId)
+            }
+            if (curve == 17) {
+                assertEquals("9180c001a00a", encoded.take(12))
+                val compact = compactPublicKeyPayload(curve, single.publicKey)
+                assertEquals(12, compact.first().toInt())
+                assertEquals(17, assertNotNull(decodeCompactPublicKeyPayload(compact)).curveId)
             }
             for (literal in listOf(encoded, "$algorithm:$encoded")) {
                 val decoded = assertNotNull(decodePublicKeyLiteral(literal), algorithm)

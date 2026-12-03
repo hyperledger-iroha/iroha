@@ -674,6 +674,17 @@ def test_mldsa87_account_address_roundtrip_and_suite_separation() -> None:
             AccountAddress.from_account(public_key=bad_key, algorithm="ml-dsa-87")
 
 
+def test_aigis_account_address_roundtrip_and_rounded_key_bounds() -> None:
+    key = bytes([0xFF]) * 32 + bytes([236]) * 1280
+    address = AccountAddress.from_account(public_key=key, algorithm="aigis-sig2-sm3")
+    canonical = bytes.fromhex("0202110520") + key
+    assert address.canonical_bytes() == canonical
+    assert AccountAddress.from_i105(address.to_i105(0), 0).canonical_bytes() == canonical
+    for invalid in (key[:-1], key[:32] + bytes(1280), key[:-1] + bytes([237])):
+        with pytest.raises(AccountAddressError):
+            AccountAddress.from_account(public_key=invalid, algorithm="aigis-sig2-sm3")
+
+
 def test_account_address_rejects_reserved_headers_and_class_mismatches() -> None:
     compact_single = AccountAddress.from_account(
         public_key=bytes.fromhex(

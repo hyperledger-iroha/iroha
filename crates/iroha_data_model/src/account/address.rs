@@ -2294,7 +2294,8 @@ mod tests {
                 "PQ public keys must exercise extended single-key encoding"
             );
             let account = AccountId::new(public_key.clone());
-            let address = AccountAddress::from_account_id(&account).expect("encode account address");
+            let address =
+                AccountAddress::from_account_id(&account).expect("encode account address");
             let canonical = address.canonical_bytes().expect("canonical bytes");
             assert_eq!(canonical[1], CONTROLLER_SINGLE_KEY_EXTENDED_TAG);
             assert_eq!(canonical[2], curve.as_u8());

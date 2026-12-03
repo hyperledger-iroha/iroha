@@ -20,6 +20,7 @@ class SigningAlgorithmTest {
             9 to "gost3410-2012-512-paramset-b",
             10 to "sm2",
             11 to "ml-dsa-87",
+            12 to "aigis-sig2-sm3",
         )
 
         assertEquals(expected, SigningAlgorithm.entries.associate { it.bridgeCode to it.wireName })

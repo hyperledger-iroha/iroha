@@ -90,7 +90,10 @@ pub(crate) fn bls_full_key_cache_accesses_for_tests() -> usize {
 
 fn public_key_material_cached(public_key: &PublicKey) -> Result<PublicKeyMaterial<'_>, Error> {
     let (algorithm, payload) = public_key.try_to_bytes()?;
-    if matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3) {
+    if matches!(
+        algorithm,
+        Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3
+    ) {
         return crate::parse_public_key_material(algorithm, payload).map_err(Error::from);
     }
     #[cfg(feature = "sm")]
@@ -184,9 +187,11 @@ impl Signature {
                 secp256k1::EcdsaSecp256k1Sha256::try_sign(payload, sk)?
             }
             #[cfg(feature = "pqc")]
-            crate::PrivateKeyInner::AigisSig2Sm3(seed) => {
+            crate::PrivateKeyInner::AigisSig2Sm3(key) => {
                 reject_unsupported_signing_context(context, Algorithm::AigisSig2Sm3)?;
-                iroha_aigis::sign(seed, payload).ok_or_else(|| Error::Signing("Aigis-Sig2-SM3 signing nonce exhausted".into()))?.to_vec()
+                iroha_aigis::sign(&key.seed, payload)
+                    .ok_or_else(|| Error::Signing("Aigis-Sig2-SM3 sampling exhausted".into()))?
+                    .to_vec()
             }
             #[cfg(feature = "pqc")]
             crate::PrivateKeyInner::MlDsa(sk) if context.is_empty() => sk.try_sign(payload)?,
@@ -375,14 +380,9 @@ impl Signature {
         }
         let material = public_key_material_cached(public_key)?;
         let public_key_full = match material {
-            PublicKeyMaterial::AigisSig2Sm3(bytes) => {
-                #[cfg(feature = "pqc")]
-                return iroha_aigis::verify(bytes, payload, &self.payload).then_some(()).ok_or(Error::BadSignature);
-                #[cfg(not(feature = "pqc"))]
-                {
-                    let _ = bytes;
-                    return Err(Error::UnsupportedImplementation(crate::UnsupportedImplementation { algorithm, operation: crate::CryptoOperation::VerifySignature }));
-                }
+            PublicKeyMaterial::AigisSig2Sm3(_) => {
+                return admission::verify_signature_borrowed(self, public_key, payload)
+                    .map_err(admission::SignatureVerificationError::into_error);
             }
             PublicKeyMaterial::MlDsa(parameters, bytes) => {
                 return mldsa::verify(parameters, bytes, &self.payload, payload)

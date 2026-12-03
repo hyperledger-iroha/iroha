@@ -17,7 +17,8 @@ enum class SigningAlgorithm(
     GOST_2012_512_A(8, "Gost3410_2012_512ParamSetA", "gost3410-2012-512-paramset-a"),
     GOST_2012_512_B(9, "Gost3410_2012_512ParamSetB", "gost3410-2012-512-paramset-b"),
     SM2(10, "Sm2", "sm2"),
-    ML_DSA_87(11, "MlDsa87", "ml-dsa-87");
+    ML_DSA_87(11, "MlDsa87", "ml-dsa-87"),
+    AIGIS_SIG2_SM3(12, "AigisSig2Sm3", "aigis-sig2-sm3");
 
     fun supportsHardwareBackedKeys(): Boolean = this == ED25519
 
@@ -26,6 +27,7 @@ enum class SigningAlgorithm(
     companion object {
         @JvmStatic
         fun fromAlgorithmName(name: String?): SigningAlgorithm {
+            if (name == AIGIS_SIG2_SM3.wireName || name == AIGIS_SIG2_SM3.providerName) return AIGIS_SIG2_SM3
             val normalized = normalize(name)
             return when {
                 normalized == "ed25519" || normalized == "eddsa" -> ED25519

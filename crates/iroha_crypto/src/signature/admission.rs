@@ -203,10 +203,19 @@ fn verify(proof: &Signature, public_key: &PublicKey, message: &[u8]) -> Result<(
         }
         #[cfg(feature = "pqc")]
         Algorithm::AigisSig2Sm3 => {
-            if iroha_aigis::verify(payload, message, proof.payload()) { Ok(()) } else { Err(Failure::Signature) }
+            if iroha_aigis::verify(payload, message, proof.payload()) {
+                Ok(())
+            } else {
+                Err(Failure::Signature)
+            }
         }
         #[cfg(not(feature = "pqc"))]
-        Algorithm::AigisSig2Sm3 => Err(Failure::UnsupportedImplementation(UnsupportedImplementation { algorithm, operation: crate::CryptoOperation::VerifySignature })),
+        Algorithm::AigisSig2Sm3 => Err(Failure::UnsupportedImplementation(
+            UnsupportedImplementation {
+                algorithm,
+                operation: crate::CryptoOperation::VerifySignature,
+            },
+        )),
         Algorithm::MlDsa | Algorithm::MlDsa87 => {
             let parameters =
                 mldsa::Parameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm");

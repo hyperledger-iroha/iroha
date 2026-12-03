@@ -35,6 +35,7 @@ private func musubiSigningAlgorithmV1(_ code: UInt64) -> SigningAlgorithm? {
     case 0xeb: return .blsSmall
     case 0xee: return .mlDsa
     case 0x1212: return .mlDsa87
+    case 0x300011: return .aigisSig2Sm3
     case 0x1200: return .gost2012_256A
     case 0x1201: return .gost2012_256B
     case 0x1202: return .gost2012_256C
