@@ -584,7 +584,7 @@ mod pairs {
         fn paired_internal_nodes_match_individually_framed_children() {
             use crate::merkle::hash_node;
 
-            let plan = super::NodePairs::new();
+            let plan = crate::hash::NodePairs::new();
             for seed in 0..64u8 {
                 let children = std::array::from_fn(|c| {
                     std::array::from_fn(|i| {
