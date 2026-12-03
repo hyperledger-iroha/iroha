@@ -921,6 +921,9 @@ pub struct CoreHostImpl<'run, 'tx, QS> {
     pipa_r_config: iroha_config::parameters::actual::PipaR,
     crypto: NativeOnly<Arc<iroha_config::parameters::actual::Crypto>>,
     queued: Vec<QueuedEffect>,
+    // Exclusive upper bound on queued asset definition changes. Ordinary
+    // transfers with only committed definitions do no queue traversal.
+    asset_definition_queue_end: usize,
     carrier: Option<generic_carrier::CarrierContext<'run>>,
     carrier_queue_backing: Option<generic_carrier::QueueBacking>,
     // The Vec is destroyed before its original-pool backing allowance.
@@ -3843,6 +3846,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             pipa_r_config: iroha_config::parameters::actual::PipaR::default(),
             crypto,
             queued: Vec::new(),
+            asset_definition_queue_end: 0,
             carrier: None,
             carrier_queue_backing: None,
             x509_queue_backing: None,
@@ -3986,6 +3990,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             pipa_r_config: iroha_config::parameters::actual::PipaR::default(),
             crypto: NativeOnly::present(crypto),
             queued: Vec::new(),
+            asset_definition_queue_end: 0,
             carrier: None,
             carrier_queue_backing: None,
             x509_queue_backing: None,
@@ -4073,6 +4078,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             pipa_r_config: iroha_config::parameters::actual::PipaR::default(),
             crypto: NativeOnly::present(crypto),
             queued: Vec::new(),
+            asset_definition_queue_end: 0,
             carrier: None,
             carrier_queue_backing: None,
             x509_queue_backing: None,
@@ -5899,6 +5905,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     }
     fn drain_queued_effects(&mut self) -> Vec<QueuedEffect> {
         self.flush_pending_fastpq_batch();
+        self.asset_definition_queue_end = 0;
         mem::take(&mut self.queued)
     }
     fn drain_queued_effects_with_fallback(
@@ -6138,6 +6145,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         }
         let attachment_rollback = self.rollback_attachment_root();
         self.queued.clear();
+        self.asset_definition_queue_end = 0;
         self.durable_state_overlay.clear();
         self.durable_state_authorizations.clear();
         self.completed_axt.clear();
@@ -7745,6 +7753,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         } = journal;
         self.nft_seq = nft_seq;
         self.queued.truncate(queued_len);
+        self.asset_definition_queue_end = self.asset_definition_queue_end.min(queued_len);
         for (key, original) in durable_state_originals {
             match original.overlay {
                 OriginalMapEntry::Present(value) => {
@@ -9447,8 +9456,47 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         self.enqueue_priced_instruction(instr);
         Ok(gas)
     }
+    fn transfer_balance_policy(
+        &self,
+        asset_def: &AssetDefinitionId,
+    ) -> Result<AssetBalancePolicy, ivm::VMError> {
+        let state = self
+            .query_state
+            .get()
+            .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
+        // Effects execute in order. A failed nested call truncates this same
+        // queue, so discarded registrations cannot affect later transfers.
+        for instruction in self
+            .queued
+            .iter()
+            .take(self.asset_definition_queue_end)
+            .rev()
+            .filter_map(QueuedEffect::instruction)
+        {
+            let any = instruction.as_any();
+            if let Some(RegisterBox::AssetDefinition(register)) = any.downcast_ref::<RegisterBox>()
+                && &register.object.id == asset_def
+            {
+                return Ok(register.object.balance_scope_policy);
+            }
+            if let Some(UnregisterBox::AssetDefinition(unregister)) =
+                any.downcast_ref::<UnregisterBox>()
+                && &unregister.object == asset_def
+            {
+                return Err(ivm::VMError::Trap(VmTrap::DecodeError));
+            }
+        }
+        state.asset_balance_policy(asset_def)
+    }
     /// Publish an effect only after its caller has obtained the complete gas quote.
     fn enqueue_priced_instruction(&mut self, instr: InstructionBox) {
+        let is_definition_change = matches!(
+            instr.as_any().downcast_ref::<RegisterBox>(),
+            Some(RegisterBox::AssetDefinition(_))
+        ) || matches!(
+            instr.as_any().downcast_ref::<UnregisterBox>(),
+            Some(UnregisterBox::AssetDefinition(_))
+        );
         let queued = QueuedEffect {
             payload: crate::smartcontracts::ivm::host::QueuedEffectPayload::Instruction(instr),
             authority: self.effect_authority(),
@@ -9457,6 +9505,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         };
         if self.try_reserve_serialized_output(queued.instruction().expect("instruction effect"), 1)
         {
+            if is_definition_change {
+                self.asset_definition_queue_end = self.queued.len() + 1;
+            }
             self.queued.push(queued);
         }
     }
@@ -9478,10 +9529,15 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         action: impl FnOnce(&mut Self) -> Result<u64, ivm::VMError>,
     ) -> Result<u64, ivm::VMError> {
         let prior = std::mem::take(&mut self.queued);
+        let prior_end = std::mem::take(&mut self.asset_definition_queue_end);
         let outcome = action(self);
         let staged = std::mem::replace(&mut self.queued, prior);
+        let staged_end = std::mem::replace(&mut self.asset_definition_queue_end, prior_end);
         let gas = outcome?;
         ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
+        if staged_end != 0 {
+            self.asset_definition_queue_end = self.queued.len() + staged_end;
+        }
         self.queued.extend(staged);
         Ok(gas)
     }
@@ -10797,16 +10853,10 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                             PointerType::DataSpaceId,
                         )?),
                     };
-                    let scope = {
-                        let state_ref = self
-                            .query_state
-                            .get()
-                            .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
-                        transfer_scope_for_policy(
-                            state_ref.asset_balance_policy(&asset_def)?,
-                            dataspace,
-                        )?
-                    };
+                    let scope = transfer_scope_for_policy(
+                        self.transfer_balance_policy(&asset_def)?,
+                        dataspace,
+                    )?;
                     let asset_id = AssetId::with_scope(asset_def, from, scope);
                     let isi = Transfer::asset_quantity(asset_id, amount, to);
                     let instr = InstructionBox::from(TransferBox::from(isi));

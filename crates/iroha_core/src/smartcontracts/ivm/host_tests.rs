@@ -3144,6 +3144,97 @@ fn transfer_asset_scoped_syscall_queues_global_source_for_global_definition() {
     assert_eq!(host.queued, vec![expected]);
 }
 #[test]
+fn scoped_transfer_uses_latest_queued_asset_definition() {
+    let authority = fixture_account("alice");
+    let destination = fixture_account("bob");
+    let domain = fixture_domain_id();
+    let id = |name: &str| {
+        AssetDefinitionId::derive_from_components(domain.clone(), name.parse().unwrap())
+    };
+    let state = scoped_transfer_state(
+        &authority,
+        &destination,
+        id("base"),
+        "base",
+        AssetBalancePolicy::Global,
+        None,
+    );
+    let view = state.view();
+    let mut host: CoreHostImpl<'_, '_, QueryStateSlot<_>> = CoreHostImpl::new(authority.clone());
+    host.set_query_state(&view);
+    let issued = id("issued");
+    let register = |policy| {
+        InstructionBox::from(Register::asset_definition(AssetDefinition::numeric(
+            issued.clone(),
+            "issued".to_owned(),
+            policy,
+            Some(domain.clone()),
+        )))
+    };
+    assert!(host.transfer_balance_policy(&issued).is_err());
+    host.queue_instruction(register(AssetBalancePolicy::Global))
+        .unwrap();
+    let mut vm = IVM::new(100_000);
+    let quantity = Quantity::from(5_u32);
+    let dataspace = DataSpaceId::new(7);
+    prepare_scoped_transfer_syscall(
+        &mut vm,
+        &authority,
+        &destination,
+        &issued,
+        &quantity,
+        dataspace,
+    );
+    vm.set_register(14, 0);
+    host.syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, &mut vm)
+        .unwrap();
+    let transfer = InstructionBox::from(TransferBox::from(Transfer::asset_quantity(
+        AssetId::of(issued.clone(), authority.clone()),
+        quantity.clone(),
+        destination.clone(),
+    )));
+    assert_eq!(
+        host.queued.last().and_then(|effect| effect.instruction()),
+        Some(&transfer)
+    );
+    host.queue_instruction(InstructionBox::from(UnregisterBox::from(
+        Unregister::asset_definition(issued.clone()),
+    )))
+    .unwrap();
+    assert!(host.transfer_balance_policy(&issued).is_err());
+    host.queue_instruction(register(AssetBalancePolicy::DataspaceRestricted))
+        .unwrap();
+    assert!(matches!(
+        host.syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, &mut vm),
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+    ));
+    prepare_scoped_transfer_syscall(
+        &mut vm,
+        &authority,
+        &destination,
+        &issued,
+        &quantity,
+        dataspace,
+    );
+    host.syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, &mut vm)
+        .unwrap();
+    let transfer = InstructionBox::from(TransferBox::from(Transfer::asset_quantity(
+        AssetId::with_scope(
+            issued.clone(),
+            authority,
+            AssetBalanceScope::Dataspace(dataspace),
+        ),
+        quantity,
+        destination,
+    )));
+    assert_eq!(
+        host.queued.last().and_then(|effect| effect.instruction()),
+        Some(&transfer)
+    );
+    host.drain_instructions().unwrap();
+    assert!(host.transfer_balance_policy(&issued).is_err());
+}
+#[test]
 fn transfer_asset_scoped_vm_completes_below_generic_response_quote() {
     let authority = fixture_account("alice");
     let destination = fixture_account("bob");
