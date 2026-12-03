@@ -29,9 +29,17 @@ def ifft (bits : Nat) (g : Word) (v : Nat → Word) (i : Nat) : Word :=
 theorem fft_singleton (g : Word) (v : Nat → Word) : fft 0 g v 0 = v 0 := rfl
 
 theorem ifft_singleton (g : Word) (v : Nat → Word) : ifft 0 g v 0 = canonical (v 0) := by
-  have unit : power (BitVec.ofNat 64 (2^0)) (modulus - 2) = 1 := by decide
+  have unit (n : Nat) : FieldInverse.powerLoop mul 1 1 n = 1 := by
+    induction n using Nat.strongRecOn with
+    | ind n ih =>
+      rw [FieldInverse.powerLoop]
+      split
+      · rfl
+      · simp only [show mul 1 1 = 1 by decide, ite_self]
+        exact ih (n/2) (by omega)
   apply BitVec.eq_of_toNat_eq
-  rw [ifft, fft_singleton, unit, mul_nat, canonical_nat]
+  rw [ifft, fft_singleton, show power (BitVec.ofNat 64 (2^0)) (modulus - 2) = 1 from unit _,
+    mul_nat, canonical_nat]
   simp
 
 theorem fft_canonical {bits : Nat} (h : bits ≠ 0) (g : Word) (v : Nat → Word) (i : Nat) :

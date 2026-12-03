@@ -7,6 +7,9 @@ pruning pass after each observed height. -/
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn validate(&self)
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn needs_decision_context(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn prune_decision_contexts(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn requires_context(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn decision_context_filter(
+-- Rust: crates/iroha_data_model/src/sumeragi_finality/certified_result.rs::pub fn into_parts(self)
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn unresolved_yes(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle<E: AmxEscrow>(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn handoff(
@@ -19,6 +22,149 @@ pruning pass after each observed height. -/
 
 namespace Amx.DecisionContext
 open Iroha.Isi.Amx
+
+/-- Rust compares the first height against a saturating u64 deadline successor. -/
+def requiresContext (entry : PEntry) (e : Epoch) : Bool :=
+  entry.open && decide (entry.begunAt ≤ e.last) &&
+    decide (e.first ≤ min (entry.deadline + 1) (2^64-1))
+
+/-- The closure borrows one immutable prepared slice for the entire scan. A hit keeps
+the original witness. A miss replaces it with the first match or clears it. -/
+def witnessStep (prepared : List PEntry) (prior : Option PEntry) (e : Epoch) : Option PEntry :=
+  if prior.any (fun x => requiresContext x e) then prior
+  else prepared.find? (fun x => requiresContext x e)
+
+private def Borrowed (prepared : List PEntry) (w : Option PEntry) : Prop :=
+  ∀ x, w = some x → x ∈ prepared
+
+private theorem witness_correct {prepared prior} (borrowed : Borrowed prepared prior) (e : Epoch) :
+    Borrowed prepared (witnessStep prepared prior e) ∧
+      (witnessStep prepared prior e).isSome = prepared.any (fun x => requiresContext x e) := by
+  unfold witnessStep
+  split
+  next hit =>
+    refine ⟨borrowed,?_⟩
+    cases prior with
+    | none => contradiction
+    | some x =>
+      exact (List.any_eq_true.mpr ⟨x,borrowed x rfl,hit⟩).symm
+  next miss =>
+    constructor
+    · exact fun _ found => List.mem_of_find?_eq_some found
+    · clear miss borrowed
+      induction prepared with
+      | nil => rfl
+      | cons x xs ih =>
+        cases h : requiresContext x e <;> simp_all
+
+/-- The two projections are the retained archive and the all-needed check in validation.
+Both use the same cache transition. Validation can stop at its first false bit. -/
+private def scan (prepared : List PEntry) : Option PEntry → List Epoch → List Epoch × Bool
+  | _, [] => ([],true)
+  | prior, e::es =>
+    let next := witnessStep prepared prior e
+    let tail := scan prepared next es
+    (if next.isSome then e::tail.1 else tail.1, next.isSome && tail.2)
+
+def cachedFilter (prepared : List PEntry) (contexts : List Epoch) : List Epoch :=
+  (scan prepared none contexts).1
+
+def cachedRequired (prepared : List PEntry) (contexts : List Epoch) : Bool :=
+  (scan prepared none contexts).2
+
+private theorem scan_exact (prepared : List PEntry) (prior : Option PEntry)
+    (borrowed : Borrowed prepared prior) (contexts : List Epoch) :
+    let test := fun e => prepared.any (fun x => requiresContext x e)
+    scan prepared prior contexts = (contexts.filter test,contexts.all test) := by
+  induction contexts generalizing prior with
+  | nil => rfl
+  | cons e es ih =>
+    obtain ⟨mem,accepted⟩ := witness_correct borrowed e
+    simp only [scan,ih _ mem,accepted,List.filter_cons,List.all_cons]
+
+/-- No sort order, disjointness, uniqueness, or valid interval assumption is needed
+for the cache itself. This applies equally to the first invalid archived context. -/
+theorem cached_exact (prepared : List PEntry) (contexts : List Epoch) :
+    let test := fun e => prepared.any (fun x => requiresContext x e)
+    cachedFilter prepared contexts = contexts.filter test ∧
+      cachedRequired prepared contexts = contexts.all test := by
+  have h := scan_exact prepared none (by intro x hx; contradiction) contexts
+  exact ⟨congrArg Prod.fst h,congrArg Prod.snd h⟩
+
+/-- At a representable epoch start, saturation at u64::MAX has exactly the ISI
+model's unbounded comparison result, even if the deadline is already maximal. -/
+theorem needs_exact (p : Participant) (e : Epoch) (width : e.first < 2^64) :
+    p.prepared.any (fun x => requiresContext x e) = p.needs e := by
+  have sat (n : Nat) : (e.first ≤ min n (2^64-1)) = (e.first ≤ n) := by
+    apply propext
+    omega
+  simp only [Participant.needs,requiresContext,sat]
+
+theorem pruning_exact (p : Participant) (contexts : List Epoch)
+    (width : ∀ e ∈ contexts, e.first < 2^64) :
+    cachedFilter p.prepared contexts = contexts.filter p.needs ∧
+      cachedRequired p.prepared contexts = contexts.all p.needs := by
+  obtain ⟨retained,checked⟩ := cached_exact p.prepared contexts
+  rw [retained,checked]
+  clear retained checked
+  induction contexts with
+  | nil => exact ⟨rfl,rfl⟩
+  | cons e es ih =>
+    have h := needs_exact p e (width e (by simp))
+    obtain ⟨keep,all⟩ := ih (fun x mem => width x (List.mem_cons_of_mem _ mem))
+    simp only [List.filter_cons,List.all_cons,h,keep,all,and_self]
+
+/-- Once the current boundary is verified, consuming the result commitment supplies
+its successor to mem::replace. Replacing previous with the displaced current returns
+the original previous context for possible archival. -/
+def moveBoundary (t : Tracker) (successor : Epoch) : Tracker × Option Epoch :=
+  let displaced := t.current
+  let withNext := { t with current := successor }
+  ({ withNext with previous := some displaced }, withNext.previous)
+
+/-- The participant checks the evicted epoch against the pre-observation obligations.
+It then prunes entries and reuses witnesses from that filtered prepared slice. -/
+def movedParticipant (p : Participant) (successor : Epoch) : Participant :=
+  let (tracker,evicted) := moveBoundary p.tracker successor
+  let archived := match evicted with
+    | some old =>
+      if p.prepared.any (fun x => requiresContext x old) then p.contexts ++ [old] else p.contexts
+    | none => p.contexts
+  let height := max p.globalHeight p.tracker.current.last
+  let kept := p.prepared.filter (fun x => decide (height ≤ x.deadline) || x.open)
+  { p with tracker := tracker, globalHeight := height, prepared := kept
+           held := p.held.filter (fun x => decide (height ≤ x.height + maxWindow))
+           contexts := cachedFilter kept archived }
+
+theorem moved_handoff_exact (p : Participant) (n : Epoch)
+    (archive : ∀ e ∈ p.contexts, e.first < 2^64)
+    (previous : ∀ e, p.tracker.previous = some e → e.first < 2^64) :
+    movedParticipant p n = advancedParticipant p n p.tracker.current.last := by
+  let g := max p.globalHeight p.tracker.current.last
+  let q := { p with prepared := p.prepared.filter (fun x => decide (g ≤ x.deadline) || x.open) }
+  have prune (xs : List Epoch) (width : ∀ e ∈ xs, e.first < 2^64) :
+      cachedFilter q.prepared xs = xs.filter q.needs := (pruning_exact q xs width).1
+  have base := prune p.contexts archive
+  unfold movedParticipant advancedParticipant Participant.observe
+  cases hp : p.tracker.previous with
+  | none =>
+    simp only [moveBoundary,hp,Tracker.advance]
+    rw [show cachedFilter _ p.contexts = _ from base]
+    rfl
+  | some old =>
+    have h := previous old hp
+    have extended := prune (p.contexts ++ [old]) (by
+      intro e mem
+      simp at mem
+      rcases mem with mem|rfl
+      · exact archive _ mem
+      · exact h)
+    simp only [moveBoundary,hp,Tracker.advance,needs_exact p old h]
+    split
+    · rw [show cachedFilter _ (p.contexts ++ [old]) = _ from extended]
+      rfl
+    · rw [show cachedFilter _ p.contexts = _ from base]
+      rfl
 
 /-- A context may reside in one of three locations in the participant. -/
 def Available (p : Participant) (e : Epoch) : Prop :=
@@ -111,13 +257,59 @@ private theorem rotate_known {p : Participant} {e n : Epoch} (he : Known p e)
           · exact .inr (.inl hp)
         · exact .inr (.inr (by simpa [rotate, hp, h] using hk))
 
-/-- Height observations and any number of consecutive epoch advances. Duplicate
-handoffs leave the participant unchanged. The relation permits arbitrary heights. -/
+/-- Height observations and any number of consecutive epoch advances. The native
+ISI ignores a duplicate. The data-model participant may observe the previous epoch’s
+last height again, which is also a history step. -/
 inductive History (p : Participant) : Participant → Prop
   | start : History p p
   | observed {q} : History p q → (h : Nat) → History p (q.observe h)
   | advanced {q} : History p q → (n : Epoch) → n.number = q.tracker.current.number + 1 →
       (h : Nat) → History p (advancedParticipant q n h)
+
+/-- The data-model handoff first verifies using live authority only. On a stale
+proof it keeps the tracker and can repeat the previous height observation. On a
+current proof it consumes the authenticated successor through the boundary gate. -/
+def participantHandoff (c : Crypto) (p : Participant) (b : Block) : Option Participant := do
+  guard (p.tracker.verify c [] b)
+  if b.epoch ≠ p.tracker.current.number then
+    return match p.tracker.previous with
+      | none => p
+      | some previous => p.observe previous.last
+  let successor ← p.tracker.next c b
+  return movedParticipant p successor
+
+theorem participant_handoff_in_history {c : Crypto} {p q : Participant} {b : Block}
+    (archive : ∀ e ∈ p.contexts, e.first < 2^64)
+    (previous : ∀ e, p.tracker.previous = some e → e.first < 2^64)
+    (ok : participantHandoff c p b = some q) : History p q := by
+  cases verified : p.tracker.verify c [] b with
+  | false =>
+    unfold participantHandoff at ok
+    rw [verified] at ok
+    contradiction
+  | true =>
+    by_cases stale : b.epoch ≠ p.tracker.current.number
+    · cases old : p.tracker.previous with
+      | none =>
+        simp [participantHandoff,verified,guard,stale,old] at ok
+        subst q
+        exact .start
+      | some prior =>
+        simp [participantHandoff,verified,guard,stale,old] at ok
+        subst q
+        exact .observed .start _
+    · cases next : p.tracker.next c b with
+      | none => simp [participantHandoff,verified,guard,stale,next] at ok
+      | some successor =>
+        simp [participantHandoff,verified,guard,stale,next] at ok
+        subst q
+        rw [moved_handoff_exact p successor archive previous]
+        refine .advanced .start successor ?_ _
+        unfold Tracker.next at next
+        obtain ⟨n,_,allowed⟩ := Option.bind_eq_some_iff.mp next
+        split at allowed
+        next valid => cases allowed; exact valid.2.1
+        next => contradiction
 
 /-- The effective and replay branches of the native handoff instruction are both
 in the history above. -/
@@ -146,7 +338,7 @@ theorem entry_context_survives {p q : Participant} {e : Epoch} {x : PEntry} {tx 
     have kr := rotate_known k hn (needs hm ho left right)
     exact ⟨observe_known h kr hm ho left right, observe_entry (p := rotate _ n) found ho, inst, scope⟩
 
-private theorem lookup {p : Participant} {e : Epoch} (he : Known p e) :
+theorem lookup {p : Participant} {e : Epoch} (he : Known p e) :
     p.tracker.context p.contexts e.number = some e := by
   have archive (hm : e ∈ p.contexts) : p.contexts.find? (fun a => a.number == e.number) = some e := by
     cases hf : p.contexts.find? (fun a => a.number == e.number) with

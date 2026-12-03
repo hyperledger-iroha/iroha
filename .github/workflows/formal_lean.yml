@@ -54,6 +54,7 @@ on:
       - "scripts/formal/fastpq_degree_replay.py"
       - "scripts/formal/fastpq_transform_replay.py"
       - "scripts/formal/amx_reservation_replay.py"
+      - "scripts/formal/amx_decision_replay.py"
       - "pytests/scripts/fastpq_amx_contract_test.py"
       - "crates/fastpq_isi/src/**"
       - "crates/fastpq_prover/src/**"

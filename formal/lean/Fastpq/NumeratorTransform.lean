@@ -3,7 +3,7 @@ import Fastpq.FixedAirInputs
 
 /-! The masked numerator uses a 2¹⁸-point coset. Its generator comes from the
 2¹⁹-point profile root with stride two, and also from the 2²³-point DEEP root
-with stride 32. The source inverses the embedded offset with quartic inversion. -/
+with stride 32. The constructor inverts the embedded offset with quartic inversion. -/
 
 -- Rust: crates/fastpq_prover/src/backend/deep_masked_quotient.rs::fn interpolate_numerator<
 -- Rust: crates/fastpq_prover/src/backend/polynomial_transform.rs::pub(super) fn new(
@@ -37,7 +37,7 @@ theorem generator_eq : CyclotomicWord.view (K := K) generator = (NumeratorDomain
 
 theorem offset_eq (z : K) : read z offset = (NumeratorDomain.domain K).offset := by
   have zero : ((0 : Word).toNat : K) = 0 := Semiring.natCast_zero
-  simp only [read, offset, FieldExtension.Coefficients.map, FieldExtension.evaluate, zero,
+  simp only [QuarticTransform.read, offset, FieldExtension.Coefficients.map, FieldExtension.evaluate, zero,
     Semiring.zero_mul, Semiring.add_zero]
   rfl
 
@@ -88,7 +88,7 @@ theorem witness_numerator {B : Type} [Field B] [IsCharP B modulus] [DecidableEq 
     let dₙ := NumeratorDomain.domain K
     apply congrArg (fun t : K => (dₙ.n:K)⁻¹ * t * (dₙ.offset⁻¹)^i)
     apply Algebra.Terminal.sumCongr; intro j hj
-    rw [encoded j hj]
+    exact congrArg (fun a : K => a * ((dₙ.generator⁻¹)^i)^j) (encoded j hj)
   have bounds := AirNumerator.recovered_numerator m d.ledger d.statement d.alphas d.prover
     (d.checker m) (fun i _ => FixedAirInputs.source_agreement m d i) w.trace w.degree r
   constructor
