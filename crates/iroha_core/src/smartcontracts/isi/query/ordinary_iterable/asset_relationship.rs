@@ -81,8 +81,11 @@ pub(super) fn collect_asset_fi(
         .world()
         .account(&query.account_id)
         .map_err(|error| Error::Conversion(error.to_string()))?;
+    // The relationship retains up to three individually bounded native records.
+    let row_bytes = composite_row_bytes(limits)?;
+    let row_maximum = usize::try_from(row_bytes).map_err(|_| Error::CapacityLimit)?;
     let (mut graph, slot_bytes) =
-        RetainedDecodeBudget::new::<AssetFiRelationshipViewV1>(1, limits.max_source_item_bytes())?;
+        RetainedDecodeBudget::new::<AssetFiRelationshipViewV1>(1, row_bytes)?;
     let mut rows = ExactOwnedRows::new(1, slot_bytes)?;
     let mut execution_stats = QueryExecutionStats::default();
     let fi: Option<AssetFiV1> = point(
@@ -150,7 +153,7 @@ pub(super) fn collect_asset_fi(
         ledger_time_ms,
         as_of_height,
     };
-    drop(encode_bounded_frame(&row, maximum)?);
+    drop(encode_bounded_frame(&row, row_maximum)?);
     rows.push(row)?;
     Ok((rows.finish()?, execution_stats))
 }
