@@ -1986,26 +1986,68 @@ records in ordinal order. For a byte-exact block export, supply each block's
 `encode_wire()` bytes. A lookup returns the original version byte, header,
 payload and signatures. The container uses the `compression` feature.
 
-The file contains the stored extents, an uncompressed canonical dense Norito
-frame of type `norito.wire_archive.DirectoryV1`, and the frame's length as a
-little-endian `u64`. The directory has one `entries` vector. Each extent
-records its exclusive end offset from file start, original byte length and
-CRC64-XZ (three `u64` fields), then its encoding tag. Tag 0 stores plain bytes.
-Tag 1 stores one independent zstd frame. Tags 2 and 3 store one zstd frame
-using a decoded prefix as raw dictionary content. Tag 2 selects the record's
-group prefix. Tag 3 selects the first group's prefix in the record's window.
-All zstd frames carry the exact uncompressed size. The first extent starts at
-zero and the last ends at the directory.
+The file contains the stored extents, a canonical uncompressed dense Norito
+frame of type `norito.wire_archive.RecordDirectoryV1`, and the frame's
+length as a little-endian `u64`. Its `table: Vec<u8>` field begins with three
+widths for the stored extent length, frame content length and expanded wire
+length. Each uses the smallest whole-byte width for the largest value in
+that column. All-zero stored and frame columns use one byte. An all-zero
+expanded column uses zero bytes. Each fixed-stride row contains the three
+unsigned little-endian lengths, CRC64-XZ of the original bytes and one encoding
+tag. Adding stored lengths in row order gives the exclusive end offsets.
+
+A zero expanded length selects the exact frame content. A nonzero value
+selects a reversible packed record and declares the original signed wire
+length. It must exceed the frame content length and be at most twice that
+length. Dictionary rows always have zero expanded length. The frame content
+of a packed record begins with the byte length of its descriptor stream,
+then the descriptors, then the literals and packed values in wire order.
+Each descriptor contains two canonical unsigned LEB128 integers. The first
+is the number of literals to copy. The second is twice the number of packed
+bytes plus a one-bit kind. Kind zero restores each byte `b` as `[0x01, b]`.
+Kind one restores the two lowercase ASCII hexadecimal digits of each byte,
+high nibble first. Each run contains at least eight packed bytes. After
+consuming every descriptor, copy the remaining literals. Restoration must
+produce exactly the declared expanded length and match the original CRC.
+The Rust reader checks the caller's original-length ceiling before fetching
+the dictionary or allocating the record.
+
+The following tags define the extent encodings. Tag 0 stores plain bytes.
+Tag 1 stores one independent zstd frame. Tag 2 stores a zstd frame using
+the record's group prefix as raw history. Tag 3 stores a zstd frame using
+the first group's dictionary in the record's window. Tag 4 declares that
+dictionary to be a formatted zstd dictionary with shared entropy tables.
+Tags 5 and 6 store a raw or formatted dictionary, respectively, compressed
+against the file's first dictionary. The first dictionary is independent.
+Tags 7, 8 and 9 store the block stream of a zstd record using the same
+history as tags 1, 2 and 3, respectively. The writer omits a header only
+when its actual bytes exactly equal the checksum-free single-segment zstd
+header for the declared frame content length and dictionary ID. The reader rebuilds
+that header in the input buffer. The frame content size uses its shortest
+field and the 2-byte size encodes the length minus 256. Raw history and
+independent records use ID zero. A trained dictionary supplies its verified
+ID. Other valid compressed records retain their complete zstd frame.
+The first extent starts at zero and the last ends at the directory.
 
 A group starts with one prefix extent followed by 1–16 user records. A window
 contains four consecutive groups, starting at group ordinals 0, 4, 8, and so
-on. Only the final group or window can be short. Prefix extents use tag 0 or
-1. A group dictionary for tag 2 is at most 8 KiB uncompressed. The first
+on. Only the final group or window can be short. Tags 0 and 1 on a prefix
+extent declare raw dictionary content, including when its bytes begin with
+zstd dictionary magic. Tag 4 is valid only on the first prefix extent of a
+window, with a decoded length greater than 8 KiB and at most 88 KiB.
+Equal stored and decoded lengths declare a verbatim dictionary. A smaller
+positive stored length declares an independent zstd frame containing the
+dictionary. A group dictionary for tag 2 is at most 8 KiB uncompressed. The first
 prefix in a window can hold up to 88 KiB for tag 3. If it exceeds 8 KiB, the
-other prefix extents in its window must be empty. An empty archive has an
-empty directory.
+other prefix extents in its window must be empty. Tags 5 and 6 are valid
+only in dictionary slots after the first window, with a nonempty first
+dictionary and a stored length strictly below the decoded length. Tag 6
+has the same position and size constraints within its window as tag 4.
+An empty archive has an empty directory.
 
-For each group of at least two records, the Rust writer measures two dictionary
+The writer scans records up to 1 MiB for eligible runs and uses the packed
+representation when it is smaller. It trains and compresses using those
+representations. For each group of at least two records, it measures two dictionary
 candidates. One contains the first half of the second record, capped at 8 KiB.
 For the other, it ranks records by independent stored size, breaking ties by
 ordinal, and samples the record at zero-based rank `floor(3(n−1)/4)`.
@@ -2027,13 +2069,17 @@ The second skips repeats of at least 128 bytes. Its byte limit is
 64-record windows in the complete file. When the window has at least 32
 records and the limit exceeds 56 KiB, it also samples the sixteen odd
 thirty-second points. Each fractional point `q/d` selects the zero-based
-ordinal `floor((n−1)q/d)` in a window of `n` records.
+ordinal `floor((n−1)q/d)` in a window of `n` records. The midpoint contributes its
+first 16 KiB. For each later exemplar of the 128-byte-repeat candidate,
+skip `min(floor(length/32), 512)` leading bytes and
+`min(floor(length/16), 1536)` trailing bytes, then take up to 16 KiB from
+the remaining interval. The 80-byte-repeat candidate uses the leading
+16 KiB of every exemplar.
 
 The writer uses zstd level 6 for independent records and dictionaries up to
 8 KiB, and level 9 for records encoded against larger shared dictionaries.
 It reuses zstd’s prepared match tables across independent frames using the
-same dictionary. Archive dictionaries are raw bytes even when they begin
-with zstd’s trained-dictionary magic.
+same dictionary.
 
 Each candidate's net saving is the sum of its positive savings over the
 independent records, less its own stored size. The first candidate wins
@@ -2042,27 +2088,58 @@ shared plan with the group plans, the writer also tries level 18 on the
 winning shared dictionary itself if it exceeds 8 KiB. It credits any
 additional saving once and emits the smaller dictionary frame. A shared
 dictionary replaces the group dictionaries only if its net savings are greater. Each
-record uses the prefix only if its frame gets smaller. All encoding tags
+record uses the prefix only if its frame gets smaller. These comparisons use
+complete frames. The writer omits eligible record headers during emission. All encoding tags
 occupy the same directory space.
 
-Opening reads the footer and directory. A lookup reads the selected extent
-and, on a prefix cache miss, its single dictionary extent. The Rust reader
-bounds decoded prefix storage at 2 MiB. It sizes its directly mapped cache
+If the selected shared dictionary exceeds 8 KiB, the writer can also train
+zstd entropy tables on the first 16 KiB of each record, up to 1 MiB of
+sample data per window. The formatted dictionary fits within the selected
+raw dictionary's length. Its ID is 32768 plus the low 15 bits of the
+original dictionary's CRC64-XZ. Tag 3 frames using it carry the same ID.
+The writer prices level-15 frames against the independent records and
+charges the complete stored dictionary. Tag 4 wins only on a strict net
+saving over the selected raw plan. The writer can reuse up to 512 KiB of
+measured trained frames and their slot index during final emission.
+Training is skipped when the archive's
+windows, each charged its prefix limit plus 32 KiB for prepared tables,
+would exceed the 2 MiB cache.
+
+When all windows fit the trained-dictionary cache budget and the first
+dictionary is nonempty, the writer can compress a later window’s dictionaries
+against it at zstd level 19. A window with a majority of packed records uses
+independent dictionaries so its first lookup requires at most one donor.
+A first window with such a majority also skips preparing a cross-window donor. It selects tag 5 or 6
+only when the stored dictionary shrinks. A file using either tag reserves
+the first window's slot in the same cache. There is at most one dependency
+between dictionaries.
+
+Opening reads the footer and directory. A lookup on a cache hit reads only
+the requested extent. A miss reads its dictionary and, if that dictionary
+uses tag 5 or 6 and the first dictionary is absent from cache, the file's
+first dictionary. Each is at most 88 KiB. The Rust reader bounds decoded
+prefix storage at 2 MiB. It sizes its directly mapped cache
 from the largest prefix declared in the directory, budgeting at least 32 KiB
-per window for four local dictionaries. The cache holds every window of a
+per window for four local dictionaries. For a trained dictionary it also
+allows 32 KiB for decoder tables. The first lookup uses the decoded
+dictionary bytes directly. After a successful read it keeps those bytes.
+On a second lookup it prepares the dictionary once, charges the allocation
+and checks the prepared size against the dictionary length plus the table
+allowance. Each selected frame must identify its declared trained dictionary. The cache holds every window of a
 writer-produced archive with up to 36 windows. Longer archives use at most
 56 KiB per window. A cache hit reads only the selected extent.
 
-Opening the archive validates the directory frame, including its schema and
-CRC. Each dense extent occupies exactly 30 bytes. The reader checks the
-canonical vector count, row and field lengths, and the four allowed tags as
-it loads the three little-endian integers. Opens under an enclosing decode
-or encode-work budget use the general canonical decoder to preserve those
-charges. Directories above the canonical decoder’s uncapped allocation
-range also use the general decoder.
-The reader lazily allocates a zstd decoder and reuses its workspace across
-point reads. Each frame uses only its declared prefix. The reader checks
-the length and checksum of each extent it restores. The caller supplies
+Opening validates the directory schema, layout, CRC, canonical vector
+lengths, row widths and tags. The row count follows from the byte-vector
+length and fixed stride. A partial row, a nonminimal width or an overflowing
+sum of stored lengths is invalid. The final end offset must be the start of
+the directory. The Rust reader expands the rows to offsets once on open.
+Under a decode or encode-work budget it also uses the canonical typed
+decoder to account for the byte vector. Large indexes share one allocation
+budget across the vector and the expanded rows. The reader lazily allocates
+a zstd decoder and reuses it across point reads. Each frame uses only its
+declared prefix. The reader checks the length and checksum of each extent
+it restores. The caller supplies
 a maximum wire length per lookup.
 
 ### Streaming media compression

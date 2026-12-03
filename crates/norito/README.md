@@ -197,7 +197,8 @@ path while keeping outputs deterministic:
   `norito::wire_archive::write`. Open the file with
   `norito::wire_archive::WireArchive::open` and use
   `read(ordinal, max_wire_len)` to retrieve the exact bytes. A lookup reads
-  one record and, on a dictionary cache miss, one prefix of up to 88 KiB.
+  one record. On a cache miss it also reads the record's dictionary and,
+  when needed, the archive's first dictionary. Each is at most 88 KiB.
   Up to 64 neighboring records can share that prefix. The writer uses a
   shared dictionary when it saves more bytes than separate 16-record group
   dictionaries, counting the stored dictionaries in both totals. The reader
@@ -210,21 +211,19 @@ path while keeping outputs deterministic:
   frame with `decode_from_bytes::<SignedBlock>`, and use `encode_wire()` when
   the caller requests signed wire. The example checks restored wire equality.
 
-  On 13,941 distinct committed blocks from 76 local four-validator banking
-  and Mochi runs, the indexed signed wires occupy **37,924,313 bytes**, down
-  from 38,969,990. That includes the stored dictionaries, indexes and footers.
-  Of 258 files, 234 shrank, 23 tied and one grew by 12 bytes. The files occupied
-  38,477,824 allocated bytes on the benchmark APFS volume. An independent
-  decoder matched all 13,941 capture-time SHA-256 hashes across 257,490,679
-  signed bytes and compared 13,810 blocks with their original Kura files.
+  On 13,941 committed blocks from 76 local banking and Mochi runs, the same
+  100 chain-local archives fell from 35,788,515 to **34,517,540 bytes**,
+  including dictionaries, indexes and footers. Every restored wire matched
+  its capture-time SHA-256 across 257,490,679 signed bytes.
 
-  In two paired release runs of 97,587 shuffled reads per version, resident
-  medians averaged 2.21 µs before and 2.90 µs after. The corresponding p95
-  values were 9.00 and 8.54 µs. Opening a resident archive took 0.79 µs
-  at the median, down from 12.54 µs. Opening and returning the first block
-  took 51.17 µs, versus 50.88 µs. On the longest chain (2,153 blocks in
-  one file), the median open and first read with macOS file caching bypassed
-  took 521 µs, down from 944 µs.
+  The writer packs runs of length-one byte fields and lowercase hexadecimal
+  digits before dictionary training and compression. Windows where a majority
+  of records benefit use independent dictionaries. On this corpus a fresh
+  reader needs at most one dictionary and the requested record. The
+  `RecordDirectoryV1` index carries the original wire length for packed
+  records. Reads enforce that length limit and verify the restored wire's
+  checksum. Regenerate indexed exports from their original signed wires
+  when adopting this layout.
 
   Reproduce the signed-wire and dense-frame comparison on the three-block
   fixture with
