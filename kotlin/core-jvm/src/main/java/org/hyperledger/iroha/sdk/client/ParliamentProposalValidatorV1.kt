@@ -17,11 +17,13 @@ internal object ParliamentProposalValidatorV1 {
     private val U64_MAX = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE)
     private val FIRST_RELEASE_MAX_EXACT_JSON_U64 = BigInteger("9007199254740991")
     private const val SCCP_GOVERNANCE_MAX_ENTRIES = 16
+    private val tonNetworks = setOf("ton_mainnet", "ton_testnet")
     private val SCCP_EXTERNAL_NETWORKS =
         listOf(
             "ethereum_mainnet",
             "bsc_mainnet",
             "ton_mainnet",
+            "ton_testnet",
         )
 
     // Rust enum declaration order fixes the canonical subject-revision list.
@@ -236,7 +238,7 @@ internal object ParliamentProposalValidatorV1 {
             "register_route" -> {
                 val word = sccpDeployment(value["deployment"], requireNotNull(network), "$label.deployment")
                 sccpCommitteePin(value["initial_committee"], "$label.initial_committee")
-                val bits = if (network == "ton_mainnet") 96 else 128
+                val bits = if (network in tonNetworks) 96 else 128
                 sccpAmount(
                     value["max_wrapped_supply"],
                     "$label.max_wrapped_supply",
@@ -283,7 +285,7 @@ internal object ParliamentProposalValidatorV1 {
                 bytes(value["profile_hash"], 32, "$label.profile_hash", true)
             }
             "install_trusted_checkpoint" -> {
-                require(network != "ton_mainnet") { "$label.network cannot be TON; its light client reads no checkpoints" }
+                require(network !in tonNetworks) { "$label.network cannot be TON; its light client reads no checkpoints" }
                 sccpCheckpoint(value["checkpoint"], "$label.checkpoint")
             }
             "attest_deployment_progress" -> sccpProgress(value["at"], "$label.at")
@@ -324,13 +326,13 @@ internal object ParliamentProposalValidatorV1 {
         val record = objectValue(value, label)
         exact(record, setOf("family", "deployment"), label)
         val body = objectValue(record["deployment"], "$label.deployment")
-        if (record["family"] == "evm" && network != "ton_mainnet") {
+        if (record["family"] == "evm" && network !in tonNetworks) {
             exact(body, setOf("address", "runtime_code_hash"), "$label.deployment")
             val address = bytes(body["address"], 20, "$label.deployment.address", true)
             bytes(body["runtime_code_hash"], 32, "$label.deployment.runtime_code_hash", false)
             return ByteArray(12) + address
         }
-        if (record["family"] == "ton" && network == "ton_mainnet") {
+        if (record["family"] == "ton" && network in tonNetworks) {
             exact(body, setOf("master_account", "minter_code", "wallet_code", "bucket_code"), "$label.deployment")
             val word = bytes(body["master_account"], 32, "$label.deployment.master_account", true)
             for (field in listOf("minter_code", "wallet_code", "bucket_code")) {
@@ -375,7 +377,7 @@ internal object ParliamentProposalValidatorV1 {
             "$label.network must match the action network"
         }
         for (field in jsonFields) {
-            val derived = network == "ton_mainnet" && field in setOf("ws_bound_ms", "checkpoint_stride")
+            val derived = network in tonNetworks && field in setOf("ws_bound_ms", "checkpoint_stride")
             sccpUint(params[field], "$label.$field", if (derived) 0 else 1, if (derived) 0 else JSON_SAFE_MAX)
         }
         for (field in u32Fields) sccpUint(params[field], "$label.$field", 1, 0xffff_ffffL)
@@ -486,7 +488,7 @@ internal object ParliamentProposalValidatorV1 {
     private fun sccpSubjectOrder(
         subject: String,
         network: String?,
-    ): Int = SCCP_SUBJECTS.indexOf(subject) * 4 + if (network == null) 0 else SCCP_EXTERNAL_NETWORKS.indexOf(network) + 1
+    ): Int = SCCP_SUBJECTS.indexOf(subject) * (SCCP_EXTERNAL_NETWORKS.size + 1) + if (network == null) 0 else SCCP_EXTERNAL_NETWORKS.indexOf(network) + 1
 
     private fun sccpExternalNetwork(
         value: Map<String, Any?>,
