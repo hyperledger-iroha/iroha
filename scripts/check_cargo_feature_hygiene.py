@@ -90,7 +90,7 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
         "json": ("norito/json",),
         "node-crypto": ("application", "consensus", "gost", "sm", "rayon"),
         # The batch API uses wire suites in every build. Only PQC builds enable the backend.
-        "pqc": ("soranet_pq/pqc", "soranet_pq/simd"),
+        "pqc": ("soranet_pq/pqc", "soranet_pq/simd", "iroha_aigis/crypto", "iroha_aigis/simd"),
         "rand": (),
         "rayon": ("dep:rayon",),
         "sm": (
