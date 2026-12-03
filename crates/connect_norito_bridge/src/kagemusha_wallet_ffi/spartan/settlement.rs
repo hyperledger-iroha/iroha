@@ -59,6 +59,41 @@ pub unsafe extern "C" fn connect_norito_kagemusha_spartan_unload_settlement_v1(
     }
 }
 
+/// Return the exact IssueLoad instruction only after the native owner has durably reserved it.
+/// Read only when selector is zero and the two amount limbs are zero.
+///
+/// # Safety
+/// Slot and request address 32-byte inputs, and output is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn connect_norito_kagemusha_spartan_prepare_ledger_load_v1(
+    handle: u64,
+    slot: *const u8,
+    request: *const u8,
+    selector: u32,
+    amount_low: u64,
+    amount_high: u64,
+    out: *mut WalletResult,
+) -> i32 {
+    unsafe {
+        exports::output(out, || {
+            let amount = u128::from(amount_low) | (u128::from(amount_high) << 64);
+            let amount = match (selector, amount) {
+                (0, 0) => None,
+                (1, 1..) => Some(amount),
+                _ => return Err(Failure::code(INVALID)),
+            };
+            call(
+                handle,
+                Action::PrepareLedgerLoad {
+                    slot: fixed32(slot)?,
+                    request: fixed32(request)?,
+                    amount,
+                },
+            )
+        })
+    }
+}
+
 /// Verify finality for the account-signed activation or read its retained outcome with an empty proof.
 ///
 /// # Safety

@@ -16,7 +16,8 @@ public struct KagemushaSpartanAccountOriginalsV1: Sendable {
 }
 
 /// Experimental proof backend sharing the admitted wallet's exclusive hardware custody owner.
-public final class KagemushaSpartanWalletV1: @unchecked Sendable {
+public final class KagemushaSpartanWalletV1: KagemushaWalletCleanupResourceV1, @unchecked Sendable {
+  var cleanupLease: (any KagemushaWalletCleanupLeaseV1)? { owner }
   private let owner: KagemushaWalletNativeLeaseV1
   private let driver: KagemushaSpartanDriverV1
   public let parameterId: Data
@@ -45,6 +46,14 @@ public final class KagemushaSpartanWalletV1: @unchecked Sendable {
       } }
     }
     return try .init(reply)
+  }
+
+  /// Recover the released claim and its deployment pins from this same Native custody slot.
+  public func unloadInstruction(operationId: Data) throws -> KagemushaSpartanUnloadInstructionV1 {
+    guard !retainedOutputsOnly, case let .released(claim) = try output(operationId: operationId, part: .unloadClaim) else {
+      throw KagemushaWalletErrorV1.invalidInput
+    }
+    return try .init(operationId: operationId, claim: claim, activation: bootstrapActivation())
   }
 
   /// Check finality for this exact account-signed activation, or read its durable decision with an empty proof.
@@ -179,6 +188,35 @@ public final class KagemushaSpartanWalletV1: @unchecked Sendable {
 
   /// Prepare the initial native wallet state from its account-authorized enrollment.
   public func prepareBootstrap() throws -> KagemushaSpartanReviewV1 { try prepareOwned(.bootstrap, []) }
+
+  /// Durably reserve this debit before asking the account owner to sign the returned instruction.
+  public func prepareLedgerLoad(requestId: Data, amount: KagemushaWalletUInt128V1) throws -> Data {
+    guard amount.low != 0 || amount.high != 0 else { throw KagemushaWalletErrorV1.invalidInput }
+    guard let original = try ledgerLoadPlan(requestId: requestId, amount: amount) else {
+      throw KagemushaWalletErrorV1.invalidNativeOutput
+    }
+    return original
+  }
+
+  /// Observe a request after an interrupted publication without reserving a new debit.
+  public func preparedLedgerLoad(requestId: Data) throws -> Data? {
+    try ledgerLoadPlan(requestId: requestId, amount: nil)
+  }
+
+  private func ledgerLoadPlan(requestId: Data, amount: KagemushaWalletUInt128V1?) throws -> Data? {
+    guard !retainedOutputsOnly, requestId.count == 32, requestId.contains(where: { $0 != 0 })
+    else { throw KagemushaWalletErrorV1.invalidInput }
+    let handle = try owner.handle()
+    let function = try driver.prepareLedgerLoadFunction()
+    let reply = try driver.call { out in
+      slotId.withUnsafeBytes { slot in requestId.withUnsafeBytes { request in
+        function(handle, slot.bindMemory(to: UInt8.self).baseAddress, request.bindMemory(to: UInt8.self).baseAddress, amount == nil ? 0 : 1, amount?.low ?? 0, amount?.high ?? 0, out)
+      } }
+    }
+    try reply.requireShape(status: 109)
+    guard reply.bytes.count <= 65_536 else { throw KagemushaWalletErrorV1.invalidNativeOutput }
+    return reply.bytes.isEmpty ? nil : reply.bytes
+  }
 
   /// Load only after Native verifies the supplied receipt and its canonical chain finality.
   public func prepareLoad(receiptOriginal: Data, finalityOriginal: Data) throws -> KagemushaSpartanReviewV1 {
@@ -521,7 +559,10 @@ public final class KagemushaSpartanWalletV1: @unchecked Sendable {
 }
 
 /// Retained installed backend before the existing account signs Native's fresh challenge.
-public final class KagemushaSpartanRuntimeV1: @unchecked Sendable {
+public final class KagemushaSpartanRuntimeV1: KagemushaWalletCleanupResourceV1, @unchecked Sendable {
+  var cleanupLease: (any KagemushaWalletCleanupLeaseV1)? {
+    lock.lock(); defer { lock.unlock() }; return lease
+  }
   private let lock = NSLock()
   private var lease: KagemushaWalletNativeLeaseV1?
   private let driver: KagemushaSpartanDriverV1
@@ -1052,6 +1093,11 @@ fileprivate final class KagemushaSpartanDriverV1: @unchecked Sendable {
     }
     return function
   }
+  typealias PrepareLedgerLoad = @convention(c) (UInt64, UnsafePointer<UInt8>?, UnsafePointer<UInt8>?, UInt32, UInt64, UInt64, UnsafeMutablePointer<Output>?) -> Int32
+  func prepareLedgerLoadFunction() throws -> PrepareLedgerLoad {
+    guard let function = NoritoNativeBridge.shared.resolveNativeSymbol("connect_norito_kagemusha_spartan_prepare_ledger_load_v1", as: PrepareLedgerLoad.self) else { throw KagemushaWalletErrorV1.bridgeUnavailable }
+    return function
+  }
   typealias ActivationSettlement = @convention(c) (UInt64, UnsafePointer<UInt8>?, UnsafePointer<UInt8>?, Int, UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<Output>?) -> Int32
   func activationSettlementFunction() throws -> ActivationSettlement {
     guard let function = NoritoNativeBridge.shared.resolveNativeSymbol("connect_norito_kagemusha_spartan_activation_settlement_v1",
@@ -1147,6 +1193,22 @@ public struct KagemushaSpartanUnloadSettlementV1: Equatable, Sendable {
       (height == 0) == block.allSatisfy({ $0 == 0 }), !accepted || (height > 0 && paid),
       b[74] == 1 || epoch == 0, requiredHeight == nil || wireHeight > 0
     else { throw KagemushaWalletErrorV1.invalidNativeOutput }
+  }
+}
+
+/// A released Control claim with the ledger pins of its originating wallet.
+public struct KagemushaSpartanUnloadInstructionV1: Sendable {
+  public let operationId, original, schemeId, assetDigest, manifestDigest: Data
+  fileprivate init(operationId: Data, claim: Data, activation: KagemushaSpartanActivationV1) {
+    self.operationId = operationId
+    original = claim
+    schemeId = activation.schemeId
+    assetDigest = activation.assetDigest
+    manifestDigest = activation.manifestDigest
+  }
+
+  public func instructionFrame() throws -> TransactionInstructionFrame {
+    try .kagemushaSpartanUnload(scheme: schemeId, asset: assetDigest, manifestDigest: manifestDigest, claim: original)
   }
 }
 

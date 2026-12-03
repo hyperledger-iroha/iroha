@@ -62,6 +62,7 @@ wallet_symbols=(
   connect_norito_kagemusha_spartan_credit_status_v1
   connect_norito_kagemusha_spartan_epoch_v1
   connect_norito_kagemusha_spartan_activation_settlement_v1
+  connect_norito_kagemusha_spartan_prepare_ledger_load_v1
   connect_norito_kagemusha_spartan_unload_settlement_v1
   connect_norito_kagemusha_spartan_issue_open_request_v1
   connect_norito_kagemusha_spartan_install_blacklist_v1
