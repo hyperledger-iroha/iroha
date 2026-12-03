@@ -4871,11 +4871,12 @@ fn authority_fee_asset_id(
     world: &impl WorldReadOnly,
     authority: &AccountId,
     route_dataspace_id: Option<DataSpaceId>,
+    private_fee_scope: Option<DataSpaceId>,
     charge: &FeeChargeBound,
 ) -> Result<AssetId, crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>> {
     if charge.kind == FeeChargeKind::Nexus {
-        let scope = root_fees::private_scope(world, route_dataspace_id)?
-            .map_or(AssetBalanceScope::Global, AssetBalanceScope::Dataspace);
+        let scope =
+            private_fee_scope.map_or(AssetBalanceScope::Global, AssetBalanceScope::Dataspace);
         return Ok(AssetId::with_scope(
             charge.asset_definition_id.clone(),
             authority.clone(),
@@ -4919,11 +4920,10 @@ fn evaluate_nexus_fee_admission_payload(
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
     let fees = root_fees::effective(world, captured_fees)?;
+    let private_fee_scope = fees.private_scope(route_dataspace_id)?;
     // TODO: Private sponsorship needs vaults with exact dataspace custody. Public
     // sponsor-program identifiers alone cannot authorize a private monetary debit.
-    if root_fees::private_scope(world, route_dataspace_id)?.is_some()
-        && payload.fee_payment.sponsor_program().is_some()
-    {
+    if private_fee_scope.is_some() && payload.fee_payment.sponsor_program().is_some() {
         return Err(NexusFeeAdmissionError::ConfigInvalid(
             "private-root fee sponsors require a scoped vault owner".into(),
         )
@@ -4932,9 +4932,9 @@ fn evaluate_nexus_fee_admission_payload(
     let (tx_bytes_len, instruction_count, gas_used) =
         generic_carrier::fee_bound(world, payload, zk_gas)?;
     let mut charges = Vec::with_capacity(2);
-    let fee = compute_nexus_fee_amount(fees, tx_bytes_len, instruction_count, gas_used)
+    let fee = compute_nexus_fee_amount(captured_fees, tx_bytes_len, instruction_count, gas_used)
         .map_err(validation_fail_to_nexus_fee_admission_error)?;
-    let asset_definition_id = root_fees::currency(world, fees, observation_time_ms)?;
+    let asset_definition_id = fees.currency()?;
     if !fee.is_zero() {
         charges.push(FeeChargeBound {
             kind: FeeChargeKind::Nexus,
@@ -4942,7 +4942,10 @@ fn evaluate_nexus_fee_admission_payload(
             max_bound: fee,
         });
     }
-    if !pipeline.gas.accepted_assets.is_empty() && fees.per_gas_unit_fee.is_zero() && gas_used > 0 {
+    if !pipeline.gas.accepted_assets.is_empty()
+        && captured_fees.per_gas_unit_fee.is_zero()
+        && gas_used > 0
+    {
         let (asset_definition_id, _definition, units_per_gas) =
             resolve_pipeline_gas_quote_asset(world, pipeline, payload, validate_charge_limits)?;
         let max_bound = Quantity::from(u128::from(gas_used) * u128::from(units_per_gas));
@@ -4964,8 +4967,13 @@ fn evaluate_nexus_fee_admission_payload(
             let mut required_by_asset = BTreeMap::<AssetId, Quantity>::new();
             let mut authority_charge_assets = BTreeMap::new();
             for charge in &charges {
-                let payer_asset =
-                    authority_fee_asset_id(world, &payload.authority, route_dataspace_id, charge)?;
+                let payer_asset = authority_fee_asset_id(
+                    world,
+                    &payload.authority,
+                    route_dataspace_id,
+                    private_fee_scope,
+                    charge,
+                )?;
                 authority_charge_assets.insert(charge.kind, payer_asset.clone());
                 let current = required_by_asset
                     .get(&payer_asset)
@@ -5991,15 +5999,14 @@ impl Executor {
         instruction_count: usize,
         gas_used: u64,
     ) -> Result<(), ValidationFail> {
-        Self::validate_root_fee_policy(state_transaction)?;
         let original_parameters = root_fees::execution_parameters(state_transaction).clone();
-        let original_fees = root_fees::captured_execution_policy(
+        let cfg = root_fees::captured_execution_policy(
             &original_parameters,
             &state_transaction.nexus.fees,
         )
         .map_err(|reason| ValidationFail::InternalError(reason.into()))?;
-        let cfg = match root_fees::effective(&state_transaction.world, original_fees) {
-            Ok(cfg) => cfg,
+        let fees = match root_fees::effective(&state_transaction.world, cfg) {
+            Ok(fees) => fees,
             Err(error) => {
                 return Err(match error {
                     crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
@@ -6011,22 +6018,9 @@ impl Executor {
                 });
             }
         };
-        let private_scope = match root_fees::private_scope(
-            &state_transaction.world,
-            state_transaction.current_dataspace_id,
-        ) {
-            Ok(scope) => scope,
-            Err(error) => {
-                return Err(match error {
-                    crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
-                        state_transaction.defer_execution(reason)
-                    }
-                    crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
-                        nexus_fee_admission_error_to_validation_fail(error)
-                    }
-                });
-            }
-        };
+        let private_scope = fees
+            .private_scope(state_transaction.current_dataspace_id)
+            .map_err(nexus_fee_admission_error_to_validation_fail)?;
         if private_scope.is_some() && sponsor.is_some() {
             return Err(ValidationFail::NotPermitted(
                 "private-root fee sponsors require a scoped vault owner".into(),
@@ -6041,11 +6035,7 @@ impl Executor {
         } else {
             NexusFeePayer::Payer
         };
-        let asset_def = match root_fees::currency(
-            &state_transaction.world,
-            cfg,
-            state_transaction.block_unix_timestamp_ms(),
-        ) {
+        let asset_def = match fees.currency() {
             Ok(asset) => asset,
             Err(error) => {
                 return Err(match error {

@@ -35,6 +35,9 @@ pub enum Command {
     /// Show the committed attempt and its outstanding schedule.
     Plan(driver::Plan),
     /// Submit the citizens' outstanding actions until the attempt is terminal.
+    #[command(
+        after_help = "Use the same citizen directory on every restart. The driver retains each seat's credential, signed actions, and ballot choice there. After a peer acknowledges a ballot with HTTP 202, the driver watches the public board for inclusion. If the peer loses its queued ballot before commitment, that vote can remain absent through closure. A lost acknowledgment can cause another submission with the same choice and nullifier.\n\nSpecify the same-release wallet executables with --credential-draft-bin and --ballot-wallet-bin if they are outside PATH. The global --fee-payer selection applies to citizen actions and operator keepalive transactions."
+    )]
     Drive(driver::Drive),
     /// Advance an idle chain with bounded, signed log transactions.
     Keepalive(keepalive::Keepalive),

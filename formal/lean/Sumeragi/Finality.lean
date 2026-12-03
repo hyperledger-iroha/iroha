@@ -16,7 +16,8 @@ structure Observations {c : Committee} (h : History c) (r : Liveness.Trace)
     ∃ q : Quorum c, ∀ k ∈ q, ∃ i, h.events k i = .commit v x
   install : ∀ {t p v x}, online p → r t (.committed p v x) → By r t (.qc .commit p v x)
 
-private theorem Observations.certificate {c : Committee} {h : History c}
+/-- An installation observed by an online honest peer has an original exact-quorum CommitQC. -/
+theorem Observations.certificate {c : Committee} {h : History c}
     {r : Liveness.Trace} {online : Nat → Prop} (obs : Observations h r online)
     {p v x deadline} (running : online p) (applied : By r deadline (.committed p v x)) :
     CommitQC h v x := by

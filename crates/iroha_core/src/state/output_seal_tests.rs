@@ -166,6 +166,31 @@ fn metadata(
 }
 
 #[test]
+fn ordinary_attachment_reuse_still_rejects_a_later_signature_on_the_same_proposal() {
+    let (state, mut source) = seal_fixture();
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    block
+        .execute_and_seal_ordinary_outputs(&mut source, None, metadata)
+        .unwrap();
+    block.verify_execution_output_seal(&source).unwrap();
+
+    let mut changed = source.clone();
+    changed.sign(iroha_test_samples::BOB_KEYPAIR.private_key(), 5);
+    assert_eq!(changed.hash(), source.hash());
+    assert_ne!(
+        changed.executed_block_wire_identity().unwrap(),
+        source.executed_block_wire_identity().unwrap()
+    );
+    assert!(
+        block
+            .verify_execution_output_seal(&changed)
+            .unwrap_err()
+            .contains("attachment changed")
+    );
+    block.verify_execution_output_seal(&source).unwrap();
+}
+
+#[test]
 fn actual_three_phase_seal_keeps_proposal_and_exact_wire_and_blocks_publication() {
     let (state, mut source) = seal_fixture();
     let header = source.header();

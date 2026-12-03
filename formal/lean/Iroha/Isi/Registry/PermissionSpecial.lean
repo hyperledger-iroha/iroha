@@ -82,20 +82,22 @@ def Special.catalog (s : Special) (k : Nat × Nat) : Option Manifest :=
   | none, some m, some id => if id == s.c10Profile then some m else none
   | _,_,_ => none
 
+/-- The executor wraps failed retained-binding and declaration-catalog lookups, and typed
+contract grant decoding, in ValidationFail::NotPermitted. -/
 def Special.retained (s : Special) (l : Ledger) (addr : Nat) :
     Except Err (Manifest × Iroha.Isi.Account.Contract.Owner) := do
-  let b ← someE (s.contracts.bindings addr) .policy
-  ensureE (b.subject == s.contracts.subjectId addr && b.lifecycle.valid) .policy
-  ensureE (l.account b.subject) .policy
-  ensureE (b.lifecycle.active == s.contracts.instances addr) .policy
-  let hash ← someE b.lifecycle.retained .policy
-  let space ← someE (s.addressSpace addr) .malformed
-  let m ← someE (s.catalog (space, hash)) .policy
+  let b ← someE (s.contracts.bindings addr) .unauthorized
+  ensureE (b.subject == s.contracts.subjectId addr && b.lifecycle.valid) .unauthorized
+  ensureE (l.account b.subject) .unauthorized
+  ensureE (b.lifecycle.active == s.contracts.instances addr) .unauthorized
+  let hash ← someE b.lifecycle.retained .unauthorized
+  let space ← someE (s.addressSpace addr) .unauthorized
+  let m ← someE (s.catalog (space, hash)) .unauthorized
   return (m, b.lifecycle.owner)
 
 def contractAuthority (s : Special) (l : Ledger) (z : Authz) (genesis : Bool)
     (a : AccountId) (p : Perm) : Except Err Bool := do
-  let (addr,key) ← someE (s.contractPayload p) .malformed
+  let (addr,key) ← someE (s.contractPayload p) .unauthorized
   if p.name == "CanInvokeContractEntrypoint" then
     let name := s.text key
     ensureE (["hajimari","始まり","kaizen","改善"].contains name) .unauthorized

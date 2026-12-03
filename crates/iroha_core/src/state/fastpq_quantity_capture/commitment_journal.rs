@@ -106,15 +106,11 @@ impl QuantityCommitmentJournal {
         if pending.entries.is_empty() {
             return;
         }
-        let Some(backing) = pending.parent_backing.take() else {
-            self.invalid = true;
-            return;
-        };
+        let backing = pending.parent_backing.take();
         if self
             .entries
-            .len()
-            .checked_add(pending.entries.len())
-            .is_none_or(|count| count > backing.capacity())
+            .merged_len(&pending.entries)
+            .is_none_or(|count| count > self.entries.capacity_after(backing.as_ref()))
         {
             self.invalid = true;
             return;
@@ -147,9 +143,10 @@ fn buffer_error(error: ChargedBufferError) -> PrepareError {
 pub(super) struct PreparedQuantityJournal {
     hash: Hash,
     before: Option<FastpqExecutionEffectCommitmentV1>,
+    pending_len: usize,
     row: Entry,
-    pending_backing: ChargedBuffer<(Hash, Entry)>,
-    parent_backing: ChargedBuffer<(Hash, Entry)>,
+    pending_backing: Option<ChargedBuffer<(Hash, Entry)>>,
+    parent_backing: Option<ChargedBuffer<(Hash, Entry)>>,
     pub(super) write_plan: Option<QuantityWritePlan<QuantityWriteKey, Quantity>>,
 }
 
@@ -197,11 +194,9 @@ impl PreparedQuantityJournal {
             .ok_or_else(|| PrepareError::Deferred(AllocationRefusal::DemandOverflow.into()))?;
         let parent_capacity = parent
             .entries
-            .len()
-            .checked_add(pending_capacity)
+            .merged_len(&pending.entries)
+            .and_then(|size| size.checked_add(usize::from(before.is_none())))
             .ok_or_else(|| PrepareError::Deferred(AllocationRefusal::DemandOverflow.into()))?;
-        let pending_backing = ChargedBuffer::new(pending_capacity, budget).map_err(buffer_error)?;
-        let parent_backing = ChargedBuffer::new(parent_capacity, budget).map_err(buffer_error)?;
         let max_ports = kinds
             .len()
             .checked_mul(2)
@@ -212,12 +207,24 @@ impl PreparedQuantityJournal {
                 _ => PrepareError::Unsupported(QuantityCaptureIssue::InvalidFacts),
             },
         )?;
+        // Original mandatory permits and the pending table take precedence over
+        // spare capacity for future transactions on the same physical pool.
+        let pending_backing = if pending_capacity > pending.entries.capacity_after(None) {
+            Some(ChargedBuffer::new(pending_capacity, budget).map_err(buffer_error)?)
+        } else {
+            None
+        };
+        let parent_backing = parent
+            .entries
+            .prepare_growth(pending.parent_backing.as_ref(), parent_capacity, budget)
+            .map_err(buffer_error)?;
         if !state.quantity_pre_state_matches(&write_plan) {
             return Err(QuantityCaptureIssue::InvalidFacts.into());
         }
         Ok(Self {
             hash,
             before,
+            pending_len: pending.entries.len(),
             row: Entry {
                 commitment,
                 baseline,
@@ -235,14 +242,93 @@ impl PreparedQuantityJournal {
     ) -> Result<(), QuantityCaptureIssue> {
         let parent = &state.block_fastpq_quantity_candidate.commitments;
         let pending = &mut state.pending_fastpq_quantity_candidate.commitments;
-        if self.row.baseline.as_ref() != parent.get(&self.hash)
+        if self.pending_len != pending.entries.len()
+            || self.row.baseline.as_ref() != parent.get(&self.hash)
             || self.before.as_ref() != pending.get(&self.hash).or_else(|| parent.get(&self.hash))
         {
             return Err(QuantityCaptureIssue::InterruptedScope);
         }
-        pending.entries.grow(self.pending_backing);
+        if let Some(backing) = self.pending_backing {
+            pending.entries.grow(backing);
+        }
         pending.entries.insert_reserved(self.hash, self.row);
-        pending.parent_backing = Some(self.parent_backing);
+        if let Some(backing) = self.parent_backing {
+            pending.parent_backing = Some(backing);
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroha_crypto::HashOf;
+    use iroha_data_model::{
+        NetworkId,
+        fastpq::{
+            FastpqSourceExecutionKindV1, FastpqSourceRouteV1, FastpqSourceStatementContextV1,
+        },
+    };
+    use iroha_model_base::topology::DataSpaceId;
+
+    fn original(hash: Hash) -> FastpqExecutionEffectCommitmentV1 {
+        FastpqExecutionEffectCommitmentV1::new(FastpqExecutionEffectContextV1 {
+            source: FastpqSourceStatementContextV1 {
+                network_id: NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+                    Hash::new(b"genesis"),
+                )),
+                height: 1,
+            },
+            entry: FastpqSourceExecutionEntryV1 {
+                entry_hash: hash,
+                execution_kind: FastpqSourceExecutionKindV1::ExecutionCall,
+                route: FastpqSourceRouteV1::Unrouted,
+                dataspace_id: DataSpaceId::UNIVERSAL,
+            },
+        })
+    }
+
+    #[test]
+    fn spare_parent_credit_only_accepts_children_with_the_original_baseline() {
+        let pool = AllocationBudget::new(16 * size_of::<(Hash, Entry)>());
+        let mut parent = QuantityCommitmentJournal::default();
+        parent
+            .entries
+            .grow(QuantityArchiveMap::reserve(2, &pool).unwrap());
+        let first = Hash::new([1]);
+        let second = Hash::new([2]);
+        let child = |key, baseline| {
+            let mut child = QuantityCommitmentJournal::default();
+            child
+                .entries
+                .grow(QuantityArchiveMap::reserve(1, &pool).unwrap());
+            child.entries.insert_reserved(
+                key,
+                Entry {
+                    commitment: original(key),
+                    baseline,
+                },
+            );
+            child
+        };
+        parent.apply(child(first, None));
+        parent.apply(child(second, None));
+        assert_eq!(parent.entry_count(), 2);
+        assert!(!parent.is_invalid());
+        parent.apply(child(first, Some(original(first))));
+        assert!(!parent.is_invalid());
+        parent.apply(child(first, Some(original(second))));
+        assert!(parent.is_invalid());
+        assert_eq!(parent.get(&first), Some(&original(first)));
+
+        // A funded child row cannot also pay for expanding the parent.
+        let mut full = QuantityCommitmentJournal::default();
+        full.entries
+            .grow(QuantityArchiveMap::reserve(1, &pool).unwrap());
+        full.apply(child(first, None));
+        full.apply(child(second, None));
+        assert!(full.is_invalid());
+        assert_eq!(full.get(&second), None);
+        assert_eq!(full.get(&first), Some(&original(first)));
     }
 }

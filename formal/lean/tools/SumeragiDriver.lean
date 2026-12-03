@@ -1,0 +1,45 @@
+import Lean
+import Sumeragi.CommitInstall
+import Sumeragi.CommitApply
+import Sumeragi.CommitWorker
+import Sumeragi.CertifiedApply
+import Sumeragi.DriverPipeline
+import Sumeragi.DriverTimeoutReservation
+import Sumeragi.DriverPrepareSigning
+import Sumeragi.DriverTick
+import Sumeragi.DriverCommitLock
+import Sumeragi.DriverOutbox
+import Sumeragi.DriverVoteRoute
+import Sumeragi.DriverTransport
+import Sumeragi.DriverVoteFrame
+import Sumeragi.ReceiveVote
+import Sumeragi.VoteIngress
+import Sumeragi.VotePreimage
+
+/-! Complete queue/barrier methods and the branch/stage programs interpreted in the
+reducer and driver pipeline. The checker separately pins their complete callers. -/
+open Sumeragi
+
+def main : IO Unit := do
+  let routing := [
+    ("commitWitnessLimit", "pub const MAX_CONTROL_WITNESS_BYTES: usize = " ++ toString CertifiedApply.witnessLimit ++ ";"),
+    ("receiveSigTag", "pub const TAG_SIG: &[u8] = b\"" ++ VotePreimage.signTag ++ "\";"),
+    ("receivePrepareKind", "pub const KIND_PREPARE: u8 = 0x0" ++ toString (VotePreimage.kindByte .prepare) ++ ";"),
+    ("receiveCommitKind", "pub const KIND_COMMIT: u8 = 0x0" ++ toString (VotePreimage.kindByte .commit) ++ ";"),
+    ("receiveHashBytes", "pub const fn as_bytes(&self) -> &[u8;32] { &self.0 }"),
+    ("timeoutAttempt", DriverTimeoutReservation.signTimeoutRust),
+    ("buildTimeout", DriverTimeoutReservation.buildTimeoutRust),
+    ("recordSnapshot", DriverTimeoutReservation.persistRust),
+    ("dispatchTick", DriverTick.dispatchTickRust),
+    ("actionInventory", String.intercalate " " DriverBarrier.actionNames),
+    ("routeRecord", DriverPipeline.routeRecordRust), ("routeHeld", DriverPipeline.routeHeldRust),
+    ("completeAck", DriverPipeline.completeOkRust), ("completeFailure", DriverPipeline.completeErrRust),
+    ("installHighQC", DriverCommitLock.installRust),
+    ("localKey", DriverOutbox.localKeyRust), ("timeoutRecipients", DriverOutbox.membersRust),
+    ("enqueueSend", DriverOutbox.sendRust), ("drainOutputs", DriverOutbox.drainRust),
+    ("outputLimit", DriverOutbox.limitRust), ("clearOutputs", DriverOutbox.clearRust),
+    ("recoveryGuard", DriverOutbox.recoveryGuardRust), ("forwardBroadcast", DriverOutbox.broadcastRust),
+    ("fileOrder", DriverPipeline.fileOrderRust)]
+  IO.println (Lean.Json.mkObj ((CommitWorker.rustRules ++ CommitInstall.rustRules ++ CommitApply.rustRules ++ AppliedNotice.rustRules ++ VotePreimage.rustRules ++ VoteIngress.rustRules ++ ReceiveVote.rustRules ++ VotePool.rustRules ++ DriverVoteFrame.rustRules ++ DriverTransport.rustRules ++ DriverVoteRoute.rustRules ++ DriverBarrier.rustRules ++ DriverPersistence.rustRules ++ DriverTick.rustRules ++
+    DriverPrepare.prepareRules ++ DriverTimeoutReservation.restoreRules ++ routing).map
+    (fun (key, text) => (key, Lean.Json.str text)))).compress

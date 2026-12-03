@@ -13795,6 +13795,8 @@ pub struct StateBlockFields<'state> {
     pub chain_id: iroha_model_base::chain::ChainId,
     /// Exact transaction security domain for this block.
     pub network_id: iroha_data_model::NetworkId,
+    /// CPU digests of exact payment preimages derived from this block's signed inputs.
+    prepared_transfer_digests: crate::fastpq::PreparedTransferDigests,
     /// Transfer transcripts recorded for each transaction hash (for FASTPQ witness plumbing).
     fastpq_transcripts: BTreeMap<Hash, Vec<iroha_data_model::fastpq::TransferTranscript>>,
     /// Bounded candidate facts and unsupported-owner poison; never proof authority.
@@ -15424,6 +15426,8 @@ pub struct StateTransaction<'block, 'state> {
     /// Every state transaction snapshots `executor.fuel` at creation, including
     /// transactions that begin with the initial executor and upgrade it later.
     pub(crate) executor_fuel_remaining: u64,
+    /// Immutable payment digest hints for this block.
+    prepared_transfer_digests: &'block crate::fastpq::PreparedTransferDigests,
     /// Block-level transfer transcript accumulator shared across transactions.
     fastpq_transcripts:
         &'block mut BTreeMap<Hash, Vec<iroha_data_model::fastpq::TransferTranscript>>,
@@ -22903,6 +22907,19 @@ macro_rules! world_ro_accessors {
         );
     };
 }
+/// Read the stored numeric specification and supply together under the same World borrow.
+/// The public definition view additionally resolves the independently managed display alias.
+pub(crate) fn asset_quantity_fields<'world>(
+    world: &'world (impl WorldReadOnly + ?Sized),
+    id: &AssetDefinitionId,
+) -> Result<(NumericSpec, &'world Quantity), FindError> {
+    let definition = world
+        .asset_definitions()
+        .get(id)
+        .ok_or_else(|| FindError::AssetDefinition(id.clone()))?;
+    Ok((definition.spec(), definition.total_quantity()))
+}
+
 /// Read-only view over world-level resources.
 ///
 /// Provides accessors to parameters, peers, domains, accounts, assets,
@@ -23687,10 +23704,8 @@ pub trait WorldReadOnly {
     /// # Errors
     /// - Asset definition not found
     fn asset_total_amount(&self, definition_id: &AssetDefinitionId) -> Result<Quantity, FindError> {
-        Ok(self
-            .asset_definition(definition_id)?
-            .total_quantity()
-            .clone())
+        let (_, total) = asset_quantity_fields(self, definition_id)?;
+        Ok(total.clone())
     }
     // NFT-related methods
     /// Get `Nft` immutable view.
@@ -27155,7 +27170,7 @@ impl WorldTransaction<'_, '_> {
         default_asset_value: impl Into<Quantity>,
     ) -> Result<&mut AssetValue, Error> {
         let resolved_id = asset_id.clone();
-        let spec = self.asset_definition(resolved_id.definition())?.spec();
+        let (spec, _) = asset_quantity_fields(self, resolved_id.definition())?;
         self.account(resolved_id.account())?;
         let default_asset_value = default_asset_value.into();
         ensure_asset_quantity_value(&default_asset_value, spec)?;
@@ -27239,21 +27254,16 @@ impl WorldTransaction<'_, '_> {
         amount: &Quantity,
         mint: bool,
     ) -> Result<Quantity, Error> {
-        let spec = self.asset_definition(definition_id)?.spec();
+        let (spec, total) = asset_quantity_fields(self, definition_id)?;
         ensure_asset_quantity_value(amount, spec)?;
-        let definition = self.asset_definition(definition_id)?;
-        ensure_asset_quantity_value(&definition.total_quantity, spec)?;
+        ensure_asset_quantity_value(total, spec)?;
         let new_total = if mint {
-            definition
-                .total_quantity
-                .checked_add(amount)
-                .map_err(|_| MathError::Overflow)?
+            total.checked_add(amount).map_err(|_| MathError::Overflow)?
         } else {
-            if &definition.total_quantity < amount {
+            if total < amount {
                 return Err(MathError::NotEnoughQuantity.into());
             }
-            definition
-                .total_quantity
+            total
                 .checked_sub(amount)
                 .map_err(|_| MathError::NotEnoughQuantity)?
         };
@@ -27313,8 +27323,19 @@ impl WorldTransaction<'_, '_> {
                 SharedDataEvent::from(event)
             })
             .collect();
+        self.project_data_events(&shared_events);
+        self.internal_event_buf.extend(shared_events);
+    }
+
+    /// Publish a fixed batch without allocating a temporary vector of shared owners.
+    pub(crate) fn emit_shared_data_events<const N: usize>(&mut self, events: [SharedDataEvent; N]) {
+        self.project_data_events(&events);
+        self.internal_event_buf.extend(events);
+    }
+
+    fn project_data_events(&mut self, shared_events: &[SharedDataEvent]) {
         let mut axt_policy_dirty = false;
-        for event in &shared_events {
+        for event in shared_events {
             match event.as_ref() {
                 DataEvent::SpaceDirectory(space_event) => {
                     self.handle_space_directory_event(space_event);
@@ -27355,13 +27376,12 @@ impl WorldTransaction<'_, '_> {
         }
         #[cfg(feature = "telemetry")]
         if let Some(telemetry) = self.telemetry {
-            for event in &shared_events {
+            for event in shared_events {
                 telemetry.ingest_data_event(event);
             }
         }
         self.external_event_buf
             .extend(shared_events.iter().cloned().map(EventBox::Data));
-        self.internal_event_buf.extend(shared_events);
     }
     /// Publish the already funded forgery graph without copying accounts or shared shells.
     /// SCCP events have no account/directory projection side effects.
@@ -27402,12 +27422,14 @@ impl WorldTransaction<'_, '_> {
             .asset_definition_domains
             .get(event.origin().definition())
             .cloned();
-        self.emit_events(Some(DataEvent::asset(event, domain)));
+        self.emit_shared_data_events([SharedDataEvent::from(DataEvent::asset(event, domain))]);
     }
     /// Emit an asset-definition event with authoritative persisted domain routing context.
     pub(crate) fn emit_asset_definition_event(&mut self, event: AssetDefinitionEvent) {
         let domain = self.asset_definition_domains.get(event.origin()).cloned();
-        self.emit_events(Some(DataEvent::asset_definition(event, domain)));
+        self.emit_shared_data_events([SharedDataEvent::from(DataEvent::asset_definition(
+            event, domain,
+        ))]);
     }
     /// Refresh cached AXT policies from Space Directory manifests and lane bindings.
     fn refresh_axt_policies_from_directory(&mut self) {
@@ -40273,9 +40295,8 @@ impl<'state> StateBlock<'state> {
     pub fn drain_transfer_transcripts(
         &mut self,
     ) -> BTreeMap<Hash, Vec<iroha_data_model::fastpq::TransferTranscript>> {
-        crate::fastpq::finalize_transfer_transcript_digests_in_map(&mut self.fastpq_transcripts);
-        crate::exec_witness::synchronize_fastpq_transcripts(&self.fastpq_transcripts);
-        mem::take(&mut self.fastpq_transcripts)
+        let pending = self.submit_transfer_transcript_digest_batch();
+        self.drain_transfer_transcripts_with_pending(pending)
     }
     /// Cache the transaction set hash for FASTPQ public inputs.
     pub(crate) fn set_fastpq_tx_set_hash(&mut self, tx_set_hash: [u8; 32]) {
@@ -40981,6 +41002,7 @@ impl<'state> StateBlock<'state> {
             rwa_generated_id_ordinal: 0,
             lifecycle_transition_ordinal: 0,
             executor_fuel_remaining,
+            prepared_transfer_digests: &fields.prepared_transfer_digests,
             fastpq_transcripts: &mut fields.fastpq_transcripts,
             block_fastpq_quantity_candidate: &mut fields.fastpq_quantity_candidate,
             pending_fastpq_quantity_candidate: fastpq_quantity_capture::QuantityCandidateArchive::default(),
@@ -45185,8 +45207,7 @@ impl StateTransaction<'_, '_> {
             return Ok(*spec);
         }
         // Miss: fetch once and remember in fast-slot only
-        let def = self.world.asset_definition(def_id)?;
-        let spec = def.spec();
+        let (spec, _) = asset_quantity_fields(&self.world, def_id)?;
         self.last_numeric_spec = Some((def_id.clone(), spec));
         Ok(spec)
     }

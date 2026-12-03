@@ -39,7 +39,9 @@ use color_eyre::eyre::{Result, WrapErr as _, ensure, eyre};
 use iroha::config::HttpTransportPolicy;
 use iroha_crypto::{ExposedPrivateKey, KeyPair, PublicKey};
 use iroha_data_model::{
-    account::address::ChainDiscriminantGuard, parameter::system::SumeragiConsensusMode, prelude::*,
+    account::address::ChainDiscriminantGuard,
+    parameter::system::{BlockParameters, SumeragiConsensusMode},
+    prelude::*,
 };
 use iroha_model_base::{
     chain::ChainId,
@@ -112,20 +114,33 @@ pub struct AssetSpec {
     pub quantity: u64,
 }
 
-/// Localnet performance profiles for 10k TPS / 1s finality runs.
+/// Profiles for newly generated local throughput benchmarks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalnetPerfProfile {
     /// 10k TPS / 1s finality baseline for permissioned mode.
     Throughput10kPermissioned,
     /// 10k TPS / 1s finality baseline for `NPoS` mode.
     Throughput10kNpos,
+    /// Permissioned transfer benchmark with 2,048 input slots per 100 ms block.
+    Transfer20k,
 }
 
 impl LocalnetPerfProfile {
+    fn inputs(self) -> std::num::NonZeroU32 {
+        match self {
+            Self::Throughput10kPermissioned | Self::Throughput10kNpos => {
+                BlockParameters::LOG_BENCHMARK_INPUTS
+            }
+            Self::Transfer20k => BlockParameters::TRANSFER_BENCHMARK_INPUTS,
+        }
+    }
+
     /// Consensus mode required by this throughput preset.
     pub fn consensus_mode(self) -> SumeragiConsensusMode {
         match self {
-            Self::Throughput10kPermissioned => SumeragiConsensusMode::Permissioned,
+            Self::Throughput10kPermissioned | Self::Transfer20k => {
+                SumeragiConsensusMode::Permissioned
+            }
             Self::Throughput10kNpos => SumeragiConsensusMode::Npos,
         }
     }
@@ -452,7 +467,13 @@ impl<'a> Request<'a> {
             chain_discriminant,
             bind_host,
             public_host,
-            block_cadence_ms: opts.block_cadence_ms.unwrap_or(DEFAULT_BLOCK_CADENCE_MS),
+            block_cadence_ms: opts
+                .block_cadence_ms
+                .unwrap_or(if opts.perf_profile.is_some() {
+                    BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS
+                } else {
+                    DEFAULT_BLOCK_CADENCE_MS
+                }),
             mode,
         })
     }

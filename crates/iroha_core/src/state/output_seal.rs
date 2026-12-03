@@ -88,17 +88,29 @@ impl Drop for SealOwner<'_, '_> {
     }
 }
 
-impl SealedExecutionOutputs {
-    /// Rejoin the original result-bearing attachment without resealing World.
-    /// The deterministic carrier tail may already have changed the World delta;
-    /// this check authenticates only the immutable wire captured by execution.
-    pub(in crate::state) fn verify_wire_binding(&self, block: &SignedBlock) -> Result<(), String> {
+/// The certificate-free wire measurement and the immutable attachment that produced it.
+struct MeasuredOutputAttachment<'block> {
+    block: &'block SignedBlock,
+    wire_bytes: u64,
+    wire_hash: Hash,
+}
+
+impl<'block> MeasuredOutputAttachment<'block> {
+    fn measure(block: &'block SignedBlock) -> Result<Self, String> {
         let (wire_bytes, wire_hash) = block
             .executed_block_wire_identity()
             .map_err(|error| error.to_string())?;
-        if self.proposal != block.hash()
-            || wire_bytes != self.wire_bytes
-            || wire_hash != self.wire_hash
+        Ok(Self {
+            block,
+            wire_bytes,
+            wire_hash,
+        })
+    }
+
+    fn verify_binding(&self, sealed: &SealedExecutionOutputs) -> Result<(), String> {
+        if self.block.hash() != sealed.proposal
+            || self.wire_bytes != sealed.wire_bytes
+            || self.wire_hash != sealed.wire_hash
         {
             return Err("execution output attachment changed after its seal".into());
         }
@@ -412,13 +424,14 @@ impl StateBlock<'_> {
                 return Err(ExecutionOutputSealError::RejectedGenesis(rejection));
             }
         }
-        self.seal_execution_outputs(block, finalize)
+        let attachment = self.attach_execution_outputs(block, finalize)?;
+        let sealed = self.validated_output_seal(attachment.block)?;
+        self.verify_measured_output_seal(sealed, &attachment)?;
+        Ok(())
     }
 
-    /// Consume completed actual execution exactly once and attach all metadata.
-    /// Taking or dropping the capsule never clears the publication guard. The
-    /// finalizer cannot supply replacement rows, sources or policy. All its State
-    /// effects precede transcript sealing and the sole checked model attachment.
+    /// Exercise the attachment in isolation before a fixture runs its own checks.
+    #[cfg(test)]
     pub(crate) fn seal_execution_outputs<E>(
         &mut self,
         block: &mut SignedBlock,
@@ -428,6 +441,21 @@ impl StateBlock<'_> {
             &[RoutingDecision],
         ) -> Result<ExecutionOutputSealMetadata, E>,
     ) -> Result<(), ExecutionOutputSealError<E>> {
+        self.attach_execution_outputs(block, finalize).map(drop)
+    }
+
+    /// Consume completed execution and bind its final metadata to the borrowed block.
+    /// The finalizer cannot replace rows, sources or policy, and its State effects
+    /// precede transcript sealing and the checked model attachment.
+    fn attach_execution_outputs<'block, E>(
+        &mut self,
+        block: &'block mut SignedBlock,
+        finalize: impl FnOnce(
+            &mut Self,
+            &SignedBlock,
+            &[RoutingDecision],
+        ) -> Result<ExecutionOutputSealMetadata, E>,
+    ) -> Result<MeasuredOutputAttachment<'block>, ExecutionOutputSealError<E>> {
         self.require_storage_admission()
             .map_err(ExecutionOutputSealError::Storage)?;
         let Some(ExecutionOutputPlanState::Retained(retained)) = self
@@ -448,7 +476,7 @@ impl StateBlock<'_> {
             finished: false,
         };
         let state = &mut *owner.state;
-        let result = (|| {
+        let result = (|block: &'block mut SignedBlock| {
             // Reauthenticate auxiliary proposal bodies before any finalizer work;
             // equal headers and Network roots alone do not bind those bytes.
             block.validate_proposal_commitments()?;
@@ -526,7 +554,10 @@ impl StateBlock<'_> {
             state.set_fastpq_tx_set_hash(tx_set.into());
             let pending = state.submit_transfer_transcript_digest_batch();
             state.finalize_owned_fastpq_source_inventory_with_pending(&sources, pending)?;
-            let transcripts = state.drain_transfer_transcripts_with_pending(None);
+            // The inventory has verified or filled every singleton on this same
+            // exclusive owner. Hand those exact transcripts to the witness.
+            crate::exec_witness::synchronize_fastpq_transcripts(&state.fastpq_transcripts);
+            let transcripts = std::mem::take(&mut state.fastpq_transcripts);
             let envelopes = state.drain_axt_envelopes();
             let policy = state.axt_policy_snapshot();
             let transitions = state.axt_authorization_transitioned().clone();
@@ -605,22 +636,21 @@ impl StateBlock<'_> {
                     );
                 }
             }
-            let (wire_bytes, wire_hash) = block
-                .executed_block_wire_identity()
-                .map_err(|error| error.to_string())?;
-            Ok(SealedExecutionOutputs {
+            let attachment = MeasuredOutputAttachment::measure(block)?;
+            let sealed = SealedExecutionOutputs {
                 sccp_finality_header: metadata.sccp_finality_header,
                 witness_hash: None,
                 witness_surface: None,
                 _sources: sources,
                 world_delta,
                 proposal: block.hash(),
-                wire_hash,
-                wire_bytes,
-            })
-        })();
+                wire_hash: attachment.wire_hash,
+                wire_bytes: attachment.wire_bytes,
+            };
+            Ok((sealed, attachment))
+        })(block);
         match result {
-            Ok(sealed) => {
+            Ok((sealed, attachment)) => {
                 state
                     .fields
                     .as_mut()
@@ -628,7 +658,7 @@ impl StateBlock<'_> {
                     .execution_output_plan = Some(ExecutionOutputPlanState::Sealed(sealed));
                 owner.finished = true;
                 drop(owner);
-                Ok(())
+                Ok(attachment)
             }
             Err(error) => {
                 state
@@ -645,6 +675,14 @@ impl StateBlock<'_> {
     /// signatures or result changes require the eventual final publication owner;
     /// they cannot reuse this earlier attachment's binding.
     pub(crate) fn verify_execution_output_seal(&self, block: &SignedBlock) -> Result<(), String> {
+        let sealed = self.validated_output_seal(block)?;
+        self.verify_measured_output_seal(sealed, &MeasuredOutputAttachment::measure(block)?)
+    }
+
+    fn validated_output_seal(
+        &self,
+        block: &SignedBlock,
+    ) -> Result<&SealedExecutionOutputs, String> {
         let Some(ExecutionOutputPlanState::Sealed(sealed)) = self.execution_output_plan.as_ref()
         else {
             return Err("execution outputs do not have a completed seal".into());
@@ -653,8 +691,16 @@ impl StateBlock<'_> {
         block
             .validate_execution_outputs(&limits)
             .map_err(|error| error.to_string())?;
-        sealed.verify_wire_binding(block)?;
-        if self._curr_block != block.header() {
+        Ok(sealed)
+    }
+
+    fn verify_measured_output_seal(
+        &self,
+        sealed: &SealedExecutionOutputs,
+        attachment: &MeasuredOutputAttachment<'_>,
+    ) -> Result<(), String> {
+        attachment.verify_binding(sealed)?;
+        if self._curr_block != attachment.block.header() {
             return Err("execution output attachment changed after its seal".into());
         }
         if self.world.net_state_delta()? != sealed.world_delta {

@@ -809,24 +809,22 @@ impl SignedBlock {
             result: self.result.as_ref().map(OutputFieldRef),
             commit_certificate: None,
         };
-        let _flags = norito::core::DecodeFlagsGuard::enter(default_encode_flags());
-        let payload_len = norito::core::encoded_payload_len(&candidate)?;
-        enforce_payload_len_limit(payload_len)?;
-        let len = payload_len
-            .checked_add(1 + norito::core::Header::SIZE)
-            .and_then(|len| u64::try_from(len).ok())
-            .ok_or(NoritoFrameError::LengthMismatch)?;
-        let mut codec_error = None;
+        let mut wire_len = Ok(0);
         let hash = Hash::new_from_writer(|writer| {
-            writer.write_all(&[Self::WIRE_VERSION])?;
-            norito::core::write_canonical_to_writer(&candidate, writer).map_err(|error| {
-                codec_error = Some(error);
-                std::io::Error::other("canonical executed block encoding failed")
-            })
+            wire_len = norito::core::write_canonical_with_checked_prefix(
+                &candidate,
+                writer,
+                &[Self::WIRE_VERSION],
+                norito::core::max_archive_len(),
+            );
+            if wire_len.is_err() {
+                return Err(std::io::Error::other(
+                    "canonical executed block encoding failed",
+                ));
+            }
+            Ok(())
         });
-        if let Some(error) = codec_error {
-            return Err(error);
-        }
+        let len = u64::try_from(wire_len?).map_err(|_| NoritoFrameError::LengthMismatch)?;
         Ok((len, hash.map_err(NoritoFrameError::from)?))
     }
     #[inline]

@@ -5356,7 +5356,7 @@ pub(crate) struct RecursiveInputs<'a> {
     incoming_generators: IncomingGeneratorDecisions,
 }
 
-/// A successful checked Receive fold matched both original incoming claims
+/// A successful checked two-predecessor fold matched both original incoming claims
 /// on both curves under this exact pair of generators and traced inputs.
 enum IncomingGeneratorDecisions {
     Evaluate,
@@ -5373,14 +5373,14 @@ impl<'a> RecursiveInputs<'a> {
         }
     }
 
-    pub(crate) fn fold_verified_receive(
+    pub(crate) fn fold_verified_incoming(
         &mut self,
         sources: &crate::native::engine::VerifiedFoldSources<'_>,
         entropy: &crate::fs::ProofEntropy,
     ) -> Result<GeneratorFolds, &'static str> {
         let (gens, pairs) = sources.sources();
         if pairs.len() != 2 || !std::ptr::eq(self.gens, gens) || !std::ptr::eq(self.pairs, pairs) {
-            return Err("verified Receive recursive inputs");
+            return Err("verified incoming recursive inputs");
         }
         let folds = GeneratorFolds::prepare_verified(sources, entropy)?;
         self.incoming_generators = IncomingGeneratorDecisions::VerifiedByFold;

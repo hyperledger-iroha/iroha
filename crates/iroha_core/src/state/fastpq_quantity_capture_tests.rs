@@ -1532,8 +1532,19 @@ fn apply_owned_test_mint(transaction: &mut StateTransaction<'_, '_>, alice: &Ass
 #[test]
 fn original_signed_owner_typed_writes_and_state_application_match_mv_lineage() {
     with_signed_quantity_block(|block, alice, _, call| {
+        let original_context = block.fastpq_quantity_candidate.entries[&call].context;
         let mut transaction = block.transaction();
         let prepared = prepare_owned_test_mint(&mut transaction, alice, call);
+        let tape = prepared.archive.as_ref().unwrap().tape.wire();
+        assert_eq!(tape.context, original_context);
+        assert_eq!(
+            tape.effects[1].authority_digest,
+            crate::fastpq::authority_digest(&ALICE_ID)
+        );
+        assert_eq!(
+            tape.effects[1].authorization_context,
+            Hash::new(b"quantity-write-owner-regression")
+        );
         transaction
             .apply_with_quantity_candidate(Ok(prepared), |transaction| {
                 apply_owned_test_mint(transaction, alice);

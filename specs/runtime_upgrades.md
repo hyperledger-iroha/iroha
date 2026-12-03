@@ -26,6 +26,14 @@ and its admission check are deleted.
 
 ## Lifecycle
 
+The Lean model follows a SORA Parliament runtime proposal from its deciding juries through
+the enactment receipt, signed support and the effective-height change. It also proves terminal
+row permanence and preservation of registered execution obligations. Source-derived refinement
+proofs cover the journal used by the deciding jury, G3 schedule/cancel, receipt admission,
+the block-start selection and descriptor writes, and the separate administrator certificate
+for scheduling or cancelling a change on a permissioned data space root.
+The proof guide names the storage, native execution and cryptographic assumptions. [Theorems and verification commands](../formal/lean/README.md#sora-parliament-and-governed-runtime-upgrades)
+
 1. **Propose.** The baseline `ProposeRuntimeUpgradeProposal { action: RuntimeUpgradeActionV1 }`
    submits `Schedule(change_set)` or `Cancel(id)` to SORA Parliament. It needs the unit permission
    `CanProposeRuntimeChangeSet`. Admission reads the committed policy
@@ -1175,15 +1183,15 @@ The dormant anonymous Parliament family now has a distinct original-signed runti
 Core derives the operator, notice, provenance verdict and proposal time from the admitted action
 and committed policy; retries retain the exact predecessor content. Runtime-only G3 effect
 preparation checks the production certificate and compare-and-set head, and rolls back rejected
-effects before preparing failure. Its receipt is a distinct standalone type: native block outputs
-remain closed. The selected result owner admits that receipt into a bounded per-block custody
-before it applies the prepared effect; a root selects it only through an exact services profile
-naming `parliament_runtime_enactment_result_v1` with its reference closure. No compiled profile
-composes the service, so G3 application still refuses as unsupported before effects. The owner
-publishes each receipt as committed World State (`world.parliament_anonymous_runtime_enactments`,
-written in the effect's transaction and bound by the certified World state root); restore
-requires one receipt per executed attempt. Checked identity/policy adapters retain original local
-refusals. This source candidate still needs the composed service, same-candidate validation and
+effects before preparing failure. Its receipt is a distinct standalone type. The selected result owner writes the receipt to
+`world.parliament_anonymous_runtime_enactments` in the effect's child transaction. It prepares
+that child for commit, admits the receipt to bounded block custody, then commits the prepared
+child. A preparation or custody refusal publishes neither the receipt nor the effect. The
+certified World state root binds both, and restore requires one receipt per executed attempt.
+The compiled anonymous Parliament addition composes the service named
+`parliament_runtime_enactment_result_v1` with its reference closure. Execution requires a root
+that selects that profile and installs its table. Checked identity/policy adapters retain
+original local refusals. This source candidate still needs same-candidate validation and
 the governance-clock/ballot qualification owned by
 [`parliament_ballot_implementation_goals.md`](parliament_ballot_implementation_goals.md) E2.
 `PARLIAMENT_BALLOT_QUALIFICATION_V1` remains `None`: candidate certificates never enact, other

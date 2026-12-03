@@ -126,6 +126,7 @@ theorem Transfer.positive {a s t q w v} (ok : (Transfer.exec a s t q).run w = .o
 
 isi "iroha.transfer" / "Asset" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Transfer<Asset, Quantity, Account>",
+    "crates/iroha_core/src/state.rs::pub(crate) fn asset_quantity_fields<'world>(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericTransferPlan {",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericAssetMovement {",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_transfer_delta_exact_with_control_policy(",

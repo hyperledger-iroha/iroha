@@ -1,4 +1,4 @@
-import Sumeragi.LaneLiveness
+import Sumeragi.ChainGrowth
 import Sumeragi.FourValidatorExample
 
 /-! A concrete post-GST trace. View zero's leader is silent. Three validators
@@ -365,19 +365,19 @@ private def window : LaneLiveness.Window where
 
 private theorem served : LaneLiveness.Served window 1 1 where
   consensus _ _ :=
-    ⟨honestRules, run, observations, ⟨rfl, by decide⟩, fun _ _ _ => True.intro⟩
+    ⟨honestRules, run, observations, ⟨rfl, (by decide : 0 ≤ 1)⟩, fun _ _ _ => True.intro⟩
   applied k hk := by
     have : k = 0 := by omega
     subst k
     intro _ _ _ _ _ _
     rfl
   fairOrigin _ _ _ _ _ _ := ⟨0, [1, 1], rfl⟩
-  positiveLimit _ _ := by decide
+  positiveLimit _ _ := (by decide : 0 < 2)
 
 private theorem reads : LaneLiveness.ReadableThrough window 1 1 := by
   intro k _ _ _ x used costs _ selected
   cases selected
-  exact ⟨1, [1], rfl, by decide⟩
+  exact ⟨1, [1], rfl, Nat.le_refl 1⟩
 
 /-- The bounds and origin assumptions are jointly satisfiable at a real first
 turn of the abstract merge scheduler. The honest quorum commits after a failed
@@ -385,6 +385,27 @@ view, and the selected lane advances one native height. -/
 theorem congestedFirstTurn :
     LaneLiveness.Served window 1 1 ∧ LaneLiveness.ReadableThrough window 1 1 ∧
     window.frontier 0 < window.frontier 1 :=
-  ⟨served, reads, LaneLiveness.firstTurnAdvances served reads (by decide) (by decide) (by decide)⟩
+  ⟨served, reads, LaneLiveness.firstTurnAdvances served reads (by decide) rfl (by decide)⟩
+
+/-- One admitted block with no successor workload. Readiness holds only at the
+initial prefix and time. The large handoff allowance must never be charged. -/
+private def terminal : ChainGrowth.Service (fun _ => serviceHeight) 1 where
+  ready past start := past = [] ∧ start = 7
+  handoff _ := 1000
+  live _ _ := served.consensus 0 (by decide)
+  next := by intro past _ _ _ impossible _; omega
+
+theorem lastHeightNeedsNoHandoff :
+    (∀ x prior t, ¬ terminal.ready (x :: prior) t) ∧
+    ∃ suffix finish, suffix.length = 1 ∧
+      ChainGrowth.Settled (fun _ => serviceHeight) terminal.handoff [] 7 suffix finish ∧
+      finish ≤ 7 + serviceHeight.deadline := by
+  refine ⟨by simp [terminal], ?_⟩
+  have cap : ∀ p : List Value, 0 ≤ p.length → p.length + 1 < 1 → terminal.handoff p ≤ 0 := by
+    intro p _ impossible
+    omega
+  simpa using ChainGrowth.reachesBy terminal 1 (past := []) (start := 7)
+    (blockCap := serviceHeight.deadline) (handoffCap := 0) ⟨rfl, rfl⟩ (by decide)
+    (fun _ _ _ => Nat.le_refl _) cap
 
 end Sumeragi.Liveness.Witness

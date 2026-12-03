@@ -7,6 +7,37 @@ use crate::consensus::{
 };
 
 #[test]
+fn successor_final_check_preserves_the_prefix_and_runs_only_for_a_valid_proof() {
+    let mut fixture = test_fixtures::NativeFinalityFixture::start("successor-final-check");
+    let mut selected = fixture.verifier();
+    let height = selected.authenticated_height();
+    let block = fixture.block_with_submitted_work(fixture.next_header());
+    let proof = fixture.certify(block);
+    let mut invalid = proof.clone();
+    invalid.committee[0].proof_of_possession[0] ^= 1;
+    let checked: Result<_, FinalityReadError> = selected.verify_before_publish(&invalid, || {
+        panic!("a malformed proof must fail before the final check")
+    });
+    assert!(checked.is_err());
+    assert_eq!(selected.authenticated_height(), height);
+
+    let error = selected
+        .verify_before_publish(&proof, || {
+            Err(FinalityReadError::from(FinalityError(
+                "deadline elapsed".into(),
+            )))
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, FinalityReadError::Invalid(FinalityError(reason)) if reason == "deadline elapsed")
+    );
+    assert_eq!(selected.authenticated_height(), height);
+    let verified = selected.verify(&proof).unwrap();
+    assert_eq!(verified.header(), proof.block_header);
+    assert_eq!(selected.authenticated_height(), Some(proof.height()));
+}
+
+#[test]
 fn genesis_restart_keeps_original_authority_and_requires_complete_proof_walk() {
     let mut fixture = test_fixtures::NativeFinalityFixture::start("pending-proof-restart");
     let mut proofs = vec![fixture.genesis_proof().clone()];

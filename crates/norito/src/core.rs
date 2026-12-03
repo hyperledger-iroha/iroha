@@ -52,7 +52,10 @@ mod nominal_text;
 pub(crate) use encode_frames::compare_typed_frame;
 use encode_frames::write_frame_to_writer_with_flags;
 #[doc(hidden)]
-pub use encode_frames::{write_canonical_payload_with_identity, write_frame_with_prefix};
+pub use encode_frames::{
+    write_canonical_payload_with_identity, write_canonical_with_checked_prefix,
+    write_frame_with_prefix,
+};
 pub(crate) use encode_writers::ExactSliceWriter;
 use encode_writers::{ExactLengthWriter, LengthCountingWriter};
 pub use fixed_frame::FixedFrameLayout;

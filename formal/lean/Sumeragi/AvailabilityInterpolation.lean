@@ -8,10 +8,10 @@ are in ascending order. A list of length at most k represents degree less than k
 reads only the selected samples. It uses divided differences so that removing one sample
 reduces the degree bound by one. All results hold over arbitrary fields, including GF(2¹⁶).
 
-The compact native decoder uses Lagrange weights and field lookup tables. The field laws,
-the identification of distinct native points, the optimized weight calculation, and the
-byte kernels remain implementation obligations. `nativeRowRecovers` checks the native
-coefficient formula against the polynomial semantics for every missing evaluation point.
+The compact native decoder uses Lagrange weights and field lookup tables. `nativeRowRecovers`
+checks the coefficient formula for every missing evaluation point. AvailabilityWeightBasis
+derives its weights from the systematic recurrence and erasure update. The native field
+tables and byte kernels must realize the modeled field operations.
 -/
 namespace Sumeragi.Availability.Interpolation
 
@@ -223,6 +223,20 @@ private theorem weightedCongr (left right : F → F → F) (nodes : List F) (x :
   | nil => rfl
   | cons a rest ih => rw [weightedSum, weightedSum, eq a (.head _), ih (fun y hy => eq y (.tail _ hy))]
 
+private theorem lagrangeAt (nodes : List F) (unique : nodes.Nodup) (sample : F → F)
+    (y : F) (hy : y ∈ nodes) : lagrange nodes sample y = sample y := by
+  rw [lagrange, weightedCongr (fun a t => sample a * basis nodes a t)
+    (fun a t => sample a * if a = t then 1 else 0) _ y
+    (fun a _ => congrArg (sample a * ·) (basis_at unique hy))]
+  rw [sumCardinal nodes unique, if_pos hy]
+
+/-- The Lagrange polynomial passes through every chosen sample, including samples from a
+faulty sender. Distinctness suffices for existence and the coefficient bound. -/
+theorem interpolatingPolynomial (nodes : List F) (unique : nodes.Nodup) (sample : F → F) :
+    ∃ cs : List F, cs.length ≤ nodes.length ∧ ∀ y ∈ nodes, sample y = evaluate cs y := by
+  obtain ⟨cs, size, eval⟩ := lagrangeBound nodes sample
+  exact ⟨cs, size, fun y hy => ((eval y).trans (lagrangeAt nodes unique sample y hy)).symm⟩
+
 /-- Correctness of the Lagrange sum used by the native decoder, for arbitrary field
 symbols, coordinate order and erasure pattern. At received coordinates it returns their
 original value, and at missing coordinates the result equals the original evaluation. -/
@@ -233,11 +247,7 @@ theorem lagrangeRecovers {nodes : List F} (unique : nodes.Nodup) (p : List F)
   obtain ⟨cs, size, eval⟩ := lagrangeBound nodes sample
   rw [← eval]
   apply uniqueCodeword unique size degree
-  intro y hy
-  rw [eval, lagrange]
-  rw [weightedCongr (fun a t => sample a * basis nodes a t) (fun a t => sample a * if a = t then 1 else 0) _ y
-      (fun a _ => congrArg (sample a * ·) (basis_at unique hy))]
-  rw [sumCardinal nodes unique, if_pos hy, consistent y hy]
+  exact fun y hy => (eval y).trans ((lagrangeAt nodes unique sample y hy).trans (consistent y hy))
 
 private theorem removeFactor (nodes : List F) (a x : F) (member : a ∈ nodes) :
     factors nodes x = (x-a) * factors (nodes.erase a) x := by
@@ -256,6 +266,27 @@ private theorem removeFactor (nodes : List F) (a x : F) (member : a ∈ nodes) :
 weights are the inverse node-difference products at each selected evaluation point. -/
 def nativeRow (nodes : List F) (weight sample : F → F) (x : F) : F :=
   weightedSum (fun a t => sample a * ((factors nodes t * (t-a)⁻¹) * weight a)) nodes x
+
+omit [DecidableEq F] in
+/-- Each native interpolation term uses the complete basis for its coefficient,
+while the sum visits its samples in basis order. -/
+theorem nativeRow_eq_foldr (nodes : List F) (weight sample : F → F) (x : F) :
+    nativeRow nodes weight sample x = nodes.foldr (fun a sum =>
+      sample a * ((factors nodes x * (x-a)⁻¹) * weight a) + sum) 0 := by
+  let term := fun a t => sample a * ((factors nodes t * (t-a)⁻¹) * weight a)
+  have fold (xs : List F) : weightedSum term xs x = xs.foldr (fun a sum => term a x + sum) 0 := by
+    induction xs with
+    | nil => rfl
+    | cons a xs ih => rw [weightedSum, List.foldr_cons, ih]
+  exact fold nodes
+
+omit [DecidableEq F] in
+/-- Only entries paired with a selected node can affect the computed symbol. -/
+theorem nativeRow_congr_weights (nodes : List F) (left right sample : F → F) (x : F)
+    (agree : ∀ a ∈ nodes, left a = right a) :
+    nativeRow nodes left sample x = nativeRow nodes right sample x := by
+  unfold nativeRow
+  exact weightedCongr _ _ _ _ (fun a ha => by rw [agree a ha])
 
 /-- A missing row's point is outside the selected basis. The native coefficient formula
 then recovers each original symbol, provided the supplied weights have the specified value. -/

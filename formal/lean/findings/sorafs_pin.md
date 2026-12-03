@@ -1,11 +1,12 @@
 # SoraFS pin, capacity, repair and SoraDNS findings
 
-Theorems are about the models in `Iroha/Isi/SorafsPin`; each result below was also read in Rust. No
-network, transaction or test was run.
+The theorems concern the models in `Iroha/Isi/SorafsPin`. The original findings came from source review. Dated entries record subsequent Rust checks.
 
 ## 1. Renewing a capacity declaration can permanently refuse telemetry (high)
 
-**Source review** on 2026-12-01. The example proves refusal while the commitment stays at 100 GiB. A subsequent declaration that meets the owner and bond checks can replace that commitment. Permanent refusal across such changes remains unverified. [Declaration admission and ledger update](../../../crates/iroha_core/src/smartcontracts/isi/sorafs.rs#L3331)
+**Source review** on 2026-12-01. The example proves refusal while the commitment stays at 100 GiB. A subsequent declaration that meets the owner and bond checks can replace that commitment. The executor result below covers expansion after renewal. [Declaration admission and ledger update](../../../crates/iroha_core/src/smartcontracts/isi/sorafs.rs#L3331)
+
+**Not reproduced** for permanent refusal after the stated renewal when the owner has sufficient bonded capacity. On 2026-12-02, `isi_findings::owner_can_expand_bonded_capacity_and_continue_telemetry_with_carried_usage` observed declared 100 and utilised 300 immediately after a same-size renewal. The owner then expanded its commitment to 512 and the fourth report succeeded, taking utilisation to 400. The Lean result for an unchanged commitment still applies. The test did not submit a report between renewal and expansion. The test ran in the shared checkout at `46bf38daa8`. [Run](../../../artifacts/isi-findings-20261201/current-test.log)
 
 `RegisterCapacityDeclaration` assigns the accumulated declared total to the new commitment and keeps
 the accumulated utilised total (`crates/iroha_core/src/smartcontracts/isi/sorafs.rs:3409`).
@@ -14,9 +15,9 @@ the accumulated utilised total (`crates/iroha_core/src/smartcontracts/isi/sorafs
 No other code writes the two totals.
 
 Trigger: commitment 100 GiB; three windows with declared = utilised = 100 leave declared 400 and
-utilised 300. Renewing the declaration (same payload is enough) sets declared to 100. Every later
-report needs `300 + u ≤ 100 + d` with `d ≤ 100`, so all are refused: no fees, strikes, penalties or
-credit updates for that provider again.
+utilised 300. Renewing the declaration (same payload is enough) sets declared to 100. While the commitment stays at 100,
+every report needs `300 + u ≤ 100 + d` with `d ≤ 100`. The model refuses every such report,
+which prevents its fee, strike, penalty and credit updates during that interval.
 
 Proved: `Capacity.Declare.bricks_telemetry_counterexample`, `Capacity.Declare.ratio_counterexample`.
 Fix: add the commitment to the accumulated total on first registration only, or keep the committed
@@ -82,6 +83,8 @@ Proved: `Capacity.Telemetry.future_window_counterexample`, `Capacity.Telemetry.e
 Fix: require `window_end ≤ now`, bound the window length, and require the declaration to cover it.
 
 ## 7. SoraDNS publication ignores the council threshold and current signers (medium, genesis only today)
+
+**Admission checked** on 2026-12-02 by `isi_findings::soradns_directory_publication_is_outside_ordinary_initial_admission` in the shared checkout at `46bf38daa8`. Ordinary publication returned the governed-lifecycle refusal. The conditional genesis signature claim remains open.
 
 `council_threshold` is "the minimum number of council signatures required to publish", but
 `PublishDirectory` only checks that it is nonzero and verifies the single builder signature

@@ -3,6 +3,15 @@ import Std
 /-! Round ten of the q77 fixed SHAKE tape, starting after little-endian word decoding.
 The output is the sorted set of the first 77 distinct eligible residues. All 87
 canonical candidates must exist even if 77 distinct residues appear earlier. -/
+-- Rust: crates/fastpq_isi/src/compact_challenge.rs::const QUERY_COUNT:
+-- Rust: crates/fastpq_isi/src/compact_challenge.rs::const QUERY_CANDIDATES:
+-- Rust: crates/fastpq_isi/src/compact_challenge.rs::const QUERY_RAW_WORDS:
+-- Rust: crates/fastpq_isi/src/compact_challenge.rs::const LDE_ROWS:
+-- Rust: crates/fastpq_isi/src/compact_challenge.rs::fn tape_bytes(
+-- Rust: crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)
+-- Rust: crates/fastpq_isi/src/poseidon.rs::const MODULUS: u64
+-- Rust: crates/fastpq_isi/src/poseidon.rs::const FIELD_MODULUS:
+
 namespace Fastpq.QuerySampler
 
 def modulus : Nat := 2^64 - 2^32 + 1
@@ -94,7 +103,13 @@ example : decode (List.replicate 6 (2^64 - 1) ++ [limit, limit] ++
     (List.range 77).reverse ++ List.replicate 8 0) = some (List.range 77) := by
   rw [exact_result, if_pos (by decide)]
   congr 1
-  rw [List.MergeSort.Internal.mergeSort_eq_mergeSortTR₂]
-  decide +kernel
+  have order : ((positions (List.replicate 6 (2^64 - 1) ++ [limit, limit] ++
+      (List.range 77).reverse ++ List.replicate 8 0)).eraseDups.take 77) =
+      (List.range 77).reverse := by decide
+  rw [order]
+  apply List.Perm.eq_of_pairwise (le := (· ≤ ·)) (by intros; omega) _ List.pairwise_le_range
+    ((List.mergeSort_perm _ _).trans (List.reverse_perm _))
+  simpa using List.pairwise_mergeSort (le := fun a b : Nat => decide (a ≤ b))
+    (by simp; omega) (by simp; omega) (List.range 77).reverse
 
 end Fastpq.QuerySampler

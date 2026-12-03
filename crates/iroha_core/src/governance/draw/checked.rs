@@ -53,8 +53,8 @@ pub(crate) fn derive_bounded_body_plan_checked_v1(
         // Even a perfectly balanced draw cannot seat this many invitations. The
         // verdict still depends on every account encoding, in the original order.
         for _ in bodies {
-            for &candidate in &candidates {
-                encode_score_input(candidate, &mut std::io::sink())?;
+            for index in 0..candidates.len() {
+                encode_score_input(&candidates[index], &mut std::io::sink())?;
             }
         }
         return Ok(None);
@@ -70,7 +70,7 @@ pub(crate) fn derive_bounded_body_plan_checked_v1(
         );
         let prefix = score_prefix(body_input_domain(*body), &seed);
         rankings.push(ranked_indices(&candidates, limit, |index| {
-            score(&prefix, candidates[index])
+            score(&prefix, &candidates[index])
         })?);
     }
     Ok(bounded_plan_from_rankings(

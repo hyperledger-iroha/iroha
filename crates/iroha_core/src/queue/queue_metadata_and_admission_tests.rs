@@ -291,8 +291,9 @@ fn contains_pending_hash_ignores_committed_entries() {
     let tx = accepted_tx_by_someone(&time_source);
     register_accepted_tx_authority_for_queue_test(&mut state, &tx);
     let hash = tx.hash_as_entrypoint();
-    queue.push(tx, state.view()).expect("push tx");
+    queue.push(tx.clone(), state.view()).expect("push tx");
     assert!(queue.contains_pending_hash(hash, &state));
+    assert!(queue.contains_exact_pending_input(&tx, &state));
     {
         let mut transactions = state.transactions.block();
         transactions.insert_block_with_single_tx(hash, nonzero!(1_usize));
@@ -301,6 +302,7 @@ fn contains_pending_hash_ignores_committed_entries() {
             .expect("transactions block should commit");
     }
     assert!(!queue.contains_pending_hash(hash, &state));
+    assert!(!queue.contains_exact_pending_input(&tx, &state));
 }
 #[test]
 fn contains_pending_hash_waiting_for_state_does_not_pin_queue_removal() {

@@ -174,6 +174,7 @@ fn committed_bootstrap(
         &*state.world,
         &state.chain_id,
         state.network_id,
+        state.block_height(),
     )
     .map_err(|original| attempt_refusal(state, ExecutionAttemptError::Deferred(original)))
 }
@@ -306,7 +307,6 @@ fn create_attempt(
     {
         return Err(refused(reason));
     }
-    let mut purpose = committed_purpose(&request.proposal, state)?;
     let content = iroha_data_model::governance::types::ProposalContentId::derive_checked_v1(
         &request.proposal,
     )
@@ -357,20 +357,18 @@ fn create_attempt(
                 .map_err(|error| refused(format!("predecessor redraw count: {error}")))?
         }
     };
-    if let Some(inherited) = inherited {
+    let purpose = if let Some(inherited) = inherited {
         require_recorded_purpose(&inherited, &request.proposal, state)?;
-        purpose = inherited;
-    }
+        inherited
+    } else {
+        committed_purpose(&request.proposal, state)?
+    };
     // A production attempt must be able to reach its terminal G3 receipt.
-    if purpose.is_production()
-        && !crate::runtime::catalog::parliament_runtime_enactment::selected(
+    if purpose.is_production() {
+        crate::runtime::catalog::parliament_runtime_enactment::require_production_support(
             state.world.runtime_selection.get(),
         )
-        .map_err(refused)?
-    {
-        return Err(refused(
-            "a production anonymous Parliament attempt requires the selected G3 result owner",
-        ));
+        .map_err(refused)?;
     }
     // The admission cap: one casting position per nonterminal attempt (design §9).
     let limit = casting_window_limit(&*state.world).map_err(|error| match error {

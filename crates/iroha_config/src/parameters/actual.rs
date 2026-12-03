@@ -6744,6 +6744,13 @@ pub struct TransactionGossiper {
     /// Dataspace-aware targeting options.
     pub dataspace: DataspaceGossip,
 }
+
+impl TransactionGossiper {
+    /// Data availability relay polling keeps its 100 ms floor on fast transaction networks.
+    pub fn da_relay_period(&self) -> Duration {
+        self.gossip_period.max(super::MIN_TIMER_INTERVAL)
+    }
+}
 /// Proof endpoint DoS/backpressure policy.
 #[derive(Debug, Clone, Copy)]
 pub struct ProofApi {

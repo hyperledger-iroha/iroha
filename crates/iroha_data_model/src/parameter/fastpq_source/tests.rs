@@ -227,6 +227,45 @@ fn pure_capacity_formula_matches_exhaustive_small_envelopes() {
 }
 
 #[test]
+fn throughput_benchmarks_fit_signed_inputs_and_reserve_every_internal_pool() {
+    use crate::parameter::system::BlockParameters;
+    use std::num::NonZeroU32;
+
+    let bootstrap = BlockParameters::default();
+    for inputs in [
+        BlockParameters::LOG_BENCHMARK_INPUTS,
+        BlockParameters::TRANSFER_BENCHMARK_INPUTS,
+    ] {
+        let block = BlockParameters::throughput_benchmark(inputs).unwrap();
+        let source = block.fastpq_source;
+        let output = block.execution_output;
+        assert_eq!(block.max_transactions.get(), u64::from(inputs.get()));
+        assert_eq!(source.maximum_network_inputs(output).unwrap(), inputs.get());
+        assert_eq!(output.max_pipeline_triggers, 1);
+        assert_eq!(block.max_time_trigger_invocations.get(), 512);
+        assert_eq!(output.max_time_invocations, 512);
+        assert_eq!(source.max_native_maintenance_invocations, 64);
+        assert_eq!(source.mandatory, bootstrap.fastpq_source.mandatory);
+        assert_eq!(source.intrinsic, bootstrap.fastpq_source.intrinsic);
+        assert_eq!(output.limits(), bootstrap.execution_output.limits());
+        let mut short = source;
+        short.block.max_executed_entries -= 1;
+        assert_eq!(
+            short.maximum_network_inputs(output).unwrap(),
+            inputs.get() - 1
+        );
+    }
+    assert!(BlockParameters::throughput_benchmark(NonZeroU32::MAX).is_err());
+    assert_eq!(
+        bootstrap
+            .fastpq_source
+            .maximum_network_inputs(bootstrap.execution_output)
+            .unwrap(),
+        11
+    );
+}
+
+#[test]
 fn every_additive_ceiling_can_independently_reduce_admission() {
     let original = profile(4);
     for dimension in 0..5 {

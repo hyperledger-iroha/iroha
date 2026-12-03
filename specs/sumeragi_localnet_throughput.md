@@ -1,27 +1,42 @@
 # Sumeragi Localnet Throughput Harness
 
-This document defines the 7-peer localnet throughput regression and the
-1-second finality SLOs used during the first release. It covers the Kagami
-perf profiles, deterministic load recipe, and the artifacts produced by the
-integration harness.
+The seven-validator `Log` regression measures approved transactions and consensus
+latency. The four-validator payment benchmark measures successful, independently
+signed asset transfers through authenticated finality against the 20,000 TPS
+and one-second p95 targets. Both have explicit Kagami localnet profiles.
 
 ## Perf Profiles (Kagami Localnet)
 
-Use the dedicated profiles to sign a 1s block cadence and throughput bounds
-into genesis while generating bounded peer configs:
+For a new four-validator permissioned transfer benchmark, generate a localnet with
+`kagami localnet generate --peers 4 --perf-profile 20k-transfers --out-dir ./transfer-localnet`.
+Genesis signs a 100 ms cadence and all three capacity limits. The block count and
+FASTPQ source policy each allow 2,048 independently signed network inputs. The
+execution-output policy allows one registered pipeline trigger per event, including
+the final block event. It retains 512 time invocations, 64 native-maintenance
+entries, 64 mandatory obligations and the bootstrap per-entry source limits.
+The resulting nominal capacity is 20,480 inputs per second. At the 20,000 TPS
+target, even full blocks must average 102.4 ms or less between commits. The
+payment gate measures the observed rate and time to authenticated results.
+At a 100 ms commit interval each block must average 2,000 successful payments,
+or 97.66% of the 2,048 available slots. An explicit `--block-cadence-ms`
+changes the nominal rate.
 
-- Permissioned: `kagami localnet generate --perf-profile 10k-permissioned`
-- NPoS: `kagami localnet generate --perf-profile 10k-npos`
+The `10k-permissioned` and `10k-npos` presets use the same reservation formula
+with 1,024 signed inputs per 100 ms, for a nominal 10,240 inputs per second.
+Both benchmark envelopes fit within the proposer's 4,096-candidate queue scan.
+Transaction gossip can select 500 queue entries per poll. To cover a full
+block arriving at one peer in 100 ms, the 20k profile polls every 20 ms
+(five batches) and the 10k profiles every 33 ms (three batches). Resends
+wait at least 100 ms and target selection reshuffles every 100 ms. These
+limits describe queue selection. Successful relay also depends on usable
+frame bytes, peer backpressure and the share of new entries in each batch.
+The seven-validator `Log` harness uses this 10k profile and measures approved
+transactions. The four-validator transfer harness below measures authenticated
+payments and reconciles fee receipts and balances. The ordinary localnet
+continues to use its bootstrap FASTPQ allowance of 11 inputs and a one-second
+default cadence. FASTPQ and execution-output capacity are immutable after genesis.
 
-These profiles sign `block_cadence_ms = 1_000`, consensus mode, NPoS election
-context where applicable, and the on-chain block limit of 10,000 transactions.
-Peer configs retain the bounded runtime proposal cap of
-`sumeragi.block.max_transactions = 256`, a 4 MiB localnet P2P frame cap, and
-shorter transaction-gossip cadence (`transaction_gossip_period_ms = 100`,
-`transaction_gossip_resend_ticks = 1`). No local collector, RBC, DA, or
-pacemaker switch participates in the profile.
-
-## 1s Finality SLO Thresholds
+## Seven-validator consensus thresholds
 
 Targets are evaluated during the steady-state window. View-change and
 backpressure rates are per-peer maxima.
@@ -38,8 +53,8 @@ Override via environment variables:
 
 ## Measurement Windows
 
-- Warmup blocks: 10 (default)
-- Steady-state blocks: 30 (default)
+- Warmup blocks: 100 (default)
+- Steady-state blocks: 300 (default)
 - Stall timeout (no height advance): 60s
 - Sample interval: 2s
 
@@ -57,10 +72,8 @@ Defaults used by the integration test:
 - Submit batch: 512 (`IROHA_THROUGHPUT_SUBMIT_BATCH`)
 - Submit parallelism: 128 (`IROHA_THROUGHPUT_PARALLELISM`)
 - Queue soft limit: 20_000 (`IROHA_THROUGHPUT_QUEUE_SOFT_LIMIT`)
-- On-chain block max transactions: 10_000
-- Runtime proposal cap: 256
-- Localnet P2P frame cap: 4 MiB
-- Signed block cadence: 1000 ms
+- Signed block and FASTPQ source limits: 1,024 inputs
+- Signed block cadence: 100 ms
 
 ## Required Telemetry/Status Fields
 
@@ -178,3 +191,118 @@ Results
 - Queue saturation fraction:
 - Notes:
 ```
+
+## Transfer digest work
+
+For an admitted single native Ed25519 payment, the executor can prepare the
+canonical FASTPQ digest before applying balances. The sender, recipient, asset
+definition, amount and execution call hash determine that digest. The pipeline
+pool hashes packed words first. State then applies balances, fees and triggers
+in the original execution order. Execution and sealing each
+compare the complete packed preimage before using the prepared digest. A miss
+takes the ordinary CPU path. Sealing also compares the supplied digest against
+the computed value and rejects a mismatch.
+
+For the one-unit fixture the preimage occupies 30 packed words and costs 16
+rate-two Poseidon permutations. In a worker batch of `g` payments sharing the
+first 24 words, the common 12 permutations run once. Each payment then runs
+four permutations for its own suffix and padding. This gives `12 + 4g`
+permutations for an isolated group. Within each sorted worker batch, complete
+rate-two blocks shared by different payer/payee pairs also reuse their prefix
+state. A transfer with no reusable prefix takes all 16 permutations. The CPU implementation
+uses the sparse partial-round factorization of the selected BN254 permutation.
+The independent reference vectors cover the published constants and hash
+outputs. [Poseidon, supplementary material B](https://eprint.iacr.org/2019/458)
+
+The quantity journal reserves physical parent backing before applying each
+child. With sufficient headroom it doubles capacity, so 2,048 distinct payments
+need 12 parent allocations. When the larger allocation is refused, it requests
+the exact capacity required. Publishing one child inserts its row at the
+sorted position. The resulting key order and complete effect commitments are
+independent of allocation size. The optional tape counts the standalone frames
+of newly appended effects and retains the measured byte total of its immutable
+prefix. It measures the full statement separately.
+
+Fee admission and fee charging each read the committed root scope once during
+their respective fee calculations. Each reuses that scope while borrowing the
+same World. The fee calculation checks the typed currency against the signed
+NPoS XOR identity, or the protocol default on a global root without NPoS.
+Private roots check the fee definition's ownership and the debit's data space.
+Balance and supply checks borrow the numeric specification and total quantity
+from the stored definition. These checks avoid copying display metadata or
+resolving an alias for each movement and fee burn.
+
+## Authenticated ordinary asset transfer gate
+
+`native_payment_network::transfer_throughput` starts four permissioned validators using
+signed benchmark block parameters. Before setup and again before starting the clock,
+it polls each validator’s `/status/peers` until all four report three live remote
+P2P connections. It records each count again at teardown. A connectivity timeout
+occurs before the measured workload. Every offer is an independently signed
+`Transfer::asset_quantity` paying one unit of the fee asset. The two release cases
+cycle 128 disjoint funded payer/payee pairs or use the same 128 payers with one
+shared payee. Genesis funds these accounts in four groups. Its signed funding policy
+allows up to 64 implicit account creations per transaction. A paid setup transaction
+restores ordinary account admission before measurement. The driver authenticates
+its outcome and checks the restored policy on every validator before taking its
+balance and supply snapshots. Each validator's local disk budget is 16 KiB per
+scheduled transfer with a 1 GiB minimum. Its ordinary 35% Kura share allows
+about 5,734 bytes per input. A certified 2,048-payment successor added
+3,580,402 bytes to Kura, about 1,749 per input. Each case
+precomputes the ordered input manifest and emits its SHA-256 commitment before
+dispatch. HTTP batching preserves the individual signatures.
+
+The schedule offers 20,400 transfers/s for 5 seconds of warmup and six consecutive
+5-second measurement windows. Each window requires at least 100,000 authenticated
+successful completions. The p95 for arrivals scheduled in the measurement windows
+must be at most one second. Its clock starts at the original schedule time, including
+any submitter delay, and stops after observing and authenticating the result.
+This accounts for slow requests that delay later submissions.
+[Gil Tene's explanation of scheduled-arrival latency](https://github.com/giltene/wrk2#readme)
+
+A single observer checks each successor against independently pinned signed genesis,
+matches each original signed carrier to its network output and verifies its paid
+fee. It counts each offer once. The drain allows 30 seconds to reconcile outstanding
+offers and contributes zero completions to the six windows. Missing offers, duplicate
+execution, rejected receipts, and invalid proofs fail the gate. The report gives the
+per-window counts of transfers dispatched, acknowledged in full HTTP batches, and
+authenticated successfully. Each stage uses its own observed clock. The report
+also includes steady TPS, p95 and unresolved offers by scheduled arrival window.
+The p95 rank uses every steady arrival. It is unavailable if fewer than 95% of
+those offers have authenticated successes by the deadline. Unresolved warmup
+offers also fail the run. Per-block observations include
+signed block creation time, elapsed observation time, input count, executed wire
+bytes, proof fetch time, verifier time and the time to match exact signed inputs
+and fee outcomes. After timing ends, the
+gate reconciles all payer and recipient balances against their starting snapshots
+and checks the burned fee supply on all four validators. Failed runs record each
+validator’s terminal consensus status or status-read error before shutdown.
+
+The observer times the bounded HTTP read separately from proof decoding and
+authentication. It passes the original response to the contiguous verifier
+once. A scope, height, certificate or deadline failure preserves the previously
+authenticated prefix.
+
+Queue admission tracks live charges by payer or sponsor asset, budget window
+and spend lease. It checks each new charge against a fresh capacity quote.
+Ordinary fees use the sum for that resource. If a decimal sum can approach
+the signed mantissa limit when aligned to the maximum scale, the queue checks
+the original holds in transaction-hash order. Releasing a hold retires its
+charges from all three indexes.
+
+Run the small functional trial with a matching local daemon and test binary. The
+release qualification cases use the same commands with `--release` on both builds
+and `disjoint_pairs_20000_committed_tps` or `shared_recipient_20000_committed_tps`
+in place of `four_validator_transfer_throughput_smoke`.
+
+```bash
+cargo iroha-fast -- build -p irohad --bin iroha3d
+TEST_NETWORK_BIN_IROHAD="$PWD/target/debug/iroha3d" IROHA_TEST_SKIP_BUILD=1 \
+  cargo iroha-fast -- test -p integration_tests --test core_api \
+  native_payment_network::transfer_throughput::four_validator_transfer_throughput_smoke \
+  -- --exact --ignored --nocapture
+```
+
+Use the corresponding `target/release/iroha3d` for a release run. Both submitters
+and verifier need enough CPU on the shared host to keep up. A missed target here
+measures observed client-to-authenticated-result performance of that entire setup.

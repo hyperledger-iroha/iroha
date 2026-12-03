@@ -207,6 +207,7 @@ impl ReleaseCatalog {
             network,
             effective_height,
             qualification,
+            &[],
         )
     }
 }

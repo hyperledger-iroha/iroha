@@ -22,7 +22,10 @@ use iroha::{
         },
         isi::{InstructionBox, Log, Mint, Register, SetKeyValue, SetParameter, Transfer},
         nexus::UniversalAccountId,
-        parameter::{BlockParameter, Parameter, system::SumeragiNposParameters},
+        parameter::{
+            BlockParameter, Parameter,
+            system::{BlockParameters, SumeragiNposParameters},
+        },
         prelude::{Action, FindAssetById, Quantity, Repeats},
         ram_lfe::{
             RamLfeExecutionReceiptPayload, RamLfeOutputOpening, RamLfeOutputOpeningPayload,
@@ -84,10 +87,9 @@ const SOAK_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SOAK_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const SOAK_STALL_THRESHOLD: Duration = Duration::from_secs(90);
 const SOAK_CLIENT_TTL: Duration = Duration::from_hours(2);
-const THROUGHPUT_PIPELINE_TIME: Duration = Duration::from_secs(2);
-const THROUGHPUT_BLOCK_CADENCE_MS: u64 = 1_000;
+const THROUGHPUT_BLOCK_CADENCE_MS: u64 = BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS;
 const THROUGHPUT_COMMIT_SLO_BASE_MS: u64 = 1_000;
-const THROUGHPUT_BLOCK_MAX_TXS: u64 = 10_000;
+const THROUGHPUT_BLOCK_MAX_TXS: u64 = BlockParameters::LOG_BENCHMARK_INPUTS.get() as u64;
 const THROUGHPUT_LANE_TEU_FLOOR: i64 = 1;
 const THROUGHPUT_LANE_TEU_CAPACITY: i64 = 1_000_000_000;
 const THROUGHPUT_SUBMIT_BATCH: u64 = 512;
@@ -96,8 +98,8 @@ const THROUGHPUT_QUEUE_SOFT_LIMIT: u64 = 20_000;
 const THROUGHPUT_STALL_THRESHOLD: Duration = Duration::from_secs(60);
 const THROUGHPUT_COMMIT_TIME_MAX_MULTIPLIER: u64 = 2;
 const THROUGHPUT_CLIENT_TTL: Duration = Duration::from_hours(2);
-const THROUGHPUT_WARMUP_BLOCKS: u64 = 10;
-const THROUGHPUT_STEADY_BLOCKS: u64 = 30;
+const THROUGHPUT_WARMUP_BLOCKS: u64 = 100;
+const THROUGHPUT_STEADY_BLOCKS: u64 = 300;
 const THROUGHPUT_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const THROUGHPUT_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(10);
 const THROUGHPUT_METRICS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -3440,6 +3442,49 @@ async fn permissioned_localnet_soak_thousands() -> Result<()> {
     }
     Ok(())
 }
+fn log_throughput_network() -> Result<NetworkBuilder> {
+    use iroha_config::parameters::defaults::network::{
+        LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS, benchmark_transaction_gossip,
+    };
+    let (period_ms, resend_ticks) = benchmark_transaction_gossip(
+        THROUGHPUT_BLOCK_CADENCE_MS,
+        BlockParameters::LOG_BENCHMARK_INPUTS,
+    );
+    let mut builder = NetworkBuilder::new()
+        .with_peers(7)
+        .with_auto_populated_trusted_peers()
+        .with_real_genesis_keypair()
+        .with_block_cadence(Duration::from_millis(THROUGHPUT_BLOCK_CADENCE_MS))
+        .with_config_layer(move |layer| {
+            let horizon = i64::try_from(LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS).unwrap();
+            layer
+                .write(
+                    ["network", "transaction_gossip_period_ms"],
+                    i64::try_from(period_ms).unwrap(),
+                )
+                .write(
+                    ["network", "transaction_gossip_resend_ticks"],
+                    i64::from(resend_ticks),
+                )
+                .write(
+                    ["network", "transaction_gossip_public_target_reshuffle_ms"],
+                    horizon,
+                )
+                .write(
+                    [
+                        "network",
+                        "transaction_gossip_restricted_target_reshuffle_ms",
+                    ],
+                    horizon,
+                );
+        });
+    let block = BlockParameters::throughput_benchmark(BlockParameters::LOG_BENCHMARK_INPUTS)
+        .map_err(|reason| eyre!(reason))?;
+    for parameter in block.parameters() {
+        builder = builder.with_genesis_instruction(SetParameter::new(Parameter::Block(parameter)));
+    }
+    Ok(builder)
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "long-running 7-peer localnet throughput regression (10k tps target)"]
 #[allow(clippy::too_many_lines)]
@@ -3455,18 +3500,10 @@ async fn permissioned_localnet_throughput_10k_tps() -> Result<()> {
         "IROHA_TEST_CLIENT_TTL_MS",
         format!("{}ms", THROUGHPUT_CLIENT_TTL.as_millis()),
     );
-    let builder = NetworkBuilder::new()
-        .with_peers(7)
-        .with_auto_populated_trusted_peers()
-        .with_real_genesis_keypair()
-        .with_block_cadence(THROUGHPUT_PIPELINE_TIME)
-        .with_genesis_instruction(SetParameter::new(Parameter::Block(
-            BlockParameter::MaxTransactions(nonzero!(THROUGHPUT_BLOCK_MAX_TXS)),
-        )))
+    let builder = log_throughput_network()?
         .with_permissioned_consensus()
         .with_config_layer(|layer| {
             let _ = layer
-                .write(["network", "transaction_gossip_period_ms"], 200_i64)
                 .write(["network", "transaction_gossip_public_target_cap"], 3_i64)
                 .write(
                     ["network", "transaction_gossip_restricted_target_cap"],
@@ -3477,8 +3514,7 @@ async fn permissioned_localnet_throughput_10k_tps() -> Result<()> {
                 .write(["network", "p2p_queue_cap_low"], 65536_i64)
                 .write(["network", "disconnect_on_post_overflow"], false)
                 // Keep the generated-load run focused on consensus/network stability. The
-                // default Nexus lane TEU cap is sized for live economic scheduling, not
-                // synthetic 10k-log blocks.
+                // synthetic Log workload uses a high lane capacity.
                 .write(["nexus", "fusion", "floor_teu"], THROUGHPUT_LANE_TEU_FLOOR)
                 .write(
                     ["nexus", "fusion", "exit_teu"],
@@ -3995,21 +4031,13 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
         format!("{}ms", THROUGHPUT_CLIENT_TTL.as_millis()),
     );
     let npos_params = SumeragiNposParameters::default();
-    let builder = NetworkBuilder::new()
-        .with_peers(7)
-        .with_auto_populated_trusted_peers()
-        .with_real_genesis_keypair()
-        .with_block_cadence(THROUGHPUT_PIPELINE_TIME)
-        .with_genesis_instruction(SetParameter::new(Parameter::Block(
-            BlockParameter::MaxTransactions(nonzero!(THROUGHPUT_BLOCK_MAX_TXS)),
-        )))
+    let builder = log_throughput_network()?
         .with_genesis_instruction(SetParameter::new(Parameter::Custom(
             npos_params.into_custom_parameter(),
         )))
         .with_npos_consensus()
         .with_config_layer(|layer| {
             layer
-                .write(["network", "transaction_gossip_period_ms"], 200_i64)
                 .write(["network", "transaction_gossip_public_target_cap"], 3_i64)
                 .write(
                     ["network", "transaction_gossip_restricted_target_cap"],
@@ -4020,8 +4048,7 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
                 .write(["network", "p2p_queue_cap_low"], 65536_i64)
                 .write(["network", "disconnect_on_post_overflow"], false)
                 // Keep the generated-load run focused on consensus/network stability. The
-                // default Nexus lane TEU cap is sized for live economic scheduling, not
-                // synthetic 10k-log blocks.
+                // synthetic Log workload uses a high lane capacity.
                 .write(["nexus", "fusion", "floor_teu"], THROUGHPUT_LANE_TEU_FLOOR)
                 .write(
                     ["nexus", "fusion", "exit_teu"],

@@ -10,7 +10,9 @@ the same deterministic framing.
   and control-plane/billing payloads. Payload capacity is `1024 - 42 = 982`
   bytes; headers carry a padding budget in milliseconds. Plaintext cell owners
   and padded frames redact their debug output and scrub their complete owned
-  allocation on drop. Padded bytes remain available by guarded slice access;
+  allocation on drop. On receive, `VpnCellViewV1::parse` validates the complete
+  frame and borrows the payload from that storage. Its debug output redacts
+  the payload. Padded bytes remain available by guarded slice access;
   `into_payload` and `into_bytes` are explicit ownership transfers whose callers
   assume responsibility for clearing the returned storage.
 - **Control plane:** `crates/iroha_config/src/parameters/{defaults,user,actual}.rs`
@@ -343,8 +345,10 @@ the same deterministic framing.
   shared, benchmarking, documentation/test, multicast, reserved, IPv4-mapped,
   and local translation destinations before the egress allow. This also blocks
   private-LAN and metadata-service access when those routes share the default
-  egress NIC. A disabled forwarding family remains drop-all even if the host
-  sysctl was already enabled. MASQUERADE sources are limited to the assigned
+  egress NIC. The backend builds separate IPv4 and IPv6 range indexes from the
+  CIDRs used to install the kernel rules. A disabled forwarding family remains
+  drop-all even if the host sysctl was already enabled. MASQUERADE sources are
+  limited to the assigned
   `/32` and `/128`.
 - **Local helper secrecy:** Connect secrets are never accepted through argv.
   The public process authenticates the set-user-ID caller against the current
@@ -507,8 +511,9 @@ the same deterministic framing.
   stream rejection, and failed-write accounting to keep framing deterministic.【tools/soranet-relay/src/vpn.rs:1】【tools/soranet-relay/tests/vpn_overlay.rs:1】【tools/soranet-relay/tests/vpn_adapter.rs:1】【xtask/src/soranet_vpn.rs:1】
 - **Pacing + cover injection:** `schedule_frames` applies `pacing_millis` to
   interleave cover/data frames derived from the BLAKE3-seeded plan (burst/jitter
-  caps) and `send_scheduled_frames` emits at the computed cadence with async
-  helpers and regression tests asserting send-time spacing.【tools/soranet-relay/src/vpn.rs:303】【tools/soranet-relay/tests/vpn_runtime.rs:1】
+  caps). Each deadline is relative to the start of its batch. The sender waits
+  for future deadlines and offers cells that are already due to the writer
+  as soon as the executor allows. A blocked write does not shift later deadlines.【tools/soranet-relay/src/vpn.rs:624】【tools/soranet-relay/tests/vpn_runtime.rs:1】
 - **Runtime guard & telemetry:** Frame I/O, pacing, and receipt emission now run
   in the relay runtime while exit-bridge/control-plane wiring proceeds. The
   Prometheus gauge `soranet_vpn_runtime_status{state="disabled|active|stubbed"}`

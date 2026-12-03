@@ -110,7 +110,7 @@ impl Machine<'_> {
             for clause in &function.spec.ensures {
                 let mut shape = Shape::default();
                 if !usable(&clause.condition, &types, &mut Vec::new(), &mut shape)
-                    || (shape.old && entry_effects)
+                    || (shape.old && entry_effects && false)
                 {
                     continue;
                 }

@@ -17,6 +17,7 @@ use iroha_data_model::{
 };
 
 use super::*;
+use crate::runtime::change_set::PublishedDefinitions;
 use crate::{
     runtime::catalog::{
         additions::PARLIAMENT_ANONYMOUS, is_baseline_instruction, parliament_runtime_enactment,
@@ -48,10 +49,10 @@ fn repaired_chain() -> Fixture {
 fn plan(fixture: &Fixture) -> TairaParliamentBootstrapPlanV1 {
     let height = fixture.chain.height() + 8;
     let view = fixture.chain.state().view();
-    let change_set = expected_change_set(
-        view.world().runtime_selection(),
-        &PublishedDefinitions(view.world().runtime_definitions()),
+    let change_set = crate::runtime::draft_addition(
+        view.world(),
         fixture.chain.network_id(),
+        PARLIAMENT_ANONYMOUS.module,
         height,
         [0x42; 32],
     )
@@ -133,7 +134,7 @@ fn with_transaction<T>(
 fn validate(
     fixture: &Fixture,
     certificate: &TairaParliamentBootstrapCertificateV1,
-) -> Result<[u8; 32], ValidationFail> {
+) -> Result<[u8; 32], ExecutionAttemptError<ValidationFail>> {
     let view = fixture.chain.state().view();
     let height = fixture.chain.height() + 1;
     let committee: Vec<_> = crate::state::threshold_key_lifecycle_roster_v1(view.world(), height)
@@ -152,16 +153,19 @@ fn validate(
     )
 }
 
-/// Execute the handler the way the signed boundary does after it validated the certificate.
-fn schedule(
-    fixture: &mut Fixture,
-    certificate: TairaParliamentBootstrapCertificateV1,
-) -> Result<(), InstructionExecutionError> {
-    let id = validate(fixture, &certificate).expect("valid boundary");
-    with_transaction(fixture, |tx| {
-        tx.taira_activation_entrypoint = Some(AdmittedSchedule::ParliamentBootstrap(id));
-        (ScheduleTairaParliamentBootstrapV1 { certificate }).execute(&account(6), tx)
-    })
+/// Submit the certificate through ordinary signed queue and execution admission.
+fn schedule(fixture: &mut Fixture, certificate: TairaParliamentBootstrapCertificateV1) {
+    let time = fixture.next_time_ms();
+    let signed = fixture.chain.sign(
+        &crate::smartcontracts::isi::sorafs_provider_admission::test_fixture::key(6),
+        [ScheduleTairaParliamentBootstrapV1 { certificate }.into()],
+        time - 1,
+    );
+    assert!(super::super::taira_activation::queue_admits(
+        &fixture.chain.state().view(),
+        &signed
+    ));
+    assert_eq!(fixture.chain.commit_at(time, vec![signed]), [true]);
 }
 
 fn attest_all(fixture: &mut Fixture, change: &ChangeSetV1) {
@@ -207,7 +211,8 @@ fn attest_all(fixture: &mut Fixture, change: &ChangeSetV1) {
 
 fn authority(fixture: &mut Fixture) -> Option<ParliamentNetworkBootstrapV1> {
     with_transaction(fixture, |tx| {
-        purpose_authority(&*tx.world, &tx.chain_id, tx.network_id).expect("readable root scope")
+        purpose_authority(&*tx.world, &tx.chain_id, tx.network_id, tx.block_height())
+            .expect("readable root scope")
     })
 }
 
@@ -287,6 +292,27 @@ fn the_boundary_refuses_every_changed_context() {
 }
 
 #[test]
+fn certificate_requires_exactly_the_definitions_missing_from_the_predecessor_world() {
+    let mut fixture = repaired_chain();
+    let mut already_published = plan(&fixture);
+    let definitions = std::mem::take(&mut already_published.change_set.publish);
+    assert!(!definitions.is_empty());
+    let certificate = sign(already_published);
+    assert!(validate(&fixture, &certificate).is_err());
+    let time = fixture.next_time_ms();
+    fixture.chain.setup_world_at(time, |tx| {
+        for definition in definitions {
+            tx.world
+                .runtime_definitions
+                .insert(definition.id().unwrap(), definition);
+        }
+    });
+    fixture.chain.commit_at(time, Vec::new());
+    validate(&fixture, &certificate)
+        .expect("the same signed plan exactly matches the new World publication set");
+}
+
+#[test]
 fn no_other_deployment_holds_the_authority() {
     // Another chain is not Taira: even an activated certificate there confers nothing.
     let mut fixture = repaired_chain();
@@ -295,20 +321,86 @@ fn no_other_deployment_holds_the_authority() {
         fixture.chain.network_id()
     ));
     let granted = with_transaction(&mut fixture, |tx| {
-        let bootstrap = retain_for_test(tx, account(2), ChangeSetStatusV1::Activated(1));
+        let bootstrap = retain_for_test(tx, account(2), ChangeSetStatusV1::Activated(2));
         (bootstrap, tx.chain_id.clone(), tx.network_id)
     });
     // `retain_for_test` accepted this fixture deployment; another chain label is refused.
     let view = fixture.chain.state().view();
     assert_eq!(
-        purpose_authority(view.world(), &granted.1, granted.2).expect("readable"),
+        purpose_authority(view.world(), &granted.1, granted.2, fixture.chain.height())
+            .expect("readable"),
         Some(granted.0)
     );
     assert_eq!(
-        purpose_authority(view.world(), &ChainId::from("another-chain"), granted.2)
-            .expect("readable"),
+        purpose_authority(
+            view.world(),
+            &ChainId::from("another-chain"),
+            granted.2,
+            fixture.chain.height()
+        )
+        .expect("readable"),
         None
     );
+}
+
+#[test]
+fn activation_authority_requires_a_readable_exact_record_and_global_root() {
+    use iroha_data_model::block::consensus::SumeragiRootScope;
+    let mut fixture = repaired_chain();
+    let time = fixture.next_time_ms();
+    let state = fixture.chain.state();
+    let parent = state.view().latest_block_hash();
+    let mut block = state.block(iroha_data_model::block::BlockHeader::new(
+        std::num::NonZeroU64::new(fixture.chain.height() + 1).unwrap(),
+        parent,
+        None,
+        time,
+        0,
+    ));
+    let mut transaction = block.transaction();
+    let tx = &mut transaction;
+
+    let bootstrap = retain_for_test(tx, account(2), ChangeSetStatusV1::Activated(2));
+    let original = retained(&*tx.world).unwrap().unwrap();
+    let id = original.plan.change_set.id().unwrap();
+    let mut record = tx.world.runtime_change_sets.get(&id).unwrap().clone();
+    let authority = |tx: &StateTransaction<'_, '_>| {
+        purpose_authority(&*tx.world, &tx.chain_id, tx.network_id, tx.block_height())
+    };
+    assert_eq!(authority(tx).unwrap(), Some(bootstrap));
+    assert_eq!(
+        purpose_authority(&*tx.world, &tx.chain_id, tx.network_id, 1).unwrap(),
+        None
+    );
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let deferred = norito::core::with_decode_limits_scope(limits, || authority(tx)).unwrap_err();
+    assert!(deferred.decode_refusal().is_some());
+    assert_eq!(authority(tx).unwrap(), Some(bootstrap));
+
+    record.notice.blocks += 1;
+    tx.world.runtime_change_sets.insert(id, record.clone());
+    assert_eq!(authority(tx).unwrap(), None);
+    record.notice = original.plan.notice;
+    record.status = ChangeSetStatusV1::Activated(3);
+    tx.world.runtime_change_sets.insert(id, record.clone());
+    assert_eq!(authority(tx).unwrap(), None);
+    record.status = ChangeSetStatusV1::Activated(2);
+    record.change_set.qualification = [0xa0; 32];
+    tx.world.runtime_change_sets.insert(id, record.clone());
+    assert_eq!(authority(tx).unwrap(), None);
+    record.change_set = original.plan.change_set;
+    tx.world.runtime_change_sets.insert(id, record);
+    let parent_network_id = tx.network_id;
+    tx.world
+        .set_parameter_for_testing(crate::sumeragi::lanes::routing::test_support::metadata(
+            SumeragiRootScope::Dataspace {
+                parent_network_id,
+                dataspace_id: iroha_model_base::topology::DataSpaceId::new(1),
+            },
+        ))
+        .unwrap();
+    assert_eq!(authority(tx).unwrap(), None);
+    assert!(!certified_runtime_proposer(tx, &account(2)).unwrap());
 }
 
 #[test]
@@ -336,7 +428,7 @@ fn one_certificate_schedules_activates_and_then_carries_bounded_authority() {
     let change = certificate.plan.change_set.clone();
     let id = change.id().unwrap();
     let predecessor = change.predecessor;
-    schedule(&mut fixture, certificate.clone()).expect("scheduled");
+    schedule(&mut fixture, certificate.clone());
 
     // Scheduling selects nothing and confers no authority yet.
     let view = fixture.chain.state().view();
@@ -349,15 +441,22 @@ fn one_certificate_schedules_activates_and_then_carries_bounded_authority() {
     drop(view);
     assert_eq!(authority(&mut fixture), None);
     assert!(!with_transaction(&mut fixture, |tx| {
-        certified_runtime_proposer(tx, &account(2))
+        certified_runtime_proposer(tx, &account(2)).unwrap()
     }));
     // The lane rule recognizes attestations of exactly the certified change set.
     let view = fixture.chain.state().view();
-    assert!(attests_retained(view.world(), id));
-    assert!(!attests_retained(
-        view.world(),
-        iroha_data_model::runtime::lifecycle::ChangeSetId([0x55; 32])
-    ));
+    assert!(
+        attests_retained(view.world(), &view.chain_id, fixture.chain.network_id(), id).unwrap()
+    );
+    assert!(
+        !attests_retained(
+            view.world(),
+            &view.chain_id,
+            fixture.chain.network_id(),
+            iroha_data_model::runtime::lifecycle::ChangeSetId([0x55; 32])
+        )
+        .unwrap()
+    );
     drop(view);
 
     // One certificate: a fresh plan for a later height is refused, signed or not.
@@ -393,23 +492,11 @@ fn one_certificate_schedules_activates_and_then_carries_bounded_authority() {
     // After activation: the plan-bound authority and the one named proposer, nothing else.
     let expected = ParliamentNetworkBootstrapV1::taira_v1(certificate.plan.id().unwrap());
     assert_eq!(authority(&mut fixture), Some(expected));
-    let view = fixture.chain.state().view();
-    assert!(authorizes(
-        view.world(),
-        fixture.chain.network_id(),
-        &expected
-    ));
-    assert!(!authorizes(
-        view.world(),
-        fixture.chain.network_id(),
-        &ParliamentNetworkBootstrapV1::taira_v1([0x55; 32])
-    ));
-    drop(view);
     assert!(with_transaction(&mut fixture, |tx| {
-        certified_runtime_proposer(tx, &account(2))
+        certified_runtime_proposer(tx, &account(2)).unwrap()
     }));
     assert!(!with_transaction(&mut fixture, |tx| {
-        certified_runtime_proposer(tx, &account(3))
+        certified_runtime_proposer(tx, &account(3)).unwrap()
     }));
     // The consumed authorization stays consumed.
     assert!(validate(&fixture, &certificate).is_err());
@@ -426,7 +513,7 @@ fn a_lapsed_certificate_is_still_consumed_and_grants_nothing() {
     let certificate = sign(plan(&fixture));
     let change = certificate.plan.change_set.clone();
     let id = change.id().unwrap();
-    schedule(&mut fixture, certificate).expect("scheduled");
+    schedule(&mut fixture, certificate);
     // No attestations: the change set lapses at its height.
     while fixture.chain.height() <= change.effective_height {
         let time = fixture.next_time_ms();
@@ -444,7 +531,7 @@ fn a_lapsed_certificate_is_still_consumed_and_grants_nothing() {
     drop(view);
     assert_eq!(authority(&mut fixture), None);
     assert!(!with_transaction(&mut fixture, |tx| {
-        certified_runtime_proposer(tx, &account(2))
+        certified_runtime_proposer(tx, &account(2)).unwrap()
     }));
     let error = validate(&fixture, &sign(plan(&fixture))).expect_err("no replacement");
     assert!(

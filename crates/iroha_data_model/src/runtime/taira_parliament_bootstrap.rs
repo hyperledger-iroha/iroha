@@ -106,7 +106,7 @@ pub struct TairaParliamentBootstrapCertificateV1 {
 }
 
 /// Stable State-independent reasons to reject a Parliament bootstrap plan or certificate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TairaParliamentBootstrapErrorV1 {
     /// Required fields, root, network, notice, authorization or roster invariants are invalid.
     #[error("invalid Taira Parliament bootstrap shape: {0}")]
@@ -117,6 +117,9 @@ pub enum TairaParliamentBootstrapErrorV1 {
     /// A frame cannot be encoded or is not an exact canonical encoding.
     #[error("invalid Taira Parliament bootstrap canonical encoding")]
     Encoding,
+    /// A local codec limit or allocator prevented verification of otherwise undecided bytes.
+    #[error("Taira Parliament bootstrap codec unavailable: {0}")]
+    Unavailable(norito::core::DecodeLocalRefusal),
     /// One of the four exact roster signatures does not verify.
     #[error("invalid Taira Parliament bootstrap signature at roster index {0}")]
     BadSignature(usize),
@@ -143,7 +146,6 @@ impl TairaParliamentBootstrapPlanV1 {
         if change.root != RootScopeV1::Universal
             || change.network != self.network_id
             || change.predecessor == change.successor
-            || change.publish.is_empty()
             || change.transitions.is_empty()
         {
             return Err(Shape("inconsistent change set"));
@@ -177,7 +179,7 @@ impl TairaParliamentBootstrapPlanV1 {
     /// Rejects an invalid plan or an encoding failure.
     pub fn to_bytes(&self) -> Result<Vec<u8>, TairaParliamentBootstrapErrorV1> {
         self.validate()?;
-        norito::encode_canonical(self).map_err(|_| TairaParliamentBootstrapErrorV1::Encoding)
+        codec(|| norito::encode_canonical(self))
     }
 
     /// Decode an exact canonical, bounded and structurally valid unsigned plan.
@@ -186,11 +188,8 @@ impl TairaParliamentBootstrapPlanV1 {
     /// Rejects excess size, malformed, noncanonical, trailing or structurally invalid data.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, TairaParliamentBootstrapErrorV1> {
         check_input_size(bytes)?;
-        let plan: Self = norito::decode_canonical(bytes)
-            .map_err(|_| TairaParliamentBootstrapErrorV1::Encoding)?;
-        if plan.to_bytes()? != bytes {
-            return Err(TairaParliamentBootstrapErrorV1::Encoding);
-        }
+        let plan: Self = codec(|| norito::decode_canonical(bytes))?;
+        plan.validate()?;
         Ok(plan)
     }
 
@@ -244,7 +243,7 @@ impl TairaParliamentBootstrapCertificateV1 {
     /// Rejects an invalid certificate or an encoding failure.
     pub fn to_bytes(&self) -> Result<Vec<u8>, TairaParliamentBootstrapErrorV1> {
         self.verify()?;
-        norito::encode_canonical(self).map_err(|_| TairaParliamentBootstrapErrorV1::Encoding)
+        codec(|| norito::encode_canonical(self))
     }
 
     /// Decode an exact canonical, bounded and fully signed certificate.
@@ -253,19 +252,27 @@ impl TairaParliamentBootstrapCertificateV1 {
     /// Rejects excess size, malformed, noncanonical, trailing or incorrectly signed data.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, TairaParliamentBootstrapErrorV1> {
         check_input_size(bytes)?;
-        let certificate: Self = norito::decode_canonical(bytes)
-            .map_err(|_| TairaParliamentBootstrapErrorV1::Encoding)?;
-        if certificate.to_bytes()? != bytes {
-            return Err(TairaParliamentBootstrapErrorV1::Encoding);
-        }
+        let certificate: Self = codec(|| norito::decode_canonical(bytes))?;
+        certificate.verify()?;
         Ok(certificate)
     }
+}
+
+fn codec<T>(
+    operation: impl FnOnce() -> Result<T, norito::Error>,
+) -> Result<T, TairaParliamentBootstrapErrorV1> {
+    norito::core::classify_decode_attempt(operation).map_err(|error| {
+        match error.into_local_refusal() {
+            Ok(original) => TairaParliamentBootstrapErrorV1::Unavailable(original),
+            Err(_) => TairaParliamentBootstrapErrorV1::Encoding,
+        }
+    })
 }
 
 fn check_size(
     value: &impl norito::core::NoritoSerialize,
 ) -> Result<(), TairaParliamentBootstrapErrorV1> {
-    if norito::canonical_frame_len(value).map_err(|_| TairaParliamentBootstrapErrorV1::Encoding)?
+    if codec(|| norito::canonical_frame_len(value))?
         > TAIRA_PARLIAMENT_BOOTSTRAP_MAX_CERTIFICATE_BYTES_V1
     {
         return Err(TairaParliamentBootstrapErrorV1::TooLarge);

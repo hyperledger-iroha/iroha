@@ -279,11 +279,12 @@ impl QuantityCandidateArchive {
             return;
         };
         if !pending.entries.is_empty() {
-            let Some(backing) = pending.parent_backing.take() else {
-                self.poison(QuantityCaptureIssue::InvalidFacts);
-                return;
-            };
-            if backing.capacity() < self.entries.len() + pending.entries.len() {
+            let backing = pending.parent_backing.take();
+            if self
+                .entries
+                .merged_len(&pending.entries)
+                .is_none_or(|required| required > self.entries.capacity_after(backing.as_ref()))
+            {
                 self.poison(QuantityCaptureIssue::InvalidFacts);
                 return;
             }
@@ -459,8 +460,8 @@ struct PreparedQuantityArchive {
     lifecycle_order: QuantityLifecycleOrder,
     accounting: PreparedQuantityAccounting,
     tape: QuantityTape,
-    pending_backing: ChargedBuffer<(Hash, QuantityArchivedEntry)>,
-    parent_backing: ChargedBuffer<(Hash, QuantityArchivedEntry)>,
+    pending_backing: Option<ChargedBuffer<(Hash, QuantityArchivedEntry)>>,
+    parent_backing: Option<ChargedBuffer<(Hash, QuantityArchivedEntry)>>,
 }
 
 impl StateBlock<'_> {
@@ -555,7 +556,7 @@ impl WorldTransaction<'_, '_> {
         id: &AssetId,
         value: &Quantity,
     ) -> Result<(), Error> {
-        let spec = self.asset_definition(id.definition())?.spec();
+        let (spec, _) = super::asset_quantity_fields(self, id.definition())?;
         self.account(id.account())?;
         ensure_asset_quantity_value(value, spec)?;
         if let Some(existing) = self.assets.get(id) {
@@ -949,10 +950,11 @@ impl StateTransaction<'_, '_> {
                 dataspace_id: captured.dataspace_id(),
             },
         };
+        let authority_digest = crate::fastpq::authority_digest(authority);
         let journal = match PreparedQuantityJournal::prepare(
             self,
             context,
-            crate::fastpq::authority_digest(authority),
+            authority_digest,
             authorization_context,
             kinds.clone(),
         ) {
@@ -963,8 +965,8 @@ impl StateTransaction<'_, '_> {
         // Do not allocate an optional proof tape after the mandatory owner refused.
         let archive = if journal.is_ok() {
             self.prepare_quantity_archive_inputs(
-                authority,
-                entry_hash,
+                context,
+                authority_digest,
                 authorization_context,
                 kinds,
             )
@@ -974,10 +976,12 @@ impl StateTransaction<'_, '_> {
         Ok(PreparedQuantityCapture { journal, archive })
     }
 
+    // The mandatory journal and the optional tape observe the same immutable
+    // pre-movement State. Reuse its validated lifecycle, route and quota identity.
     fn prepare_quantity_archive_inputs<'a, Inputs>(
         &self,
-        authority: &AccountId,
-        entry_hash: Hash,
+        context: FastpqExecutionEffectContextV1,
+        authority_digest: Hash,
         authorization_context: Hash,
         kinds: Inputs,
     ) -> Result<PreparedQuantityArchive, QuantityCaptureIssue>
@@ -985,34 +989,12 @@ impl StateTransaction<'_, '_> {
         Inputs:
             Clone + ExactSizeIterator<Item = Result<QuantityKindInput<'a>, QuantityCaptureIssue>>,
     {
-        if self.world.assets.has_raw_write() || self.world.asset_definitions.has_raw_write() {
-            return Err(QuantityCaptureIssue::UnownedMutation);
-        }
         if self.pending_fastpq_quantity_candidate.issue.is_some()
             || self.block_fastpq_quantity_candidate.issue.is_some()
         {
             return Err(QuantityCaptureIssue::InvalidFacts);
         }
-        for kind in kinds.clone() {
-            if !self.quantity_kind_matches_live_lifecycle(kind?) {
-                return Err(QuantityCaptureIssue::InvalidFacts);
-            }
-        }
-        let captured = self
-            .capture_original_fastpq_transcript_source(entry_hash)
-            .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
-        self.fastpq_source_quota
-            .require_existing_quantity_capture_entry(entry_hash, captured.is_protocol_purpose())
-            .map_err(|_| QuantityCaptureIssue::UnsupportedOwner)?;
-        let context = FastpqExecutionEffectContextV1 {
-            source: captured.source(),
-            entry: FastpqSourceExecutionEntryV1 {
-                entry_hash,
-                execution_kind: captured.execution_kind(),
-                route: captured.route(),
-                dataspace_id: captured.dataspace_id(),
-            },
-        };
+        let entry_hash = context.entry.entry_hash;
         let block = self
             .block_fastpq_quantity_candidate
             .entries
@@ -1028,15 +1010,18 @@ impl StateTransaction<'_, '_> {
         {
             return Err(QuantityCaptureIssue::InvalidFacts);
         }
-        let prefix = pending
-            .or(block)
-            .map_or(&[][..], |entry| entry.effects.as_slice());
+        let previous = pending.or(block);
+        let prefix = previous.map_or(&[][..], |entry| entry.effects.as_slice());
+        let old_full = previous
+            .map(|entry| entry.measurement.full)
+            .unwrap_or_default();
         let ordinal = prefix.len();
         let total = ordinal
             .checked_add(kinds.len())
             .ok_or(QuantityCaptureIssue::Capacity)?;
         let profile = self.fastpq_source_policy.0;
-        let limit = if captured.is_protocol_purpose()
+        let limit = if context.entry.execution_kind
+            == iroha_data_model::fastpq::FastpqSourceExecutionKindV1::ProtocolPurpose
             && !self.fastpq_source_quota.is_native_purpose(entry_hash)
         {
             profile.mandatory.per_obligation
@@ -1047,22 +1032,21 @@ impl StateTransaction<'_, '_> {
             context,
             prefix,
             kinds,
-            crate::fastpq::authority_digest(authority),
+            authority_digest,
             authorization_context,
             limit.max_deltas as usize,
             self.pipeline_ivm_prepared_cache.execution_budget(),
         )?;
-        let mut frames = 0usize;
-        for effect in &tape.effects {
+        // The prefix is copied from the immutable tape that owns this measurement.
+        // Standalone frame lengths add exactly, irrespective of the outer tape layout.
+        let mut frames = old_full.input_bytes;
+        for effect in &tape.effects[ordinal..] {
+            let frame_len = norito::canonical_frame_len(effect)
+                .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
             frames = frames
-                .checked_add(
-                    norito::canonical_frame_len(effect)
-                        .map_err(|_| QuantityCaptureIssue::InvalidFacts)?,
-                )
+                .checked_add(u64::try_from(frame_len).map_err(|_| QuantityCaptureIssue::Capacity)?)
                 .ok_or(QuantityCaptureIssue::Capacity)?;
-            if u64::try_from(frames).map_err(|_| QuantityCaptureIssue::Capacity)?
-                > limit.max_input_transcript_bytes
-            {
+            if frames > limit.max_input_transcript_bytes {
                 return Err(QuantityCaptureIssue::Capacity);
             }
         }
@@ -1087,11 +1071,10 @@ impl StateTransaction<'_, '_> {
         if pending.is_some_and(|entry| entry.measurement.baseline != baseline) {
             return Err(QuantityCaptureIssue::InvalidFacts);
         }
-        let old_full = pending.map_or(baseline, |entry| entry.measurement.full);
         let full = QuantityCandidateUsage {
             entries: 1,
             deltas: u64::try_from(total).map_err(|_| QuantityCaptureIssue::Capacity)?,
-            input_bytes: u64::try_from(frames).map_err(|_| QuantityCaptureIssue::Capacity)?,
+            input_bytes: frames,
             statement_bytes: u64::try_from(bytes).map_err(|_| QuantityCaptureIssue::Capacity)?,
         };
         let aggregate = parent
@@ -1119,21 +1102,26 @@ impl StateTransaction<'_, '_> {
         let pending_capacity = pending_archive
             .entries
             .len()
-            .checked_add(1)
+            .checked_add(usize::from(pending.is_none()))
             .ok_or(QuantityCaptureIssue::Capacity)?;
         let parent_capacity = parent
             .entries
-            .len()
-            .checked_add(pending_capacity)
+            .merged_len(&pending_archive.entries)
+            .and_then(|size| size.checked_add(usize::from(block.is_none() && pending.is_none())))
             .ok_or(QuantityCaptureIssue::Capacity)?;
-        let pending_backing = QuantityArchiveMap::reserve(
-            pending_capacity,
-            self.pipeline_ivm_prepared_cache.execution_budget(),
-        )?;
-        let parent_backing = QuantityArchiveMap::reserve(
-            parent_capacity,
-            self.pipeline_ivm_prepared_cache.execution_budget(),
-        )?;
+        let budget = self.pipeline_ivm_prepared_cache.execution_budget();
+        let pending_backing = pending_archive
+            .entries
+            .prepare_growth(None, pending_capacity, budget)
+            .map_err(QuantityCaptureIssue::from_buffer)?;
+        let parent_backing = parent
+            .entries
+            .prepare_growth(
+                pending_archive.parent_backing.as_ref(),
+                parent_capacity,
+                budget,
+            )
+            .map_err(QuantityCaptureIssue::from_buffer)?;
         let lifecycle_order = QuantityLifecycleOrder::prepare(
             &tape.effects,
             self.pipeline_ivm_prepared_cache.execution_budget(),
@@ -1276,7 +1264,9 @@ impl StateTransaction<'_, '_> {
                 return result;
             }
             let pending = &mut self.pending_fastpq_quantity_candidate;
-            pending.entries.grow(prepared.pending_backing);
+            if let Some(backing) = prepared.pending_backing {
+                pending.entries.grow(backing);
+            }
             pending.entries.insert_reserved(
                 hash,
                 QuantityArchivedEntry {
@@ -1284,7 +1274,9 @@ impl StateTransaction<'_, '_> {
                     measurement: prepared.accounting.measurement,
                 },
             );
-            pending.parent_backing = Some(prepared.parent_backing);
+            if prepared.parent_backing.is_some() {
+                pending.parent_backing = prepared.parent_backing;
+            }
             pending.usage = prepared.accounting.pending_after;
             pending.base_usage = Some(prepared.accounting.parent_before);
         }

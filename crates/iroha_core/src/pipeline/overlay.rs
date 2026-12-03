@@ -6034,6 +6034,7 @@ seiyaku GuardedOverlayRebound { permission CanInvokeContractEntrypoint;
             for receipt in [
                 "runtime/taira_time_ironwood/certificate",
                 "runtime/taira_read_scope/certificate",
+                "runtime/taira_parliament_bootstrap/certificate",
                 "sorafs/repair/certificate",
             ] {
                 let receipt: StatePath = receipt.parse().unwrap();

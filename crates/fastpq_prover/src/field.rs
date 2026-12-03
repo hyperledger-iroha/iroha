@@ -400,6 +400,84 @@ mod tests {
     use norito::{codec::Encode, core::DecodeFromSlice};
 
     #[test]
+    fn cpu_arithmetic_matches_lean_field_vectors() {
+        use norito::derive::JsonDeserialize;
+
+        #[derive(JsonDeserialize)]
+        struct Scalar {
+            left: u64,
+            right: u64,
+            add: u64,
+            sub: u64,
+            mul: u64,
+        }
+        #[derive(JsonDeserialize)]
+        struct Wide {
+            high: u64,
+            low: u64,
+            reduced: u64,
+        }
+        #[derive(JsonDeserialize)]
+        struct Extension {
+            left: Vec<u64>,
+            right: Vec<u64>,
+            product: Vec<u64>,
+        }
+        #[derive(JsonDeserialize)]
+        struct Vectors {
+            scalar: Vec<Scalar>,
+            wide: Vec<Wide>,
+            extension: Vec<Extension>,
+        }
+
+        let vectors: Vectors = norito::json::from_str(include_str!(
+            "../../../formal/lean/vectors/fastpq_field.json"
+        ))
+        .expect("valid Lean field vectors");
+        assert_eq!(
+            (
+                vectors.scalar.len(),
+                vectors.wide.len(),
+                vectors.extension.len()
+            ),
+            (6, 6, 5)
+        );
+        for Scalar {
+            left,
+            right,
+            add,
+            sub,
+            mul,
+        } in vectors.scalar
+        {
+            assert_eq!(
+                (
+                    add_base(left, right),
+                    sub_base(left, right),
+                    mul_base(left, right)
+                ),
+                (add, sub, mul),
+                "scalar inputs {left:#x} and {right:#x}"
+            );
+        }
+        for Wide { high, low, reduced } in vectors.wide {
+            let word = (u128::from(high) << 64) | u128::from(low);
+            assert_eq!(reduce_wide(word), reduced, "wide input {word:#x}");
+        }
+        for case in vectors.extension {
+            let left = GoldilocksFp4V1::new(case.left.try_into().expect("four coefficients"))
+                .expect("canonical extension input");
+            let right = GoldilocksFp4V1::new(case.right.try_into().expect("four coefficients"))
+                .expect("canonical extension input");
+            assert_eq!(
+                left.mul(right).coefficients().as_slice(),
+                case.product.as_slice(),
+                "{left:?} * {right:?}"
+            );
+        }
+    }
+
+    #[test]
     fn norito_wire_is_exactly_four_little_endian_limbs() {
         let value = GoldilocksFp4V1::new([1, 2, 3, GOLDILOCKS_MODULUS_V1 - 1]).unwrap();
         assert_eq!(value.encode(), value.to_le_bytes());

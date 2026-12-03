@@ -3491,7 +3491,38 @@ the §7.5 cross-view agreement and lost-record bounds, prefix agreement under a
 prefix-selected committee, and validity under the honest Prepare checks. Its §8
 progress theorems cover an exact live quorum with bounded service, both at a synchronized
 view and from a finite post-GST cut with different local views and retained certificate
-custody. A separate bound covers work held by a single eligible leader.
+custody. A separate bound covers work held by a single eligible leader. Over consecutive
+serviced heights the chain growth bound includes the time needed to make the next
+committee and parent available after installation.
+The conformance gate instantiates certificate agreement and checks timely installation
+on two fresh Core traces, one with an intact restart after timeout and one with a
+continuously silent first leader.
+The [Rust rule correspondence checks](../formal/lean/README.md#rust-rule-correspondence)
+cover durable Prepare reservations, current-view Commit selection, the restored
+timeout fence, and the compiled quorum and pacemaker level arithmetic. The timer
+proof checks the exact integer timeout, its tight 69-level cap bound and the
+Core Tick decision that requests a timeout at the saturated deadline.
+The [node driver proofs](../formal/lean/README.md#reducer-and-node-driver-persistence)
+connect the signed timeout, queue supersession and outbound send to a successful
+same-key write and its intact restart fence. They also connect a Prepare to its
+admission or authenticated signature cache, and a Commit to its certified lock
+and outbound proxy or committee packet. For a reached send, the dispatcher proof
+follows the encoded frame through the node gates to each local transport call.
+A Rust file-store replay exercises a directory-sync failure after rename, successful
+retry before publication and decoding of the outbound control frame.
+For [incoming Prepare and Commit votes](../formal/lean/README.md#incoming-votes-and-local-quorum-formation),
+Lean checks receiver admission, signature verification against the claimed signer slot
+and selection of exactly `q` matching shares for local QC formation. Starting with an
+empty ingress and vote pool, a stable eligible receiver that admits a burst of exactly
+`q` distinct compatible shares forms its first certificate on the `q`-th serviced vote,
+given sufficient queue capacity and successful aggregation of those shares. A native
+seven-validator replay checks both phases, equivocation reporting and the resulting signer sets.
+The [certified block application proofs](../formal/lean/README.md#from-a-formed-commitqc-to-blockapplied)
+follow the formed CommitQC into the committed tip and the parent-checked FIFO of
+pending bodies. They cover the node scheduler's prepare, durable append and publication
+order and the Core's checked applied-height and epoch-window updates. A native replay
+exercises both delayed application and a parent-result mismatch. Progress assumes
+body availability, scheduler service and successful correlated worker replies.
 The linked theorem inventory records the synchronization, storage, cryptographic and
 Rust refinement obligations.
 
@@ -3712,11 +3743,36 @@ storage and full-prefix proof costs must be included in native performance measu
 consensus metadata counts alone are not evidence of those costs or of live settlement success.
 
 The [DA/RBC Lean proofs](../formal/lean/README.md#signed-rs16-payload-availability-darbc)
-establish per-stripe readiness, same-block payload agreement, the honest historical holder
-bound for a certified block and eventual repair under the service assumptions above. A
+establish per-stripe readiness and same-block agreement. The Rust-derived receiver
+guard passes exactly when every stripe has enough distinct admitted rows, across
+arbitrary arrival order, duplicates and refusals. Over an acquisition the suffix
+scan inspects each flat buffer slot at most once. After one successful acquisition,
+every receiver in a finite group eventually delivers the same bytes, even for a faulty
+author, given sufficient row service, funded reconstruction when its own guard passes,
+and funded sharing. For a certified block, the model also proves the
+honest historical holder bound and conditional repair. A
 checked selective-delivery execution shows why fair local polling alone cannot overcome
 permanent row withholding. The proof inventory records the field-arithmetic and native
-implementation obligations.
+implementation obligations. A fresh two-stripe Rust acquisition can be replayed in Lean.
+The replay checks each observed frontier and outcome against the admitted row history,
+computes the expected parity and padding, and checks the exact bytes returned after
+reconstruction receives its requested resources. For the two-data, one-parity
+layout, Lean proves that any two surviving coordinates recover the original
+systematic rows. With the concrete decoder, per-stripe row delivery and fair
+worker service suffice for receiver progress on an authenticated original
+encoding with binding row hashes, for any number of stripes. A second Rust
+capture checks all nine combinations of one
+missing coordinate per stripe across a full and a terminal stripe.
+For general stripe widths, Lean also proves the systematic weight recurrence
+and parity replacement formula on distinct geometric evaluation points in
+characteristic two. The proof covers the first `k` occupied coordinates of each
+ready stripe. It models the in-place weight writes from arbitrary previous buffer
+contents and proves that no retained row loses its seed before it is read. The
+resulting buffer recovers each missing systematic symbol under the field and
+sample assumptions. For every pair of 16-bit words the source-derived byte table
+and nibble tables compute the widened reference multiplier's result. The native
+exponent and logarithm tables used to compute coefficients, row traversal and
+SIMD instructions remain implementation obligations.
 
 ---
 ## 13. Verification plan (deterministic simulator, scripted tests, driver conformance)

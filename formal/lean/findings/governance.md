@@ -65,6 +65,14 @@ sequence of the body.
 
 ## 4. Musubi Parliament instructions cannot succeed
 
+**Source review** on 2026-12-02 at `46bf38daa8`. The plain attempt creator looks up an
+already-admitted proposal by its typed fingerprint. The historical exact-due test passed after its
+fixture inserted a proposed Musubi record and supplied a certificate. It establishes the enactment
+step. Creation of the initial record through an instruction remains **Pending**.
+[Attempt creator](../../../crates/iroha_core/src/smartcontracts/isi/world.rs#L9318) ·
+[Fixture](../../../crates/iroha_core/src/smartcontracts/isi/world.rs#L21574) ·
+[Recorded test](../../../artifacts/continuation-20261114/r-phase4/runs/core-head-rerun.log#L1671)
+
 `verify_parliament_decision` needs an enacted `ProposalKind::MusubiRegistryGovernance` record in
 `governance_proposals` (`smartcontracts/isi/musubi.rs:4020`). The production callers of
 `put_governance_proposal` are the `Propose*` handlers (eight call sites, `world.rs:2961` to `:3960`);

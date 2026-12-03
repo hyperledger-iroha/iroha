@@ -31,6 +31,7 @@ use super::{
     sorafs_repair::{TAIRA_CHAIN, TAIRA_NETWORK},
 };
 use crate::{
+    execution_attempt::ExecutionAttemptError,
     smartcontracts::Execute,
     state::{StateReadOnly, StateTransaction, StateView, WorldReadOnly},
 };
@@ -116,7 +117,7 @@ impl<'a> Schedule<'a> {
         height: u64,
         now_ms: u64,
         committee: &[PublicKey],
-    ) -> Result<AdmittedSchedule, ValidationFail> {
+    ) -> Result<AdmittedSchedule, ExecutionAttemptError<ValidationFail>> {
         match self {
             Self::TimeIronwood(schedule) => validate_boundary(
                 &schedule.certificate,
@@ -127,12 +128,14 @@ impl<'a> Schedule<'a> {
                 now_ms,
                 committee,
             )
-            .map(AdmittedSchedule::TimeIronwood),
+            .map(AdmittedSchedule::TimeIronwood)
+            .map_err(ExecutionAttemptError::Rejected),
             Self::ReadScope(schedule) => {
                 if !is_taira(chain, network) {
                     return Err(rejected(
                         "read-scope authority requires the exact Taira deployment",
-                    ));
+                    )
+                    .into());
                 }
                 super::taira_read_scope::validate_context(
                     &schedule.certificate,
@@ -144,12 +147,14 @@ impl<'a> Schedule<'a> {
                     committee,
                 )
                 .map(AdmittedSchedule::ReadScope)
+                .map_err(ExecutionAttemptError::Rejected)
             }
             Self::ParliamentBootstrap(schedule) => {
                 if !is_taira(chain, network) {
                     return Err(rejected(
                         "Parliament bootstrap authority requires the exact Taira deployment",
-                    ));
+                    )
+                    .into());
                 }
                 super::taira_parliament_bootstrap::validate_context(
                     &schedule.certificate,
@@ -342,14 +347,16 @@ pub(crate) fn prepare_signed_boundary(
             .iter()
             .map(|peer| peer.public_key().clone())
             .collect();
-        schedule.validate(
-            &*state.world,
-            &state.chain_id,
-            state.network_id,
-            state.block_height(),
-            state.block_unix_timestamp_ms(),
-            &committee,
-        )
+        schedule
+            .validate(
+                &*state.world,
+                &state.chain_id,
+                state.network_id,
+                state.block_height(),
+                state.block_unix_timestamp_ms(),
+                &committee,
+            )
+            .map_err(|error| state.attempt_error_to_validation_fail(error))
     })();
     match qualification {
         Ok(_) if state.is_execution_deferred() => Err(ValidationFail::InternalError(
@@ -436,21 +443,22 @@ impl Execute for ScheduleTairaTimeIronwoodV1 {
 pub(crate) fn attests_certified_change_set(
     state: &StateTransaction<'_, '_>,
     signed: &SignedTransaction,
-) -> bool {
+    universal_lane: bool,
+) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
     let Executable::Instructions(instructions) = signed.instructions() else {
-        return false;
+        return Ok(false);
     };
     if instructions.len() != 1 {
-        return false;
+        return Ok(false);
     }
     let Some(attest) = instructions[0]
         .as_any()
         .downcast_ref::<AttestRuntimeSupportV1>()
     else {
-        return false;
+        return Ok(false);
     };
     let target = attest.attestation.attestation.change_set;
-    retained_certificate(&*state.world)
+    if retained_certificate(&*state.world)
         .ok()
         .flatten()
         .is_some_and(|certificate| {
@@ -461,7 +469,18 @@ pub(crate) fn attests_certified_change_set(
                 .is_ok_and(|id| id == target)
         })
         || super::taira_read_scope::attests_retained(&*state.world, target)
-        || super::taira_parliament_bootstrap::attests_retained(&*state.world, target)
+    {
+        return Ok(true);
+    }
+    if !universal_lane {
+        return Ok(false);
+    }
+    super::taira_parliament_bootstrap::attests_retained(
+        &*state.world,
+        &state.chain_id,
+        state.network_id,
+        target,
+    )
 }
 
 /// Whether the retained certificate authorizes bootstrapping exactly `pool` now: the certified

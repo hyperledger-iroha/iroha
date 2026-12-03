@@ -91,6 +91,48 @@ fn arm(tx: &mut StateTransaction<'_, '_>, signed: &SignedTransaction, direct: bo
     tx.arm_direct_parliament_runtime(signed, signed.authority(), &instructions[0], 0, direct);
 }
 
+/// Create a production attempt through the original signed runtime instruction, then allow
+/// the component lifecycle driver to exercise that same stored proposal and frozen policy.
+pub(in crate::governance::parliament_anonymous) fn create_bootstrap_driver(
+    tx: &mut StateTransaction<'_, '_>,
+    action: RuntimeUpgradeActionV1,
+    lifecycle: &iroha_data_model::parameter::ParliamentLifecycleParametersV1,
+) -> Driver {
+    use crate::governance::parliament_anonymous::test_driver::citizens;
+    setup(tx, 100);
+    tx.world
+        .set_parameter_for_testing(Parameter::Custom(lifecycle.to_custom_parameter().unwrap()))
+        .unwrap();
+    tx.world.account_permissions.remove(ALICE_ID.clone());
+    crate::runtime::taira_parliament_bootstrap::retain_for_test(
+        tx,
+        ALICE_ID.clone(),
+        iroha_data_model::runtime::lifecycle::ChangeSetStatusV1::Activated(2),
+    );
+    let create = Create {
+        request: Request::Initial {
+            action,
+            provenance: Vec::new(),
+        },
+    };
+    arm(tx, &signed(create.clone()), true);
+    create
+        .execute(&ALICE_ID, tx)
+        .expect("the certificate-named proposer creates a production attempt");
+    let (_, created) = tx
+        .world
+        .parliament_anonymous_attempts
+        .iter()
+        .next()
+        .unwrap();
+    Driver {
+        state: created.clone(),
+        height: tx._curr_block.height().get(),
+        now_ms: crate::runtime::change_set::block_ms(tx),
+        citizens: citizens(40),
+    }
+}
+
 fn sized_runtime_request(mut create: Create, total_value_bytes: usize) -> Create {
     use iroha_data_model::runtime::{
         carrier::{CarrierValueV1, encode_carrier_v1},
@@ -420,7 +462,7 @@ fn the_certified_proposer_stands_in_for_the_permission_from_activation() {
     for (status, admitted) in [
         (ChangeSetStatusV1::Scheduled, false),
         (ChangeSetStatusV1::Lapsed(3), false),
-        (ChangeSetStatusV1::Activated(3), true),
+        (ChangeSetStatusV1::Activated(2), true),
     ] {
         // Taira: genesis selected no candidate testing.
         let state = state(world(false, None));
@@ -451,6 +493,30 @@ fn the_certified_proposer_stands_in_for_the_permission_from_activation() {
         // The authority decides runtime upgrades only: the generic creator refuses others.
         let error = run(&mut tx, &ALICE_ID, super::create(0x31, 0)).expect_err("runtime only");
         assert!(error.contains("runtime upgrade"), "{error}");
+        // Install the distinct Spartan selection as a fixture for the next creator.
+        let published =
+            crate::runtime::change_set::PublishedDefinitions(&tx.world.runtime_definitions);
+        let selection = tx.world.runtime_selection.get();
+        let change = crate::runtime::release_catalog()
+            .unwrap()
+            .activation(
+                crate::runtime::catalog::additions::KAGEMUSHA_SPARTAN.module,
+                selection,
+                &published,
+                network(),
+                HEIGHT,
+                [0x38; 32],
+            )
+            .unwrap();
+        let applied = change.apply(selection, &published).unwrap();
+        for (id, descriptor) in applied.published {
+            tx.world.runtime_definitions.insert(id, descriptor);
+        }
+        *tx.world.runtime_selection.get_mut() = applied.selection;
+        let next = request(&tx);
+        arm(&mut tx, &signed(next.clone()), true);
+        next.execute(&ALICE_ID, &mut tx)
+            .expect("the named runtime proposer retains authority on the later selection");
     }
 }
 
@@ -465,7 +531,7 @@ fn only_the_named_proposer_stands_in_and_production_needs_the_result_owner() {
     crate::runtime::taira_parliament_bootstrap::retain_for_test(
         &mut tx,
         iroha_test_samples::BOB_ID.clone(),
-        ChangeSetStatusV1::Activated(3),
+        ChangeSetStatusV1::Activated(2),
     );
     let instruction = request(&tx);
     arm(&mut tx, &signed(instruction.clone()), true);
@@ -481,12 +547,36 @@ fn only_the_named_proposer_stands_in_and_production_needs_the_result_owner() {
         ALICE_ID.clone(),
         std::collections::BTreeSet::from([Permission::from(CanProposeRuntimeChangeSet)]),
     );
-    let mut selection = tx.world.runtime_selection.get().clone();
-    selection.services_profile = crate::runtime::release_catalog()
+    let selection = tx.world.runtime_selection.get().clone();
+    let transition = selection
+        .bindings
+        .iter()
+        .find(|binding| binding.wire_id == SubmitAnonymousParliamentTransitionV1::WIRE_ID)
         .unwrap()
-        .baseline
-        .services_profile;
-    *tx.world.runtime_selection.get_mut() = selection;
+        .interface;
+    let mut closed = selection.clone();
+    closed
+        .restrictions
+        .push(iroha_data_model::runtime::definition::RestrictionEntryV1 {
+            definition: transition,
+            restriction: iroha_data_model::runtime::definition::RestrictionV1::AdmissionClosed(
+                HEIGHT,
+            ),
+        });
+    closed.restrictions.sort_by_key(|entry| entry.definition);
+    *tx.world.runtime_selection.get_mut() = closed;
+    let instruction = request(&tx);
+    arm(&mut tx, &signed(instruction.clone()), true);
+    let error = instruction
+        .execute(&ALICE_ID, &mut tx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(SubmitAnonymousParliamentTransitionV1::WIRE_ID),
+        "{error}"
+    );
+    *tx.world.runtime_selection.get_mut() =
+        crate::runtime::release_catalog().unwrap().baseline.clone();
     let instruction = request(&tx);
     arm(&mut tx, &signed(instruction.clone()), true);
     let error = instruction

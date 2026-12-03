@@ -47,7 +47,7 @@ const NOW_MS: u64 = 1_700_000;
 
 /// A World on which the anonymous family is active, optionally with the candidate-testing
 /// selection and a committed admission cap.
-fn world(candidate_selected: bool, limit: Option<u16>) -> World {
+pub(super) fn world(candidate_selected: bool, limit: Option<u16>) -> World {
     let world = World::new();
     crate::runtime::activate_additions_for_testing(&world, PARLIAMENT_ANONYMOUS.module)
         .expect("activate the anonymous family");
@@ -76,7 +76,7 @@ fn world(candidate_selected: bool, limit: Option<u16>) -> World {
     world
 }
 
-fn state(world: World) -> State {
+pub(super) fn state(world: World) -> State {
     State::new_with_chain_and_network_id_for_testing(
         world,
         crate::kura::Kura::blank_kura_for_testing(),
@@ -233,6 +233,57 @@ fn creation_without_a_candidate_selection_or_with_a_bad_retry_stores_nothing() {
         "{error}"
     );
     assert_eq!(tx.world.parliament_anonymous_attempts.iter().count(), 1);
+}
+
+#[test]
+fn a_candidate_contract_retry_keeps_its_frozen_purpose_after_bootstrap() {
+    use super::{AnonymousBallotDecisionV1, test_driver::proposal};
+    use iroha_data_model::{
+        block::consensus::SumeragiRootScope, governance::types::ParliamentBody,
+        runtime::lifecycle::ChangeSetStatusV1,
+    };
+    let mut driver = Driver::at_policy_reflection(RiskTierV1::Standard);
+    assert!(matches!(
+        driver
+            .close_ballot(ParliamentBody::PolicyJury, (5, 20, 0))
+            .unwrap(),
+        AnonymousBallotDecisionV1::Rejected(_)
+    ));
+    let state = state(world(true, None));
+    let height = driver.height + 1;
+    let mut block = state.block(header(height, driver.now_ms + 1));
+    let mut tx = block.transaction();
+    crate::governance::parliament::seed_npos_sortition_cadence_for_tests(&mut tx, height + 2);
+    tx.world
+        .set_parameter_for_testing(crate::sumeragi::lanes::routing::test_support::metadata(
+            SumeragiRootScope::Global,
+        ))
+        .unwrap();
+    crate::state::parliament_anonymous_tables::store_attempt(
+        &mut tx.world,
+        driver.id(),
+        driver.state,
+    );
+    crate::runtime::taira_parliament_bootstrap::retain_for_test(
+        &mut tx,
+        ALICE_ID.clone(),
+        ChangeSetStatusV1::Activated(2),
+    );
+    let retry = CreateAnonymousParliamentAttemptV1 {
+        proposal: proposal(),
+        attempt_sequence: 1,
+    };
+    let id = retry.governance_attempt_id();
+    run(&mut tx, &ALICE_ID, retry)
+        .expect("retry inherits candidate authority for its original proposal");
+    assert_eq!(
+        tx.world
+            .parliament_anonymous_attempts
+            .get(&id)
+            .unwrap()
+            .purpose(),
+        &candidate()
+    );
 }
 
 #[test]
@@ -451,3 +502,4 @@ fn an_unknown_attempt_and_an_early_close_without_permission_are_refused() {
 
 #[path = "runtime_interface_tests.rs"]
 mod runtime_upgrade;
+pub(super) use runtime_upgrade::create_bootstrap_driver;

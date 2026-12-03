@@ -24,6 +24,7 @@ pub mod isi {
         state::{WorldTransaction, asset_uid, retail_daily_limit_state as retail_state},
     };
     use iroha_crypto::Hash;
+    use iroha_data_model::events::SharedDataEvent;
     use iroha_data_model::{
         asset::{
             ASSET_ISSUER_USAGE_POLICY_METADATA_KEY, ASSET_TRANSFER_CONTROL_METADATA_KEY,
@@ -100,7 +101,7 @@ pub mod isi {
                     "native game custody requires an exact game movement capability".into(),
                 ));
             }
-            let spec = self.asset_definition(resolved_id.definition())?.spec();
+            let (spec, _) = crate::state::asset_quantity_fields(self, resolved_id.definition())?;
             assert_numeric_spec_with(amount.as_numeric(), spec)?;
             if fx_registry_references_escrow_asset(self, network_id, &resolved_id)? {
                 return Err(InstructionExecutionError::InvariantViolation(
@@ -228,7 +229,8 @@ pub mod isi {
                     )?;
                 }
             }
-            let source_spec = self.asset_definition(source_id.definition())?.spec();
+            let (source_spec, _) =
+                crate::state::asset_quantity_fields(self, source_id.definition())?;
             assert_numeric_spec_with(amount.as_numeric(), source_spec)?;
             let source_current = self
                 .assets
@@ -519,7 +521,7 @@ pub mod isi {
                 ));
             }
             self.account(id.account())?;
-            let spec = self.asset_definition(id.definition())?.spec();
+            let (spec, _) = crate::state::asset_quantity_fields(self, id.definition())?;
             assert_numeric_spec_with(amount.as_numeric(), spec)?;
             let current = crate::retail_fee::projected_balance(self, id, self.retail_fee_now_ms)
                 .map_err(|error| {
@@ -5491,7 +5493,7 @@ pub mod isi {
             amount,
             AssetTransferDirection::Incoming,
         )?;
-        let spec = tx.world.asset_definition(source.definition())?.spec();
+        let (spec, _) = crate::state::asset_quantity_fields(&tx.world, source.definition())?;
         assert_numeric_spec_with(amount.as_numeric(), spec)?;
         let before = tx
             .world
@@ -8332,29 +8334,30 @@ pub mod isi {
             .asset_definition_domains
             .get(source.definition())
             .cloned();
-        state_transaction.world.emit_events([
-            DataEvent::asset(
+        // Stage three shared handles; each event payload stays at its final address.
+        state_transaction.world.emit_shared_data_events([
+            SharedDataEvent::from(DataEvent::asset(
                 AssetEvent::Removed(AssetChanged {
                     asset: source.clone(),
                     amount: amount.clone(),
                 }),
                 domain.clone(),
-            ),
-            DataEvent::asset(
+            )),
+            SharedDataEvent::from(DataEvent::asset(
                 AssetEvent::Added(AssetChanged {
                     asset: destination.clone(),
                     amount: amount.clone(),
                 }),
                 domain.clone(),
-            ),
-            DataEvent::asset(
+            )),
+            SharedDataEvent::from(DataEvent::asset(
                 AssetEvent::Transferred(AssetTransferred {
                     source,
                     destination,
                     amount,
                 }),
                 domain,
-            ),
+            )),
         ]);
     }
     /// Validate policy gates for a transparent numeric asset balance movement.

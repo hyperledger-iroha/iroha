@@ -7,8 +7,8 @@
 use std::{alloc::Layout, ops::Deref};
 
 use iroha_allocation::{
-    AllocationBudget, AllocationCharge, AllocationReservation, ChargedBuffer, ChargedShared,
-    ReservedChargedShared,
+    AllocationBudget, AllocationCharge, AllocationReservation, ChargedBuffer, ChargedBufferError,
+    ChargedShared, ReservedChargedShared,
 };
 use iroha_crypto::Hash;
 use iroha_data_model::fastpq::{
@@ -582,6 +582,45 @@ impl<V> QuantityArchiveMap<V> {
     pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = (&Hash, &V)> {
         self.rows().iter().map(|(key, value)| (key, value))
     }
+    /// Capacity already paid for by the original backing or the child's retained successor.
+    pub(super) fn capacity_after(&self, successor: Option<&ChargedBuffer<(Hash, V)>>) -> usize {
+        successor
+            .or(self.rows.as_ref())
+            .map_or(0, ChargedBuffer::capacity)
+    }
+
+    /// Reserve an empty successor only when the next publication outgrows its physical owner.
+    /// The exact layout remains admissible when geometric headroom would exhaust the pool.
+    pub(super) fn prepare_growth(
+        &self,
+        retained: Option<&ChargedBuffer<(Hash, V)>>,
+        required: usize,
+        budget: &AllocationBudget,
+    ) -> Result<Option<ChargedBuffer<(Hash, V)>>, ChargedBufferError> {
+        let capacity = self.capacity_after(retained);
+        if required <= capacity {
+            return Ok(None);
+        }
+        if let Some(doubled) = capacity.checked_mul(2)
+            && doubled > required
+            && let Ok(backing) = ChargedBuffer::new(doubled, budget)
+        {
+            return Ok(Some(backing));
+        }
+        ChargedBuffer::new(required, budget).map(Some)
+    }
+
+    /// Exact count after replacing overlapping keys and admitting every new key.
+    pub(super) fn merged_len(&self, pending: &Self) -> Option<usize> {
+        self.len().checked_add(
+            pending
+                .iter()
+                .filter(|(hash, _)| self.get(hash).is_none())
+                .count(),
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn reserve(
         capacity: usize,
         budget: &AllocationBudget,
@@ -620,42 +659,53 @@ impl<V> QuantityArchiveMap<V> {
             .rows
             .as_mut()
             .expect("original reserved archive backing");
-        if let Ok(index) = rows.as_slice().binary_search_by_key(&hash, |(key, _)| *key) {
-            rows.as_mut_slice()[index].1 = value;
-        } else {
-            rows.push_reserved((hash, value));
-            rows.as_mut_slice().sort_unstable_by_key(|(key, _)| *key);
+        match rows.as_slice().binary_search_by_key(&hash, |(key, _)| *key) {
+            Ok(index) => rows.as_mut_slice()[index].1 = value,
+            Err(index) => rows.insert_reserved(index, (hash, value)),
         }
     }
+
     /// Transfer complete pending replacements after World application with no allocation.
+    /// Singleton changes update their sorted position directly. Larger children
+    /// append their new rows together and restore key order once.
     pub(super) fn apply_pending(
         &mut self,
         mut pending: Self,
-        mut successor: ChargedBuffer<(Hash, V)>,
+        successor: Option<ChargedBuffer<(Hash, V)>>,
     ) {
         assert!(
             !self.is_frozen() && !pending.is_frozen(),
             "completed quantity source cannot apply another child"
         );
-        assert!(
-            successor.as_slice().is_empty() && successor.capacity() >= self.len() + pending.len()
-        );
-        if let Some(previous) = &mut self.rows {
-            for (hash, value) in previous.drain_all() {
-                if pending.get(&hash).is_none() {
-                    successor.push_reserved((hash, value));
-                }
+        if let Some(successor) = successor {
+            self.grow(successor);
+        }
+        let Some(incoming) = pending.rows.as_mut() else {
+            return;
+        };
+        if incoming.as_slice().len() == 1 {
+            let (hash, value) = incoming.pop().expect("single pending row");
+            self.insert_reserved(hash, value);
+            return;
+        }
+        if incoming.as_slice().is_empty() {
+            return;
+        }
+        let rows = self.rows.as_mut().expect("pre-admitted parent archive");
+        let original_len = rows.as_slice().len();
+        for (hash, value) in incoming.drain_all() {
+            match rows.as_slice()[..original_len].binary_search_by_key(&hash, |(key, _)| *key) {
+                Ok(index) => rows.as_mut_slice()[index].1 = value,
+                Err(_) => rows.push_reserved((hash, value)),
             }
         }
-        if let Some(rows) = &mut pending.rows {
-            for row in rows.drain_all() {
-                successor.push_reserved(row);
-            }
+        let rows = rows.as_mut_slice();
+        if original_len != 0
+            && original_len < rows.len()
+            && rows[original_len - 1].0 > rows[original_len].0
+        {
+            rows.sort_unstable_by_key(|(key, _)| *key);
         }
-        successor
-            .as_mut_slice()
-            .sort_unstable_by_key(|(key, _)| *key);
-        self.rows = Some(successor);
     }
 }
 impl<V> std::ops::Index<&Hash> for QuantityArchiveMap<V> {
@@ -737,7 +787,7 @@ mod tests {
         pending.insert_reserved(first, 11_u64);
         let successor = QuantityArchiveMap::reserve(3, &budget).unwrap();
         let peak_before_apply = budget.peak_reserved_bytes();
-        parent.apply_pending(pending, successor);
+        parent.apply_pending(pending, Some(successor));
         assert_eq!(parent.len(), 2);
         assert_eq!(parent.get(&first), Some(&11));
         assert_eq!(parent.get(&second), Some(&20));
@@ -754,6 +804,87 @@ mod tests {
         assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
         drop(parent);
         assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn preadmitted_growth_reuses_spare_and_falls_back_to_the_exact_original_layout() {
+        let row = Layout::new::<(Hash, u64)>().size();
+        // Hold two existing slots. Only three successors fit, while doubling requests four.
+        let budget = AllocationBudget::new(5 * row);
+        let mut map = QuantityArchiveMap::default();
+        map.grow(QuantityArchiveMap::reserve(2, &budget).unwrap());
+        map.insert_reserved(Hash::new([1]), 1u64);
+        map.insert_reserved(Hash::new([2]), 2);
+        let replacement = map.prepare_growth(None, 3, &budget).unwrap().unwrap();
+        assert_eq!(replacement.capacity(), 3);
+        assert!(replacement.belongs_to(&budget));
+        assert_eq!(budget.reserved_bytes(), 5 * row);
+        assert!(
+            map.prepare_growth(Some(&replacement), 3, &budget)
+                .unwrap()
+                .is_none()
+        );
+        // Dropping unpublished preparation leaves the original entries and charge in place.
+        drop(replacement);
+        assert_eq!(map.len(), 2);
+        assert_eq!(budget.reserved_bytes(), 2 * row);
+        let hold = budget.try_reserve_bytes(1).unwrap();
+        let error = map.prepare_growth(None, 3, &budget).err().unwrap();
+        let ChargedBufferError::Admission(refusal) = error else {
+            panic!("exact layout exceeded original credits")
+        };
+        assert!(matches!(
+            refusal,
+            iroha_allocation::AllocationRefusal::Capacity { requested_bytes, .. } if requested_bytes == 3 * row
+        ));
+        drop(hold);
+        map.grow(map.prepare_growth(None, 3, &budget).unwrap().unwrap());
+        assert_eq!(map.capacity_after(None), 3);
+        assert_eq!(map.get(&Hash::new([2])), Some(&2));
+        drop(map);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn singleton_children_reuse_geometric_backing_and_publish_sorted_unique_rows() {
+        let budget = AllocationBudget::new(1 << 20);
+        let mut map = QuantityArchiveMap::<u64>::default();
+        let mut replacements = 0;
+        for i in 0..2048u32 {
+            let key = Hash::new(i.to_le_bytes());
+            let mut child = QuantityArchiveMap::default();
+            child.grow(QuantityArchiveMap::reserve(1, &budget).unwrap());
+            child.insert_reserved(key, u64::from(i));
+            let old_ptr = map.rows().as_ptr();
+            let required = map.merged_len(&child).unwrap();
+            let successor = map.prepare_growth(None, required, &budget).unwrap();
+            let reused = successor.is_none();
+            if !reused {
+                replacements += 1;
+            }
+            let peak = budget.peak_reserved_bytes();
+            map.apply_pending(child, successor);
+            assert_eq!(budget.peak_reserved_bytes(), peak);
+            assert_eq!(reused, old_ptr == map.rows().as_ptr());
+        }
+        assert_eq!(replacements, 12);
+        assert_eq!(map.len(), 2048);
+        assert!(map.rows().windows(2).all(|pair| pair[0].0 < pair[1].0));
+        let mut overlap = QuantityArchiveMap::default();
+        overlap.grow(QuantityArchiveMap::reserve(3, &budget).unwrap());
+        for i in [1u32, 2047, 2048] {
+            overlap.insert_reserved(Hash::new(i.to_le_bytes()), 99);
+        }
+        let required = map.merged_len(&overlap).unwrap();
+        assert_eq!(required, 2049);
+        let successor = map.prepare_growth(None, required, &budget).unwrap();
+        map.apply_pending(overlap, successor);
+        assert_eq!(map.len(), 2049);
+        assert!(map.rows().windows(2).all(|pair| pair[0].0 < pair[1].0));
+        for i in [1u32, 2047, 2048] {
+            assert_eq!(map.get(&Hash::new(i.to_le_bytes())), Some(&99));
+        }
+        assert_eq!(map.get(&Hash::new(12u32.to_le_bytes())), Some(&12));
     }
 
     #[test]

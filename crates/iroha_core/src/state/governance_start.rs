@@ -23,20 +23,22 @@
 use iroha_data_model::{
     block::consensus::SumeragiRootScope,
     governance::{
-        anonymous_ballot::RuntimeEnactmentReceiptV1,
+        anonymous_ballot::{RuntimeEnactmentReceiptV1, RuntimeEnactmentResultsV1},
         types::{BeaconPulseId, BeaconSessionId},
     },
 };
 use mv::storage::StorageReadOnly as _;
 
-use super::{StateBlock, StateBlockStartError, StateReadOnly as _, WorldReadOnly};
+use super::{
+    StateBlock, StateBlockStartError, StateReadOnly as _, StateTransaction, WorldReadOnly,
+};
 use crate::{
     governance::parliament_anonymous::{
         AnonymousSortitionPulseV1,
         pass::GovernancePassErrorV1,
         world_pass::{
             AnonymousPassWorldErrorV1, GovernanceOwnerErrorV1, ParliamentPassInputsV1,
-            run_governance_pass,
+            SelectedResultOwner, run_governance_pass,
         },
     },
     smartcontracts::isi::sccp::governance_clock::SccpPassOwnerV1,
@@ -203,6 +205,34 @@ pub(crate) fn parliament_error<E: std::fmt::Debug>(
             ExecutionDeferral::VerifierArtifactsUnavailable.into(),
         ),
         error => StateBlockStartError::Policy(format!("governance block-start pass: {error}")),
+    }
+}
+
+impl StateTransaction<'_, '_> {
+    /// Publish a G3 receipt and its original child after all State owners authorize apply.
+    /// An admission refusal drops the still-private child with its effect and terminal row.
+    pub(crate) fn publish_parliament_enactment(
+        mut self,
+        _selected: &SelectedResultOwner,
+        receipt: RuntimeEnactmentReceiptV1,
+        results: &mut RuntimeEnactmentResultsV1,
+    ) -> Result<(), AnonymousPassWorldErrorV1> {
+        use crate::smartcontracts::isi::triggers::set::lifecycle_journal::LifecycleJournalFailure;
+        use AnonymousPassWorldErrorV1 as Error;
+        if let Err(reason) = self.prepare_apply() {
+            self.require_storage_admission().map_err(Error::Storage)?;
+            self.ensure_execution_ready().map_err(Error::Execution)?;
+            return Err(match self.world.triggers.lifecycle_failure() {
+                Some(LifecycleJournalFailure::OutputLimit(_)) => Error::World(reason),
+                Some(LifecycleJournalFailure::Allocation(_)) => {
+                    Error::Execution(ivm::ExecutionDeferral::AllocationUnavailable.into())
+                }
+                _ => Error::Execution(ivm::ExecutionDeferral::LocalInvariantViolation.into()),
+            });
+        }
+        results.admit(receipt).map_err(Error::Results)?;
+        self.apply_prepared();
+        Ok(())
     }
 }
 

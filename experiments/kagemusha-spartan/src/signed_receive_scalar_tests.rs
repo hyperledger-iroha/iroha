@@ -206,16 +206,14 @@ fn check_built_program<S: Scalar>(built: &UniformCircuit<S>, signed: &UniformCir
 // Compare the old immutable input and the guarded mutable input at the exact
 // issued dimensions. Only row counts and their storage requirements are printed.
 fn check_owned_writes<S: Scalar + zeroize::Zeroize>(
-    result: (
-        UniformCircuit<S>,
-        Instance<S>,
-        Witness<S>,
-        Vec<crate::r1cs::RowFill>,
-    ),
+    result: PrivateRows<S>,
     signed: &UniformCircuit<S>,
 ) {
     use crate::{fs::SpikeRng, kern::Rows, r1cs::Circuit as _};
-    let (built, _, witness, fill) = result;
+    let (built, _, witness) = result;
+    let spartan::ProverWitness::Owned(mut witness) = witness else {
+        panic!("the dense-write differential requested a dense witness");
+    };
     check_built_program(&built, signed);
     let cols = built.shape.cols();
     let mutate = |rows: &mut Rows<'_, S>| {
@@ -239,8 +237,7 @@ fn check_owned_writes<S: Scalar + zeroize::Zeroize>(
         rows.zeroize_owned();
         evidence
     };
-    let (copied, prior) = mutate(&mut Rows::with_fill(&witness.w, cols, &fill));
-    let mut witness = crate::r1cs::WrittenWitness::new(witness, fill);
+    let (copied, prior) = mutate(&mut Rows::with_fill(&witness.w, cols, witness.rows()));
     let (witness, fill) = witness.parts_mut();
     let (allocated, current) = mutate(&mut Rows::with_mutable_values(&mut witness.w, cols, fill));
     assert_eq!(prior, current);
@@ -415,18 +412,18 @@ fn signed_joined_receive_encodes_all_nine_scalars_on_both_curves() {
     .unwrap();
     check_side(&w, idx.shared, &slots, 1);
     check_owned_writes(
-        build(w, &signed.primary, &entropy, b"primary witness").unwrap(),
+        build(w, &signed.primary, &entropy, b"primary witness", false).unwrap(),
         &signed.primary,
     );
     let (w, idx) = full::s_operation(full::RECEIVE, None, &p.generators, &pairs, &folds);
     check_side(&w, idx.shared, &slots, 0);
     check_owned_writes(
-        build(w, &signed.secondary, &entropy, b"secondary witness").unwrap(),
+        build(w, &signed.secondary, &entropy, b"secondary witness", false).unwrap(),
         &signed.secondary,
     );
 }
 
-fn same_fold<C: PastaCurve>(
+pub(super) fn same_fold<C: PastaCurve>(
     a: &crate::generator_claim::Fold<C>,
     b: &crate::generator_claim::Fold<C>,
     case: &str,
@@ -443,7 +440,7 @@ fn same_fold<C: PastaCurve>(
     assert_eq!(a.output.g, b.output.g, "{case}: output G");
 }
 
-fn same_fold_trace<C: PastaCurve>(
+pub(super) fn same_fold_trace<C: PastaCurve>(
     a: &crate::generator_claim::Trace<C>,
     b: &crate::generator_claim::Trace<C>,
     case: &str,
@@ -606,8 +603,8 @@ fn signed_receive_verified_folds_match_stock_on_both_curves() {
             VerifiedFoldSources::bind(&parameters, head, payment, original, &pairs).unwrap();
         let mut other = full::RecursiveInputs::new(&p.generators, &pairs[..1]);
         assert!(matches!(
-            other.fold_verified_receive(&sources, &entropy),
-            Err("verified Receive recursive inputs")
+            other.fold_verified_incoming(&sources, &entropy),
+            Err("verified incoming recursive inputs")
         ));
     }
 
@@ -619,7 +616,7 @@ fn signed_receive_verified_folds_match_stock_on_both_curves() {
             VerifiedFoldSources::bind(&parameters, head, payment, original, &pairs).unwrap();
         let mut refused = full::RecursiveInputs::new(&p.generators, &pairs);
         assert!(matches!(
-            refused.fold_verified_receive(&sources, &entropy),
+            refused.fold_verified_incoming(&sources, &entropy),
             Err("verified generator claim mismatch")
         ));
         let (verdicts, primary_matrix, secondary_matrix) = refused.incoming_witness_values();
@@ -634,7 +631,7 @@ fn signed_receive_verified_folds_match_stock_on_both_curves() {
         let mut inputs = full::RecursiveInputs::new(&p.generators, &pairs);
         let sources =
             VerifiedFoldSources::bind(&parameters, head, payment, original, &pairs).unwrap();
-        let folds = inputs.fold_verified_receive(&sources, &entropy).unwrap();
+        let folds = inputs.fold_verified_incoming(&sources, &entropy).unwrap();
         (folds, inputs)
     };
     let (s1, s1_wall, s1_cpu) = measured(stock);

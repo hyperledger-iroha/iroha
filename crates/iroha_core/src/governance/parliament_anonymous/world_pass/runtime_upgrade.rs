@@ -64,7 +64,7 @@ fn require_result_profile(state: &StateBlock<'_>) -> Result<core::convert::Infal
 /// Proof that this block's root selects the distinct G3 result owner: its committed selection
 /// installs the anonymous family and its exact services profile composes the result service.
 /// Outside tests only [`Self::of`] constructs it.
-struct SelectedResultOwner(());
+pub(crate) struct SelectedResultOwner(());
 
 impl SelectedResultOwner {
     /// The owner when the root of `state` selects it.
@@ -86,8 +86,7 @@ impl SelectedResultOwner {
         Ok(selected.then_some(Self(())))
     }
 
-    /// A selected owner for boundary controls of [`produce`]. Without a qualification record
-    /// (P1) no production certificate exists, so no test can reach it through [`apply`].
+    /// A selected owner for isolated result-custody tests of [`produce`].
     #[cfg(test)]
     const fn for_test() -> Self {
         Self(())
@@ -153,7 +152,7 @@ struct PreparedRuntimeEnactment<'block, 'state> {
 /// together with the effect and the attempt's terminal status. Every refusal drops the
 /// transaction unapplied, so no business effect, terminal status or receipt survives it.
 fn produce(
-    _selected: &SelectedResultOwner,
+    selected: &SelectedResultOwner,
     prepared: PreparedRuntimeEnactment<'_, '_>,
     at: GovernanceAnchorV1,
     results: &mut RuntimeEnactmentResultsV1,
@@ -187,10 +186,8 @@ fn produce(
     transaction
         .require_storage_admission()
         .map_err(PassError::Storage)?;
-    results.admit(receipt).map_err(PassError::Results)?;
-    // SPEC/N14: the complete receipt is committed and in custody before any effect applies.
-    transaction.apply();
-    Ok(())
+    // SPEC/N14: State must authorize this child before either public owner observes it.
+    transaction.publish_parliament_enactment(selected, receipt, results)
 }
 
 /// Prepare the original effect and receipt within their original child borrow. Only the
@@ -212,11 +209,12 @@ fn with_prepared<'state, R>(
     if let iroha_data_model::governance::anonymous_ballot::ParliamentBallotPurposeV1::NetworkBootstrap(
         bootstrap,
     ) = attempt.purpose()
-        && !crate::runtime::taira_parliament_bootstrap::authorizes(
+        && crate::runtime::taira_parliament_bootstrap::purpose_authority(
             &*tx.world,
+            &tx.chain_id,
             tx.network_id,
-            bootstrap,
-        )
+            tx.block_height(),
+        ).map_err(PassError::Execution)? != Some(*bootstrap)
     {
         return Err(PassError::World(
             "a network-bootstrap attempt names no activated bootstrap certificate",
@@ -270,6 +268,9 @@ fn with_prepared<'state, R>(
         receipt,
     })
 }
+
+#[cfg(test)]
+mod bootstrap_restore_tests;
 
 #[cfg(test)]
 mod tests {
@@ -804,6 +805,29 @@ mod tests {
     }
 
     #[test]
+    fn final_state_refusal_preserves_the_original_cause_and_discards_receipt_and_effect() {
+        let state = Rows::default().state();
+        let mut block = state.block(header(AT.height, AT.timestamp_ms));
+        let mut results = RuntimeEnactmentResultsV1::new(AT.height, AT.timestamp_ms);
+        let item = prepared(&mut block, receipt_at(AT, 4), 9);
+        let cause = ivm::ExecutionDeferral::VerifierArtifactsUnavailable;
+        item.transaction.world.record_execution_deferral(cause);
+        assert!(matches!(
+            produce(&SelectedResultOwner::for_test(), item, AT, &mut results),
+            Err(PassError::Execution(original)) if original.reason() == cause
+        ));
+        assert!(results.is_empty());
+        assert_eq!(committed(&block, 4), None);
+        assert!(
+            block
+                .world
+                .smart_contract_state
+                .get(&effect_key())
+                .is_none()
+        );
+    }
+
+    #[test]
     fn a_refused_receipt_discards_the_whole_prepared_effect() {
         use iroha_data_model::governance::anonymous_ballot::{
             RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1, RuntimeEnactmentResultsErrorV1 as Refusal,
@@ -985,6 +1009,191 @@ mod tests {
         assert!(SelectedResultOwner::of(&block).unwrap().is_none());
     }
 
+    /// Schedule and fully attest closure of the transition handler before attempt creation.
+    fn schedule_transition_closure(
+        state: &crate::state::State,
+        effective_height: u64,
+    ) -> (
+        iroha_data_model::runtime::lifecycle::ChangeSetId,
+        Vec<iroha_crypto::PublicKey>,
+    ) {
+        use crate::{
+            governance::parliament_anonymous::test_driver::{network, operator},
+            runtime::change_set::{self, test_support::release_signers},
+        };
+        use iroha_data_model::{
+            governance::{
+                anonymous_ballot::SubmitAnonymousParliamentTransitionV1,
+                types::RuntimeUpgradeProposal,
+            },
+            runtime::{
+                definition::RestrictionEntryV1,
+                lifecycle::{
+                    ChangeSetV1, RestrictionKindV1, RootScopeV1, RuntimeNoticeV1,
+                    RuntimeUpgradeActionV1, SelectionTransitionV1, SupportAttestationV1,
+                    committee_digest,
+                },
+            },
+        };
+        let mut block = state.block(header(1, 1));
+        let mut tx = block.transaction();
+        tx.world
+            .set_parameter_for_testing(crate::sumeragi::lanes::routing::test_support::metadata(
+                iroha_data_model::block::consensus::SumeragiRootScope::Global,
+            ))
+            .unwrap();
+        let selection = tx.world.runtime_selection.get();
+        let interface = selection
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == SubmitAnonymousParliamentTransitionV1::WIRE_ID)
+            .unwrap()
+            .interface;
+        let mut after = selection.clone();
+        let restriction = RestrictionKindV1::AdmissionClosed;
+        after.restrictions.push(RestrictionEntryV1 {
+            definition: interface,
+            restriction: restriction.at(effective_height),
+        });
+        after.restrictions.sort_by_key(|entry| entry.definition);
+        let change = ChangeSetV1 {
+            network: network(),
+            root: RootScopeV1::Universal,
+            predecessor: selection.id().unwrap(),
+            successor: after.id().unwrap(),
+            effective_height,
+            publish: Vec::new(),
+            transitions: vec![SelectionTransitionV1::Restrict {
+                definition: interface,
+                restriction,
+            }],
+            qualification: [0x4a; 32],
+        };
+        change_set::enact(
+            &mut tx,
+            &RuntimeUpgradeProposal {
+                proposal_operator: operator(),
+                action: RuntimeUpgradeActionV1::Schedule(change.clone()),
+                notice: RuntimeNoticeV1 {
+                    blocks: 1,
+                    ms: 0,
+                    approval_cushion_ms: 0,
+                },
+                proposed_ms: 1,
+            },
+        )
+        .expect("the change is scheduled while there is no production attempt");
+        let id = change.id().unwrap();
+        let record = tx.world.runtime_change_sets.get_mut(&id).unwrap();
+        let validators = release_signers(4);
+        let committee: Vec<_> = validators
+            .iter()
+            .map(|key| key.public_key().clone())
+            .collect();
+        for key in validators {
+            let signed = SupportAttestationV1 {
+                network: change.network,
+                root: change.root,
+                change_set: id,
+                predecessor: change.predecessor,
+                successor: change.successor,
+                committee: committee_digest(&committee).unwrap(),
+                tested_checkpoint: 1,
+                valid_from: 1,
+                valid_until: effective_height + 1,
+                release: [0x4b; 32],
+                validator: key.public_key().clone(),
+            }
+            .sign(key.private_key())
+            .unwrap();
+            change_set::check_attestation(record, id, &signed, &committee).unwrap();
+            change_set::record_attestation(record, signed);
+        }
+        tx.apply();
+        block.commit_world_overlay_for_testing().unwrap();
+        (id, committee)
+    }
+
+    #[test]
+    fn a_change_scheduled_before_runtime_attempt_creation_lapses_and_g3_receipts_the_attempt() {
+        use crate::governance::parliament_anonymous::interface_tests::{
+            create_bootstrap_driver, state, world,
+        };
+        use iroha_data_model::runtime::lifecycle::{ChangeSetStatusV1, RuntimeUpgradeActionV1};
+
+        let state = state(world(false, None));
+        let at = GovernanceAnchorV1 {
+            height: 900_000,
+            position: 0,
+            timestamp_ms: 1_000_000_000,
+        };
+        let (competing, committee) = schedule_transition_closure(&state, at.height);
+        let activate_competitor = |tx: &mut crate::state::StateTransaction<'_, '_>| {
+            crate::runtime::change_set::activate_due(
+                &mut tx.world,
+                at.height,
+                at.timestamp_ms,
+                &committee,
+            )
+            .unwrap();
+            tx.world.runtime_change_sets.get(&competing).unwrap().status
+        };
+        {
+            let mut block = state.block(header(at.height, at.timestamp_ms));
+            let mut control = block.transaction();
+            assert_eq!(
+                activate_competitor(&mut control),
+                ChangeSetStatusV1::Activated(at.height)
+            );
+        }
+        // The signed creation fixture installs three ready slots in its 100-block genesis epoch.
+        let mut creation = state.block(header(5, 1_000_000));
+        let mut tx = creation.transaction();
+        let driver = create_bootstrap_driver(
+            &mut tx,
+            RuntimeUpgradeActionV1::Cancel(competing),
+            &crate::governance::parliament_anonymous::test_driver::lifecycle_parameters(),
+        );
+        tx.apply();
+        creation.commit_world_overlay_for_testing().unwrap();
+        let mut driver = driver.drive_to_policy_reflection();
+        assert_eq!(
+            driver.close_ballot(ParliamentBody::PolicyJury, (20, 5, 0)),
+            Ok(AnonymousBallotDecisionV1::Certified)
+        );
+        let id = driver.id();
+        let mut block = state.block(header(at.height, at.timestamp_ms));
+        let mut tx = block.transaction();
+        store_attempt(&mut tx.world, id, driver.state);
+        let current = tx.world.runtime_selection.get().clone();
+        assert_eq!(
+            activate_competitor(&mut tx),
+            ChangeSetStatusV1::Lapsed(at.height)
+        );
+        assert_eq!(tx.world.runtime_selection.get(), &current);
+        tx.apply();
+        let mut results = RuntimeEnactmentResultsV1::new(at.height, at.timestamp_ms);
+        apply(&mut block, id, at, &mut results).expect("the G3 owner commits the terminal result");
+        // The vote asked to cancel the change. Its approved head has since lapsed.
+        let receipt = block
+            .world
+            .parliament_anonymous_runtime_enactments
+            .get(&id)
+            .unwrap();
+        assert_eq!(receipt.status, GovernanceAttemptStatusV1::Superseded);
+        assert_eq!(receipt.anchor, at);
+        assert_eq!(
+            block
+                .world
+                .parliament_anonymous_attempts
+                .get(&id)
+                .unwrap()
+                .attempt()
+                .status,
+            receipt.status
+        );
+    }
+
     /// The real G3 path of a network-bootstrap certificate: the selected result owner
     /// schedules the certified Spartan change set once, commits its receipt, and that receipt
     /// is what lets the change set's attestations through the universal lane rule.
@@ -1043,7 +1252,7 @@ mod tests {
         let bootstrap = crate::runtime::taira_parliament_bootstrap::retain_for_test(
             &mut tx,
             operator(),
-            ChangeSetStatusV1::Activated(1),
+            ChangeSetStatusV1::Activated(2),
         );
         let certify = |purpose| {
             let mut driver = Driver::for_purpose_and_proposal(
@@ -1102,7 +1311,8 @@ mod tests {
 
         // The committed receipt stands in for the lane's Parliament module, for exactly this
         // change set's attestations.
-        let key = iroha_crypto::KeyPair::random();
+        let key =
+            iroha_crypto::KeyPair::from_seed(vec![0x0b; 32], iroha_crypto::Algorithm::Ed25519);
         let attest = |change_set| {
             let attestation = SupportAttestationV1 {
                 network: network(),
@@ -1127,21 +1337,76 @@ mod tests {
             .with_instructions([AttestRuntimeSupportV1 { attestation }])
             .sign(key.private_key())
         };
-        let tx = block.transaction();
+        use crate::runtime::change_set::anonymous::attests_enacted_change_set;
+        let mut tx = block.transaction();
+        let signed = attest(change_id);
+        assert!(tx.nexus.governance.default_module.is_none());
+        crate::tx::lane_policy_verdict(&signed, &tx)
+            .expect("the committed G3 approval satisfies the universal lane's Parliament rule");
+        assert!(attests_enacted_change_set(&tx, &signed).unwrap());
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+        let deferred =
+            norito::with_decode_limits_scope(limits, || attests_enacted_change_set(&tx, &signed))
+                .expect_err("a locally refused commitment read defers lane admission");
+        assert!(deferred.decode_refusal().is_some());
+        let wrong_id = iroha_data_model::runtime::lifecycle::ChangeSetId([0x55; 32]);
+        let wrong = attest(wrong_id);
+        let lane_error = crate::tx::lane_policy_verdict(&wrong, &tx).unwrap_err();
         assert!(
-            crate::runtime::change_set::anonymous::attests_enacted_change_set(
-                &tx,
-                &attest(change_id)
-            )
+            lane_error.contains("requires a governance module"),
+            "{lane_error}"
         );
+        assert!(!attests_enacted_change_set(&tx, &wrong).unwrap());
+        let iroha_data_model::transaction::Executable::Instructions(items) = signed.instructions()
+        else {
+            unreachable!("direct attestation");
+        };
+        let mixed = TransactionBuilder::new(
+            network(),
+            operator(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([items[0].clone(), items[0].clone()])
+        .sign(key.private_key());
+        assert!(!attests_enacted_change_set(&tx, &mixed).unwrap());
+        tx.world
+            .runtime_change_sets
+            .insert(wrong_id, record.clone());
         assert!(
-            !crate::runtime::change_set::anonymous::attests_enacted_change_set(
-                &tx,
-                &attest(iroha_data_model::runtime::lifecycle::ChangeSetId(
-                    [0x55; 32]
-                ))
-            )
+            !attests_enacted_change_set(&tx, &wrong).unwrap(),
+            "the change must hash to its key"
         );
+        tx.world
+            .runtime_change_sets
+            .get_mut(&change_id)
+            .unwrap()
+            .approved_ms -= 1;
+        assert!(
+            !attests_enacted_change_set(&tx, &signed).unwrap(),
+            "approval time is part of the anchor"
+        );
+        tx.world
+            .runtime_change_sets
+            .insert(change_id, record.clone());
+        tx.world
+            .parliament_anonymous_runtime_enactments
+            .get_mut(&id)
+            .unwrap()
+            .anchor
+            .position += 1;
+        assert!(
+            !attests_enacted_change_set(&tx, &signed).unwrap(),
+            "the terminal execution and receipt must share the anchor"
+        );
+        tx.world
+            .parliament_anonymous_runtime_enactments
+            .insert(id, receipt);
+        tx.world
+            .runtime_change_sets
+            .get_mut(&change_id)
+            .unwrap()
+            .status = ChangeSetStatusV1::Lapsed(spartan.effective_height);
+        assert!(!attests_enacted_change_set(&tx, &signed).unwrap());
         drop(tx);
 
         // An attempt that froze another plan never executes: restore refuses it, and G3
@@ -1192,7 +1457,7 @@ mod tests {
         let bootstrap = crate::runtime::taira_parliament_bootstrap::retain_for_test(
             &mut tx,
             operator(),
-            ChangeSetStatusV1::Activated(1),
+            ChangeSetStatusV1::Activated(2),
         );
         let current = tx.world.runtime_selection.get().clone();
         let mut unbound = current.clone();

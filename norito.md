@@ -59,6 +59,11 @@ decoders reject unread bytes inside a declared child field with a typed length
 error in every build profile; bytes after the complete outer value remain
 available to a prefix-decoding caller.
 
+The executed block wire hash streams the version prefix and the canonical frame.
+The framing checksum pass supplies the payload length for archive admission before
+the writer receives the first byte. Bounded codec work still charges the separate
+size pass. The output pass checks the measured length, checksum and layout.
+
 The opt-in `core::with_prepaid_validation` scope joins the cumulative decoder
 controls to an original reservation from the same allocation pool before typed
 transient validation. The reservation covers the entire allocation allowance

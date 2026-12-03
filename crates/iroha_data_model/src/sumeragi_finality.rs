@@ -1264,19 +1264,38 @@ impl SumeragiFinalityVerifier {
         &mut self,
         proof: &SumeragiFinalityProof,
     ) -> Result<VerifiedSumeragiBlock, FinalityReadError> {
-        let next = match self.decisions.last_key_value() {
-            None => 1,
-            Some((height, _)) => height
-                .checked_add(1)
-                .ok_or_else(|| FinalityError("authenticated height exhausted".into()))?,
-        };
+        self.verify_before_publish(proof, || Ok(()))
+    }
+
+    /// Verify the immediate successor and run a caller's final check before publishing it.
+    /// The check can refuse an expired operation after cryptographic verification. Only
+    /// the new decision is staged, regardless of the length of the authenticated prefix.
+    ///
+    /// # Errors
+    /// Returns the original verification or final-check error with the prefix intact.
+    pub fn verify_before_publish<E: From<FinalityReadError>>(
+        &mut self,
+        proof: &SumeragiFinalityProof,
+        final_check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<VerifiedSumeragiBlock, E> {
+        let next = self
+            .authenticated_height()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| {
+                FinalityReadError::from(FinalityError("authenticated height exhausted".into()))
+            })?;
         need(
             proof.height() == next,
             "proof must immediately extend the authenticated prefix",
-        )?;
+        )
+        .map_err(FinalityReadError::from)?;
         let decoded = self.check(proof)?;
-        self.decisions.insert(next, Self::decision(&decoded));
-        Ok(VerifiedSumeragiBlock(decoded, self.root_scope()))
+        let decision = Self::decision(&decoded);
+        let verified = VerifiedSumeragiBlock(decoded, self.root_scope());
+        final_check()?;
+        self.decisions.insert(next, decision);
+        Ok(verified)
     }
     /// Verify the next original proof and retain its exact witness for checkpoint export.
     /// The mutable prefix owns admission; an observer can only borrow the authenticated

@@ -3,6 +3,20 @@ import Iroha.Isi.Amx.GlobalHandoff
 /-! Historic global committee authority for a delayed decision. This uses the
 participant tracker's actual ISI model, including its priority lookup and the
 pruning pass after each observed height. -/
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn context(&self, epoch:
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn validate(&self)
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn needs_decision_context(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn prune_decision_contexts(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn unresolved_yes(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle<E: AmxEscrow>(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn handoff(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn observe(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn verify_block_with_contexts(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn verify_record_with_contexts(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn apply_handoff_retaining_evicted(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native.rs::impl Execute for RelayGlobalAmxHandoffV1
+-- Rust: crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn copy(
+
 namespace Amx.DecisionContext
 open Iroha.Isi.Amx
 
@@ -114,7 +128,8 @@ theorem handler_in_history {ctx : PCtx A} {p : Participant} {f f' : PState A} {b
   · exact ⟨_, hp, .start⟩
   · exact ⟨_, rfl, .advanced .start n hn _⟩
 
-private theorem survives {p q : Participant} {e : Epoch} {x : PEntry} {tx : Nat}
+/-- The original open Yes and its applicable committee survive the same history. -/
+theorem entry_context_survives {p q : Participant} {e : Epoch} {x : PEntry} {tx : Nat}
     (hist : History p q) (he : Known p e) (hx : p.entry tx = some x) (ho : x.open = true)
     (left : x.begunAt ≤ e.last) (right : e.first ≤ x.deadline + 1) :
     Known q e ∧ q.entry tx = some x ∧ q.tracker.inst = p.tracker.inst ∧
@@ -179,7 +194,7 @@ theorem delayed_decision_verifies {p q : Participant} {x : PEntry} {e : Epoch}
   have bound : proof.block.height ≤ x.deadline + 1 := by
     have h := interval.1.1.2
     split at h <;> omega
-  obtain ⟨k, found, inst, scope⟩ := survives hist he hx ho left (Nat.le_trans covered.1 bound)
+  obtain ⟨k, found, inst, scope⟩ := entry_context_survives hist he hx ho left (Nat.le_trans covered.1 bound)
   simp [Tracker.verifyRecord, Tracker.verify, keptFor, found, ho, decision, inc, epoch,
     lookup k, covered, inst, scope, cert]
 

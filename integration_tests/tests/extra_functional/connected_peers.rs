@@ -1,5 +1,6 @@
 //! Peer registry and observer connectivity churn with a fixed authenticated voter set.
 use eyre::{Result, WrapErr, eyre};
+pub(super) use integration_tests::http::online_peer_count;
 use integration_tests::{sandbox, sync::run_on_dedicated_thread};
 use iroha::data_model::{
     Level, ValidationFail,
@@ -399,70 +400,6 @@ pub(super) async fn wait_for_peer_registry(
         )
         .await;
     }
-}
-
-// This route reads the online P2P snapshot directly; it does not turn registry
-// membership into a transport count. Keep its scalar response bounded in memory.
-pub(super) async fn online_peer_count(http: &reqwest::Client, peer: &NetworkPeer) -> Result<u64> {
-    let url = peer.client().client().endpoint().join("/status/peers")?;
-    let mut response = http
-        .get(url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    eyre::ensure!(
-        response.status() == reqwest::StatusCode::OK,
-        "online peer count returned {} for {}",
-        response.status(),
-        peer.id()
-    );
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        eyre::ensure!(
-            chunk.len() <= 64 - body.len(),
-            "online peer count response exceeds 64 bytes"
-        );
-        body.extend_from_slice(&chunk);
-    }
-    decode_online_peer_count(&body)
-}
-
-fn decode_online_peer_count(body: &[u8]) -> Result<u64> {
-    eyre::ensure!(
-        body.len() <= 64,
-        "online peer count response exceeds 64 bytes"
-    );
-    norito::json::from_slice(body).wrap_err("invalid online peer count")
-}
-
-#[test]
-fn online_peer_count_requires_a_complete_bounded_unsigned_scalar() {
-    for (body, count) in [
-        ("0", 0),
-        ("4", 4),
-        (" 7\n", 7),
-        ("18446744073709551615", u64::MAX),
-    ] {
-        assert_eq!(decode_online_peer_count(body.as_bytes()).unwrap(), count);
-    }
-    for body in [
-        "",
-        "-1",
-        "4.5",
-        "null",
-        "true",
-        "\"4\"",
-        "{\"peers\":4}",
-        "[4]",
-        "4 5",
-        "18446744073709551616",
-    ] {
-        assert!(
-            decode_online_peer_count(body.as_bytes()).is_err(),
-            "accepted {body:?}"
-        );
-    }
-    assert!(decode_online_peer_count(&[b' '; 65]).is_err());
 }
 
 fn status_readiness_retry_delay(error: &eyre::Report, owner_running: bool) -> Option<Duration> {

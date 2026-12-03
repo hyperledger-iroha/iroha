@@ -2,11 +2,12 @@
 
 Defects that the instruction models exhibit, one file per family. Each entry names the Rust location,
 a concrete triggering state, the theorem or counterexample that shows it and a proposed fix. The
-theorems are about the models. Each dated result states the execution path it covers. The original
-runtime retirement note uses **Not reproduced** for a certified-chain experiment that was never
-completed. That note leaves the model claim open. **Source review** records a code observation. Baseline handlers are frozen: an entry marked
+theorems are about the models. Each dated result states the execution path it covers. **Pending** means
+the available evidence leaves the claim open. The runtime retirement experiment is pending.
+**Admission checked** records an executor decision before native dispatch. **Helper evidence** records
+an observation at the named Rust API. **Source review** records a code observation. Baseline handlers are frozen: an entry marked
 **Fixed** names the release addition that fixes it, and a root is exposed until its governance
-activates that addition. All other handlers are unchanged.
+activates that addition. The [validation report](../../../artifacts/isi-findings-20261201/REPORT.md) lists all 90 findings and the results of the 19-test Cargo run in the shared checkout at `46bf38daa8`.
 
 ## [account](account.md)
 
@@ -36,13 +37,13 @@ activates that addition. All other handlers are unchanged.
 
 ## [game_amx_kaigi](game_amx_kaigi.md)
 
-- A relay of an expired route can retire or rotate its key, and the state no longer restores
-- A host can end a call before its latest health report, and the state no longer restores
-- Health of a retired relay can be reported, which orphans its feedback
+- A relay of an expired route can retire or rotate its key, and the state no longer restores — **Reproduced** (handler and restore decoder).
+- A host can end a call before its latest health report, and the state no longer restores — **Reproduced** (handler and restore decoder).
+- Health of a retired relay can be reported, which orphans its feedback — **Reproduced** (handler and restore decoder).
 - A certified AMX Commit can be refused by the destination's transfer policy
 - Cancelled game transfers exhaust a world's identity retention
 - A plain export to a root with reserved transfers strands the unit
-- Joining a free game with equipment may retain a removed wallet (latent)
+- Joining a free game with equipment may retain a removed wallet (latent) — **Not testable here** (requires a qualified equipment adapter).
 - A deferred game settlement may keep maintenance charges
 
 ## [governance](governance.md)
@@ -79,11 +80,11 @@ activates that addition. All other handlers are unchanged.
 
 ## [registry](registry.md)
 
-- Multisig registration rekeys an identity that nobody proved to control (fixed)
+- Multisig registration rekeys an identity that nobody proved to control (fixed) — **Reproduced** (four-validator baseline).
 - Any account may change the TTL of an existing multisig registration (fixed)
-- Initial executor denies issuer-only retail enrollment
-- First direct permission insertion reports pre-existing membership
-- Domain retirement retains asset-definition aliases
+- Initial executor denies issuer-only retail enrollment (**Reproduced**)
+- First direct permission insertion reports pre-existing membership (confirmed at the helper boundary)
+- Domain retirement retains asset-definition aliases (**Reproduced**)
 - Account removal keeps escrow parties and native multisig rows
 - A universal identity belongs to whoever registers it first
 
@@ -101,12 +102,12 @@ activates that addition. All other handlers are unchanged.
 
 - Version changes leave the published runtime row behind
 - Version changes leave application topologies behind
-- Consuming a training artifact breaks its registration projection (permanent)
-- Wallet request ids are free text but restore requires a derived id (permanent)
+- Consuming a training artifact breaks its registration projection (permanent) — **Reproduced** (restore decoder).
+- Wallet request ids are free text but restore requires a derived id (permanent) — **Reproduced** (restore decoder).
 - Rolling back an Inrou service strands its placement
 - The promotion gate can be bypassed
 - A refund cap can close a shared-lease window to new members
-- Shared-lease proration ignores the asset's numeric specification
+- Shared-lease proration ignores the asset's numeric specification (**Reproduced**)
 - A former reporter keeps accruing egress allowance
 - Hosted-lease balances are declared, not paid
 - Wallet approval does not re-check the per-transaction limit
@@ -114,20 +115,20 @@ activates that addition. All other handlers are unchanged.
 
 ## [sorafs_market](sorafs_market.md)
 
-- One donated unit freezes an orderbook lock and the whole market
+- One donated unit freezes an orderbook lock and the whole market — **Reproduced** (cancellation).
 - Raising a fee ceiling blocks matching of older bids
 - A PDP outcome is decided by whoever archives the proof first
 - A moderation appeal that misses its sortition or activation deadline never ends
 - Appeal intake is free, unbacked and can be captured
 - A completion signer's policy lineage restarts after a revocation
 - The PoP revocation list is full after 4,096 revocations
-- A decided provider-governance action can never be proposed again
+- A decided provider-governance action can never be proposed again — **Not reproduced** for same-content reconsideration after rejection or execution failure.
 - A provider can issue 65,536 stream tokens in its lifetime
 - A maximal key generation makes a custody revocation permanent
 
 ## [sorafs_pin](sorafs_pin.md)
 
-- Renewing a capacity declaration can permanently refuse telemetry (high)
+- Renewing a capacity declaration can permanently refuse telemetry (high) — **Not reproduced** for permanence after funded expansion.
 - One repair worker can strand a task and prevent its slash (high)
 - Retired manifests keep their alias name for ever (high)
 - Same-second re-approval rewrites an alias binding without authority (medium)

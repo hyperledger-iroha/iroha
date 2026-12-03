@@ -446,6 +446,37 @@ fn sumeragi_rejects_removed_require_hsm_field() {
 }
 
 #[test]
+fn network_parse_honors_positive_transaction_periods_and_retains_other_timer_floors() {
+    for millis in [1, 20, 33, 99, 100, 1_000, i64::MAX] {
+        let mut table = base_table();
+        let network = table
+            .get_mut("network")
+            .and_then(Value::as_table_mut)
+            .expect("network table");
+        network.insert(
+            "transaction_gossip_period_ms".into(),
+            Value::Integer(millis),
+        );
+        for name in [
+            "peer_gossip_period_ms",
+            "transaction_gossip_public_target_reshuffle_ms",
+            "transaction_gossip_restricted_target_reshuffle_ms",
+        ] {
+            network.insert(name.into(), Value::Integer(1));
+        }
+        let actual = load_root(table);
+        let gossip = actual.transaction_gossiper;
+        let minimum = StdDuration::from_millis(100);
+        let period = StdDuration::from_millis(u64::try_from(millis).unwrap());
+        assert_eq!(gossip.gossip_period, period);
+        assert_eq!(gossip.da_relay_period(), minimum.max(period));
+        assert_eq!(gossip.dataspace.public_target_reshuffle, minimum);
+        assert_eq!(gossip.dataspace.restricted_target_reshuffle, minimum);
+        assert_eq!(actual.network.peer_gossip_period, minimum);
+    }
+}
+
+#[test]
 fn network_parse_clamps_zero_periods() {
     let mut table = base_table();
     let network = table

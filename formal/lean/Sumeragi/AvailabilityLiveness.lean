@@ -1,4 +1,4 @@
-import Sumeragi.AvailabilitySafety
+import Sumeragi.AvailabilityFrontier
 
 /-!
 # Progress of one retained signed-row acquisition (§12.8)
@@ -235,7 +235,8 @@ private theorem finiteCut {α : Type} (xs : List α) (P : α → Nat → Prop)
     · exact mono _ _ _ (Nat.le_max_left _ _) start
     · exact mono _ _ _ (Nat.le_max_right _ _) (tail _ rest)
 
-private theorem cutReady {p src f h g schedule}
+/-- Fair authentic row service eventually covers every stripe still collecting. -/
+theorem cutReady {p src f h g schedule}
     (serve : RowService p src f g schedule) :
     ∃ t, ∀ u, t ≤ u → (run p src f h g schedule u).phase = .collecting →
       Ready g.stripes g.width g.k (run p src f h g schedule u).slots := by
@@ -406,12 +407,12 @@ theorem issuanceUnique {p src f h g schedule t u a b}
 
 /-- A finite group of online receivers can use different subsets, different relays
 and different service times. They share a finite cut at which all hold the same body. -/
-theorem allEventuallyDelivered {Peer : Type} (online : List Peer)
+theorem allEventuallyDeliveredWhileRunnable {Peer : Type} (online : List Peer)
     {p src f h g rows body} (schedules : Peer → Nat → Turn)
     (prepared : Verified p src f h g) (original : Original p f h g rows body)
     (binding : RowBinding p g rows) (mds : Recovers p g rows)
     (network : ∀ peer ∈ online, RowService p src f g (schedules peer))
-    (worker : ∀ peer ∈ online, WorkerService (schedules peer)) :
+    (worker : ∀ peer ∈ online, RunnableService p src f h g (schedules peer)) :
     ∃ cut, ∀ peer ∈ online, ∀ u, cut ≤ u →
       (run p src f h g (schedules peer) u).phase = .delivered body := by
   apply finiteCut online (fun peer cut => ∀ u, cut ≤ u →
@@ -419,9 +420,51 @@ theorem allEventuallyDelivered {Peer : Type} (online : List Peer)
   · intro _ t v le fromNow u vu
     exact fromNow u (Nat.le_trans le vu)
   · intro peer member
-    obtain ⟨t, after⟩ := eventuallyDelivered prepared original binding mds
+    obtain ⟨t, after⟩ := eventuallyDeliveredWhileRunnable prepared original binding mds
       (network peer member) (worker peer member)
     exact ⟨t, fun u tu => (after u tu).1⟩
+
+/-- If every authentic funded offer on one stripe lies in fewer than `k`
+coordinates, the receiver never has enough distinct rows to reconstruct. -/
+theorem withheldNotReady {p src f h g schedule s}
+    (inside : s < g.stripes) (allowed : List Nat) (short : allowed.length < g.k)
+    (withheld : ∀ t c, schedule t = .row c true → Admits p src f g c →
+      c.stripe = s → c.index ∈ allowed) (t : Nat) :
+    ¬ Ready g.stripes g.width g.k (run p src f h g schedule t).slots := by
+  have only : ∀ i, ((run p src f h g schedule t).slots s i).isSome = true → i ∈ allowed := by
+    induction t with
+    | zero => simp [run, initial, emptySlots]
+    | succ t ih =>
+      classical
+      intro i present
+      simp only [run, step] at present
+      split at present
+      · rename_i c phase turn
+        split at present
+        · rename_i valid
+          simp only [putRow] at present
+          split at present
+          · rename_i same
+            exact same.2 ▸ withheld t c turn valid.1 same.1
+          · exact ih i present
+        · exact ih i present
+      · split at present <;> exact ih i present
+      · exact ih i present
+      · exact ih i present
+  exact Frontier.insufficientCoordinates inside short only
+
+/-- Withholding enough coordinates of just one stripe prevents issuance forever,
+even if all other stripes arrive. The input restriction permits arbitrary duplicates,
+invalid rows, refused admissions and worker polls. -/
+theorem withheldStripe {p src f h g schedule s} (prepared : Verified p src f h g)
+    (inside : s < g.stripes) (allowed : List Nat) (short : allowed.length < g.k)
+    (withheld : ∀ t c, schedule t = .row c true → Admits p src f g c →
+      c.stripe = s → c.index ∈ allowed) (t : Nat) (body : Bytes) :
+    (run p src f h g schedule t).phase ≠ .delivered body := by
+  intro phase
+  have proof : Delivered p src f h g (run p src f h g schedule t).slots body := by
+    simpa only [phase] using (runSound prepared schedule t).2
+  exact withheldNotReady inside allowed short withheld t proof.ready
 
 /-- A concrete schedule with infinitely many funded reconstruction and sharing turns.
 A partition (or withholding all rows) can still keep a prepared receiver waiting forever. -/

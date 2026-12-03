@@ -376,7 +376,8 @@ pub const ACCOUNT_SIGNING_KEYS: Addition = Addition {
 
 /// The anonymous Parliament family (`crate::governance::parliament_anonymous`,
 /// `specs/parliament_private_ballot_design.md` §8.1 and §12.3). Its interfaces are
-/// `CreateAnonymousParliamentAttemptV1`, which creates an attempt below the admission cap,
+/// `CreateAnonymousParliamentAttemptV1` and `CreateAnonymousRuntimeUpgradeAttemptV1`,
+/// which create attempts below the admission cap,
 /// `SubmitAnonymousParliamentTransitionV1`, which records an account-signed fact or intent of
 /// one, and `RegisterParliamentCredentialV1`, which accepts a binding seat together with its
 /// verified credential. Its tables are `world.parliament_anonymous_attempts`, the State of
@@ -400,12 +401,7 @@ pub const ACCOUNT_SIGNING_KEYS: Addition = Addition {
 /// purpose. The real-peer corridor of the signerless path is still open.
 pub const PARLIAMENT_ANONYMOUS: Addition = Addition {
     module: "iroha.governance.parliament.anonymous.v1",
-    instructions: &[
-        "iroha.governance.parliament.anonymous.attempt.create.v1",
-        "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1",
-        "iroha.governance.parliament.anonymous.transition.submit.v1",
-        "iroha.governance.parliament.credential.register.v1",
-    ],
+    instructions: &iroha_data_model::runtime::PARLIAMENT_ANONYMOUS_WIRE_IDS,
     rebinds: &[],
     storage: &[
         StorageAddition::Table("world.parliament_anonymous_attempts"),

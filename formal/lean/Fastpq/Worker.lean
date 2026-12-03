@@ -3,6 +3,15 @@ import Fastpq.Bundle
 /-! Ordinary Core worker for one already admitted, authenticated manifest. A retry can stutter
 at any stage, even forever. A serviced poll means that the specific active branch obtains its
 resources and completes its operation. No time bound or rate of proving is assumed. -/
+-- Rust: crates/iroha_core/src/fastpq/lane/source.rs::fn prepare_owned<'a>(
+-- Rust: crates/iroha_core/src/fastpq/lane/producer.rs::fn advance_job(
+-- Rust: crates/iroha_core/src/fastpq/lane/producer.rs::fn persist_completed(
+-- Rust: crates/iroha_core/src/fastpq/lane/durable.rs::fn position(job:
+-- Rust: crates/iroha_core/src/fastpq/lane/durable.rs::fn persist(self,
+-- Rust: crates/iroha_core/src/fastpq/lane/durable.rs::fn persist_ref(
+-- Rust: crates/iroha_core/src/fastpq/lane/durable.rs::fn recover_next(
+-- Rust: crates/iroha_core/src/fastpq/lane/source.rs::fn entry(&self, index:
+
 namespace Fastpq.Worker
 open Fastpq.Bundle
 
@@ -127,6 +136,45 @@ theorem fair_completion {check : Request → Frame → Option Nat}
       have upper := later t u tu
       obtain ⟨v, uv, hv⟩ := ih _ (by omega : remaining count (run (u+1)) < k) (u+1) rfl
       exact ⟨v, by omega, hv⟩
+
+/-- Finite runs counted in serviced polls. Arbitrary retry delays are covered by
+`fair_completion`. -/
+inductive ServicePath (count : Nat) (check : Request → Frame → Option Nat)
+    (expected : Nat → Claim) (recorded : Nat → Artifact Frame → Prop) :
+    State Frame → State Frame → Nat → Prop where
+  | nil : ServicePath count check expected recorded s s 0
+  | cons : Step count check expected recorded .serviced s t →
+      ServicePath count check expected recorded t u n →
+      ServicePath count check expected recorded s u (n+1)
+
+/-- Construct a successful execution for any finite source inventory from independent
+per-child completeness and a store that accepts each generated object at its exact source
+position. The proof constructs all artifact-verification premises. No existing disk record
+or fairness assumption is needed for this existence result. -/
+theorem fresh_manifest_completes (count : Nat) (ctx : Nat → Context)
+    (check : Request → Frame → Option Nat) (prove : Request → Frame)
+    (recorded : Nat → Artifact Frame → Prop)
+    (honest : ∀ i < count, ∀ r ∈ requests (ctx i), ∃ h, check r (prove r) = some h)
+    (writable : ∀ i < count, recorded i
+      ⟨ctx i, (ctx i).intermediate.length+1, 1, (requests (ctx i)).map prove⟩) :
+    ServicePath count check (fun i => (ctx i).claim) recorded (.job 0) .finished (2*count+1) := by
+  suffices tail : ∀ left i, i + left = count → ServicePath count check (fun j => (ctx j).claim)
+      recorded (.job i) .finished (2*left+1) by
+    exact tail count 0 (by omega)
+  intro left
+  induction left with
+  | zero =>
+    intro i extent
+    have e : i = count := by omega
+    subst i
+    exact .cons .advance .nil
+  | succ left ih =>
+    intro i extent
+    have inRange : i < count := by omega
+    have checked := honest_bundle_completes prove (ctx i) (honest i inRange)
+    have next := ih (i+1) (by omega)
+    rw [show 2*(left+1)+1 = (2*left+1)+1+1 by omega]
+    exact .cons (.produce inRange checked) (.cons (.persist inRange (writable i inRange)) next)
 
 /-- Infinite genuine retries satisfy the transition rules and never finish a one-entry job. -/
 theorem stalled_job {check : Request → Frame → Option Nat} (expected : Nat → Claim)

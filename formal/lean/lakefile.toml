@@ -1,6 +1,6 @@
 name = "iroha_formal"
 version = "0.1.0"
-defaultTargets = ["Iroha", "Kotodama", "Conformance", "Sumeragi", "Fastpq", "Amx"]
+defaultTargets = ["Iroha", "Kotodama", "Conformance", "Sumeragi", "Fastpq", "Amx", "ParliamentUpgrade"]
 
 [[lean_lib]]
 name = "Iroha"
@@ -25,4 +25,8 @@ weakLeanArgs = ["-M6144"]
 
 [[lean_lib]]
 name = "Amx"
+weakLeanArgs = ["-M6144"]
+
+[[lean_lib]]
+name = "ParliamentUpgrade"
 weakLeanArgs = ["-M6144"]

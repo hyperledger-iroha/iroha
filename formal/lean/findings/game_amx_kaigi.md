@@ -115,6 +115,8 @@ service of a peer and refuse plain exports to it.
 
 ## Joining a free game with equipment may retain a removed wallet (latent)
 
+**Not testable here** on 2026-12-02 at `09fb4c9460`. The witness needs a qualified adapter that requires equipment. The compiled catalog contains only RaceV1, whose equipment list is empty. The integration test `isi_findings::free_game_with_equipment_requires_a_qualified_profile` covers the qualification check on the available adapter. [Compiled catalog and requirements](../../../crates/iroha_core_privacy/src/execution_proofs/registry.rs#L83)
+
 `StakeGameItemV1` refuses an item while an earlier participant's account no longer exists
 (`game_items.rs:24-31`). `JoinGameSessionV1` has no such check for equipment. In a free lobby nobody
 is retained, so an earlier wallet may have been unregistered; the first equipment reservation then
@@ -126,6 +128,8 @@ equipment and is not qualified, so the state is not reachable today.
 Apply the participant-existence check of `StakeGameItemV1` whenever a join reserves equipment.
 
 ## A deferred game settlement may keep maintenance charges
+
+**Admission checked** on 2026-12-02 with `isi_findings::deferred_game_settlement_requires_a_qualified_funded_profile` in the shared checkout at `46bf38daa8`. The paid join failed qualification and retained the wallet balance, empty participant list and zero liability. RaceV1 is the only compiled profile. A free session has zero liability and skips payout preparation. The maintenance effect in an already funded settlement remains **Pending**. [Compiled profiles](../../../crates/iroha_core_privacy/src/execution_proofs/registry.rs#L18) · [RaceV1 qualification](../../../crates/iroha_core_privacy/src/execution_proofs/proof.rs#L50) · [Join guard](../../../crates/iroha_core/src/smartcontracts/isi/game.rs#L539) · [Payout guard](../../../crates/iroha_core/src/smartcontracts/isi/game.rs#L1098)
 
 `execute_verified_game_movement` says that preparation writes nothing, so a failed preparation can
 retain all claims (`smartcontracts/isi/asset.rs:6614-6617`). `PreparedNumericTransferPlan::prepare`

@@ -50,7 +50,7 @@ expected_hash_file = "genesis.expected_hash"
 # block_gossip_size = 4  # fanout cap for block-sync gossip (peer samples and block-sync updates)
 # peer_gossip_period_ms = 1_000   # clamped to >= 100ms
 # peer_gossip_max_period_ms = 30_000 # clamped to >= peer_gossip_period_ms
-# transaction_gossip_period_ms = 1_000  # clamped to >= 100ms
+# transaction_gossip_period_ms = 1_000  # positive millisecond interval (zero uses 100 ms)
 # transaction_gossip_resend_ticks = 3   # resend after N gossip periods
 # transaction_gossip_size = 500 # Maximum transactions sent or accepted in one gossip batch (canonical ceiling: 512).
 # transaction_gossip_public_target_cap = 16        # public-lane fanout cap (null = broadcast)

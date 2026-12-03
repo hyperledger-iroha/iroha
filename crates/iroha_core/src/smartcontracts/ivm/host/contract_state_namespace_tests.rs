@@ -722,6 +722,7 @@ fn a_contract_spelling_an_activation_receipt_never_reaches_it() {
     for text in [
         "runtime/taira_time_ironwood/certificate",
         "runtime/taira_read_scope/certificate",
+        "runtime/taira_parliament_bootstrap/certificate",
         "sorafs/repair/certificate",
     ] {
         let receipt: StatePath = text.parse().unwrap();

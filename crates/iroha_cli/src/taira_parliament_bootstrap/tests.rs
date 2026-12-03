@@ -24,6 +24,18 @@ fn network(seed: u8) -> NetworkId {
     NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([seed; 32])))
 }
 
+#[test]
+fn runtime_proposer_requires_a_taira_i105_literal() {
+    let key = KeyPair::from_seed(vec![9; 32], Algorithm::Ed25519);
+    let account = AccountId::new(key.public_key().clone());
+    let taira = account
+        .to_i105_for_discriminant(iroha_torii_shared::TAIRA_CHAIN_DISCRIMINANT)
+        .unwrap();
+    assert_eq!(parse_runtime_proposer(&taira).unwrap(), account);
+    assert!(parse_runtime_proposer(&account.to_i105_for_discriminant(0x02f1).unwrap()).is_err());
+    assert!(parse_runtime_proposer("proposer@taira").is_err());
+}
+
 /// Reconstruct Taira's scoped-read successor (release R's keyed cutover, then the certified
 /// scoped-read permission) from the release definitions, with everything it published.
 fn scoped_taira() -> (
@@ -84,14 +96,17 @@ fn fixture() -> Fixture {
     let roster_path = directory.path().join("roster.json");
     write_new(&roster_path, &roster_bytes).expect("roster file");
     let (selection, published) = scoped_taira();
-    let change_set = iroha_core::runtime::taira_parliament_bootstrap::expected_change_set(
-        &selection,
-        &published,
-        network(1),
-        100,
-        [0x27; 32],
-    )
-    .expect("the family's activation over Taira's selection");
+    let change_set = iroha_core::runtime::release_catalog()
+        .unwrap()
+        .activation(
+            "iroha.governance.parliament.anonymous.v1",
+            &selection,
+            &published,
+            network(1),
+            100,
+            [0x27; 32],
+        )
+        .expect("the family's activation over Taira's selection");
     let change_set_bytes = norito::json::to_vec(&change_set).expect("change set JSON");
     let change_set_path = directory.path().join("change-set.json");
     write_new(&change_set_path, &change_set_bytes).expect("change set file");

@@ -43,6 +43,8 @@ structure State where
   globalRoot : Bool
   /-- `change_set::anonymous::admit_proposal` of an action. -/
   admits : Nat → Bool
+  /-- Runtime proposer of the authenticated, activated network bootstrap plan. -/
+  bootstrapProposer : Option AccountId := none
 
 structure Env where
   attemptId : (content sequence : Nat) → Nat

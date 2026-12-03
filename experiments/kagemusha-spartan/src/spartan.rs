@@ -805,13 +805,14 @@ pub(crate) fn commit_rows_lanes<C: PastaCurve>(
     helpers: bool,
 ) -> Vec<Aff<C>> {
     let rows: Vec<&[F<C>]> = w.chunks_exact(shape.cols()).collect();
-    commit_row_slices(gens, shape, &rows, range, bounds, blinds, helpers)
+    let mut committed = commit_row_slices(gens, shape, &rows, range, bounds, blinds, helpers);
+    std::mem::take(&mut *committed)
 }
 
 /// [`commit_row_slices`] of the prover's row views. Dense rows keep the
 /// shared-table column commitment. A layout-indexed row commits its placed
 /// values against its placed columns' generators through the same bounded
-/// constant-time kernel at the row's public bound: an unplaced column is zero
+/// secret MSM at the row's public bound: an unplaced column is zero
 /// and adds the identity, so the blinded commitment is the dense row's group
 /// element. Which bases are read follows only from the public placement.
 fn commit_row_views<C: PastaCurve>(
@@ -831,47 +832,58 @@ fn commit_row_views<C: PastaCurve>(
             RowView::Empty | RowView::Packed(_) => &[][..],
         })
         .collect();
-    // Layout-indexed rows enter as empty slices: the identity, blinded.
-    let blinded = commit_row_slices(gens, shape, &slices, range.clone(), bounds, blinds, helpers);
+    // A packed row initially holds its bare H * blind. Keep the allocation
+    // under its wiping guard until all entries are complete commitments.
+    let mut committed =
+        commit_row_slices(gens, shape, &slices, range.clone(), bounds, blinds, helpers);
     let active = shape.active_cols();
-    range
-        .zip(blinded)
-        .map(|(r, point)| match w[r] {
-            RowView::Packed(row) => commit_packed_row::<C>(gens, active, row, bounds[r], point),
-            RowView::Dense(_) | RowView::Empty => point,
-        })
-        .collect()
+    for (r, point) in range.zip(committed.iter_mut()) {
+        if let RowView::Packed(row) = w[r] {
+            *point = commit_packed_row::<C>(gens, active, row, bounds[r], point);
+        }
+    }
+    std::mem::take(&mut *committed)
 }
 
-/// Add a packed row's commitment to its blind. Allocate exactly one public
-/// base per placed cell and wipe the unblinded sum once the point is blinded.
+/// Add a packed row's commitment to its blind. A contiguous public placement
+/// borrows its generator slice. A scattered placement gathers only its bases.
 fn commit_packed_row<C: PastaCurve>(
     gens: &Gens<C>,
     active: usize,
     row: &crate::layout_rows::PackedRow<F<C>>,
     bits: usize,
-    blind_point: Aff<C>,
+    blind_point: &Aff<C>,
 ) -> Aff<C> {
     if row.values().is_empty() {
-        return blind_point;
+        return *blind_point;
     }
-    let mut bases = Vec::with_capacity(row.values().len());
-    for col in row.presence().columns() {
-        assert!(col < active, "placed cells lie in the committed columns");
-        bases.push(gens.g[col]);
-    }
+    let placed = row.presence();
+    let end = placed.end();
+    assert!(end <= active, "placed cells lie in the committed columns");
+    let mut columns = placed.columns();
+    let first = columns.next().expect("a nonempty row has a placed column");
+    let mut gathered;
+    let bases = if end - first == row.values().len() {
+        &gens.g[first..end]
+    } else {
+        gathered = Vec::with_capacity(row.values().len());
+        gathered.push(gens.g[first]);
+        gathered.extend(columns.map(|col| gens.g[col]));
+        &gathered
+    };
     let column = bounded_row::<C>(row.values(), bits);
     let sum = Zeroizing::new(
         msm_secret_bounded_cancellable::<C>(
             &column,
-            &bases,
+            bases,
             MemoryBudget::DEFAULT,
             &SharedMemoryBudget::process_default(),
             None,
         )
         .expect("bounded row commitment"),
     );
-    (C::from(blind_point) + *sum).to_affine()
+    let blind = Zeroizing::new(C::from(*blind_point));
+    (*blind + *sum).to_affine()
 }
 
 /// [`commit_rows_lanes`] of the witness given as its rows.
@@ -883,7 +895,7 @@ fn commit_row_slices<C: PastaCurve>(
     bounds: &[usize],
     blinds: &[F<C>],
     _helpers: bool,
-) -> Vec<Aff<C>> {
+) -> Zeroizing<Vec<Aff<C>>> {
     let active = shape.active_cols();
     let clock = Instant::now();
     // A row given empty is one the caller never wrote (`kern::Rows`, public
@@ -928,16 +940,17 @@ fn commit_row_slices<C: PastaCurve>(
     );
     let summed = clock.elapsed().as_secs_f64();
     let blinded = |(sum, r): (&C, usize)| (*sum + C::from(gens.h) * blinds[r]).to_affine();
-    let out = if old {
-        sums.iter().zip(range).map(blinded).collect()
+    let mut out = Zeroizing::new(vec![Aff::<C>::default(); range.len()]);
+    if old {
+        for (point, pair) in out.iter_mut().zip(sums.iter().zip(range)) {
+            *point = blinded(pair);
+        }
     } else {
-        sums.as_slice()
-            .par_iter()
-            .zip(range.into_par_iter())
+        out.par_iter_mut()
+            .zip(sums.par_iter().zip(range.into_par_iter()))
             .with_max_len(1)
-            .map(blinded)
-            .collect()
-    };
+            .for_each(|(point, pair)| *point = blinded(pair));
+    }
     let done = clock.elapsed().as_secs_f64();
     let mut split = COMMIT_SPLIT.lock().unwrap();
     split[0] += checked;
@@ -1374,7 +1387,7 @@ fn first_phase_blinds<C: PastaCurve>(
 fn commit_first_phase<C: PastaCurve>(
     shape: &Shape,
     gens: &Gens<C>,
-    w: &[&[F<C>]],
+    w: &[crate::kern::RowView<'_, F<C>>],
     rng: &mut SpikeRng,
     circuit: &dyn Circuit<F<C>>,
 ) -> (Zeroizing<Vec<F<C>>>, Option<Vec<usize>>, Vec<Aff<C>>) {
@@ -1384,10 +1397,13 @@ fn commit_first_phase<C: PastaCurve>(
     let p1 = circuit.phase1_rows(shape);
     assert!(p1 <= rows_c, "first-phase rows precede the fixed tail");
     let rows = match &bounds {
-        Some(b) => commit_row_slices(gens, shape, w, 0..p1, b, &blinds, false),
+        Some(b) => commit_row_views(gens, shape, w, 0..p1, b, &blinds, false),
         None => (0..p1)
             .map(|r| {
-                commit_row(gens, shape, r, &w[r][..shape.active_cols()], blinds[r]).to_affine()
+                let crate::kern::RowView::Dense(row) = w[r] else {
+                    panic!("an unbounded first-phase row has dense values");
+                };
+                commit_row(gens, shape, r, &row[..shape.active_cols()], blinds[r]).to_affine()
             })
             .collect(),
     };
@@ -1422,7 +1438,8 @@ pub fn prepare_linked_phase1_built<C: PastaCurve>(
     rng: &mut SpikeRng,
     circuit: &dyn Circuit<F<C>>,
 ) -> [u8; 32] {
-    linked_phase1_rows(shape, gens, inst, wit, fill, rng, circuit).1
+    let rows = crate::kern::Rows::with_fill(&wit.w, shape.cols(), fill);
+    linked_phase1_rows(shape, gens, inst, rows, rng, circuit).1
 }
 
 /// The first linked proof's first phase over a witness as its build wrote
@@ -1434,17 +1451,16 @@ fn linked_phase1_rows<C: PastaCurve>(
     shape: &Shape,
     gens: &Gens<C>,
     inst: &Instance<F<C>>,
-    wit: &Witness<F<C>>,
-    fill: &[r1cs::RowFill],
+    w: crate::kern::Rows<'_, F<C>>,
     rng: &mut SpikeRng,
     circuit: &dyn Circuit<F<C>>,
 ) -> (Vec<Aff<C>>, [u8; 32]) {
     shape.check();
     // Only the rows holding product masks are copied (and zeroized).
-    let mut w = crate::kern::Rows::with_fill(&wit.w, shape.cols(), fill);
+    let mut w = Zeroizing::new(w);
     circuit.randomize_masks_rows(&mut w, rng);
-    let (blinds, _, rows) = commit_first_phase(shape, gens, &w.slices(), rng, circuit);
-    w.zeroize_owned();
+    let (blinds, _, rows) = commit_first_phase(shape, gens, &w.views(), rng, circuit);
+    drop(w);
     drop(blinds);
     let mut transcript = Transcript::<C>::new(shape.label.as_bytes());
     header(&mut transcript, shape, &inst.io);
@@ -1467,16 +1483,6 @@ pub(crate) enum ProverWitness<'a, S: Scalar + zeroize::Zeroize> {
 }
 
 impl<S: Scalar + zeroize::Zeroize> ProverWitness<'_, S> {
-    /// The dense witness and its row account. A layout-indexed witness has no
-    /// dense form; its first phase was committed before it was indexed.
-    fn parts(&self) -> (&Witness<S>, &[r1cs::RowFill]) {
-        match self {
-            Self::Borrowed(witness, rows) => (witness, rows),
-            Self::Owned(witness) => (witness, witness.rows()),
-            Self::Packed(_) => panic!("a layout-indexed witness is read through its rows"),
-        }
-    }
-
     fn fill(&self) -> &[r1cs::RowFill] {
         match self {
             Self::Borrowed(_, rows) => rows,
@@ -1572,14 +1578,16 @@ pub(crate) fn retain_linked_witness<'a, C: PastaCurve>(
     shape: &Shape,
     gens: &'a Gens<C>,
     inst: &'a Instance<F<C>>,
-    witness: ProverWitness<'a, F<C>>,
+    mut witness: ProverWitness<'a, F<C>>,
     rng: &mut SpikeRng,
     circuit: &'a dyn Circuit<F<C>>,
 ) -> LinkedPhase1<'a, C> {
     // The proof replays the stream from its position before the commitments.
     let replay = Box::new(rng.clone());
-    let (wit, fill) = witness.parts();
-    let (rows, d) = linked_phase1_rows(shape, gens, inst, wit, fill, rng, circuit);
+    let (rows, d) = {
+        let original = witness.prover_rows(shape.cols());
+        linked_phase1_rows(shape, gens, inst, original.preview(), rng, circuit)
+    };
     // The first phase is committed. An owned witness of a circuit that records
     // its public placement is kept from here to its opening as only its placed
     // cells (the same field elements); its dense rows are wiped and released.
@@ -1781,7 +1789,7 @@ fn prove_rows<C: PastaCurve>(
             );
             (blinds, circuit.row_bounds(shape), rows)
         }
-        None => commit_first_phase(shape, gens, &zw.slices(), rng, circuit),
+        None => commit_first_phase(shape, gens, &zw.views(), rng, circuit),
     };
     mark("phase1");
     let commit = |w: &[crate::kern::RowView<'_, F<C>>],
@@ -3303,6 +3311,50 @@ mod table_tests {
                 "row {r}"
             );
         }
+    }
+
+    #[test]
+    fn a_partial_packed_commit_can_retry_with_its_original_witness_and_blinds() {
+        fn check<C: PastaCurve>() {
+            use crate::kern::RowView;
+            use crate::layout_rows::{PackedRow, Presence};
+            let shape = small_shape("packed row guard");
+            let gens = Gens::<C>::new(shape.cols());
+            let packed = |col: usize| {
+                let mut words = vec![0; shape.cols() / 64];
+                words[col / 64] = 1 << (col % 64);
+                let mut row = PackedRow::zeros(Presence::from_words(shape.cols(), &words).unwrap());
+                row.set(col, F::<C>::from(9)).unwrap();
+                row
+            };
+            let first = packed(3);
+            let outside = packed(shape.active_cols());
+            let blinds = [F::<C>::from(17), F::<C>::from(19)];
+            let bounds = [8; 2];
+            let commit = |second| {
+                commit_row_views(
+                    &gens,
+                    &shape,
+                    &[RowView::Packed(&first), RowView::Packed(second)],
+                    0..2,
+                    &bounds,
+                    &blinds,
+                    false,
+                )
+            };
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| commit(&outside)))
+                    .is_err()
+            );
+            let valid = packed(7);
+            let retried = commit(&valid);
+            for ((actual, col), blind) in retried.iter().zip([3, 7]).zip(blinds) {
+                let expected = C::from(gens.g[col]) * F::<C>::from(9) + C::from(gens.h) * blind;
+                assert_eq!(*actual, expected.to_affine());
+            }
+        }
+        check::<Vesta>();
+        check::<Pallas>();
     }
 
     #[test]

@@ -3,8 +3,12 @@ import Iroha.Isi.Asset.OwnershipNftFee
 import Iroha.Isi.Asset.Metadata
 import Iroha.Isi.Asset.Controls
 import Iroha.Isi.Witness.RegistryPermBase
+import Conformance.PermissionWorld
+import Iroha.Isi.Registry.PermissionRoles
 import Iroha.Isi.Registry.PermissionGrants
 import Iroha.Isi.Registry.MetadataNft
+import Conformance.RegistryMetadata
+import Conformance.RegistryWorld
 import Lean.Data.Json
 
 /-!
@@ -54,6 +58,19 @@ structure Grant where
   account : Nat
   perm : Perm
 
+/-- Independent SNS lease, forward index, and rekey rows for a daily-limit target's label. -/
+structure DailyAlias where
+  account : Nat
+  domain : Option Nat
+  space : Nat
+  leaseOwner : Option Nat
+  indexOwner : Option Nat
+  rekeyOwner : Option Nat
+  expires : UInt64 := 100
+
+def DailyAlias.label (a : DailyAlias) : Controls.Label :=
+  ⟨s!"user{a.account}", a.domain, ⟨a.space⟩⟩
+
 /-- An NFT of domain 0. -/
 structure Nft where
   id : Nat
@@ -78,14 +95,21 @@ structure Setup where
   accounts : List Nat
   definitions : List Definition
   balances : List Balance := []
+  generations : List (Nat × Nat) := []
+  dailyAliases : List DailyAlias := []
   nfts : List Nft := []
   metadata : List MetaEntry := []
   grants : List Grant := []
   roles : List RoleSpec := []
+  contract : Option ContractFixture := none
+  registry : RegistrySetup := {}
   /-- NFT metadata entries: NFT, key and JSON text. -/
   nftContent : List (Nat × String × String) := []
 
 def key (account definition : Nat) : AssetKey := ⟨⟨account⟩, ⟨definition⟩, .global⟩
+
+def Setup.domainOwner (_ : Setup) (d : Nat) : Option AccountId :=
+  if d == 0 then some ⟨0⟩ else none
 
 def Setup.definition (s : Setup) (d : AssetDefId) : Option Definition :=
   s.definitions.find? (·.id == d.id)
@@ -112,14 +136,15 @@ def Setup.numeric (s : Setup) : World Numeric.State :=
       mintability := fun d => ((s.definition d).map (·.mintable)).getD .infinitely }⟩
 
 def Setup.nftField (s : Setup) (n : Nat) (k : String) : Option String :=
-  (s.nftContent.find? (fun (m, key, _) => m == n && key == k)).map (fun (_, _, v) => v)
+  (s.nftContent.find? (fun (e : Nat × String × String) => e.1 == n && e.2.1 == k)).map
+    (fun (e : Nat × String × String) => e.2.2)
 
 /-- The NFT metadata world: an ordinary block after genesis (height 2, one stored block), the
 default size bound, domain 0 owned by account 0, and the listed NFTs with their fields. Indexes,
 custody, epochs and caches are empty; the model's metadata edits do not read them. -/
 def Setup.nftMeta (s : Setup) : World Iroha.Isi.Registry.Metadata.Nft.State :=
   ⟨s.ledger, s.authz,
-    ⟨⟨2, 1, none⟩, fun d => if d = 0 then some ⟨0⟩ else none,
+    ⟨⟨2, 1, s.registry.limit⟩, s.domainOwner,
      fun i => if i.domain = 0 then
          (s.nfts.find? (·.id == i.name)).map fun n => ⟨⟨n.owner⟩, s.nftField n.id⟩
        else none,
@@ -156,11 +181,25 @@ def Setup.meta (s : Setup) : World Metadata.State :=
       rows := s.rows, limit := none }⟩
 
 /-- The transfer-control world: no stored controls, the definitions' owners, and the clock and
-height of the ordinary block after genesis (2 ms, height 2). -/
+height of the ordinary block after genesis (10 ms, height 2). -/
 def Setup.controls (s : Setup) : World Maintenance.State :=
+  let row := fun l => s.dailyAliases.find? (fun a => a.label == l)
+  let directory : Controls.Directory := {
+    staticAlias := fun id => if id.id == 0 then some "universal" else none
+    staticId := fun name => if name == "universal" then some ⟨0⟩ else none
+    spaceRecords := []
+    lease := fun l space => pure <| do
+      guard (space == "universal")
+      let a ← row l
+      let owner ← a.leaseOwner
+      return ⟨⟨owner⟩, false, none, a.expires, a.expires, a.expires⟩
+    ownerIndex := fun l => ((row l).bind (·.indexOwner)).map AccountId.mk
+    rekeyOwner := fun l => ((row l).bind (·.rekeyOwner)).map AccountId.mk }
   ⟨s.ledger, s.authz,
-    { maint0 with now := 2, height := 2, controls := { ctl0 with
-        owner := fun d => (s.definition d).map (fun x => ⟨x.owner⟩), now := 2 } }⟩
+    { maint0 with now := ordinaryTimeMs.toNat, height := 2, controls := { ctl0 with
+        owner := fun d => (s.definition d).map (fun x => ⟨x.owner⟩), now := ordinaryTimeMs,
+        label := fun a => (s.dailyAliases.find? (·.account == a.id)).map DailyAlias.label,
+        directory := directory } }⟩
 
 /-- The permission world: the neutral permission tables of the permission witnesses, outside
 genesis (an ordinary block at height 2 after one committed block), with the definitions' owners and
@@ -171,7 +210,32 @@ def Setup.perms (s : Setup) : World Iroha.Isi.Registry.Permissions.State :=
       height := 2, committedHashes := 1,
       domainOwner := fun d => if d = 0 then some ⟨0⟩ else none,
       definitionOwner := fun d => (s.definition d).map (fun x => ⟨x.owner⟩),
-      nftOwner := s.nftOwner, roleName := fun r => s!"r{r.id}" }⟩
+      nftOwner := s.nftOwner, roleName := roleName, special := permissionSpecial s.contract }⟩
+
+/-- The initial owner indexes are built from the domain and definition rows by World::with_assets. -/
+def Setup.ownership (s : Setup) : World Ownership.State :=
+  let defs := fun d => (s.definition d).map fun row => (⟨row.owner⟩ : AccountId)
+  ⟨s.ledger, s.authz,
+   { domains := ⟨s.domainOwner, fun a d => s.domainOwner d == some a⟩,
+     definitions := ⟨defs, fun a d => defs d == some a⟩,
+     generation := fun d => s.generations.lookup d
+     aliases := some {
+       bound := fun a => (s.dailyAliases.filter (·.indexOwner == some a.id)).map DailyAlias.label
+       primary := fun a => (s.dailyAliases.find? (·.account == a.id)).map DailyAlias.label
+       directory := s.controls.fam.controls.directory, now := ordinaryTimeMs
+       domainId := fun n space => if space == "universal" then some n else none } }⟩
+
+def Setup.lifecycle (s : Setup) : Registry.Base :=
+  ⟨s.nftMeta, s.accounts.map (⟨·⟩), s.definitions.map (fun d => ⟨d.id⟩),
+   fun d => (s.definition d).map fun row => ⟨row.owner⟩,
+   s.balances.map (fun b => key b.account b.definition), s.rows, s.nfts.map (·.id),
+   fun a => (s.registry.entries.filter fun e => e.kind == .account && e.id == a.id).map fun e => (e.key, e.value)⟩
+
+def Setup.evalRegistry (s : Setup) (who : Nat) (call : RegistryCall) :=
+  call.evaluate ⟨who⟩ s.registry s.ledger s.authz s.domainOwner
+    (fun d => ⟨((s.definition d).map (·.owner)).getD 0⟩)
+    (fun a => (s.dailyAliases.find? (·.account == a.id)).map fun row =>
+      ⟨row.domain.map toString, ⟨row.space⟩⟩)
 
 /-- The instruction a vector executes, with the model's arguments. -/
 inductive Call where
@@ -188,8 +252,14 @@ inductive Call where
   | holding (account definition : Nat) (limit : Option Nat)
   | grantPermission (account : Nat) (permission : Perm)
   | revokePermission (account : Nat) (permission : Perm)
+  | registerRole (role grantee : Nat) (permissions : List Perm)
+  | unregisterRole (role : Nat)
   | grantRole (account role : Nat)
   | revokeRole (account role : Nat)
+  | transferDomain (domain src dst : Nat)
+  | transferDefinition (definition src dst : Nat)
+  | lifecycle (call : Registry.Call)
+  | registryMeta (call : RegistryCall)
   | setNftMeta (nft : Nat) (key value : String)
   | removeNftMeta (nft : Nat) (key : String)
 
@@ -206,8 +276,15 @@ def Call.wire : Call → String × String
   | .holding .. => ("iroha.asset.holding_limit.set", "")
   | .grantPermission .. => ("iroha.grant", "Permission")
   | .revokePermission .. => ("iroha.revoke", "Permission")
+  | .registerRole .. => ("iroha.register", "Role")
+  | .unregisterRole .. => ("iroha.unregister", "Role")
   | .grantRole .. => ("iroha.grant", "Role")
   | .revokeRole .. => ("iroha.revoke", "Role")
+  | .transferDomain .. => ("iroha.transfer", "Domain")
+  | .transferDefinition .. => ("iroha.transfer", "AssetDefinition")
+  | .lifecycle r => r.wire
+  | .registryMeta r =>
+    (if r.value.isSome then "iroha.set_key_value" else "iroha.remove_key_value", r.kind.variant)
   | .setNftMeta .. => ("iroha.set_key_value", "Nft")
   | .removeNftMeta .. => ("iroha.remove_key_value", "Nft")
 
@@ -225,19 +302,39 @@ def Call.model : Call → Name
   | .holding .. => ``Controls.Holding.run
   | .grantPermission .. => ``Iroha.Isi.Registry.Permissions.GrantPermission.exec
   | .revokePermission .. => ``Iroha.Isi.Registry.Permissions.RevokePermission.exec
+  | .registerRole .. => ``Iroha.Isi.Registry.Permissions.RegisterRole.exec
+  | .unregisterRole .. => ``Iroha.Isi.Registry.Permissions.UnregisterRole.exec
   | .grantRole .. => ``Iroha.Isi.Registry.Permissions.GrantRole.exec
   | .revokeRole .. => ``Iroha.Isi.Registry.Permissions.RevokeRole.exec
+  | .transferDomain .. => ``Ownership.Domain.exec
+  | .transferDefinition .. => ``Ownership.Definition.exec
+  | .lifecycle r => r.model
+  | .registryMeta r => r.model
   | .setNftMeta .. => ``Iroha.Isi.Registry.Metadata.Nft.Set.exec
   | .removeNftMeta .. => ``Iroha.Isi.Registry.Metadata.Nft.Remove.exec
 
+def Call.roles : Call → List Nat
+  | .registerRole r .. | .unregisterRole r | .grantRole _ r | .revokeRole _ r => [r]
+  | _ => []
+
 def Call.accounts : Call → List Nat
+  | .registerRole _ a _ => [a]
+  | .unregisterRole .. => []
   | .mint a .. | .burn a .. | .setMeta a .. | .removeMeta a .. | .availability a .. | .blacklist a ..
   | .limits a .. | .holding a .. | .grantPermission a _ | .revokePermission a _ | .grantRole a _
   | .revokeRole a _ => [a]
   | .transfer a _ t _ | .transferNft _ a t => [a, t]
+  | .transferDomain _ a b | .transferDefinition _ a b => [a,b]
+  | .lifecycle r => r.accounts
+  | .registryMeta r => if r.kind == .account then [r.id] else []
   | .setNftMeta .. | .removeNftMeta .. => []
 
 def Call.definitions : Call → List Nat
+  | .registerRole .. | .unregisterRole .. => []
+  | .transferDomain .. => []
+  | .transferDefinition d .. => [d]
+  | .lifecycle r => r.definitions
+  | .registryMeta r => if r.kind == .definition then [r.id] else []
   | .mint _ d _ | .burn _ d _ | .transfer _ d _ _ | .setMeta _ d .. | .removeMeta _ d _
   | .availability _ d .. | .blacklist _ d _ | .limits _ d _ | .holding _ d _ => [d]
   | .grantPermission .. | .revokePermission .. | .grantRole .. | .revokeRole .. | .setNftMeta ..
@@ -245,11 +342,13 @@ def Call.definitions : Call → List Nat
   | .transferNft .. => []
 
 def Call.nfts : Call → List Nat
+  | .lifecycle r => r.nfts
   | .transferNft n .. | .setNftMeta n .. | .removeNftMeta n .. => [n]
   | _ => []
 
 /-- NFT metadata keys the call names. -/
 def Call.nftKeys : Call → List String
+  | .lifecycle r => r.nftKeys
   | .setNftMeta _ k _ | .removeNftMeta _ k => [k]
   | _ => []
 
@@ -271,9 +370,16 @@ def Call.trace (authority : Nat) (s : Setup) : Call → List LedgerEvent
     (Iroha.Isi.Registry.Permissions.GrantPermission.exec ⟨authority⟩ ⟨a⟩ p).trace s.perms
   | .revokePermission a p =>
     (Iroha.Isi.Registry.Permissions.RevokePermission.exec ⟨authority⟩ ⟨a⟩ p).trace s.perms
+  | .registerRole r a ps =>
+    (Iroha.Isi.Registry.Permissions.RegisterRole.exec ⟨authority⟩ ⟨r⟩ ⟨a⟩ ps).trace s.perms
+  | .unregisterRole r => (Iroha.Isi.Registry.Permissions.UnregisterRole.exec ⟨authority⟩ ⟨r⟩).trace s.perms
   | .grantRole a r => (Iroha.Isi.Registry.Permissions.GrantRole.exec ⟨authority⟩ ⟨a⟩ ⟨r⟩).trace s.perms
   | .revokeRole a r =>
     (Iroha.Isi.Registry.Permissions.RevokeRole.exec ⟨authority⟩ ⟨a⟩ ⟨r⟩).trace s.perms
+  | .transferDomain d a b => (Ownership.Domain.exec ⟨authority⟩ ⟨a⟩ ⟨b⟩ d).trace s.ownership
+  | .transferDefinition d a b => (Ownership.Definition.exec ⟨authority⟩ ⟨a⟩ ⟨b⟩ ⟨d⟩).trace s.ownership
+  | .lifecycle r => (r.eval ⟨authority⟩ s.lifecycle).1
+  | .registryMeta r => (s.evalRegistry authority r).1
   | .setNftMeta n k v =>
     (Iroha.Isi.Registry.Metadata.Nft.Set.exec ⟨authority⟩ ⟨0, n⟩ k v).trace s.nftMeta
   | .removeNftMeta n k =>
@@ -291,8 +397,20 @@ structure After where
   direct : Option (AccountId → List Perm) := none
   /-- Role memberships afterwards; `none` keeps the setup's. -/
   roles : Option (AccountId → List RoleId) := none
+  rolePerms : Option (RoleId → Option (List Perm)) := none
   /-- NFT metadata fields afterwards; `none` keeps the setup's. -/
   nftFields : Option (Nat → String → Option String) := none
+
+  /-- Registry metadata and active trigger index, when a model updates these tables. -/
+  registryFields? : Option RegistryFields := none
+  activeTriggers? : Option (Nat → Bool) := none
+  domainOwner? : Option (Nat → Option AccountId) := none
+  definitionOwner? : Option (AssetDefId → Option AccountId) := none
+  ownership? : Option Ownership.State := none
+  registryEntities : List String := []
+
+def Setup.initialAfter (s : Setup) (ledger : Ledger) : After :=
+  {ledger, mintable := s.mintable, nftOwner := s.nftOwner, rows := s.rows}
 
 /-- Run the call's registered model on the setup's world. -/
 def Call.run (authority : Nat) (s : Setup) : Call → Except Err After
@@ -302,8 +420,7 @@ def Call.run (authority : Nat) (s : Setup) : Call → Except Err After
   | .transferNft n a t =>
     match (Ownership.Nft.Native.exec (0, n) ⟨authority⟩ ⟨a⟩ ⟨t⟩).run s.nft with
     | .ok ((), v) =>
-      .ok ⟨v.ledger, s.mintable, fun id => v.fam.ownership.owner (0, id), s.rows, fun _ => .ok none,
-        none, none, none⟩
+      .ok {s.initialAfter v.ledger with nftOwner := fun id => v.fam.ownership.owner (0, id)}
     | .error e => .error e
   | .setMeta a d k v => metadata (Metadata.Set.exec ⟨authority⟩ (key a d) k v)
   | .removeMeta a d k => metadata (Metadata.Remove.exec ⟨authority⟩ (key a d) k)
@@ -316,36 +433,64 @@ def Call.run (authority : Nat) (s : Setup) : Call → Except Err After
     perms (Iroha.Isi.Registry.Permissions.GrantPermission.exec ⟨authority⟩ ⟨a⟩ p)
   | .revokePermission a p =>
     perms (Iroha.Isi.Registry.Permissions.RevokePermission.exec ⟨authority⟩ ⟨a⟩ p)
+  | .registerRole r a ps => perms (Iroha.Isi.Registry.Permissions.RegisterRole.exec ⟨authority⟩ ⟨r⟩ ⟨a⟩ ps)
+  | .unregisterRole r => perms (Iroha.Isi.Registry.Permissions.UnregisterRole.exec ⟨authority⟩ ⟨r⟩)
   | .grantRole a r => perms (Iroha.Isi.Registry.Permissions.GrantRole.exec ⟨authority⟩ ⟨a⟩ ⟨r⟩)
   | .revokeRole a r => perms (Iroha.Isi.Registry.Permissions.RevokeRole.exec ⟨authority⟩ ⟨a⟩ ⟨r⟩)
+  | .transferDomain d a b => ownership (Ownership.Domain.exec ⟨authority⟩ ⟨a⟩ ⟨b⟩ d)
+  | .transferDefinition d a b => ownership (Ownership.Definition.exec ⟨authority⟩ ⟨a⟩ ⟨b⟩ ⟨d⟩)
+  | .lifecycle r => (r.eval ⟨authority⟩ s.lifecycle).2.map fun v =>
+    {s.initialAfter v.ledger with
+     direct := some v.authz.direct, roles := some v.authz.roles,
+     rolePerms := some v.authz.rolePerms,
+     nftOwner := fun n => (v.nft n).map (·.owner), rows := v.rows,
+     nftFields := some fun n k => (v.nft n).bind (·.content k),
+     domainOwner? := some v.domains, definitionOwner? := some v.definitionOwner,
+     registryEntities := v.entities,
+     registryFields? := some fun kind id k => match kind with
+       | .domain => if (v.domains id).isSome then s.registry.fields kind id k else none
+       | .definition => if (v.ledger.spec ⟨id⟩).isSome then s.registry.fields kind id k else none
+       | .account => if !v.ledger.account ⟨id⟩ then none else match v.newIdentity with
+         | some row => if row.account.id == id then row.metadata.lookup k else s.registry.fields kind id k
+         | none => s.registry.fields kind id k
+       | .trigger => s.registry.fields kind id k}
+  | .registryMeta r => (s.evalRegistry authority r).2.map fun next =>
+    {s.initialAfter next.ledger with registryFields? := some next.fields, activeTriggers? := some next.active}
   | .setNftMeta n k v => nftMeta (Iroha.Isi.Registry.Metadata.Nft.Set.exec ⟨authority⟩ ⟨0, n⟩ k v)
   | .removeNftMeta n k => nftMeta (Iroha.Isi.Registry.Metadata.Nft.Remove.exec ⟨authority⟩ ⟨0, n⟩ k)
 where
   numeric (p : Prog Numeric.State Unit) : Except Err After :=
     match p.run s.numeric with
     | .ok ((), v) =>
-      .ok ⟨v.ledger, v.fam.mintability, s.nftOwner, s.rows, fun _ => .ok none, none, none, none⟩
+      .ok {s.initialAfter v.ledger with mintable := v.fam.mintability}
     | .error e => .error e
   metadata (p : Prog Metadata.State Unit) : Except Err After :=
     match p.run s.meta with
-    | .ok ((), v) => .ok ⟨v.ledger, s.mintable, s.nftOwner, v.fam.rows, fun _ => .ok none, none, none, none⟩
+    | .ok ((), v) => .ok {s.initialAfter v.ledger with rows := v.fam.rows}
     | .error e => .error e
   controls (p : Prog Maintenance.State Unit) : Except Err After :=
     match p.run s.controls with
-    | .ok ((), v) => .ok ⟨v.ledger, s.mintable, s.nftOwner, s.rows, v.fam.controls.raw, none, none, none⟩
+    | .ok ((), v) => .ok {s.initialAfter v.ledger with controls := v.fam.controls.raw}
     | .error e => .error e
   nftMeta (p : Prog Iroha.Isi.Registry.Metadata.Nft.State Unit) : Except Err After :=
     match p.run s.nftMeta with
     | .ok ((), v) =>
-      .ok ⟨v.ledger, s.mintable,
-        fun id => (v.fam.rows ⟨0, id⟩).map (·.owner), s.rows, fun _ => .ok none, none, none,
-        some fun id k => (v.fam.rows ⟨0, id⟩).bind (·.content k)⟩
+      .ok {s.initialAfter v.ledger with
+        nftOwner := fun id => (v.fam.rows ⟨0, id⟩).map (·.owner)
+        nftFields := some fun id k => (v.fam.rows ⟨0, id⟩).bind (·.content k)}
     | .error e => .error e
+  ownership (p : Prog Ownership.State Unit) : Except Err After :=
+    (p.run s.ownership).map fun (_, w) =>
+      { s.initialAfter w.ledger with
+        domainOwner? := some w.fam.domains.owner
+        definitionOwner? := some w.fam.definitions.owner
+        ownership? := some w.fam }
   perms (p : Prog Iroha.Isi.Registry.Permissions.State Unit) : Except Err After :=
     match p.run s.perms with
     | .ok ((), v) =>
-      .ok ⟨v.ledger, s.mintable, s.nftOwner, s.rows, fun _ => .ok none, some v.authz.direct,
-        some v.authz.roles, none⟩
+      .ok {s.initialAfter v.ledger with
+        direct := some v.authz.direct, roles := some v.authz.roles
+        rolePerms := some v.authz.rolePerms}
     | .error e => .error e
 
 structure Case where
@@ -423,6 +568,49 @@ def controlText (a : Nat) (r : Controls.Record) : String :=
 def byKey (row : Metadata.Row) : Metadata.Row :=
   row.mergeSort (fun a b => decide (a.1 < b.1) || a.1 == b.1)
 
+def Case.domains (c : Case) : List Nat :=
+  sortedUnique (0 :: match c.call with
+    | .transferDomain d .. => [d]
+    | .lifecycle r => r.domains
+    | .registryMeta r => if r.kind == .domain then [r.id] else []
+    | _ => [])
+
+/-- Enumerate every field of these objects on the Rust side, including otherwise unnamed keys.
+The Lean side enumerates setup keys, the instruction key, and the genesis trigger fields. -/
+def Case.registryTargets (c : Case) : List (RegistryKind × Nat) :=
+  let seeds := c.setup.registry.entries.map (fun e => (e.kind, e.id))
+  match c.call with
+  | .registryMeta r => ((r.kind, r.id) :: seeds ++
+      (c.accounts.map fun a => (RegistryKind.account, a)) ++ (c.definitions.map fun d => (RegistryKind.definition, d)) ++
+      [(RegistryKind.domain, 0)] ++ (c.setup.registry.triggers.map fun (t : TriggerSeed) => (RegistryKind.trigger, t.id))).eraseDups
+  | .lifecycle _ => (seeds ++ (c.accounts.map fun a => (RegistryKind.account, a)) ++
+      (c.definitions.map fun d => (RegistryKind.definition, d)) ++ (c.domains.map fun d => (RegistryKind.domain,d))).eraseDups
+  | _ => seeds.eraseDups
+
+def registryTargetJson (kind : RegistryKind) (n : Nat) : List (String × Json) :=
+  [("kind", Json.str kind.name), ("id", toJson n)]
+
+def registryEntryJson (e : RegistryEntry) : Json :=
+  Json.mkObj (registryTargetJson e.kind e.id ++ [("key", Json.str e.key), ("value", Json.str e.value)])
+
+def registryAfterJson (c : Case) (after : After) : Json :=
+  let fields := after.registryFields?.getD c.setup.registry.fields
+  let ks := (c.setup.registry.entries.map (·.key)) ++
+    (match c.call with
+      | .registryMeta r => [r.key]
+      | .lifecycle (.registerAccount i) => i.metadata.map Prod.fst
+      | _ => []) ++
+    ["__registered_block_height", "__registered_at_ms", "__data_scope_authorization_v1"]
+  let keys := ks.eraseDups.mergeSort (· ≤ ·)
+  Json.arr (c.registryTargets.flatMap fun (kind, id) => keys.filterMap fun k =>
+    (fields kind id k).map fun v => registryEntryJson ⟨kind, id, k, v⟩).toArray
+
+def permissionJson (p : Perm) : Json :=
+  Json.mkObj [("permission", Json.str p.name), ("scope", toJson p.scope)]
+
+def Case.roles (c : Case) : List Nat :=
+  sortedUnique (c.setup.roles.map (·.id) ++ c.call.roles)
+
 def afterJson (c : Case) (after : After) : Json :=
   let l := after.ledger
   let balances := c.accounts.flatMap fun a => c.definitions.filterMap fun d =>
@@ -443,11 +631,15 @@ def afterJson (c : Case) (after : After) : Json :=
     | .ok none => []
     | .error e => [Json.str s!"{a}: undecodable {Err.name e}"]
   let fields := after.nftFields.getD c.setup.nftField
-  let keys := (c.setup.nftContent.map (fun (_, k, _) => k) ++ c.call.nftKeys).eraseDups
+  let keys := (c.setup.nftContent.map (fun (e : Nat × String × String) => e.2.1) ++
+    c.call.nftKeys).eraseDups
   let nftMetadata := c.nfts.flatMap fun n =>
     (keys.mergeSort (fun a b => decide (a < b) || a == b)).filterMap fun k =>
       (fields n k).map fun v => Json.mkObj [("nft", toJson n), ("key", Json.str k), ("value", Json.str v)]
   let direct := after.direct.getD c.setup.authz.direct
+  let rolePerms := after.rolePerms.getD c.setup.authz.rolePerms
+  let roleDefinitions := c.roles.filterMap fun r =>
+    (rolePerms ⟨r⟩).map fun ps => Json.mkObj [("id", toJson r), ("permissions", toJson (ps.map permissionJson))]
   let memberships := after.roles.getD c.setup.authz.roles
   let roles := c.accounts.flatMap fun a => (memberships ⟨a⟩).map fun r => Json.mkObj [
     ("account", toJson a), ("role", toJson r.id)]
@@ -459,7 +651,21 @@ def afterJson (c : Case) (after : After) : Json :=
     ("controls", Json.arr controls.toArray),
     ("permissions", Json.arr permissions.toArray),
     ("roles", Json.arr roles.toArray),
+    ("role_definitions", Json.arr roleDefinitions.toArray),
     ("metadata", Json.arr metadata.toArray),
+    ("domains", toJson (c.domains.filterMap fun d =>
+      ((after.domainOwner?.getD c.setup.domainOwner) d).map fun a => s!"{d}:{a.id}")),
+    ("definition_owners", toJson (c.definitions.filterMap fun d =>
+      ((after.definitionOwner?.getD (fun id => (c.setup.definition id).map fun x => ⟨x.owner⟩)) ⟨d⟩).map fun a => s!"{d}:{a.id}")),
+    ("ownership_rows", toJson (after.ownership?.toList.flatMap fun o =>
+      (c.domains.filterMap fun d => (o.generation d).map fun g => s!"generation {d}={g}") ++
+      (c.accounts.flatMap fun a =>
+        (c.domains.filterMap fun d => if o.domains.index ⟨a⟩ d then some s!"domain {d} owner-index={a}" else none) ++
+        (c.definitions.filterMap fun d => if o.definitions.index ⟨a⟩ ⟨d⟩ then some s!"definition {d} owner-index={a}" else none)))),
+    ("registry_entities", toJson after.registryEntities),
+    ("registry_metadata", registryAfterJson c after),
+    ("active_triggers", toJson (c.setup.registry.triggers.filterMap fun t =>
+      if (after.activeTriggers?.getD c.setup.registry.triggerActive) t.id then some t.id else none)),
     ("nft_metadata", Json.arr nftMetadata.toArray),
     ("nfts", Json.arr nfts.toArray),
     ("supplies", Json.arr supplies.toArray)]
@@ -468,6 +674,12 @@ def setupJson (c : Case) : Json :=
   let s := c.setup
   Json.mkObj [
     ("accounts", toJson (sortedUnique s.accounts)),
+    ("ownership_generations", toJson s.generations),
+    ("contract", toJson (s.contract.map ContractFixture.name)),
+    ("daily_aliases", Json.arr (s.dailyAliases.map fun a => Json.mkObj [
+      ("account", toJson a.account), ("domain", toJson a.domain), ("space", toJson a.space),
+      ("lease_owner", toJson a.leaseOwner), ("index_owner", toJson a.indexOwner),
+      ("rekey_owner", toJson a.rekeyOwner), ("expires_ms", toJson a.expires.toNat)]).toArray),
     ("definitions", Json.arr (s.definitions.map fun d => Json.mkObj [
       ("id", toJson d.id),
       ("scale", match d.scale with | some x => toJson x | none => Json.null),
@@ -484,8 +696,12 @@ def setupJson (c : Case) : Json :=
     ("grants", Json.arr (s.grants.map fun g => Json.mkObj [
       ("account", toJson g.account), ("permission", Json.str g.perm.name),
       ("scope", toJson g.perm.scope)]).toArray),
-    ("nft_metadata", Json.arr (s.nftContent.map fun (n, k, v) => Json.mkObj [
-      ("nft", toJson n), ("key", Json.str k), ("value", Json.str v)]).toArray),
+    ("registry_metadata", Json.arr (s.registry.entries.map registryEntryJson).toArray),
+    ("metadata_limit", toJson (s.registry.limit.map UInt64.toNat)),
+    ("triggers", Json.arr (s.registry.triggers.map fun t =>
+      Json.mkObj [("id", toJson t.id), ("owner", toJson t.owner)]).toArray),
+    ("nft_metadata", Json.arr (s.nftContent.map fun (e : Nat × String × String) => Json.mkObj [
+      ("nft", toJson e.1), ("key", Json.str e.2.1), ("value", Json.str e.2.2)]).toArray),
     ("roles", Json.arr (s.roles.map fun r => Json.mkObj [
       ("id", toJson r.id), ("members", toJson r.members),
       ("permissions", Json.arr (r.permissions.map fun p => Json.mkObj [
@@ -519,10 +735,20 @@ def callJson : Call → Json
       ("account", toJson a), ("permission", Json.str p.name), ("scope", toJson p.scope)])]
   | .revokePermission a p => Json.mkObj [("revoke_permission", Json.mkObj [
       ("account", toJson a), ("permission", Json.str p.name), ("scope", toJson p.scope)])]
+  | .transferDomain d a b => Json.mkObj [("transfer_domain", Json.mkObj [
+      ("domain", toJson d), ("source", toJson a), ("destination", toJson b)])]
+  | .transferDefinition d a b => Json.mkObj [("transfer_definition", Json.mkObj [
+      ("definition", toJson d), ("source", toJson a), ("destination", toJson b)])]
+  | .lifecycle r => r.json
+  | .registryMeta r => Json.mkObj [("registry_metadata", Json.mkObj
+      (registryTargetJson r.kind r.id ++ [("key", Json.str r.key), ("value", toJson r.value)]))]
   | .setNftMeta n k v => Json.mkObj [("set_nft_metadata", Json.mkObj [
       ("nft", toJson n), ("key", Json.str k), ("value", Json.str v)])]
   | .removeNftMeta n k => Json.mkObj [("remove_nft_metadata", Json.mkObj [
       ("nft", toJson n), ("key", Json.str k)])]
+  | .registerRole r a ps => Json.mkObj [("register_role", Json.mkObj [
+      ("role", toJson r), ("account", toJson a), ("permissions", toJson (ps.map permissionJson))])]
+  | .unregisterRole r => Json.mkObj [("unregister_role", Json.mkObj [("role", toJson r)])]
   | .grantRole a r => Json.mkObj [("grant_role", Json.mkObj [
       ("account", toJson a), ("role", toJson r)])]
   | .revokeRole a r => Json.mkObj [("revoke_role", Json.mkObj [
@@ -540,9 +766,15 @@ def Case.json (c : Case) : Json :=
     ("name", Json.str c.name),
     ("wire", Json.str c.call.wire.1), ("variant", Json.str c.call.wire.2),
     ("model", Json.str c.call.model.toString),
-    ("authority", toJson c.authority),
+    ("authority", toJson c.authority), ("block_time_ms", toJson ordinaryTimeMs.toNat),
     ("observed", Json.mkObj [
-      ("accounts", toJson c.accounts), ("definitions", toJson c.definitions),
+      ("accounts", toJson c.accounts), ("definitions", toJson c.definitions), ("roles", toJson c.roles),
+      ("domains", toJson c.domains),
+      ("ownership", toJson (match c.call with | .transferDomain .. | .transferDefinition .. => true | _ => false)),
+      ("registry_call", match c.call with | .lifecycle r => r.json | _ => Json.null),
+      ("registry_targets", Json.arr (c.registryTargets.map fun (kind, id) =>
+        Json.mkObj (registryTargetJson kind id)).toArray),
+      ("triggers", toJson (c.setup.registry.triggers.map (·.id))),
       ("nfts", toJson c.nfts)]),
     ("setup", setupJson c),
     ("call", callJson c.call),

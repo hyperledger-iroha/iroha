@@ -50,6 +50,8 @@ and reads the stored TTL before and after the update.
 
 ## Initial executor denies issuer-only retail enrollment
 
+**Reproduced** by `isi_findings::initial_executor_denies_issuer_only_retail_enrollment` on 2026-12-02 in the shared checkout at `46bf38daa8`. The issuer predicate succeeded for the wallet's primary alias. The Initial executor then refused the metadata write and left the wallet unenrolled.
+
 The Initial executor applies two admission checks to a boxed account metadata write.
 The first check admits the `retail_fee_enrollment` key for native issuer validation.
 The second requires account ownership or an exact `CanModifyAccountMetadata` token
@@ -73,6 +75,8 @@ exercise the full Initial executor with the issuer capability alone.
 
 ## First direct permission insertion reports pre-existing membership
 
+**Helper evidence** on 2026-12-02 from `isi_findings::first_direct_permission_insertion_reports_pre_existing_membership` in the shared checkout at `46bf38daa8`. The helper reported prior membership on an absent row. The boxed grant succeeded once, refused a duplicate and left one token. The grant handler discards the Boolean, so these instruction results cannot expose the helper defect. [Grant handler](../../../crates/iroha_core/src/smartcontracts/isi/account.rs#L940)
+
 The return contract on `WorldTransaction::add_account_permission` says that the Boolean
 records whether the account already had the token. With no permission row for an account,
 adding its first token returns `true`. With an existing empty row, adding the same token
@@ -85,6 +89,8 @@ existing row containing the requested token. The direct grant handler discards t
 so this discrepancy concerns the helper’s API contract.
 
 ## Domain retirement retains asset-definition aliases
+
+**Reproduced** on 2026-12-02 by `isi_findings::domain_retirement_retains_asset_definition_aliases` in the shared checkout at `46bf38daa8`. After the domain owner retired the domain, the applied transaction had removed the domain and definition. Resolving the alias still returned the old definition ID, and looking up the binding by that ID returned the same alias. [Run](../../../artifacts/isi-findings-20261201/current-test.log)
 
 Take one definition in the domain with an alias recorded in both indexes. The domain's
 per-definition loop removes the definition and leaves both alias entries. The resolver checks the

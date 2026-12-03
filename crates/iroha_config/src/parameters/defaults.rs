@@ -1070,6 +1070,42 @@ pub mod network {
     pub const TRANSACTION_GOSSIP_MAX_SIZE: NonZeroU32 = nonzero!(512u32);
     /// Default maximum number of transactions sent or accepted in one gossip batch.
     pub const TRANSACTION_GOSSIP_SIZE: NonZeroU32 = nonzero!(500u32);
+    /// Existing localnet resend and target reshuffle horizon, in milliseconds.
+    pub const LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS: u64 = 100;
+
+    /// Local benchmark poll period (milliseconds) and resend delay (polls).
+    /// A single ingress peer can announce a full block in bounded wire batches.
+    /// The minimum polling granularity is one millisecond.
+    #[must_use]
+    pub fn benchmark_transaction_gossip(cadence_ms: u64, inputs: NonZeroU32) -> (u64, u32) {
+        let batches = inputs.get().div_ceil(TRANSACTION_GOSSIP_SIZE.get());
+        let period_ms =
+            (cadence_ms / u64::from(batches)).clamp(1, LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS);
+        let resend_ticks = LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS.div_ceil(period_ms);
+        (
+            period_ms,
+            u32::try_from(resend_ticks).expect("at most 100 localnet polls"),
+        )
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn benchmark_transaction_gossip_covers_the_block_and_preserves_resend_time() {
+        for (inputs, cadence, expected) in [
+            (1, 100, (100, 1)),
+            (500, 100, (100, 1)),
+            (501, 100, (50, 2)),
+            (1_024, 100, (33, 4)),
+            (2_048, 100, (20, 5)),
+            (2_048, 50, (10, 10)),
+            (2_048, u64::MAX, (100, 1)),
+            (u32::MAX, 1, (1, 100)),
+        ] {
+            let actual = benchmark_transaction_gossip(cadence, NonZeroU32::new(inputs).unwrap());
+            assert_eq!(actual, expected);
+            assert!(actual.0 * u64::from(actual.1) >= LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS);
+        }
+    }
     /// Drop transaction gossip for dataspaces that are missing from the lane catalog instead of
     /// falling back to restricted targeting.
     pub const TX_GOSSIP_DROP_UNKNOWN_DATASPACE: bool = false;

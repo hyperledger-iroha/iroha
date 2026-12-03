@@ -1458,6 +1458,9 @@ fn wallet_projection_proves_both_heads_and_their_exact_noops() {
 #[test]
 #[ignore = "requires the retained device-fixture Send, Request, both receiver forms and software payer credential"]
 fn native_archive_builder_matches_compiler_for_both_receiver_forms() {
+    use crate::native::engine::adversarial_tests::signed_receive_scalar_tests::{
+        same_fold, same_fold_trace,
+    };
     use crate::r1cs::Circuit;
 
     with_both_forms(|forms, send, sent, params| {
@@ -1465,7 +1468,7 @@ fn native_archive_builder_matches_compiler_for_both_receiver_forms() {
         let send_capsule = send.capsule().encode().unwrap();
         let send_completion = sent.completion().encode().unwrap();
         let gens = &params.inner.generators;
-        for payer in forms {
+        for (i, payer) in forms.into_iter().enumerate() {
             let payment = payer.delivery.payment();
             let descriptor = payment.statement()[17..24].try_into().unwrap();
             let mut store =
@@ -1496,16 +1499,110 @@ fn native_archive_builder_matches_compiler_for_both_receiver_forms() {
                 payer.delivery.status_digest().unwrap(),
             );
             step.receipt = receipt.clone();
-            let slots = slots_with(
+            let mut slots = slots_with(
                 payer,
                 params,
                 prepared.pair.clone(),
                 prepared.pair_bytes.clone(),
             );
-            let folds =
-                full::GeneratorFolds::prepare(gens, &slots, &ProofEntropy::fresh().unwrap())
-                    .unwrap();
-            let inputs = full::RecursiveInputs::new(gens, &slots);
+            let receiver = prepared.fold_receiver.as_ref().unwrap();
+            let head = payer.released.head();
+            let (_, own) = engine
+                .verified_head_and_pair(head.exact_pair(), head.credential(), params)
+                .unwrap();
+            let owner = &engine.selection_owner;
+            let open = payer.delivery.open_request();
+            let status = payer.delivery.credit_status();
+            assert_eq!(
+                engine
+                    .verify_credit_status_peer(status, open, payment, params)
+                    .unwrap(),
+                payer.delivery.outcome()
+            );
+            // Each independently signed projection must remain attached to the precise
+            // peer bytes and selected program slot that supplied its four decisions.
+            let refuses = |open: &[u8], status: &[u8], slots: &[TracedPair]| {
+                receiver
+                    .fold_sources(owner, params, &own.blocks, open, status, slots)
+                    .is_err()
+            };
+            assert!(refuses(&open[1..], status, &slots));
+            assert!(refuses(open, forms[1 - i].delivery.credit_status(), &slots));
+            assert!(refuses(open, status, &slots[..1]));
+            slots[1].kind = if slots[1].kind == full::RECEIVE {
+                full::SEND
+            } else {
+                full::RECEIVE
+            };
+            assert!(refuses(open, status, &slots));
+            slots[1].kind = prepared.pair.kind;
+            slots[1].incoming_original.as_mut().unwrap()[0] ^= 1;
+            assert!(refuses(open, status, &slots));
+            slots[1].incoming_original.as_mut().unwrap()[0] ^= 1;
+            let other = NativeEngine::default();
+            assert!(
+                receiver
+                    .fold_sources(
+                        &other.selection_owner,
+                        params,
+                        &own.blocks,
+                        open,
+                        status,
+                        &slots
+                    )
+                    .is_err()
+            );
+            let (_, fresh) = other
+                .verified_head_and_pair(head.exact_pair(), head.credential(), params)
+                .unwrap();
+            assert!(
+                receiver
+                    .fold_sources(
+                        &other.selection_owner,
+                        params,
+                        &fresh.blocks,
+                        open,
+                        status,
+                        &slots
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            // A reinstall of the same manifest also has a distinct identity. Its
+            // freshly verified payer can use the general peer path but not the old blocks.
+            let remounted = native::AuthenticatedParameters {
+                installation: std::sync::Arc::new(()),
+                id: params.id,
+                manifest_digest: params.manifest_digest,
+                confirmation: params.confirmation,
+                inner: std::sync::Arc::clone(&params.inner),
+                verified_head: Default::default(),
+            };
+            let (_, fresh) = engine
+                .verified_head_and_pair(head.exact_pair(), head.credential(), &remounted)
+                .unwrap();
+            assert!(
+                receiver
+                    .fold_sources(owner, &remounted, &fresh.blocks, open, status, &slots)
+                    .unwrap()
+                    .is_none()
+            );
+            let entropy = ProofEntropy::fresh().unwrap();
+            let sources = receiver
+                .fold_sources(owner, params, &own.blocks, open, status, &slots)
+                .unwrap()
+                .unwrap();
+            let mut inputs = full::RecursiveInputs::new(gens, &slots);
+            let folds = inputs.fold_verified_incoming(&sources, &entropy).unwrap();
+            let stock = full::GeneratorFolds::prepare(gens, &slots, &entropy).unwrap();
+            same_fold(&folds.p, &stock.p, "ArchiveSent primary");
+            same_fold(&folds.s, &stock.s, "ArchiveSent secondary");
+            same_fold_trace(&folds.tp, &stock.tp, "ArchiveSent primary trace");
+            same_fold_trace(&folds.ts, &stock.ts, "ArchiveSent secondary trace");
+            assert_eq!(
+                inputs.incoming_witness_values(),
+                full::RecursiveInputs::new(gens, &slots).incoming_witness_values()
+            );
             let wire = prepared
                 .primary(step, payer.released.head(), &inputs, &folds)
                 .unwrap();

@@ -76,12 +76,8 @@ pub(super) struct SymMap {
 }
 
 impl SymMap {
+    /// One leaf map per scalar leaf of the value; a list has its length and every slot.
     fn kinds(value: &Type) -> Modelled<Vec<Leaf>> {
-        if matches!(resolve_struct_type(value), Type::List(..)) {
-            return Err(Unsupported::new(
-                "lists stored in a StateMap are not modelled",
-            ));
-        }
         leaf_kinds(value)
     }
 

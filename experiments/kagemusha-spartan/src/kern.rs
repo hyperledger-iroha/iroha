@@ -350,6 +350,8 @@ enum Row<'a, F> {
     Shared(&'a [F]),
     Exclusive(&'a mut [F]),
     Own(Vec<F>),
+    /// A layout-indexed row a preview may read and must copy before writing.
+    PackedShared(&'a crate::layout_rows::PackedRow<F>),
     /// A layout-indexed written row, lent exclusively by its owning guard.
     Packed(&'a mut crate::layout_rows::PackedRow<F>),
     /// A layout-indexed row the prover created for its own placed writes.
@@ -430,6 +432,31 @@ impl<'a, F: Field> Rows<'a, F> {
         }
     }
 
+    /// Borrow this view for a preview. A mask write copies only the row it touches.
+    pub(crate) fn preview(&self) -> Rows<'_, F> {
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| match row {
+                Row::Shared(v) => Row::Shared(v),
+                Row::Exclusive(v) => Row::Shared(v),
+                Row::Own(v) => Row::Shared(v),
+                Row::PackedShared(v) => Row::PackedShared(v),
+                Row::Packed(v) => Row::PackedShared(v),
+                Row::PackedOwn(v) => Row::PackedShared(v),
+                Row::Zero => Row::Zero,
+                Row::Unit => Row::Unit,
+            })
+            .collect();
+        Rows {
+            shift: self.shift,
+            rows,
+            presence: self.presence.clone(),
+            zero: Default::default(),
+            unit: Default::default(),
+        }
+    }
+
     fn from_rows(
         len: usize,
         cols: usize,
@@ -477,7 +504,7 @@ impl<'a, F: Field> Rows<'a, F> {
             Row::Shared(row) => row,
             Row::Exclusive(row) => row,
             Row::Own(row) => row,
-            Row::Packed(_) | Row::PackedOwn(_) => {
+            Row::PackedShared(_) | Row::Packed(_) | Row::PackedOwn(_) => {
                 panic!("a layout-indexed row is read through its view")
             }
             Row::Zero => self.zero.get_or_init(|| vec![F::ZERO; self.cols()]),
@@ -501,7 +528,7 @@ impl<'a, F: Field> Rows<'a, F> {
                 self.rows[r] = Row::Own(row);
             }
             Row::Exclusive(_) | Row::Own(_) => {}
-            Row::Packed(_) | Row::PackedOwn(_) => {
+            Row::PackedShared(_) | Row::Packed(_) | Row::PackedOwn(_) => {
                 panic!("a layout-indexed row is written cell by cell")
             }
         }
@@ -514,7 +541,11 @@ impl<'a, F: Field> Rows<'a, F> {
     /// Row `r` when it is layout-indexed, after first giving a never-written
     /// row with a public placement its own layout-indexed zeros.
     fn packed_mut(&mut self, r: usize) -> Option<&mut crate::layout_rows::PackedRow<F>> {
-        if matches!(self.rows[r], Row::Zero)
+        if let Row::PackedShared(original) = self.rows[r] {
+            let mut copy = crate::layout_rows::PackedRow::zeros(original.presence().clone());
+            copy.values_mut().copy_from_slice(original.values());
+            self.rows[r] = Row::PackedOwn(copy);
+        } else if matches!(self.rows[r], Row::Zero)
             && let Some(placed) = self.presence.get(r).copied().flatten()
         {
             self.rows[r] = Row::PackedOwn(crate::layout_rows::PackedRow::zeros(placed.clone()));
@@ -546,6 +577,7 @@ impl<'a, F: Field> Rows<'a, F> {
                 Row::Shared(row) => RowView::Dense(*row),
                 Row::Exclusive(row) => RowView::Dense(&**row),
                 Row::Own(row) => RowView::Dense(row.as_slice()),
+                Row::PackedShared(row) => RowView::Packed(row),
                 Row::Packed(row) => RowView::Packed(&**row),
                 Row::PackedOwn(row) => RowView::Packed(row),
                 Row::Zero | Row::Unit => RowView::Empty,
@@ -581,7 +613,7 @@ impl<'a, F: Field> Rows<'a, F> {
         let cols = self.cols();
         (0..self.rows.len())
             .flat_map(|r| match &self.rows[r] {
-                Row::Packed(_) | Row::PackedOwn(_) => (0..cols)
+                Row::PackedShared(_) | Row::Packed(_) | Row::PackedOwn(_) => (0..cols)
                     .map(|c| self.cell((r << self.shift) | c))
                     .collect::<Vec<F>>(),
                 _ => self.row(r).to_vec(),
@@ -600,6 +632,12 @@ impl<'a, F: Field> Rows<'a, F> {
     }
 }
 
+impl<F: Field + Zeroize> Zeroize for Rows<'_, F> {
+    fn zeroize(&mut self) {
+        self.zeroize_owned();
+    }
+}
+
 impl<F: Field> Cells<F> for Rows<'_, F> {
     #[inline]
     fn cell(&self, i: usize) -> F {
@@ -608,6 +646,7 @@ impl<F: Field> Cells<F> for Rows<'_, F> {
             Row::Shared(row) => row[c],
             Row::Exclusive(row) => row[c],
             Row::Own(row) => row[c],
+            Row::PackedShared(row) => row.get(c),
             Row::Packed(row) => row.get(c),
             Row::PackedOwn(row) => row.get(c),
             Row::Zero => F::ZERO,
@@ -676,6 +715,7 @@ impl<F: Field> Table<F> for ZView<'_, '_, F> {
                 Row::Shared(_)
                 | Row::Exclusive(_)
                 | Row::Own(_)
+                | Row::PackedShared(_)
                 | Row::Packed(_)
                 | Row::PackedOwn(_) => false,
                 Row::Zero => true,

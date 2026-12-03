@@ -488,10 +488,162 @@ fn requested_assets_and_extra_accounts_belong_to_the_generated_client() {
 fn perf_profile_requires_its_consensus_mode_before_creating_output() {
     let (_temporary, parent) = private_parent();
     let out_dir = parent.join("perf");
+    for (profile, mode, wrong_mode, inputs) in [
+        (
+            LocalnetPerfProfile::Transfer20k,
+            SumeragiConsensusMode::Permissioned,
+            SumeragiConsensusMode::Npos,
+            2_048,
+        ),
+        (
+            LocalnetPerfProfile::Throughput10kPermissioned,
+            SumeragiConsensusMode::Permissioned,
+            SumeragiConsensusMode::Npos,
+            1_024,
+        ),
+        (
+            LocalnetPerfProfile::Throughput10kNpos,
+            SumeragiConsensusMode::Npos,
+            SumeragiConsensusMode::Permissioned,
+            1_024,
+        ),
+    ] {
+        let mut opts = options(out_dir.clone(), mode);
+        assert_eq!(
+            Request::new(&opts, None, None, Mode::Bundle)
+                .unwrap()
+                .block_cadence_ms,
+            DEFAULT_BLOCK_CADENCE_MS
+        );
+        opts.perf_profile = Some(profile);
+        assert_eq!(profile.inputs().get(), inputs);
+        assert_eq!(
+            Request::new(&opts, None, None, Mode::Bundle)
+                .unwrap()
+                .block_cadence_ms,
+            100
+        );
+        opts.block_cadence_ms = Some(250);
+        assert_eq!(
+            Request::new(&opts, None, None, Mode::Bundle)
+                .unwrap()
+                .block_cadence_ms,
+            250
+        );
+        opts.consensus_mode = wrong_mode;
+        assert!(generate_localnet(&opts, &mut BufWriter::new(Vec::new())).is_err());
+        assert!(!out_dir.exists());
+    }
+}
+
+#[test]
+fn transfer_benchmark_applies_its_capacity_in_signed_genesis() {
+    use crate::genesis::staging::{
+        configured_initial_genesis_state, staged_genesis_chain_discriminant,
+    };
+    use iroha_core::{
+        state::WorldReadOnly as _,
+        sumeragi::{schedule::genesis_validators, startup::apply_genesis},
+    };
+    use iroha_data_model::parameter::system::BlockParameters;
+    use iroha_genesis::GenesisBlock;
+
+    let (_temporary, parent) = private_parent();
+    let out_dir = parent.join("transfer");
     let mut opts = options(out_dir.clone(), SumeragiConsensusMode::Permissioned);
-    opts.perf_profile = Some(LocalnetPerfProfile::Throughput10kNpos);
-    assert!(generate_localnet(&opts, &mut BufWriter::new(Vec::new())).is_err());
-    assert!(!out_dir.exists());
+    opts.perf_profile = Some(LocalnetPerfProfile::Transfer20k);
+    generate_into(&opts);
+    assert_genesis_applies(&out_dir);
+    let manifest = RawGenesisTransaction::from_path(out_dir.join("genesis.json")).unwrap();
+    let parameters = manifest.effective_parameters().unwrap();
+    assert_eq!(
+        parameters.block,
+        BlockParameters::throughput_benchmark(BlockParameters::TRANSFER_BENCHMARK_INPUTS).unwrap()
+    );
+    assert_eq!(
+        parameters.sumeragi.block_cadence_ms.get(),
+        BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS
+    );
+    for index in 0..opts.peers.get() {
+        let peer = out_dir.join(format!("peer{index}.toml"));
+        let parsed = config::parse_peer_config(&fs::read_to_string(&peer).unwrap(), &peer).unwrap();
+        let gossip = parsed.transaction_gossiper;
+        assert_eq!(gossip.gossip_period, std::time::Duration::from_millis(20));
+        assert_eq!(gossip.gossip_resend_ticks.get(), 5);
+        assert_eq!(
+            gossip.dataspace.public_target_reshuffle,
+            std::time::Duration::from_millis(100),
+        );
+        assert_eq!(
+            gossip.dataspace.restricted_target_reshuffle,
+            gossip.dataspace.public_target_reshuffle
+        );
+    }
+    let peer = out_dir.join("peer0.toml");
+    let config = config::parse_peer_config(&fs::read_to_string(&peer).unwrap(), &peer).unwrap();
+    let signed = fs::read(out_dir.join("genesis.signed.nrt")).unwrap();
+    // Use the production startup path to publish genesis, then ask its successor
+    // for the frozen policy actually used by output admission at height two.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let _discriminant = staged_genesis_chain_discriminant(&manifest);
+            let validated = iroha_genesis::validate_prepared_genesis_bundle(
+                &signed,
+                &manifest,
+                &config.genesis.public_key,
+                config.genesis.expected_hash,
+            )
+            .unwrap();
+            let genesis = GenesisBlock(validated.block().clone());
+            assert_eq!(genesis_validators(&genesis).unwrap().len(), 4);
+            let (state, _storage, authority) =
+                configured_initial_genesis_state(&manifest, Some(&config), &genesis).unwrap();
+            let bootstrap = state.view().world().parameters().block();
+            assert_eq!(
+                bootstrap
+                    .fastpq_source()
+                    .maximum_network_inputs(bootstrap.execution_output())
+                    .unwrap(),
+                11
+            );
+            let next_header = BlockHeader::new(
+                std::num::NonZeroU64::new(2).unwrap(),
+                Some(genesis.0.hash()),
+                None,
+                u64::try_from(genesis.0.header().creation_time().as_millis()).unwrap()
+                    + BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS,
+                0,
+            );
+            apply_genesis(
+                &state,
+                genesis.0,
+                &authority,
+                iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+                None,
+            )
+            .unwrap();
+            let successor = state.try_block(next_header).unwrap();
+            assert_eq!(successor.world().parameters().block(), parameters.block);
+            assert_eq!(
+                successor
+                    .world()
+                    .consensus_schedule()
+                    .ready(2)
+                    .unwrap()
+                    .params
+                    .block_time_ms,
+                BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS
+            );
+            let (source, output) = successor.fastpq_source_policy_at_block_start();
+            assert_eq!(
+                source.maximum_network_inputs(output).unwrap(),
+                BlockParameters::TRANSFER_BENCHMARK_INPUTS.get()
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]

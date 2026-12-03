@@ -23,6 +23,12 @@ pub fn contains_exact_committed_input(
         message: "committed transaction history could not be authenticated".to_owned(),
     };
     let transaction_hash = transaction.hash();
+    // A miss in the committed membership index takes the ordinary, fenced
+    // queue path. Only a hit needs a coherent hash journal and authenticated
+    // history. Membership alone cannot acknowledge an input.
+    if !state.has_committed_entrypoint(transaction_hash) {
+        return Ok(false);
+    }
     let capture = || -> Result<_, Error> {
         let view = state.view();
         let Some(height) = view.transactions.get(&transaction_hash) else {

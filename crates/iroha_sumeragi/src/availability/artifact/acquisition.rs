@@ -1,4 +1,7 @@
 //! Source-bound actual-row acquisition. Signature-table possession never counts as custody.
+#[cfg(test)]
+mod lean_trace;
+
 use super::{
     AvailabilityError, AvailabilitySource, AvailableBody, RowBytes, VerifiedAvailability,
     VerifiedManifest, VerifiedMaterial, verify_manifest,

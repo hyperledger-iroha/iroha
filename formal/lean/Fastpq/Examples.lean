@@ -3,6 +3,9 @@ import Fastpq.Effects
 
 /-! Non-vacuity and refusals at the model boundary. Each example child frame is a request
 plus a mock row commitment. The tiny checker enforces exact context and chronology. -/
+-- Rust: crates/fastpq_isi/src/compact_challenge/tests.rs::fn query_decoding_checks_raw_acceptance_unbiased_range_occupancy_and_sorted_census(
+-- Rust: crates/iroha_core/src/fastpq/lane/durable.rs::fn raw_advertisement_never_advances_authenticated_statement_cursor(
+
 namespace Fastpq.Examples
 open Fastpq.Bundle Fastpq.Worker
 

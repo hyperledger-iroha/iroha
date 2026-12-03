@@ -76,14 +76,14 @@ def issuerDomain (s : Tables) (d : AccountId) : Option Nat := do
   let space ← s.catalog label.space
   s.codec.domain name space
 
-/-- Errors from a missing primary alias or a domainless label are authority denials;
-an absent catalog entry or a malformed canonical label is an invalid read. -/
+/-- The native enrollment path returns an invariant violation for a denied issuer and
+for a rejected issuer lookup. Only the subsequent direct account lookup returns Find. -/
 def issuerGuards (w : World State) (a d : AccountId) : Guards :=
   let s := w.fam.retail
   let dom := issuerDomain s d
-  [(a != d, .unauthorized), (w.ledger.account d, .notFound),
-   ((s.labels d).bind Alias.domain |>.isSome, .unauthorized), (dom.isSome, .malformed),
-   (w.ledger.account a, .notFound), (dom.any (isIssuer s w.authz a), .unauthorized),
+  [(a != d, .policy), (w.ledger.account d, .policy),
+   ((s.labels d).bind Alias.domain |>.isSome, .policy), (dom.isSome, .policy),
+   (w.ledger.account a, .policy), (dom.any (isIssuer s w.authz a), .policy),
    (w.ledger.account d, .notFound)]
 
 def saved (s : Tables) (d : AccountId) : Cell Record := s.records (s.codec.accountDigest d)
@@ -188,8 +188,8 @@ theorem authority (a d k v) {w w' : World State} (h : (exec a d k v).run w = .ok
     · simp only [guards, if_neg he, Account.ordinaryGuards, List.mem_append]; grind
   · rintro rfl
     have hi : ∀ p ∈ issuerGuards w a d, p.1 = true := fun p hp => g p (by simp [guards, initGuards, hp])
-    have hs := hi (a != d, .unauthorized) (by simp [issuerGuards])
-    have hp := hi ((issuerDomain w.fam.retail d).any (isIssuer w.fam.retail w.authz a), .unauthorized)
+    have hs := hi (a != d, .policy) (by simp [issuerGuards])
+    have hp := hi ((issuerDomain w.fam.retail d).any (isIssuer w.fam.retail w.authz a), .policy)
       (by simp [issuerGuards])
     refine ⟨by simpa using hs, ?_⟩
     cases hh : issuerDomain w.fam.retail d with

@@ -129,8 +129,9 @@ def resolveSpace (dir : Directory) (id : DataSpaceId) (now : UInt64) : Except Er
 
 def dailyScope (dir : Directory) (now : UInt64) (label : Label) (target : AccountId)
     (d : AssetDefId) : Except Err Perm := do
-  let space ← resolveSpace dir label.space now
-  let lease ← lookup (← dir.lease label space) .policy
+  -- The native control handler maps rejected SNS reads and an absent binding to its policy class.
+  let space ← (resolveSpace dir label.space now).mapError (fun _ => Err.policy)
+  let lease ← lookup (← (dir.lease label space).mapError (fun _ => Err.policy)) .policy
   check (lease.active now && lease.owner == target)
   check (dir.ownerIndex label == some target && dir.rekeyOwner label == some target)
   let domain ← lookup label.domain .policy

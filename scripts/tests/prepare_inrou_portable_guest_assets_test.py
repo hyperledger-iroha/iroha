@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import importlib.util
 import hashlib
+import importlib.util
 import io
+import lzma
 import os
 import subprocess
 import struct
@@ -12,6 +13,7 @@ import sys
 import tarfile
 import urllib.error
 import uuid
+import zlib
 from pathlib import Path
 
 import pytest
@@ -39,16 +41,35 @@ def _gpt_entry(type_guid: str, first_lba: int, last_lba: int) -> bytes:
     return bytes(entry)
 
 
-def _write_gpt_disk(path: Path, entries: list[bytes]) -> None:
-    image = bytearray(MODULE.SECTOR_SIZE * 8)
+def _write_gpt_disk(
+    path: Path, entries: list[bytes], *, count: int = 128, stride: int = 128,
+) -> None:
+    sector = MODULE.SECTOR_SIZE
+    table = b"".join(entry.ljust(stride, b"\0") for entry in entries).ljust(count * stride, b"\0")
+    table_sectors = (len(table) + sector - 1) // sector
+    reserved = max(table_sectors, 32)
+    first_usable = 2 + reserved
+    last_usable = first_usable + 255
+    backup_lba = last_usable + reserved + 1
     header = bytearray(MODULE.SECTOR_SIZE)
     header[:8] = b"EFI PART"
-    struct.pack_into("<Q", header, 72, 2)
-    struct.pack_into("<I", header, 80, len(entries))
-    struct.pack_into("<I", header, 84, 128)
-    image[MODULE.SECTOR_SIZE : MODULE.SECTOR_SIZE * 2] = header
-    image[MODULE.SECTOR_SIZE * 2 : MODULE.SECTOR_SIZE * 2 + len(entries) * 128] = b"".join(entries)
-    path.write_bytes(image)
+    struct.pack_into("<II", header, 8, 0x00010000, 92)
+    struct.pack_into("<4Q", header, 24, 1, backup_lba, first_usable, last_usable)
+    header[56:72] = uuid.UUID("71362f69-5baa-4f1b-8bc9-e60ed2dd97a8").bytes_le
+    struct.pack_into("<Q3I", header, 72, 2, count, stride, zlib.crc32(table))
+    struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
+    with path.open("wb") as disk:
+        disk.seek(sector)
+        disk.write(header)
+        disk.write(table)
+        disk.seek((backup_lba - table_sectors) * sector)
+        disk.write(table)
+        struct.pack_into("<2Q", header, 24, backup_lba, 1)
+        struct.pack_into("<Q", header, 72, backup_lba - table_sectors)
+        struct.pack_into("<I", header, 16, 0)
+        struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
+        disk.seek(backup_lba * sector)
+        disk.write(header)
 
 
 def test_default_image_base_url_uses_pinned_bookworm_build() -> None:
@@ -154,11 +175,23 @@ def test_checksum_manifest_rejects_tampering(monkeypatch, tmp_path, failure) -> 
         MODULE.verify_checksum_manifest(sums, name)
 
 
+def _tar_record(name: str, payload: bytes) -> bytes:
+    member = tarfile.TarInfo(name)
+    member.size = len(payload)
+    return member.tobuf() + payload + bytes(-len(payload) % tarfile.BLOCKSIZE)
+
+
+def _pin_archive(monkeypatch, archive: Path, content: bytes) -> None:
+    archive.write_bytes(content)
+    monkeypatch.setitem(MODULE.PINNED_ARCHIVE_SHA512, archive.name, hashlib.sha512(content).hexdigest())
+
+
 @pytest.mark.parametrize("failure", [None, "manifest", "archive"])
 def test_main_checks_independent_pin_before_extraction(monkeypatch, tmp_path, failure) -> None:
     output = tmp_path / "assets"
     name = MODULE.debian_archive_name("arm64")
-    digest = hashlib.sha512(b"archive").hexdigest()
+    compressed = lzma.compress(_tar_record("nested/disk.raw", b"disk") + bytes(1024))
+    digest = hashlib.sha512(compressed).hexdigest()
     monkeypatch.setattr(MODULE, "PINNED_ARCHIVE_SHA512", {name: digest})
     monkeypatch.setattr(MODULE, "parse_args", lambda: MODULE.argparse.Namespace(
         output_dir=output, force=True, print_env=False,
@@ -174,16 +207,17 @@ def test_main_checks_independent_pin_before_extraction(monkeypatch, tmp_path, fa
         if path.name == "SHA512SUMS":
             path.write_text(f"{('b' * 128) if failure == 'manifest' else digest}  {name}\n")
         else:
-            path.write_bytes(b"bad archive" if failure == "archive" else b"archive")
+            path.write_bytes(b"bad archive" if failure == "archive" else compressed)
 
-    def extract(archive, disk, force):
+    real_decoder = lzma.LZMAFile
+
+    def open_decoder(*args, **kwargs):
         assert failure is None
-        assert archive.read_bytes() == b"archive"
-        assert force is True
-        disk.write_bytes(b"disk")
-        calls.append("extract")
+        calls.append("decode")
+        return real_decoder(*args, **kwargs)
 
-    def copy(_disk, rootfs, *_args):
+    def copy(disk, rootfs, *_args):
+        assert disk.read_bytes() == b"disk"
         rootfs.write_bytes(b"root")
         calls.append("copy")
 
@@ -192,7 +226,7 @@ def test_main_checks_independent_pin_before_extraction(monkeypatch, tmp_path, fa
         calls.append("normalize")
 
     monkeypatch.setattr(MODULE, "download", download)
-    monkeypatch.setattr(MODULE, "extract_disk", extract)
+    monkeypatch.setattr(MODULE.lzma, "LZMAFile", open_decoder)
     monkeypatch.setattr(MODULE, "root_partition_range", lambda _: (0, 4))
     monkeypatch.setattr(MODULE, "copy_range", copy)
     monkeypatch.setattr(MODULE, "patch_rootfs", lambda *_args: calls.append("patch"))
@@ -203,11 +237,10 @@ def test_main_checks_independent_pin_before_extraction(monkeypatch, tmp_path, fa
     if failure:
         with pytest.raises(SystemExit, match="SHA512"):
             MODULE.main()
-        assert "extract" not in calls
-        assert "env" not in calls
+        assert calls == (["SHA512SUMS"] if failure == "manifest" else ["SHA512SUMS", name])
     else:
         MODULE.main()
-        assert calls == ["SHA512SUMS", name, "extract", "copy", "patch", "normalize", "dump", "dump", "env"]
+        assert calls == ["SHA512SUMS", name, "decode", "copy", "patch", "normalize", "dump", "dump", "env"]
 
 
 def _write_ext4_geometry(path: Path, size: int) -> None:
@@ -238,6 +271,8 @@ def test_normalize_rootfs_checks_then_resizes_before_truncating(
         assert staged != rootfs
         assert rootfs.stat().st_size == 2 * target
         assert staged.stat().st_mode & 0o077 == 0
+        if not calls and rootfs.stat().st_blocks * 512 < target:
+            assert staged.stat().st_blocks * 512 < staged.stat().st_size
         calls.append((args[:-1] if args[0] != "resize2fs" else [args[0], args[-1]], check))
         if args[0] == "resize2fs":
             assert staged.stat().st_size == 2 * target
@@ -350,7 +385,7 @@ def test_main_normalization_failure_removes_stale_env_and_stops_publication(
     ))
     monkeypatch.setattr(MODULE, "host_asset_arch", lambda: ("arm64", "aarch64", "rootfs-aarch64"))
     monkeypatch.setattr(MODULE, "find_tool", lambda name: name)
-    for name in ("verify_checksum_manifest", "verify_pinned_archive", "patch_rootfs"):
+    for name in ("verify_checksum_manifest", "patch_rootfs"):
         monkeypatch.setattr(MODULE, name, lambda *_args: None)
     monkeypatch.setattr(MODULE, "download", lambda _url, path: path.write_bytes(b"download"))
     monkeypatch.setattr(MODULE, "extract_disk", lambda _archive, disk, _force: disk.write_bytes(b"disk"))
@@ -513,21 +548,21 @@ def test_download_reuses_existing_destination_without_network(monkeypatch, tmp_p
     assert destination.read_bytes() == b"existing"
 
 
+class _DownloadResponse(io.BytesIO):
+    def __init__(self, body: bytes, length: str | None = None, status: int = 200):
+        super().__init__(body)
+        self.status = status
+        self.headers = {"Content-Length": length} if length is not None else {}
+
+
 def test_download_writes_temporary_file_then_replaces_destination(
     monkeypatch, tmp_path: Path
 ) -> None:
-    class FakeResponse(io.BytesIO):
-        def __enter__(self) -> "FakeResponse":
-            return self
-
-        def __exit__(self, *_args) -> None:
-            self.close()
-
     calls = []
 
-    def fake_urlopen(url: str) -> FakeResponse:
+    def fake_urlopen(url: str) -> _DownloadResponse:
         calls.append(url)
-        return FakeResponse(b"downloaded")
+        return _DownloadResponse(b"downloaded", "10")
 
     monkeypatch.setattr(MODULE, "open_https_download", fake_urlopen)
     destination = tmp_path / "nested" / "asset.tar.xz"
@@ -537,6 +572,19 @@ def test_download_writes_temporary_file_then_replaces_destination(
     assert calls == [f"{MODULE.default_image_base_url()}/SHA512SUMS"]
     assert destination.read_bytes() == b"downloaded"
     assert not destination.with_suffix(".xz.tmp").exists()
+
+
+@pytest.mark.parametrize("length,status", [("100", 200), ("invalid", 200), ("4", 206)])
+def test_download_discards_partial_response_and_can_retry(monkeypatch, tmp_path, length, status):
+    destination = tmp_path / "SHA512SUMS"
+    url = f"{MODULE.default_image_base_url()}/SHA512SUMS"
+    replies = iter([_DownloadResponse(b"part", length, status), _DownloadResponse(b"complete")])
+    monkeypatch.setattr(MODULE, "open_https_download", lambda _: next(replies))
+    with pytest.raises(SystemExit, match="Debian guest download"):
+        MODULE.download(url, destination)
+    assert list(tmp_path.iterdir()) == []
+    MODULE.download(url, destination)
+    assert destination.read_bytes() == b"complete"
 
 
 def test_download_rejects_symlinked_destination(monkeypatch, tmp_path: Path) -> None:
@@ -562,18 +610,11 @@ def test_download_rejects_symlinked_destination(monkeypatch, tmp_path: Path) -> 
 def test_download_ignores_preplanted_legacy_temporary_symlink(
     monkeypatch, tmp_path: Path
 ) -> None:
-    class FakeResponse(io.BytesIO):
-        def __enter__(self) -> "FakeResponse":
-            return self
-
-        def __exit__(self, *_args) -> None:
-            self.close()
-
     target = tmp_path / "target"
     target.write_bytes(b"keep")
     destination = tmp_path / "asset.tar.xz"
     destination.with_suffix(".xz.tmp").symlink_to(target)
-    response = FakeResponse(b"verified-download")
+    response = _DownloadResponse(b"verified-download")
     monkeypatch.setattr(MODULE, "open_https_download", lambda _url: response)
 
     MODULE.download(f"{MODULE.default_image_base_url()}/SHA512SUMS", destination)
@@ -624,94 +665,107 @@ def test_remove_cached_download_rejects_symlink(tmp_path: Path) -> None:
     assert target.read_bytes() == b"keep"
 
 
-def test_verify_pinned_archive_accepts_matching_digest(
-    monkeypatch, tmp_path: Path
-) -> None:
+@pytest.mark.parametrize("replace", [False, True])
+def test_verified_archive_snapshot_isolated_from_cache_changes(monkeypatch, tmp_path, replace):
     archive = tmp_path / "archive.tar.xz"
-    archive.write_bytes(b"pinned archive")
-    digest = hashlib.sha512(b"pinned archive").hexdigest()
-    monkeypatch.setattr(MODULE, "PINNED_ARCHIVE_SHA512", {archive.name: digest})
-
-    MODULE.verify_pinned_archive(archive)
-
-
-def test_sha512_hashes_large_files_in_chunks(tmp_path: Path) -> None:
-    payload = (b"0123456789abcdef" * 70_000) + b"tail"
-    archive = tmp_path / "large.tar.xz"
-    archive.write_bytes(payload)
-
-    assert MODULE.sha512(archive) == hashlib.sha512(payload).hexdigest()
+    payload = b"0123456789abcdef" * 70_000 + b"tail"
+    _pin_archive(monkeypatch, archive, payload)
+    with MODULE.open_verified_archive(archive) as snapshot:
+        if replace:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(b"replaced cache")
+            replacement.replace(archive)
+        else:
+            archive.write_bytes(b"rewritten cache")
+        assert snapshot.read() == payload
+    assert list(tmp_path.iterdir()) == [archive]
 
 
-def test_verify_pinned_archive_rejects_digest_mismatch(
-    monkeypatch, tmp_path: Path
-) -> None:
+@pytest.mark.parametrize("has_pin", [False, True])
+def test_verified_archive_requires_exact_pinned_digest(monkeypatch, tmp_path, has_pin):
     archive = tmp_path / "archive.tar.xz"
     archive.write_bytes(b"changed archive")
-    monkeypatch.setattr(MODULE, "PINNED_ARCHIVE_SHA512", {archive.name: "0" * 128})
-
-    try:
-        MODULE.verify_pinned_archive(archive)
-    except SystemExit as error:
-        assert "pinned SHA512 mismatch" in str(error)
-        assert str(archive) in str(error)
-    else:  # pragma: no cover - defensive assertion
-        raise AssertionError("archive with mismatched pinned digest was accepted")
-
-
-def test_verify_pinned_archive_rejects_unpinned_archive(tmp_path: Path) -> None:
-    archive = tmp_path / "archive.tar.xz"
-    archive.write_bytes(b"unpinned archive")
-
-    try:
-        MODULE.verify_pinned_archive(archive)
-    except SystemExit as error:
-        assert "no pinned SHA512 digest" in str(error)
-        assert "refusing noncanonical Debian guest assets" in str(error)
-    else:  # pragma: no cover - defensive assertion
-        raise AssertionError("unsigned unpinned archive was accepted")
+    monkeypatch.setattr(MODULE, "PINNED_ARCHIVE_SHA512", {archive.name: "0" * 128} if has_pin else {})
+    reason = "pinned SHA512 mismatch" if has_pin else "no pinned SHA512 digest"
+    with pytest.raises(SystemExit, match=reason) as exc:
+        with MODULE.open_verified_archive(archive):
+            pytest.fail("unverified archive yielded")
+    assert archive.name in str(exc.value)
+    if not has_pin:
+        assert "refusing noncanonical Debian guest assets" in str(exc.value)
 
 
-
-
-
-
-
-
-
-
-
-
-def test_extract_disk_rejects_archive_without_disk_raw(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sparse", [False, True])
+def test_extract_disk_preserves_logical_bytes_and_trailing_hole(monkeypatch, tmp_path, sparse):
+    # A leading hole, two short extents, and a partially filled last output chunk.
+    logical_size = 3 * 1024 * 1024 + 17
+    first, second = 35, 1024 * 1024 + 1
+    expected = bytearray(logical_size)
+    expected[first:first + 2] = b"ab"
+    expected[second:second + 3] = b"cde"
+    member = tarfile.TarInfo("nested/disk.raw")
+    if sparse:
+        payload = b"abcde"
+        member.pax_headers = {
+            "GNU.sparse.map": f"{first},2,{second},3",
+            "GNU.sparse.size": str(logical_size),
+        }
+    else:
+        payload = expected
+    member.size = len(payload)
     archive = tmp_path / "image.tar.xz"
-    payload = tmp_path / "not-disk.txt"
-    payload.write_text("not a disk", encoding="utf-8")
-    with tarfile.open(archive, "w:xz") as tar:
-        tar.add(payload, arcname="not-disk.txt")
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:xz", format=tarfile.PAX_FORMAT) as tar:
+        tar.addfile(tarfile.TarInfo("metadata"))
+        tar.addfile(member, io.BytesIO(payload))
+        tar.addfile(tarfile.TarInfo("manifest"))
+    _pin_archive(monkeypatch, archive, stream.getvalue())
+    disk = tmp_path / "disk.raw"
+    MODULE.extract_disk(archive, disk, force=True)
+    assert disk.stat().st_size == logical_size
+    assert disk.read_bytes() == expected
+    # Check allocation on filesystems that support a trailing hole of this size.
+    reference = tmp_path / "sparse-reference"
+    with reference.open("wb") as stream:
+        stream.write(expected[:2 * 1024 * 1024])
+        stream.truncate(logical_size)
+    if reference.stat().st_blocks * 512 < logical_size:
+        assert disk.stat().st_blocks * 512 < logical_size
 
-    try:
-        MODULE.extract_disk(archive, tmp_path / "disk.raw", force=True)
-    except SystemExit as error:
-        assert "does not contain disk.raw" in str(error)
-        assert str(archive) in str(error)
-    else:  # pragma: no cover - defensive assertion
-        raise AssertionError("archive without disk.raw was accepted")
 
-
-def test_extract_disk_rejects_non_regular_disk_member(tmp_path: Path) -> None:
+@pytest.mark.parametrize("case", [
+    "absent", "not_regular", "duplicate", "bad_header", "short_header",
+    "no_terminator", "one_zero_block", "trailing_payload", "truncated_xz",
+])
+def test_extract_disk_failure_preserves_output_and_removes_staging(monkeypatch, tmp_path, case):
     archive = tmp_path / "image.tar.xz"
-    with tarfile.open(archive, "w:xz") as tar:
-        member = tarfile.TarInfo("disk.raw")
-        member.type = tarfile.SYMTYPE
-        member.linkname = "elsewhere.raw"
-        tar.addfile(member)
-
-    try:
-        MODULE.extract_disk(archive, tmp_path / "disk.raw", force=True)
-    except SystemExit as error:
-        assert "exactly one regular disk.raw" in str(error)
-    else:  # pragma: no cover - defensive assertion
-        raise AssertionError("non-regular disk.raw was accepted")
+    disk = tmp_path / "disk.raw"
+    disk.write_bytes(b"previous disk")
+    record = _tar_record("disk.raw", b"content") + _tar_record("metadata", b"late")
+    end = bytes(2 * tarfile.BLOCKSIZE)
+    link = tarfile.TarInfo("disk.raw")
+    link.type, link.linkname = tarfile.SYMTYPE, "elsewhere.raw"
+    cases = {
+        "absent": (_tar_record("metadata", b"x") + end, SystemExit, "does not contain disk.raw"),
+        "not_regular": (link.tobuf() + end, SystemExit, "exactly one regular disk.raw"),
+        "duplicate": (record + _tar_record("other/disk.raw", b"duplicate") + end,
+                      SystemExit, "exactly one regular disk.raw"),
+        "bad_header": (record + b"x" * tarfile.BLOCKSIZE + end, tarfile.ReadError, "header"),
+        "short_header": (record + b"truncated header", tarfile.ReadError, "header"),
+        "no_terminator": (record, tarfile.ReadError, "header"),
+        "one_zero_block": (record + bytes(tarfile.BLOCKSIZE), tarfile.ReadError, "terminator"),
+        "trailing_payload": (record + end + _tar_record("hidden", b"x"), tarfile.ReadError, "nonzero"),
+        "truncated_xz": (record + end, EOFError, "end-of-stream"),
+    }
+    raw_tar, error, message = cases[case]
+    compressed = lzma.compress(raw_tar)
+    _pin_archive(monkeypatch, archive, compressed[:-8] if case == "truncated_xz" else compressed)
+    with pytest.raises(error, match=message) as exc:
+        MODULE.extract_disk(archive, disk, force=True)
+    if case == "absent":
+        assert str(archive) in str(exc.value)
+    assert disk.read_bytes() == b"previous disk"
+    assert set(tmp_path.iterdir()) == {archive, disk}
 
 
 def test_extract_disk_reuses_existing_disk_when_not_forced(tmp_path: Path) -> None:
@@ -730,10 +784,10 @@ def test_root_partition_range_selects_largest_non_efi_partition(tmp_path: Path) 
     _write_gpt_disk(
         disk,
         [
-            _gpt_entry(MODULE.EFI_SYSTEM_PARTITION, 10, 20),
-            _gpt_entry(linux_root_guid, 30, 40),
+            _gpt_entry(MODULE.EFI_SYSTEM_PARTITION, 127, 250),
+            _gpt_entry(linux_root_guid, 34, 40),
             _gpt_entry(linux_root_guid, 50, 80),
-            _gpt_entry(linux_root_guid, 90, 85),
+            _gpt_entry(linux_root_guid, 90, 120),
         ],
     )
 
@@ -762,7 +816,7 @@ def test_root_partition_range_rejects_disk_without_non_efi_root(tmp_path: Path) 
         disk,
         [
             _gpt_entry("00000000-0000-0000-0000-000000000000", 0, 0),
-            _gpt_entry(MODULE.EFI_SYSTEM_PARTITION, 10, 20),
+            _gpt_entry(MODULE.EFI_SYSTEM_PARTITION, 40, 50),
         ],
     )
 
@@ -775,6 +829,81 @@ def test_root_partition_range_rejects_disk_without_non_efi_root(tmp_path: Path) 
         raise AssertionError("disk without root partition was accepted")
 
 
+@pytest.mark.parametrize("offset", [512 + 16, 2 * 512 + 56])
+def test_root_partition_range_rejects_bad_checksums(tmp_path: Path, offset: int) -> None:
+    disk = tmp_path / "disk.raw"
+    _write_gpt_disk(disk, [_gpt_entry("0fc63daf-8483-4772-8e79-3d69d8477de4", 50, 80)])
+    with disk.open("r+b") as stream:
+        stream.seek(offset)
+        value = stream.read(1)[0]
+        stream.seek(offset)
+        stream.write(bytes([value ^ 1]))
+    with pytest.raises(SystemExit, match="CRC32 mismatch"):
+        MODULE.root_partition_range(disk)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    (24, 0), (32, 999), (40, 16), (48, 320), (72, 1), (72, 3),
+    (80, 0), (80, 0xFFFFFFFF), (84, 0), (84, 192),
+])
+def test_root_partition_range_rejects_invalid_header_geometry(tmp_path, field, value) -> None:
+    disk = tmp_path / "disk.raw"
+    _write_gpt_disk(disk, [_gpt_entry("0fc63daf-8483-4772-8e79-3d69d8477de4", 50, 80)])
+    with disk.open("r+b") as stream:
+        stream.seek(512)
+        header = bytearray(stream.read(512))
+        struct.pack_into("<Q" if field < 80 else "<I", header, field, value)
+        struct.pack_into("<I", header, 16, 0)
+        struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
+        stream.seek(512)
+        stream.write(header)
+    with pytest.raises(SystemExit, match="GPT.*(geometry|dimensions)"):
+        MODULE.root_partition_range(disk)
+
+
+@pytest.mark.parametrize(("first", "last"), [(33, 35), (75, 74), (75, 290), (50, 60)])
+def test_root_partition_range_rejects_invalid_or_overlapping_extents(tmp_path, first, last) -> None:
+    disk = tmp_path / "disk.raw"
+    _write_gpt_disk(disk, [
+        _gpt_entry("0fc63daf-8483-4772-8e79-3d69d8477de4", 40, 50),
+        _gpt_entry(MODULE.EFI_SYSTEM_PARTITION, first, last),
+    ])
+    with pytest.raises(SystemExit, match="GPT partition extent"):
+        MODULE.root_partition_range(disk)
+
+
+@pytest.mark.parametrize(("count", "stride"), [(1025, 128), (3, 131072)])
+def test_root_partition_range_streams_entry_table(tmp_path, monkeypatch, count, stride) -> None:
+    disk = tmp_path / "disk.raw"
+    first = 2 + (count * stride + 511) // 512
+    # The only used entry starts beyond the first read batch in both layouts.
+    empty = bytes(128)
+    entry = _gpt_entry("0fc63daf-8483-4772-8e79-3d69d8477de4", first, first)
+    _write_gpt_disk(disk, [empty] * (count - 1) + [entry], count=count, stride=stride)
+    requests = []
+
+    class BoundedReader(io.BufferedReader):
+        def read(self, size=-1):
+            assert 0 < size <= 64 * 1024
+            requests.append(size)
+            return super().read(size)
+
+    with BoundedReader(io.FileIO(disk)) as reader:
+        monkeypatch.setattr(Path, "open", lambda self, mode: reader)
+        assert MODULE.root_partition_range(disk) == (first * 512, 512)
+    assert sum(requests) == 512 + count * stride
+
+
+@pytest.mark.parametrize("extra_bytes", [1, 512])
+def test_root_partition_range_requires_image_to_end_at_backup_lba(tmp_path, extra_bytes) -> None:
+    disk = tmp_path / "disk.raw"
+    _write_gpt_disk(disk, [_gpt_entry("0fc63daf-8483-4772-8e79-3d69d8477de4", 50, 80)])
+    with disk.open("ab") as stream:
+        stream.write(bytes(extra_bytes))
+    with pytest.raises(SystemExit, match="sector-aligned|geometry"):
+        MODULE.root_partition_range(disk)
+
+
 def test_copy_range_extracts_requested_slice(tmp_path: Path) -> None:
     source = tmp_path / "disk.raw"
     destination = tmp_path / "rootfs.ext4"
@@ -783,6 +912,17 @@ def test_copy_range_extracts_requested_slice(tmp_path: Path) -> None:
     MODULE.copy_range(source, destination, offset=2, length=4, force=True)
 
     assert destination.read_bytes() == b"2345"
+
+
+def test_sparse_copy_detects_short_read_after_a_zero_chunk(tmp_path: Path) -> None:
+    disk = tmp_path / "disk.raw"
+    disk.write_bytes(b"previous disk")
+    chunk = bytes(1024 * 1024)
+    with pytest.raises(SystemExit, match="unexpected EOF"):
+        with MODULE.atomic_output(disk) as output:
+            MODULE._copy_sparse_image(io.BytesIO(chunk), output, len(chunk) + 1, disk)
+    assert disk.read_bytes() == b"previous disk"
+    assert list(tmp_path.iterdir()) == [disk]
 
 
 def test_copy_range_reuses_existing_destination_when_not_forced(tmp_path: Path) -> None:
@@ -910,6 +1050,54 @@ def test_dump_boot_file_replaces_existing_destination(monkeypatch, tmp_path: Pat
         ["/sbin/debugfs", "-R", f"dump -p /boot/vmlinuz-cloud {destination}", str(rootfs)]
     ]
 
+
+def test_copy_range_preserves_sparse_partition_at_unaligned_offset(tmp_path: Path) -> None:
+    source = tmp_path / "disk.raw"
+    destination = tmp_path / "rootfs.ext4"
+    offset, length = 137, 7 * 1024 * 1024 + 19
+    expected = bytearray(length)
+    with source.open("wb") as disk:
+        disk.write(b"p" * offset)
+        for pos, data in [(7, b"begin"), (4 * 1024 * 1024 + 33, b"interior")]:
+            disk.seek(offset + pos)
+            disk.write(data)
+            expected[pos:pos + len(data)] = data
+        disk.seek(offset + length)
+        disk.write(b"outside")
+
+    MODULE.copy_range(source, destination, offset, length, force=True)
+
+    assert destination.read_bytes() == expected
+    # The source doubles as a probe for sparse-file allocation on this filesystem.
+    if getattr(source.stat(), "st_blocks", length) * 512 < length // 2:
+        assert destination.stat().st_blocks * 512 < length
+
+
+def test_copy_range_at_eof_can_publish_an_empty_file(tmp_path: Path) -> None:
+    source = tmp_path / "disk.raw"
+    destination = tmp_path / "rootfs.ext4"
+    source.write_bytes(b"source")
+    destination.write_bytes(b"old filesystem")
+
+    MODULE.copy_range(source, destination, source.stat().st_size, 0, force=True)
+
+    assert destination.read_bytes() == b""
+
+
+@pytest.mark.parametrize(("offset", "length"), [(-1, 1), (1, -1), (1, 8)])
+def test_copy_range_invalid_or_truncated_input_keeps_previous_output(
+    tmp_path: Path, offset: int, length: int
+) -> None:
+    source = tmp_path / "disk.raw"
+    destination = tmp_path / "rootfs.ext4"
+    source.write_bytes(b"abc")
+    destination.write_bytes(b"previous filesystem")
+
+    with pytest.raises(SystemExit):
+        MODULE.copy_range(source, destination, offset, length, force=True)
+
+    assert destination.read_bytes() == b"previous filesystem"
+    assert set(tmp_path.iterdir()) == {source, destination}
 
 
 

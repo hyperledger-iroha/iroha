@@ -20,6 +20,8 @@ upgrade of finding 1 and the registration of finding 3 succeed (`upgrade_succeed
 
 ## 1. Version changes leave the published runtime row behind
 
+**Pending** on 2026-12-02. The historical rollback control restored a deployment that lacked a published runtime row. That run leaves restoration with a previously published row open. [Historical run at `87642c4f2a`](../../../artifacts/repro-20261201/soracloud.log#L704)
+
 `write_soracloud_runtime_state` (`crates/iroha_core/src/smartcontracts/isi/soracloud.rs:5009`)
 stores one row per service for the active revision. `admit_bundle` (upgrade),
 `RollbackSoracloudService` and the automatic rollback of `AdvanceSoracloudRollout` change
@@ -35,6 +37,8 @@ publishes a row for `V2`, the world is rejected. The counterexamples
 Fix: remove the service's runtime row in the instruction that changes the active revision.
 
 ## 2. Version changes leave application topologies behind
+
+**Pending** on 2026-12-02. The existing topology test advanced the application revision while keeping its service revision fixed. Restore after a change to the referenced service remains open. [Historical run at `87642c4f2a`](../../../artifacts/repro-20261201/soracloud.log#L468)
 
 `SoraAppInfraStateV1` pins service versions and manifest hashes; restore re-checks them against the
 active deployments (`deserialize_world.rs:495`). Upgrading or rolling back a referenced service
@@ -75,6 +79,8 @@ Fix: drop the id-format rule from restore (uniqueness is already enforced), or d
 handler.
 
 ## 5. Rolling back an Inrou service strands its placement
+
+**Pending** on 2026-12-02. The existing upgrade test preserved placement and lease state. The rollback control did not inspect placement. [Historical run at `87642c4f2a`](../../../artifacts/repro-20261201/soracloud.log#L195)
 
 `admit_bundle` carries the placement record to the new revision and reconciles.
 `RollbackSoracloudService` (`soracloud.rs:10159`) does neither, so the record of the abandoned
@@ -117,6 +123,8 @@ Fix: drop the cap (refunds are paid by joiners, not from the member's own paymen
 leaving member's remaining share.
 
 ## 8. Shared-lease proration ignores the asset's numeric specification
+
+**Reproduced** by `isi_findings::shared_lease_proration_ignores_the_assets_numeric_specification` on 2026-12-02 in the shared checkout at `46bf38daa8`. Two members joined using whole units. The third join returned `AssetNumericSpec` with scale 9 for an integer asset. The member count stayed at two and the entrant retained its balance.
 
 `prorated_window_fee` and `divide_quantity_by_member_count` round at `scale().max(9)`
 (`soracloud.rs:7397` and `7418`). For an asset with fewer decimals the refund movement is refused by

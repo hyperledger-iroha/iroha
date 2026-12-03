@@ -174,16 +174,28 @@ impl<'state> StateBlock<'state> {
     /// Try the sole publication engine while retaining this original allocation.
     /// Only `Deferred` grants another attempt; callers never mutate a pending owner.
     pub(crate) fn try_publish(&mut self) -> StatePublicationOutcome {
-        self.try_publish_inner()
+        self.try_publish_inner(None)
+    }
+
+    /// Publish State and retire the certified block's exact queue fee holds before a
+    /// reader can pair its debited balances with the preceding queue reservations.
+    pub(crate) fn try_publish_with_queue_fees(
+        &mut self,
+        fees: Option<(&crate::queue::Queue, &[HashOf<TransactionEntrypoint>])>,
+    ) -> StatePublicationOutcome {
+        self.try_publish_inner(fees)
     }
 
     /// Existing consuming callers explicitly abandon their original on any refusal.
     /// This convenience delegates once to the same engine used by native retry.
     pub(super) fn commit_inner(mut self) -> Result<(), TransactionsBlockError> {
-        self.try_publish_inner().into_result()
+        self.try_publish_inner(None).into_result()
     }
 
-    fn try_publish_inner(&mut self) -> StatePublicationOutcome {
+    fn try_publish_inner(
+        &mut self,
+        fees: Option<(&crate::queue::Queue, &[HashOf<TransactionEntrypoint>])>,
+    ) -> StatePublicationOutcome {
         let mut original = self
             .publication
             .take()
@@ -225,7 +237,7 @@ impl<'state> StateBlock<'state> {
             execution.with_scope(|_| {
                 membership.with_scope(|_| {
                     hashes.with_scope(|_| {
-                        let mut result = self.attempt_original_publication(&mut original);
+                        let mut result = self.attempt_original_publication(&mut original, fees);
                         if original.world_suspended && !original.irreversible {
                             // Attempt guards are gone. Recover all partial reacquisitions
                             // before retiring any actual original release notification.
@@ -349,6 +361,7 @@ impl<'state> StateBlock<'state> {
     fn attempt_original_publication(
         &mut self,
         original: &mut StatePublication<'state>,
+        fees: Option<(&crate::queue::Queue, &[HashOf<TransactionEntrypoint>])>,
     ) -> Result<(), TransactionsBlockError> {
         self.require_storage_admission()
             .map_err(TransactionsBlockError::LocalStateStorage)?;
@@ -557,8 +570,14 @@ impl<'state> StateBlock<'state> {
             // through the World tail, then joins the complete immutable freeze.
             tx_validate_result?;
         }
+        let mut admission_fence = Some(lifecycle_fence);
         let autoscale_lifecycle_guard = if pending_autoscale_lifecycle.is_some() {
-            Some(lifecycle_fence.lock())
+            Some(
+                admission_fence
+                    .take()
+                    .expect("original lifecycle fence")
+                    .lock(),
+            )
         } else {
             None
         };
@@ -949,6 +968,13 @@ impl<'state> StateBlock<'state> {
         }
         {
             let state_write_lock_wait_start = Instant::now();
+            // Live queue admission acquires this fence before its State view and holds it
+            // through fee reservation. An earlier view cannot consume the released holds.
+            // Reuse an autoscale owner already retained for this publication.
+            let _fee_admission = fees
+                .filter(|(_, hashes)| !hashes.is_empty())
+                .and_then(|_| admission_fence.take())
+                .map(|fence| fence.lock());
             let _state_write_lock = write_fence.lock();
             let state_write_lock_wait =
                 preflight_state_write_lock_wait + state_write_lock_wait_start.elapsed();
@@ -1051,6 +1077,11 @@ impl<'state> StateBlock<'state> {
             // Hash predecessor acquisition completed before this visibility interval.
             // All original World writes publish under the same State generation.
             world.publish_prepared();
+            // Only this fee ledger mutex is taken here. It requires no State read,
+            // queue resident retirement, notification, or archive operation.
+            if let Some((queue, hashes)) = fees {
+                queue.release_published_fees(hashes);
+            }
             let world_hold = world_start.elapsed();
             let block_hashes_start = Instant::now();
             block_hashes.publish_prepared();

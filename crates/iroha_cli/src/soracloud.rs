@@ -128,12 +128,13 @@ use reqwest::{
     header::{self, HeaderValue},
 };
 use sorafs_car::{
-    CarBuildPlan, CarChunk, CarStreamingWriter, CarWriter, ChunkStore, DirectoryPayload, FilePlan,
+    CarBuildPlan, CarChunk, CarStreamingWriter, CarWriter, DirectoryPayload, FilePlan,
     PayloadSource,
     bundle_archive::{
         BUNDLE_ARCHIVE_PROTOCOL_MAX_COMPRESSED_BYTES, BundleArchiveFile, write_gzip_ustar,
     },
     compute_por_root,
+    payload_verifier::por_commitment,
     verifier::CarVerifier,
 };
 use sorafs_manifest::{
@@ -524,7 +525,6 @@ const TAIRA_INROU_STAGE_GUEST_MANIFEST_FILE_V1: &str = "manifests/aarch64.to";
 const TAIRA_INROU_STAGE_DISCOVERY_MANIFEST_FILE_V1: &str = "manifests/discovery.to";
 const TAIRA_INROU_STAGE_SOURCE_MANIFEST_MAX_BYTES_V1: u64 = 1024 * 1024;
 const TAIRA_INROU_STAGE_MAX_GUEST_BYTES_V1: u64 = defaults::taira::INROU_GUEST_IMAGE_MAX_BYTES;
-const TAIRA_INROU_STAGE_STREAM_BUFFER_BYTES: usize = 1024 * 1024;
 const TAIRA_INROU_CANARY_SERVICE_NAME_V1: &str = "taira_inrou_canary";
 const TAIRA_INROU_CANARY_SERVICE_VERSION_PREFIX_V1: &str = "artifact-";
 const TAIRA_INROU_CANARY_ROUTE_HOST_V1: &str = "taira.sora.org";
@@ -8084,127 +8084,25 @@ fn taira_streaming_directory_plan(
 ) -> Result<CarBuildPlan> {
     let logical_paths = taira_stage_logical_member_paths(member_paths)?;
     let mut provisional_files = Vec::with_capacity(logical_paths.len());
-    let mut file_sizes = Vec::with_capacity(logical_paths.len());
-    for logical_path in &logical_paths {
+    for logical_path in logical_paths {
         let metadata =
-            taira_direct_member_metadata(root, logical_path, "Taira guest-image member")?;
-        file_sizes.push(metadata.len());
+            taira_direct_member_metadata(root, &logical_path, "Taira guest-image member")?;
         provisional_files.push(FilePlan {
-            path: logical_path.clone(),
+            path: logical_path,
             first_chunk: 0,
             chunk_count: 0,
             size: metadata.len(),
         });
     }
-    let total_bytes = taira_stage_guest_total_bytes(file_sizes.iter().copied())?;
+    let total_bytes =
+        taira_stage_guest_total_bytes(provisional_files.iter().map(|file| file.size))?;
     let mut source = DirectoryPayload::new(root, &provisional_files)
         .wrap_err("open exact Taira guest-image directory payload")?;
-    let mut chunks = Vec::new();
-    let mut files = Vec::with_capacity(provisional_files.len());
-    let mut payload_hasher = blake3::Hasher::new();
-    let mut global_offset = 0_u64;
-    let mut read_buffer = vec![0_u8; TAIRA_INROU_STAGE_STREAM_BUFFER_BYTES];
-    for provisional in provisional_files {
-        let first_chunk = chunks.len();
-        let mut local_offset = 0_u64;
-        let mut emitted_offset = 0_usize;
-        let mut pending = Vec::with_capacity(
-            TAIRA_INROU_STAGE_STREAM_BUFFER_BYTES.saturating_add(profile.max_size),
-        );
-        let mut chunker = sorafs_chunker::Chunker::try_with_profile(profile)
-            .wrap_err("construct Taira guest-image streaming chunker")?;
-        while local_offset < provisional.size {
-            let count =
-                usize::try_from((provisional.size - local_offset).min(read_buffer.len() as u64))
-                    .map_err(|_| eyre!("Taira guest-image member length exceeds host width"))?;
-            PayloadSource::read_exact(
-                &mut source,
-                global_offset + local_offset,
-                &mut read_buffer[..count],
-            )
-            .map_err(|error| eyre!("read exact Taira guest-image member bytes: {error}"))?;
-            payload_hasher.update(&read_buffer[..count]);
-            pending.extend_from_slice(&read_buffer[..count]);
-            let mut boundaries = Vec::new();
-            chunker.feed(&read_buffer[..count], |boundary| boundaries.push(boundary));
-            let mut consumed = 0_usize;
-            for boundary in boundaries {
-                if boundary.offset != emitted_offset {
-                    return Err(eyre!(
-                        "Taira guest-image streaming chunker emitted non-contiguous geometry"
-                    ));
-                }
-                let end = consumed
-                    .checked_add(boundary.length)
-                    .ok_or_else(|| eyre!("Taira guest-image chunk length overflow"))?;
-                let bytes = pending.get(consumed..end).ok_or_else(|| {
-                    eyre!("Taira guest-image chunk exceeded the bounded streaming buffer")
-                })?;
-                chunks.push(CarChunk {
-                    offset: global_offset + boundary.offset as u64,
-                    length: u32::try_from(boundary.length)
-                        .map_err(|_| eyre!("Taira guest-image chunk length exceeds u32"))?,
-                    digest: blake3::hash(bytes).into(),
-                });
-                emitted_offset = emitted_offset
-                    .checked_add(boundary.length)
-                    .ok_or_else(|| eyre!("Taira guest-image emitted offset overflow"))?;
-                consumed = end;
-            }
-            if consumed != 0 {
-                pending.drain(..consumed);
-            }
-            local_offset = local_offset
-                .checked_add(count as u64)
-                .ok_or_else(|| eyre!("Taira guest-image local offset overflow"))?;
-        }
-        if provisional.size != 0 {
-            let mut boundaries = Vec::new();
-            chunker.finish(|boundary| boundaries.push(boundary));
-            for boundary in boundaries {
-                if boundary.offset != emitted_offset || pending.len() != boundary.length {
-                    return Err(eyre!(
-                        "Taira guest-image streaming chunker final geometry is not canonical"
-                    ));
-                }
-                chunks.push(CarChunk {
-                    offset: global_offset + boundary.offset as u64,
-                    length: u32::try_from(boundary.length)
-                        .map_err(|_| eyre!("Taira guest-image chunk length exceeds u32"))?,
-                    digest: blake3::hash(&pending).into(),
-                });
-                emitted_offset = emitted_offset
-                    .checked_add(boundary.length)
-                    .ok_or_else(|| eyre!("Taira guest-image emitted offset overflow"))?;
-                pending.clear();
-            }
-        }
-        if emitted_offset as u64 != provisional.size || !pending.is_empty() {
-            return Err(eyre!(
-                "Taira guest-image streaming chunker did not cover one member exactly"
-            ));
-        }
-        files.push(FilePlan {
-            path: provisional.path,
-            first_chunk,
-            chunk_count: chunks.len() - first_chunk,
-            size: provisional.size,
-        });
-        global_offset = global_offset
-            .checked_add(provisional.size)
-            .ok_or_else(|| eyre!("Taira guest-image global offset overflow"))?;
-    }
-    PayloadSource::ensure_exhausted(&mut source, total_bytes)
-        .map_err(|error| eyre!("validate exact Taira guest-image source: {error}"))?;
-    let plan = CarBuildPlan {
-        chunk_profile: profile,
-        payload_digest: payload_hasher.finalize(),
-        content_length: total_bytes,
-        chunks,
-        files,
-    };
-    plan.validate()
-        .wrap_err("validate canonical Taira guest-image streaming plan")?;
+    let mut reader = TairaSequentialPayloadReader::new(&mut source, total_bytes);
+    let plan = CarBuildPlan::from_payload_reader(profile, provisional_files, &mut reader)
+        .wrap_err("build canonical Taira guest-image streaming plan")?;
+    // Logical EOF alone cannot detect replacement or growth of a retained member.
+    reader.finish()?;
     Ok(plan)
 }
 fn taira_stage_manifest(
@@ -8241,6 +8139,15 @@ fn taira_stage_manifest(
         },
     )
 }
+fn taira_stage_por_root(plan: &CarBuildPlan, source: &mut impl PayloadSource) -> Result<[u8; 32]> {
+    // Keep the ingest bound for the stores that receive this artifact.
+    plan.validate_for_ingest()?;
+    let mut reader = TairaSequentialPayloadReader::new(source, plan.content_length);
+    let (root, _) = por_commitment(plan, &mut reader)?;
+    // The reader's logical EOF precedes the source's final inventory and identity checks.
+    reader.finish()?;
+    Ok(root)
+}
 fn taira_stage_directory_manifest(
     plan: &CarBuildPlan,
     payload_dir: &Path,
@@ -8265,12 +8172,8 @@ fn taira_stage_directory_manifest(
         .wrap_err_with(|| format!("finish staged {description} CAR source"))?;
     let mut por_source = DirectoryPayload::new(payload_dir, &plan.files)
         .wrap_err_with(|| format!("open staged {description} PoR source"))?;
-    let mut store = ChunkStore::with_profile(plan.chunk_profile);
-    store
-        .ingest_plan_source(plan, &mut por_source)
+    let por_root = taira_stage_por_root(plan, &mut por_source)
         .wrap_err_with(|| format!("compute staged {description} PoR root"))?;
-    PayloadSource::ensure_exhausted(&mut por_source, plan.content_length)
-        .map_err(|error| eyre!("validate staged {description} PoR source: {error}"))?;
     let root_cid = car_stats
         .root_cids
         .first()
@@ -8286,7 +8189,7 @@ fn taira_stage_directory_manifest(
         .dag_codec(DagCodecId(car_stats.dag_codec))
         .chunking_profile(ChunkingProfileV1::from_descriptor(descriptor))
         .chunk_digest_sha3_256(compute_chunk_digest_sha3(&plan.chunks))
-        .por_root(*store.por_tree().root())
+        .por_root(por_root)
         .content_length(plan.content_length)
         .car_digest(*car_stats.car_archive_digest.as_bytes())
         .car_size(car_stats.car_size)
@@ -10097,13 +10000,9 @@ fn load_and_verify_taira_stage_directory_manifest(
     }
     let mut por_source = DirectoryPayload::new(payload_dir, &plan.files)
         .wrap_err_with(|| format!("open staged {description} PoR verification source"))?;
-    let mut store = ChunkStore::with_profile(plan.chunk_profile);
-    store
-        .ingest_plan_source(plan, &mut por_source)
-        .wrap_err_with(|| format!("rebuild staged {description} PoR tree"))?;
-    PayloadSource::ensure_exhausted(&mut por_source, plan.content_length)
-        .map_err(|error| eyre!("validate staged {description} PoR source: {error}"))?;
-    if store.por_tree().root() != &built.manifest.por_root {
+    let por_root = taira_stage_por_root(plan, &mut por_source)
+        .wrap_err_with(|| format!("rebuild staged {description} PoR root"))?;
+    if por_root != built.manifest.por_root {
         return Err(eyre!(
             "staged {description} PoR root does not match the exact directory payload"
         ));

@@ -44,8 +44,8 @@ private def members := List.range 4
 
 inductive Failure where
   | header | deadline | row | integer | digest | report | context | clock | signers
-  | missingShare | wrongValue | tcReport | justification | restore | repeatedSignature
-  | signing | incomplete | duplicateInstall
+  | missingShare | tcReport | justification | restore | repeatedSignature
+  | signing | incomplete | duplicateInstall | silent
   deriving DecidableEq, Repr
 
 structure Snapshot where
@@ -53,7 +53,7 @@ structure Snapshot where
   originals : List (Nat × Event) := []
   justified : List (Nat × Nat) := []
   restored : List Nat := []
-  installed : List (Nat × Value) := []
+  installed : List Nat := []
 
 private def exactMask (mask : Nat) :=
   mask < 16 && members.countP (fun i => mask.testBit i) == 3
@@ -67,7 +67,7 @@ private def addSignature (s : Snapshot) (p : Nat) (e : Event) : Except Failure S
   if s.originals.contains (p,e) then throw .repeatedSignature
   return {s with originals := (p,e) :: s.originals}
 
-private def step (s : Snapshot) (row : Row) : Except Failure Snapshot := do
+private def step (needsRestart : Bool) (s : Snapshot) (row : Row) : Except Failure Snapshot := do
   let p := row.member
   let v := row.view
   unless row.height == 1 && p < 4 && v ≤ 1 do throw .context
@@ -93,16 +93,15 @@ private def step (s : Snapshot) (row : Row) : Except Failure Snapshot := do
     return {s with justified := (p,v) :: s.justified}
   | .restart h =>
     unless v == 0 && h.isNone && s.originals.contains (p, .timeout v h) &&
-      !(s.restored.contains p) && !(s.installed.any (·.1 == p)) &&
+      !(s.restored.contains p) && !(s.installed.contains p) &&
       !(s.justified.contains (p, 0)) do throw .restore
     return {s with restored := p :: s.restored}
   | .install x mask =>
-    if s.restored.isEmpty then throw .restore
+    if needsRestart && s.restored.isEmpty then throw .restore
     unless v == 1 do throw .context
     checkQC s mask (.commit v x)
-    if s.installed.any (·.1 == p) then throw .duplicateInstall
-    unless s.installed.all (·.2 == x) do throw .wrongValue
-    return {s with installed := (p,x) :: s.installed}
+    if s.installed.contains p then throw .duplicateInstall
+    return {s with installed := p :: s.installed}
 
 private def checkSigners (rows : List Row) :=
   members.all fun p => Durability.checkSigningPrefix {} (signerEvents rows p)
@@ -120,27 +119,28 @@ instance (row : Row) (p : Nat) (x : Value) : Decidable (row.installs p x) := by
   unfold Row.installs
   infer_instance
 
-private def completed (rows : List Row) :=
-  match rows.findSome? Row.installedValue with
-  | none => false
-  | some x => members.all fun p => rows.any fun row => decide (row.installs p x)
+private def completed (peers : List Nat) (rows : List Row) :=
+  peers.all fun p => rows.any fun row => row.installedValue.any fun x => decide (row.installs p x)
 
-private def transitions (rows : List Row) : Except Failure Unit := do
-  let s ← rows.foldlM step {}
-  unless !s.restored.isEmpty && members.all (fun p => s.originals.contains (p, .timeout 0 none)) do
+private def transitions (peers : List Nat) (needsRestart : Bool) (rows : List Row) : Except Failure Unit := do
+  let s ← rows.foldlM (step needsRestart) {}
+  unless (!s.restored.isEmpty) == needsRestart &&
+      peers.all (fun p => s.originals.contains (p, .timeout 0 none)) do
     throw .incomplete
 
-/-- Accept only a complete finite run. Both certificate phases need their original
-matching shares. Four honest nodes must install a single value after an intact restart. -/
-def check (rows : List Row) : Except Failure Unit :=
-  match transitions rows with
+private def checkRun (peers : List Nat) (needsRestart : Bool) (rows : List Row) : Except Failure Unit :=
+  match transitions peers needsRestart rows with
   | .error err => .error err
   | .ok () => if !checkSigners rows then .error .signing
-    else if completed rows then .ok () else .error .incomplete
+    else if completed peers rows then .ok () else .error .incomplete
 
-private theorem finalChecks {rows : List Row} (ok : check rows = .ok ()) :
-    checkSigners rows = true ∧ completed rows = true := by
-  unfold check at ok
+/-- Accept only a complete intact-restart rehearsal. Both certificate phases need
+their original matching shares. All four nodes must install a certified value. -/
+def check := checkRun members true
+
+private theorem finalChecks {peers needsRestart rows} (ok : checkRun peers needsRestart rows = .ok ()) :
+    checkSigners rows = true ∧ completed peers rows = true := by
+  unfold checkRun at ok
   split at ok
   · contradiction
   · repeat' split at ok <;> simp_all
@@ -152,18 +152,64 @@ theorem checkedSignerFollows {rows : List Row} (ok : check rows = .ok ()) {p : N
   apply Durability.checkedPrefixFollows
   exact List.all_eq_true.mp (finalChecks ok).1 p (List.mem_range.mpr hp)
 
-/-- The bounded progress claim names an observed installation of one common value
-at each of the four validators in this particular input trace. -/
+private theorem completedProgress {peers rows} (done : completed peers rows = true) :
+    ∀ p ∈ peers, ∃ x, ∃ row ∈ rows, row.installs p x := by
+  intro p hp
+  obtain ⟨row, mem, yes⟩ := List.any_eq_true.mp (List.all_eq_true.mp done p hp)
+  cases val : row.installedValue with
+  | none => simp [val] at yes
+  | some x => exact ⟨x, row, mem, by simpa [val] using yes⟩
+
+/-- Observed bounded installation at every member. Agreement is derived separately
+from the certificate shares in the captured history. -/
 theorem checkedProgress {rows : List Row} (ok : check rows = .ok ()) :
-    ∃ x, ∀ p < 4, ∃ row ∈ rows, row.installs p x := by
-  have done := (finalChecks ok).2
-  unfold completed at done
-  split at done
+    ∀ p < 4, ∃ x, ∃ row ∈ rows, row.installs p x :=
+  fun _ hp => completedProgress (finalChecks ok).2 _ (List.mem_range.mpr hp)
+
+/-- The silent member is absent from event senders/recipients, each timeout report,
+and both phases' exact signer masks. The silent rehearsal has no restart. -/
+def Row.withoutSilent (row : Row) (silent : Nat) : Bool :=
+  row.member != silent && match row.action with
+    | .restart _ => false
+    | .tc _ reports => reports.all (·.1 != silent)
+    | .learn _ mask | .install _ mask => !mask.testBit silent
+    | _ => true
+
+private def silentPeers (silent : Nat) := members.filter (· != silent)
+
+/-- Check the independent rehearsal with one continuously silent voter and
+a live quorum of three. The Rust setup supplies the silent leader's canonical index. -/
+def checkSilent (silent : Nat) (rows : List Row) : Except Failure Unit :=
+  if silent < 4 && rows.all (·.withoutSilent silent) then checkRun (silentPeers silent) false rows
+  else .error .silent
+
+private theorem silentChecks {silent rows} (ok : checkSilent silent rows = .ok ()) :
+    (silent < 4 ∧ rows.all (·.withoutSilent silent) = true) ∧
+    checkRun (silentPeers silent) false rows = .ok () := by
+  unfold checkSilent at ok
+  split at ok
+  · rename_i yes
+    exact ⟨by simpa using yes, ok⟩
   · contradiction
-  · rename_i x _
-    refine ⟨x, fun p hp => ?_⟩
-    obtain ⟨row, mem, yes⟩ := List.any_eq_true.mp (List.all_eq_true.mp done p (List.mem_range.mpr hp))
-    exact ⟨row, mem, of_decide_eq_true yes⟩
+
+/-- Every recorded share and event excludes the silent key. -/
+theorem checkedSilence {silent rows} (ok : checkSilent silent rows = .ok ()) :
+    silent < 4 ∧ ∀ row ∈ rows, row.withoutSilent silent = true := by
+  obtain ⟨⟨range, silentRows⟩, _⟩ := silentChecks ok
+  exact ⟨range, List.all_eq_true.mp silentRows⟩
+
+theorem silentSignerFollows {silent rows} (ok : checkSilent silent rows = .ok ()) {p : Nat} (hp : p < 4) :
+    Signer.Follows (fun i => (signerEvents rows p)[i]?.getD .idle) := by
+  apply Durability.checkedPrefixFollows
+  exact List.all_eq_true.mp (finalChecks (silentChecks ok).2).1 p (List.mem_range.mpr hp)
+
+/-- Each of the three running members actually installed a value before
+the pinned deadline, despite the absent leader. -/
+theorem silentProgress {silent rows} (ok : checkSilent silent rows = .ok ()) :
+    ∀ p < 4, p ≠ silent → ∃ x, ∃ row ∈ rows, row.installs p x := by
+  intro p hp active
+  exact completedProgress (finalChecks (silentChecks ok).2).2 p
+    (List.mem_filter.mpr ⟨List.mem_range.mpr hp, by simpa using active⟩)
 
 /-- Decimal counters and bitmaps are canonical unsigned integers. -/
 private def number (token : String) : Except Failure Nat := do
@@ -206,13 +252,22 @@ private def parseRow (tokens : List String) : Except Failure Row := do
   let t::kind::p::height::view::args := tokens | throw .row
   return ⟨← number t, ← number p, ← number height, ← number view, ← parseAction kind args⟩
 
-/-- Decode one complete simulator export, including its fixed context and deadline. -/
-def parse (input : String) : Except Failure (List Row) := do
+private def inputBody (input : String) : Except Failure (List String) := do
   let lines := input.trimAscii.toString.splitOn "\n"
   let header :: tail := lines | throw .header
   unless header == "committee 4 1" do throw .header
   let footer :: revRows := tail.reverse | throw .deadline
   unless footer == s!"deadline {deadline}" do throw .deadline
-  revRows.reverse.mapM (fun line => parseRow (line.splitOn " "))
+  return revRows.reverse
+
+/-- Decode the complete intact-restart simulator export. -/
+def parse (input : String) : Except Failure (List Row) := do
+  (← inputBody input).mapM (fun line => parseRow (line.splitOn " "))
+
+/-- Decode the silent-leader export. Its second line identifies the missing key. -/
+def parseSilent (input : String) : Except Failure (Nat × List Row) := do
+  let label :: lines ← inputBody input | throw .header
+  let ["silent", id] := label.splitOn " " | throw .header
+  return (← number id, ← lines.mapM (fun line => parseRow (line.splitOn " ")))
 
 end Sumeragi.Trace

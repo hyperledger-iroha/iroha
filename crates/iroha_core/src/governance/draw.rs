@@ -154,7 +154,7 @@ pub(crate) fn derive_bounded_body_plan_v1(
 /// when no supplied cap admits an allocation.
 fn bounded_plan_from_rankings(
     sizing: &dyn ParliamentDrawSizingV1,
-    candidates: &[&AccountId],
+    candidates: &CandidateSnapshot<'_>,
     bodies: &[ParliamentBody],
     rankings: &[Vec<usize>],
     pulse_height: u64,
@@ -185,12 +185,41 @@ fn bounded_plan_from_rankings(
     })
 }
 
-/// Borrow each distinct account in canonical order without copying its public key.
-fn candidate_snapshot(candidates: &[AccountId]) -> Vec<&AccountId> {
+/// Canonical account order for positional rankings and roster reconstruction.
+enum CandidateSnapshot<'a> {
+    Borrowed(&'a [AccountId]),
+    Sorted(Vec<&'a AccountId>),
+}
+
+impl CandidateSnapshot<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(accounts) => accounts.len(),
+            Self::Sorted(accounts) => accounts.len(),
+        }
+    }
+}
+
+impl std::ops::Index<usize> for CandidateSnapshot<'_> {
+    type Output = AccountId;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        match self {
+            Self::Borrowed(accounts) => &accounts[index],
+            Self::Sorted(accounts) => accounts[index],
+        }
+    }
+}
+
+/// Borrow a strictly increasing snapshot directly, or sort and deduplicate references.
+fn candidate_snapshot(candidates: &[AccountId]) -> CandidateSnapshot<'_> {
+    if candidates.windows(2).all(|pair| pair[0] < pair[1]) {
+        return CandidateSnapshot::Borrowed(candidates);
+    }
     let mut snapshot: Vec<_> = candidates.iter().collect();
     snapshot.sort_unstable();
     snapshot.dedup();
-    snapshot
+    CandidateSnapshot::Sorted(snapshot)
 }
 
 /// `rankings[body_index][rank]` is a position in the common candidate snapshot.
@@ -200,7 +229,7 @@ fn body_rankings(
     network_id: &NetworkId,
     epoch: u64,
     beacon: &[u8; 32],
-    candidates: &[&AccountId],
+    candidates: &CandidateSnapshot<'_>,
     bodies: &[ParliamentBody],
 ) -> Vec<Vec<usize>> {
     let limit = ranking_limit(sizing, candidates.len(), bodies);
@@ -220,7 +249,7 @@ fn body_rankings(
 /// cap.
 fn exact_body_plan_with_cap(
     sizing: &dyn ParliamentDrawSizingV1,
-    candidates: &[&AccountId],
+    candidates: &CandidateSnapshot<'_>,
     bodies: &[ParliamentBody],
     rankings: &[Vec<usize>],
     pulse_height: u64,
@@ -323,7 +352,7 @@ fn derive_body_plan(
     network_id: &NetworkId,
     epoch: u64,
     beacon: &[u8; 32],
-    candidates: &[&AccountId],
+    candidates: &CandidateSnapshot<'_>,
     bodies: &[ParliamentBody],
     maximum_cap: u32,
 ) -> Option<ParliamentDrawPlan> {
@@ -345,13 +374,25 @@ fn derive_body_plan(
 
 fn try_derive_body_plan_with_cap(
     sizing: &dyn ParliamentDrawSizingV1,
-    candidates: &[&AccountId],
+    candidates: &CandidateSnapshot<'_>,
     bodies: &[ParliamentBody],
     rankings: &[Vec<usize>],
     pulse_height: u64,
     candidate_count: u32,
     assignment_cap: u32,
 ) -> Option<ParliamentDrawPlan> {
+    if assignment_cap == 1
+        && let Some(plan) = disjoint_body_plan(
+            sizing,
+            candidates,
+            bodies,
+            rankings,
+            pulse_height,
+            candidate_count,
+        )
+    {
+        return Some(plan);
+    }
     let cap = usize::try_from(assignment_cap).ok()?;
     let mut loads = vec![0usize; candidates.len()];
     let mut selected = BTreeMap::new();
@@ -393,6 +434,61 @@ fn try_derive_body_plan_with_cap(
     Some(ParliamentDrawPlan {
         rosters,
         assignment_cap,
+    })
+}
+
+/// At cap one every eligible citizen has zero load and zero same-matter overlap.
+/// Take the first free citizens in beacon order, filling all primaries before any
+/// alternates. If a row runs out, let the general matcher try reassignments.
+fn disjoint_body_plan(
+    sizing: &dyn ParliamentDrawSizingV1,
+    candidates: &CandidateSnapshot<'_>,
+    bodies: &[ParliamentBody],
+    rankings: &[Vec<usize>],
+    pulse_height: u64,
+    candidate_count: u32,
+) -> Option<ParliamentDrawPlan> {
+    let mut occupied = vec![0u64; candidates.len().div_ceil(64)];
+    let mut take_free = |row: &[usize], target| {
+        let mut seats = Vec::with_capacity(target);
+        for &index in row {
+            if seats.len() == target {
+                break;
+            }
+            let word = &mut occupied[index / 64];
+            let mask = 1u64 << (index % 64);
+            if *word & mask == 0 {
+                *word |= mask;
+                seats.push(candidates[index].clone());
+            }
+        }
+        (seats.len() == target).then_some(seats)
+    };
+
+    let mut rosters = BTreeMap::new();
+    for (index, &body) in bodies.iter().enumerate() {
+        let std::collections::btree_map::Entry::Vacant(entry) = rosters.entry(body) else {
+            return None;
+        };
+        let target = sizing.target_seats(body).min(candidates.len());
+        entry.insert(ParliamentDrawRoster {
+            body,
+            pulse_height,
+            candidate_count,
+            members: take_free(&rankings[index], target)?,
+            alternates: Vec::new(),
+        });
+    }
+    for (body, row) in bodies.iter().zip(rankings) {
+        let roster = rosters.get_mut(body)?;
+        let target = sizing
+            .alternates(*body)
+            .min(candidates.len() - roster.members.len());
+        roster.alternates = take_free(row, target)?;
+    }
+    Some(ParliamentDrawPlan {
+        rosters,
+        assignment_cap: 1,
     })
 }
 
@@ -611,7 +707,7 @@ fn ranked_body_candidates(
     network_id: &NetworkId,
     epoch: u64,
     beacon: &[u8; 32],
-    candidates: &[&AccountId],
+    candidates: &CandidateSnapshot<'_>,
     body: ParliamentBody,
     limit: usize,
 ) -> Vec<usize> {
@@ -626,14 +722,14 @@ fn ranked_body_candidates(
     let seed = sortition::compute_seed(network_id, epoch, beacon, body_seed_domain(body));
     let prefix = score_prefix(body_input_domain(body), &seed);
     let Ok(ranked) = ranked_indices(candidates, limit, |index| {
-        Ok::<_, std::convert::Infallible>(scored_output(&prefix, candidates[index]))
+        Ok::<_, std::convert::Infallible>(scored_output(&prefix, &candidates[index]))
     });
     ranked
 }
 
 /// Score every canonical account in order and keep the exact ranked prefix.
 fn ranked_indices<E>(
-    candidates: &[&AccountId],
+    candidates: &CandidateSnapshot<'_>,
     limit: usize,
     mut score: impl FnMut(usize) -> Result<[u8; 32], E>,
 ) -> Result<Vec<usize>, E> {
@@ -641,7 +737,7 @@ fn ranked_indices<E>(
                    (right_score, right): &([u8; 32], usize)| {
         right_score
             .cmp(left_score)
-            .then_with(|| candidates[*left].cmp(candidates[*right]))
+            .then_with(|| candidates[*left].cmp(&candidates[*right]))
     };
 
     if limit == 0 {
@@ -701,10 +797,39 @@ mod tests {
         assert_eq!(account, expected);
     }
     #[test]
+    fn candidate_snapshot_borrows_strict_order_and_normalizes_other_inputs() {
+        let mut ordered = [mk_account(1), mk_account(2), mk_account(3)];
+        ordered.sort_unstable();
+        for input in [&ordered[..0], &ordered[..1], &ordered[..]] {
+            let snapshot = candidate_snapshot(input);
+            assert!(
+                matches!(&snapshot, CandidateSnapshot::Borrowed(slice) if std::ptr::eq(*slice, input))
+            );
+            assert_eq!(snapshot.len(), input.len());
+            for (index, account) in input.iter().enumerate() {
+                assert!(std::ptr::eq(&snapshot[index], account));
+            }
+        }
+
+        let (first, second, third) = (&ordered[0], &ordered[1], &ordered[2]);
+        for input in [
+            vec![third.clone(), second.clone(), first.clone()],
+            vec![first.clone(), second.clone(), second.clone(), third.clone()],
+        ] {
+            let snapshot = candidate_snapshot(&input);
+            assert!(matches!(snapshot, CandidateSnapshot::Sorted(_)));
+            assert_eq!(snapshot.len(), ordered.len());
+            for (index, account) in ordered.iter().enumerate() {
+                assert_eq!(&snapshot[index], account);
+            }
+        }
+    }
+
+    #[test]
     fn equal_scores_break_ties_by_account_even_for_a_reordered_snapshot() {
-        let accounts: Vec<_> = (1..=3).map(mk_account).collect();
-        let mut candidates = candidate_snapshot(&accounts);
-        candidates.reverse();
+        let mut accounts: Vec<_> = (1..=3).map(mk_account).collect();
+        accounts.sort_unstable_by(|a, b| b.cmp(a));
+        let candidates = CandidateSnapshot::Borrowed(&accounts);
         let scores = [[2; 32], [1; 32], [1; 32]];
         assert_eq!(
             ranked_indices(&candidates, 3, |index| Ok::<_, ()>(scores[index])).unwrap(),
@@ -714,16 +839,16 @@ mod tests {
 
     #[test]
     fn prefixes_match_a_full_sort_at_score_ties_and_batch_boundaries() {
-        let accounts: Vec<_> = (1..=23).map(mk_account).collect();
-        let mut snapshot = candidate_snapshot(&accounts);
-        snapshot.reverse();
+        let mut accounts: Vec<_> = (1..=23).map(mk_account).collect();
+        accounts.sort_unstable_by(|a, b| b.cmp(a));
+        let snapshot = CandidateSnapshot::Borrowed(&accounts);
         for mask in [0, 1, 3, 7, 255] {
             let score = |index: usize| [((index * 37 + 5) & mask) as u8; 32];
             let mut expected: Vec<_> = (0..snapshot.len()).collect();
             expected.sort_by(|&a, &b| {
                 score(b)
                     .cmp(&score(a))
-                    .then_with(|| snapshot[a].cmp(snapshot[b]))
+                    .then_with(|| snapshot[a].cmp(&snapshot[b]))
             });
 
             for limit in 0..=snapshot.len() {
@@ -883,7 +1008,7 @@ mod tests {
             &network_id,
             19,
             &beacon,
-            &accounts.iter().collect::<Vec<_>>(),
+            &CandidateSnapshot::Borrowed(&accounts),
             &PRIMARY_PARLIAMENT_BODIES_V1,
             9,
         )
@@ -936,6 +1061,64 @@ mod tests {
         fn alternates(&self, body: ParliamentBody) -> usize {
             self.0.get(&body).map_or(0, |sizes| sizes.1)
         }
+    }
+
+    #[test]
+    fn disjoint_draw_fills_primaries_before_alternates_across_bitmap_words() {
+        use ParliamentBody::{AgendaCouncil, RulesCommittee};
+
+        let accounts: Vec<_> = (1..=130).map(mk_account).collect();
+        let candidates = candidate_snapshot(&accounts);
+        let bodies = [RulesCommittee, AgendaCouncil];
+        let sizes = Sizes(BTreeMap::from([
+            (RulesCommittee, (2, 2)),
+            (AgendaCouncil, (2, 1)),
+        ]));
+        let rows = [vec![63, 64, 127, 128, 129], vec![64, 65, 127, 128, 0]];
+        let plan = disjoint_body_plan(&sizes, &candidates, &bodies, &rows, 7, 130)
+            .expect("both bodies have enough distinct invitations");
+        assert_eq!(
+            plan.rosters[&RulesCommittee].members,
+            [candidates[63].clone(), candidates[64].clone()]
+        );
+        assert_eq!(
+            plan.rosters[&AgendaCouncil].members,
+            [candidates[65].clone(), candidates[127].clone()]
+        );
+        assert_eq!(
+            plan.rosters[&RulesCommittee].alternates,
+            [candidates[128].clone(), candidates[129].clone()]
+        );
+        assert_eq!(
+            plan.rosters[&AgendaCouncil].alternates,
+            [candidates[0].clone()]
+        );
+        assert_eq!(plan.assignment_cap, 1);
+    }
+
+    #[test]
+    fn disjoint_draw_retries_matching_when_an_alternate_must_move() {
+        use ParliamentBody::{AgendaCouncil, RulesCommittee};
+
+        let accounts = [mk_account(1), mk_account(2)];
+        let candidates = candidate_snapshot(&accounts);
+        let bodies = [RulesCommittee, AgendaCouncil];
+        let sizes = Sizes(BTreeMap::from([
+            (RulesCommittee, (0, 1)),
+            (AgendaCouncil, (0, 1)),
+        ]));
+        let rows = [vec![0, 1], vec![0]];
+        assert!(disjoint_body_plan(&sizes, &candidates, &bodies, &rows, 7, 2).is_none());
+        let plan = try_derive_body_plan_with_cap(&sizes, &candidates, &bodies, &rows, 7, 2, 1)
+            .expect("the first body can move its alternate");
+        assert_eq!(
+            plan.rosters[&RulesCommittee].alternates,
+            [candidates[1].clone()]
+        );
+        assert_eq!(
+            plan.rosters[&AgendaCouncil].alternates,
+            [candidates[0].clone()]
+        );
     }
 
     #[test]
@@ -1016,7 +1199,7 @@ mod tests {
             (ParliamentBody::OversightCommittee, (3, 0)),
             (ParliamentBody::PolicyJury, (3, 0)),
         ]));
-        let accounts: Vec<_> = accounts.iter().collect();
+        let accounts = CandidateSnapshot::Borrowed(&accounts);
         let rankings = vec![vec![0, 1, 2]; bodies.len()];
         assert_eq!(
             try_derive_body_plan_with_cap(&sizes, &accounts, &bodies, &rankings, 7, 3, 5),
@@ -1079,7 +1262,7 @@ mod tests {
         let first_attempt =
             derive_attempt_body_plan_v1(&cfg, &network_id, 29, &pulse, &accounts, &bodies);
         let snapshot: BTreeSet<_> = accounts.iter().cloned().collect();
-        let snapshot_refs: Vec<_> = accounts.iter().collect();
+        let snapshot_refs = CandidateSnapshot::Borrowed(&accounts);
         for body in bodies {
             let ranking = ranked_body_candidates(
                 &network_id,
@@ -1209,7 +1392,7 @@ mod tests {
             &network_id,
             20,
             &beacon,
-            &accounts.iter().collect::<Vec<_>>(),
+            &CandidateSnapshot::Borrowed(&accounts),
             &PRIMARY_PARLIAMENT_BODIES_V1,
             9,
         )
@@ -1320,7 +1503,7 @@ mod tests {
             &network_id,
             21,
             &beacon,
-            &accounts.iter().collect::<Vec<_>>(),
+            &CandidateSnapshot::Borrowed(&accounts),
             &PRIMARY_PARLIAMENT_BODIES_V1,
             9,
         )
@@ -1330,7 +1513,7 @@ mod tests {
             &network_id,
             21,
             &beacon,
-            &accounts.iter().collect::<Vec<_>>(),
+            &CandidateSnapshot::Borrowed(&accounts),
             &PRIMARY_PARLIAMENT_BODIES_V1,
             9,
         )

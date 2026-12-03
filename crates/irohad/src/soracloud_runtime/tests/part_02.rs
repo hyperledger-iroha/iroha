@@ -1031,6 +1031,104 @@ fn operator_preseed_bundle_hydration_requires_exact_iroha_hash() -> Result<()> {
     Ok(())
 }
 #[test]
+fn operator_preseed_cache_requires_both_digests_and_qualified_length() -> Result<()> {
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let store = test_operator_preseed_store(&temp_dir);
+    let qualified = b"manifest-A";
+    let decoy = b"manifest-B";
+    assert_eq!(qualified.len(), decoy.len());
+    let (plan, manifest) = build_sorafs_manifest(qualified)?;
+    let stored = ingest_operator_preseed_payload(&store, &plan, &manifest, qualified)?;
+    let manager = SoracloudRuntimeManager::new(
+        test_runtime_manager_config(temp_dir.path().join("runtime-state")),
+        test_state(),
+    )
+    .with_operator_preseed_store(store, BTreeSet::from([*stored.manifest_digest()]))?;
+    let cache = temp_dir.path().join("bundle");
+    let exact = qualified.len() as u64;
+    fs::write(&cache, qualified)?;
+    #[cfg(unix)]
+    {
+        let (file, _) = open_soracloud_artifact_for_validation(&cache)
+            .map_err(|error| eyre::eyre!(error.message))?;
+        assert!(rustix::fs::fcntl_getfl(&file)?.contains(rustix::fs::OFlags::NONBLOCK));
+    }
+    assert!(manager.cached_artifact_has_operator_preseed_qualification(
+        &cache,
+        Hash::new(qualified),
+        exact,
+    )?);
+    assert!(!manager.cached_artifact_has_operator_preseed_qualification(
+        &cache,
+        Hash::new(qualified),
+        exact - 1,
+    )?);
+    // Correct manifest digest, wrong requested Iroha hash.
+    assert!(!manager.cached_artifact_has_operator_preseed_qualification(
+        &cache,
+        Hash::new(decoy),
+        exact,
+    )?);
+    fs::write(&cache, decoy)?;
+    // Correct requested Iroha hash, wrong manifest digest at the same size.
+    assert!(!manager.cached_artifact_has_operator_preseed_qualification(
+        &cache,
+        Hash::new(decoy),
+        exact,
+    )?);
+    let shorter = &qualified[1..];
+    fs::write(&cache, shorter)?;
+    assert!(!manager.cached_artifact_has_operator_preseed_qualification(
+        &cache,
+        Hash::new(shorter),
+        exact,
+    )?);
+    Ok(())
+}
+
+#[test]
+fn operator_preseed_payload_hashes_exact_bytes_in_bounded_reads() -> Result<()> {
+    struct ShortReader<'a> {
+        unread: &'a [u8],
+        largest_request: usize,
+        interrupt_next: bool,
+    }
+    impl Read for ShortReader<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.largest_request = self.largest_request.max(buffer.len());
+            if std::mem::take(&mut self.interrupt_next) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = buffer.len().min(1009);
+            self.unread.read(&mut buffer[..n])
+        }
+    }
+    let payload: Vec<u8> = (0..(2 * 64 * 1024 + 19)).map(|i| (i % 251) as u8).collect();
+    for size in [0, 1, 64 * 1024 - 1, 64 * 1024, 64 * 1024 + 1, payload.len()] {
+        let bytes = &payload[..size];
+        let mut reader = ShortReader {
+            unread: bytes,
+            largest_request: 0,
+            interrupt_next: true,
+        };
+        let (iroha_hash, manifest_hash) = hash_operator_preseed_payload(&mut reader, size as u64)?;
+        assert_eq!(iroha_hash, Hash::new(bytes));
+        assert_eq!(manifest_hash, *blake3::hash(bytes).as_bytes());
+        assert!(reader.unread.is_empty());
+        assert!(reader.largest_request <= 64 * 1024);
+    }
+    for size in [0, 1, 64 * 1024 + 1] {
+        let mut unread = &payload[..];
+        hash_operator_preseed_payload(&mut unread, size as u64)
+            .expect_err("input extending past the authenticated length must fail");
+        assert_eq!(payload.len() - unread.len(), size + 1);
+    }
+    hash_operator_preseed_payload(&payload[..], payload.len() as u64 + 1)
+        .expect_err("an incomplete payload must fail");
+    Ok(())
+}
+
+#[test]
 fn operator_preseed_inrou_layout_accepts_real_guest_size_without_buffering() -> Result<()> {
     const KERNEL_BYTES: u64 = 27_236_288;
     const ROOTFS_BYTES: u64 = 3_085_959_168;

@@ -8,7 +8,7 @@ namespace Sumeragi.Pacemaker
 
 /-- Strictly uncapped terms of the exact rational progression. Stop before the
 next numerator or denominator would overflow. Division occurs only on emission. -/
-private def belowCap (cap : Nat) : Nat → Nat → Nat → List Nat
+def belowCap (cap : Nat) : Nat → Nat → Nat → List Nat
   | 0, _, _ => []
   | fuel+1, num, den =>
     if num / den < cap then
@@ -23,7 +23,8 @@ structure Timer where
   baseFits : base < 2^64
   capFits : cap ≤ 2^40
 
-private def Timer.table (t : Timer) : List Nat := belowCap t.cap 128 t.base 1
+/-- All uncapped entries shared by the level cap and the timeout lookup. -/
+def Timer.table (t : Timer) : List Nat := belowCap t.cap 128 t.base 1
 
 /-- The last level returns the cap, even if arithmetic stopped the iterator. -/
 def Timer.levelCap (t : Timer) := t.table.length

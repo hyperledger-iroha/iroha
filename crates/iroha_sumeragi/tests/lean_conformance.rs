@@ -1,10 +1,12 @@
-//! Replay the Sumeragi Lean committee and leader-rotation calculations against the Rust core.
+//! Check the Sumeragi Lean signing types, committee thresholds and leader rotation against Rust.
 //! The sim feature provides deterministic signatures. Topology and certificate verification
 //! use the ordinary protocol implementations.
 
 use iroha_sumeragi::{
     crypto::{CertError, Verifier},
-    message::VoteKind,
+    message::{Qc, VoteKind},
+    prepare_admission::ExecutionAdmission,
+    safety::{RecordedVote, SafetyRecord},
     testing::{FakeValidators, TEST_EPOCH},
     topology::Topology,
     types::{Hash32, ValidatorIndex},
@@ -42,6 +44,28 @@ fn cases() -> Vec<Case> {
     assert_eq!(fixture.schema, "sumeragi.lean.conformance.v1");
     assert!(!fixture.cases.is_empty());
     fixture.cases
+}
+
+#[test]
+fn signing_digests_are_structural_byte_arrays() {
+    const ZERO: Hash32 = Hash32([0; 32]);
+    // rustc resolves the public field types and the result of the executor's admission.
+    let _: fn(Hash32) -> [u8; 32] = |Hash32(bytes)| bytes;
+    let _: fn(SafetyRecord) -> Option<RecordedVote> = |record| record.prepare;
+    let _: fn(RecordedVote) -> (u64, Hash32, Hash32) = |v| (v.view, v.block_hash, v.result);
+    let _: fn(Qc) -> (u64, Hash32, Hash32) = |qc| (qc.view, qc.block_hash, qc.result);
+    let _: fn(&ExecutionAdmission) -> Hash32 = ExecutionAdmission::result;
+
+    // A constant pattern requires compiler-derived structural equality for Hash32.
+    assert!(matches!(Hash32([0; 32]), ZERO));
+    for i in 0..32 {
+        let mut bytes = [0; 32];
+        bytes[i] = 1;
+        let changed = Hash32(bytes);
+        assert!(!matches!(changed, ZERO));
+        assert_ne!(changed, ZERO);
+        assert_eq!(changed, Hash32(bytes));
+    }
 }
 
 #[test]

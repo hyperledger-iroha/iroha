@@ -87,9 +87,9 @@ fn isolated_pending_commit_keeps_original_after_physical_would_block() {
         });
         let publications = Cell::new(0);
         let error = worker
-            .commit_with(&block, &qc, |overlay| {
+            .commit_with(&block, &qc, |overlay, fees| {
                 publications.set(publications.get() + 1);
-                overlay.try_publish()
+                overlay.try_publish_with_queue_fees(fees)
             })
             .unwrap_err();
         assert!(
@@ -118,7 +118,7 @@ fn isolated_pending_commit_keeps_original_after_physical_would_block() {
             owner
         );
         let next = worker
-            .commit_with(&block, &qc, |_| {
+            .commit_with(&block, &qc, |_, _| {
                 panic!("the original State already published")
             })
             .unwrap();
@@ -148,7 +148,7 @@ fn isolated_pending_commit_keeps_original_after_physical_would_block() {
         assert_eq!(delivered, event_count);
         assert_eq!(
             worker
-                .commit_with(&block, &qc, |_| panic!("duplicate State publication"))
+                .commit_with(&block, &qc, |_, _| panic!("duplicate State publication"))
                 .unwrap(),
             next
         );

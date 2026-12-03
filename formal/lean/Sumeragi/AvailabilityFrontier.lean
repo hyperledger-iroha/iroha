@@ -8,7 +8,8 @@ namespace Sumeragi.Availability.Frontier
 def countRows (width : Nat) (slots : Slots) (stripe : Nat) : Nat :=
   (List.range width).countP fun i => (slots stripe i).isSome
 
-private theorem length_le_of_distinct_subset {xs ys : List Nat}
+/-- A list of distinct coordinates fits inside any list containing them all. -/
+theorem length_le_of_distinct_subset {xs ys : List Nat}
     (distinct : xs.Nodup) (sub : xs ⊆ ys) : xs.length ≤ ys.length := by
   induction xs generalizing ys with
   | nil => simp
@@ -36,6 +37,17 @@ theorem ready_iff_count {stripes width k slots} : Ready stripes width k slots �
     · simpa [countRows, List.countP_eq_length_filter] using counts s hs
     · intro i hi
       exact ⟨List.mem_range.mp (List.mem_filter.mp hi).1, (List.mem_filter.mp hi).2⟩
+
+/-- A receiver confined to fewer than k coordinates in a single stripe cannot
+complete. Other stripes and the number of duplicate deliveries are unrestricted. -/
+theorem insufficientCoordinates {stripes width k s : Nat} {slots : Slots} {allowed : List Nat}
+    (inside : s < stripes) (short : allowed.length < k)
+    (only : ∀ i, (slots s i).isSome = true → i ∈ allowed) : ¬ Ready stripes width k slots := by
+  intro ready
+  obtain ⟨indices, distinct, enough, present⟩ := ready s inside
+  have size := length_le_of_distinct_subset (ys := allowed) distinct
+    (fun {i} hi => only i (present i hi).2)
+  omega
 
 /-- A fresh slot increases precisely one stripe's count. -/
 private theorem count_put {slots : Slots} {s i : Nat} {bytes : Bytes}

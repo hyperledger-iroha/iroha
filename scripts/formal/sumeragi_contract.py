@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 
 from isi_catalog import CatalogError, rust_item
+from sumeragi_driver_refinement import MODEL as DRIVER_MODEL
+from sumeragi_driver_refinement import sources as driver_sources, wiring_anchors
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / "formal" / "lean" / "sumeragi_anchors.json"
@@ -23,6 +25,7 @@ MANIFEST = ROOT / "formal" / "lean" / "sumeragi_anchors.json"
 # Each group names a reviewed model and the code supplying its concrete inputs
 # and rules. The same handler can discharge obligations for several models.
 MODELS = {
+    DRIVER_MODEL: wiring_anchors(),
     "Sumeragi.AvailabilitySafety": {
         "availability": ("fn validate(", "fn shape(", "fn codec_shape("),
         "availability/artifact": (
@@ -42,15 +45,169 @@ MODELS = {
             "pub fn new(source:", "fn prepare(", "fn push(", "fn reconstruct(",
         ),
     },
-    "Sumeragi.AvailabilityInterpolation": {
+    "Sumeragi.AvailabilityRustRules": {
+        "availability/artifact/acquisition": (
+            "pub fn new(source:", "fn prepare(", "fn verified(", "fn push(", "fn complete(", "fn reconstruct(",
+        ),
+    },
+    "Sumeragi.AvailabilityNativeFrontier": {
+        "availability/artifact": ("impl VerifiedAvailability<'_> {", "impl VerifiedManifest<'_> {"),
+        "availability/artifact/acquisition": ("fn prepare(", "fn push(", "fn reconstruct("),
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn new(payload:", "fn chunk_count(", "fn chunk_range(", "fn stripe_count(",
+        ),
+    },
+    "Sumeragi.AvailabilityFrontierWork": {
+        "availability": ("fn validate(", "fn shape(", "fn codec_shape("),
+        "availability/artifact/acquisition": ("fn prepare(", "fn push("),
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": ("fn new(payload:",),
+    },
+    "Sumeragi.AvailabilityNativeScan": {
+        "availability/artifact/acquisition": ("fn prepare(", "fn push("),
+    },
+    "Sumeragi.AvailabilityNativeBroadcast": {
+        "availability/artifact/acquisition": ("fn push(", "fn reconstruct(", "fn complete("),
+        "availability/artifact/custody": ("fn reconstruct(", "fn finish("),
+        "crates/iroha_core/src/sumeragi/driver/payload_worker.rs": ("fn receive(",),
+    },
+    "Sumeragi.AvailabilitySystematicWeights": {
+        "crates/iroha_primitives/src/erasure/rs16.rs": (
+            "fn systematic_weights(", "fn interpolation_row(", "fn gf_pow(", "fn gf_inv(",
+        ),
+    },
+    "Sumeragi.AvailabilitySelectedWeights": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": ("fn selected_weights(",),
+        "crates/iroha_primitives/src/erasure/rs16/compact/line.rs": ("fn select_basis(",),
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn systematic_weights(", "fn interpolation_row("),
+    },
+    "Sumeragi.AvailabilityWeightBasis": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": ("fn selected_weights(", "fn reconstruct_with_backend("),
+        "crates/iroha_primitives/src/erasure/rs16/compact/line.rs": ("fn select_basis(",),
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn systematic_weights(", "fn interpolation_row("),
+    },
+    "Sumeragi.AvailabilityWeightRules": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": ("fn selected_weights(",),
+        "crates/iroha_primitives/src/erasure/rs16/compact/line.rs": ("fn select_basis(",),
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn systematic_weights(",),
+    },
+    "Sumeragi.AvailabilitySeedBuffer": {
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn systematic_weights(", "fn gf_inv("),
+    },
+    "Sumeragi.AvailabilityWeightCompaction": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": ("fn selected_weights(",),
+    },
+    "Sumeragi.AvailabilityWeightWorkspace": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": ("fn selected_weights(", "fn reconstruct_with_backend("),
+        "crates/iroha_primitives/src/erasure/rs16/compact/line.rs": ("fn select_basis(",),
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn systematic_weights(", "fn interpolation_row("),
+    },
+    "Sumeragi.AvailabilityTrace": {
+        "availability/artifact/acquisition": (
+            "pub fn new(source:", "fn received_rows(", "fn prepare(", "fn push(",
+            "fn reconstruct(", "fn complete(",
+        ),
+        "availability/artifact": ("fn signed_frame(", "impl Fixture {"),
+        "availability/artifact/acquisition/lean_trace": (
+            "fn finish_line(", "fn chunk(", "fn push(", "fn poll(", "fn signed_rows_conform_to_lean(",
+        ),
+    },
+    "Sumeragi.AvailabilityPairRecovery": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn encode_parity_rows(", "fn selected_weights(", "fn reconstruct_with_backend(",
+        ),
+        "crates/iroha_primitives/src/erasure/rs16/compact/line.rs": ("fn select_basis(",),
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn interpolation_row(", "fn gf_pow("),
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("const fn xtime(", "fn combine<'a>("),
+    },
+    "Sumeragi.AvailabilityPairLiveness": {
+        "availability/artifact/acquisition": ("fn push(", "fn reconstruct(", "fn complete("),
+        "crates/iroha_primitives/src/erasure/rs16/compact/line.rs": ("fn select_basis(",),
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": ("fn reconstruct_with_backend(",),
+        "crates/iroha_core/src/sumeragi/driver/payload_worker.rs": ("fn receive(",),
+    },
+    "Sumeragi.AvailabilityPairTrace": {
+        "availability/artifact": ("impl Fixture {", "fn signed_frame("),
+        "availability/artifact/acquisition": ("fn prepare(", "fn push(", "fn complete(", "fn reconstruct("),
+        "availability/artifact/acquisition/lean_trace": (
+            "fn chunk(", "fn push(", "fn poll(", "fn all_signed_row_pairs_conform_to_lean(",
+        ),
+    },
+    "Sumeragi.AvailabilityCompactPair": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn new(payload:", "fn encode_with_backend(", "fn encode_parity_rows(",
+            "fn selected_weights(", "fn reconstruct_with_backend(",
+        ),
         "crates/iroha_primitives/src/erasure/rs16.rs": (
             "fn gf_pow(", "fn systematic_weights(", "fn interpolation_row(", "fn prepare(",
+        ),
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": (
+            "const fn xtime(", "fn combine<'a>(", "fn scalar(",
+        ),
+    },
+    "Sumeragi.AvailabilityInterpolation": {
+        "crates/iroha_primitives/src/erasure/rs16.rs": (
+            "const FIELD_POLY:", "const FIELD_ORDER:", "const FIELD_MASK:", "const ORDER_MINUS_ONE:",
+            "fn tables(", "fn gf_mul(", "fn gf_inv(", "fn gf_pow(",
+            "fn systematic_weights(", "fn interpolation_row(", "fn prepare(",
         ),
         "crates/iroha_primitives/src/erasure/rs16/compact/line.rs": ("fn select_basis(",),
         "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
             "fn selected_weights(", "fn encode_parity_rows(", "fn reconstruct_with_backend(",
         ),
         "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("fn combine<'a>(",),
+    },
+    "Sumeragi.AvailabilityKernelRules": {
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": (
+            "const fn xtime(", "fn products<const N:", "impl NibbleTables {", "impl ByteTables {",
+        ),
+    },
+    "Sumeragi.AvailabilityWordProduct": {
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("const fn xtime(", "fn basis("),
+        "crates/iroha_primitives/src/erasure/rs16/reference.rs": ("const POLY:", "fn mul(a:"),
+    },
+    "Sumeragi.AvailabilityKernelProducts": {
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("fn basis(", "fn products<const N:"),
+    },
+    "Sumeragi.AvailabilityKernelDecoder": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn reconstruct_with_backend(", "fn encode_parity_rows(",
+        ),
+        "crates/iroha_primitives/src/erasure/rs16/compact/line.rs": ("fn select_basis(",),
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("fn combine<'a>(",),
+    },
+    "Sumeragi.AvailabilityKernelLookup": {
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": (
+            "impl NibbleTables {", "impl ByteTables {",
+        ),
+    },
+    "Sumeragi.AvailabilityKernelRow": {
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": (
+            "const GROUP:", "fn combine<'a>(", "fn apply(", "fn scalar(", "fn tail(",
+        ),
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn encode_parity_rows(", "fn reconstruct_with_backend(",
+        ),
+    },
+    "Sumeragi.AvailabilityCodec": {
+        "availability": ("const MAX_DA_DATA_SHARDS:", "const MAX_DA_PARITY_SHARDS:"),
+        "crates/iroha_primitives/src/erasure/rs16/compact/line.rs": ("fn select_basis(",),
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn reconstruct_with_backend(", "fn encode_with_backend(", "fn selected_weights(",
+            "fn encode_parity_rows(",
+        ),
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn tables(", "fn gf_pow(", "fn interpolation_row("),
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": (
+            "const fn xtime(", "fn combine<'a>(", "fn apply(", "fn scalar(", "mod neon {", "mod avx2 {",
+        ),
+    },
+    "Sumeragi.AvailabilityCustody": {
+        "machine/propose": ("fn request_authoring(", "fn on_payload_authored("),
+        "topology": ("fn skipped_leader_keys(", "fn skipped_leaders("),
+        "availability/artifact/author": ("fn prepare(", "fn complete("),
+        "availability/artifact/custody": ("fn check_header(", "fn prepare(", "fn complete("),
+        "availability/artifact": ("fn verify_manifest<", "fn check_payload(", "fn check_codeword("),
+        "crates/iroha_primitives/src/erasure/rs16/compact/funded.rs": ("fn encode_funded(",),
+        "crates/iroha_core/src/sumeragi/availability_schedule.rs": ("fn resolve_source(",),
     },
     "Sumeragi.AvailabilityLiveness": {
         "availability/artifact/acquisition": (
@@ -122,6 +279,26 @@ MODELS = {
         "machine/round": ("fn commit_height(", "fn install_commit(", "fn applied_config_updates("),
         "preimage": ("fn block_hash_preimage(",),
     },
+    "Sumeragi.ChainGrowth": {
+        "machine/round": (
+            "fn commit_height(", "fn install_commit(", "fn enter_height(", "fn on_block_applied(",
+            "fn applied_config_updates(",
+        ),
+    },
+    "Sumeragi.LaneSafety": {
+        "crates/iroha_core/src/sumeragi/lanes/merge.rs": (
+            "fn load(", "fn expand_from_view<", "impl MergeWorkIdentity {", "impl MergeIdentityIndex {",
+        ),
+        "crates/iroha_core/src/sumeragi/lanes/step.rs": ("fn apply_merges(",),
+        "crates/iroha_data_model/src/sumeragi_lanes.rs": ("fn is_stale(",),
+    },
+    "Sumeragi.LaneLiveness": {
+        "crates/iroha_core/src/sumeragi/lanes/merge.rs": ("fn propose<", "fn block_capacity(", "fn load("),
+        "crates/iroha_core/src/sumeragi/lanes/step.rs": ("fn apply_merges(",),
+        "crates/iroha_data_model/src/sumeragi_lanes.rs": (
+            "fn validate(&self) -> Result<(), SumeragiLanePolicyError>", "fn is_stale(",
+        ),
+    },
     "Sumeragi.Rotation": {
         "topology": ("fn from_parts(", "fn leader(&self, view:", "fn modulo("),
     },
@@ -175,13 +352,21 @@ MODELS = {
 }
 
 
-def reviewed_sources() -> dict[str, dict[str, str]]:
+def reviewed_sources(prefix: str = "") -> dict[str, dict[str, str]]:
     """Read the implementation at each anchor and hash the complete Rust item."""
     result = {}
     for model, files in MODELS.items():
+        if not model.startswith(prefix):
+            continue
         model_path = ROOT / "formal/lean" / Path(*model.split(".")).with_suffix(".lean")
         if not model_path.is_file():
             raise CatalogError(f"missing Lean module {model}")
+        if model == DRIVER_MODEL:
+            # Several message types implement check_limits with the same signature.
+            # Use the same impl-qualified lookup as the native driver source check.
+            _, pins = driver_sources(ROOT)
+            result[model] = pins
+            continue
         items = {}
         for module, declarations in files.items():
             path = module if module.endswith(".rs") else f"crates/iroha_sumeragi/src/{module}.rs"
@@ -217,16 +402,22 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="check reviewed source digests (default)")
+    mode.add_argument("--check-availability", action="store_true", help="check the DA/RBC source digests")
     mode.add_argument("--refresh", action="store_true", help="write the reviewed source digests")
     args = parser.parse_args()
     try:
-        actual = reviewed_sources()
+        prefix = "Sumeragi.Availability" if args.check_availability else ""
+        actual = reviewed_sources(prefix)
         if args.refresh:
             MANIFEST.write_text(json.dumps(actual, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             return 0
         pinned = json.loads(MANIFEST.read_text(encoding="utf-8"))
         if not isinstance(pinned, dict):
             raise ValueError("malformed reviewed source manifest")
+        if args.check_availability:
+            pinned = {key: value for key, value in pinned.items() if key.startswith(prefix)}
+            if not actual:
+                raise ValueError("missing DA/RBC source models")
         problems = differences(actual, pinned)
         if problems:
             print("\n".join(problems), file=sys.stderr)

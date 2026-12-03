@@ -209,10 +209,17 @@ fn compiler_receiver_reconstructs_both_retained_heads_and_rejects_crossed_scope(
                 )
                 .unwrap()
             );
-            assert!(matches!(
-                reconstruct(payer, params, pair, gens, pins),
-                Err(Error::AuthorityMismatch("five-kind receiver generation"))
-            ));
+            let selected = reconstruct(payer, params, pair, gens, pins);
+            if params.inner.programs.len() == 5 {
+                let selected = selected.unwrap();
+                assert_eq!(selected.exact_pair(), result.exact_pair());
+                assert_eq!(selected.status_digest, result.status_digest);
+            } else {
+                assert!(matches!(
+                    selected,
+                    Err(Error::AuthorityMismatch("five-kind receiver generation"))
+                ));
+            }
             let mut other = pins;
             other[0][0] ^= 1;
             assert!(from_selected_pair(payer, params, pair, gens, other).is_err());

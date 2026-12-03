@@ -14636,6 +14636,34 @@ impl PreparedTransactionPayload {
         self.bytes.as_ref()
     }
 }
+
+/// Writes Torii's `Vec<Vec<u8>>` body directly from the already signed carriers.
+struct PreparedTransactionBatch<'a>(&'a [PreparedTransactionPayload]);
+
+impl norito::NoritoSchema for PreparedTransactionBatch<'_> {
+    fn nominal_name() -> String {
+        Vec::<Vec<u8>>::nominal_name()
+    }
+
+    fn frame_name() -> String {
+        Vec::<Vec<u8>>::frame_name()
+    }
+}
+
+impl norito::core::SerializePayload for PreparedTransactionBatch<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+        norito::core::write_element_sequence::<&[u8], _>(
+            writer,
+            self.0.iter().map(PreparedTransactionPayload::as_bytes),
+        )
+    }
+}
+
+// Minor-0 frames include padding derived from the root type's alignment.
+const _: () = assert!(
+    std::mem::align_of::<PreparedTransactionBatch<'_>>() == std::mem::align_of::<Vec<Vec<u8>>>()
+);
+
 impl AccountClient {
     /// Borrow the exact account authority bound to this context.
     #[must_use]
@@ -16164,11 +16192,8 @@ impl AccountClient {
             .iter()
             .map(PreparedTransactionPayload::hash)
             .collect::<Vec<_>>();
-        let body = payloads
-            .iter()
-            .map(|payload| payload.as_bytes().to_vec())
-            .collect::<Vec<_>>();
-        let body = to_bytes(&body).wrap_err("failed to encode transaction batch as Norito")?;
+        let body = to_bytes(&PreparedTransactionBatch(payloads))
+            .wrap_err("failed to encode transaction batch as Norito")?;
         let mut request = client
             .default_request(
                 HttpMethod::POST,
@@ -24651,6 +24676,32 @@ mod tests {
         assert_eq!(body_b, b"transport-b");
         assert_eq!(sends_a.load(Ordering::Relaxed), 1);
         assert_eq!(sends_b.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn prepared_transaction_batch_matches_the_owned_torii_frame_in_every_layout() {
+        use norito::core::{WireLayout, WireLayoutGuard};
+
+        let payloads: Vec<_> = [0, 1, 127, 128, 511]
+            .into_iter()
+            .map(|len| PreparedTransactionPayload {
+                bytes: vec![len as u8; len].into(),
+                hash: HashOf::from_untyped_unchecked(Hash::new(len.to_le_bytes())),
+            })
+            .collect();
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            for count in 0..=payloads.len() {
+                let batch = &payloads[..count];
+                let owned: Vec<_> = batch.iter().map(|p| p.as_bytes().to_vec()).collect();
+                let frame = norito::to_bytes(&super::PreparedTransactionBatch(batch)).unwrap();
+                assert_eq!(frame, norito::to_bytes(&owned).unwrap());
+                assert_eq!(
+                    norito::decode_canonical_with_layout::<Vec<Vec<u8>>>(&frame, layout).unwrap(),
+                    owned
+                );
+            }
+        }
     }
 
     #[test]

@@ -215,6 +215,37 @@ mod tests {
     }
 
     #[test]
+    fn indexed_preview_charges_one_maximal_base_row_and_only_masked_copies() {
+        fn check<F: Scalar>() {
+            let (c, _, _) = crate::spartan::phase1_tests::phased_fixture::<F>(15);
+            let cols = c.shape.cols();
+            let counts: Vec<usize> = c
+                .presence
+                .chunks_exact(cols / 64)
+                .map(|row| row.iter().map(|bits| bits.count_ones() as usize).sum())
+                .collect();
+            let largest = *counts[..c.p1_rows].iter().max().unwrap();
+            let masks: std::collections::BTreeSet<_> = c
+                .product_masks
+                .iter()
+                .flat_map(|(a, cells, i)| cells.map(|k| c.cell_index(*a, k, *i) / cols))
+                .collect();
+            let copied: usize = masks.iter().map(|&r| counts[r] * size_of::<F>()).sum();
+            assert!(copied > 0 && largest > 0);
+            let points = c.indexed_first_phase_bytes(64);
+            assert!(points >= (copied + 64 * largest) as u64);
+            // Only the largest row's bases and the row-size metadata scale
+            // with affine size; the masked private values stay fixed.
+            assert_eq!(
+                c.indexed_first_phase_bytes(65) - points,
+                (largest + 3 * c.shape.rows()) as u64
+            );
+        }
+        check::<iroha_pasta::Fp>();
+        check::<iroha_pasta::Fq>();
+    }
+
+    #[test]
     fn phase_memory_covers_materialized_plans_on_both_curves() {
         check::<iroha_pasta::Fp>();
         check::<iroha_pasta::Fq>();
@@ -537,8 +568,38 @@ impl<F: Scalar> UniformCircuit<F> {
         cap(self.witness_and_first_phase_bytes().1)
     }
 
-    /// The layout-indexed witness taken after the first phase, while the dense
-    /// rows still exist: every placed cell's value and, per row, its bitmap
+    /// Extra workspace for previewing the already-placed primary witness.
+    /// Mask writes copy only their touched rows; one commitment gathers its
+    /// row's public bases at a time. The MSM workspace is admitted separately.
+    pub(crate) fn indexed_first_phase_bytes(&self, affine_bytes: usize) -> u64 {
+        let words = self.shape.cols() / 64;
+        let mut masked = vec![false; self.shape.rows()];
+        for &(array, cells, instance) in &self.product_masks {
+            for cell in cells {
+                masked[self.cell_index(array, cell, instance) / self.shape.cols()] = true;
+            }
+        }
+        let mut copies = 0u128;
+        let mut largest = 0;
+        for (r, bits) in self.presence.chunks_exact(words).enumerate() {
+            let count: u128 = bits.iter().map(|word| u128::from(word.count_ones())).sum();
+            if r < self.p1_rows {
+                largest = largest.max(count);
+            }
+            if masked[r] {
+                copies += count * size_of::<F>() as u128 + words as u128 * 12 + 4;
+            }
+        }
+        // Row views, row blinds and the short-lived row commitments.
+        let per_row = 2 * size_of::<crate::kern::RowView<'_, F>>()
+            + size_of::<F>()
+            + 3 * affine_bytes
+            + 12 * size_of::<usize>();
+        cap(copies + largest * affine_bytes as u128 + self.shape.rows() as u128 * per_row as u128)
+    }
+
+    /// The layout-indexed witness, including dense-to-indexed conversion
+    /// for callers supplying a dense witness: each placed cell, its row bitmap
     /// and rank words (`layout_rows::Presence`). Public layout only.
     pub(crate) fn packed_witness_bytes(&self) -> u64 {
         let Some(presence) = self.row_presence() else {

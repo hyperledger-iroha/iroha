@@ -2,6 +2,8 @@
 
 ## Social reward funding and escrow obligations can share a balance
 
+**Admission checked** on 2026-12-02 by `isi_findings::social_reward_funding_is_outside_initial_admission` in the shared checkout at `46bf38daa8`. The ordinary Initial executor refused the Twitter follow reward claim before it read or moved funds.
+
 The default configuration assigns the same account to the viral reward pool and the viral
 escrow. Both use the configured reward asset. The reward helper verifies the pool, asset,
 binding and reward amount. The daily and campaign budgets limit reward expenditure. None of

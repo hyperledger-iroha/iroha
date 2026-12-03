@@ -60,7 +60,7 @@ iroha_crypto::define_soranet_record_io_adapters!(soranet_record_io);
 #[cfg(any(target_os = "linux", test))]
 use iroha_data_model::soranet::vpn::{
     VPN_DEFAULT_TUNNEL_MTU_BYTES, VPN_USAGE_VOUCHER_CONTROL_MAGIC, VpnCellClassV1, VpnCellFlagsV1,
-    VpnCellHeaderV1, VpnCellV1, VpnFlowLabelV1, VpnHelperTicketV1, VpnPaddedCellV1,
+    VpnCellHeaderV1, VpnCellV1, VpnCellViewV1, VpnFlowLabelV1, VpnHelperTicketV1, VpnPaddedCellV1,
     VpnUsageVoucherBodyV1, VpnUsageVoucherEnvelopeV1, VpnUsageVoucherV1,
     derive_vpn_session_address_plan_v1, vpn_helper_network_policy_hash_v1,
 };
@@ -1716,7 +1716,7 @@ impl Drop for NetworkWorkerProcess {
     }
 }
 #[derive(Clone, Copy)]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 struct TunnelTrafficConfig {
     circuit_id: [u8; 16],
     flow_label: VpnFlowLabelV1,
@@ -1792,7 +1792,7 @@ impl UsageVoucherCounters {
         self.remaining_ingress_credit()
             < USAGE_VOUCHER_BYTE_REFRESH_THRESHOLD.saturating_add(packet_bytes)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     async fn refresh_requested(&self) {
         self.refresh_notify.notified().await;
     }
@@ -1810,6 +1810,7 @@ struct UsageVoucherSigner {
 #[cfg(any(target_os = "linux", test))]
 struct PacketStreamDecoder {
     buffer: Vec<u8>,
+    consumed: usize,
     expected_len: Option<usize>,
     max_packet_len: usize,
 }
@@ -5737,7 +5738,7 @@ where
         },
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 async fn tun_to_vpn_loop<W>(
     device: Arc<LinuxTunDevice>,
     send: &mut W,
@@ -5755,7 +5756,7 @@ where
         packet_read_mtu,
         ..
     } = traffic;
-    let mut packet_buf = vec![0u8; packet_read_mtu.max(512)];
+    let mut frame_buf = vec![0u8; PACKET_LEN_PREFIX_BYTES + packet_read_mtu.max(512)];
     let mut sequence = 0u64;
     send_usage_voucher_control_cell(
         send,
@@ -5775,7 +5776,7 @@ where
     voucher_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            packet = device.recv(&mut packet_buf) => {
+            packet = device.recv(&mut frame_buf[PACKET_LEN_PREFIX_BYTES..]) => {
                 let packet_len = packet?;
                 if packet_len == 0 {
                     continue;
@@ -5792,8 +5793,9 @@ where
                         &mut sequence,
                     ).await?;
                 }
-                let encoded = encode_packet_stream_frame(&packet_buf[..packet_len])?;
-                for chunk in encoded.chunks(VpnCellV1::max_payload_len()) {
+                let frame = &mut frame_buf[..PACKET_LEN_PREFIX_BYTES + packet_len];
+                prefix_packet_stream_frame(frame)?;
+                for chunk in frame.chunks(VpnCellV1::max_payload_len()) {
                     let cell = VpnCellV1 {
                         header: VpnCellHeaderV1 {
                             version: 1,
@@ -5896,13 +5898,14 @@ where
         let mut frame = VpnPaddedCellV1::zeroed();
         match read_exact_or_eof(recv, frame.as_mut()).await {
             Ok(true) => {
-                let cell = frame.parse_with_flow_label_bits(VpnFlowLabelV1::MAX_BITS)?;
-                drop(frame);
+                let cell = VpnCellViewV1::parse(frame.as_ref(), VpnFlowLabelV1::MAX_BITS)?;
                 if cell.header.class != VpnCellClassV1::Data {
                     continue;
                 }
-                for packet in decoder.ingest(&cell.payload)? {
-                    let written = device.send(&packet).await?;
+                let packets = decoder.ingest(cell.payload)?;
+                drop(frame);
+                for packet in packets {
+                    let written = device.send(packet).await?;
                     record_relay_packet_after_tun_write(&voucher_counters, packet.len(), written)?;
                 }
             }
@@ -6077,38 +6080,47 @@ impl PacketStreamDecoder {
         }
         Ok(Self {
             buffer: Vec::new(),
+            consumed: 0,
             expected_len: None,
             max_packet_len,
         })
     }
 
-    fn ingest(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, ControllerError> {
+    fn ingest(&mut self, bytes: &[u8]) -> Result<Vec<&[u8]>, ControllerError> {
+        // The previous batch's packets were borrowed. Compact its incomplete tail once.
+        if self.consumed == self.buffer.len() {
+            self.buffer.clear();
+        } else if self.consumed != 0 {
+            self.buffer.drain(..self.consumed);
+        }
+        self.consumed = 0;
         self.buffer.extend_from_slice(bytes);
         let mut packets = Vec::new();
         loop {
-            if self.expected_len.is_none() {
-                if self.buffer.len() < PACKET_LEN_PREFIX_BYTES {
+            let len = if let Some(len) = self.expected_len {
+                len
+            } else {
+                let remaining = &self.buffer[self.consumed..];
+                let Some(prefix) = remaining.first_chunk::<PACKET_LEN_PREFIX_BYTES>() else {
                     break;
-                }
-                let len = usize::from(u16::from_be_bytes([self.buffer[0], self.buffer[1]]));
+                };
+                let len = usize::from(u16::from_be_bytes(*prefix));
                 if len == 0 || len > self.max_packet_len {
                     return Err(ControllerError::State(format!(
                         "packet-stream frame length {len} is outside 1..={} negotiated MTU bytes",
                         self.max_packet_len
                     )));
                 }
-                self.buffer.drain(..PACKET_LEN_PREFIX_BYTES);
+                self.consumed += PACKET_LEN_PREFIX_BYTES;
+                len
+            };
+            let Some(packet) = self.buffer[self.consumed..].get(..len) else {
                 self.expected_len = Some(len);
-            }
-            let Some(expected_len) = self.expected_len else {
                 break;
             };
-            if self.buffer.len() < expected_len {
-                break;
-            }
-            let packet = self.buffer.drain(..expected_len).collect::<Vec<_>>();
-            self.expected_len = None;
             packets.push(packet);
+            self.consumed += len;
+            self.expected_len = None;
         }
         Ok(packets)
     }
@@ -6343,17 +6355,20 @@ fn ensure_exact_tun_interface_name(
     Ok(())
 }
 #[cfg(any(target_os = "linux", test))]
-fn encode_packet_stream_frame(packet: &[u8]) -> Result<Vec<u8>, ControllerError> {
+fn prefix_packet_stream_frame(frame: &mut [u8]) -> Result<(), ControllerError> {
+    let (prefix, packet) = frame
+        .split_first_chunk_mut::<PACKET_LEN_PREFIX_BYTES>()
+        .ok_or_else(|| {
+            ControllerError::State("packet stream frame lacks prefix space".to_owned())
+        })?;
     let packet_len = u16::try_from(packet.len()).map_err(|_| {
         ControllerError::State(format!(
             "packet length {} exceeds u16 packet-stream limit",
             packet.len()
         ))
     })?;
-    let mut encoded = Vec::with_capacity(PACKET_LEN_PREFIX_BYTES + packet.len());
-    encoded.extend_from_slice(&packet_len.to_be_bytes());
-    encoded.extend_from_slice(packet);
-    Ok(encoded)
+    *prefix = packet_len.to_be_bytes();
+    Ok(())
 }
 trait NetworkCleanupOps {
     fn persist(&mut self, state: &State) -> Result<(), ControllerError>;
@@ -13767,8 +13782,7 @@ mod tests {
             .await
             .expect("the initial voucher must not wait for another write")
             .expect("read protected voucher cell");
-        let cell = frame
-            .parse_with_flow_label_bits(VpnFlowLabelV1::MAX_BITS)
+        let cell = VpnCellViewV1::parse(frame.as_ref(), VpnFlowLabelV1::MAX_BITS)
             .expect("parse voucher cell");
         assert_eq!(cell.header.class, VpnCellClassV1::Control);
         assert_eq!(cell.header.sequence, 0);
@@ -13877,23 +13891,147 @@ mod tests {
     }
     #[test]
     fn packet_stream_round_trips_fragmented_payload() {
-        let packet = vec![0xAB; 1500];
-        let encoded = encode_packet_stream_frame(&packet).expect("encode");
+        let mut encoded = vec![0xAB; PACKET_LEN_PREFIX_BYTES + 1500];
+        prefix_packet_stream_frame(&mut encoded).expect("write prefix");
+        assert_eq!(&encoded[..2], &1500u16.to_be_bytes());
         let mut decoder = PacketStreamDecoder::new(1500).expect("bounded decoder");
         let first = decoder.ingest(&encoded[..700]).expect("first fragment");
         assert!(first.is_empty());
         let second = decoder.ingest(&encoded[700..]).expect("second fragment");
-        assert_eq!(second, vec![packet]);
+        assert_eq!(second, vec![vec![0xAB; 1500]]);
+    }
+    #[test]
+    fn packet_stream_prefix_checks_length_before_updating_headroom() {
+        let limit = PACKET_LEN_PREFIX_BYTES + usize::from(u16::MAX);
+        let mut frame = vec![0xAA; limit + 1];
+        assert!(prefix_packet_stream_frame(&mut frame[..1]).is_err());
+        assert!(prefix_packet_stream_frame(&mut frame).is_err());
+        assert_eq!(&frame[..2], &[0xAA; 2]);
+        prefix_packet_stream_frame(&mut frame[..limit]).expect("maximum stream packet");
+        assert_eq!(&frame[..2], &[0xFF; 2]);
+        prefix_packet_stream_frame(&mut frame[..3]).expect("one-byte packet");
+        assert_eq!(&frame[..3], &[0, 1, 0xAA]);
+        assert!(frame[3..].iter().all(|byte| *byte == 0xAA));
+    }
+    #[tokio::test]
+    async fn tun_to_vpn_frames_consecutive_packets_and_counts_only_completed_payloads() {
+        let (socket, peer) = std::os::unix::net::UnixDatagram::pair().expect("datagram pair");
+        socket.set_nonblocking(true).expect("nonblocking device");
+        let device = Arc::new(
+            LinuxTunDevice::from_owned_file(
+                fs::File::from(std::os::fd::OwnedFd::from(socket)),
+                "fixture".to_owned(),
+            )
+            .expect("register device"),
+        );
+        let ticket = test_helper_ticket(TEST_SESSION_ID);
+        let raw_payload = test_connect_payload_json(TEST_SESSION_ID, &ticket, None);
+        let payload = parse_connect_payload(Some(&raw_payload)).expect("payload");
+        let size = VpnCellV1::max_payload_len();
+        let test_timeout = Duration::from_secs(30);
+        let traffic = TunnelTrafficConfig {
+            circuit_id: ticket.session_id,
+            flow_label: vpn_flow_label_from_session_id(ticket.session_id).expect("flow label"),
+            padding_budget_ms: payload.padding_budget_ms,
+            packet_read_mtu: size,
+            expiry_deadline: tokio::time::Instant::now() + test_timeout,
+        };
+        let mut signer = UsageVoucherSigner::from_payload(&payload, ticket).expect("signer");
+        // Keep periodic voucher refresh outside the data-cell sequence under test.
+        signer.interval = test_timeout;
+        let counters = UsageVoucherCounters::default();
+        let (mut writer, mut reader) = tokio::io::duplex(31);
+        let send = tun_to_vpn_loop(device, &mut writer, traffic, signer, counters.clone());
+        let receive = async move {
+            let large = vec![0xAB; size];
+            peer.send(&large).expect("queue full packet");
+            peer.send(&[1, 2, 3]).expect("queue short packet");
+            let framed = [&(size as u16).to_be_bytes()[..], &large].concat();
+            let mut padded = VpnPaddedCellV1::zeroed();
+            for (sequence, expected) in [
+                None,
+                Some(&framed[..size]),
+                Some(&framed[size..]),
+                Some(&[0, 3, 1, 2, 3][..]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                reader.read_exact(padded.as_mut()).await.expect("read cell");
+                let cell = VpnCellViewV1::parse(padded.as_ref(), VpnFlowLabelV1::MAX_BITS)
+                    .expect("valid padded cell");
+                assert_eq!(cell.header.sequence, sequence as u64);
+                if let Some(bytes) = expected {
+                    assert_eq!(cell.header.class, VpnCellClassV1::Data);
+                    assert_eq!(cell.payload, bytes);
+                } else {
+                    assert_eq!(cell.header.class, VpnCellClassV1::Control);
+                    assert!(cell.payload.starts_with(VPN_USAGE_VOUCHER_CONTROL_MAGIC));
+                }
+            }
+            drop(reader);
+            peer.send(&[4]).expect("queue packet for closed stream");
+        };
+        let (result, ()) = tokio::time::timeout_at(traffic.expiry_deadline, async {
+            tokio::join!(send, receive)
+        })
+        .await
+        .expect("bounded packet loop");
+        assert!(matches!(result, Err(ControllerError::Io(_))));
+        assert_eq!(counters.snapshot(), ((size + 3) as u64, 0));
     }
     #[test]
     fn decoder_handles_multiple_packets_in_single_chunk() {
-        let first = encode_packet_stream_frame(&[1, 2, 3]).expect("first");
-        let second = encode_packet_stream_frame(&[4, 5]).expect("second");
+        let mut first = [0, 0, 1, 2, 3];
+        prefix_packet_stream_frame(&mut first).expect("first");
+        let mut second = [0, 0, 4, 5];
+        prefix_packet_stream_frame(&mut second).expect("second");
         let mut decoder = PacketStreamDecoder::new(1280).expect("bounded decoder");
         let packets = decoder
             .ingest(&[first.as_slice(), second.as_slice()].concat())
             .expect("decode");
         assert_eq!(packets, vec![vec![1, 2, 3], vec![4, 5]]);
+    }
+    #[test]
+    fn packet_stream_preserves_packet_boundaries_at_every_pair_of_splits() {
+        let stream = [0, 3, 1, 2, 3, 0, 1, 4, 0, 2, 5, 6];
+        for first in 0..=stream.len() {
+            for second in first..=stream.len() {
+                let mut decoder = PacketStreamDecoder::new(3).expect("bounded decoder");
+                let mut packets = Vec::new();
+                for part in [&stream[..first], &stream[first..second], &stream[second..]] {
+                    packets.extend(
+                        decoder
+                            .ingest(part)
+                            .expect("valid stream")
+                            .into_iter()
+                            .map(<[u8]>::to_vec),
+                    );
+                }
+                assert_eq!(
+                    packets,
+                    [vec![1, 2, 3], vec![4], vec![5, 6]],
+                    "splits {first}, {second}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn packet_stream_rejects_whole_batch_and_retains_invalid_suffix_on_retry() {
+        let mut decoder = PacketStreamDecoder::new(3).expect("bounded decoder");
+        // A complete packet precedes the over-MTU header in this call.
+        let error = decoder
+            .ingest(&[0, 1, 8, 0, 4])
+            .expect_err("reject the entire batch");
+        assert!(
+            error
+                .to_string()
+                .contains("frame length 4 is outside 1..=3")
+        );
+        let retry = decoder
+            .ingest(&[0, 1, 9])
+            .expect_err("invalid header remains pending");
+        assert_eq!(retry.to_string(), error.to_string());
     }
     #[test]
     fn packet_stream_rejects_zero_and_over_mtu_lengths_before_buffering() {

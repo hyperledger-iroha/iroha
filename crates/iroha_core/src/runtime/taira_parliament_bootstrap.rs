@@ -25,19 +25,22 @@ use iroha_data_model::{
         taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
     },
     runtime::{
-        definition::{DefinitionLookup, RootSelectionV1},
-        lifecycle::{ChangeSetId, ChangeSetStatusV1, ChangeSetV1, RuntimeUpgradeActionV1},
+        lifecycle::{
+            ChangeSetId, ChangeSetStatusV1, ChangeSetV1, RuntimeUpgradeActionV1,
+            checked_change_set_id_v1,
+        },
         taira_parliament_bootstrap::{
-            TairaParliamentBootstrapCertificateV1, TairaParliamentBootstrapPlanV1,
+            TairaParliamentBootstrapCertificateV1, TairaParliamentBootstrapErrorV1,
+            TairaParliamentBootstrapPlanV1,
         },
     },
 };
 use iroha_model_base::{chain::ChainId, state_path::StatePath};
 use mv::storage::StorageReadOnly;
 
-use super::{change_set::PublishedDefinitions, taira_activation::AdmittedSchedule};
+use super::taira_activation::AdmittedSchedule;
 use crate::{
-    execution_attempt::ExecutionDeferred,
+    execution_attempt::{ExecutionAttemptError, ExecutionDeferred},
     smartcontracts::Execute,
     state::{StateTransaction, WorldReadOnly},
 };
@@ -54,42 +57,12 @@ fn certificate_path() -> StatePath {
 /// A retained receipt is not an exact canonical, fully signed certificate.
 pub(crate) fn retained(
     world: &impl WorldReadOnly,
-) -> Result<Option<TairaParliamentBootstrapCertificateV1>, String> {
+) -> Result<Option<TairaParliamentBootstrapCertificateV1>, TairaParliamentBootstrapErrorV1> {
     world
         .smart_contract_state()
         .get(&certificate_path())
-        .map(|bytes| {
-            TairaParliamentBootstrapCertificateV1::from_bytes(bytes).map_err(|e| e.to_string())
-        })
+        .map(|bytes| TairaParliamentBootstrapCertificateV1::from_bytes(bytes))
         .transpose()
-}
-
-/// The sole change set this boundary accepts from `current`: the release's activation of the
-/// anonymous Parliament family, at `height` with `qualification`.
-///
-/// # Errors
-/// A zero qualification, a height below 2, or the activation does not apply to `current`.
-pub fn expected_change_set(
-    current: &RootSelectionV1,
-    published: &impl DefinitionLookup,
-    network: NetworkId,
-    height: u64,
-    qualification: [u8; 32],
-) -> Result<ChangeSetV1, String> {
-    if height < 2 || qualification == [0; 32] {
-        return Err("a qualified successor height is required".into());
-    }
-    super::release_catalog()
-        .map_err(|e| e.to_string())?
-        .activation(
-            super::catalog::additions::PARLIAMENT_ANONYMOUS.module,
-            current,
-            published,
-            network,
-            height,
-            qualification,
-        )
-        .map_err(|e| e.to_string())
 }
 
 pub(super) fn validate_context(
@@ -100,11 +73,19 @@ pub(super) fn validate_context(
     height: u64,
     now_ms: u64,
     committee: &[PublicKey],
-) -> Result<[u8; 32], ValidationFail> {
+) -> Result<[u8; 32], ExecutionAttemptError<ValidationFail>> {
     let reject = |reason: String| {
-        ValidationFail::NotPermitted(format!("Taira Parliament bootstrap: {reason}"))
+        ExecutionAttemptError::Rejected(ValidationFail::NotPermitted(format!(
+            "Taira Parliament bootstrap: {reason}"
+        )))
     };
-    received.verify().map_err(|e| reject(e.to_string()))?;
+    let certificate_error = |error| match error {
+        TairaParliamentBootstrapErrorV1::Unavailable(original) => {
+            ExecutionAttemptError::Deferred(original.into())
+        }
+        error => reject(error.to_string()),
+    };
+    received.verify().map_err(&certificate_error)?;
     let plan = &received.plan;
     if &plan.chain_id != chain_id || plan.network_id != network || committee != plan.committee {
         return Err(reject(
@@ -137,100 +118,146 @@ pub(super) fn validate_context(
             "the named runtime proposer is not an account".into(),
         ));
     }
-    let exact = expected_change_set(
-        world.runtime_selection(),
-        &PublishedDefinitions(world.runtime_definitions()),
+    let exact = super::draft_addition(
+        world,
         network,
+        super::catalog::additions::PARLIAMENT_ANONYMOUS.module,
         plan.change_set.effective_height,
         plan.change_set.qualification,
     )
-    .map_err(&reject)?;
+    .map_err(|error| reject(error.to_string()))?;
     if plan.change_set != exact {
         return Err(reject(
             "change set differs from the release's anonymous Parliament activation".into(),
         ));
     }
-    plan.id().map_err(|e| reject(e.to_string()))
+    plan.id().map_err(certificate_error)
 }
 
-/// Whether the retained certificate scheduled the change set `target`.
-pub(super) fn attests_retained(world: &impl WorldReadOnly, target: ChangeSetId) -> bool {
-    retained(world).ok().flatten().is_some_and(|certificate| {
-        certificate
-            .plan
-            .change_set
-            .id()
-            .is_ok_and(|id| id == target)
-    })
-}
-
-/// The retained plan when its change set activated on `network`.
-fn activated(
-    world: &impl WorldReadOnly,
-    network: NetworkId,
-) -> Option<TairaParliamentBootstrapPlanV1> {
-    let plan = retained(world).ok().flatten()?.plan;
-    if plan.network_id != network {
-        return None;
+/// Preserve a local codec refusal. A completed malformed certificate grants no authority.
+fn verified<T>(
+    result: Result<T, TairaParliamentBootstrapErrorV1>,
+) -> Result<Option<T>, ExecutionDeferred> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(TairaParliamentBootstrapErrorV1::Unavailable(original)) => Err(original.into()),
+        Err(_) => Ok(None),
     }
-    let id = plan.change_set.id().ok()?;
-    world
-        .runtime_change_sets()
-        .get(&id)
-        .is_some_and(|record| matches!(record.status, ChangeSetStatusV1::Activated(_)))
-        .then_some(plan)
 }
 
-/// The network-bootstrap authority of the activated certificate this Taira chain retains, for
-/// anonymous attempts created now on its universal root.
-///
-/// # Errors
-/// The committed routing root scope cannot be read now: a local deferral, never a verdict.
-pub(crate) fn purpose_authority(
+/// The change-set identity with the original canonical writer's refusal.
+fn change_id(change: &ChangeSetV1) -> Result<Option<ChangeSetId>, ExecutionDeferred> {
+    match checked_change_set_id_v1(change) {
+        Ok(id) => Ok(Some(id)),
+        Err(error) => match error.into_local_refusal() {
+            Ok(original) => Err(original.into()),
+            Err(_) => Ok(None),
+        },
+    }
+}
+
+/// Read the verified certificate from the authenticated universal root of its named Taira deployment.
+fn scoped_plan(
     world: &impl WorldReadOnly,
     chain_id: &ChainId,
     network: NetworkId,
-) -> Result<Option<ParliamentNetworkBootstrapV1>, ExecutionDeferred> {
+) -> Result<Option<TairaParliamentBootstrapPlanV1>, ExecutionDeferred> {
     if !super::taira_activation::is_taira(chain_id, network) {
         return Ok(None);
     }
-    let Some(plan) = activated(world, network) else {
+    let Some(certificate) = verified(retained(world))?.flatten() else {
         return Ok(None);
     };
+    let plan = certificate.plan;
     if &plan.chain_id != chain_id
+        || plan.network_id != network
         || crate::sumeragi::lanes::routing::read_routing_root_scope(world)?
             != Some(iroha_data_model::block::consensus::SumeragiRootScope::Global)
     {
         return Ok(None);
     }
-    Ok(plan.id().ok().map(ParliamentNetworkBootstrapV1::taira_v1))
+    Ok(Some(plan))
 }
 
-/// Whether `bootstrap` is exactly the authority of the activated certificate this chain
-/// retains on `network`. Restore and G3 use it, so it reads only committed World rows: the
-/// scheduling boundary already authenticated the chain and roster.
-pub(crate) fn authorizes(
+/// Match the exact signed change and its notice to the retained lifecycle record.
+fn plan_record_matches(
     world: &impl WorldReadOnly,
-    network: NetworkId,
-    bootstrap: &ParliamentNetworkBootstrapV1,
+    id: ChangeSetId,
+    plan: &TairaParliamentBootstrapPlanV1,
+    status: ChangeSetStatusV1,
 ) -> bool {
-    bootstrap.is_recognized()
-        && activated(world, network)
-            .and_then(|plan| plan.id().ok())
-            .is_some_and(|plan| plan == bootstrap.plan)
+    world.runtime_change_sets().get(&id).is_some_and(|record| {
+        record.status == status
+            && record.change_set == plan.change_set
+            && record.notice == plan.notice
+    })
 }
 
-/// Whether `authority` is the runtime proposer the activated certificate names. Later
-/// selections, including the Spartan activation, do not end it: Parliament still decides
-/// every proposal.
+/// Whether the retained certificate scheduled the change set `target`, which still awaits activation.
+pub(super) fn attests_retained(
+    world: &impl WorldReadOnly,
+    chain_id: &ChainId,
+    network: NetworkId,
+    target: ChangeSetId,
+) -> Result<bool, ExecutionDeferred> {
+    let Some(plan) = scoped_plan(world, chain_id, network)? else {
+        return Ok(false);
+    };
+    Ok(change_id(&plan.change_set)? == Some(target)
+        && plan_record_matches(world, target, &plan, ChangeSetStatusV1::Scheduled))
+}
+
+/// Read the exact plan activated by this root at or before `height`.
+fn activated(
+    world: &impl WorldReadOnly,
+    chain_id: &ChainId,
+    network: NetworkId,
+    height: u64,
+) -> Result<Option<TairaParliamentBootstrapPlanV1>, ExecutionDeferred> {
+    let Some(plan) = scoped_plan(world, chain_id, network)? else {
+        return Ok(None);
+    };
+    let activation = plan.change_set.effective_height;
+    if activation > height {
+        return Ok(None);
+    }
+    let Some(id) = change_id(&plan.change_set)? else {
+        return Ok(None);
+    };
+    Ok(
+        plan_record_matches(world, id, &plan, ChangeSetStatusV1::Activated(activation))
+            .then_some(plan),
+    )
+}
+
+/// The verified bootstrap purpose on this deployment and committed root.
+///
+/// # Errors
+/// A local decoder refusal prevented reading the certificate, its identity or the root scope.
+pub(crate) fn purpose_authority(
+    world: &impl WorldReadOnly,
+    chain_id: &ChainId,
+    network: NetworkId,
+    height: u64,
+) -> Result<Option<ParliamentNetworkBootstrapV1>, ExecutionDeferred> {
+    let Some(plan) = activated(world, chain_id, network, height)? else {
+        return Ok(None);
+    };
+    Ok(verified(plan.id())?.map(ParliamentNetworkBootstrapV1::taira_v1))
+}
+
+/// Whether the activated plan names this runtime proposer, including after subsequent activations.
 pub(crate) fn certified_runtime_proposer(
     state: &StateTransaction<'_, '_>,
     authority: &AccountId,
-) -> bool {
-    super::taira_activation::is_taira(&state.chain_id, state.network_id)
-        && activated(&*state.world, state.network_id).is_some_and(|plan| {
-            plan.chain_id == state.chain_id && plan.runtime_proposer == *authority
-        })
+) -> Result<bool, ExecutionDeferred> {
+    Ok(activated(
+        &*state.world,
+        &state.chain_id,
+        state.network_id,
+        state.block_height(),
+    )?
+    .is_some_and(|plan| plan.runtime_proposer == *authority))
 }
 
 impl Execute for ScheduleTairaParliamentBootstrapV1 {
@@ -245,10 +272,19 @@ impl Execute for ScheduleTairaParliamentBootstrapV1 {
             )
         };
         let plan = &self.certificate.plan;
-        let id = plan.id().map_err(|e| reject(e.to_string()))?;
+        let certificate_error = |error| match error {
+            TairaParliamentBootstrapErrorV1::Unavailable(original) => state
+                .world
+                .attempt_error_to_instruction_error(ExecutionAttemptError::Deferred(
+                    original.into(),
+                )),
+            error => reject(error.to_string()),
+        };
+        let id = plan.id().map_err(&certificate_error)?;
         if state.taira_activation_entrypoint != Some(AdmittedSchedule::ParliamentBootstrap(id)) {
             return Err(reject("requires the exact certified transaction".into()));
         }
+        let bytes = self.certificate.to_bytes().map_err(certificate_error)?;
         let now = super::change_set::block_ms(state);
         super::change_set::enact(
             state,
@@ -259,10 +295,6 @@ impl Execute for ScheduleTairaParliamentBootstrapV1 {
                 proposed_ms: now,
             },
         )?;
-        let bytes = self
-            .certificate
-            .to_bytes()
-            .map_err(|e| reject(e.to_string()))?;
         state
             .world
             .smart_contract_state

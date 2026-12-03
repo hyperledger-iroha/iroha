@@ -10637,7 +10637,7 @@
     },
     {
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
-     "symbol": "validate_parliament_anonymous_tables(&world, &network_id, restored_height, &execution_budget)?;",
+     "symbol": "validate_parliament_anonymous_tables( &world, &chain_id, &network_id, restored_height, &execution_budget, )?;",
      "what": "Check the anonymous Parliament attempts, credentials and boards of the current and predecessor cuts; restore verifies no registration proof."
     },
     {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": "fn validate_no_standalone_governance_state_for_typed_proposals_v1("},

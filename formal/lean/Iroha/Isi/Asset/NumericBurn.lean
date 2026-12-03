@@ -140,6 +140,7 @@ theorem Burn.zero_supply {a k w v} (h : (Burn.exec a k 0).run w = .ok ((),v)) :
 
 isi "iroha.burn" / "Asset" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Burn<Quantity, Asset>",
+    "crates/iroha_core/src/state.rs::pub(crate) fn asset_quantity_fields<'world>(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_burn_asset_initial(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_asset_definition(",
     "crates/iroha_core/src/validation_fee_rewards.rs::pub(crate) fn ensure_reward_custody_debit(",

@@ -1160,14 +1160,44 @@ impl DecodedVersionedSignedTransaction {
             <SignedTransaction as iroha_version::codec::DecodeVersioned>::decode_all_versioned(
                 input,
             )?;
-        let prepared =
-            AcceptedTransaction::prepare_signed_metadata_from_versioned_payload(&tx, input);
+        // The exact V1 writer just verified the version byte and the complete
+        // bare signed envelope, including every authorization proof.
+        Ok(Self::from_verified_payload(tx, &input[1..])?)
+    }
+
+    fn from_verified_payload(
+        tx: SignedTransaction,
+        signed_payload: &[u8],
+    ) -> Result<Self, norito::Error> {
+        // The signed V1 layout has required length-prefixed fields even when
+        // metadata and every optional authorization are empty.
+        let signed_frame = norito::core::frame_bare_with_header_flags::<SignedTransaction>(
+            signed_payload,
+            norito::core::default_encode_flags(),
+        )?;
+        let entrypoint = TransactionEntrypoint::External(tx);
+        let external_frame = norito::encode_canonical(&entrypoint)?;
+        let TransactionEntrypoint::External(tx) = entrypoint else {
+            unreachable!("the original signed transaction was wrapped above")
+        };
+        // Stateless validation binds the entire signed envelope. Replay identity
+        // binds the intent independently of its authorization proof.
+        let stateless_cache_key =
+            StatelessValidationCacheKey(HashOf::from_untyped_unchecked(Hash::new(signed_payload)));
+        let prepared = AcceptedTransaction::signed_metadata_with_caches(
+            &tx,
+            tx.hash_as_entrypoint(),
+            signed_frame.len(),
+            Some(Arc::new(signed_frame)),
+            Some(Arc::new(external_frame)),
+            stateless_cache_key,
+        );
         Ok(Self { tx, prepared })
     }
     /// Decode an owned versioned signed transaction and prepare admission metadata once.
     ///
-    /// This normalizes adaptive versioned transport payloads to canonical signed
-    /// transaction metadata before stateless validation.
+    /// The verified V1 payload supplies the two canonical frame caches before
+    /// stateless validation.
     ///
     /// # Errors
     ///
@@ -1542,6 +1572,7 @@ impl<'tx> AcceptedTransaction<'tx> {
     fn from_external_with_hot_cache(tx: SignedTransaction) -> Self {
         Self::from_external_with_cached_bytes(tx, None)
     }
+    #[cfg(test)]
     fn canonical_signed_payload_with_flags(tx: &SignedTransaction) -> (Vec<u8>, u8) {
         let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
         norito::codec::encode_with_header_flags(tx)
@@ -1649,59 +1680,27 @@ impl<'tx> AcceptedTransaction<'tx> {
     pub(crate) fn prepare_signed_metadata(tx: &SignedTransaction) -> PreparedTransactionMetadata {
         let encoded_len = Self::framed_encoded_len(tx);
         let entrypoint_hash = tx.hash_as_entrypoint();
-        Self::prepare_signed_metadata_with_entrypoint_hash_encoded_len_and_caches(
+        Self::signed_metadata_with_caches(
             tx,
             entrypoint_hash,
             encoded_len,
             None,
             None,
+            StatelessValidationCacheKey::new(tx),
         )
     }
-    fn prepare_signed_metadata_from_versioned_payload(
-        tx: &SignedTransaction,
-        versioned_payload: &[u8],
-    ) -> PreparedTransactionMetadata {
-        let (signed_payload, signed_payload_flags) = Self::canonical_signed_payload_with_flags(tx);
-        let signed_payload_len = signed_payload.len();
-        let encoded_len = Self::framed_encoded_payload_len::<SignedTransaction>(signed_payload_len);
-        let entrypoint_hash = tx.hash_as_entrypoint();
-        let signed_bytes = versioned_payload
-            .get(1..)
-            .filter(|payload| *payload == signed_payload.as_slice())
-            .and_then(|payload| {
-                norito::core::frame_bare_with_header_flags::<SignedTransaction>(
-                    payload,
-                    signed_payload_flags,
-                )
-                .ok()
-            })
-            .map(Arc::new);
-        let entrypoint_bytes = Some(Arc::new(
-            norito::encode_canonical(&TransactionEntrypoint::External(tx.clone()))
-                .expect("encode canonical external transaction entrypoint"),
-        ));
-        let encoded_len = signed_bytes
-            .as_ref()
-            .map_or(encoded_len, |bytes| bytes.len());
-        Self::prepare_signed_metadata_with_entrypoint_hash_encoded_len_and_caches(
-            tx,
-            entrypoint_hash,
-            encoded_len,
-            signed_bytes,
-            entrypoint_bytes,
-        )
-    }
-    fn prepare_signed_metadata_with_entrypoint_hash_encoded_len_and_caches(
+    fn signed_metadata_with_caches(
         tx: &SignedTransaction,
         entrypoint_hash: HashOf<TransactionEntrypoint>,
         encoded_len: usize,
         signed_bytes: Option<Arc<Vec<u8>>>,
         entrypoint_bytes: Option<Arc<Vec<u8>>>,
+        stateless_cache_key: StatelessValidationCacheKey,
     ) -> PreparedTransactionMetadata {
         let signed_hash = HashOf::from_untyped_unchecked(iroha_crypto::Hash::from(entrypoint_hash));
         PreparedTransactionMetadata {
             signed_hash,
-            stateless_cache_key: StatelessValidationCacheKey::new(tx),
+            stateless_cache_key,
             entrypoint_hash,
             payload_hash: HashOf::new(tx.payload()),
             encoded_len,
@@ -1758,12 +1757,13 @@ impl<'tx> AcceptedTransaction<'tx> {
         let encoded_len =
             Self::signed_encoded_len_from_external_entrypoint_frame(entrypoint_bytes.as_slice())
                 .unwrap_or_else(|_| Self::signed_encoded_len(tx));
-        Self::prepare_signed_metadata_with_entrypoint_hash_encoded_len_and_caches(
+        Self::signed_metadata_with_caches(
             tx,
             entrypoint_hash,
             encoded_len,
             None,
             Some(entrypoint_bytes),
+            StatelessValidationCacheKey::new(tx),
         )
     }
     fn from_external_with_prepared_metadata(
@@ -4711,9 +4711,20 @@ fn enforce_lane_policies(
     if !runtime_upgrade_present {
         runtime_upgrade_present = contains_runtime_upgrade_instruction(tx);
     }
+    let universal_lane = dataspace_id == NexusDataSpaceId::UNIVERSAL;
     if runtime_upgrade_present
-        && !crate::runtime::taira_activation::attests_certified_change_set(state_transaction, tx)
-        && !crate::runtime::change_set::anonymous::attests_enacted_change_set(state_transaction, tx)
+        && !crate::runtime::taira_activation::attests_certified_change_set(
+            state_transaction,
+            tx,
+            universal_lane,
+        )
+        .map_err(ExecutionAttemptError::Deferred)?
+        && !(universal_lane
+            && crate::runtime::change_set::anonymous::attests_enacted_change_set(
+                state_transaction,
+                tx,
+            )
+            .map_err(ExecutionAttemptError::Deferred)?)
     {
         let module_name = manifest_status
             .as_ref()
@@ -6360,6 +6371,25 @@ pub mod tests {
         );
         builder = builder.with_instructions([Log::new(Level::INFO, "multisig ok".into())]);
         let tx = builder.sign_multisig([member_ed.private_key(), member_secp.private_key()]);
+        let wire = iroha_version::codec::EncodeVersioned::encode_versioned(&tx);
+        let decoded = DecodedVersionedSignedTransaction::decode_versioned(&wire).unwrap();
+        assert_eq!(
+            decoded.prepared.stateless_cache_key,
+            StatelessValidationCacheKey::new(&tx)
+        );
+        assert_eq!(
+            decoded.prepared.signed_bytes.as_deref().unwrap().as_slice(),
+            norito::encode_canonical(&tx).unwrap()
+        );
+        assert_eq!(
+            decoded
+                .prepared
+                .entrypoint_bytes
+                .as_deref()
+                .unwrap()
+                .as_slice(),
+            norito::encode_canonical(&TransactionEntrypoint::External(tx.clone())).unwrap()
+        );
         let limits = TransactionParameters::default();
         let crypto_cfg = transaction_fixture_policy();
         let (_clock_handle, time_source) = TimeSource::new_mock(tx.creation_time());
@@ -8218,8 +8248,13 @@ pub mod tests {
                 .expect("entrypoint transaction encodes canonically");
         let versioned =
             <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(&signed);
-        let decoded = DecodedVersionedSignedTransaction::decode_versioned(&versioned)
-            .expect("versioned signed transaction decodes");
+        let decoded = {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(0);
+            let decoded = DecodedVersionedSignedTransaction::decode_versioned(&versioned)
+                .expect("versioned signed transaction decodes");
+            assert_eq!(norito::core::get_decode_flags(), 0);
+            decoded
+        };
         assert_eq!(decoded.hash(), signed.hash());
         assert_eq!(decoded.hash_as_entrypoint(), signed.hash_as_entrypoint());
         assert_eq!(decoded.encoded_len(), expected_len);
@@ -8244,6 +8279,55 @@ pub mod tests {
         );
         assert_eq!(decoded.prepared.payload_hash, HashOf::new(signed.payload()));
         assert!(decoded.prepared.single_ed25519_key.is_some());
+        assert_eq!(
+            decoded.prepared.stateless_cache_key,
+            StatelessValidationCacheKey::new(&signed)
+        );
+        assert_eq!(
+            AcceptedTransaction::signed_encoded_len_from_external_entrypoint_frame(
+                &expected_entrypoint_bytes
+            )
+            .unwrap(),
+            expected_len
+        );
+        let mut changed = signed.clone();
+        let (_, other_keypair) = gen_account_in("wonderland");
+        changed.set_signature(iroha_data_model::transaction::TransactionSignature(
+            iroha_crypto::SignatureOf::new(other_keypair.private_key(), changed.payload()),
+        ));
+        let changed_wire = iroha_version::codec::EncodeVersioned::encode_versioned(&changed);
+        let changed_ingress = DecodedVersionedSignedTransaction::decode_versioned(&changed_wire)
+            .expect("a changed authorization still has a canonical envelope");
+        assert_eq!(changed_ingress.hash(), decoded.hash());
+        assert_eq!(
+            changed_ingress.prepared.stateless_cache_key,
+            StatelessValidationCacheKey::new(&changed)
+        );
+        assert_ne!(
+            changed_ingress.prepared.stateless_cache_key,
+            decoded.prepared.stateless_cache_key
+        );
+        assert_eq!(
+            changed_ingress
+                .prepared
+                .entrypoint_bytes
+                .as_deref()
+                .unwrap()
+                .as_slice(),
+            norito::encode_canonical(&TransactionEntrypoint::External(changed)).unwrap()
+        );
+        let tiny_budget = norito::core::DecodeLimits::new(128, 65_536, 1024, 1, 64);
+        let expected_error = norito::core::with_decode_limits_scope(tiny_budget, || {
+            <SignedTransaction as iroha_version::codec::DecodeVersioned>::decode_all_versioned(
+                &versioned,
+            )
+            .unwrap_err()
+        });
+        let actual_error = norito::core::with_decode_limits_scope(tiny_budget, || {
+            DecodedVersionedSignedTransaction::decode_versioned(&versioned).unwrap_err()
+        });
+        assert!(actual_error.is_decode_resource_limit());
+        assert_eq!(actual_error.to_string(), expected_error.to_string());
         let limits = TransactionParameters::default();
         let crypto_cfg = transaction_fixture_policy();
         let accepted = decoded

@@ -633,7 +633,14 @@ impl Driver {
         driver.qualify();
         driver.register_initial();
         driver.advance_to_slot();
-        for body in pipeline() {
+        let bodies: Vec<_> = driver
+            .state
+            .policy()
+            .required_bodies
+            .iter()
+            .map(|entry| entry.body)
+            .collect();
+        for body in bodies.iter().copied() {
             if body != ParliamentBody::ConfirmationJury {
                 driver.answer(body, Answer::Primaries);
             }
@@ -645,9 +652,11 @@ impl Driver {
                 .all(|item| matches!(item, AnonymousLifecycleItemV1::CloseInvitations { .. })),
             "{closed:?}"
         );
-        assert_eq!(closed.len(), pipeline().len() - 1);
-        for body in public_bodies() {
-            driver.conclude_public(body);
+        assert_eq!(closed.len(), bodies.len() - 1);
+        for body in bodies {
+            if BodyDecisionModeV1::of(body) == BodyDecisionModeV1::PublicFinding {
+                driver.conclude_public(body);
+            }
         }
         driver.deliberate(ParliamentBody::PolicyJury);
         driver.assert_restores();

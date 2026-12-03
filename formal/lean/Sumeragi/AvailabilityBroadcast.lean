@@ -1,5 +1,5 @@
 import Sumeragi.Safety
-import Sumeragi.AvailabilityLiveness
+import Sumeragi.AvailabilityCodec
 
 /-! Payload custody at the consensus boundary (§§4.3, 6.5, 7.4, 12.8).
 A published Prepare requires source-checked execution and an ordered body write.
@@ -259,16 +259,41 @@ theorem certifiedRepair {c : Committee} {hist : History c} {log : Persistence}
     (schedules : Nat → Nat → Nat → Progress.Turn)
     (repair : ∀ holder ∈ live, c.Honest holder → HadCustody log holder src.blockHash →
       ∀ peer ∈ requesters, LosslessPrefix src g rows (schedules holder peer))
-    (workers : ∀ holder ∈ live, ∀ peer ∈ requesters, Progress.WorkerService (schedules holder peer)) :
+    (workers : ∀ holder ∈ live, ∀ peer ∈ requesters,
+      Progress.RunnableService p src f h g (schedules holder peer)) :
     ∃ holder, holder ∈ live ∧ c.Honest holder ∧ HadCustody log holder src.blockHash ∧
       ∃ cut, ∀ peer ∈ requesters, ∀ u, cut ≤ u →
         (Progress.run p src f h g (schedules holder peer) u).phase = .delivered body := by
   obtain ⟨holder, member, honest, stored⟩ := liveHolder rules gate qc live
   rw [← target] at stored
   refine ⟨holder, member, honest, stored, ?_⟩
-  apply Progress.allEventuallyDelivered requesters _ prepared original binding mds _ (workers holder member)
+  apply Progress.allEventuallyDeliveredWhileRunnable requesters _ prepared original binding mds _
+    (workers holder member)
   intro peer requested
   exact losslessRowService ⟨prepared.nonempty.2.1, parity⟩ original
     (repair holder member honest stored peer requested)
+
+/-- Conditional totality for one signed broadcast, including a faulty origin. The
+first successful acquisition establishes the codeword and its payload. Other online
+recipients may recover it from different subsets, long after that first delivery. -/
+theorem totalityAfterDelivery {F : Type u} [Lean.Grind.Field F] [DecidableEq F]
+    {p src f h g held body} {r : Codec.Representation F g}
+    (first : Delivered p src f h g held body) (decoder : Codec.Decoder r p)
+    (even : ∀ s < g.stripes, g.rowLen s % 2 = 0)
+    (binding : ∀ s < g.stripes, ∀ i < g.width, ∀ row, RowMatches p f g s i row →
+      ∀ bytes, p.rowHash bytes = p.rowHash row → bytes = row)
+    {Peer : Type} (online : List Peer) (schedules : Peer → Nat → Progress.Turn)
+    (network : ∀ peer ∈ online, Progress.RowService p src f g (schedules peer))
+    (worker : ∀ peer ∈ online, Progress.RunnableService p src f h g (schedules peer)) :
+    ∃ cut, ∀ peer ∈ online, ∀ u, cut ≤ u →
+      (Progress.run p src f h g (schedules peer) u).phase = .delivered body := by
+  obtain ⟨rows, decoded, checks, systematic, padding, len, hash⟩ := first.verified
+  have original : Progress.Original p f h g rows body :=
+    ⟨fun s hs i hi => (checks s hs i hi).1, systematic, padding, len, hash⟩
+  have codeword := Codec.decodedCodeword first.manifest.nonempty.2.2 even first.ready
+    (decoder.returned held rows decoded)
+  exact Progress.allEventuallyDeliveredWhileRunnable online schedules first.manifest original
+    (fun s hs i hi => binding s hs i hi _ (original.matchesRow s hs i hi))
+    (Codec.recovers codeword decoder) network worker
 
 end Sumeragi.Availability.Broadcast

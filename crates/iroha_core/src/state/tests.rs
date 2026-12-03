@@ -12119,6 +12119,28 @@ fn asset_alias_catalog_retirement_fixture() -> (
         permission,
     )
 }
+state_test! { sync asset_quantity_fields_borrow_original_supply_with_a_bound_alias
+    let (state, _, id, alias, _) = asset_alias_catalog_retirement_fixture();
+    let view = state.view();
+    let world = view.world();
+    let public = world.asset_definition(&id).unwrap();
+    assert_eq!(public.alias().as_ref(), Some(&alias));
+    let (spec, total) = asset_quantity_fields(world, &id).unwrap();
+    assert_eq!(spec, public.spec());
+    assert_eq!(total, public.total_quantity());
+    assert_eq!(world.asset_total_amount(&id).unwrap(), Quantity::from(5_u32));
+    assert!(std::ptr::eq(total, world.asset_definitions().get(&id).unwrap().total_quantity()));
+
+    let missing = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("numeric_snapshot", "universal").unwrap(),
+        "missing".parse().unwrap(),
+    );
+    assert!(matches!(
+        asset_quantity_fields(world, &missing),
+        Err(FindError::AssetDefinition(actual)) if actual == missing
+    ));
+}
+
 state_test! { sync set_nexus_rejects_retiring_bound_asset_alias_namespace_atomically
     let_row! { (mut state, attempted_nexus, asset_definition_id, alias, permission) = asset_alias_catalog_retirement_fixture() };
     assert!(matches!(
@@ -26847,6 +26869,68 @@ state_test! { sync shared_data_event_emission_retains_one_owner_through_internal
     drop(block);
     for held in retained {
         assert_eq!(held.as_ref(), &event);
+    }
+}
+state_test! { sync paid_transfer_events_preserve_domain_order_and_trigger_ownership
+    use iroha_data_model::asset::AssetBalanceScope;
+    use data_pre::{
+        AssetChanged, AssetDefinitionEvent, AssetDefinitionTotalQuantityChanged, AssetEvent,
+        AssetTransferred, DataEvent,
+    };
+    let state = blank_state();
+    let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 0, 0));
+    let domain = DomainId::parse_fully_qualified("app.privatefees").expect("event domain");
+    let definition = AssetDefinitionId::derive_from_components(
+        domain.clone(), "gas".parse().expect("asset name"),
+    );
+    for context in [None, Some(domain)] {
+        let mut transaction = block.transaction();
+        let scope = if let Some(domain) = &context {
+            transaction.world.asset_definition_domains.insert(definition.clone(), domain.clone());
+            AssetBalanceScope::Dataspace(DataSpaceId::new(17))
+        } else {
+            AssetBalanceScope::Global
+        };
+        let source = AssetId::with_scope(definition.clone(), ALICE_ID.clone(), scope);
+        let destination = AssetId::with_scope(definition.clone(), BOB_ID.clone(), scope);
+        let amount = Quantity::from(23u32);
+        let fee = AssetEvent::Removed(AssetChanged {
+            asset: source.clone(), amount: Quantity::from(2u32),
+        });
+        let total = AssetDefinitionEvent::TotalQuantityChanged(AssetDefinitionTotalQuantityChanged {
+            asset_definition: definition.clone(), total_amount: Quantity::from(98u32),
+        });
+        crate::smartcontracts::isi::asset::isi::emit_numeric_asset_transfer_events(
+            &mut transaction, source.clone(), destination.clone(), amount.clone(),
+        );
+        transaction.world.emit_asset_event(fee.clone());
+        transaction.world.emit_asset_definition_event(total.clone());
+
+        let expected = [
+            DataEvent::asset(AssetEvent::Removed(AssetChanged {
+                asset: source.clone(), amount: amount.clone(),
+            }), context.clone()),
+            DataEvent::asset(AssetEvent::Added(AssetChanged {
+                asset: destination.clone(), amount: amount.clone(),
+            }), context.clone()),
+            DataEvent::asset(AssetEvent::Transferred(AssetTransferred {
+                source, destination, amount,
+            }), context.clone()),
+            DataEvent::asset(fee, context.clone()),
+            DataEvent::asset_definition(total, context),
+        ];
+        let scan = transaction.capture_data_event_scan(1).expect("retained transfer events");
+        assert!(transaction.world.internal_event_buf.is_empty());
+        assert_eq!(scan.events.len(), expected.len());
+        assert_eq!(transaction.world.external_event_buf.len(), expected.len());
+        for ((trigger, delivered), expected) in scan.events.iter()
+            .zip(&transaction.world.external_event_buf)
+            .zip(&expected)
+        {
+            let external = delivered.as_shared_data_event().expect("data event");
+            assert_eq!(trigger.as_ref(), expected);
+            assert!(core::ptr::eq(trigger.as_ref(), external.as_ref()));
+        }
     }
 }
 state_test! { sync data_trigger_matching_scans_large_event_batches_lazily

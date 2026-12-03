@@ -81,6 +81,8 @@ isi "iroha.set_key_value" / "Account" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn is_reserved_multisig_metadata_key(",
     "crates/iroha_core/src/smartcontracts/limits.rs::pub fn enforce_json_size(",
     "crates/iroha_core/src/retail_fee.rs::pub(crate) fn enroll(",
+    "crates/iroha_core/src/retail_fee.rs::fn world_read_error(",
+    "crates/iroha_core/src/retail_fee.rs::fn invalid(",
     "crates/iroha_core/src/retail_fee.rs::pub(crate) fn ensure_not_rekeyed(",
     "crates/iroha_core/src/retail_fee.rs::pub fn is_account_issuer_for_primary_alias(",
     "crates/iroha_data_model/src/account/rekey.rs::pub fn domain_id(",

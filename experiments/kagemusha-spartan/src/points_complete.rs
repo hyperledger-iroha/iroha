@@ -18,6 +18,32 @@ use iroha_pasta::{PastaAffine, PastaCurve};
 pub fn coords<C: PastaCurve>(p: &C) -> (C::Base, C::Base) {
     Option::from(p.to_affine().coordinates()).unwrap_or((C::Base::ZERO, C::Base::ZERO))
 }
+/// Zero flags and inverses for the active rows, followed by zero padding.
+pub(super) fn zero_flags_and_inverses<F: Field>(
+    values: impl ExactSizeIterator<Item = F>,
+    rows: usize,
+) -> [Vec<F>; 2] {
+    let count = values.len();
+    assert!(count <= rows);
+    let mut inverse = Vec::with_capacity(rows);
+    inverse.extend(values);
+    inverse.resize(rows, F::ZERO);
+    let mut flags = vec![F::ZERO; rows];
+    let active = &mut inverse[..count];
+    match active {
+        [] => {}
+        [value] => *value = value.invert().unwrap_or(F::ZERO),
+        _ => {
+            // Reuse the flag column for Montgomery prefix products.
+            ff::BatchInverter::invert_with_external_scratch(active, &mut flags[..count]);
+        }
+    }
+    // Inversion preserves exactly the set of zero coordinates.
+    for (flag, inv) in flags.iter_mut().zip(active) {
+        *flag = F::conditional_select(&F::ZERO, &F::ONE, inv.is_zero());
+    }
+    [flags, inverse]
+}
 #[derive(Clone)]
 struct E<F: PrimeField> {
     lin: Lin<F>,
@@ -127,14 +153,7 @@ impl<F: PrimeField> B<F> {
     }
     /// The zero flag of `a` and its inverse, which is zero at zero.
     fn zero_and_inverse(&mut self, a: &E<F>) -> (E<F>, E<F>) {
-        let mut inverse = a.values.clone();
-        let mut flags = vec![F::ZERO; inverse.len()];
-        // Before writing the zero flags, use their column for Montgomery
-        // prefix products. Zero denominators retain their zero inverses.
-        ff::BatchInverter::invert_with_external_scratch(&mut inverse, &mut flags);
-        for (flag, value) in flags.iter_mut().zip(&a.values) {
-            *flag = F::conditional_select(&F::ZERO, &F::ONE, value.is_zero());
-        }
+        let [flags, inverse] = zero_flags_and_inverses(a.values.iter().copied(), a.values.len());
         let z = self.allocate(flags, 1);
         let inv = self.allocate(inverse, 255);
         self.a.rows.push([a.lin.clone(), z.lin.clone(), vec![]]);
@@ -860,6 +879,24 @@ mod tests {
                     assert_eq!(inverse.values[i], value.invert().unwrap_or(F::ZERO));
                 }
                 assert_eq!(failing_row(&[builder.a], 0, 1), None);
+            }
+        }
+        check::<<Pallas as PastaCurve>::Base>();
+        check::<<Vesta as PastaCurve>::Base>();
+    }
+
+    #[test]
+    fn zero_test_columns_keep_padding_zero() {
+        fn check<F: Field + From<u64>>() {
+            let values = [F::ZERO, F::from(7), F::ZERO];
+            for count in 0..=values.len() {
+                let [flags, inverse] = zero_flags_and_inverses(values[..count].iter().copied(), 4);
+                for i in 0..count {
+                    assert_eq!(flags[i], F::from(u64::from(values[i] == F::ZERO)));
+                    assert_eq!(inverse[i], values[i].invert().unwrap_or(F::ZERO));
+                }
+                assert!(flags[count..].iter().all(|x| *x == F::ZERO));
+                assert!(inverse[count..].iter().all(|x| *x == F::ZERO));
             }
         }
         check::<<Pallas as PastaCurve>::Base>();

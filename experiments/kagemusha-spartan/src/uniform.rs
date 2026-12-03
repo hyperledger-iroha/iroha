@@ -2083,14 +2083,7 @@ impl<F: Scalar> UniformCircuit<F> {
         target: Option<Layout>,
         release: impl Fn(&mut Vec<Vec<F>>),
     ) -> (Self, Instance<F>, Witness<F>, Vec<RowFill>) {
-        // A test can take any builder's circuit through the packed build
-        // ([`test_build::packed`]): the same circuit, its templates packed
-        // midway as a native operation's are.
-        #[cfg(test)]
-        let sealed = test_build::pack().then(PackedTemplates::default);
-        #[cfg(not(test))]
-        let sealed = None;
-        Self::build_rows_grouped::<GROUP>(
+        let (c, i, witness, rows) = Self::build_rows_grouped::<GROUP>(
             label,
             arrays,
             pi,
@@ -2102,8 +2095,10 @@ impl<F: Scalar> UniformCircuit<F> {
             seed,
             target,
             release,
-            sealed,
-        )
+            None,
+            None,
+        );
+        (c, i, witness.expect("dense witness requested"), rows)
     }
 
     /// [`Self::build_rows_grouped_with_release`] for a circuit that is only
@@ -2128,7 +2123,7 @@ impl<F: Scalar> UniformCircuit<F> {
         target: Option<Layout>,
         release: impl Fn(&mut Vec<Vec<F>>),
     ) -> (Self, Instance<F>, Witness<F>, Vec<RowFill>) {
-        Self::build_rows_grouped::<GROUP>(
+        let (c, i, witness, rows) = Self::build_rows_grouped::<GROUP>(
             label,
             arrays,
             pi,
@@ -2141,11 +2136,13 @@ impl<F: Scalar> UniformCircuit<F> {
             target,
             release,
             Some(templates),
-        )
+            None,
+        );
+        (c, i, witness.expect("dense witness requested"), rows)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_rows_grouped<const GROUP: usize>(
+    pub(crate) fn build_rows_grouped<const GROUP: usize>(
         label: &'static str,
         mut arrays: Vec<Array<F>>,
         mut pi: Vec<usize>,
@@ -2158,7 +2155,12 @@ impl<F: Scalar> UniformCircuit<F> {
         target: Option<Layout>,
         release: impl Fn(&mut Vec<Vec<F>>),
         sealed: Option<PackedTemplates<F>>,
-    ) -> (Self, Instance<F>, Witness<F>, Vec<RowFill>) {
+        mut indexed: Option<&mut dyn crate::r1cs::IndexedPlacement<F>>,
+    ) -> (Self, Instance<F>, Option<Witness<F>>, Vec<RowFill>) {
+        // Exercise the same packed template path for any fixture built inside
+        // the test scope, including fixtures that request indexed placement.
+        #[cfg(test)]
+        let sealed = sealed.or_else(|| test_build::pack().then(PackedTemplates::default));
         // A sealed build holds its arrays' templates packed from here on.
         let pack = sealed.is_some();
         let mut sealed = Sealed(sealed);
@@ -3132,9 +3134,8 @@ impl<F: Scalar> UniformCircuit<F> {
         // Only the public layout decides which pages to touch and which rows
         // the prover may skip. A present private zero is written just like any
         // other scalar. Structural holes can keep their demand-zero pages.
-        // The primary proof packs the written witness after its first-phase
-        // commitments. Keep the public placement bitmap so that it can recover
-        // the dense row values from the occupied columns.
+        // A primary proof writes placed cells directly into layout-indexed rows;
+        // dense builders record the same placement and row fill.
         // Tests account the witness by the pages written (`prof::counted`):
         // a large Pasta witness is zero-allocated on demand-zero pages.
         #[cfg(test)]
@@ -3146,13 +3147,19 @@ impl<F: Scalar> UniformCircuit<F> {
                 TypeId::of::<iroha_pasta::Fq>(),
             ]
             .contains(&TypeId::of::<F>())
-                && bytes >= 1 << 20;
+                && bytes >= 1 << 20
+                && indexed.is_none();
             if lazy {
                 crate::prof::counted::Untouched::announce(bytes);
             }
             lazy
         };
-        let mut w: Vec<F> = crate::kern::zeroed(shape.rows() * cols);
+        let cells = shape.rows() * cols;
+        let mut w: Vec<F> = if indexed.is_none() {
+            crate::kern::zeroed(cells)
+        } else {
+            Vec::new()
+        };
         #[cfg(test)]
         let mut untouched = lazy.then(|| {
             crate::prof::counted::Untouched::new(w.as_ptr().cast(), w.len() * size_of::<F>())
@@ -3170,6 +3177,52 @@ impl<F: Scalar> UniformCircuit<F> {
         }
         helper_columns.extend(tables.iter().map(|&(_, _, wa)| (wa, 1)));
         helper_columns.extend(exports.iter().map(|(_, wa, _, _)| (*wa, 1)));
+        let padding = shape.rows() - fixed_rows + wallet_rows + natural_fixed;
+        let fill_for = |written: &[bool]| {
+            (0..shape.rows())
+                .map(|r| {
+                    if r >= padding {
+                        RowFill::Unit
+                    } else if written[r] {
+                        RowFill::Values
+                    } else {
+                        RowFill::Zero
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        // Rank each row's occupied columns before writing private values.
+        // The present-instance lists, moves, helper columns and padding are public.
+        if let Some(output) = indexed.as_deref_mut() {
+            for (a, arr) in arrays.iter().enumerate() {
+                if is_io.get(a).copied().unwrap_or(false) {
+                    continue;
+                }
+                for k in (0..arr.cells()).filter(|k| moved[a][*k].is_none()) {
+                    let authored = !helper_columns.contains(&(a, k));
+                    for &i in &present_rows[a] {
+                        let x = blocks[a][k].index(i);
+                        let mask = 1 << (x & 63);
+                        assert_eq!(
+                            taken[x >> 6] & mask,
+                            0,
+                            "{} cell {k}: position {x} taken twice",
+                            arr.name
+                        );
+                        taken[x >> 6] |= mask;
+                        written[x / cols] |= authored;
+                    }
+                }
+            }
+            for r in padding..shape.rows() {
+                assert!(
+                    !written[r],
+                    "{label}: a padding fixed row holds no constant"
+                );
+                taken[(r * cols) >> 6] |= 1;
+            }
+            output.allocate(cols, shape.active_cols(), &taken, &fill_for(&written));
+        }
         // An array is placed with the lookup chunks that read its columns,
         // and its values are released after both.
         let mut chunks_of: Vec<Vec<usize>> = vec![Vec::new(); arrays.len()];
@@ -3192,15 +3245,24 @@ impl<F: Scalar> UniformCircuit<F> {
                             && field_present(rfield[a], i & ((1 << rho) - 1))
                         {
                             let x = blocks[a][k].index(i);
-                            assert!(
-                                taken[x >> 6] >> (x & 63) & 1 == 0,
-                                "{} cell {k}: position {x} taken twice",
-                                arr.name
-                            );
-                            taken[x >> 6] |= 1 << (x & 63);
+                            if indexed.is_none() {
+                                let mask = 1 << (x & 63);
+                                assert_eq!(
+                                    taken[x >> 6] & mask,
+                                    0,
+                                    "{} cell {k}: position {x} taken twice",
+                                    arr.name
+                                );
+                                taken[x >> 6] |= mask;
+                            }
                             if !deferred {
-                                w[x] = views.value(&arrays, a, k, i);
-                                written[x / cols] = true;
+                                let value = views.value(&arrays, a, k, i);
+                                if let Some(output) = indexed.as_deref_mut() {
+                                    output.write(x, value);
+                                } else {
+                                    w[x] = value;
+                                    written[x / cols] = true;
+                                }
                                 #[cfg(test)]
                                 if let Some(pages) = &mut untouched {
                                     pages.write(x * size_of::<F>());
@@ -3296,13 +3358,14 @@ impl<F: Scalar> UniformCircuit<F> {
         // a 1 in its first column, read by no constraint, so that its
         // commitment is a generator, not the identity (which no verifier
         // takes as an input point).
-        let padding = shape.rows() - fixed_rows + wallet_rows + natural_fixed;
         for r in padding..shape.rows() {
             assert!(
                 !written[r],
                 "{label}: a padding fixed row holds no constant"
             );
-            w[r * cols_n] = F::ONE;
+            if indexed.is_none() {
+                w[r * cols_n] = F::ONE;
+            }
             #[cfg(test)]
             if let Some(pages) = &mut untouched {
                 pages.write(r * cols_n * size_of::<F>());
@@ -3314,7 +3377,7 @@ impl<F: Scalar> UniformCircuit<F> {
         // The fixed tail as its nonzero runs (padding rows hold one entry,
         // read without touching their zero pages).
         let tail = (shape.rows() - fixed_rows + wallet_rows) * cols_n;
-        let fixed_values = fixed_runs(w.len() - tail, |i| {
+        let fixed_values = fixed_runs(cells - tail, |i| {
             let x = tail + i;
             let r = x / cols_n;
             if r >= padding || !written[r] {
@@ -3324,7 +3387,9 @@ impl<F: Scalar> UniformCircuit<F> {
                     F::ZERO
                 }
             } else {
-                w[x]
+                indexed
+                    .as_deref()
+                    .map_or_else(|| w[x], |output| output.read(x))
             }
         });
         let _ = n_user;
@@ -3417,17 +3482,7 @@ impl<F: Scalar> UniformCircuit<F> {
                 );
             }
         }
-        let fill = (0..shape.rows())
-            .map(|r| {
-                if r >= padding {
-                    RowFill::Unit
-                } else if written[r] {
-                    RowFill::Values
-                } else {
-                    RowFill::Zero
-                }
-            })
-            .collect();
+        let fill = fill_for(&written);
         heap_mark("end");
         if let Some(m) = heap_marks {
             let m = m.into_inner();
@@ -3447,7 +3502,12 @@ impl<F: Scalar> UniformCircuit<F> {
                 );
             }
         }
-        (circuit, Instance { io }, Witness { w }, fill)
+        (
+            circuit,
+            Instance { io },
+            indexed.is_none().then_some(Witness { w }),
+            fill,
+        )
     }
 
     /// The (array, template row, instance) owning constraint row `x`.
@@ -6815,17 +6875,18 @@ impl<F: Scalar> Tape<F> {
     /// `run` at up to `L` points at once: every instruction over the lanes
     /// of its registers (independent products, no dispatch per point).
     fn run_lanes<const L: usize>(&self, points: &[impl AsRef<[F]>]) -> Vec<(F, F, F)> {
-        let mut registers = vec![[F::ZERO; L]; self.registers()];
-        self.run_lanes_with(points, &mut registers, self.pool.as_slice())
+        let mut registers = vec![F::ZERO; self.registers() * L];
+        self.run_lanes_with::<L>(points, &mut registers, self.pool.as_slice())
     }
 
     fn run_lanes_with<const L: usize>(
         &self,
         points: &[impl AsRef<[F]>],
-        r: &mut [[F; L]],
+        registers: &mut [F],
         scales: &(impl ScalePool<F> + ?Sized),
     ) -> Vec<(F, F, F)> {
         assert!(points.len() <= L, "at most one point per lane");
+        let (r, _) = registers.as_chunks_mut::<L>();
         let rg = &self.regs;
         for (j, &g) in rg.inputs.iter().enumerate() {
             for (l, p) in points.iter().enumerate() {
@@ -6863,7 +6924,8 @@ impl<F: Scalar> Tape<F> {
     /// efficiency cores) share the groups by speed instead of a fixed split.
     /// At most `max_concurrent_lanes / L` register files exist at once. The
     /// tape and points are public; the outputs are put back in point order.
-    /// Only outputs from occupied lanes are read.
+    /// Split a short final group into exact widths so it costs one field
+    /// operation per occupied lane for each arithmetic instruction.
     fn run_groups<const L: usize>(
         &self,
         points: &[Vec<F>],
@@ -6871,24 +6933,52 @@ impl<F: Scalar> Tape<F> {
         scales: &(impl ScalePool<F> + ?Sized),
     ) -> Vec<(F, F, F)> {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let groups = points.len().div_ceil(L);
+        let full = points.len() / L;
+        let mut remainder = &points[full * L..];
+        let mut tail = Vec::new();
+        for width in [8, 4, 3, 2, 1] {
+            if remainder.len() >= width {
+                let (group, rest) = remainder.split_at(width);
+                tail.push(group);
+                remainder = rest;
+            }
+        }
+        debug_assert!(remainder.is_empty());
+        let groups = full + tail.len();
         let workers = (max_concurrent_lanes / L)
             .max(1)
             .min(rayon::current_num_threads())
-            .min(groups.max(1));
+            .min(groups);
         let next = AtomicUsize::new(0);
         let mut claimed: Vec<(usize, Vec<(F, F, F)>)> = (0..workers)
             .into_par_iter()
             .flat_map_iter(|_| {
-                let mut registers = vec![[F::ZERO; L]; self.registers()];
+                let mut registers = None;
                 let mut out = Vec::new();
                 loop {
                     let group = next.fetch_add(1, Ordering::Relaxed);
                     if group >= groups {
                         break;
                     }
-                    let lanes = &points[group * L..((group + 1) * L).min(points.len())];
-                    out.push((group, self.run_lanes_with(lanes, &mut registers, scales)));
+                    let lanes = if group < full {
+                        &points[group * L..(group + 1) * L]
+                    } else {
+                        tail[group - full]
+                    };
+                    // Claimed groups have nonincreasing widths. The first
+                    // allocation is sufficient for this worker's entire run.
+                    let r = registers
+                        .get_or_insert_with(|| vec![F::ZERO; self.registers() * lanes.len()]);
+                    let values = match lanes.len() {
+                        width if width == L => self.run_lanes_with::<L>(lanes, r, scales),
+                        8 => self.run_lanes_with::<8>(lanes, r, scales),
+                        4 => self.run_lanes_with::<4>(lanes, r, scales),
+                        3 => self.run_lanes_with::<3>(lanes, r, scales),
+                        2 => self.run_lanes_with::<2>(lanes, r, scales),
+                        1 => self.run_lanes_with::<1>(lanes, r, scales),
+                        _ => unreachable!("unsupported tail width"),
+                    };
+                    out.push((group, values));
                 }
                 out
             })
@@ -10016,6 +10106,66 @@ pub(crate) mod tests {
         }
         check::<iroha_pasta::Fp>();
         check::<iroha_pasta::Fq>();
+    }
+
+    #[test]
+    fn partial_tape_groups_use_only_occupied_lanes_within_the_worker_budget() {
+        #[derive(Default)]
+        struct Calls(std::sync::Mutex<Vec<(usize, usize)>>);
+        impl<F: Field> ScalePool<F> for Calls {
+            fn scale<const L: usize>(&self, x: &[F; L], _: usize) -> [F; L] {
+                self.0.lock().unwrap().push((x.as_ptr() as usize, L));
+                x.map(|v| v.double())
+            }
+        }
+
+        fn check<F: PastaField, const L: usize>() {
+            // The scale reads register zero. Its address identifies the
+            // worker's allocation, and its first width is the allocated width.
+            let out = [1; 3];
+            let tape = Tape {
+                inputs: 1,
+                pool: vec![F::from(2)],
+                word_scales: OnceLock::new(),
+                out,
+                muls: 0,
+                scales: 1,
+                regs: Regs::of(1, &[Op::Scale(0, 0)], out),
+            };
+            assert_eq!(tape.registers(), 1);
+            let points: Vec<_> = (0..3 * L).map(|i| vec![F::from(i as u64)]).collect();
+            let expected: Vec<_> = points.iter().map(|p| tape.run(p)).collect();
+            for n in 0..=points.len() {
+                for budget in [L, 3 * L] {
+                    let calls = Calls::default();
+                    assert_eq!(
+                        tape.run_groups::<L>(&points[..n], budget, &calls),
+                        expected[..n]
+                    );
+                    let calls = calls.0.into_inner().unwrap();
+                    assert_eq!(calls.iter().map(|(_, width)| width).sum::<usize>(), n);
+                    let mut widths = std::collections::BTreeMap::<usize, usize>::new();
+                    for (file, width) in calls {
+                        let largest = widths.entry(file).or_default();
+                        *largest = (*largest).max(width);
+                    }
+                    assert!(widths.values().sum::<usize>() <= budget.min(n));
+                }
+            }
+        }
+
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap()
+            .install(|| {
+                check::<iroha_pasta::Fp, 4>();
+                check::<iroha_pasta::Fp, 8>();
+                check::<iroha_pasta::Fp, 16>();
+                check::<iroha_pasta::Fq, 4>();
+                check::<iroha_pasta::Fq, 8>();
+                check::<iroha_pasta::Fq, 16>();
+            });
     }
 
     /// Register reuse must retain inputs and outputs, including aliases,

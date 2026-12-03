@@ -223,7 +223,7 @@ impl Rows {
         }
         inputs(&mut block);
         if restorable {
-            validate_cut(&block.world, &network(), height)
+            validate_cut(&block.world, &block.chain_id, &network(), height)
                 .expect("the pass leaves a cut restore accepts");
         }
         self.attempts = block

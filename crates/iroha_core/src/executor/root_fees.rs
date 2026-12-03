@@ -16,12 +16,19 @@ fn scope(
         .ok_or_else(|| invalid("fee admission requires immutable root scope").into())
 }
 
+/// Fee policy and scope checked against the same borrowed World.
+pub(super) struct EffectiveRootFees<'a, W> {
+    world: &'a W,
+    policy: &'a RootFeePolicy,
+    scope: SumeragiRootScope,
+}
+
 /// Validate the captured predecessor policy without reading a later parameter value.
 /// Presence is mandatory; the only unconfigured context is H1, whose caller skips fees.
-pub(super) fn effective<'a>(
-    world: &impl WorldReadOnly,
+pub(super) fn effective<'a, W: WorldReadOnly>(
+    world: &'a W,
     captured: &'a RootFeePolicy,
-) -> Result<&'a RootFeePolicy, ExecutionAttemptError<NexusFeeAdmissionError>> {
+) -> Result<EffectiveRootFees<'a, W>, ExecutionAttemptError<NexusFeeAdmissionError>> {
     if world.parameters().root_fees().is_none() {
         return Err(invalid("committed root fee policy is absent").into());
     }
@@ -51,7 +58,11 @@ pub(super) fn effective<'a>(
             .into());
         }
     }
-    Ok(captured)
+    Ok(EffectiveRootFees {
+        world,
+        policy: captured,
+        scope,
+    })
 }
 
 /// Borrow execution custody from the authored H1 policy or the frozen predecessor policy.
@@ -149,39 +160,39 @@ pub(super) fn quote_policy(
         .parameters()
         .root_fees()
         .ok_or_else(|| invalid("committed root fee policy is absent"))?;
-    effective(world, policy)
+    effective(world, policy).map(|fees| fees.policy)
 }
 
-pub(super) fn currency(
-    world: &impl WorldReadOnly,
-    fees: &RootFeePolicy,
-    observation_time_ms: u64,
-) -> Result<AssetDefinitionId, ExecutionAttemptError<NexusFeeAdmissionError>> {
-    if matches!(scope(world)?, SumeragiRootScope::Dataspace { .. }) {
-        return Ok(fees.fee_asset_id.clone());
+impl<W: WorldReadOnly> EffectiveRootFees<'_, W> {
+    pub(super) fn currency(
+        &self,
+    ) -> Result<AssetDefinitionId, ExecutionAttemptError<NexusFeeAdmissionError>> {
+        if matches!(self.scope, SumeragiRootScope::Dataspace { .. }) {
+            return Ok(self.policy.fee_asset_id.clone());
+        }
+        crate::block::committed_network_xor_asset_definition(self.world)
+            .map_err(ExecutionAttemptError::Deferred)?
+            .filter(|pin| pin == &self.policy.fee_asset_id)
+            .ok_or_else(|| {
+                invalid("invalid Nexus fee asset; expected the committed global XOR identity")
+                    .into()
+            })
     }
-    crate::block::resolve_network_xor_asset_definition(
-        world,
-        &fees.fee_asset_id.canonical_address(),
-        observation_time_ms,
-    )
-    .map_err(ExecutionAttemptError::Deferred)?
-    .ok_or_else(|| {
-        invalid("invalid Nexus fee asset; expected the committed global XOR identity").into()
-    })
-}
 
-pub(super) fn private_scope(
-    world: &impl WorldReadOnly,
-    route: Option<DataSpaceId>,
-) -> Result<Option<DataSpaceId>, ExecutionAttemptError<NexusFeeAdmissionError>> {
-    let SumeragiRootScope::Dataspace { dataspace_id, .. } = scope(world)? else {
-        return Ok(None);
-    };
-    if route != Some(dataspace_id) {
-        return Err(invalid("private fee debit requires the exact captured root dataspace").into());
+    pub(super) fn private_scope(
+        &self,
+        route: Option<DataSpaceId>,
+    ) -> Result<Option<DataSpaceId>, NexusFeeAdmissionError> {
+        let SumeragiRootScope::Dataspace { dataspace_id, .. } = self.scope else {
+            return Ok(None);
+        };
+        if route != Some(dataspace_id) {
+            return Err(invalid(
+                "private fee debit requires the exact captured root dataspace",
+            ));
+        }
+        Ok(Some(dataspace_id))
     }
-    Ok(Some(dataspace_id))
 }
 
 pub(super) fn permits_public_exemption(
@@ -579,8 +590,10 @@ mod tests {
             quote.quote.authority_charge_assets[&FeeChargeKind::Nexus].scope,
             AssetBalanceScope::Dataspace(ds)
         );
-        assert!(private_scope(view.world(), None).is_err());
-        assert!(private_scope(view.world(), Some(DataSpaceId::UNIVERSAL)).is_err());
+        let checked =
+            effective(view.world(), view.world().parameters().root_fees().unwrap()).unwrap();
+        assert!(checked.private_scope(None).is_err());
+        assert!(checked.private_scope(Some(DataSpaceId::UNIVERSAL)).is_err());
         assert!(!permits_public_exemption(view.world()).unwrap());
     }
 
@@ -601,8 +614,12 @@ mod tests {
                     match reader {
                         0 => quote_policy(view.world()).map(|_| ()),
                         1 => effective(view.world(), captured).map(|_| ()),
-                        2 => currency(view.world(), captured, 0).map(|_| ()),
-                        _ => private_scope(view.world(), Some(ds)).map(|_| ()),
+                        2 => effective(view.world(), captured)
+                            .and_then(|fees| fees.currency())
+                            .map(|_| ()),
+                        _ => effective(view.world(), captured)
+                            .and_then(|fees| fees.private_scope(Some(ds)).map_err(Into::into))
+                            .map(|_| ()),
                     }
                     .unwrap_err()
                 },
@@ -612,9 +629,17 @@ mod tests {
                 "reader {reader}: {refused:?}"
             );
         }
-        assert_eq!(effective(view.world(), captured).unwrap(), original);
-        assert_eq!(currency(view.world(), captured, 0).unwrap(), asset);
-        assert_eq!(private_scope(view.world(), Some(ds)).unwrap(), Some(ds));
+        let retried = effective(view.world(), captured).unwrap();
+        assert_eq!(retried.scope, original.scope);
+        assert_eq!(retried.policy, original.policy);
+        // The original successful read funds every use against the same borrowed World.
+        let no_new_read = original_fee_decode_context(&state.ivm_execution_budget(), 0);
+        no_new_read.with(|| {
+            assert_eq!(retried.currency().unwrap(), asset);
+            assert_eq!(retried.private_scope(Some(ds)).unwrap(), Some(ds));
+            assert!(retried.private_scope(None).is_err());
+        });
+        assert_eq!(no_new_read.consumed_allocated_bytes(), 0);
         assert!(!permits_public_exemption(view.world()).unwrap());
     }
 

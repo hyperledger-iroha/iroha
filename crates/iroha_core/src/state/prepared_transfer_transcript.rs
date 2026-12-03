@@ -113,7 +113,11 @@ impl StateTransaction<'_, '_> {
         }
         let authority_digest = crate::fastpq::authority_digest(authority);
         let poseidon_preimage_digest = match deltas.as_slice() {
-            [delta] => Some(crate::fastpq::poseidon_preimage_digest(delta, &batch_hash)),
+            [delta] => Some(self.prepared_transfer_digests.digest(
+                delta,
+                &batch_hash,
+                &mut Default::default(),
+            )),
             _ => None,
         };
         Some(PreparedTransferOccurrence {

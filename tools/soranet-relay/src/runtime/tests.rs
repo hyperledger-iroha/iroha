@@ -1062,6 +1062,13 @@ mod tests {
         assert_eq!(authorization.highest_sequence, 1);
         assert_eq!(authorization.last_issued_at_ms, Some(2_000));
     }
+    fn assert_vpn_packet_frames(frames: &[VpnPacketFrame<'_>], expected_wire: &[&[u8]]) {
+        assert_eq!(frames.len(), expected_wire.len());
+        for (frame, expected) in frames.iter().zip(expected_wire) {
+            assert_eq!(frame.wire, *expected);
+            assert_eq!(frame.payload_len(), (expected.len() - 2) as u64);
+        }
+    }
     #[test]
     fn vpn_packet_stream_decoder_waits_for_atomic_packets_across_fragments() {
         let mut decoder = VpnPacketStreamDecoder::default();
@@ -1071,13 +1078,64 @@ mod tests {
                 .expect("prefix")
                 .is_empty()
         );
-        assert_eq!(
-            decoder
+        assert_vpn_packet_frames(
+            &decoder
                 .ingest(&[0xBB, 0xCC, 0xDD, 0, 2, 0xEE, 0xFF], 1_280)
                 .expect("fragmented packets"),
-            vec![vec![0xAA, 0xBB, 0xCC, 0xDD], vec![0xEE, 0xFF]]
+            &[&[0, 4, 0xAA, 0xBB, 0xCC, 0xDD], &[0, 2, 0xEE, 0xFF]],
         );
         assert!(decoder.ingest(&[0, 0], 1_280).is_err());
+    }
+    #[test]
+    fn vpn_packet_stream_preserves_partial_headers_and_previously_validated_lengths() {
+        let mut decoder = VpnPacketStreamDecoder::default();
+        assert_vpn_packet_frames(
+            &decoder.ingest(&[0, 1, 10, 0], 1).expect("partial prefix"),
+            &[&[0, 1, 10]],
+        );
+        assert!(decoder.ingest(&[], 1).expect("empty read").is_empty());
+        assert!(
+            decoder
+                .ingest(&[3, 20], 3)
+                .expect("partial body")
+                .is_empty()
+        );
+        assert_vpn_packet_frames(
+            &decoder.ingest(&[21, 22, 0, 1, 30], 1).expect("two packets"),
+            &[&[0, 3, 20, 21, 22], &[0, 1, 30]],
+        );
+    }
+    #[test]
+    fn vpn_packet_stream_returns_the_original_wire_frames_at_every_split() {
+        let mut wide = vec![1, 0];
+        wide.extend(0..=u8::MAX);
+        let frames: [&[u8]; 3] = [&[0, 1, 0xAB], &wide, &[0, 2, 0xCD, 0xEF]];
+        let stream = frames.concat();
+        let frame_ends = [frames[0].len(), frames[0].len() + wide.len(), stream.len()];
+        for split in 0..=stream.len() {
+            let mut decoder = VpnPacketStreamDecoder::default();
+            let complete = frame_ends.partition_point(|end| *end <= split);
+            assert_vpn_packet_frames(
+                &decoder.ingest(&stream[..split], 256).expect("first read"),
+                &frames[..complete],
+            );
+            assert_vpn_packet_frames(
+                &decoder.ingest(&stream[split..], 256).expect("second read"),
+                &frames[complete..],
+            );
+        }
+    }
+    #[test]
+    fn vpn_packet_stream_discards_the_whole_batch_on_an_invalid_suffix() {
+        let mut decoder = VpnPacketStreamDecoder::default();
+        let err = decoder
+            .ingest(&[0, 1, 9, 0, 3, 7], 2)
+            .expect_err("second frame exceeds the MTU");
+        assert!(err.to_string().contains("length 3 is outside 1..=2"));
+        assert_vpn_packet_frames(
+            &decoder.ingest(&[0, 1, 8], 2).expect("new batch"),
+            &[&[0, 1, 8]],
+        );
     }
     #[test]
     fn vpn_client_data_cells_reject_empty_and_tiny_partial_progress() {
@@ -1104,12 +1162,12 @@ mod tests {
                 .expect("one full-cell partial packet is canonical")
                 .is_empty()
         );
-        assert_eq!(
-            bounded_fragment
+        full.extend_from_slice(&[0xAA; 2]);
+        assert_vpn_packet_frames(
+            &bounded_fragment
                 .ingest_client_data_cell(&[0xAA; 2], VpnCellV1::max_payload_len())
-                .expect("the short final fragment completes the packet")
-                .len(),
-            1
+                .expect("the short final fragment completes the packet"),
+            &[&full],
         );
     }
     #[test]

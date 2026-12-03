@@ -410,6 +410,30 @@ impl Drop for VpnCellV1 {
         clear_vpn_plaintext(&mut self.payload);
     }
 }
+/// A decoded V1 cell whose payload borrows its original padded frame.
+pub struct VpnCellViewV1<'a> {
+    /// Decoded cell header.
+    pub header: VpnCellHeaderV1,
+    /// Payload bytes, excluding the header and padding.
+    pub payload: &'a [u8],
+}
+impl fmt::Debug for VpnCellViewV1<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VpnCellViewV1")
+            .field("header", &self.header)
+            .field("payload", &"<redacted>")
+            .finish()
+    }
+}
+impl From<VpnCellViewV1<'_>> for VpnCellV1 {
+    fn from(view: VpnCellViewV1<'_>) -> Self {
+        Self {
+            header: view.header,
+            payload: view.payload.to_vec(),
+        }
+    }
+}
 impl VpnCellV1 {
     /// Maximum payload length (bytes) permitted in a single cell.
     #[must_use]
@@ -637,9 +661,7 @@ impl VpnPaddedCellV1 {
         bytes: &[u8],
         max_flow_label_bits: u8,
     ) -> Result<VpnCellV1, VpnCellError> {
-        let cell = Self::parse_bytes(bytes)?;
-        cell.header.flow_label.ensure_width(max_flow_label_bits)?;
-        Ok(cell)
+        VpnCellViewV1::parse(bytes, max_flow_label_bits).map(Into::into)
     }
     /// Parse an arbitrary byte slice into a VPN cell, expecting a full padded frame.
     ///
@@ -647,6 +669,18 @@ impl VpnPaddedCellV1 {
     /// Returns [`VpnCellError`] when the frame length, header, flags, payload length,
     /// or padding are invalid.
     pub fn parse_bytes(bytes: &[u8]) -> Result<VpnCellV1, VpnCellError> {
+        Self::parse_bytes_with_flow_label_bits(bytes, VpnFlowLabelV1::MAX_BITS)
+    }
+}
+impl<'a> VpnCellViewV1<'a> {
+    /// Validate a complete padded frame and borrow its payload in place.
+    ///
+    /// # Errors
+    /// Returns [`VpnCellError`] for an invalid frame, including nonzero padding
+    /// or a flow label that exceeds the configured width.
+    pub fn parse(bytes: &'a [u8], max_flow_label_bits: u8) -> Result<Self, VpnCellError> {
+        const BLOCK_BYTES: usize = 32;
+
         if bytes.len() != VPN_CELL_LEN {
             return Err(VpnCellError::FrameLengthMismatch {
                 expected: VPN_CELL_LEN,
@@ -699,20 +733,26 @@ impl VpnPaddedCellV1 {
             });
         }
         let payload_end = VPN_HEADER_LEN + payload_len_usize;
-        if payload_end < bytes.len()
-            && let Some((offset, value)) = bytes[payload_end..]
-                .iter()
-                .copied()
-                .enumerate()
-                .find(|(_, byte)| *byte != 0)
+        let padding = &bytes[payload_end..];
+        // Skip whole zero blocks, then locate the exact error byte in wire order.
+        let (blocks, _) = padding.as_chunks::<BLOCK_BYTES>();
+        let zero_blocks = blocks
+            .iter()
+            .position(|block| *block != [0; BLOCK_BYTES])
+            .unwrap_or(blocks.len());
+        let zero_prefix_len = zero_blocks * BLOCK_BYTES;
+        if let Some(offset) = padding[zero_prefix_len..]
+            .iter()
+            .position(|&byte| byte != 0)
         {
+            let index = payload_end + zero_prefix_len + offset;
             return Err(VpnCellError::NonZeroPadding {
-                index: payload_end + offset,
-                value,
+                index,
+                value: bytes[index],
             });
         }
-        let payload = bytes[VPN_HEADER_LEN..payload_end].to_vec();
-        Ok(VpnCellV1 {
+        flow_label.ensure_width(max_flow_label_bits)?;
+        Ok(Self {
             header: VpnCellHeaderV1 {
                 version,
                 class,
@@ -724,7 +764,7 @@ impl VpnPaddedCellV1 {
                 padding_budget_ms,
                 payload_len,
             },
-            payload,
+            payload: &bytes[VPN_HEADER_LEN..payload_end],
         })
     }
 }
@@ -4199,6 +4239,18 @@ mod tests {
         };
         let padded = cell.clone().into_padded_frame().expect("frame padded");
         let parsed = padded.parse().expect("frame parsed");
+        let view = VpnCellViewV1::parse(padded.as_ref(), VpnFlowLabelV1::MAX_BITS)
+            .expect("borrow frame payload");
+        assert_eq!(view.header, parsed.header);
+        assert_eq!(view.payload, parsed.payload);
+        assert_eq!(
+            view.payload.as_ptr(),
+            padded.as_ref()[VPN_HEADER_LEN..].as_ptr()
+        );
+        let debug = format!("{view:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("[204,"));
+        assert_eq!(VpnCellV1::from(view), parsed);
         assert_eq!(cell.header.version, parsed.header.version);
         assert_eq!(cell.header.class, parsed.header.class);
         assert_eq!(cell.header.flags, parsed.header.flags);
@@ -4319,30 +4371,50 @@ mod tests {
         ));
     }
     #[test]
-    fn parse_rejects_non_zero_padding_trailing() {
+    fn parse_reports_first_nonzero_padding_before_flow_width_errors() {
         let header = VpnCellHeaderV1 {
             version: 1,
             class: VpnCellClassV1::Data,
             flags: VpnCellFlagsV1::new(false, false, false, false),
             circuit_id: [0x11; 16],
-            flow_label: VpnFlowLabelV1::from_u32(1).expect("flow"),
+            flow_label: VpnFlowLabelV1::from_u32(0x100).expect("flow"),
             sequence: 0,
             ack: 0,
             padding_budget_ms: 5,
             payload_len: 0,
         };
-        let payload = vec![0xAB; 4];
-        let mut frame = VpnCellV1 { header, payload }
+        let max = VpnCellV1::max_payload_len();
+        for payload_len in (0..=31).chain(max - 31..=max) {
+            let mut frame = VpnCellV1 {
+                header,
+                payload: vec![0xAB; payload_len],
+            }
             .into_padded_frame()
             .expect("frame");
-        let last = VPN_CELL_LEN - 1;
-        frame.as_mut()[last] = 1;
-        let parsed = frame.parse();
-        assert!(matches!(
-            parsed,
-            Err(VpnCellError::NonZeroPadding { index, value })
-                if index == last && value == 1
-        ));
+            assert_eq!(
+                frame.parse().expect("valid padding").payload.len(),
+                payload_len
+            );
+            assert_eq!(
+                frame.parse_with_flow_label_bits(8).expect_err("wide label"),
+                VpnCellError::FlowLabelOverflow {
+                    value: 0x100,
+                    max_bits: 8
+                }
+            );
+
+            // Grow a corrupt suffix from the last byte back to the payload boundary.
+            for index in (VPN_HEADER_LEN + payload_len..VPN_CELL_LEN).rev() {
+                let value = if index % 2 == 0 { 0x80 } else { 1 };
+                frame.as_mut()[index] = value;
+                assert_eq!(
+                    frame
+                        .parse_with_flow_label_bits(8)
+                        .expect_err("invalid padding"),
+                    VpnCellError::NonZeroPadding { index, value }
+                );
+            }
+        }
     }
     #[test]
     fn parse_rejects_flag_class_mismatch() {
@@ -4375,7 +4447,11 @@ mod tests {
     #[test]
     fn cover_plan_for_data_stops_at_the_last_requested_data_slot() {
         for (ratio, burst, jitter) in [
-            (0, 64, 1), (250, 8, 17), (999, 3, 0), (1_000, 64, 0), (u16::MAX, 0, u16::MAX),
+            (0, 64, 1),
+            (250, 8, 17),
+            (999, 3, 0),
+            (1_000, 64, 0),
+            (u16::MAX, 0, u16::MAX),
         ] {
             let schedule = VpnCoverScheduleV1 {
                 cover_to_data_per_mille: ratio,
@@ -4388,8 +4464,14 @@ mod tests {
                     let prefix = schedule.plan_for_data(seed, data_frames);
                     let full = schedule.plan(seed, data_frames * (usize::from(burst) + 1));
                     assert_eq!(full.get(..prefix.len()), Some(prefix.as_slice()));
-                    assert_eq!(prefix.iter().filter(|slot| !slot.is_cover).count(), data_frames);
-                    assert_eq!(prefix.last().map(|slot| slot.is_cover), (data_frames != 0).then_some(false));
+                    assert_eq!(
+                        prefix.iter().filter(|slot| !slot.is_cover).count(),
+                        data_frames
+                    );
+                    assert_eq!(
+                        prefix.last().map(|slot| slot.is_cover),
+                        (data_frames != 0).then_some(false)
+                    );
                 }
             }
         }

@@ -4,6 +4,13 @@ import Amx.Coordinator
 Delivery is an attempt to execute Settle. Its certificate checks and the resource and
 policy checks on the custody transfer are explicit inputs to progress. -/
 
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn prepare<E: AmxEscrow>(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle<E: AmxEscrow>(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle_prepared<E: AmxEscrow>(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn hold(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_settle_original(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_verified_amx_movement(
+
 namespace Amx
 open Iroha Iroha.Isi.Amx
 
@@ -126,5 +133,26 @@ theorem Trace.all_serviced_settle (r : Trace A c) (inj : ∀ a b, c.txId a = c.t
   obtain ⟨k, hik, all⟩ := finite_completion (P := fun root k => Closed (r.atStep k) root d) roots i
     (fun _ _ _ h => r.closed_later inj initial h) each
   exact ⟨k, hik, fun j hj => ⟨r.decided_later (Nat.le_trans hik hj) decided, all j hj⟩⟩
+
+/-- Starting at a pending Begin, eventual execution of a due global block and
+service of the funded legs suffice for a single permanent global and local outcome.
+The caller need not know which outcome the interleaved votes will select. -/
+theorem Trace.eventual_atomic_resolution (r : Trace A c)
+    (inj : ∀ a b, c.txId a = c.txId b → a = b) (initial : Consistent c (r.atStep 0))
+    {i b} (pending : Pending (r.atStep i).coordinator.fam b) (roots : List Nat)
+    (deadline : ∃ k ≥ i, b.due (r.atStep k).height (r.atStep k).time = true ∧
+      (r.atStep (k+1)).coordinator.fam =
+        closeBlock (r.atStep k).coordinator.fam (r.atStep k).height (r.atStep k).time)
+    (service : ∀ t o, Decided (r.atStep t).coordinator.fam b.tx o →
+      ∀ root ∈ roots, Closed (r.atStep t) root ⟨b.tx, o⟩ ∨
+        ∃ k ≥ t, Serviced r k root ⟨b.tx, o⟩) :
+    ∃ o k, i ≤ k ∧ ∀ j ≥ k, Decided (r.atStep j).coordinator.fam b.tx o ∧
+      ∀ root ∈ roots, Closed (r.atStep j) root ⟨b.tx, o⟩ := by
+  obtain ⟨k, hik, due, closed⟩ := deadline
+  obtain ⟨o, stable⟩ := r.decision_by_due_block hik pending due closed
+  have known := stable (k+1) (Nat.le_refl _)
+  obtain ⟨done, hd, all⟩ := r.all_serviced_settle inj initial roots
+    (d := ⟨b.tx, o⟩) known (service _ o known)
+  exact ⟨o, done, by omega, all⟩
 
 end Amx
