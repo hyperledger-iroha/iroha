@@ -10,7 +10,7 @@ pub use crate::hash::Digest;
 use crate::hash::hash;
 
 pub(crate) const LEAF_CONTEXT: &[u8] = b"merkle leaf";
-const NODE_CONTEXT: &[u8] = b"merkle node";
+pub(crate) const NODE_CONTEXT: &[u8] = b"merkle node";
 
 /// Hashes one leaf's canonical bytes.
 pub fn hash_leaf(bytes: &[u8]) -> Digest {
@@ -39,9 +39,31 @@ impl MerkleTree {
             leaves.len().is_power_of_two(),
             "leaf count must be a power of two"
         );
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let nodes = crate::hash::NodePairs::new();
         let mut levels = vec![leaves];
         while levels.last().expect("nonempty").len() > 1 {
             let below = levels.last().expect("nonempty");
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            if below.len() >= 4 {
+                let (children, tail) = below.as_chunks::<4>();
+                debug_assert!(tail.is_empty());
+                let mut parents = vec![[0; crate::hash::DIGEST_BYTES]; below.len() / 2];
+                if below.len() >= 1024 {
+                    parents
+                        .par_chunks_exact_mut(2)
+                        .zip(children.par_iter())
+                        .for_each(|(out, group)| {
+                            out.copy_from_slice(&nodes.hash(group));
+                        });
+                } else {
+                    for (out, group) in parents.chunks_exact_mut(2).zip(children) {
+                        out.copy_from_slice(&nodes.hash(group));
+                    }
+                }
+                levels.push(parents);
+                continue;
+            }
             let above: Vec<Digest> = if below.len() >= 1024 {
                 below
                     .par_chunks_exact(2)

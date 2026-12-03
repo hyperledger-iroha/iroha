@@ -67,9 +67,10 @@ Where the speed comes from, in order of effect:
 4. **Engine.** The prover evaluates the degree-3 constraints on a 2n domain and the degree-5
    helpers on a 4n domain. On helper-only cosets it gathers just the referenced columns. It
    computes lookup witnesses in column order, batches inverse hints, and combines equal main
-   polynomials before DEEP composition. Trace commitments reuse identical columns and extend
-   single-interval columns by rotating a shared ramp. On AArch64 NEON, pairs of rows and
-   consecutive grinding nonces use independent lanes of BLAKE2b-384.
+   polynomials before DEEP composition. It interpolates each distinct main column once and
+   extends columns with up to four constant runs differing from a common base by rotating a shared ramp.
+   Main and LogUp commitments reuse the hash state for leading constant columns. On AArch64 NEON,
+   pairs of Merkle leaves, interior nodes and consecutive grinding nonces use independent BLAKE2b-384 lanes.
 
 ## Fixed tables
 

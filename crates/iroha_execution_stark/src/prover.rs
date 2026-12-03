@@ -7,7 +7,7 @@ use crate::circuit::{Circuit, Lin, Var};
 use crate::field::{Fp, Fp4, GENERATOR, batch_inverse_ext};
 use crate::fri::FriCommitment;
 use crate::hash::{DIGEST_BYTES, FramedHash, hash};
-use crate::merkle::{Digest, MerkleTree, hash_leaf};
+use crate::merkle::{Digest, MerkleTree};
 use crate::ntt::{CosetTransforms, Domain, IntervalExtension, evaluate_with_weights};
 use crate::params::Params;
 use crate::proof::{Proof, Statement};
@@ -201,29 +201,23 @@ fn pack_quotient_rows(columns: &[&[Fp]], start: usize, rows: usize, n: usize, ti
     }
 }
 
-fn commit_columns(
-    coefficients: &[Vec<Fp>],
-    domain: &Domain,
-    cosets: &CosetTransforms,
-    trace: Option<&[Vec<Fp>]>,
-) -> Committed {
-    let n = domain.size();
-    let blowup = cosets.blowup();
-    // Most distinct polynomials already differ at these two coefficients. Confirm every match
-    // on the full slice. If distinct polynomials share the pair, key the remainder by full slice.
+/// Find exact duplicates in either evaluation or coefficient form and retain the logical order.
+fn distinct_columns(columns: &[Vec<Fp>]) -> (Vec<usize>, Vec<usize>) {
+    // Sample four positions to partition candidates, then confirm equality on the full slice.
     let mut unique: Vec<usize> = Vec::new();
-    let mut by_endpoints = std::collections::HashMap::new();
+    let mut by_sample = std::collections::HashMap::new();
     let mut collisions = std::collections::HashMap::new();
-    let column_indices: Vec<usize> = coefficients
+    let column_indices: Vec<usize> = columns
         .iter()
         .enumerate()
         .map(|(index, column)| {
-            let endpoints = (column[0], column[n - 1]);
-            let first = by_endpoints.entry(endpoints).or_insert(unique.len());
+            let n = column.len();
+            let sample = (column[0], column[n / 3], column[2 * (n / 3)], column[n - 1]);
+            let first = by_sample.entry(sample).or_insert(unique.len());
             if *first == unique.len() {
                 unique.push(index);
                 *first
-            } else if coefficients[unique[*first]] == *column {
+            } else if columns[unique[*first]] == *column {
                 *first
             } else {
                 *collisions.entry(column.as_slice()).or_insert_with(|| {
@@ -233,13 +227,58 @@ fn commit_columns(
             }
         })
         .collect();
-    let intervals = IntervalExtension::new(domain, cosets);
-    let lde: Vec<Vec<Fp>> = unique
+    (unique, column_indices)
+}
+
+fn commit_columns(
+    coefficients: &[Vec<Fp>],
+    domain: &Domain,
+    cosets: &CosetTransforms,
+) -> Committed {
+    let (unique, indices) = distinct_columns(coefficients);
+    let distinct: Vec<_> = unique.iter().map(|&i| coefficients[i].as_slice()).collect();
+    commit_distinct(&distinct, indices, domain, cosets, None)
+}
+
+fn commit_main(
+    trace: &[Vec<Fp>],
+    domain: &Domain,
+    cosets: &CosetTransforms,
+) -> (Committed, Vec<Vec<Fp>>) {
+    // Interpolation is bijective, so equal evaluation vectors share all coefficients and openings.
+    let (unique, indices) = distinct_columns(trace);
+    let rows: Vec<_> = unique.iter().map(|&i| trace[i].as_slice()).collect();
+    let coefficients: Vec<_> = rows
         .par_iter()
-        .map(|&index| {
-            let coeffs = &coefficients[index];
+        .map(|values| {
+            let mut column = values.to_vec();
+            domain.inverse(&mut column);
+            column
+        })
+        .collect();
+    let distinct: Vec<_> = coefficients.iter().map(Vec::as_slice).collect();
+    (
+        commit_distinct(&distinct, indices, domain, cosets, Some(&rows)),
+        coefficients,
+    )
+}
+
+fn commit_distinct(
+    coefficients: &[&[Fp]],
+    column_indices: Vec<usize>,
+    domain: &Domain,
+    cosets: &CosetTransforms,
+    trace: Option<&[&[Fp]]>,
+) -> Committed {
+    let n = domain.size();
+    let blowup = cosets.blowup();
+    let intervals = IntervalExtension::new(domain, cosets);
+    let lde: Vec<Vec<Fp>> = coefficients
+        .par_iter()
+        .enumerate()
+        .map(|(index, coeffs)| {
             let mut flat = vec![Fp::ZERO; n * blowup];
-            if !trace.is_some_and(|rows| intervals.try_extend(&rows[index], &mut flat)) {
+            if !trace.is_some_and(|rows| intervals.try_extend(rows[index], &mut flat)) {
                 cosets.extend_into(coeffs, &mut flat);
             }
             flat
@@ -248,8 +287,25 @@ fn commit_columns(
     drop(intervals);
     let width = column_indices.len();
     let row_bytes = width * size_of::<u64>();
+    let mut constant = vec![None; coefficients.len()];
+    let prefix: Vec<_> = column_indices
+        .iter()
+        .map_while(|&i| {
+            *constant[i].get_or_insert_with(|| {
+                let polynomial = coefficients[i];
+                polynomial[1..]
+                    .iter()
+                    .all(|v| v.is_zero())
+                    .then_some(polynomial[0])
+            })
+        })
+        .collect();
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    let leaf_pairs = crate::hash::LeafPairs::new(row_bytes);
+    let leaf_pairs = crate::hash::LeafPairs::new(row_bytes).with_constant_prefix(&prefix);
+    // RustCrypto buffers the last block, including when the entire row is constant.
+    let scalar_prefix = crate::hash::LeafPrefix::new(row_bytes, prefix.iter().copied());
+    let suffix = &column_indices[prefix.len()..];
+    let suffix_bytes = suffix.len() * size_of::<u64>();
     let mut digests = vec![[0u8; DIGEST_BYTES]; n * blowup];
     // Output index j + blowup*k is position k in coset j. Each worker owns all cosets for a
     // block of positions. The portable path reuses one row-byte buffer per task.
@@ -269,10 +325,10 @@ fn commit_columns(
                     }
                     continue;
                 }
-                tile.resize(rows * row_bytes, 0);
-                pack_commitment_rows(&lde, &column_indices, base, rows, tile);
+                tile.resize(rows * suffix_bytes, 0);
+                pack_commitment_rows(&lde, suffix, base, rows, tile);
                 for (r, row) in output.chunks_exact_mut(blowup).enumerate() {
-                    row[j] = hash_leaf(&tile[r * row_bytes..(r + 1) * row_bytes]);
+                    row[j] = scalar_prefix.finish(&tile[r * suffix_bytes..(r + 1) * suffix_bytes]);
                 }
             }
         });
@@ -745,14 +801,7 @@ fn prove_inner(
 
     // Main trace.
     // The lookup helpers still need the original evaluations after the main commitment.
-    let mut main_coefficients: Vec<_> = main_trace.columns.par_iter().cloned().collect();
-    interpolate_columns(&mut main_coefficients, &domain);
-    let main = commit_columns(
-        &main_coefficients,
-        &domain,
-        &cosets,
-        Some(&main_trace.columns),
-    );
+    let (main, main_coefficients) = commit_main(&main_trace.columns, &domain, &cosets);
     transcript.absorb_digest(b"main-root", &main.tree.root());
     phases.mark("main commit (LDE+Merkle)");
 
@@ -791,7 +840,7 @@ fn prove_inner(
     debug_assert_eq!(aux_coefficients.len(), 4 * aux_width);
     interpolate_columns(&mut aux_coefficients, &domain);
     phases.mark("logup columns");
-    let aux = has_lookups.then(|| commit_columns(&aux_coefficients, &domain, &cosets, None));
+    let aux = has_lookups.then(|| commit_columns(&aux_coefficients, &domain, &cosets));
     if let Some(aux) = &aux {
         transcript.absorb_digest(b"aux-root", &aux.tree.root());
     }
@@ -956,7 +1005,7 @@ fn prove_inner(
     }
     let chunks = low_chunks + high_chunks;
     debug_assert!(quotient_polys.iter().all(|column| column.len() == n));
-    let quotient = commit_columns(&quotient_polys, &domain, &cosets, None);
+    let quotient = commit_columns(&quotient_polys, &domain, &cosets);
     transcript.absorb_digest(b"quotient-root", &quotient.tree.root());
     phases.mark("quotient commit");
 
@@ -973,14 +1022,24 @@ fn prove_inner(
     }
     let powers_z = coefficient_powers(z, n);
     let powers_wz = coefficient_powers(wz, n);
-    let ood_main: Vec<Fp4> = main_coefficients
+    let distinct_ood: Vec<Fp4> = main_coefficients
         .par_iter()
         .map(|column| evaluate_with_weights(column, &powers_z))
+        .collect();
+    let ood_main: Vec<_> = main
+        .column_indices
+        .iter()
+        .map(|&i| distinct_ood[i])
         .collect();
     let next_columns = circuit.next_columns();
     let ood_main_next: Vec<Fp4> = next_columns
         .iter()
-        .map(|c| evaluate_with_weights(&main_coefficients[*c as usize], &powers_wz))
+        .map(|c| {
+            evaluate_with_weights(
+                &main_coefficients[main.column_indices[*c as usize]],
+                &powers_wz,
+            )
+        })
         .collect();
     let ext_eval = |base: &[Vec<Fp>], weights: &[Fp4], index: usize| -> Fp4 {
         (0..4).fold(Fp4::ZERO, |acc, c| {
@@ -1013,7 +1072,7 @@ fn prove_inner(
     // DEEP composition polynomial F, built in coefficient form then evaluated on the LDE domain.
     let gamma = transcript.challenge_fp4(b"deep-gamma");
     let deep = DeepLayout {
-        main: main_coefficients.len(),
+        main: main.column_indices.len(),
         aux_ext: aux_width,
         quotient_ext: chunks,
         next_main: next_columns.clone(),
@@ -1022,16 +1081,15 @@ fn prove_inner(
     let (gamma_z, gamma_wz) = deep.coefficients(gamma);
     // The commitment established exact equality of columns with the same index. Combine
     // their assigned powers of gamma before reading their coefficients.
-    let mut main_terms = vec![None; main.lde.len()];
-    for ((column, &index), &weight) in main_coefficients
-        .iter()
-        .zip(&main.column_indices)
-        .zip(&gamma_z)
-    {
-        let (_, total) = main_terms[index].get_or_insert((column.as_slice(), Fp4::ZERO));
-        *total += weight;
+    let mut main_weights = vec![Fp4::ZERO; main_coefficients.len()];
+    for (&index, &weight) in main.column_indices.iter().zip(&gamma_z) {
+        main_weights[index] += weight;
     }
-    let mut z_terms: Vec<_> = main_terms.into_iter().flatten().collect();
+    let mut z_terms: Vec<_> = main_coefficients
+        .iter()
+        .map(Vec::as_slice)
+        .zip(main_weights)
+        .collect();
     for a in 0..aux_width {
         for c in 0..4 {
             z_terms.push((
@@ -1050,7 +1108,10 @@ fn prove_inner(
     }
     let mut wz_terms: Vec<(&[Fp], Fp4)> = Vec::new();
     for (i, c) in next_columns.iter().enumerate() {
-        wz_terms.push((&main_coefficients[*c as usize], gamma_wz[i]));
+        wz_terms.push((
+            &main_coefficients[main.column_indices[*c as usize]],
+            gamma_wz[i],
+        ));
     }
     if has_lookups {
         let last = aux_width - 1;
@@ -1235,6 +1296,7 @@ fn process_cpu_clock_advances_with_work() {
 #[cfg(test)]
 mod hash_binding_tests {
     use super::*;
+    use crate::merkle::hash_leaf;
 
     #[test]
     fn column_lookup_witness_matches_row_helpers_and_cyclic_accumulator() {
@@ -1397,7 +1459,7 @@ mod hash_binding_tests {
                 column[1] = Fp::new(c as u64);
                 columns.push(column);
             }
-            let matrix = commit_columns(&columns, &domain, &cosets, None);
+            let matrix = commit_columns(&columns, &domain, &cosets);
             let mut x = shift;
             let mut expected_leaves = Vec::new();
             for i in 0..n * blowup {
@@ -1411,13 +1473,27 @@ mod hash_binding_tests {
                 x *= root;
             }
             assert_eq!(matrix.tree.root(), MerkleTree::new(expected_leaves).root());
-            let empty = commit_columns(&[], &domain, &cosets, None);
+            let empty = commit_columns(&[], &domain, &cosets);
             assert!(empty.row(0, n, blowup).is_empty());
             assert_eq!(
                 empty.tree.root(),
                 MerkleTree::new(vec![hash_leaf(&[]); n * blowup]).root()
             );
         }
+    }
+
+    #[test]
+    fn distinct_columns_preserve_order_when_all_sample_positions_collide() {
+        let a = vec![Fp::ZERO; 12];
+        let mut b = a.clone();
+        b[1] = Fp::ONE;
+        let mut c = a.clone();
+        c[9] = -Fp::ONE;
+        let columns = vec![a.clone(), b.clone(), c.clone(), b, a, c];
+        assert_eq!(
+            distinct_columns(&columns),
+            (vec![0, 1, 2], vec![0, 1, 2, 1, 0, 2])
+        );
     }
 
     #[test]
@@ -1431,8 +1507,12 @@ mod hash_binding_tests {
         let trace = vec![pulse.clone(), dense, vec![Fp::ONE; n], pulse];
         let mut coefficients = trace.clone();
         interpolate_columns(&mut coefficients, &domain);
-        let standard = commit_columns(&coefficients, &domain, &cosets, None);
-        let optimized = commit_columns(&coefficients, &domain, &cosets, Some(&trace));
+        let standard = commit_columns(&coefficients, &domain, &cosets);
+        let (optimized, distinct) = commit_main(&trace, &domain, &cosets);
+        assert_eq!(distinct.len(), 3);
+        for (logical, &i) in optimized.column_indices.iter().enumerate() {
+            assert_eq!(distinct[i], coefficients[logical]);
+        }
         assert_eq!(standard.tree.root(), optimized.tree.root());
         assert_eq!(standard.column_indices, optimized.column_indices);
         assert_eq!(standard.lde, optimized.lde);

@@ -45,6 +45,26 @@ impl FramedHash {
     }
 }
 
+/// A portable Merkle leaf hash after the length of the whole row and its constant prefix.
+pub(crate) struct LeafPrefix(Blake2b<U48>);
+
+impl LeafPrefix {
+    pub(crate) fn new(row_bytes: usize, prefix: impl Iterator<Item = crate::field::Fp>) -> Self {
+        let mut frame = FramedHash::new(crate::merkle::LEAF_CONTEXT);
+        frame.begin_item(row_bytes);
+        for x in prefix {
+            frame.0.update(x.to_le_bytes());
+        }
+        Self(frame.0)
+    }
+
+    pub(crate) fn finish(&self, suffix: &[u8]) -> Digest {
+        let mut state = self.0.clone();
+        state.update(suffix);
+        state.finalize().into()
+    }
+}
+
 /// Hashes an ordered sequence of complete items in a separately framed domain.
 pub fn hash(domain: &[u8], items: &[&[u8]]) -> Digest {
     let mut hasher = FramedHash::new(domain);
@@ -101,6 +121,19 @@ mod tests {
     }
 
     #[test]
+    fn portable_leaf_prefix_matches_whole_framed_rows() {
+        use crate::{field::Fp, merkle::hash_leaf};
+        for width in [0, 1, 7, 8, 9, 23, 24, 25, 41] {
+            let row: Vec<_> = (0..width).map(|i| -Fp::new(i as u64 + 1)).collect();
+            let bytes: Vec<_> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+            for split in 0..=width {
+                let prefix = LeafPrefix::new(bytes.len(), row[..split].iter().copied());
+                assert_eq!(prefix.finish(&bytes[split * 8..]), hash_leaf(&bytes));
+            }
+        }
+    }
+
+    #[test]
     fn protocol_framing_matches_independent_vector() {
         let payload: Vec<u8> = (0..=255).collect();
         let expected = hash(b"vector domain", &[b"alpha", b"", &payload]);
@@ -124,7 +157,7 @@ mod tests {
 }
 
 #[cfg(any(test, all(target_arch = "aarch64", target_feature = "neon")))]
-pub(crate) use pairs::{GrindingPairs, LeafPairs};
+pub(crate) use pairs::{GrindingPairs, LeafPairs, NodePairs};
 
 #[cfg(any(test, all(target_arch = "aarch64", target_feature = "neon")))]
 #[allow(
@@ -260,6 +293,8 @@ mod pairs {
     pub(crate) struct LeafPairs {
         byte_len: usize,
         header: [Pair; 8],
+        prefix_state: [Pair; 8],
+        prefix_columns: usize,
     }
 
     impl LeafPairs {
@@ -271,7 +306,38 @@ mod pairs {
                 buffer.get_data().try_into().expect("leaf header");
             let (words, _) = bytes.as_chunks::<8>();
             let header = std::array::from_fn(|i| Pair::splat(u64::from_le_bytes(words[i])));
-            Self { byte_len, header }
+            Self {
+                byte_len,
+                header,
+                prefix_state: initial_hash(),
+                prefix_columns: 0,
+            }
+        }
+
+        /// Every evaluation of a constant polynomial is its constant coefficient. Absorb whole
+        /// shared, nonfinal blocks once; the final compression always runs inside the row loop.
+        pub(crate) fn with_constant_prefix(mut self, prefix: &[Fp]) -> Self {
+            // A full final block must be compressed individually with the finalization flag.
+            let nonfinal = self.byte_len.saturating_sub(1) / size_of::<u64>();
+            let mut available = &prefix[..prefix.len().min(nonfinal)];
+            while available.len() >= if self.prefix_columns == 0 { 8 } else { 16 } {
+                let mut block = [Pair::ZERO; 16];
+                let words = if self.prefix_columns == 0 {
+                    block[..8].copy_from_slice(&self.header);
+                    &mut block[8..]
+                } else {
+                    &mut block[..]
+                };
+                let (values, rest) = available.split_at(words.len());
+                for (word, value) in words.iter_mut().zip(values) {
+                    *word = Pair::splat(value.as_u64());
+                }
+                self.prefix_columns += values.len();
+                let bytes = LEAF_HEADER_BYTES + self.prefix_columns * size_of::<u64>();
+                self.prefix_state = compress_pair(self.prefix_state, &block, bytes as u64, false);
+                available = rest;
+            }
+            self
         }
 
         /// Hash 64 consecutive physical rows in the logical column order. Each BLAKE2b
@@ -289,22 +355,30 @@ mod pairs {
                     .try_into()
                     .expect("full row tile")
             };
-            let mut states = [initial_hash(); 32];
-            let first = indices.len().min(8);
             let mut columns = [&[Fp::ZERO; 64]; 16];
-            for (dest, &index) in columns.iter_mut().zip(&indices[..first]) {
-                *dest = column(index);
-            }
-            let mut block = [Pair::ZERO; 16];
-            block[..8].copy_from_slice(&self.header);
-            let mut bytes = LEAF_HEADER_BYTES + first * 8;
-            for (pair, state) in states.iter_mut().enumerate() {
-                for (word, col) in block[8..].iter_mut().zip(&columns[..first]) {
-                    *word = pair_word(col, pair);
+            let mut states = [self.prefix_state; 32];
+            let (mut bytes, first) = if self.prefix_columns > 0 {
+                (
+                    LEAF_HEADER_BYTES + self.prefix_columns * 8,
+                    self.prefix_columns,
+                )
+            } else {
+                let first = indices.len().min(8);
+                for (dest, &index) in columns.iter_mut().zip(&indices[..first]) {
+                    *dest = column(index);
                 }
-                *state = compress_pair(*state, &block, bytes as u64, first == indices.len());
-            }
+                let mut block = [Pair::ZERO; 16];
+                block[..8].copy_from_slice(&self.header);
+                let bytes = LEAF_HEADER_BYTES + first * 8;
+                for (pair, state) in states.iter_mut().enumerate() {
+                    for (word, col) in block[8..].iter_mut().zip(&columns[..first]) {
+                        *word = pair_word(col, pair);
+                    }
+                    *state = compress_pair(*state, &block, bytes as u64, first == indices.len());
+                }
 
+                (bytes, first)
+            };
             // Load each group of column pointers once for all 32 independent row pairs.
             let (full, tail) = indices[first..].as_chunks::<16>();
             let total_bytes = LEAF_HEADER_BYTES + self.byte_len;
@@ -312,8 +386,7 @@ mod pairs {
                 let columns = indices.map(column);
                 bytes += BLOCK_BYTES;
                 for (pair, state) in states.iter_mut().enumerate() {
-                    let block = columns.map(|col| pair_word(col, pair));
-                    *state = compress_pair(*state, &block, bytes as u64, bytes == total_bytes);
+                    compress_columns(state, &columns, pair, bytes as u64, bytes == total_bytes);
                 }
             }
             if !tail.is_empty() {
@@ -343,11 +416,74 @@ mod pairs {
         Pair::new([col[2 * pair].as_u64(), col[2 * pair + 1].as_u64()])
     }
 
+    // Load the sixteen message words in the compression routine to avoid passing a
+    // 256-byte vector block across its call boundary for every pair of rows.
+    #[inline(never)]
+    fn compress_columns(
+        state: &mut [Pair; 8],
+        columns: &[&[Fp; 64]; 16],
+        pair: usize,
+        bytes: u64,
+        last: bool,
+    ) {
+        let block = std::array::from_fn(|i| pair_word(columns[i], pair));
+        *state = compress_pair(*state, &block, bytes, last);
+    }
+
+    #[inline(always)]
     fn compress_pair(h: [Pair; 8], block: &[Pair; 16], bytes: u64, last: bool) -> [Pair; 8] {
         let mut v = initialize(h, bytes, last);
         round(&mut v, block, &SIGMA[0]);
         remaining_rounds(&mut v, block);
         feed_forward(h, v)
+    }
+
+    /// Two independent interior nodes. The right child's framed length follows its left sibling.
+    pub(crate) struct NodePairs {
+        header: [Pair; 8],
+    }
+
+    impl NodePairs {
+        pub(crate) fn new() -> Self {
+            let mut frame = FramedHash::new(crate::merkle::NODE_CONTEXT);
+            frame.begin_item(DIGEST_BYTES);
+            let (_, buffer) = frame.0.decompose();
+            let header: &[u8; 64] = buffer.get_data().try_into().expect("node header");
+            let (words, _) = header.as_chunks::<8>();
+            Self {
+                header: std::array::from_fn(|i| Pair::splat(u64::from_le_bytes(words[i]))),
+            }
+        }
+
+        pub(crate) fn hash(&self, children: &[Digest; 4]) -> [Digest; 2] {
+            let words = children.each_ref().map(|child| child.as_chunks::<8>().0);
+            let pair = |i: usize, word: usize| {
+                Pair::new([
+                    u64::from_le_bytes(words[i][word]),
+                    u64::from_le_bytes(words[i + 2][word]),
+                ])
+            };
+            let mut first = [Pair::ZERO; 16];
+            first[..8].copy_from_slice(&self.header);
+            for (i, entry) in first[8..14].iter_mut().enumerate() {
+                *entry = pair(0, i);
+            }
+            first[14] = Pair::splat(DIGEST_BYTES as u64);
+            first[15] = pair(1, 0);
+            let h = compress_pair(initial_hash(), &first, BLOCK_BYTES as u64, false);
+            let mut last = [Pair::ZERO; 16];
+            for (i, entry) in last[..5].iter_mut().enumerate() {
+                *entry = pair(1, i + 1);
+            }
+            let h = compress_pair(h, &last, (BLOCK_BYTES + 40) as u64, true);
+            let mut outputs = [[0; DIGEST_BYTES]; 2];
+            for (i, word) in h[..DIGEST_BYTES / 8].iter().enumerate() {
+                for (out, part) in outputs.iter_mut().zip(word.to_array()) {
+                    out[i * 8..(i + 1) * 8].copy_from_slice(&part.to_le_bytes());
+                }
+            }
+            outputs
+        }
     }
 
     /// The two-block proof-of-work frame, with the first round evaluated up to the nonce.
@@ -438,6 +574,77 @@ mod pairs {
                             hash_leaf(&bytes),
                             "width {width}, row {}",
                             base + r
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn paired_internal_nodes_match_individually_framed_children() {
+            use crate::merkle::hash_node;
+
+            let plan = super::NodePairs::new();
+            for seed in 0..64u8 {
+                let children = std::array::from_fn(|c| {
+                    std::array::from_fn(|i| {
+                        seed.wrapping_add((c as u8).wrapping_mul(79))
+                            .wrapping_mul((i + 1) as u8)
+                    })
+                });
+                let actual = plan.hash(&children);
+                assert_eq!(
+                    actual,
+                    [
+                        hash_node(&children[0], &children[1]),
+                        hash_node(&children[2], &children[3])
+                    ]
+                );
+            }
+        }
+
+        #[test]
+        fn constant_prefix_preserves_leaf_framing_and_final_block() {
+            use crate::field::Fp;
+
+            let polynomials = [
+                [Fp::ZERO, Fp::ZERO, Fp::ZERO],
+                [Fp::new(12345), Fp::ZERO, Fp::ZERO],
+                [Fp::new(12345), Fp::ZERO, Fp::ONE],
+            ];
+            let columns: Vec<Vec<Fp>> = polynomials
+                .iter()
+                .map(|p| {
+                    (0..64)
+                        .map(|r| {
+                            let x = Fp::new(3 + r);
+                            p[0] + x * (p[1] + x * p[2])
+                        })
+                        .collect()
+                })
+                .collect();
+            for width in [0, 1, 7, 8, 9, 23, 24, 25, 40, 41, 55, 56, 57] {
+                for prefix in [0, 7, 8, 9, 23, 24, 25, width] {
+                    let logical: Vec<_> = (0..width)
+                        .map(|i| if i == prefix { 2 } else { i % 2 })
+                        .collect();
+                    let constants: Vec<_> = logical
+                        .iter()
+                        .take_while(|&&i| i != 2)
+                        .map(|&i| polynomials[i][0])
+                        .collect();
+                    let plan = LeafPairs::new(width * 8).with_constant_prefix(&constants);
+                    let mut leaves = [[0; DIGEST_BYTES]; 64];
+                    plan.hash_tile(&columns, &logical, 0, &mut leaves);
+                    for (r, digest) in leaves.iter().enumerate() {
+                        let bytes: Vec<_> = logical
+                            .iter()
+                            .flat_map(|&i| columns[i][r].to_le_bytes())
+                            .collect();
+                        assert_eq!(
+                            *digest,
+                            hash_leaf(&bytes),
+                            "width={width}, prefix={prefix}, row={r}"
                         );
                     }
                 }

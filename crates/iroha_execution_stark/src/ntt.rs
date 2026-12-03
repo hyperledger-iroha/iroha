@@ -206,7 +206,7 @@ impl CosetTransforms {
     }
 }
 
-/// Extension of the trace whose value at ω^k is k. A cyclic shift of the trace
+/// Extension of the trace whose value at ω^k is k/n. A cyclic shift of the trace
 /// rotates every LDE coset by the same number of positions.
 pub(crate) struct IntervalExtension<'a> {
     domain: &'a Domain,
@@ -223,47 +223,73 @@ impl<'a> IntervalExtension<'a> {
         }
     }
 
-    /// Extend a constant trace with a single interval at a second value.
+    /// Extend a trace given by a constant plus a few disjoint constant runs.
     pub(crate) fn try_extend(&self, trace: &[Fp], out: &mut [Fp]) -> bool {
+        const MAX_RUNS: usize = 4;
         let n = self.domain.size();
         assert_eq!(trace.len(), n);
         assert_eq!(out.len(), n * self.cosets.blowup());
         let base = trace[0];
-        let Some(start) = trace.iter().position(|&value| value != base) else {
-            out.fill(base);
-            return true;
-        };
-        let high = trace[start];
-        let end = trace[start..]
-            .iter()
-            .position(|&v| v != high)
-            .map_or(n, |i| start + i);
-        if trace[end..].iter().any(|&value| value != base) {
-            return false;
+        let mut runs = [(0, 0, Fp::ZERO); MAX_RUNS];
+        let mut count = 0;
+        let mut area = Fp::ZERO;
+        let mut cursor = 0;
+        while let Some(offset) = trace[cursor..].iter().position(|&x| x != base) {
+            if count == MAX_RUNS {
+                return false;
+            }
+            let start = cursor + offset;
+            let high = trace[start];
+            let end = trace[start..]
+                .iter()
+                .position(|&x| x != high)
+                .map_or(n, |k| start + k);
+            let delta = high - base;
+            runs[count] = (start, end, delta);
+            count += 1;
+            area += delta * Fp::new((end - start) as u64);
+            cursor = end;
         }
+        let mean = base + area * self.domain.n_inverse;
+        out.fill(mean);
+        if count == 0 {
+            return true;
+        }
+        // For R(ω^k) = k/n, the indicator of [a,b) at X is
+        // (b-a)/n + R(ω^-b X) - R(ω^-a X). Add one such polynomial per run.
         let ramp = self.ramp.get_or_init(|| {
-            let mut coefficients: Vec<_> = (0..n).map(|i| Fp::new(i as u64)).collect();
+            let mut coefficients: Vec<_> = (0..n).map(|k| Fp::new(k as u64)).collect();
             self.domain.inverse(&mut coefficients);
+            for x in &mut coefficients {
+                *x *= self.domain.n_inverse;
+            }
             let mut values = vec![Fp::ZERO; n * self.cosets.blowup()];
             self.cosets.extend_into(&coefficients, &mut values);
             values
         });
-        let scale = (high - base) * self.domain.n_inverse;
-        let mean = base + Fp::new((end - start) as u64) * scale;
-        // On the subgroup R(ω^k) = k. R(ω^(k-end)) - R(ω^(k-start))
-        // equals start-end plus n times the indicator of [start,end).
-        // The degree-<n interpolants therefore agree on the full LDE as well.
         for (source, dest) in ramp.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
-            for (lo, hi) in [(0, start), (start, end), (end, n)] {
-                let left = lo.wrapping_sub(end) & (n - 1);
-                let right = lo.wrapping_sub(start) & (n - 1);
-                let len = hi - lo;
-                for ((value, &a), &b) in dest[lo..hi]
-                    .iter_mut()
-                    .zip(&source[left..left + len])
-                    .zip(&source[right..right + len])
-                {
-                    *value = mean + scale * (a - b);
+            for &(start, end, delta) in &runs[..count] {
+                for (lo, hi) in [(0, start), (start, end), (end, n)] {
+                    let left = lo.wrapping_sub(end) & (n - 1);
+                    let right = lo.wrapping_sub(start) & (n - 1);
+                    let len = hi - lo;
+                    let cells = dest[lo..hi]
+                        .iter_mut()
+                        .zip(&source[left..left + len])
+                        .zip(&source[right..right + len]);
+                    if delta == Fp::ONE {
+                        for ((value, &a), &b) in cells {
+                            *value += a - b;
+                        }
+                    } else if delta == -Fp::ONE {
+                        for ((value, &a), &b) in cells {
+                            *value += b - a;
+                        }
+                    } else {
+                        for ((value, &a), &b) in cells {
+                            *value += delta * (a - b);
+                        }
+                    }
                 }
             }
         }
@@ -594,11 +620,29 @@ mod tests {
                     }
                 }
             }
-            if n >= 4 {
-                for values in [[1, 2, 3, 1], [1, 2, 1, 2]] {
-                    let mut trace = vec![Fp::ONE; n];
-                    trace[..4].copy_from_slice(&values.map(Fp::new));
-                    assert!(!intervals.try_extend(&trace, &mut actual));
+        }
+    }
+
+    #[test]
+    fn sparse_runs_match_dense_extension_through_the_cutoff() {
+        let domain = Domain::new(5);
+        let n = domain.size();
+        let cosets = CosetTransforms::new(&domain, 8, Fp::new(7));
+        let intervals = IntervalExtension::new(&domain, &cosets);
+        for count in 1..=5 {
+            for gap in [0, 1, 3] {
+                let mut trace = vec![Fp::TWO; n];
+                for i in 0..count {
+                    let end = n - i * (2 + gap);
+                    trace[end - 2..end].fill([Fp::ONE, Fp::new(3), -Fp::TWO][i % 3]);
+                }
+                let mut actual = vec![Fp::ZERO; n * 8];
+                assert_eq!(intervals.try_extend(&trace, &mut actual), count <= 4);
+                if count <= 4 {
+                    domain.inverse(&mut trace);
+                    let mut expected = vec![Fp::ZERO; n * 8];
+                    cosets.extend_into(&trace, &mut expected);
+                    assert_eq!(actual, expected);
                 }
             }
         }
