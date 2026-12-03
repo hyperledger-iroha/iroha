@@ -427,6 +427,42 @@ fn boi_offline_pin_requires_its_signed_sponsor_object() {
 }
 
 #[test]
+fn boi_previous_enrollment_release_requires_the_new_signed_app_and_preserves_current_selection() {
+    let fixture = BoiFixture::new();
+    let (old, old_envelope, runtime) = fixture.originals();
+    let prior = BlobV1::of(&old).sha256;
+    let mut document = norito::json::from_slice::<Value>(&old).unwrap();
+    let pin = object_mut(object_mut(&mut document).get_mut("walletRuntime").unwrap());
+    pin.insert(
+        "previousEnrollmentReleases".into(),
+        Value::Array(vec![Value::String(hex::encode(prior))]),
+    );
+    let app = canonical(&document);
+    assert!(
+        fixture
+            .load_originals(&app, &old_envelope, &runtime)
+            .is_err()
+    );
+    let selected = fixture
+        .load_originals(&app, &boi_sign(&fixture.0.key, &app), &runtime)
+        .unwrap();
+    let current = BlobV1::of(&app).sha256;
+    assert_ne!(current, prior);
+    for (index, _) in boi_registry::BOI_PARTICIPANTS
+        .iter()
+        .enumerate()
+        .filter(|(_, bank)| bank.kagemusha_issuer)
+    {
+        let token = boi_token(&boi_claims(index), &session_key(index as u8));
+        let session = selected
+            .enrollment_session(false, [&token, b"", SESSION_ROOT])
+            .unwrap();
+        assert_eq!(session.config.release, current);
+        assert_eq!(session.config.previous_enrollment_releases, [prior]);
+    }
+}
+
+#[test]
 fn boi_sessions_bind_issuing_banks_and_reject_cross_bank_signatures() {
     let fixture = BoiFixture::new();
     let selected = fixture.load().unwrap();
@@ -445,6 +481,7 @@ fn boi_sessions_bind_issuing_banks_and_reject_cross_bank_signatures() {
             let session = selected
                 .enrollment_session(android, [&token, b"", root])
                 .unwrap();
+            assert!(session.config.previous_enrollment_releases.is_empty());
             assert_eq!(session.config.fi, bank.alias_scope.as_bytes());
             assert_eq!(
                 session.config.service_origin,
