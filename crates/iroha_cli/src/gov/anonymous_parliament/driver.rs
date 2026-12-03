@@ -87,8 +87,9 @@ struct Citizen {
 }
 
 fn read_citizens(dir: &Path, operator: &Client) -> Result<BTreeMap<AccountId, Citizen>> {
+    let directory = PrivateDirectory::open(dir)?;
     let mut citizens = BTreeMap::new();
-    for entry in std::fs::read_dir(dir)? {
+    for entry in std::fs::read_dir(directory.path())? {
         let entry = entry?;
         let file = entry.file_name();
         let name = file.to_string_lossy();
@@ -96,7 +97,13 @@ fn read_citizens(dir: &Path, operator: &Client) -> Result<BTreeMap<AccountId, Ci
             continue;
         }
         let config_path = entry.path();
-        let config = Config::load_file(&config_path)
+        let bytes = directory
+            .read(
+                &file,
+                iroha_config_base::toml::MAX_TOML_SOURCE_BYTES as usize,
+            )
+            .wrap_err_with(|| format!("reading private citizen config {name}"))?;
+        let (config, _) = Config::load_bytes_with_musubi_publication(&config_path, &bytes)
             .map_err(|_| eyre::eyre!("cannot load citizen config {name}"))?;
         ensure!(
             config.network_id == *operator.network_id() && &config.chain == operator.chain(),
@@ -350,6 +357,27 @@ impl Run for Drive {
 mod tests {
     use super::*;
     use clap::Parser as _;
+
+    #[cfg(unix)]
+    #[test]
+    fn driver_rejects_a_nonprivate_citizen_config_before_parsing_it() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir()?;
+        let root = PrivateDirectory::open_or_create(temp.path().join("citizens"))?;
+        let name = "citizen-00.client.toml";
+        root.write_atomic(name, b"invalid TOML", PublishMode::CreateNew)?;
+        std::fs::set_permissions(
+            root.path().join(name),
+            std::fs::Permissions::from_mode(0o644),
+        )?;
+        let operator = Client::builder(crate::fallback_config()).build()?;
+        let error = read_citizens(root.path(), &operator)
+            .err()
+            .expect("private source required");
+        assert!(error.to_string().contains("reading private citizen config"));
+        Ok(())
+    }
 
     #[test]
     fn parse_driver_explicit_choices_and_read_only_plan() {

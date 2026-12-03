@@ -10,9 +10,9 @@
 //! Core publishes each admitted receipt as committed World State
 //! (`world.parliament_anonymous_runtime_enactments`, written in the effect's own transaction),
 //! so the certified World state root binds it and the native output graph stays closed.
-//! TODO(N14): compose the service once P1 qualifies the ballot authority. Until then no
-//! compiled services profile names the service, every root answers "not selected", and G3
-//! application keeps refusing before effects.
+//! The anonymous family activates the composed services profile and its tables together.
+//! On Taira's universal root, a verified, activated bootstrap plan can authorize production
+//! runtime-upgrade attempts. Ballot qualification is a separate authority.
 
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};

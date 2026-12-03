@@ -5,6 +5,7 @@
 //! It begins with [`Root`], containing sub-modules.
 // This module's usage is documented in high detail in the Configuration Reference
 // (`specs/references/configuration.md`).
+use super::MIN_TIMER_INTERVAL;
 use error_stack::{Report, ResultExt};
 #[cfg(test)]
 use iroha_config_base::ParameterId;
@@ -72,7 +73,6 @@ mod legacy_genesis;
 pub use legacy_genesis::{CryptoCurves, CurveIdListConfig};
 type Result<T, E> = core::result::Result<T, Report<[E]>>;
 type KyberKeyInputs = (Vec<u8>, ParameterOrigin, Vec<u8>, ParameterOrigin);
-const MIN_TIMER_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_TELEMETRY_RETRY_DELAY_EXPONENT: u8 = 16;
 const MAX_TELEMETRY_SIGNING_KEY_ID_LENGTH: usize = 128;
 const MAX_TELEGRAM_CREDENTIAL_LENGTH: usize = 256;
@@ -7595,7 +7595,7 @@ pub struct Network {
     /// Maximum number of transactions sent or accepted per gossip batch (canonical ceiling: 512).
     #[config(default = "defaults::network::TRANSACTION_GOSSIP_SIZE")]
     pub transaction_gossip_size: NonZeroU32,
-    /// Interval between transaction gossip batches in milliseconds (clamped to >= 100ms).
+    /// Interval between transaction gossip batches in milliseconds. Zero uses 100 ms.
     #[config(default = "defaults::network::TRANSACTION_GOSSIP_PERIOD.into()")]
     pub transaction_gossip_period_ms: DurationMs,
     /// Number of gossip periods to wait before re-sending the same transactions.
@@ -8103,7 +8103,12 @@ impl Network {
         let peer_gossip_max_period = peer_gossip_max_period.get().max(peer_gossip_period);
         let block_gossip_period = block_gossip_period.get().max(min_interval);
         let block_gossip_max_period = block_gossip_max_period.get().max(block_gossip_period);
-        let transaction_gossip_period = transaction_gossip_period.get().max(min_interval);
+        let transaction_gossip_period = transaction_gossip_period.get();
+        let transaction_gossip_period = if transaction_gossip_period.is_zero() {
+            min_interval
+        } else {
+            transaction_gossip_period
+        };
         let transaction_gossip_public_target_reshuffle =
             transaction_gossip_public_target_reshuffle_ms
                 .get()

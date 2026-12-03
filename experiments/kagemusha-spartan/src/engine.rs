@@ -16,7 +16,7 @@ use crate::{
     generator_claim::{GeneratorDecision, VerifiedBlocks},
     ipa::{F, Gens},
     payment_wire,
-    r1cs::{Circuit, Instance, Witness, WrittenWitness},
+    r1cs::{Circuit, Instance, WrittenWitness},
     spartan::{self, Link},
     uniform::UniformCircuit,
 };
@@ -88,6 +88,46 @@ impl InstalledBlocks {
     }
 }
 
+/// Block sums from both independent generator decisions on each curve of the
+/// exact receiver proof accepted by one of the signed CreditStatus projections.
+pub(super) struct VerifiedReceiverBlocks {
+    blocks: Arc<InstalledBlocks>,
+    proof_kind: usize,
+    pair_digest: blake3::Hash,
+}
+
+/// Read-only status checks discard the block sums. ArchiveSent preparation
+/// captures the same decision while the exact receiver pair is being verified.
+pub(super) enum ReceiverDecisions<'a> {
+    Discard,
+    Retain(&'a mut Option<VerifiedReceiverBlocks>),
+}
+
+impl ReceiverDecisions<'_> {
+    fn verify(
+        self,
+        engine: &NativeEngine,
+        parameters: &AuthenticatedParameters,
+        proof_kind: usize,
+        decoded: carrier::Decoded,
+        original: &[u8],
+    ) -> Result<full::UniformPair> {
+        match self {
+            Self::Discard => verify_pair(&parameters.inner, proof_kind, decoded),
+            Self::Retain(output) => {
+                let accepted =
+                    verify_pair_for_fold(&engine.selection_owner, parameters, proof_kind, decoded)?;
+                *output = Some(VerifiedReceiverBlocks {
+                    blocks: accepted.blocks,
+                    proof_kind,
+                    pair_digest: blake3::hash(original),
+                });
+                Ok(accepted.pair)
+            }
+        }
+    }
+}
+
 pub(crate) struct VerifiedFoldSources<'a> {
     generators: &'a full::PairGens,
     pairs: &'a [full::TracedPair],
@@ -142,6 +182,7 @@ impl<'a> VerifiedFoldSources<'a> {
     }
 
     fn single(
+        owner: &Arc<()>,
         parameters: &'a AuthenticatedParameters,
         head: &'a InstalledBlocks,
         pairs: &'a [full::TracedPair],
@@ -149,9 +190,7 @@ impl<'a> VerifiedFoldSources<'a> {
         let [pred] = pairs else {
             return Err(Error::Malformed("single predecessor fold proof count"));
         };
-        if pred.incoming_original.is_some()
-            || !Arc::ptr_eq(&head.installation, &parameters.installation)
-        {
+        if pred.incoming_original.is_some() || !head.belongs_to(owner, parameters) {
             return Err(Error::AuthorityMismatch("single predecessor fold source"));
         }
         Ok(Self {
@@ -164,6 +203,10 @@ impl<'a> VerifiedFoldSources<'a> {
 
     pub(crate) fn sources(&self) -> (&'a full::PairGens, &'a [full::TracedPair]) {
         (self.generators, self.pairs)
+    }
+
+    pub(crate) fn head_blocks(&self) -> (&'a [VerifiedBlocks<Eq>; 2], &'a [VerifiedBlocks<Ep>; 2]) {
+        (&self.head.primary, &self.head.secondary)
     }
 
     pub(crate) fn primary(&self) -> VerifiedCurveInputs<'a, Eq> {
@@ -1851,8 +1894,7 @@ fn freeze_witness(
 type PrivateRows<S> = (
     UniformCircuit<S>,
     Instance<S>,
-    Witness<S>,
-    Vec<crate::r1cs::RowFill>,
+    spartan::ProverWitness<'static, S>,
 );
 
 /// Builds the private circuit and witness of `wiring`.
@@ -1872,6 +1914,7 @@ fn build_private_rows<S: Scalar + zeroize::Zeroize>(
     io_len: usize,
     seed: &[u8],
     layout: Option<crate::uniform::Layout>,
+    indexed: bool,
 ) -> Result<PrivateRows<S>> {
     if !matches!(group, 3 | 4) {
         return Err(Error::Malformed("selected sumcheck grouping"));
@@ -1885,7 +1928,7 @@ fn build_private_rows<S: Scalar + zeroize::Zeroize>(
             3 => UniformCircuit::<S>::build_rows_grouped_with_release::<3>,
             _ => UniformCircuit::<S>::build_rows_grouped_with_release::<4>,
         };
-        return Ok(build(
+        let (c, i, w, rows) = build(
             label,
             arrays,
             pi,
@@ -1897,6 +1940,11 @@ fn build_private_rows<S: Scalar + zeroize::Zeroize>(
             seed,
             layout,
             crate::uniform::release_columns,
+        );
+        return Ok((
+            c,
+            i,
+            spartan::ProverWitness::Owned(WrittenWitness::new(w, rows)),
         ));
     }
     let (arrays, templates, pi, counts, tables, copies) = wiring.finish_sealed();
@@ -1910,13 +1958,13 @@ fn build_private_rows<S: Scalar + zeroize::Zeroize>(
         );
     }
     let build = match group {
-        3 => UniformCircuit::<S>::build_packed_rows_grouped_with_release::<3>,
-        _ => UniformCircuit::<S>::build_packed_rows_grouped_with_release::<4>,
+        3 => UniformCircuit::<S>::build_rows_grouped::<3>,
+        _ => UniformCircuit::<S>::build_rows_grouped::<4>,
     };
-    Ok(build(
+    let mut packed = None;
+    let (c, i, dense, rows) = build(
         label,
         arrays,
-        templates,
         pi,
         counts,
         tables,
@@ -1926,7 +1974,15 @@ fn build_private_rows<S: Scalar + zeroize::Zeroize>(
         seed,
         layout,
         crate::uniform::release_columns,
-    ))
+        Some(templates),
+        indexed.then_some(&mut packed as &mut dyn crate::r1cs::IndexedPlacement<S>),
+    );
+    let witness = match (packed, dense) {
+        (Some(packed), None) => spartan::ProverWitness::Packed(packed),
+        (None, Some(w)) => spartan::ProverWitness::Owned(WrittenWitness::new(w, rows)),
+        _ => unreachable!("one witness representation per private build"),
+    };
+    Ok((c, i, witness))
 }
 
 fn build<S: Scalar + zeroize::Zeroize>(
@@ -1934,6 +1990,7 @@ fn build<S: Scalar + zeroize::Zeroize>(
     target: &UniformCircuit<S>,
     entropy: &ProofEntropy,
     purpose: &[u8],
+    indexed: bool,
 ) -> Result<PrivateRows<S>> {
     let seed = zeroize::Zeroizing::new(entropy.stream(purpose).scalar::<Fp>().to_repr());
     build_private_rows(
@@ -1944,6 +2001,7 @@ fn build<S: Scalar + zeroize::Zeroize>(
         target.io_len,
         seed.as_ref(),
         Some(target.layout()),
+        indexed,
     )
 }
 struct PrivateCircuit<S: Scalar + zeroize::Zeroize>(UniformCircuit<S>);
@@ -2001,7 +2059,7 @@ fn check_constraints(
             .scalar::<Fp>()
             .to_repr(),
     );
-    let (c, i, wit, rows) = build_private_rows(
+    let (c, i, wit) = build_private_rows(
         w,
         "native preparation",
         columns,
@@ -2009,9 +2067,12 @@ fn check_constraints(
         192,
         seed.as_ref(),
         None,
+        false,
     )?;
     let c = PrivateCircuit::new(c);
-    let wit = WrittenWitness::new(wit, rows);
+    let spartan::ProverWitness::Owned(wit) = wit else {
+        unreachable!("preparation requested a dense witness");
+    };
     stage.mark("build");
     if crate::prof::memory_enabled() {
         println!(
@@ -3246,19 +3307,68 @@ impl Engine for NativeEngine {
                 )?;
                 Some(
                     crate::prof::time("Receive folds from four retained sources", || {
-                        recursive.fold_verified_receive(&sources, &entropy)
+                        recursive.fold_verified_incoming(&sources, &entropy)
                     })
                     .map_err(Error::Malformed)?,
                 )
             }
             (_, Some(head), _) if pairs.len() == 1 => {
-                let sources = VerifiedFoldSources::single(parameters, head, &pairs)?;
+                let sources =
+                    VerifiedFoldSources::single(&self.selection_owner, parameters, head, &pairs)?;
                 Some(
                     crate::prof::time("single-parent folds from retained sources", || {
                         full::GeneratorFolds::prepare_verified(&sources, &entropy)
                     })
                     .map_err(Error::Malformed)?,
                 )
+            }
+            (
+                ExactOperationWitness::ArchiveSent {
+                    open_request,
+                    credit_status,
+                    ..
+                },
+                Some(head),
+                _,
+            ) => {
+                let receiver = prepared
+                    .archive
+                    .as_mut()
+                    .ok_or(Error::Malformed("missing prepared ArchiveSent"))?
+                    .fold_receiver
+                    .take();
+                if let Some(receiver) = &receiver
+                    && let Some(sources) = receiver.fold_sources(
+                        &self.selection_owner,
+                        parameters,
+                        head,
+                        open_request,
+                        credit_status,
+                        &pairs,
+                    )?
+                {
+                    Some(
+                        crate::prof::time("ArchiveSent folds from four retained sources", || {
+                            recursive.fold_verified_incoming(&sources, &entropy)
+                        })
+                        .map_err(Error::Malformed)?,
+                    )
+                } else {
+                    let sources = VerifiedFoldSources::single(
+                        &self.selection_owner,
+                        parameters,
+                        head,
+                        &pairs[..1],
+                    )?;
+                    Some(
+                        crate::prof::time("ArchiveSent folds from retained payer blocks", || {
+                            full::GeneratorFolds::prepare_with_verified_head(
+                                &sources, &pairs, &entropy,
+                            )
+                        })
+                        .map_err(Error::Malformed)?,
+                    )
+                }
             }
             _ => Some(
                 full::GeneratorFolds::prepare(&p.generators, &pairs, &entropy)
@@ -3340,11 +3450,12 @@ impl Engine for NativeEngine {
                 program.primary.unmount_program();
             }
         }
-        let (cp, ip, wp, rows_p) = build(
+        let (cp, ip, wp) = build(
             wp,
             p.programs[k].primary.as_ref(),
             &entropy,
             b"primary witness",
+            true,
         )?;
         // The build packed the primary's templates before placing its
         // constraints and witness. The first-phase commitments (which need
@@ -3361,7 +3472,6 @@ impl Engine for NativeEngine {
             );
         }
         let cp = PrivateCircuit::new(cp);
-        let wp = WrittenWitness::new(wp, rows_p);
         // The wiring's arrays and their private values are freed, most of
         // them small blocks: return their pages before the first phase
         // (Apple).
@@ -3371,49 +3481,44 @@ impl Engine for NativeEngine {
         // for the primary proof below, which regenerates the masks and blinds
         // from the same stream and does not commit those rows again.
         //
-        // The secondary's wiring and build read only the folds, the traced
-        // pairs and the public generators, never the primary witness, and
-        // draw from their own entropy stream. They run alongside the
-        // commitments, whose MSM kernel keeps the pool busy: the build is
-        // mostly single-threaded. The secondary's arrays then coexist
-        // with the primary's first phase, below the later proof peaks, where
-        // both circuits are resident anyway.
-        self.require_stage_memory(cp.first_phase_memory_bytes().max(cp.packed_witness_bytes()))?;
-        let (primary, secondary) = rayon::join(
-            || {
-                spartan::retain_linked_witness(
-                    &cp.shape,
-                    &p.generators.p,
-                    &ip,
-                    spartan::ProverWitness::Owned(wp),
-                    &mut entropy.stream(b"primary"),
-                    &*cp,
-                )
-            },
-            || {
-                let ws = match folds.as_ref() {
-                    Some(folds) => {
-                        let own_kind = (k != full::ARCHIVE_SENT).then_some(k);
-                        recursive.secondary(own_kind, control_mode, folds).0
-                    }
-                    None => full::s_boot(&p.generators).0,
-                };
-                build(
-                    ws,
-                    p.programs[k].secondary.as_ref(),
-                    &entropy,
-                    b"secondary witness",
-                )
-            },
+        // The primary's indexed rows already hold its placed values. Preview
+        // the masks before materializing the secondary arrays, with each
+        // circuit drawing from its own stream.
+        let workspace = match &wp {
+            spartan::ProverWitness::Packed(_) => {
+                cp.indexed_first_phase_bytes(std::mem::size_of::<crate::ipa::Aff<Eq>>())
+            }
+            _ => cp.first_phase_memory_bytes().max(cp.packed_witness_bytes()),
+        };
+        self.require_stage_memory(workspace)?;
+        let primary = spartan::retain_linked_witness(
+            &cp.shape,
+            &p.generators.p,
+            &ip,
+            wp,
+            &mut entropy.stream(b"primary"),
+            &*cp,
         );
         let d = primary.digest();
         stage.mark("phase1");
+        let ws = match folds.as_ref() {
+            Some(folds) => {
+                let own_kind = (k != full::ARCHIVE_SENT).then_some(k);
+                recursive.secondary(own_kind, control_mode, folds).0
+            }
+            None => full::s_boot(&p.generators).0,
+        };
         drop(recursive);
         drop(folds);
         drop(pairs);
-        let (cs, is, ws, rows_s) = secondary?;
+        let (cs, is, ws) = build(
+            ws,
+            p.programs[k].secondary.as_ref(),
+            &entropy,
+            b"secondary witness",
+            false,
+        )?;
         let cs = PrivateCircuit::new(cs);
-        let ws = WrittenWitness::new(ws, rows_s);
         stage.mark("build");
         // Each private circuit must compile to its authenticated program.
         // The secondary's is small and checked now; the primary's is checked
@@ -3443,7 +3548,7 @@ impl Engine for NativeEngine {
             &cs.shape,
             &p.generators.s,
             &is,
-            spartan::ProverWitness::Owned(ws),
+            ws,
             &mut entropy.stream(b"secondary"),
             &Link::Second { d, rlc: &rlc },
             &*cs,

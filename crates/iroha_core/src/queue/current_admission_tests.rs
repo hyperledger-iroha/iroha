@@ -26,8 +26,33 @@ fn exact_pending_retry_requires_live_healthy_original_input() {
     assert!(!queue.contains_exact_pending_input(&transaction, &state));
     queue.push(transaction.clone(), state.view()).unwrap();
     assert!(queue.contains_exact_pending_input(&transaction, &state));
+    let mut changed = transaction.external().unwrap().clone();
+    changed.set_signature(iroha_data_model::transaction::TransactionSignature(
+        iroha_crypto::SignatureOf::new(
+            iroha_test_samples::BOB_KEYPAIR.private_key(),
+            changed.payload(),
+        ),
+    ));
+    let changed = AcceptedTransaction::new_unchecked(std::borrow::Cow::Owned(changed));
+    assert_eq!(
+        changed.hash_as_entrypoint(),
+        transaction.hash_as_entrypoint()
+    );
+    assert!(!queue.contains_exact_pending_input(&changed, &state));
     let other = accepted_tx_by_someone(&time);
-    assert!(!queue.contains_exact_pending_input(&other, &state));
+    let mut writer = Some(state.nexus.write());
+    assert!(state.try_view_once().is_err());
+    let missed = std::thread::scope(|scope| {
+        let (send, recv) = std::sync::mpsc::channel();
+        let (queue, state) = (&queue, &state);
+        scope.spawn(move || {
+            let _ = send.send(queue.contains_exact_pending_input(&other, state));
+        });
+        let missed = recv.recv_timeout(Duration::from_secs(30));
+        drop(writer.take());
+        missed
+    });
+    assert!(!missed.expect("an absent hash does not acquire a State view"));
     queue
         .accepted_work_validation_fault
         .store(true, Ordering::Release);

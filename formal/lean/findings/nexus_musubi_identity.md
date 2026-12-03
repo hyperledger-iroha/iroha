@@ -44,6 +44,8 @@ Proposed fix: allow `BeginCloseFeeSponsorProgram` from `Staged` (and clear the s
 
 ## Anybody can spend the endorsement of a pending domain registration
 
+**Admission checked** on 2026-12-02 by `isi_findings::standalone_domain_endorsement_is_outside_initial_admission` in the shared checkout at `46bf38daa8`. The ordinary Initial executor refused standalone endorsement submission before it consumed an endorsement.
+
 `SubmitDomainEndorsement` (`world.rs:15428`) is permissionless and records the body hash of a valid endorsement; the domain need not exist. `Register<Domain>` verifies the endorsement in its metadata through the same helper (`world.rs:14967`), which refuses an already recorded body (`world.rs:15165`). A party that sees the registration transaction submits its endorsement first and the registration fails; the committee must sign a new body each time. The endorsement also does not name the registrant.
 
 Theorem: `Endorsement.Submit.front_run_counterexample` ([EndorsementSubmit](../Iroha/Isi/Nexus/EndorsementSubmit.lean)).
@@ -99,6 +101,8 @@ Theorems: `Identity.RegisterProgram.permissionless`, `Identity.RegisterPolicy.pe
 Proposed fix: require a governance permission, or genesis registration, for the reserved phone program and policy.
 
 ## Removing a Musubi package member leaves its invitations open
+
+**Admission checked** on 2026-12-02 by `isi_findings::musubi_package_member_removal_is_outside_initial_admission` in the shared checkout at `46bf38daa8`. The ordinary Initial executor refused maintainer removal before it could change membership or invitations.
 
 `RemoveMusubiPackageMaintainerV1` (`smartcontracts/isi/musubi.rs:1518`) deletes the member row and nothing else. `plan_package_governance_advance` rebinds every pending invitation to the new governance revision (`musubi.rs:2241`), so the compare-and-set on the invitation never fails. Consequences: an account that was invited twice, accepted once and is then removed can accept the second invitation and is a member (or owner) again; and an owner who issued owner invitations to its own other accounts before being removed keeps them open until they expire.
 

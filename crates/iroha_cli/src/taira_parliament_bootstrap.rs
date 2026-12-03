@@ -20,7 +20,7 @@ use eyre::{Result, WrapErr as _, ensure, eyre};
 use iroha_crypto::{PrivateKey, PublicKey, Signature};
 use iroha_data_model::{
     NetworkId,
-    account::AccountId,
+    account::{AccountAddress, AccountAddressError, AccountId},
     governance::anonymous_ballot::TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
     isi::{InstructionBox, taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1},
     runtime::{
@@ -43,6 +43,11 @@ use crate::commands::sorafs::toolkit::bootstrap::{
 const MAX_CERTIFICATE_BYTES: usize = TAIRA_PARLIAMENT_BOOTSTRAP_MAX_CERTIFICATE_BYTES_V1;
 const MAX_ROSTER_BYTES: usize = 64 * 1024;
 const MAX_SHARE_BYTES: usize = 16 * 1024;
+
+fn parse_runtime_proposer(input: &str) -> Result<AccountId, AccountAddressError> {
+    AccountAddress::parse_encoded(input, Some(iroha_torii_shared::TAIRA_CHAIN_DISCRIMINANT))?
+        .to_account_id()
+}
 
 /// Local anonymous Parliament bootstrap certificate artifacts.
 #[derive(Debug, clap::Args)]
@@ -97,7 +102,7 @@ pub struct ContextArgs {
     #[arg(long, value_parser = parse_digest)]
     source_closure_digest_hex: [u8; 32],
     /// The one account that may create anonymous runtime-upgrade attempts after activation.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_runtime_proposer)]
     runtime_proposer: AccountId,
     /// Exact `ChangeSetV1` JSON of the node-side draft of the family's activation.
     #[arg(long)]

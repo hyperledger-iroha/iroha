@@ -201,7 +201,6 @@ fn shape_rules_refuse_what_core_must_never_see() {
     refused(&|plan| plan.change_set.root = RootScopeV1::DataSpace(Default::default()));
     refused(&|plan| plan.change_set.network = network(99));
     refused(&|plan| plan.change_set.successor = plan.change_set.predecessor);
-    refused(&|plan| plan.change_set.publish.clear());
     refused(&|plan| plan.change_set.transitions.clear());
     refused(&|plan| plan.notice.blocks = 0);
     refused(&|plan| plan.change_set.effective_height = 1);
@@ -211,6 +210,17 @@ fn shape_rules_refuse_what_core_must_never_see() {
     refused(&|plan| plan.release_digest = [0; 32]);
     refused(&|plan| plan.source_closure_digest = [0; 32]);
     refused(&|plan| plan.committee[3] = plan.committee[0].clone());
+}
+
+#[test]
+fn a_plan_can_activate_definitions_already_published_on_its_root() {
+    let mut plan = plan();
+    plan.change_set.publish.clear();
+    let bytes = plan.to_bytes().unwrap();
+    assert_eq!(
+        TairaParliamentBootstrapPlanV1::from_bytes(&bytes).unwrap(),
+        plan
+    );
 }
 
 /// A signature over this plan is never a signature over another Taira plan, and the plan
@@ -266,4 +276,19 @@ fn certificate_json_keeps_exactly_four_roster_items() {
         norito::json::from_str::<TairaParliamentBootstrapCertificateV1>(&json).unwrap(),
         certificate
     );
+}
+
+#[test]
+fn certificate_decoder_retains_enclosing_resource_refusal() {
+    let bytes = certificate().to_bytes().unwrap();
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let error = norito::core::with_decode_limits_scope(limits, || {
+        TairaParliamentBootstrapCertificateV1::from_bytes(&bytes)
+    })
+    .unwrap_err();
+    assert!(
+        matches!(error, TairaParliamentBootstrapErrorV1::Unavailable(_)),
+        "{error:?}"
+    );
+    assert!(TairaParliamentBootstrapCertificateV1::from_bytes(&bytes).is_ok());
 }

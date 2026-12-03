@@ -97,6 +97,8 @@ The [construction note](fastpq_deep_hiding_construction.md) distinguishes the
 finite-opening rank argument from the outstanding complete FRI/Fiat–Shamir
 privacy and soundness obligations.
 
+The Lean model checks the exact q77 query census, the full-remainder division identity, the five coefficient folds and the terminal inverse Fourier test on the 128 profile points. It also specifies the obligations for ordinary and AXT bundle verification and for progress of the ordinary worker. [Theorems and assumptions](../formal/lean/README.md#fastpq)
+
 ## Frozen transcript profile
 
 Task H.2 of the [ZK delivery plan](zk_delivery_plan.md) selected this engine's

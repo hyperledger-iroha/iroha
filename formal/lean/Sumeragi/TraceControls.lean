@@ -1,4 +1,4 @@
-import Sumeragi.Trace
+import Sumeragi.TraceAgreement
 
 /-! Executable controls for finite trace conformance. These exercise the oracle
 independently of Rust. The integration run supplies its own observed events. -/
@@ -51,6 +51,24 @@ example : check (certified ++ [⟨7, 0, 2, 1, .install x 7⟩]) = .error .contex
 example : check (certified ++ group 4 (deadline+1) 1 (.install x 7)) = .error .clock := by rfl
 example : check (certified ++ group 3 7 1 (.install x 7)) = .error .incomplete := by rfl
 example : check [] = .error .incomplete := by rfl
+
+/-- The absent validator contributes no rows or shares. Adding its timeout,
+citing it in a QC, restarting it, or omitting a live installation fails. -/
+private def liveOnly := group 3 1 0 (.timeout none) ++ group 3 3 0 (.tc none reports) ++
+  prepared ++ locked ++ voted
+private def liveFinished := group 3 7 1 (.install x 7)
+example : verifySilent 3 (liveOnly ++ liveFinished) = .ok () := by rfl
+example : verifySilent 3 (row 0 3 0 (.timeout none) :: liveOnly ++ liveFinished) = .error .silent := by rfl
+example : verifySilent 3 (liveOnly ++ [row 7 1 1 (.install x 11)]) = .error .silent := by rfl
+example : verifySilent 3 (liveOnly ++ reset) = .error .silent := by rfl
+example : verifySilent 3 (liveOnly ++ group 2 7 1 (.install x 7)) = .error .incomplete := by rfl
+
+/-- The certificate evidence used to instantiate HonestRules requires exact shares
+for the committed hash and result, including when replayed independently. -/
+example : evidence full = true := by rfl
+example : evidence (certified ++ [row 7 0 1 (.install otherResult 7)]) = false := by rfl
+example : evidence (fenced ++ [row 7 0 1 (.prepare x)]) = false := by rfl
+example : evidence (fenced ++ [row 5 2 0 (.tc none reports), row 7 0 1 (.prepare x)]) = false := by rfl
 
 /-- Check parser failures for actual input strings using Lean's string runtime. -/
 private def parserRejects (input : String) (expected : Failure) : Bool :=

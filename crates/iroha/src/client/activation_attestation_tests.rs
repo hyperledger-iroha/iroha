@@ -28,6 +28,43 @@ fn current_finality_client() -> Client {
 }
 
 #[test]
+fn bridge_finality_response_checks_scope_and_returns_the_authenticated_block() {
+    use iroha_data_model::block::consensus::SumeragiRootScope;
+
+    let (proof, mut verifier, _) = current_finality_fixture();
+    let height = proof.block_header.height();
+    let client = current_finality_client();
+    let wrong_scope = SumeragiRootScope::Dataspace {
+        parent_network_id: *client.network_id(),
+        dataspace_id: iroha_model_base::topology::DataSpaceId::new(71),
+    };
+    let read = |scope| {
+        capture_request(norito_response(StatusCode::OK, &proof), |transport| {
+            let client = client.clone().with_test_http_transport(transport);
+            mark_data_model_compatible(&client);
+            client.read_sumeragi_finality_proof_response(height, scope)
+        })
+        .0
+        .unwrap()
+    };
+    assert!(read(wrong_scope).verify_next(&mut verifier).is_err());
+    assert_eq!(verifier.authenticated_height(), None);
+    let (original, block) = read(verifier.root_scope())
+        .verify_next(&mut verifier)
+        .unwrap();
+    assert_eq!(original, proof);
+    assert_eq!(block.block().encode_wire().unwrap(), proof.block_wire);
+    assert_eq!(block.root_scope(), verifier.root_scope());
+    assert_eq!(verifier.authenticated_height(), Some(height.get()));
+    assert!(
+        read(verifier.root_scope())
+            .verify_next(&mut verifier)
+            .is_err()
+    );
+    assert_eq!(verifier.authenticated_height(), Some(height.get()));
+}
+
+#[test]
 fn provider_discovery_reader_uses_exact_bounded_norito_request_and_never_trusts_a_response_root() {
     use iroha_data_model::{
         sorafs::{

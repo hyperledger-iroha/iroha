@@ -2087,6 +2087,31 @@ impl SumeragiParameters {
     }
 }
 impl BlockParameters {
+    /// Independently signed inputs per block in the 10k developer throughput profiles.
+    pub const LOG_BENCHMARK_INPUTS: NonZeroU32 = iroha_primitives::nonzero!(1_024_u32);
+    /// Independently signed inputs per block in the 20k developer transfer profile.
+    pub const TRANSFER_BENCHMARK_INPUTS: NonZeroU32 = iroha_primitives::nonzero!(2_048_u32);
+    /// Default signed cadence for the developer throughput profiles.
+    pub const THROUGHPUT_BENCHMARK_CADENCE_MS: u64 = 100;
+
+    /// Size a fresh developer network for the given signed inputs and one registered
+    /// Pipeline trigger. Each input and the final block event can invoke that trigger.
+    /// Retain the bootstrap Time, native-maintenance, mandatory and per-entry allowances.
+    ///
+    /// # Errors
+    /// Returns the canonical source or output sizing error if the envelope cannot fit.
+    pub fn throughput_benchmark(inputs: NonZeroU32) -> Result<Self, String> {
+        let mut block = Self::new(inputs.into());
+        block.execution_output.max_pipeline_triggers = 1;
+        block.fastpq_source = FastpqSourcePolicyV1::from_sizing(
+            block.execution_output,
+            block.fastpq_source.intrinsic,
+            block.fastpq_source.mandatory,
+            inputs.get(),
+        )?;
+        Ok(block)
+    }
+
     /// Construct [`Self`]
     pub const fn new(max_transactions: NonZeroU64) -> Self {
         Self {

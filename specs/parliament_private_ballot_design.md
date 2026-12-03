@@ -1937,13 +1937,15 @@ as release additions and activated by a governed change set:
 | Kind | Definition |
 | --- | --- |
 | Interface | `iroha.governance.parliament.anonymous.attempt.create.v1` |
+| Interface | `iroha.governance.parliament.anonymous.runtime_upgrade.create.v1` |
 | Interface | `iroha.governance.parliament.anonymous.transition.submit.v1` |
 | Interface | `iroha.governance.parliament.credential.register.v1` (section 3.2) |
 | Storage | `world.parliament_anonymous_attempts`: the purpose-bound reducer State, policy snapshot and certificate of an attempt |
 | Storage | `world.parliament_anonymous_registrations`: the compact credential of each accepted assignment with the locator of the signed input that carried its proof |
 | Storage | `world.parliament_anonymous_boards`: seal, anchors, casting clock, corpus and closure record of each sealed binding body |
 | Storage | `world.parliament_anonymous_due`: the due index, each nonterminal attempt with the scopes of its boards |
-| Services | The block-start items (seal publication, casting clock, closures, openings), the signerless ballot entrypoint and the committed outputs |
+| Storage | `world.parliament_anonymous_runtime_enactments` holds the committed terminal G3 receipts |
+| Services | The block-start items (seal publication, casting clock, closures, openings), the signerless ballot entrypoint and the committed outputs, including `parliament_runtime_enactment_result_v1` |
 
 - **No switch of a baseline attempt.** An attempt created through the baseline
   interface keeps its reducer, with its timed ballots and TLE sessions. An
@@ -2260,8 +2262,8 @@ still open (last bullet).
     it belongs with the slice 4 corridor below.
   - The public attempt read includes the reducer's schedule. Selective ballot
     execution evidence is described under slice 5.
-  - Production enactment in G3 (slice 5). This release certifies no
-    production attempt.
+  - Real-peer qualification of G3 runtime-upgrade enactment under the activated
+    Taira bootstrap plan (section 12.3).
 
 **Slice 4: signerless execution.** Implemented in Core. Its component tests
 run genuine fixture ballots through the ballot input owner on World rows,
@@ -2460,11 +2462,18 @@ implemented and stays disabled.
     for Kotlin, Swift, JavaScript and Python.
   - Swift, JavaScript and Python transports for the two whole-record reads
     and signerless submission.
-  - Production enactment in G3, which executes the proposal the attempt
-    stores (slice 3, "Attempt creation").
+  - A real-peer run through G3 and activation of the runtime change that
+    Parliament schedules (slice 3, "Attempt creation").
   - A qualified anonymity transport (section 6).
 
 ## 13. Required validation
+
+The Lean model checks turnout and approval against immutable seat counts, Confirmation for
+narrow approvals, public-finding quorum, and the connection from a validated runtime decision
+to its receipt and validator-authorized activation. Lean checks the compiled Rust jury arithmetic
+on every typed tally and the source-derived proposal, closure and finding checks. Ballot-proof
+soundness and privacy remain
+separate qualification requirements. [Proof scope and commands](../formal/lean/README.md#sora-parliament-and-governed-runtime-upgrades)
 
 These are obligations for the implementation, not tests this document passed.
 

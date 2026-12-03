@@ -3,6 +3,26 @@ import Std
 /-! Ordered ordinary complete-effect and AXT quantity bundles, after canonical decode, public
 preparation and resource admission. Natural numbers stand for opaque byte identities. The child
 verifier is a parameter: this layer can compose its conclusions but cannot establish them. -/
+-- Rust: crates/fastpq_prover/src/gadgets/public_transfer_statement/execution_effect.rs::fn compact_statements(
+-- Rust: crates/fastpq_prover/src/gadgets/public_transfer_statement.rs::fn compact_statements(
+-- Rust: crates/fastpq_prover/src/backend/compact_execution_effect_batch.rs::fn new(
+-- Rust: crates/fastpq_prover/src/backend/compact_axt_batch.rs::fn new<V: CompactTransferValue>(
+-- Rust: crates/fastpq_prover/src/backend/compact_execution_effect_batch.rs::fn segment(&self, ordinal:
+-- Rust: crates/fastpq_prover/src/backend/compact_execution_effect_batch.rs::fn segment_context(
+-- Rust: crates/fastpq_prover/src/backend/compact_axt_batch.rs::fn segment(&self, ordinal:
+-- Rust: crates/fastpq_prover/src/backend/compact_axt_batch.rs::fn segment_context(
+-- Rust: crates/fastpq_prover/src/backend/compact_artifact/execution_effect.rs::fn verify(
+-- Rust: crates/fastpq_prover/src/backend/compact_bundle/execution_effect.rs::fn verify(
+-- Rust: crates/fastpq_prover/src/backend/compact_bundle.rs::fn preflight_count_for(
+-- Rust: crates/fastpq_prover/src/backend/compact_bundle.rs::fn preflight_wire_parts_for(
+-- Rust: crates/fastpq_prover/src/backend/compact_bundle.rs::fn verify_axt_transfer_bundle_with<
+-- Rust: crates/fastpq_prover/src/backend/compact_artifact.rs::fn verify_bound_quantity_axt_artifact(
+-- Rust: crates/fastpq_prover/src/backend/compact_artifact.rs::fn verify_axt_artifact_for<
+-- Rust: crates/fastpq_prover/src/backend/compact_artifact.rs::fn validate_axt_advertisement(
+-- Rust: crates/fastpq_prover/src/gadgets/public_transfer_statement/execution_effect.rs::fn check_source_leaf(
+-- Rust: crates/fastpq_prover/src/gadgets/public_transfer_statement/execution_effect.rs::fn check_effects_digest(
+-- Rust: crates/fastpq_prover/src/gadgets/public_transfer_statement/execution_effect.rs::fn check_context(
+
 namespace Fastpq.Bundle
 
 /-- Role-specific comparisons performed by the two public verifier entry points. -/

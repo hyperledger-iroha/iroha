@@ -2,6 +2,7 @@
  "cases": [
   {
    "authority": 1,
+   "block_time_ms": 10,
    "call": {
     "transfer_nft": {
      "account": 1,
@@ -20,10 +21,18 @@
     "definitions": [
      10
     ],
+    "domains": [
+     0
+    ],
     "nfts": [
      8,
      9
-    ]
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
    },
    "outcome": {
     "ok": {
@@ -32,6 +41,7 @@
       1,
       2
      ],
+     "active_triggers": [],
      "balances": [
       {
        "account": 1,
@@ -40,7 +50,14 @@
       }
      ],
      "controls": [],
+     "definition_owners": [
+      "10:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
      "metadata": [],
+     "nft_metadata": [],
      "nfts": [
       {
        "id": 8,
@@ -51,7 +68,11 @@
        "owner": 2
       }
      ],
+     "ownership_rows": [],
      "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [],
      "roles": [],
      "supplies": [
       {
@@ -75,6 +96,8 @@
       "quantity": "100"
      }
     ],
+    "contract": null,
+    "daily_aliases": [],
     "definitions": [
      {
       "id": 10,
@@ -85,6 +108,8 @@
     ],
     "grants": [],
     "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
     "nfts": [
      {
       "id": 9,
@@ -95,13 +120,17 @@
       "owner": 2
      }
     ],
-    "roles": []
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
    },
    "variant": "Nft",
    "wire": "iroha.transfer"
   },
   {
    "authority": 0,
+   "block_time_ms": 10,
    "call": {
     "transfer_nft": {
      "account": 1,
@@ -120,10 +149,18 @@
     "definitions": [
      10
     ],
+    "domains": [
+     0
+    ],
     "nfts": [
      8,
      9
-    ]
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
    },
    "outcome": {
     "ok": {
@@ -132,6 +169,7 @@
       1,
       2
      ],
+     "active_triggers": [],
      "balances": [
       {
        "account": 1,
@@ -140,7 +178,14 @@
       }
      ],
      "controls": [],
+     "definition_owners": [
+      "10:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
      "metadata": [],
+     "nft_metadata": [],
      "nfts": [
       {
        "id": 8,
@@ -151,7 +196,11 @@
        "owner": 2
       }
      ],
+     "ownership_rows": [],
      "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [],
      "roles": [],
      "supplies": [
       {
@@ -175,6 +224,8 @@
       "quantity": "100"
      }
     ],
+    "contract": null,
+    "daily_aliases": [],
     "definitions": [
      {
       "id": 10,
@@ -185,6 +236,8 @@
     ],
     "grants": [],
     "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
     "nfts": [
      {
       "id": 9,
@@ -195,13 +248,17 @@
       "owner": 2
      }
     ],
-    "roles": []
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
    },
    "variant": "Nft",
    "wire": "iroha.transfer"
   },
   {
    "authority": 2,
+   "block_time_ms": 10,
    "call": {
     "transfer_nft": {
      "account": 1,
@@ -220,10 +277,18 @@
     "definitions": [
      10
     ],
+    "domains": [
+     0
+    ],
     "nfts": [
      8,
      9
-    ]
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
    },
    "outcome": {
     "err": "unauthorized"
@@ -241,6 +306,8 @@
       "quantity": "100"
      }
     ],
+    "contract": null,
+    "daily_aliases": [],
     "definitions": [
      {
       "id": 10,
@@ -251,6 +318,8 @@
     ],
     "grants": [],
     "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
     "nfts": [
      {
       "id": 9,
@@ -261,13 +330,17 @@
       "owner": 2
      }
     ],
-    "roles": []
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
    },
    "variant": "Nft",
    "wire": "iroha.transfer"
   },
   {
    "authority": 3,
+   "block_time_ms": 10,
    "call": {
     "transfer_nft": {
      "account": 1,
@@ -287,10 +360,18 @@
     "definitions": [
      10
     ],
+    "domains": [
+     0
+    ],
     "nfts": [
      8,
      9
-    ]
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
    },
    "outcome": {
     "err": "not_found"
@@ -308,6 +389,8 @@
       "quantity": "100"
      }
     ],
+    "contract": null,
+    "daily_aliases": [],
     "definitions": [
      {
       "id": 10,
@@ -318,6 +401,8 @@
     ],
     "grants": [],
     "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
     "nfts": [
      {
       "id": 9,
@@ -328,13 +413,17 @@
       "owner": 2
      }
     ],
-    "roles": []
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
    },
    "variant": "Nft",
    "wire": "iroha.transfer"
   },
   {
    "authority": 2,
+   "block_time_ms": 10,
    "call": {
     "transfer_nft": {
      "account": 1,
@@ -353,10 +442,18 @@
     "definitions": [
      10
     ],
+    "domains": [
+     0
+    ],
     "nfts": [
      8,
      9
-    ]
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
    },
    "outcome": {
     "ok": {
@@ -365,6 +462,7 @@
       1,
       2
      ],
+     "active_triggers": [],
      "balances": [
       {
        "account": 1,
@@ -373,7 +471,14 @@
       }
      ],
      "controls": [],
+     "definition_owners": [
+      "10:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
      "metadata": [],
+     "nft_metadata": [],
      "nfts": [
       {
        "id": 8,
@@ -384,6 +489,7 @@
        "owner": 2
       }
      ],
+     "ownership_rows": [],
      "permissions": [
       {
        "account": 2,
@@ -394,6 +500,9 @@
        ]
       }
      ],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [],
      "roles": [],
      "supplies": [
       {
@@ -417,6 +526,8 @@
       "quantity": "100"
      }
     ],
+    "contract": null,
+    "daily_aliases": [],
     "definitions": [
      {
       "id": 10,
@@ -436,6 +547,8 @@
      }
     ],
     "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
     "nfts": [
      {
       "id": 9,
@@ -446,13 +559,17 @@
       "owner": 2
      }
     ],
-    "roles": []
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
    },
    "variant": "Nft",
    "wire": "iroha.transfer"
   },
   {
    "authority": 2,
+   "block_time_ms": 10,
    "call": {
     "transfer_nft": {
      "account": 1,
@@ -471,10 +588,18 @@
     "definitions": [
      10
     ],
+    "domains": [
+     0
+    ],
     "nfts": [
      8,
      9
-    ]
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
    },
    "outcome": {
     "err": "unauthorized"
@@ -492,6 +617,8 @@
       "quantity": "100"
      }
     ],
+    "contract": null,
+    "daily_aliases": [],
     "definitions": [
      {
       "id": 10,
@@ -511,6 +638,8 @@
      }
     ],
     "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
     "nfts": [
      {
       "id": 9,
@@ -521,13 +650,17 @@
       "owner": 2
      }
     ],
-    "roles": []
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
    },
    "variant": "Nft",
    "wire": "iroha.transfer"
   },
   {
    "authority": 2,
+   "block_time_ms": 10,
    "call": {
     "transfer_nft": {
      "account": 2,
@@ -546,10 +679,18 @@
     "definitions": [
      10
     ],
+    "domains": [
+     0
+    ],
     "nfts": [
      8,
      9
-    ]
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
    },
    "outcome": {
     "err": "policy"
@@ -567,6 +708,8 @@
       "quantity": "100"
      }
     ],
+    "contract": null,
+    "daily_aliases": [],
     "definitions": [
      {
       "id": 10,
@@ -577,6 +720,8 @@
     ],
     "grants": [],
     "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
     "nfts": [
      {
       "id": 9,
@@ -587,13 +732,17 @@
       "owner": 2
      }
     ],
-    "roles": []
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
    },
    "variant": "Nft",
    "wire": "iroha.transfer"
   },
   {
    "authority": 1,
+   "block_time_ms": 10,
    "call": {
     "transfer_nft": {
      "account": 1,
@@ -612,11 +761,19 @@
     "definitions": [
      10
     ],
+    "domains": [
+     0
+    ],
     "nfts": [
      8,
      9,
      77
-    ]
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
    },
    "outcome": {
     "err": "not_found"
@@ -634,6 +791,8 @@
       "quantity": "100"
      }
     ],
+    "contract": null,
+    "daily_aliases": [],
     "definitions": [
      {
       "id": 10,
@@ -644,6 +803,8 @@
     ],
     "grants": [],
     "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
     "nfts": [
      {
       "id": 9,
@@ -654,13 +815,17 @@
       "owner": 2
      }
     ],
-    "roles": []
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
    },
    "variant": "Nft",
    "wire": "iroha.transfer"
   },
   {
    "authority": 1,
+   "block_time_ms": 10,
    "call": {
     "transfer_nft": {
      "account": 1,
@@ -680,10 +845,18 @@
     "definitions": [
      10
     ],
+    "domains": [
+     0
+    ],
     "nfts": [
      8,
      9
-    ]
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
    },
    "outcome": {
     "ok": {
@@ -693,6 +866,7 @@
       2,
       3
      ],
+     "active_triggers": [],
      "balances": [
       {
        "account": 1,
@@ -701,7 +875,14 @@
       }
      ],
      "controls": [],
+     "definition_owners": [
+      "10:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
      "metadata": [],
+     "nft_metadata": [],
      "nfts": [
       {
        "id": 8,
@@ -712,7 +893,11 @@
        "owner": 3
       }
      ],
+     "ownership_rows": [],
      "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [],
      "roles": [],
      "supplies": [
       {
@@ -736,6 +921,8 @@
       "quantity": "100"
      }
     ],
+    "contract": null,
+    "daily_aliases": [],
     "definitions": [
      {
       "id": 10,
@@ -746,6 +933,8 @@
     ],
     "grants": [],
     "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
     "nfts": [
      {
       "id": 9,
@@ -756,13 +945,17 @@
       "owner": 2
      }
     ],
-    "roles": []
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
    },
    "variant": "Nft",
    "wire": "iroha.transfer"
   },
   {
    "authority": 0,
+   "block_time_ms": 10,
    "call": {
     "transfer_nft": {
      "account": 3,
@@ -782,10 +975,18 @@
     "definitions": [
      10
     ],
+    "domains": [
+     0
+    ],
     "nfts": [
      8,
      9
-    ]
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
    },
    "outcome": {
     "err": "not_found"
@@ -803,6 +1004,8 @@
       "quantity": "100"
      }
     ],
+    "contract": null,
+    "daily_aliases": [],
     "definitions": [
      {
       "id": 10,
@@ -813,6 +1016,8 @@
     ],
     "grants": [],
     "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
     "nfts": [
      {
       "id": 9,
@@ -823,13 +1028,17 @@
       "owner": 2
      }
     ],
-    "roles": []
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
    },
    "variant": "Nft",
    "wire": "iroha.transfer"
   },
   {
    "authority": 2,
+   "block_time_ms": 10,
    "call": {
     "transfer_nft": {
      "account": 3,
@@ -849,10 +1058,18 @@
     "definitions": [
      10
     ],
+    "domains": [
+     0
+    ],
     "nfts": [
      8,
      9
-    ]
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
    },
    "outcome": {
     "err": "unauthorized"
@@ -870,6 +1087,8 @@
       "quantity": "100"
      }
     ],
+    "contract": null,
+    "daily_aliases": [],
     "definitions": [
      {
       "id": 10,
@@ -880,6 +1099,8 @@
     ],
     "grants": [],
     "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
     "nfts": [
      {
       "id": 9,
@@ -890,13 +1111,17 @@
       "owner": 2
      }
     ],
-    "roles": []
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
    },
    "variant": "Nft",
    "wire": "iroha.transfer"
   },
   {
    "authority": 1,
+   "block_time_ms": 10,
    "call": {
     "transfer_nft": {
      "account": 1,
@@ -915,10 +1140,18 @@
     "definitions": [
      10
     ],
+    "domains": [
+     0
+    ],
     "nfts": [
      8,
      9
-    ]
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
    },
    "outcome": {
     "ok": {
@@ -927,6 +1160,7 @@
       1,
       2
      ],
+     "active_triggers": [],
      "balances": [
       {
        "account": 1,
@@ -935,7 +1169,14 @@
       }
      ],
      "controls": [],
+     "definition_owners": [
+      "10:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
      "metadata": [],
+     "nft_metadata": [],
      "nfts": [
       {
        "id": 8,
@@ -946,7 +1187,11 @@
        "owner": 1
       }
      ],
+     "ownership_rows": [],
      "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [],
      "roles": [],
      "supplies": [
       {
@@ -970,6 +1215,8 @@
       "quantity": "100"
      }
     ],
+    "contract": null,
+    "daily_aliases": [],
     "definitions": [
      {
       "id": 10,
@@ -980,6 +1227,8 @@
     ],
     "grants": [],
     "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
     "nfts": [
      {
       "id": 9,
@@ -990,7 +1239,10 @@
       "owner": 2
      }
     ],
-    "roles": []
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
    },
    "variant": "Nft",
    "wire": "iroha.transfer"

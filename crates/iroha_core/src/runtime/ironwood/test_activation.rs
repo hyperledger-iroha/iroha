@@ -17,14 +17,15 @@ pub(crate) fn schedule(chain: &CertifiedTestChain, time_ms: u64) -> u64 {
 }
 
 /// Component-only reuse of the original all-validator scheduling fixture for another exact
-/// catalog change. This stages approved fixture input; it never claims Parliament admission.
+/// catalog change. A later effective height lets a fixture stage multiple future cutovers
+/// before adopting keyed State. The committee still attests each exact change.
 pub(crate) fn schedule_change(
     chain: &CertifiedTestChain,
     time_ms: u64,
     change: ChangeSetV1,
 ) -> u64 {
     let height = change.effective_height;
-    assert_eq!(height, chain.height() + 2);
+    assert!(height >= chain.height() + 2);
     let id = change.id().unwrap();
     let committee: Vec<_> = chain
         .validators()

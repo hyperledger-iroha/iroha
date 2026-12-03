@@ -210,7 +210,7 @@ impl Run for RuntimeUpgradeCommand {
             context,
             Some(id.to_hex()),
             &norito::json!({
-                "governance_attempt_id": id.to_hex(), "entrypoint_hash": hash.to_string()
+                "governance_attempt_id": (id.to_hex()), "entrypoint_hash": (hash.to_string())
             }),
         )
     }

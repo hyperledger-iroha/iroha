@@ -7740,6 +7740,11 @@ fn asset_balance_definition_route_target(
     dataspace_catalog: Option<&DataSpaceCatalog>,
     state_view: Option<&StateView<'_>>,
 ) -> Result<AssetBalanceDefinitionRouteTarget, RoutingResolveError> {
+    if let Some(global) = state_view
+        .and_then(|view| global_balance_route_if_present(view.world(), asset_definition_id))
+    {
+        return Ok(global);
+    }
     let mut confined_home = None;
     let resolved = state_view
         .and_then(|view| {
@@ -7805,6 +7810,9 @@ fn asset_balance_definition_route_target_with_world<W: WorldReadOnly>(
     world: &W,
     ledger_time_ms: Option<u64>,
 ) -> Result<AssetBalanceDefinitionRouteTarget, RoutingResolveError> {
+    if let Some(global) = global_balance_route_if_present(world, asset_definition_id) {
+        return Ok(global);
+    }
     let definition =
         asset_definition_for_balance_routing(world, asset_definition_id, ledger_time_ms);
     let confined_home = definition
@@ -7863,6 +7871,19 @@ fn asset_balance_definition_dataspace_target_with_world<W: WorldReadOnly>(
         ledger_time_ms,
     )
     .map(|target| target.dataspace_id)
+}
+// A global balance has the same route even when its definition has a private
+// namespace, an alias or large metadata. Read the committed balance policy in place.
+fn global_balance_route_if_present(
+    world: &impl WorldReadOnly,
+    id: &AssetDefinitionId,
+) -> Option<AssetBalanceDefinitionRouteTarget> {
+    (world.asset_definitions().get(id)?.balance_scope_policy() == AssetBalancePolicy::Global)
+        .then_some(AssetBalanceDefinitionRouteTarget {
+            dataspace_id: Some(DataSpaceId::UNIVERSAL),
+            balance_scope_policy: Some(AssetBalancePolicy::Global),
+            confined_home: None,
+        })
 }
 fn asset_definition_for_routing<W: WorldReadOnly>(
     world: &W,
@@ -15312,6 +15333,21 @@ mod tests {
             } else {
                 dataspace
             };
+            let global = global_balance_route_if_present(view.world(), &id);
+            assert_eq!(global.is_some(), policy == AssetBalancePolicy::Global);
+            if let Some(global) = global {
+                assert_eq!(global.dataspace_id, Some(DataSpaceId::UNIVERSAL));
+                assert_eq!(
+                    global.balance_scope_policy,
+                    Some(AssetBalancePolicy::Global)
+                );
+                assert_eq!(global.confined_home, None);
+            }
+            let absent = AssetDefinitionId::derive_from_components(
+                DomainId::try_new("unrelated", "universal").expect("id seed"),
+                "absent".parse().expect("name"),
+            );
+            assert!(global_balance_route_if_present(view.world(), &absent).is_none());
             assert_eq!(
                 asset_balance_definition_route_target(&id, Some(&catalog), Some(&view))
                     .unwrap()

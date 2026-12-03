@@ -3375,7 +3375,7 @@ impl<'s> Worker<'s> {
         block: &AvailableBody,
         qc: &Qc,
     ) -> Result<AppliedConfig, PublicationError> {
-        self.commit_with(block, qc, StateBlock::try_publish)
+        self.commit_with(block, qc, StateBlock::try_publish_with_queue_fees)
     }
 
     // One original State boundary. Tests inject failures on either side of actual visibility
@@ -3388,7 +3388,10 @@ impl<'s> Worker<'s> {
         &mut self,
         block: &AvailableBody,
         qc: &Qc,
-        publish: impl FnOnce(&mut StateBlock<'s>) -> crate::state::StatePublicationOutcome,
+        publish: impl FnOnce(
+            &mut StateBlock<'s>,
+            Option<(&Queue, &[iroha_crypto::HashOf<TransactionEntrypoint>])>,
+        ) -> crate::state::StatePublicationOutcome,
     ) -> Result<AppliedConfig, PublicationError> {
         if let Some(reason) = &self.recovery {
             return Err(PublicationError::RecoveryRequired(reason.clone()));
@@ -3420,7 +3423,10 @@ impl<'s> Worker<'s> {
         &mut self,
         block: &AvailableBody,
         qc: &Qc,
-        publish: impl FnOnce(&mut StateBlock<'s>) -> crate::state::StatePublicationOutcome,
+        publish: impl FnOnce(
+            &mut StateBlock<'s>,
+            Option<(&Queue, &[iroha_crypto::HashOf<TransactionEntrypoint>])>,
+        ) -> crate::state::StatePublicationOutcome,
     ) -> Result<AppliedConfig, PublicationError> {
         if let Some(pending) = &self.pending_commit {
             if !pending.matches(block, qc) {
@@ -3526,7 +3532,17 @@ impl<'s> Worker<'s> {
             );
         }
         self.recovery = Some("publishing original State; recovery required on failure".into());
-        match publish(overlay) {
+        let hashes: Vec<_> = committed
+            .as_ref()
+            .external_entrypoints_slice()
+            .iter()
+            .map(TransactionEntrypoint::hash)
+            .collect();
+        let fees = self
+            .queue
+            .as_deref()
+            .map(|queue| (queue, hashes.as_slice()));
+        match publish(overlay, fees) {
             crate::state::StatePublicationOutcome::Published => {}
             crate::state::StatePublicationOutcome::Deferred(reason) => {
                 let error = publication::original_refusal(reason);
@@ -3569,12 +3585,7 @@ impl<'s> Worker<'s> {
             qc: qc.clone(),
             state_hash: committed.as_ref().hash(),
             next: live.applied_config.clone(),
-            hashes: committed
-                .as_ref()
-                .external_entrypoints_slice()
-                .iter()
-                .map(TransactionEntrypoint::hash)
-                .collect(),
+            hashes,
             events: std::mem::take(&mut live.events)
                 .into_iter()
                 .chain(state_events)

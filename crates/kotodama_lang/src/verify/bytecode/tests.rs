@@ -990,12 +990,11 @@ fn unmodelled_constructs_are_refused_not_skipped() {
         r"
 seiyaku Mixed {
     permission Operator;
-    event Batch { List<int, 2> items; }
     state int total;
     hajimari() { total = 0; }
     kotoage fn add(int value) authorize(Operator) { total = total + value; }
-    kotoage fn first(int value) authorize(Operator) {
-        emit Batch { items: [value, value] };
+    view fn first(decimal value) authorize(anyone) -> int {
+        decimal::to_int_trunc(value)
     }
 }
 ",
@@ -1010,12 +1009,8 @@ seiyaku Mixed {
         .collect();
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].0, "first");
-    // The source stops first: an event's list is not one of its stored values.
     assert!(
-        refused[0]
-            .1
-            .title
-            .contains("lists are not stored symbolically"),
+        refused[0].1.title.contains("DECIMAL_TO_INT"),
         "{}",
         refused[0].1.title
     );
@@ -1316,6 +1311,90 @@ fn pages_and_cursors_are_compared() {
         &replaced("        let _ = values.remove(key + 1);\n", ""),
         "written",
         ObligationStatus::Unknown,
+        "the result is the source result",
+    );
+}
+
+const COLLECTIONS: &str = r"
+seiyaku Collections {
+    permission Operator;
+    error enum CollectionError { Missing = 1 }
+    event Batch { List<int, 3> items; int total; }
+    state StateMap<int, List<int, 2>> slots;
+    state StateMap<int, (bool, List<bool, 2>)> flags;
+    hajimari() {}
+    kotoage fn announce(List<int, 3> items, int total) authorize(Operator) {
+        emit Batch { items: items, total: total };
+    }
+    kotoage fn store(int key, List<int, 2> items) authorize(Operator) {
+        slots[key] = items;
+    }
+    view fn load(int key) authorize(anyone) -> Option<List<int, 2>> {
+        slots.get(key)
+    }
+    kotoage fn grow(int key, int value) authorize(Operator) -> int {
+        var items = slots.get(key).expect(CollectionError::Missing);
+        let pushed = items.try_push(value);
+        slots[key] = items;
+        if pushed.is_ok() { items.len() } else { 0 }
+    }
+    kotoage fn mark(int key, (bool, List<bool, 2>) value) authorize(Operator) -> Option<(bool, List<bool, 2>)> {
+        let previous = flags.remove(key);
+        flags[key] = value;
+        previous
+    }
+    view fn encoded(List<int, 2> items, int extra) authorize(anyone) -> Json {
+        json { items: items, extra: extra }
+    }
+}
+";
+
+/// Lists inside events, JSON values and `StateMap` values are their contents: the length and the
+/// active elements, as the machine encodes them.
+#[test]
+fn lists_in_events_json_and_maps_are_compared() {
+    for options in engines() {
+        let report = report(COLLECTIONS, options);
+        let coverage = report.bytecode.expect("the comparison ran");
+        assert_eq!(
+            (coverage.validated, coverage.total),
+            (7, 7),
+            "{}",
+            describe(bytecode(&report))
+        );
+    }
+    let replaced = |from: &str, to: &str| {
+        assert!(COLLECTIONS.contains(from), "{from}");
+        COLLECTIONS.replace(from, to)
+    };
+    differs(
+        COLLECTIONS,
+        &replaced("emit Batch { items: items,", "emit Batch { items: [total, total],"),
+        "announce",
+        "the queued ledger effects are those of the source",
+    );
+    differs(
+        COLLECTIONS,
+        &replaced("slots[key] = items;\n    }", "slots[key] = [key];\n    }"),
+        "store",
+        "`slots`",
+    );
+    differs(
+        COLLECTIONS,
+        &replaced("items.try_push(value)", "items.try_push(value + 1)"),
+        "grow",
+        "`slots`",
+    );
+    differs(
+        COLLECTIONS,
+        &replaced("        previous\n", "        flags.get(key)\n"),
+        "mark",
+        "the result is the source result",
+    );
+    differs(
+        COLLECTIONS,
+        &replaced("json { items: items,", "json { items: [extra, extra],"),
+        "encoded",
         "the result is the source result",
     );
 }

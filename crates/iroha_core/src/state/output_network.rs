@@ -87,6 +87,27 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                 ));
                 self.source_routes.push(frozen.routing);
             }
+            if genesis.is_none() {
+                let pool = self.state.state_ref.pipeline_parallelism().pool();
+                let candidates = self
+                    .source
+                    .network_entrypoints()
+                    .zip(&self.source_entries)
+                    .zip(&sources.sources)
+                    .filter_map(|((input, entry), frozen)| {
+                        if frozen.quarantine != QuarantineAdmission::Normal
+                            || !frozen.admission.as_ref().is_some_and(Result::is_ok)
+                        {
+                            return None;
+                        }
+                        Some((entry.call(), signed_source(input)?))
+                    });
+                self.state.prepared_transfer_digests =
+                    crate::fastpq::PreparedTransferDigests::from_signed(
+                        candidates,
+                        pool.as_deref(),
+                    );
+            }
             self.network_sources = Some(sources);
             let order = self
                 .network_sources

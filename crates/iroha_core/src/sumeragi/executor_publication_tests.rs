@@ -720,6 +720,55 @@ pub(super) fn proposal_with_transactions(
     )
 }
 
+#[test]
+fn published_state_releases_only_its_certified_fees_before_archive_completion() {
+    use crate::queue::tests::reserve_unit_fee_for_visibility_test;
+    with_worker(|chain, worker, blocks, _events| {
+        let (block, qc) = executed(chain, worker);
+        worker.prepare(&block, &qc).unwrap();
+        blocks.append(&block, &qc).unwrap();
+        let queue = Arc::new(Queue::test(
+            iroha_config::parameters::actual::Queue::default(),
+            &worker.context.time_source,
+        ));
+        worker.queue = Some(Arc::clone(&queue));
+        let held = hash_fee_fixture(b"uncommitted");
+        let newcomer = hash_fee_fixture(b"newcomer");
+        let extra = hash_fee_fixture(b"overdraft");
+        worker
+            .commit_with(&block, &qc, |overlay, fees| {
+                let (_, hashes) = fees.expect("native apply carries the exact certified entries");
+                assert_eq!(hashes.len(), 1);
+                reserve_unit_fee_for_visibility_test(&queue, hashes[0], 3).unwrap();
+                reserve_unit_fee_for_visibility_test(&queue, held, 3).unwrap();
+                assert!(matches!(
+                    reserve_unit_fee_for_visibility_test(&queue, newcomer, 2),
+                    Err(crate::queue::Error::NexusFeeAdmissionRejected { .. })
+                ));
+                let outcome = overlay.try_publish_with_queue_fees(fees);
+                assert!(matches!(
+                    outcome,
+                    crate::state::StatePublicationOutcome::Published
+                ));
+                // The new State has two units left and normal queue cleanup has not run.
+                // Exactly one is available beyond the unrelated uncommitted reservation.
+                reserve_unit_fee_for_visibility_test(&queue, newcomer, 2).unwrap();
+                assert!(matches!(
+                    reserve_unit_fee_for_visibility_test(&queue, extra, 2),
+                    Err(crate::queue::Error::NexusFeeAdmissionRejected { .. })
+                ));
+                outcome
+            })
+            .unwrap();
+        // Post-archive retirement may run again and cannot release the other holds.
+        assert!(reserve_unit_fee_for_visibility_test(&queue, extra, 2).is_err());
+    });
+
+    fn hash_fee_fixture(bytes: &[u8]) -> iroha_crypto::HashOf<TransactionEntrypoint> {
+        iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(bytes))
+    }
+}
+
 pub(super) fn executed(chain: &CertifiedTestChain, worker: &mut Worker<'_>) -> (AvailableBody, Qc) {
     let block = proposal(chain, worker);
     execute_proposal(chain, worker, block)
@@ -1377,10 +1426,10 @@ fn consuming_publication_failure_blocks_every_reexecution_path() {
         let original = worker.context.staging.get(&qc.block_hash).unwrap();
         let mut consumed = 0;
         let failure = worker
-            .commit_with(&block, &qc, |overlay| {
+            .commit_with(&block, &qc, |overlay, fees| {
                 consumed += 1;
                 StateBlock::fail_publication_after_preparation_for_test();
-                overlay.try_publish()
+                overlay.try_publish_with_queue_fees(fees)
             })
             .unwrap_err();
         assert_eq!(consumed, 1);
@@ -1416,10 +1465,10 @@ fn panic_after_actual_visibility_is_local_recovery_never_success_or_reexecution(
         let (block, qc) = executed(chain, worker);
         worker.prepare(&block, &qc).unwrap();
         blocks.append(&block, &qc).unwrap();
-        let result = worker.commit_with(&block, &qc, |overlay| {
+        let result = worker.commit_with(&block, &qc, |overlay, fees| {
             assert!(
                 matches!(
-                    overlay.try_publish(),
+                    overlay.try_publish_with_queue_fees(fees),
                     crate::state::StatePublicationOutcome::Published
                 ),
                 "actual State publication succeeds"
@@ -1554,9 +1603,9 @@ fn original_worker_consuming_failure_halts_driver_status_without_reexecution() {
                 .iter()
                 .any(|op| matches!(op, Op::Exec(ExecOp::Commit(_))))
         );
-        let result = worker.commit_with(&block, &qc, |overlay| {
+        let result = worker.commit_with(&block, &qc, |overlay, fees| {
             StateBlock::fail_publication_after_preparation_for_test();
-            overlay.try_publish()
+            overlay.try_publish_with_queue_fees(fees)
         });
         assert!(matches!(result, Err(PublicationError::RecoveryRequired(_))));
         kernel.complete(
@@ -4458,8 +4507,8 @@ fn original_worker_completed_world_cut_refuses_changed_publication_source() {
             assert_eq!(worker.state.state_view_generation(), generation + 2);
             observation.release_original_blocker();
             let mut exact_changed_source = false;
-            let retry = worker.commit_with(&block, &qc, |original| {
-                let outcome = original.try_publish();
+            let retry = worker.commit_with(&block, &qc, |original, fees| {
+                let outcome = original.try_publish_with_queue_fees(fees);
                 exact_changed_source = matches!(&outcome,
                     crate::state::StatePublicationOutcome::RecoveryRequired(
                         crate::state::storage_transactions::TransactionsBlockError::SnapshotObservationChanged));

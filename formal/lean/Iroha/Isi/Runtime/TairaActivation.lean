@@ -1,13 +1,14 @@
 import Iroha.Isi.Runtime.AttestSupport
 
-/-! ScheduleTairaTimeIronwoodV1 and ScheduleTairaReadScopeV1. The signed admission boundary arms a
+/-! Certified Time/Ironwood, scoped-read and SORA Parliament bootstrap schedules. The signed admission boundary arms a
 one-transaction token from the certificate; the handler accepts only that token, enacts the change
 set and retains the certificate as the once-only receipt. -/
 
 namespace Iroha.Isi.Runtime.ChangeSets
 
-/-- The retained attempt does not block a new certificate: there is none, or it lapsed. -/
+/-- The Parliament authority is spent on the first schedule. The other two authorities allow a new certificate after lapse. -/
 def reusable (kind : Activation) (s : State) : Bool :=
+  if kind = .parliamentBootstrap then (s.receipts kind).isNone else
   (s.receipts kind).all fun old => (s.records old.changeSet.id).any fun r =>
     match r.status with
     | .lapsed _ => true
@@ -17,26 +18,39 @@ def reusable (kind : Activation) (s : State) : Bool :=
 def noticed (kind : Activation) (cert : Certificate) (s : State) : Bool :=
   match kind with
   | .timeIronwood => decide (satAdd s.height cert.notice.blocks ≤ cert.changeSet.effective)
-  | .readScope => decide (s.height ≤ cert.changeSet.effective) &&
+  | .readScope | .parliamentBootstrap => decide (s.height ≤ cert.changeSet.effective) &&
       decide (cert.notice.blocks ≤ cert.changeSet.effective - s.height)
 
 /-- `validate_boundary` / `validate_context`. -/
 def boundaryOk (c : Crypto) (kind : Activation) (cert : Certificate) (s : State) : Bool :=
-  s.taira && c.certified kind cert &&
-    (kind == .readScope || cert.authorization == c.ownerDigest) &&
+  s.globalScope && s.taira && c.certified kind cert &&
+    (kind != .timeIronwood || cert.authorization == c.ownerDigest) &&
+    (kind != .parliamentBootstrap || s.registeredAccount cert.runtimeProposer) &&
     cert.chain == s.chain && cert.network == s.network && cert.committee == s.roster &&
     s.nowMs != 0 && decide (s.nowMs ≤ cert.expiresMs) && noticed kind cert s &&
-    reusable kind s && c.authorized kind s.selection cert.changeSet
+    reusable kind s && c.authorized kind s cert.changeSet
 
-/-- `prepare_signed_boundary` on the sole signed instruction: a failed check arms nothing. -/
+/-- Successful World projection of `prepare_signed_boundary` for the sole signed instruction. -/
 def arm (c : Crypto) (kind : Activation) (cert : Certificate) (s : State) : State :=
   if s.boundary.isNone && boundaryOk c kind cert s then { s with boundary := some (kind, cert.plan) }
   else s
 
+/-- A new local codec/storage refusal discards this transaction. A semantic refusal leaves
+the marker absent. An already prepared transaction keeps the original marker. -/
+def prepareBoundary (localRefusal : Bool) (c : Crypto) (kind : Activation) (cert : Certificate)
+    (s : State) : Option State :=
+  if s.boundary.isSome then some s else if localRefusal then none else some (arm c kind cert s)
+
+theorem deferred_cannot_arm {s : State} (fresh : s.boundary = none) (c kind cert) :
+    prepareBoundary true c kind cert s = none := by simp [prepareBoundary, fresh]
+
 def tairaGuards (c : Crypto) (index : List Nat) (kind : Activation) (cert : Certificate) (s : State) :
     Guards :=
-  [(s.boundary == some (kind, cert.plan), .unauthorized)] ++ enactGuards c index cert.changeSet s ++
-  [(c.framed cert, .malformed)]
+  let gate := (s.boundary == some (kind, cert.plan), Err.unauthorized)
+  let frame := (c.framed cert, Err.malformed)
+  let admission := enactGuards c index cert.changeSet s
+  if kind = .parliamentBootstrap then gate :: frame :: admission
+  else [gate] ++ admission ++ [frame]
 
 def tairaAfter (kind : Activation) (cert : Certificate) (s : State) : State :=
   { enactAfter cert.changeSet cert.notice s with receipts := put s.receipts kind (some cert) }
@@ -50,8 +64,9 @@ theorem taira_ok (c index kind who cert) (w w' : World State) :
       w.fam.boundary = some (kind, cert.plan) ∧ Enactable c index cert.changeSet w.fam ∧
       c.framed cert = true ∧ w' = { w with fam := tairaAfter kind cert w.fam } := by
   rw [taira, update_ok]
-  simp only [tairaGuards, List.forall_mem_append, enactGuards_ok, List.forall_mem_cons,
-    List.not_mem_nil, false_implies, implies_true, and_true, beq_iff_eq, and_assoc]
+  by_cases hk : kind = .parliamentBootstrap <;>
+    simp only [tairaGuards, hk, if_true, if_false, List.forall_mem_append, enactGuards_ok, List.forall_mem_cons,
+    List.not_mem_nil, false_implies, implies_true, and_true, beq_iff_eq, and_assoc] <;> grind
 
 theorem taira_within (c index kind who cert) : (taira c index kind who cert).Within Effects.tables :=
   update_within _ _
@@ -86,11 +101,13 @@ theorem taira_once {c : Crypto} {kind : Activation} {old cert : Certificate} {s 
     (kept : s.receipts kind = some old) {r : Record} (hr : s.records old.changeSet.id = some r)
     (live : ∀ h, r.status ≠ .lapsed h) : arm c kind cert s = s := by
   have : reusable kind s = false := by
+    by_cases kindIsBootstrap : kind = .parliamentBootstrap
+    · simp [reusable, kindIsBootstrap, kindIsBootstrap ▸ kept]
     cases hs : r.status with
     | lapsed h => exact absurd hs (live h)
-    | scheduled => simp [reusable, kept, hr, hs]
-    | cancelled h => simp [reusable, kept, hr, hs]
-    | activated h => simp [reusable, kept, hr, hs]
+    | scheduled => simp [reusable, kindIsBootstrap, kept, hr, hs]
+    | cancelled h => simp [reusable, kindIsBootstrap, kept, hr, hs]
+    | activated h => simp [reusable, kindIsBootstrap, kept, hr, hs]
   unfold arm boundaryOk
   simp [this]
 

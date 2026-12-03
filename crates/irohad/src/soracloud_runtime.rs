@@ -551,9 +551,9 @@ fn open_soracloud_regular_file_no_follow(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(i32::from_ne_bytes(
-            rustix::fs::OFlags::NOFOLLOW.bits().to_ne_bytes(),
-        ));
+        // If the name changes to a FIFO after lstat, open must still reach fstat.
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        options.custom_flags(i32::from_ne_bytes(flags.bits().to_ne_bytes()));
     }
     #[cfg(windows)]
     {
@@ -1707,9 +1707,10 @@ fn open_soracloud_artifact_for_validation(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(i32::from_ne_bytes(
-            rustix::fs::OFlags::NOFOLLOW.bits().to_ne_bytes(),
-        ));
+        // A name replaced by a FIFO after lstat must reach the descriptor's
+        // file-type and fingerprint checks without waiting for a writer.
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        options.custom_flags(i32::from_ne_bytes(flags.bits().to_ne_bytes()));
     }
     #[cfg(windows)]
     {
@@ -1856,6 +1857,34 @@ fn verify_cached_soracloud_artifact(
     let (_file, fingerprint) =
         open_verified_cached_soracloud_artifact(cache_path, expected_hash, maximum_bytes)?;
     Ok(fingerprint)
+}
+/// Compute both preseed commitments from one observation of the exact payload.
+fn hash_operator_preseed_payload(
+    mut reader: impl io::Read,
+    exact_bytes: u64,
+) -> io::Result<(Hash, [u8; 32])> {
+    let mut payload_hasher = blake3::Hasher::new();
+    let artifact_hash = Hash::new_from_writer(|artifact_hasher| {
+        let mut buffer = vec![0_u8; 64 * 1024];
+        let mut remaining = exact_bytes;
+        while remaining != 0 {
+            let length = remaining.min(buffer.len() as u64) as usize;
+            let chunk = &mut buffer[..length];
+            reader.read_exact(chunk)?;
+            artifact_hasher.write_all(chunk)?;
+            payload_hasher.update(chunk);
+            remaining -= length as u64;
+        }
+        // Probe for EOF without draining a growing cache file.
+        if io::copy(&mut reader.take(1), &mut io::sink())? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "operator-preseed payload grew during hashing",
+            ));
+        }
+        Ok(())
+    })?;
+    Ok((artifact_hash, *payload_hasher.finalize().as_bytes()))
 }
 fn open_verified_cached_soracloud_artifact(
     cache_path: &Path,
@@ -7591,54 +7620,34 @@ Some(runtime_error_summary(&error)),
         let Some(store) = self.operator_preseed_store.as_ref() else {
             return Ok(false);
         };
-        let (mut file, fingerprint) =
-            match open_verified_cached_soracloud_artifact(cache_path, expected_hash, maximum_bytes)
-            {
-                Ok(opened) => opened,
-                Err(_) => return Ok(false),
-            };
-        if !store
-            .manifests
-            .values()
-            .any(|qualified| qualified.content_length == fingerprint.bytes)
+        let Ok((mut file, fingerprint)) = open_soracloud_artifact_for_validation(cache_path) else {
+            return Ok(false);
+        };
+        if fingerprint.bytes > maximum_bytes
+            || !store
+                .manifests
+                .values()
+                .any(|qualified| qualified.content_length == fingerprint.bytes)
         {
             return Ok(false);
         }
-        let mut payload_hasher = blake3::Hasher::new();
-        let mut observed_bytes = 0_u64;
-        let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
-        loop {
-            let read = file.read(&mut buffer).wrap_err_with(|| {
-                format!(
-                    "hash cached Soracloud artifact {} against operator-preseed qualification",
-                    cache_path.display()
-                )
-            })?;
-            if read == 0 {
-                break;
-            }
-            observed_bytes = observed_bytes
-                .checked_add(u64::try_from(read).expect("read length fits u64"))
-                .ok_or_else(|| eyre::eyre!("cached operator-preseed byte count overflow"))?;
-            if observed_bytes > maximum_bytes {
-                eyre::bail!(
-                    "cached Soracloud artifact {} exceeds its configured {}-byte limit while checking operator-preseed qualification",
-                    cache_path.display(),
-                    maximum_bytes
-                );
-            }
-            payload_hasher.update(&buffer[..read]);
+        let Ok((artifact_hash, payload_digest)) =
+            hash_operator_preseed_payload(&mut file, fingerprint.bytes)
+        else {
+            return Ok(false);
+        };
+        if artifact_hash != expected_hash {
+            return Ok(false);
         }
         validate_opened_soracloud_artifact_after_read(
             &file,
             cache_path,
             &fingerprint,
-            observed_bytes,
+            fingerprint.bytes,
         )
         .map_err(|error| eyre::eyre!(error.message))?;
-        let payload_digest = *payload_hasher.finalize().as_bytes();
         for (manifest_digest, qualified) in &store.manifests {
-            if qualified.content_length == observed_bytes
+            if qualified.content_length == fingerprint.bytes
                 && qualified.payload_digest == payload_digest
             {
                 store
@@ -15995,6 +16004,38 @@ impl std::fmt::Debug for PreparedInrouRootDisk {
     }
 }
 
+/// Populate a new, empty staging inode with exactly the admitted root image.
+#[cfg(unix)]
+fn copy_inrou_root_disk(
+    source: &mut impl io::Read,
+    staging: &mut fs::File,
+    exact_bytes: u64,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+
+    static ZEROS: [u8; 256 * 1024] = [0; 256 * 1024];
+    let mut buffer = vec![0; ZEROS.len()];
+    let mut offset = 0;
+    while offset < exact_bytes {
+        let length = (exact_bytes - offset).min(buffer.len() as u64) as usize;
+        let chunk = &mut buffer[..length];
+        source.read_exact(chunk)?;
+        // Unwritten ranges of this exclusive new inode read back as zeros.
+        if chunk != &ZEROS[..length] {
+            staging.write_all_at(chunk, offset)?;
+        }
+        offset += length as u64;
+    }
+    if io::copy(&mut source.take(1), &mut io::sink())? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Inrou base rootfs grew during staging",
+        ));
+    }
+    // Include a trailing hole, even when the complete base image was zero.
+    staging.set_len(exact_bytes)
+}
+
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn ensure_inrou_portable_root_disk(
@@ -16045,22 +16086,13 @@ fn ensure_inrou_portable_root_disk(
     let mut staging = create_unique_inrou_disk_staging_file(&root_volume_dir, "rootfs.ext4")?;
     let staging_path = root_volume_dir.path().join(&staging.name);
     let prepare_result = (|| -> eyre::Result<()> {
-        let copied = io::copy(&mut base_file, &mut staging.file).wrap_err_with(|| {
+        copy_inrou_root_disk(&mut base_file, &mut staging.file, base_size).wrap_err_with(|| {
             format!(
                 "copy immutable Inrou rootfs {} into {}",
                 base_rootfs_image_path.display(),
                 staging_path.display()
             )
         })?;
-        if copied != base_size {
-            eyre::bail!(
-                "Inrou immutable base rootfs changed length while it was copied: expected {base_size} bytes, copied {copied}"
-            );
-        }
-        staging
-            .file
-            .sync_all()
-            .wrap_err_with(|| format!("sync staged root disk {}", staging_path.display()))?;
         let opened_after = base_file.metadata()?;
         let named_after = fs::symlink_metadata(base_rootfs_image_path)?;
         if !same_soracloud_regular_file(&base_metadata, &opened_after)

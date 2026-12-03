@@ -45,6 +45,8 @@ mod bn254_v1_reference_vectors_tests;
 #[cfg(test)]
 #[path = "poseidon/bn254_v1_tests.rs"]
 mod bn254_v1_tests;
+#[path = "poseidon/sparse_width3.rs"]
+mod sparse_width3;
 use std::io::{self, Write};
 const FULL_ROUNDS: usize = 8;
 const FULL_ROUNDS_HALF: usize = FULL_ROUNDS / 2;
@@ -90,14 +92,6 @@ fn full_round3(state: &mut [Fr; 3], rc: &[Fr; 3], mds: &[[Fr; 3]; 3]) {
     state[0] = sbox(state[0] + rc[0]);
     state[1] = sbox(state[1] + rc[1]);
     state[2] = sbox(state[2] + rc[2]);
-    apply_mds3(state, mds);
-}
-#[inline(always)]
-fn partial_round3(state: &mut [Fr; 3], rc: &[Fr; 3], mds: &[[Fr; 3]; 3]) {
-    state[0] += rc[0];
-    state[1] += rc[1];
-    state[2] += rc[2];
-    state[0] = sbox(state[0]);
     apply_mds3(state, mds);
 }
 // Use the fixed four-limb constructor: generic integer conversion in the
@@ -225,9 +219,7 @@ fn poseidon3_permute(state: &mut [Fr; 3]) {
         full_round3(state, rc, mds);
     }
     let partial_end = FULL_ROUNDS_HALF + WIDTH3_PARTIAL_ROUNDS;
-    for rc in &round_constants[FULL_ROUNDS_HALF..partial_end] {
-        partial_round3(state, rc, mds);
-    }
+    sparse_width3::permute_partial_rounds(state);
     for rc in &round_constants[partial_end..partial_end + FULL_ROUNDS_HALF] {
         full_round3(state, rc, mds);
     }
@@ -318,14 +310,44 @@ fn hash_words_internal(words: &[Fr]) -> Fr {
     poseidon3_permute(&mut state);
     state[0]
 }
-fn hash_u64_words_internal(words: &[u64]) -> Fr {
-    let mut state = [Fr::ZERO; 3];
-    let (pairs, remainder) = words.as_chunks::<2>();
+/// Intermediate state after absorbing complete rate-two blocks of packed words.
+/// All suffixes receive independent standard word-sponge padding. The prefix
+/// carries no byte delimiter or final padding of its own.
+#[derive(Clone, Copy)]
+pub struct PoseidonWordPrefix([Fr; 3]);
+
+impl PoseidonWordPrefix {
+    /// Absorb a common prefix, in pairs of little-endian packed words.
+    #[must_use]
+    pub fn new(pairs: &[[u64; 2]]) -> Self {
+        Self([Fr::ZERO; 3]).extend(pairs)
+    }
+
+    /// Absorb further complete blocks while retaining the original prefix for other suffixes.
+    #[must_use]
+    pub fn extend(mut self, pairs: &[[u64; 2]]) -> Self {
+        absorb_u64_pairs(&mut self.0, pairs);
+        self
+    }
+
+    /// Hash the full prefix and suffix with the same output as [`hash_u64_words_bytes`].
+    #[must_use]
+    pub fn hash_suffix(&self, words: &[u64]) -> [u8; 32] {
+        field_to_bytes(finish_u64_words(self.0, words))
+    }
+}
+
+#[inline]
+fn absorb_u64_pairs(state: &mut [Fr; 3], pairs: &[[u64; 2]]) {
     for [first, second] in pairs {
         state[0] += fr_from_u64(*first);
         state[1] += fr_from_u64(*second);
-        poseidon3_permute(&mut state);
+        poseidon3_permute(state);
     }
+}
+fn finish_u64_words(mut state: [Fr; 3], words: &[u64]) -> Fr {
+    let (pairs, remainder) = words.as_chunks::<2>();
+    absorb_u64_pairs(&mut state, pairs);
     match remainder {
         [] => state[0] += Fr::ONE,
         [word] => {
@@ -466,7 +488,7 @@ pub fn hash_words_bytes(words: &[Fr]) -> [u8; 32] {
 /// Hash already packed little-endian `u64` byte words using the Poseidon sponge.
 #[must_use]
 pub fn hash_u64_words_bytes(words: &[u64]) -> [u8; 32] {
-    field_to_bytes(hash_u64_words_internal(words))
+    field_to_bytes(finish_u64_words([Fr::ZERO; 3], words))
 }
 /// Hash an arbitrary byte slice using the Poseidon sponge.
 ///
@@ -729,5 +751,33 @@ mod tests {
         assert_eq!(params6.round_constants.len(), 68,);
         assert_eq!(params6.mds.len(), 6);
         assert_eq!(params6.mds[0].len(), 6);
+    }
+}
+
+#[cfg(test)]
+mod word_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn cloned_prefix_matches_independent_field_sponge_at_every_rate_boundary() {
+        let words: Vec<_> = (0..33_u64).map(|n| u64::MAX.wrapping_sub(n * n)).collect();
+        for length in 0..=words.len() {
+            let (pairs, _) = words[..length].as_chunks::<2>();
+            let expected = hash_words_bytes(
+                &words[..length]
+                    .iter()
+                    .copied()
+                    .map(fr_from_u64)
+                    .collect::<Vec<_>>(),
+            );
+            for offset in 0..=pairs.len() {
+                let prefix = PoseidonWordPrefix::new(&pairs[..offset]);
+                assert_eq!(prefix.hash_suffix(&words[offset * 2..length]), expected);
+                let split = offset / 2;
+                let branched =
+                    PoseidonWordPrefix::new(&pairs[..split]).extend(&pairs[split..offset]);
+                assert_eq!(branched.hash_suffix(&words[offset * 2..length]), expected);
+            }
+        }
     }
 }

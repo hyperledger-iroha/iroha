@@ -22,7 +22,8 @@ draft, `POST /v1/runtime/upgrades/draft`, with that addition. It contains:
 - the family's four interfaces, its implementation and its five tables, plus all bindings;
 - `AdmissionClosed` from the effective height on the interfaces that P binds to
   `iroha.governance.parliament.attempt.create.v1` and
-  `iroha.governance.parliament.transition.submit.v1`.
+  `iroha.governance.parliament.transition.submit.v1`. A deprecated interface takes the closure.
+  An effective admission closure or stronger restriction keeps its original height.
 
 The change set contains no Spartan definition, parameter or SCCP change. The release compiles this
 composition before Spartan's, so `iroha.kagemusha.spartan.v1` can still be drafted against the
@@ -46,8 +47,9 @@ Its identity and signing preimage use their own `iroha:runtime:taira-parliament-
 The certificate must be the sole instruction of a direct external transaction on the universal
 root. The boundary requires the exact Taira deployment and the scheduled roster. It also checks the
 expiry and the notice, and that the proposer account exists. It recomputes the change set from
-committed State and refuses any difference. The handler calls `change_set::enact` and retains the
-certificate at `runtime/taira_parliament_bootstrap/certificate`.
+committed State and refuses any difference. The publication list contains exactly the definitions
+missing at P. It is empty if P already holds them all. The handler calls `change_set::enact` and
+retains the certificate at `runtime/taira_parliament_bootstrap/certificate`.
 
 The first committed schedule consumes the authorization. No later certificate is accepted, even
 after a lapse. Every validator attests as usual, and `activate_due` applies the change set at its
@@ -56,7 +58,9 @@ the drafted change-set JSON.
 
 ## Authority after activation
 
-The following holds only while the retained change set is `Activated`, and only on this chain:
+Core verifies the retained certificate on Taira’s universal root, then joins its signed change set
+and notice to the record activated at the plan’s effective height. Both snapshot cuts check the
+plan against their own height and original World rows. Local codec refusals defer the check.
 
 - **Purpose.** An anonymous runtime-upgrade attempt created on the universal root has the purpose
   `NetworkBootstrap { authorization_digest, plan }`. `plan` is the certificate plan's identity. This
@@ -75,5 +79,16 @@ The following holds only while the retained change set is `Activated`, and only 
 - **Lane rule.** An attestation is accepted on the universal lane without a configured Parliament
   module when it is the sole instruction and attests a change set that a committed G3 receipt
   scheduled. That receipt must be `Enacted` and its attempt `Enacted` with `Schedule(cs)`. The
-  record must still be `Scheduled` and approved at the receipt's height. The rule does not depend on
-  node configuration. All four validators must run this release before the certificate is used.
+  attempt's execution anchor must equal the receipt anchor. The current `Scheduled` record must
+  contain that exact change set, keyed by `cs.id()`, with the same approval height and timestamp.
+  A local read or codec refusal defers the attestation. All four validators must run the
+  replay-verified release before the certificate is used.
+
+## Lifecycle witnesses
+
+On Taira’s keyed, scoped-read selection, activation replaces the Time and Ironwood lifecycle
+bundle and binds the four anonymous Parliament interfaces to a second native implementation.
+Core checks this implementation against its compiled composition when producing a lifecycle
+witness. The Python verifier checks the services profile, lifecycle bundle and Parliament owner
+against the corresponding compiled identities. The two original single-owner combinations
+remain valid for their historical cuts.

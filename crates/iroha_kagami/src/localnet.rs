@@ -32,6 +32,8 @@ pub(crate) enum LocalnetPerfProfileArg {
     Throughput10kPermissioned,
     #[value(name = "10k-npos")]
     Throughput10kNpos,
+    #[value(name = "20k-transfers")]
+    Transfer20k,
 }
 impl From<LocalnetPerfProfileArg> for LocalnetPerfProfile {
     fn from(value: LocalnetPerfProfileArg) -> Self {
@@ -40,6 +42,7 @@ impl From<LocalnetPerfProfileArg> for LocalnetPerfProfile {
                 LocalnetPerfProfile::Throughput10kPermissioned
             }
             LocalnetPerfProfileArg::Throughput10kNpos => LocalnetPerfProfile::Throughput10kNpos,
+            LocalnetPerfProfileArg::Transfer20k => LocalnetPerfProfile::Transfer20k,
         }
     }
 }
@@ -68,7 +71,7 @@ pub struct Args {
     /// Account-address chain prefix written into genesis and client/peer configs.
     #[arg(long, value_name = "PREFIX")]
     chain_discriminant: Option<u16>,
-    /// Apply a localnet performance profile (10k TPS / 1s finality presets).
+    /// Sign the selected throughput profile into the generated developer genesis.
     #[arg(long, value_enum, value_name = "PROFILE")]
     perf_profile: Option<LocalnetPerfProfileArg>,
     /// Host to bind P2P and Torii listeners to (host/IP only, no port).
@@ -99,7 +102,7 @@ pub struct Args {
     #[arg(long, value_name = "ASSET_DEFINITION_ID")]
     asset_definition_id: Vec<String>,
     /// Override the immutable signed block cadence in milliseconds.
-    /// Leave unset to use the one-second localnet cadence.
+    /// Defaults to 100 ms with a throughput profile, or one second without a profile.
     #[arg(long, value_name = "MILLISECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     block_cadence_ms: Option<u64>,
     /// Consensus mode to emit in genesis/configs.
@@ -263,9 +266,46 @@ mod tests {
 
     #[test]
     fn localnet_perf_profile_keeps_matching_consensus_mode() {
-        let mode =
-            resolve_requested_consensus_mode(None, Some(LocalnetPerfProfile::Throughput10kNpos));
-        assert_eq!(mode, SumeragiConsensusMode::Npos);
+        for (name, expected, mode, explicit) in [
+            (
+                "20k-transfers",
+                LocalnetPerfProfile::Transfer20k,
+                "permissioned",
+                SumeragiConsensusMode::Permissioned,
+            ),
+            (
+                "10k-permissioned",
+                LocalnetPerfProfile::Throughput10kPermissioned,
+                "permissioned",
+                SumeragiConsensusMode::Permissioned,
+            ),
+            (
+                "10k-npos",
+                LocalnetPerfProfile::Throughput10kNpos,
+                "npos",
+                SumeragiConsensusMode::Npos,
+            ),
+        ] {
+            for override_mode in [false, true] {
+                let mut args = vec![
+                    "kagami-localnet-test",
+                    "--out-dir",
+                    "/tmp/kagami-localnet-test",
+                    "--perf-profile",
+                    name,
+                ];
+                if override_mode {
+                    args.extend(["--consensus-mode", mode]);
+                }
+                let parsed = TestArgs::try_parse_from(args).unwrap().localnet;
+                let selected = parsed.perf_profile.map(LocalnetPerfProfile::from);
+                assert_eq!(selected, Some(expected));
+                assert_eq!(
+                    resolve_requested_consensus_mode(parsed.consensus_mode, selected),
+                    explicit
+                );
+            }
+        }
     }
     #[test]
     fn localnet_defaults_to_permissioned_without_perf_preset() {

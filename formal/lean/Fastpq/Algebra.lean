@@ -9,10 +9,19 @@ Horner evaluation at β of one consecutive arity-sized block. On a fiber with y^
 the original polynomial restricts to one polynomial in y of degree less than r.
 Interpolating its values at β gives the producer's next-layer value at z.
 
-The field, distinct coset nodes, their ordering in authenticated openings, and the
-implementation of inverse interpolation by the Rust radix-two butterfly are refinement
-obligations. The rank and agreement proved here concern exact field arithmetic.
+The statements here use exact field arithmetic. QueryPathsAlgebra instantiates the
+distinct coset nodes, ordered openings and radix-two butterfly for all five q77 rounds.
 -/
+-- Rust: crates/fastpq_prover/src/backend/deep_geometry.rs::const LDE_ROOT:
+-- Rust: crates/fastpq_prover/src/backend/deep_geometry.rs::const FRI_ARITIES:
+-- Rust: crates/fastpq_prover/src/backend/deep_geometry.rs::const FRI_LENGTHS:
+-- Rust: crates/fastpq_prover/src/backend/deep_geometry.rs::const FRI_DEGREES:
+-- Rust: crates/fastpq_prover/src/backend/deep_geometry.rs::fn new()
+-- Rust: crates/fastpq_prover/src/backend/deep_coefficient_replay.rs::fn fold_coefficients(
+-- Rust: crates/fastpq_prover/src/backend/fri_fold.rs::fn new(arity:
+-- Rust: crates/fastpq_prover/src/backend/fri_fold.rs::fn fold_coset(
+-- Rust: crates/fastpq_prover/src/backend/fri_fold.rs::fn fold_canonical(
+
 namespace Fastpq.Algebra
 
 open Lean.Grind
@@ -118,7 +127,8 @@ private theorem fiberDegree (r : Nat) (z : F) (bs : List (List F))
     exact Nat.le_trans (combineBound _ _ _) (Nat.max_le.mpr ⟨(Nat.le_of_eq (width b (.head _))),
       (ih (fun c h => width c (.tail b h)))⟩)
 
-private theorem evalAppend (p q : List F) (y : F) :
+/-- Appending a coefficient block shifts it by the exact length of the prefix. -/
+theorem evalAppend (p q : List F) (y : F) :
     evaluate (p ++ q) y = evaluate p y + y^p.length * evaluate q y := by
   induction p with
   | nil => simp only [List.nil_append, evaluate, List.length_nil, Semiring.pow_zero]; grind

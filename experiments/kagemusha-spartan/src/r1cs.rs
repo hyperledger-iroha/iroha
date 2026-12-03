@@ -186,6 +186,63 @@ pub(crate) struct PackedWitness<S: Scalar + zeroize::Zeroize> {
     presence: Vec<Option<crate::layout_rows::Presence>>,
 }
 
+/// Destination for the native builder once the public witness layout is known.
+/// A dense builder has no destination and writes its contiguous witness.
+pub(crate) trait IndexedPlacement<S> {
+    fn allocate(&mut self, cols: usize, active: usize, presence: &[u64], fill: &[RowFill]);
+    fn write(&mut self, index: usize, value: S);
+    fn read(&self, index: usize) -> S;
+}
+
+impl<S: Scalar + zeroize::Zeroize> IndexedPlacement<S> for Option<PackedWitness<S>> {
+    fn allocate(&mut self, cols: usize, active: usize, words: &[u64], fill: &[RowFill]) {
+        use crate::layout_rows::{PackedRow, Presence};
+        assert_eq!(words.len() * 64, cols * fill.len());
+        let mut packed = PackedWitness {
+            cols,
+            fill: fill.to_vec(),
+            rows: Vec::with_capacity(fill.len()),
+            presence: Vec::with_capacity(fill.len()),
+        };
+        for (bits, &kind) in words.chunks_exact(cols / 64).zip(fill) {
+            let placed = Presence::from_words(cols, bits).expect("complete row placement");
+            assert!(
+                placed.end() <= active,
+                "placed cells lie in the committed columns"
+            );
+            if kind == RowFill::Values {
+                packed.rows.push(Some(PackedRow::zeros(placed)));
+                packed.presence.push(None);
+            } else {
+                packed.rows.push(None);
+                packed
+                    .presence
+                    .push((kind == RowFill::Zero && !placed.is_empty()).then_some(placed));
+            }
+        }
+        *self = Some(packed);
+    }
+
+    fn write(&mut self, index: usize, value: S) {
+        let packed = self.as_mut().expect("allocated witness");
+        packed.rows[index / packed.cols]
+            .as_mut()
+            .expect("authored row")
+            .set(index % packed.cols, value)
+            .expect("authored cell is placed");
+    }
+
+    fn read(&self, index: usize) -> S {
+        let packed = self.as_ref().expect("allocated witness");
+        let (row, col) = (index / packed.cols, index % packed.cols);
+        match packed.fill[row] {
+            RowFill::Values => packed.rows[row].as_ref().expect("authored row").get(col),
+            RowFill::Unit if col == 0 => S::ONE,
+            RowFill::Unit | RowFill::Zero => S::ZERO,
+        }
+    }
+}
+
 impl<S: Scalar + zeroize::Zeroize> PackedWitness<S> {
     /// Takes a written witness's placed cells under its public layout
     /// (`presence`: a bit per witness cell, row major). A value at an unplaced

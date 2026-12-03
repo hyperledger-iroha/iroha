@@ -4,6 +4,14 @@ import Iroha.Isi.Amx.Reachable
 model. A due, successfully finalized global block resolves the transaction even if no vote
 was relayed. A stopped global root does not satisfy that progress hypothesis. -/
 
+-- Rust: crates/iroha_data_model/src/sumeragi_amx.rs::fn is_due(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/state.rs::fn begin(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/state.rs::fn relay_prepared(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/state.rs::fn expire_one(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/state.rs::fn expire<E>(
+-- Rust: crates/iroha_core/src/sumeragi/amx/mod.rs::fn advance_sumeragi_amx_with(
+-- Rust: crates/iroha_core/src/sumeragi/amx/mod.rs::fn execute_relay_prepared_original(
+
 namespace Amx
 open Iroha Iroha.Isi.Amx
 

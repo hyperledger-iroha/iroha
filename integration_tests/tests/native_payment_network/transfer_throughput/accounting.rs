@@ -1,0 +1,237 @@
+//! Scheduled offers, authenticated completion timestamps and steady-window acceptance.
+
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Missing,
+    Rejected,
+    Applied(Duration),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Schedule {
+    pub offer_tps: usize,
+    pub target_tps: usize,
+    pub warmup_secs: usize,
+    pub window_secs: usize,
+    pub windows: usize,
+    pub latency_limit: Duration,
+}
+
+impl Schedule {
+    pub fn offers(self) -> usize {
+        (self.warmup_secs + self.window_secs * self.windows) * self.offer_tps
+    }
+
+    pub fn arrival(self, index: usize) -> Duration {
+        Duration::from_nanos((index as u64 * 1_000_000_000) / self.offer_tps as u64)
+    }
+
+    fn window(self, time: Duration) -> Option<usize> {
+        let elapsed = time.as_secs().checked_sub(self.warmup_secs as u64)?;
+        let index = usize::try_from(elapsed / self.window_secs as u64).ok()?;
+        (index < self.windows).then_some(index)
+    }
+
+    pub fn report(self, completions: &[Outcome]) -> Result<Report, &'static str> {
+        if completions.len() != self.offers() {
+            return Err("offer set changed after scheduling");
+        }
+        let warmup = Duration::from_secs(self.warmup_secs as u64);
+        let mut latencies = Vec::new();
+        let mut buckets = vec![0; self.windows];
+        let mut missing_per_arrival_window = vec![0; self.windows];
+        let mut missing = 0;
+        let mut rejected = 0;
+        for (index, completed) in completions.iter().enumerate() {
+            let completed = match completed {
+                Outcome::Missing => {
+                    missing += 1;
+                    if let Some(window) = self.window(self.arrival(index)) {
+                        missing_per_arrival_window[window] += 1;
+                    }
+                    continue;
+                }
+                Outcome::Rejected => {
+                    rejected += 1;
+                    continue;
+                }
+                Outcome::Applied(completed) => completed,
+            };
+            let arrival = self.arrival(index);
+            let latency = completed
+                .checked_sub(arrival)
+                .ok_or("completion before scheduled arrival")?;
+            if arrival >= warmup {
+                latencies.push(latency);
+            }
+            // Count outcomes observed in each fixed wall-clock interval. Draining later
+            // reconciles outstanding offers and affects latency, but cannot boost throughput.
+            if let Some(window) = self.window(*completed) {
+                buckets[window] += 1;
+            }
+        }
+        latencies.sort_unstable();
+        // Unreconciled steady arrivals have infinite latency. The rank is over *all* offers.
+        let rank = (self.window_secs * self.windows * self.offer_tps * 95).div_ceil(100);
+        Ok(Report {
+            p95: latencies.get(rank - 1).copied(),
+            steady_arrivals_applied: latencies.len(),
+            missing_per_arrival_window,
+            missing,
+            rejected,
+            buckets,
+        })
+    }
+}
+
+/// Thread-local counts for one submission stage, attributed at its observed time.
+pub(super) struct SubmissionCounts {
+    pub total: usize,
+    pub per_window: Vec<usize>,
+}
+
+impl SubmissionCounts {
+    pub fn new(schedule: Schedule) -> Self {
+        Self {
+            total: 0,
+            per_window: vec![0; schedule.windows],
+        }
+    }
+
+    pub fn record(&mut self, schedule: Schedule, elapsed: Duration, count: usize) {
+        self.total += count;
+        if let Some(window) = schedule.window(elapsed) {
+            self.per_window[window] += count;
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.total += other.total;
+        for (window, count) in self.per_window.iter_mut().zip(other.per_window) {
+            *window += count;
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Report {
+    pub p95: Option<Duration>,
+    pub steady_arrivals_applied: usize,
+    pub missing_per_arrival_window: Vec<usize>,
+    pub missing: usize,
+    pub rejected: usize,
+    pub buckets: Vec<usize>,
+}
+
+impl Report {
+    pub fn passes(&self, schedule: Schedule) -> bool {
+        self.missing == 0
+            && self.rejected == 0
+            && self.p95.is_some_and(|p95| p95 <= schedule.latency_limit)
+            && self
+                .buckets
+                .iter()
+                .all(|count| *count >= schedule.target_tps * schedule.window_secs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: Schedule = Schedule {
+        offer_tps: 20,
+        target_tps: 19,
+        warmup_secs: 1,
+        window_secs: 1,
+        windows: 2,
+        latency_limit: Duration::from_millis(40),
+    };
+
+    #[test]
+    fn submissions_count_actual_start_and_reply_windows_across_workers() {
+        let mut starts = SubmissionCounts::new(S);
+        let mut replies = SubmissionCounts::new(S);
+        for (start_ms, reply_ms, count) in [(999, 1000, 3), (1999, 2000, 5), (2999, 3000, 7)] {
+            let mut worker_starts = SubmissionCounts::new(S);
+            let mut worker_replies = SubmissionCounts::new(S);
+            worker_starts.record(S, Duration::from_millis(start_ms), count);
+            worker_replies.record(S, Duration::from_millis(reply_ms), count);
+            starts.merge(worker_starts);
+            replies.merge(worker_replies);
+        }
+        assert_eq!((starts.total, replies.total), (15, 15));
+        assert_eq!(starts.per_window, [5, 7]);
+        assert_eq!(replies.per_window, [3, 5]);
+    }
+
+    #[test]
+    fn covers_arrival_pacing_half_open_windows_and_nearest_rank_latency() {
+        let mut rows: Vec<_> = (0..S.offers())
+            .map(|i| Outcome::Applied(S.arrival(i)))
+            .collect();
+        // Exactly 5% of 40 measured arrivals can be slower than the 95th percentile.
+        rows[38] = Outcome::Applied(Duration::from_millis(2100));
+        rows[39] = Outcome::Applied(Duration::from_millis(2150));
+        let r = S.report(&rows).unwrap();
+        assert_eq!(r.p95, Some(Duration::ZERO));
+        assert_eq!(r.buckets, [18, 22]);
+        assert!(!r.passes(S)); // A later burst cannot make an earlier interval pass.
+        rows[38] = Outcome::Applied(S.arrival(38));
+        assert!(S.report(&rows).unwrap().passes(S));
+        rows[57] = Outcome::Applied(Duration::from_secs(3));
+        rows[58] = Outcome::Applied(Duration::from_secs(3));
+        assert_eq!(
+            S.report(&rows).unwrap().p95,
+            Some(Duration::from_millis(100))
+        );
+        assert!(!S.report(&rows).unwrap().passes(S));
+    }
+
+    #[test]
+    fn missing_warmup_and_steady_arrivals_have_distinct_percentile_effects() {
+        let mut rows: Vec<_> = (0..S.offers())
+            .map(|index| Outcome::Applied(S.arrival(index)))
+            .collect();
+        rows[..S.offer_tps].fill(Outcome::Missing);
+        let report = S.report(&rows).unwrap();
+        assert_eq!(report.missing, 20);
+        assert_eq!(report.steady_arrivals_applied, 40);
+        assert_eq!(report.missing_per_arrival_window, [0, 0]);
+        assert_eq!(report.p95, Some(Duration::ZERO));
+
+        rows[20] = Outcome::Missing;
+        rows[40] = Outcome::Missing;
+        assert_eq!(S.report(&rows).unwrap().p95, Some(Duration::ZERO));
+        rows[59] = Outcome::Missing;
+        let report = S.report(&rows).unwrap();
+        assert_eq!(report.steady_arrivals_applied, 37);
+        assert_eq!(report.missing_per_arrival_window, [1, 2]);
+        assert_eq!(report.p95, None);
+    }
+
+    #[test]
+    fn missing_ingress_only_results_drain_and_time_travel_fail_closed() {
+        let mut rows = vec![Outcome::Missing; S.offers()];
+        let r = S.report(&rows).unwrap();
+        assert_eq!(r.missing, S.offers());
+        assert_eq!(r.p95, None);
+        assert!(!r.passes(S));
+        for (i, row) in rows.iter_mut().enumerate() {
+            *row = Outcome::Applied(S.arrival(i));
+        }
+        assert!(S.report(&rows).unwrap().passes(S));
+        rows[0] = Outcome::Rejected;
+        let rejected = S.report(&rows).unwrap();
+        assert_eq!(rejected.rejected, 1);
+        assert_eq!(rejected.missing, 0);
+        assert!(!rejected.passes(S));
+        rows[0] = Outcome::Missing;
+        assert!(!S.report(&rows).unwrap().passes(S));
+        rows[59] = Outcome::Applied(Duration::ZERO);
+        assert!(S.report(&rows).is_err());
+        assert!(S.report(&rows[..59]).is_err());
+    }
+}

@@ -1,4 +1,4 @@
-//! Differential replay of one fixed-height execution by the Lean Sumeragi model.
+//! Differential replay of fixed-height restart and silent-leader executions by Lean.
 
 use std::{cell::RefCell, collections::BTreeSet, fmt::Write as _, rc::Rc};
 
@@ -26,7 +26,7 @@ fn optional(view: Option<u64>) -> String {
 /// compared with the complete signer log at the end, including the proxy's own shares.
 struct Trace {
     rows: String,
-    seen: BTreeSet<String>,
+    retained: BTreeSet<String>,
     originals: BTreeSet<(PublicKey, Vec<u8>)>,
     validators: FakeValidators,
     log: SignLog,
@@ -34,8 +34,13 @@ struct Trace {
 
 impl Trace {
     fn emit(&mut self, time: u64, row: String) {
-        if self.seen.insert(row.clone()) {
-            writeln!(self.rows, "{time} {row}").unwrap();
+        writeln!(self.rows, "{time} {row}").unwrap();
+    }
+
+    // PersistSafety repeats retained evidence whenever another record field changes.
+    fn retained_evidence(&mut self, time: u64, row: String) {
+        if self.retained.insert(row.clone()) {
+            self.emit(time, row);
         }
     }
 
@@ -48,20 +53,25 @@ impl Trace {
         )
     }
 
-    fn certificate(&mut self, time: u64, name: &str, peer: usize, qc: &Qc) {
+    fn certificate(&mut self, time: u64, peer: usize, qc: &Qc) {
         self.verifier().verify_qc(qc).unwrap();
         assert!(self.log.qc_provenance_ok(&self.validators.committee, qc));
-        self.emit(
-            time,
-            format!(
-                "{name} {peer} {} {} {} {} {}",
-                qc.height,
-                qc.view,
-                qc.block_hash,
-                qc.result,
-                qc.signers.as_bytes()[0]
-            ),
+        let name = match qc.kind {
+            VoteKind::Prepare => "learn",
+            VoteKind::Commit => "install",
+        };
+        let row = format!(
+            "{name} {peer} {} {} {} {} {}",
+            qc.height,
+            qc.view,
+            qc.block_hash,
+            qc.result,
+            qc.signers.as_bytes()[0]
         );
+        match qc.kind {
+            VoteKind::Prepare => self.retained_evidence(time, row),
+            VoteKind::Commit => self.emit(time, row),
+        }
     }
 
     fn tc(&mut self, time: u64, peer: usize, tc: &TimeoutCert) {
@@ -77,7 +87,7 @@ impl Trace {
             .map(|e| format!("{}:{}", e.signer, optional(e.hq)))
             .collect::<Vec<_>>()
             .join(" ");
-        self.emit(
+        self.retained_evidence(
             time,
             format!(
                 "tc {peer} {} {} {} {entries}",
@@ -125,7 +135,7 @@ impl Trace {
         }
         if let Some(qc) = &r.lock {
             assert_eq!(qc.kind, VoteKind::Prepare);
-            self.certificate(time, "learn", peer, qc);
+            self.certificate(time, peer, qc);
             let msg = preimage::vote_preimage(
                 VoteKind::Commit,
                 &I,
@@ -171,7 +181,7 @@ impl Trace {
                 );
                 assert_eq!(block.hash(&self.validators.crypto), commit_qc.block_hash);
                 assert_eq!(super::result_of(block), commit_qc.result);
-                self.certificate(time, "install", peer, commit_qc);
+                self.certificate(time, peer, commit_qc);
             }
             _ => {}
         }
@@ -213,8 +223,7 @@ impl Trace {
     }
 }
 
-#[test]
-fn core_trace_conforms_to_sumeragi_model() {
+fn traced_cluster() -> (Cluster, Rc<RefCell<Trace>>) {
     let log = SignLog::new();
     let validators = FakeValidators::new(4, 7, Some(log.clone()));
     let mut cluster = Cluster::with_validators(
@@ -225,13 +234,18 @@ fn core_trace_conforms_to_sumeragi_model() {
     );
     let trace = Rc::new(RefCell::new(Trace {
         rows: format!("committee {} {HEIGHT}\n", validators.committee.n()),
-        seen: BTreeSet::new(),
+        retained: BTreeSet::new(),
         originals: BTreeSet::new(),
         validators,
         log,
     }));
     let sink = Rc::clone(&trace);
     cluster.observe = Some(Box::new(move |t, p, a| sink.borrow_mut().observe(t, p, a)));
+    (cluster, trace)
+}
+
+fn restart_trace() {
+    let (mut cluster, trace) = traced_cluster();
     // Hold the first proposal and prevent TC formation until every node has a
     // durable timeout. The restored set-A voter then receives the genuine old proposal.
     cluster.hook = Box::new(|_, _, event| {
@@ -320,20 +334,53 @@ fn core_trace_conforms_to_sumeragi_model() {
     for (peer, event) in std::mem::take(&mut cluster.held) {
         cluster.inject(cluster.now, peer, event);
     }
-    while cluster.now < DEADLINE && cluster.min_height(&[0, 1, 2, 3]) == 0 {
+    finish(
+        &mut cluster,
+        &trace,
+        &[0, 1, 2, 3],
+        "SUMERAGI_LEAN_TRACE_OUT",
+    );
+}
+
+fn silent_leader_trace() {
+    let (mut cluster, trace) = traced_cluster();
+    let silent = usize::try_from(cluster.nodes[0].core.as_ref().unwrap().rnd.leader()).unwrap();
+    let silent_key = cluster.nodes[silent].key.clone();
+    let live: Vec<_> = (0..4).filter(|&p| p != silent).collect();
+    writeln!(trace.borrow_mut().rows, "silent {silent}").unwrap();
+    cluster.crash(silent);
+    // Suppress even startup packets already in transit when the leader stopped.
+    let key = silent_key.clone();
+    cluster.hook =
+        Box::new(move |_, _, event| matches!(event, Event::Message {from, ..} if *from == key));
+    finish(&mut cluster, &trace, &live, "SUMERAGI_LEAN_SILENT_OUT");
+    assert!(cluster.nodes[silent].core.is_none() && cluster.nodes[silent].store.is_empty());
+    assert!(trace.borrow().log.signatures_by(&silent_key).is_empty());
+}
+
+fn finish(cluster: &mut Cluster, trace: &RefCell<Trace>, live: &[usize], destination: &str) {
+    while cluster.now < DEADLINE && cluster.min_height(live) == 0 {
         cluster.run_until((cluster.now + 25).min(DEADLINE));
     }
     assert_eq!(cluster.commit_views.get(&HEIGHT), Some(&1));
-    assert!(cluster.nodes.iter().all(|n| {
-        n.halted.is_none()
-            && n.store
+    assert!(live.iter().all(|&p| {
+        let node = &cluster.nodes[p];
+        node.halted.is_none()
+            && node
+                .store
                 .first()
                 .is_some_and(|(_, qc)| qc.height == HEIGHT && qc.view == 1)
     }));
     let mut trace = trace.borrow_mut();
     trace.check_signatures();
     writeln!(trace.rows, "deadline {DEADLINE}").unwrap();
-    if let Some(path) = std::env::var_os("SUMERAGI_LEAN_TRACE_OUT") {
+    if let Some(path) = std::env::var_os(destination) {
         std::fs::write(path, trace.rows.as_bytes()).expect("write Lean conformance input");
     }
+}
+
+#[test]
+fn core_trace_conforms_to_sumeragi_model() {
+    restart_trace();
+    silent_leader_trace();
 }

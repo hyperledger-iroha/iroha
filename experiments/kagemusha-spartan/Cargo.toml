@@ -9,11 +9,13 @@ publish = false
 
 [features]
 # Isolated hardware fixture binaries only; never selected by a shipping bridge.
-device-fixture = ["iroha_data_model/test-fixtures", "iroha_data_model/transparent_api"]
+device-fixture = ["iroha_data_model/test-fixtures"]
 
 [dependencies]
+hashbrown = { version = "=0.17.1", default-features = false }
 iroha_pasta = { path = "../../crates/iroha_pasta" }
-iroha_data_model = { path = "../../crates/iroha_data_model", default-features = false, features = ["bls"] }
+# Governed install-size checks construct the ledger's concrete instruction.
+iroha_data_model = { path = "../../crates/iroha_data_model", default-features = false, features = ["bls", "transparent_api"] }
 # The canonical finality verifier uses the Arkworks 0.5 BLS implementation.
 w3f-bls = { version = "=0.3.0", default-features = false, features = ["std"] }
 ff = "0.14.0"
@@ -33,7 +35,7 @@ p256 = { version = "0.14.0", default-features = false, features = ["alloc", "ari
 norito = { path = "../../crates/norito", default-features = false, features = ["base-codec"] }
 
 [dev-dependencies]
-iroha_data_model = { path = "../../crates/iroha_data_model", default-features = false, features = ["bls", "test-fixtures", "transparent_api"] }
+iroha_data_model = { path = "../../crates/iroha_data_model", default-features = false, features = ["bls", "test-fixtures"] }
 
 [patch.crates-io]
 # Match the canonical workspace's fallible native-digit Quantity implementation.

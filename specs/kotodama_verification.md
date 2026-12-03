@@ -382,11 +382,17 @@ amount to one balance and to the total; a burn removes it from both; an NFT tran
 owner; metadata, role, permission, transfer-control and trigger-enablement operations move no value.
 Every other operation makes the effect ledger arbitrary.
 
-The models of numeric mint, burn and transfer and of NFT transfer are also replayed against their
-Rust handlers by the conformance vectors of `formal/lean/vectors` (`formal/lean/README.md`): on each
-listed world, the handler executed through the executor either refuses with the model's class or
-leaves exactly the model's balances, totals, accounts and NFT owners, and changes no other balance
-or total. Vectors test those inputs; they do not prove that a handler refines its model.
+The conformance vectors of `formal/lean/vectors` (`formal/lean/README.md`) also replay these models
+against their Rust handlers:
+- numeric mint, burn and transfer, and NFT transfer;
+- asset and NFT metadata;
+- transfer availability, blacklist, outbound limits and holding limit;
+- direct permission grants and revocations, and role grants and revocations.
+
+On each listed world, the handler executed through the executor either refuses with the model's
+class or leaves exactly the model's balances, totals, accounts, owners, metadata, controls,
+permissions and memberships, and changes no other balance or total. Vectors test those inputs; they
+do not prove that a handler refines its model.
 
 ## 9. Trust boundary
 

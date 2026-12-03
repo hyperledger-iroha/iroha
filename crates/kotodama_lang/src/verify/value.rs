@@ -176,8 +176,25 @@ impl Value {
                 value.leaves(arena, out)?;
                 error.leaves(arena, out)?;
             }
-            Self::List { .. } | Self::ListRef(_) => {
-                return Err(Unsupported::new("lists are not stored symbolically"));
+            Self::List { len, items } => {
+                // The length, then every slot with the inactive ones as zero, so equal contents
+                // have equal leaves whatever the inactive slots hold.
+                out.push(len.clone());
+                for (at, item) in items.iter().enumerate() {
+                    let position =
+                        i64::try_from(at).map_err(|_| Unsupported::new("a list is too long"))?;
+                    let active = arena.lt(&Poly::int(position), len);
+                    let mut slot = Vec::new();
+                    item.leaves(arena, &mut slot)?;
+                    for leaf in slot {
+                        out.push(arena.ite(active, leaf, Poly::zero()));
+                    }
+                }
+            }
+            Self::ListRef(_) => {
+                return Err(Unsupported::new(
+                    "a list handle has no leaves; its contents have",
+                ));
             }
         }
         Ok(())
@@ -444,12 +461,13 @@ impl Shaper<'_> {
                 let low = self.arena.le(&Poly::zero(), &len);
                 let high = self.arena.le(&len, &Poly::int(i64::from(*capacity)));
                 self.facts.extend([low, high]);
-                Value::List {
-                    len,
-                    items: (0..*capacity)
-                        .map(|_| self.build(element, leaf))
-                        .collect::<Modelled<_>>()?,
+                // Only the active slots hold values of the element type.
+                let mut items = Vec::with_capacity(usize::from(*capacity));
+                for at in 0..*capacity {
+                    let active = self.arena.lt(&Poly::int(i64::from(at)), &len);
+                    items.push(self.payload(active, element, leaf)?);
                 }
+                Value::List { len, items }
             }
             other => {
                 let Some(kind) = scalar_leaf(other) else {

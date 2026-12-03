@@ -1181,7 +1181,7 @@ fn native_private_witness_rebuilds_the_authenticated_sumcheck_group_on_both_curv
         let entropy = ProofEntropy::fresh().unwrap();
         let derive = || {
             let wiring = fixture_wiring::<F>(primary, 1, coordinates, width, primary);
-            build(wiring, &circuit, &entropy, b"selected group test")
+            build(wiring, &circuit, &entropy, b"selected group test", primary)
                 .unwrap()
                 .0
         };

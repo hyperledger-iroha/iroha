@@ -170,23 +170,59 @@ fn supported_pairs_source() -> String {
     let combined = builder
         .lifecycle_successor(&catalog.ironwood.as_ref().unwrap().selection)
         .unwrap();
+    // Both lifecycle roots after the release's activation of the anonymous Parliament family,
+    // as Taira's bootstrap certificate schedules it: the family's four wires gain their own
+    // owner and the lifecycle bundle is replaced under the composed services.
+    let with_parliament = |selection: &RootSelectionV1| {
+        let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+            iroha_crypto::Hash::new(b"lifecycle SDK catalog pins"),
+        ));
+        builder
+            .activation(
+                catalog::additions::PARLIAMENT_ANONYMOUS.module,
+                selection,
+                &builder.definitions,
+                network,
+                20,
+                [0x73; 32],
+            )
+            .unwrap()
+            .apply(selection, &builder.definitions)
+            .unwrap()
+            .selection
+    };
+    // The deployed lineage has the same services and bundle as the combined root, with
+    // a different kernel, keyed State and scoped permission. Pin that exact predecessor.
+    let (scoped, _) = catalog::parliament_runtime_enactment::tests::taira_scoped(catalog);
+    let post_scoped = with_parliament(&scoped);
+    let post_combined = with_parliament(&combined);
+    let owners = iroha_data_model::runtime::lifecycle_binding_owners;
+    assert_eq!(post_scoped.services_profile, post_combined.services_profile);
+    assert_eq!(owners(&post_scoped), owners(&post_combined));
+    let selections = [
+        catalog.lifecycle.clone(),
+        combined.clone(),
+        with_parliament(&catalog.lifecycle),
+        post_scoped,
+    ];
     let mut source = String::from(
-        "// Generated from the compiled M8 catalog by regenerate_merged_lifecycle_supported_pairs.\n\
+        "// Generated from the release catalog by regenerate_merged_lifecycle_supported_pairs.\n\
+         // Each services/lifecycle pair pins its optional Parliament binding owner.\n\
          // Changing these exact pairs requires requalification of activation and continuation.\n\
          #[rustfmt::skip]\n\
-         const SUPPORTED_LIFECYCLE_PAIRS: [([u8; 32], [u8; 32]); 2] = [\n",
+         const SUPPORTED_LIFECYCLE_PAIRS: [([u8; 32], [u8; 32], Option<[u8; 32]>); 4] = [\n",
     );
-    for selection in [&catalog.lifecycle, &combined] {
-        let implementations: std::collections::BTreeSet<_> = selection
-            .bindings
-            .iter()
-            .map(|binding| binding.implementation)
-            .collect();
-        assert_eq!(implementations.len(), 1);
+    for selection in &selections {
+        let (owner, parliament) = owners(selection).expect("one lifecycle bundle");
+        assert_eq!(
+            parliament,
+            catalog.parliament_binding_owner(selection.services_profile)
+        );
         source.push_str(&format!(
-            "    ({:?}, {:?}),\n",
+            "    ({:?}, {:?}, {:?}),\n",
             selection.services_profile.0,
-            implementations.first().unwrap().0
+            owner.0,
+            parliament.map(|id| id.0)
         ));
     }
     source.push_str("];\n");

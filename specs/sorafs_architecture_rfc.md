@@ -65,6 +65,12 @@ SoraFS uses a FastCDC-style gear rolling hash for content defined chunking
 | Gear table | 256 deterministic `u64` entries derived from SHA3-256 seed `sorafs-v1-gear` plus the little-endian byte index. |
 | Break mask | `0x0000FFFF` | Adaptive mask derived from `target_size`. |
 
+For a variable-size profile, each byte contributes to the rolling hash. The
+first mask check uses the hash of the first `min_size + 1` bytes of the chunk.
+A chunk closes on the first eligible match or at its maximum length. With equal
+minimum and maximum lengths, the boundaries depend only on length. EOF emits
+any remaining bytes, and splitting the input across reads preserves every cut.
+
 Determinism requirements:
 
 - The chunker MUST discard any platform-dependent SIMD shortcuts and emit the

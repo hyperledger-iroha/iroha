@@ -343,66 +343,86 @@ pub(crate) fn expected_head(
 
 /// Whether `signed` does nothing but attest a change set that Parliament scheduled: a committed
 /// G3 receipt names an `Enacted` runtime attempt whose certified action schedules exactly the
-/// change set `target`, which is still `Scheduled` and was approved at that receipt's height.
+/// change set `target`, which is still `Scheduled` and was approved at that receipt's anchor.
 ///
 /// The universal root's runtime-upgrade lane policy asks for a Parliament module. The committed
 /// receipt is Parliament's own approval of this one change set, so it takes the module's place
 /// for its attestations and nothing else; each attestation is still verified against the
-/// committee at activation. It reads only typed committed rows, so no read is undecidable.
+/// committee. A local refusal reading the authenticated root or hashing a committed change
+/// defers the transaction, preserving the original codec refusal.
 pub(crate) fn attests_enacted_change_set(
     state: &StateTransaction<'_, '_>,
     signed: &iroha_data_model::transaction::SignedTransaction,
-) -> bool {
+) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
     use iroha_data_model::{
         governance::types::{GovernanceAttemptStatusV1, ProposalKind},
         isi::runtime_upgrade::AttestRuntimeSupportV1,
         transaction::Executable,
     };
     let Executable::Instructions(instructions) = signed.instructions() else {
-        return false;
+        return Ok(false);
     };
     if instructions.len() != 1 {
-        return false;
+        return Ok(false);
     }
     let Some(attest) = instructions[0]
         .as_any()
         .downcast_ref::<AttestRuntimeSupportV1>()
     else {
-        return false;
+        return Ok(false);
     };
-    let target = attest.attestation.attestation.change_set;
+    let attestation = &attest.attestation.attestation;
+    let target = attestation.change_set;
     let Some(record) = state.world.runtime_change_sets.get(&target) else {
-        return false;
+        return Ok(false);
     };
-    if record.status != ChangeSetStatusV1::Scheduled {
-        return false;
+    if record.status != ChangeSetStatusV1::Scheduled
+        || record.change_set.root != RootScopeV1::Universal
+        || record.change_set.network != state.network_id
+        || attestation.root != record.change_set.root
+        || attestation.network != record.change_set.network
+        || attestation.predecessor != record.change_set.predecessor
+        || attestation.successor != record.change_set.successor
+    {
+        return Ok(false);
     }
-    state
-        .world
-        .parliament_anonymous_runtime_enactments
-        .iter()
-        .filter(|(_, receipt)| {
-            receipt.status == GovernanceAttemptStatusV1::Enacted
-                && receipt.anchor.height == record.approved_height
-        })
-        .any(|(id, _)| {
-            state
-                .world
-                .parliament_anonymous_attempts
-                .get(id)
-                .is_some_and(|attempt| {
-                    attempt.attempt().status == GovernanceAttemptStatusV1::Enacted
-                        && matches!(
-                            attempt.proposal(),
-                            ProposalKind::RuntimeUpgrade(proposal)
-                                if matches!(
-                                    &proposal.action,
-                                    RuntimeUpgradeActionV1::Schedule(change)
-                                        if *change == record.change_set
-                                )
-                        )
-                })
-        })
+    for (id, receipt) in state.world.parliament_anonymous_runtime_enactments.iter() {
+        if receipt.governance_attempt_id != *id
+            || receipt.status != GovernanceAttemptStatusV1::Enacted
+            || receipt.anchor.height != record.approved_height
+            || receipt.anchor.timestamp_ms != record.approved_ms
+        {
+            continue;
+        }
+        let Some(attempt) = state.world.parliament_anonymous_attempts.get(id) else {
+            continue;
+        };
+        let ProposalKind::RuntimeUpgrade(proposal) = attempt.proposal() else {
+            continue;
+        };
+        let RuntimeUpgradeActionV1::Schedule(change) = &proposal.action else {
+            continue;
+        };
+        if attempt.attempt().id == *id
+            && attempt.attempt().status == GovernanceAttemptStatusV1::Enacted
+            && attempt.attempt().stage == receipt.stage
+            && attempt
+                .execution()
+                .is_some_and(|execution| execution.at == receipt.anchor)
+            && change == &record.change_set
+        {
+            let identity = checked_change_set_id_v1(change).map_err(|error| {
+                error.into_local_refusal().map_or_else(
+                    |_| ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
+                    crate::execution_attempt::ExecutionDeferred::from,
+                )
+            })?;
+            return Ok(identity == target
+                && crate::sumeragi::lanes::routing::read_routing_root_scope(&*state.world)?
+                    == Some(iroha_data_model::block::consensus::SumeragiRootScope::Global));
+        }
+    }
+    Ok(false)
 }
 
 /// Apply only a certificate-authorized runtime effect; the caller owns atomic rollback.

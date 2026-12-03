@@ -10446,8 +10446,9 @@ fn validate_sorafs_authority_attempt_history(cut: &impl WorldReadOnly) -> Result
 // Both original cuts must hold anonymous Parliament tables the reducer produces: a coherent
 // current cut cannot authorize a corrupted predecessor after rollback. A seal or board the
 // node cannot rebuild defers the restore; it is never a verdict on the tables.
-fn validate_parliament_anonymous_tables(
+pub(crate) fn validate_parliament_anonymous_tables(
     world: &World,
+    chain: &iroha_model_base::chain::ChainId,
     network: &iroha_data_model::NetworkId,
     height: u64,
     budget: &iroha_allocation::AllocationBudget,
@@ -10459,6 +10460,9 @@ fn validate_parliament_anonymous_tables(
                 MergeLedgerCommitError::ExecutionStatePublication(format!(
                     "restored {cut} anonymous Parliament tables: {reason}"
                 ))
+            }
+            AnonymousTablesRestoreError::Authority(reason) => {
+                MergeLedgerCommitError::ExecutionDeferred(reason)
             }
             AnonymousTablesRestoreError::Local(error) => {
                 iroha_logger::warn!(
@@ -10472,11 +10476,12 @@ fn validate_parliament_anonymous_tables(
             }
         }
     };
-    validate_cut(&world.view(), network, height).map_err(refused("current"))?;
+    validate_cut(&world.view(), chain, network, height).map_err(refused("current"))?;
     let previous = world
         .try_block_and_revert(budget)
         .map_err(StateStorageAdmissionError::World)?;
-    validate_cut(&previous, network, height.saturating_sub(1)).map_err(refused("predecessor"))
+    validate_cut(&previous, chain, network, height.saturating_sub(1))
+        .map_err(refused("predecessor"))
 }
 
 // Both original cuts must retain voted receipts and revision tombstones. A coherent
@@ -10929,6 +10934,10 @@ mod parliament_anonymous_restore_tests {
         types::AssignmentId,
     };
 
+    fn chain() -> iroha_model_base::chain::ChainId {
+        iroha_model_base::chain::ChainId::from("parliament-restore")
+    }
+
     #[test]
     fn a_corrupted_predecessor_cut_refuses_the_restore() {
         let world = World::default();
@@ -10941,7 +10950,7 @@ mod parliament_anonymous_restore_tests {
             iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x41; 32])),
         );
         let budget = world.sccp_committee_generations.allocation_budget().clone();
-        validate_parliament_anonymous_tables(&world, &network, 1, &budget).unwrap();
+        validate_parliament_anonymous_tables(&world, &chain(), &network, 1, &budget).unwrap();
         // A credential no attempt accepted, committed in one block and removed in the next.
         let assignment = AssignmentId::new([0x42; 32]);
         let mut registrations = world.parliament_anonymous_registrations.block();
@@ -10961,16 +10970,18 @@ mod parliament_anonymous_restore_tests {
             },
         );
         registrations.commit();
-        let error = validate_parliament_anonymous_tables(&world, &network, 2, &budget).unwrap_err();
+        let error = validate_parliament_anonymous_tables(&world, &chain(), &network, 2, &budget)
+            .unwrap_err();
         assert!(error.to_string().contains("current"), "{error}");
         let mut registrations = world.parliament_anonymous_registrations.block();
         registrations.remove(assignment);
         registrations.commit();
-        let error = validate_parliament_anonymous_tables(&world, &network, 3, &budget).unwrap_err();
+        let error = validate_parliament_anonymous_tables(&world, &chain(), &network, 3, &budget)
+            .unwrap_err();
         assert!(error.to_string().contains("predecessor"), "{error}");
         // A later block leaves both cuts clean.
         world.parliament_anonymous_registrations.block().commit();
-        validate_parliament_anonymous_tables(&world, &network, 4, &budget).unwrap();
+        validate_parliament_anonymous_tables(&world, &chain(), &network, 4, &budget).unwrap();
     }
 
     // ---- N14: committed G3 runtime enactment receipts -------------------------------------
@@ -11081,12 +11092,13 @@ mod parliament_anonymous_restore_tests {
             iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x41; 32])),
         );
         let budget = world.sccp_committee_generations.allocation_budget().clone();
-        validate_parliament_anonymous_tables(&world, &network, 1, &budget).unwrap();
+        validate_parliament_anonymous_tables(&world, &chain(), &network, 1, &budget).unwrap();
         let orphan = runtime_receipt(0x46, 1);
         let mut enactments = world.parliament_anonymous_runtime_enactments.block();
         enactments.insert(orphan.governance_attempt_id, orphan);
         enactments.commit();
-        let error = validate_parliament_anonymous_tables(&world, &network, 2, &budget).unwrap_err();
+        let error = validate_parliament_anonymous_tables(&world, &chain(), &network, 2, &budget)
+            .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -11096,12 +11108,12 @@ mod parliament_anonymous_restore_tests {
         let mut enactments = world.parliament_anonymous_runtime_enactments.block();
         enactments.remove(orphan.governance_attempt_id);
         enactments.commit();
-        validate_parliament_anonymous_tables(&world, &network, 3, &budget).unwrap_err();
+        validate_parliament_anonymous_tables(&world, &chain(), &network, 3, &budget).unwrap_err();
         world
             .parliament_anonymous_runtime_enactments
             .block()
             .commit();
-        validate_parliament_anonymous_tables(&world, &network, 4, &budget).unwrap();
+        validate_parliament_anonymous_tables(&world, &chain(), &network, 4, &budget).unwrap();
     }
 
     #[test]
@@ -11114,6 +11126,7 @@ mod parliament_anonymous_restore_tests {
         );
         let refused = |world: &World, height: u64, expected: &str| match validate_cut(
             &world.view(),
+            &chain(),
             &network,
             height,
         ) {
@@ -11153,7 +11166,7 @@ mod parliament_anonymous_restore_tests {
         write(&bare, 0x4b, runtime_receipt(0x4b, 1));
         refused(&bare, 5, "does not install");
 
-        assert!(validate_cut(&family_world().view(), &network, 5).is_ok());
+        assert!(validate_cut(&family_world().view(), &chain(), &network, 5).is_ok());
     }
 }
 
@@ -11243,7 +11256,13 @@ fn build_state(
         })?;
     }
     validate_sorafs_authority_versions(&world, &network_id, restored_height, &execution_budget)?;
-    validate_parliament_anonymous_tables(&world, &network_id, restored_height, &execution_budget)?;
+    validate_parliament_anonymous_tables(
+        &world,
+        &chain_id,
+        &network_id,
+        restored_height,
+        &execution_budget,
+    )?;
     if !emergency_fast {
         validate_tle_ovn_snapshot_network_v1(&world, &network_id)
             .map_err(MergeLedgerCommitError::ExecutionStatePublication)?;

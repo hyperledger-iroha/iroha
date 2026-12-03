@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Prepare repository-pinned Debian guest assets for the Inrou PortableVm smoke."""
+"""Prepare repository-pinned Debian guest assets for the Inrou PortableVm smoke.
+
+Requires Python 3.11+, e2fsprogs, and access to Debian's pinned HTTPS image.
+The default output is a per-user cache under TMPDIR. Derived assets are rebuilt
+on each run. Pass --force to replace the cached Debian inputs.
+"""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import lzma
 import os
 import platform
 import re
@@ -18,6 +24,7 @@ import tarfile
 import tempfile
 import urllib.request
 import uuid
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Iterator
@@ -29,6 +36,7 @@ DEBIAN_IMAGE_BUILD = "20260413-2447"
 DEBIAN_VARIANT = "genericcloud"
 EFI_SYSTEM_PARTITION = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 SECTOR_SIZE = 512
+ZERO_IMAGE_CHUNK = bytes(1024 * 1024)
 # The shipping Taira root lease is fixed to this size. Always derive a fresh
 # filesystem from the repository-pinned archive; never truncate an unresized image.
 NORMALIZED_ROOTFS_BYTES = 1536 * 1024 * 1024
@@ -186,7 +194,15 @@ def download(url: str, destination: Path) -> None:
     if destination.exists():
         raise SystemExit(f"download destination is not a regular file: {destination}")
     with open_https_download(url) as response, atomic_output(destination) as out:
+        if response.status != 200:
+            raise SystemExit(f"expected a complete Debian guest download, got HTTP {response.status}")
+        expected_bytes = response.headers.get("Content-Length")
         shutil.copyfileobj(response, out, length=1024 * 1024)
+        # HTTPResponse.read(size) may return EOF silently on a short transfer.
+        if expected_bytes is not None and (
+            not re.fullmatch(r"[0-9]+", expected_bytes) or out.tell() != int(expected_bytes)
+        ):
+            raise SystemExit(f"Debian guest download length disagrees with Content-Length: {url}")
 
 
 def prepare_output_directory(requested: Path) -> Path:
@@ -247,16 +263,6 @@ def remove_cached_download(path: Path) -> None:
     path.unlink()
 
 
-def sha512(path: Path) -> str:
-    digest = hashlib.sha512()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-
-
 def verify_checksum_manifest(sums_path: Path, archive_name: str) -> None:
     """The HTTPS manifest must agree with the independently reviewed repo pin."""
     pinned = PINNED_ARCHIVE_SHA512.get(archive_name)
@@ -278,90 +284,193 @@ def verify_checksum_manifest(sums_path: Path, archive_name: str) -> None:
         raise SystemExit("Debian SHA512SUMS differs from the repository SHA512 pin")
 
 
-def verify_pinned_archive(archive: Path) -> None:
+@contextmanager
+def open_verified_archive(archive: Path) -> Iterator[BinaryIO]:
+    """Yield a private, seekable copy of exactly the bytes authenticated by the pin."""
     expected = PINNED_ARCHIVE_SHA512.get(archive.name)
     if expected is None:
         raise SystemExit(
             f"{archive.name} has no pinned SHA512 digest; refusing noncanonical "
             "Debian guest assets"
         )
-    actual = sha512(archive)
-    if actual.lower() != expected.lower():
-        raise SystemExit(
-            f"pinned SHA512 mismatch for {archive}: expected {expected}, got {actual}"
-        )
+    # The XZ parser must consume the authenticated bytes even if the named cache
+    # is replaced or changed after verification. TemporaryFile has no public name.
+    with tempfile.TemporaryFile(dir=archive.parent) as snapshot:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(archive, flags), "rb") as source:
+            metadata = os.fstat(source.fileno())
+            if not stat.S_ISREG(metadata.st_mode):
+                raise SystemExit(f"Debian guest archive must be a regular file: {archive}")
+            digest = hashlib.sha512()
+            remaining = metadata.st_size
+            while remaining:
+                chunk = source.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise SystemExit(f"Debian guest archive shrank during verification: {archive}")
+                digest.update(chunk)
+                snapshot.write(chunk)
+                remaining -= len(chunk)
+            if source.read(1):
+                raise SystemExit(f"Debian guest archive grew during verification: {archive}")
+        actual = digest.hexdigest()
+        if actual != expected:
+            raise SystemExit(
+                f"pinned SHA512 mismatch for {archive}: expected {expected}, got {actual}"
+            )
+        snapshot.seek(0)
+        yield snapshot
 
 
+class _DiskTarInfo(tarfile.TarInfo):
+    """Require a zero-block terminator even after the first valid member."""
+
+    @classmethod
+    def fromtarfile(cls, tar: tarfile.TarFile) -> tarfile.TarInfo:
+        try:
+            return super().fromtarfile(tar)
+        except (
+            tarfile.InvalidHeaderError,
+            tarfile.EmptyHeaderError,
+            tarfile.TruncatedHeaderError,
+        ) as err:
+            # TarFile.next normally treats these as end of archive after a member.
+            raise tarfile.ReadError("invalid or missing Debian guest tar header") from err
 
 
+def _copy_sparse_image(source: BinaryIO, out: BinaryIO, length: int, source_path: Path) -> None:
+    """Copy exactly length logical bytes into a new empty file, preserving zero runs."""
+    if length < 0:
+        raise SystemExit(f"negative image length in {source_path}")
+    remaining = length
+    while remaining:
+        chunk = source.read(min(remaining, len(ZERO_IMAGE_CHUNK)))
+        if not chunk:
+            raise SystemExit(f"unexpected EOF while copying image data from {source_path}")
+        if ZERO_IMAGE_CHUNK.startswith(chunk):
+            out.seek(len(chunk), os.SEEK_CUR)
+        else:
+            out.write(chunk)
+        remaining -= len(chunk)
+    # A seek past the last write leaves the file size unchanged until truncate.
+    out.truncate(length)
 
 
 def extract_disk(archive: Path, disk: Path, force: bool) -> None:
     if disk.is_file() and not force:
         return
-    with tarfile.open(archive, "r:xz") as tar:
-        members = [
-            entry for entry in tar.getmembers() if Path(entry.name).name == "disk.raw"
-        ]
-        if not members:
+    with (
+        open_verified_archive(archive) as snapshot,
+        lzma.LZMAFile(snapshot, format=lzma.FORMAT_XZ) as decoded,
+        tarfile.open(fileobj=decoded, mode="r|", tarinfo=_DiskTarInfo) as tar,
+        atomic_output(disk) as out,
+    ):
+        found_disk = False
+        for member in tar:
+            # Python 3.11 and 3.12 also cache TarInfo objects in stream mode.
+            tar.members.clear()
+            if Path(member.name).name != "disk.raw":
+                continue
+            if found_disk or not member.isfile():
+                raise SystemExit(f"{archive} must contain exactly one regular disk.raw")
+            source = tar.extractfile(member)
+            if source is None:
+                raise SystemExit(f"unable to extract disk.raw from {archive}")
+            with source:
+                _copy_sparse_image(source, out, member.size, archive)
+            found_disk = True
+        if not found_disk:
             raise SystemExit(f"{archive} does not contain disk.raw")
-        if len(members) != 1 or not members[0].isfile():
-            raise SystemExit(f"{archive} must contain exactly one regular disk.raw")
-        member = members[0]
-        source = tar.extractfile(member)
-        if source is None:
-            raise SystemExit(f"unable to extract disk.raw from {archive}")
-        with atomic_output(disk) as out:
-            shutil.copyfileobj(source, out, length=1024 * 1024)
-
-
-def guid_from_gpt(raw: bytes) -> str:
-    return str(uuid.UUID(bytes_le=raw))
+        # TarFile consumed the first zero block. Read through its buffering to
+        # check the second block, record padding and XZ footer before publication.
+        if tar.fileobj.read(tarfile.BLOCKSIZE) != bytes(tarfile.BLOCKSIZE):
+            raise tarfile.ReadError("incomplete Debian guest tar terminator")
+        while padding := tar.fileobj.read(len(ZERO_IMAGE_CHUNK)):
+            if not ZERO_IMAGE_CHUNK.startswith(padding):
+                raise tarfile.ReadError("nonzero data after Debian guest tar terminator")
 
 
 def root_partition_range(disk: Path) -> tuple[int, int]:
+    """Validate the primary GPT and return the first largest non-EFI partition."""
     with disk.open("rb") as stream:
+        disk_bytes = os.fstat(stream.fileno()).st_size
         stream.seek(SECTOR_SIZE)
-        header = stream.read(SECTOR_SIZE)
+        header = bytearray(stream.read(SECTOR_SIZE))
         if header[:8] != b"EFI PART":
             raise SystemExit(f"{disk} does not contain a GPT header")
-        entries_lba = struct.unpack_from("<Q", header, 72)[0]
-        entry_count = struct.unpack_from("<I", header, 80)[0]
-        entry_size = struct.unpack_from("<I", header, 84)[0]
-        stream.seek(entries_lba * SECTOR_SIZE)
-        entries = stream.read(entry_count * entry_size)
+        if len(header) != SECTOR_SIZE or disk_bytes % SECTOR_SIZE:
+            raise SystemExit(f"{disk} is not a complete sector-aligned GPT disk")
+        revision, header_size, header_crc, reserved = struct.unpack_from("<4I", header, 8)
+        if revision != 0x00010000 or not 92 <= header_size <= SECTOR_SIZE or reserved:
+            raise SystemExit(f"{disk} has an invalid primary GPT header")
+        struct.pack_into("<I", header, 16, 0)
+        if zlib.crc32(header[:header_size]) != header_crc:
+            raise SystemExit(f"{disk} primary GPT header CRC32 mismatch")
 
-    candidates: list[tuple[int, int]] = []
-    for index in range(entry_count):
-        entry = entries[index * entry_size : (index + 1) * entry_size]
-        type_guid = guid_from_gpt(entry[:16])
-        if type_guid == "00000000-0000-0000-0000-000000000000":
-            continue
-        if type_guid == EFI_SYSTEM_PARTITION:
-            continue
-        first_lba = struct.unpack_from("<Q", entry, 32)[0]
-        last_lba = struct.unpack_from("<Q", entry, 40)[0]
-        if last_lba < first_lba:
-            continue
-        candidates.append((first_lba, last_lba))
-    if not candidates:
+        primary_lba, backup_lba, first_usable, last_usable = struct.unpack_from("<4Q", header, 24)
+        table_lba, count, stride, expected_crc = struct.unpack_from("<Q3I", header, 72)
+        if not count or stride < 128 or stride & (stride - 1):
+            raise SystemExit(f"{disk} has invalid GPT partition entry dimensions")
+        table_bytes = count * stride
+        table_sectors = (table_bytes + SECTOR_SIZE - 1) // SECTOR_SIZE
+        # UEFI reserves at least 16 KiB on each side of the usable region.
+        reserved_sectors = max(16 * 1024 // SECTOR_SIZE, table_sectors)
+        if (
+            primary_lba != 1
+            or backup_lba != disk_bytes // SECTOR_SIZE - 1
+            or table_lba <= primary_lba
+            or table_lba + table_sectors > first_usable
+            or first_usable < 2 + reserved_sectors
+            or last_usable >= backup_lba - reserved_sectors
+            or last_usable < first_usable
+        ):
+            raise SystemExit(f"{disk} has invalid primary GPT geometry")
+
+        stream.seek(table_lba * SECTOR_SIZE)
+        unused_type = bytes(16)
+        efi_type = uuid.UUID(EFI_SYSTEM_PARTITION).bytes_le
+        extents: list[tuple[int, int]] = []
+        root_start = root_sectors = checksum = 0
+        # Entry strides and batch size are powers of two. A fixed 48-byte
+        # entry prefix therefore always fits wholly inside its starting batch.
+        batch_bytes = 64 * 1024
+        for position in range(0, table_bytes, batch_bytes):
+            expected = min(batch_bytes, table_bytes - position)
+            batch = stream.read(expected)
+            if len(batch) != expected:
+                raise SystemExit(f"{disk} has a truncated GPT partition entry array")
+            checksum = zlib.crc32(batch, checksum)
+            for offset in range(-position % stride, len(batch), stride):
+                type_guid = batch[offset : offset + 16]
+                if type_guid == unused_type:
+                    continue
+                first, last = struct.unpack_from("<2Q", batch, offset + 32)
+                if not first_usable <= first <= last <= last_usable:
+                    raise SystemExit(f"{disk} contains an invalid GPT partition extent")
+                extents.append((first, last))
+                sectors = last - first + 1
+                if type_guid != efi_type and sectors > root_sectors:
+                    root_start, root_sectors = first, sectors
+        if checksum != expected_crc:
+            raise SystemExit(f"{disk} GPT partition entry array CRC32 mismatch")
+    extents.sort()
+    for index in range(1, len(extents)):
+        if extents[index][0] <= extents[index - 1][1]:
+            raise SystemExit(f"{disk} contains overlapping GPT partition extents")
+    if not root_sectors:
         raise SystemExit(f"{disk} does not contain a non-EFI root partition")
-    first_lba, last_lba = max(candidates, key=lambda item: item[1] - item[0])
-    return first_lba * SECTOR_SIZE, (last_lba - first_lba + 1) * SECTOR_SIZE
+    return root_start * SECTOR_SIZE, root_sectors * SECTOR_SIZE
 
 
 def copy_range(source: Path, destination: Path, offset: int, length: int, force: bool) -> None:
     if destination.is_file() and not force:
         return
-    remaining = length
+    if offset < 0:
+        raise SystemExit(f"negative root partition offset in {source}")
     with source.open("rb") as src, atomic_output(destination) as out:
+        if offset + length > os.fstat(src.fileno()).st_size:
+            raise SystemExit(f"unexpected EOF while extracting root partition from {source}")
         src.seek(offset)
-        while remaining:
-            chunk = src.read(min(1024 * 1024, remaining))
-            if not chunk:
-                raise SystemExit(f"unexpected EOF while extracting root partition from {source}")
-            out.write(chunk)
-            remaining -= len(chunk)
+        _copy_sparse_image(src, out, length, source)
 
 
 def patch_rootfs(rootfs: Path, root_label: str, debugfs: str, tune2fs: str) -> None:
@@ -405,7 +514,7 @@ def normalize_rootfs(rootfs: Path, e2fsck: str, resize2fs: str) -> None:
         opened = os.fstat(source.fileno())
         if (opened.st_dev, opened.st_ino) != (original.st_dev, original.st_ino):
             raise SystemExit("guest root filesystem changed before normalization")
-        shutil.copyfileobj(source, out, length=1024 * 1024)
+        _copy_sparse_image(source, out, opened.st_size, rootfs)
         out.flush()
         os.fsync(out.fileno())
         temporary = Path(out.name)
@@ -508,10 +617,7 @@ def main() -> None:
     download(f"{base_url}/SHA512SUMS", sums)
     verify_checksum_manifest(sums, archive_name)
     download(f"{base_url}/{archive_name}", archive)
-    verify_pinned_archive(archive)
-    # Never trust derived cache entries: rebuild them from the archive whose
-    # digest matched the independently reviewed repository pin above. Debian
-    # publishes this cloud-image pipeline over HTTPS without detached signatures.
+    # Rebuild derived cache entries from the independently pinned archive.
     extract_disk(archive, disk, True)
     offset, length = root_partition_range(disk)
     copy_range(disk, rootfs, offset, length, True)

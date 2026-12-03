@@ -35,7 +35,8 @@ use iroha_data_model::{
     account::AccountId,
     governance::{
         anonymous_ballot::{
-            BallotScopeV1, ParliamentBallotBoardRecordV1, ParliamentCredentialRecordV1,
+            BallotScopeV1, ParliamentBallotBoardRecordV1, ParliamentBallotPurposeV1,
+            ParliamentCredentialRecordV1,
         },
         types::{AssignmentId, GovernanceAttemptId},
     },
@@ -49,7 +50,7 @@ use crate::governance::parliament_anonymous::{
 };
 
 /// The World members of the five tables, in registry order.
-const MEMBERS: [&str; 5] = [
+pub(crate) const MEMBERS: [&str; 5] = [
     "parliament_anonymous_attempts",
     "parliament_anonymous_registrations",
     "parliament_anonymous_boards",
@@ -176,6 +177,8 @@ pub(crate) enum AnonymousTablesRestoreError {
     Invalid(String),
     /// The node could not rebuild a seal or board: a local failure, never a verdict.
     Local(AnonymousParliamentErrorV1),
+    /// The node could not read the original activated certificate or root scope.
+    Authority(crate::execution_attempt::ExecutionDeferred),
 }
 
 /// Check the anonymous Parliament tables of `cut`, a cut at committed `height` on the network
@@ -189,6 +192,7 @@ pub(crate) enum AnonymousTablesRestoreError {
 /// and [`AnonymousTablesRestoreError::Local`] when the node cannot rebuild a seal or board.
 pub(crate) fn validate_cut(
     cut: &impl WorldReadOnly,
+    chain_id: &iroha_model_base::chain::ChainId,
     network_id: &NetworkId,
     height: u64,
 ) -> Result<(), AnonymousTablesRestoreError> {
@@ -294,6 +298,7 @@ pub(crate) fn validate_cut(
         boards.entry(attempt).or_default().push((scope, board));
     }
 
+    let mut authority = None;
     for (id, attempt) in attempts.iter() {
         let refuse = |error: AnonymousParliamentErrorV1| {
             if error.is_local() {
@@ -303,14 +308,21 @@ pub(crate) fn validate_cut(
             }
         };
         attempt.validate(network_id).map_err(refuse)?;
-        if let iroha_data_model::governance::anonymous_ballot::ParliamentBallotPurposeV1::NetworkBootstrap(
-            bootstrap,
-        ) = attempt.purpose()
-            && !crate::runtime::taira_parliament_bootstrap::authorizes(cut, *network_id, bootstrap)
-        {
-            return Err(Invalid(format!(
-                "anonymous Parliament attempt {id:?} names no activated network-bootstrap certificate"
-            )));
+        if let ParliamentBallotPurposeV1::NetworkBootstrap(bootstrap) = attempt.purpose() {
+            if authority.is_none() {
+                authority = crate::runtime::taira_parliament_bootstrap::purpose_authority(
+                    cut,
+                    chain_id,
+                    *network_id,
+                    height,
+                )
+                .map_err(AnonymousTablesRestoreError::Authority)?;
+            }
+            if authority.as_ref() != Some(bootstrap) {
+                return Err(Invalid(format!(
+                    "anonymous Parliament attempt {id:?} names no activated network-bootstrap certificate"
+                )));
+            }
         }
         attempt
             .validate_credentials(

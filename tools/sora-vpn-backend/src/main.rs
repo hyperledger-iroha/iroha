@@ -756,6 +756,7 @@ struct LinuxTunDevice {
 #[derive(Debug)]
 struct PacketStreamDecoder {
     buffer: Vec<u8>,
+    consumed: usize,
     expected_len: Option<usize>,
     maximum_packet_bytes: usize,
 }
@@ -1965,19 +1966,22 @@ async fn tun_to_socket_loop<W: AsyncWriteExt + Unpin>(
     packet_read_mtu: usize,
     client_addresses: ClientTunnelAddresses,
 ) -> Result<(), BackendError> {
-    let mut packet_buf = vec![0u8; packet_read_mtu.max(512)];
+    let mut frame_buf = vec![0u8; PACKET_LEN_PREFIX_BYTES + packet_read_mtu.max(512)];
     loop {
-        let packet_len = device.recv(&mut packet_buf).await?;
+        let packet_len = device
+            .recv(&mut frame_buf[PACKET_LEN_PREFIX_BYTES..])
+            .await?;
         if packet_len == 0 {
             continue;
         }
+        let frame = &mut frame_buf[..PACKET_LEN_PREFIX_BYTES + packet_len];
         validate_vpn_packet(
-            &packet_buf[..packet_len],
+            &frame[PACKET_LEN_PREFIX_BYTES..],
             client_addresses,
             PacketDirection::BackendToClient,
         )?;
-        let encoded = encode_packet_stream_frame(&packet_buf[..packet_len])?;
-        timeout(VPN_BACKEND_SOCKET_WRITE_TIMEOUT, writer.write_all(&encoded))
+        prefix_packet_stream_frame(frame)?;
+        timeout(VPN_BACKEND_SOCKET_WRITE_TIMEOUT, writer.write_all(frame))
             .await
             .map_err(|_| BackendError::State("vpn backend socket write timed out".to_owned()))??;
     }
@@ -1998,8 +2002,8 @@ async fn socket_to_tun_loop<R: AsyncReadExt + Unpin>(
             return Ok(());
         }
         for packet in decoder.ingest(&buf[..read])? {
-            validate_vpn_packet(&packet, client_addresses, PacketDirection::ClientToBackend)?;
-            let written = device.send(&packet).await?;
+            validate_vpn_packet(packet, client_addresses, PacketDirection::ClientToBackend)?;
+            let written = device.send(packet).await?;
             if written != packet.len() {
                 return Err(BackendError::State(format!(
                     "vpn backend TUN write accepted {written} of {} packet bytes",
@@ -2030,31 +2034,32 @@ fn validate_vpn_packet(
         ))),
     }
 }
+const IPV4_HEADER_BYTES: usize = 20;
+
 fn validate_ipv4_packet(
     packet: &[u8],
     client_address: Ipv4Addr,
     direction: PacketDirection,
 ) -> Result<(), BackendError> {
-    const IPV4_HEADER_BYTES: usize = 20;
-    if packet.len() < IPV4_HEADER_BYTES {
+    let Some(header) = packet.first_chunk::<IPV4_HEADER_BYTES>() else {
         return Err(BackendError::InvalidPacket(
             "IPv4 packet is shorter than its minimum header".to_owned(),
         ));
-    }
-    let header_bytes = usize::from(packet[0] & 0x0f) * 4;
+    };
+    let header_bytes = usize::from(header[0] & 0x0f) * 4;
     if header_bytes != IPV4_HEADER_BYTES {
         return Err(BackendError::InvalidPacket(format!(
             "IPv4 IHL must be exactly {IPV4_HEADER_BYTES} bytes in the V1 corridor (got {header_bytes})"
         )));
     }
-    let total_length = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    let total_length = usize::from(u16::from_be_bytes([header[2], header[3]]));
     if total_length != packet.len() {
         return Err(BackendError::InvalidPacket(format!(
             "IPv4 total length {total_length} does not match packet frame length {}",
             packet.len()
         )));
     }
-    let fragment = u16::from_be_bytes([packet[6], packet[7]]);
+    let fragment = u16::from_be_bytes([header[6], header[7]]);
     if fragment & 0x8000 != 0 {
         return Err(BackendError::InvalidPacket(
             "IPv4 reserved fragment flag is set".to_owned(),
@@ -2065,13 +2070,13 @@ fn validate_ipv4_packet(
             "fragmented IPv4 packets are outside the V1 anti-spoof corridor".to_owned(),
         ));
     }
-    if !ipv4_header_checksum_valid(&packet[..header_bytes]) {
+    if !ipv4_header_checksum_valid(header) {
         return Err(BackendError::InvalidPacket(
             "IPv4 header checksum is invalid".to_owned(),
         ));
     }
-    let source = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
-    let destination = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    let source = Ipv4Addr::new(header[12], header[13], header[14], header[15]);
+    let destination = Ipv4Addr::new(header[16], header[17], header[18], header[19]);
     validate_packet_endpoint(
         IpAddr::V4(source),
         IpAddr::V4(destination),
@@ -2079,15 +2084,16 @@ fn validate_ipv4_packet(
         direction,
     )
 }
-fn ipv4_header_checksum_valid(header: &[u8]) -> bool {
-    let mut sum = 0u32;
-    for word in header.as_chunks::<2>().0 {
-        sum = sum.saturating_add(u32::from(u16::from_be_bytes([word[0], word[1]])));
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum == 0xffff
+fn ipv4_header_checksum_valid(header: &[u8; IPV4_HEADER_BYTES]) -> bool {
+    // End-around carry is addition modulo 65535. Since 2^16 ≡ 1, each
+    // 32-bit word contributes the same residue as its two 16-bit halves.
+    let (words, _) = header.as_chunks::<4>();
+    let sum: u64 = words
+        .iter()
+        .map(|word| u64::from(u32::from_be_bytes(*word)))
+        .sum();
+    // A positive multiple folds to 0xffff. An all-zero header folds to 0.
+    sum != 0 && sum.is_multiple_of(u64::from(u16::MAX))
 }
 fn validate_ipv6_packet(
     packet: &[u8],
@@ -2222,40 +2228,62 @@ fn validate_packet_endpoint(
 }
 
 fn is_protected_public_exit_destination(address: IpAddr) -> bool {
-    let family = match address {
-        IpAddr::V4(_) => IpFamily::V4,
-        IpAddr::V6(_) => IpFamily::V6,
+    static IPV4: OnceLock<Vec<(u128, u128)>> = OnceLock::new();
+    static IPV6: OnceLock<Vec<(u128, u128)>> = OnceLock::new();
+    let (ranges, value) = match address {
+        IpAddr::V4(ip) => (
+            IPV4.get_or_init(|| protected_destination_ranges(IPV4_PROTECTED_DESTINATION_CIDRS_V1)),
+            u128::from(ip.to_bits()),
+        ),
+        IpAddr::V6(ip) => (
+            IPV6.get_or_init(|| protected_destination_ranges(IPV6_PROTECTED_DESTINATION_CIDRS_V1)),
+            ip.to_bits(),
+        ),
     };
-    protected_destination_cidrs(family)
-        .iter()
-        .any(|cidr| cidr_contains_ip(cidr, address))
+    let index = ranges.partition_point(|&(_, end)| end < value);
+    ranges.get(index).is_some_and(|&(start, _)| start <= value)
 }
 
-fn protected_destination_cidrs(family: IpFamily) -> &'static [ParsedCidr] {
-    static IPV4: OnceLock<Vec<ParsedCidr>> = OnceLock::new();
-    static IPV6: OnceLock<Vec<ParsedCidr>> = OnceLock::new();
-    let (slot, values) = match family {
-        IpFamily::V4 => (&IPV4, IPV4_PROTECTED_DESTINATION_CIDRS_V1),
-        IpFamily::V6 => (&IPV6, IPV6_PROTECTED_DESTINATION_CIDRS_V1),
-    };
-    slot.get_or_init(|| {
-        values
-            .iter()
-            .map(|value| {
-                parse_cidr(value).expect("static protected public-exit CIDRs must be canonical")
-            })
-            .collect()
-    })
+fn protected_destination_ranges(cidrs: &[&str]) -> Vec<(u128, u128)> {
+    let mut ranges: Vec<_> = cidrs
+        .iter()
+        .map(|value| {
+            let cidr = parse_cidr(value).expect("static protected public-exit CIDR");
+            let (address, width_mask) = match cidr.address {
+                IpAddr::V4(ip) => (u128::from(ip.to_bits()), u128::from(u32::MAX)),
+                IpAddr::V6(ip) => (ip.to_bits(), u128::MAX),
+            };
+            let hosts = width_mask.checked_shr(u32::from(cidr.prefix)).unwrap_or(0);
+            (address & !hosts, address | hosts)
+        })
+        .collect();
+    ranges.sort_unstable();
+    // Keep the ends monotone even when a later CIDR is nested inside an earlier
+    // one. Extending that later range to the earlier end preserves their union.
+    let mut previous_end = 0;
+    for (_, end) in &mut ranges {
+        previous_end = previous_end.max(*end);
+        *end = previous_end;
+    }
+    ranges
 }
 impl PacketStreamDecoder {
     fn new(maximum_packet_bytes: usize) -> Self {
         Self {
             buffer: Vec::new(),
+            consumed: 0,
             expected_len: None,
             maximum_packet_bytes,
         }
     }
-    fn ingest(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, BackendError> {
+    fn ingest(&mut self, bytes: &[u8]) -> Result<Vec<&[u8]>, BackendError> {
+        // Returned packet slices borrow this storage until the next read.
+        if self.consumed == self.buffer.len() {
+            self.buffer.clear();
+        } else if self.consumed != 0 {
+            self.buffer.drain(..self.consumed);
+        }
+        self.consumed = 0;
         if self.expected_len.is_none() {
             if self.buffer.is_empty() && bytes.len() >= PACKET_LEN_PREFIX_BYTES {
                 self.validate_packet_length(usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))?;
@@ -2269,24 +2297,25 @@ impl PacketStreamDecoder {
         self.buffer.extend_from_slice(bytes);
         let mut packets = Vec::new();
         loop {
-            if self.expected_len.is_none() {
-                if self.buffer.len() < PACKET_LEN_PREFIX_BYTES {
+            let expected_len = if let Some(len) = self.expected_len {
+                len
+            } else {
+                let remaining = &self.buffer[self.consumed..];
+                let Some(prefix) = remaining.first_chunk::<PACKET_LEN_PREFIX_BYTES>() else {
                     break;
-                }
-                let len = usize::from(u16::from_be_bytes([self.buffer[0], self.buffer[1]]));
+                };
+                let len = usize::from(u16::from_be_bytes(*prefix));
                 self.validate_packet_length(len)?;
-                self.buffer.drain(..PACKET_LEN_PREFIX_BYTES);
-                self.expected_len = Some(len);
-            }
-            let Some(expected_len) = self.expected_len else {
+                self.consumed += PACKET_LEN_PREFIX_BYTES;
+                len
+            };
+            let Some(packet) = self.buffer[self.consumed..].get(..expected_len) else {
+                self.expected_len = Some(expected_len);
                 break;
             };
-            if self.buffer.len() < expected_len {
-                break;
-            }
-            let packet = self.buffer.drain(..expected_len).collect::<Vec<_>>();
-            self.expected_len = None;
             packets.push(packet);
+            self.consumed += expected_len;
+            self.expected_len = None;
         }
         Ok(packets)
     }
@@ -2406,17 +2435,18 @@ fn verify_requested_tun_name(
     }
     Ok(())
 }
-fn encode_packet_stream_frame(packet: &[u8]) -> Result<Vec<u8>, BackendError> {
+fn prefix_packet_stream_frame(frame: &mut [u8]) -> Result<(), BackendError> {
+    let (prefix, packet) = frame
+        .split_first_chunk_mut::<PACKET_LEN_PREFIX_BYTES>()
+        .ok_or_else(|| BackendError::State("packet stream frame lacks prefix space".to_owned()))?;
     let packet_len = u16::try_from(packet.len()).map_err(|_| {
         BackendError::State(format!(
             "packet length {} exceeds u16 packet-stream limit",
             packet.len()
         ))
     })?;
-    let mut encoded = Vec::with_capacity(PACKET_LEN_PREFIX_BYTES + packet.len());
-    encoded.extend_from_slice(&packet_len.to_be_bytes());
-    encoded.extend_from_slice(packet);
-    Ok(encoded)
+    *prefix = packet_len.to_be_bytes();
+    Ok(())
 }
 fn apply_tunnel_link_config(
     interface_name: &str,
@@ -3583,6 +3613,78 @@ mod tests {
         .expect("globally routed IPv6 destination");
     }
     #[test]
+    fn protected_destination_lookup_matches_cidr_membership_at_every_boundary() {
+        for family in [IpFamily::V4, IpFamily::V6] {
+            let cidrs: Vec<_> = family
+                .protected_destination_cidrs()
+                .iter()
+                .map(|s| parse_cidr(s).unwrap())
+                .collect();
+            for cidr in &cidrs {
+                assert_eq!(cidr.family(), family);
+                let (start, max) = match cidr.address {
+                    IpAddr::V4(ip) => (u128::from(ip.to_bits()), u128::from(u32::MAX)),
+                    IpAddr::V6(ip) => (ip.to_bits(), u128::MAX),
+                };
+                let host_bits = family.max_prefix() - cidr.prefix;
+                // Each listed CIDR starts at its network address.
+                let host_mask = !u128::MAX.checked_shl(host_bits.into()).unwrap_or(0);
+                let end = start | host_mask;
+                for value in [
+                    start.saturating_sub(1),
+                    start,
+                    start + (end - start) / 2,
+                    end,
+                    end.saturating_add(1).min(max),
+                ] {
+                    let address = match family {
+                        IpFamily::V4 => {
+                            IpAddr::V4(Ipv4Addr::from_bits(u32::try_from(value).unwrap()))
+                        }
+                        IpFamily::V6 => IpAddr::V6(Ipv6Addr::from_bits(value)),
+                    };
+                    let expected = cidrs.iter().any(|c| cidr_contains_ip(c, address));
+                    assert_eq!(
+                        is_protected_public_exit_destination(address),
+                        expected,
+                        "{address}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn protected_destination_ranges_handle_nested_prefixes_and_extreme_masks() {
+        // The /128 lies inside the /120. The input is unordered and the /120
+        // has host bits set, which CIDR membership ignores.
+        let ranges = protected_destination_ranges(&["::7/128", "ffff::/16", "::3/120"]);
+        assert_eq!(ranges, [(0, 255), (7, 255), (0xffff << 112, u128::MAX)]);
+        assert_eq!(protected_destination_ranges(&["::/0"]), [(0, u128::MAX)]);
+        assert_eq!(
+            protected_destination_ranges(&["0.0.0.0/0"]),
+            [(0, u128::from(u32::MAX))]
+        );
+    }
+    #[test]
+    fn ipv4_checksum_accepts_only_positive_multiples_of_65535() {
+        assert!(!ipv4_header_checksum_valid(&[0; IPV4_HEADER_BYTES]));
+        assert!(ipv4_header_checksum_valid(&[0xff; IPV4_HEADER_BYTES]));
+
+        // This pair sums to 65535. Both representations of zero in the
+        // checksum field preserve that residue, and every other value changes it.
+        let mut header = [0u8; IPV4_HEADER_BYTES];
+        header[..2].copy_from_slice(&0x1234u16.to_be_bytes());
+        header[18..].copy_from_slice(&0xedcbu16.to_be_bytes());
+        for checksum in 0..=u16::MAX {
+            header[10..12].copy_from_slice(&checksum.to_be_bytes());
+            assert_eq!(
+                ipv4_header_checksum_valid(&header),
+                checksum == 0 || checksum == u16::MAX,
+                "checksum field {checksum:#06x}"
+            );
+        }
+    }
+    #[test]
     fn ipv4_packet_boundary_rejects_malformed_lengths_checksum_and_fragments() {
         let assigned = test_client_addresses();
         let mut bad_ihl = test_ipv4_packet(assigned.ipv4, Ipv4Addr::new(1, 1, 1, 1));
@@ -4234,13 +4336,98 @@ mod tests {
     }
     #[test]
     fn packet_stream_round_trips_fragmented_payload() {
-        let packet = vec![0xAB; 1500];
-        let encoded = encode_packet_stream_frame(&packet).expect("encode");
-        let mut decoder = PacketStreamDecoder::new(packet.len());
+        let mut encoded = vec![0xAB; PACKET_LEN_PREFIX_BYTES + 1500];
+        prefix_packet_stream_frame(&mut encoded).expect("write prefix");
+        assert_eq!(&encoded[..2], &1500u16.to_be_bytes());
+        let mut decoder = PacketStreamDecoder::new(1500);
         let first = decoder.ingest(&encoded[..700]).expect("first fragment");
         assert!(first.is_empty());
         let second = decoder.ingest(&encoded[700..]).expect("second fragment");
-        assert_eq!(second, vec![packet]);
+        assert_eq!(second, vec![vec![0xAB; 1500]]);
+    }
+    #[test]
+    fn packet_stream_prefix_checks_length_before_updating_headroom() {
+        let limit = PACKET_LEN_PREFIX_BYTES + usize::from(u16::MAX);
+        let mut frame = vec![0xAA; limit + 1];
+        assert!(prefix_packet_stream_frame(&mut frame[..1]).is_err());
+        assert!(prefix_packet_stream_frame(&mut frame).is_err());
+        assert_eq!(&frame[..2], &[0xAA; 2]);
+        prefix_packet_stream_frame(&mut frame[..limit]).expect("maximum stream packet");
+        assert_eq!(&frame[..2], &[0xFF; 2]);
+        prefix_packet_stream_frame(&mut frame[..3]).expect("one-byte packet");
+        assert_eq!(&frame[..3], &[0, 1, 0xAA]);
+        assert!(frame[3..].iter().all(|byte| *byte == 0xAA));
+    }
+    #[tokio::test]
+    async fn tun_to_socket_preserves_packet_boundaries_across_short_writes() {
+        let (socket, peer) = std::os::unix::net::UnixDatagram::pair().expect("datagram pair");
+        socket.set_nonblocking(true).expect("nonblocking device");
+        let file = fs::File::from(std::os::fd::OwnedFd::from(socket));
+        let device = Arc::new(
+            LinuxTunDevice::from_owned_file(file, "fixture".to_owned()).expect("register device"),
+        );
+        let client = test_client_addresses();
+        let small = test_ipv4_packet(Ipv4Addr::new(1, 1, 1, 1), client.ipv4);
+        let mut large = small.clone();
+        large.resize(512, 0xAB);
+        large[2..4].copy_from_slice(&512u16.to_be_bytes());
+        set_test_ipv4_checksum(&mut large);
+        peer.send(&large).expect("queue full-size packet");
+        peer.send(&small).expect("queue short packet");
+        peer.send(&[0xFF])
+            .expect("queue invalid packet to stop forwarding");
+
+        let (mut writer, mut reader) = tokio::io::duplex(7);
+        let upstream = async move { tun_to_socket_loop(device, &mut writer, 512, client).await };
+        let mut wire = Vec::new();
+        let (result, read) = tokio::join!(upstream, reader.read_to_end(&mut wire));
+        assert!(matches!(result, Err(BackendError::InvalidPacket(_))));
+        read.expect("read complete frames");
+        let small_len = (small.len() as u16).to_be_bytes();
+        assert_eq!(
+            wire,
+            [&512u16.to_be_bytes()[..], &large, &small_len, &small].concat()
+        );
+    }
+    #[test]
+    fn packet_stream_handles_coalesced_packets_and_split_headers_and_bodies() {
+        let mut decoder = PacketStreamDecoder::new(4);
+        assert_eq!(
+            decoder
+                .ingest(&[0, 1, 10, 0, 2, 20, 21, 0])
+                .expect("two packets and a partial header"),
+            [&[10][..], &[20, 21][..]]
+        );
+        assert!(decoder.ingest(&[]).expect("empty read").is_empty());
+        assert!(decoder.ingest(&[3, 30]).expect("partial body").is_empty());
+        assert_eq!(
+            decoder.ingest(&[31, 32, 0, 1, 40]).expect("two packets"),
+            [&[30, 31, 32][..], &[40][..]]
+        );
+        assert!(decoder.ingest(&[]).expect("empty read").is_empty());
+    }
+    #[test]
+    fn packet_stream_rejects_a_malformed_batch_and_retries_its_invalid_prefix() {
+        let mut decoder = PacketStreamDecoder::new(4);
+        let error = decoder
+            .ingest(&[0, 1, 10, 0, 5])
+            .expect_err("second frame exceeds the MTU");
+        let retry = decoder
+            .ingest(&[0, 1, 20])
+            .expect_err("invalid prefix remains pending");
+        assert_eq!(retry.to_string(), error.to_string());
+
+        let mut split = PacketStreamDecoder::new(4);
+        assert_eq!(
+            split.ingest(&[0, 1, 10, 0]).expect("partial prefix"),
+            [&[10][..]]
+        );
+        assert!(split.ingest(&[5, 20]).is_err());
+        assert_eq!(split.buffer, [0]);
+        assert_eq!(
+            split.ingest(&[1, 30]).expect("complete retained prefix"),
+            [&[30][..]]
+        );
     }
     #[test]
     fn packet_stream_rejects_zero_and_over_mtu_lengths_before_payload_dispatch() {
@@ -4248,7 +4435,8 @@ mod tests {
         assert!(decoder.ingest(&0u16.to_be_bytes()).is_err());
 
         let mut decoder = PacketStreamDecoder::new(1280);
-        let exact = encode_packet_stream_frame(&vec![0xAB; 1280]).expect("encode exact MTU frame");
+        let mut exact = vec![0xAB; PACKET_LEN_PREFIX_BYTES + 1280];
+        prefix_packet_stream_frame(&mut exact).expect("write exact MTU prefix");
         assert_eq!(
             decoder.ingest(&exact).expect("exact MTU frame"),
             vec![vec![0xAB; 1280]]

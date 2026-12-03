@@ -1,10 +1,11 @@
 import Iroha.Core.Witness
+import Iroha.Isi.Runtime.ParliamentBootstrap
 import Iroha.Isi.Runtime.ChangeSetCatalog
 import Iroha.Isi.Runtime.ChildAttest
 
 /-! Success witnesses of the change-set instructions: the support attestation of a universal change
 set, the child-administrator actions (schedule, cancel, rotate), the child support attestation and the
-two Taira activations. Signatures, digests and the selection projection are the constant `true` or
+three Taira activations. Signatures, digests and the selection projection are the constant `true` or
 the length function. -/
 
 namespace Iroha.Isi.Witness.RuntimeChangeSet
@@ -83,7 +84,7 @@ witness "iroha.runtime.child_admin.authorize.v1" / "RotatePolicy" := rotate_succ
 
 /-! ## Taira activations -/
 
-def certificate : Certificate := ⟨5, { universalSet with id := 8 }, ⟨1, 1, 1⟩, 1, 1, 0, [1, 2, 3, 4], 5000, 0⟩
+def certificate : Certificate := ⟨5, { universalSet with id := 8 }, ⟨1, 1, 1⟩, 1, 1, 0, [1, 2, 3, 4], 5000, 0, ⟨5⟩⟩
 
 def armed (kind : Activation) : World State :=
   ⟨emptyLedger, emptyAuthz, { baseState with boundary := some (kind, 5) }⟩
@@ -97,5 +98,16 @@ theorem readScope_succeeds :
     (scheduleReadScope crypto [] ⟨1⟩ certificate).succeeds (armed .readScope) = true := by decide +kernel
 
 witness "iroha.runtime.taira_read_scope.schedule.v1" := readScope_succeeds
+
+/-- The transaction starts without a marker. A valid plan for the registered proposer
+arms its marker and the handler stores the schedule. -/
+def bootstrapWorld : World State :=
+  let s := { baseState with identity := none, globalScope := true, registeredAccount := (· == certificate.runtimeProposer) }
+  ⟨emptyLedger, emptyAuthz, arm crypto .parliamentBootstrap certificate s⟩
+
+theorem bootstrap_succeeds :
+    (scheduleBootstrap crypto [] ⟨1⟩ certificate).succeeds bootstrapWorld = true := by decide +kernel
+
+witness "iroha.runtime.taira_parliament_bootstrap.schedule.v1" := bootstrap_succeeds
 
 end Iroha.Isi.Witness.RuntimeChangeSet

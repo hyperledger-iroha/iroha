@@ -9,7 +9,8 @@
 //!
 //! A sealed wiring (`full::Wiring::sealed`) moves each array's rows and
 //! tuples into this form as the array is pushed, so the builder form of one
-//! array at a time is all that exists: 16 bytes per term, link maps as `u32`
+//! array at a time is all that exists: eight bytes per term where four u16
+//! indices suffice, sixteen for lists with a larger index, link maps as `u32`
 //! entries, and equal coefficient vectors and equal maps stored once for the
 //! whole wiring. Each array keeps its own lists, so the build can append the
 //! rows it adds (LogUp, chunk links, copies), drop the lookups it folds away
@@ -54,12 +55,127 @@ fn small(v: usize) -> u32 {
 /// One template term: its source kind in the low two bits of `tag`, the
 /// source's array above them, the source's cell, and its coefficient vector
 /// and (for a link) its map by index.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PackedTerm {
     tag: u32,
     cell: u32,
     coef: u32,
     map: u32,
+}
+
+impl PackedTerm {
+    fn narrow(self) -> Option<[u16; 4]> {
+        let Self {
+            tag,
+            cell,
+            coef,
+            map,
+        } = self;
+        if (tag | cell | coef | map) > u32::from(u16::MAX) {
+            return None;
+        }
+        Some([tag as u16, cell as u16, coef as u16, map as u16])
+    }
+
+    fn widen(words: [u16; 4]) -> Self {
+        let [tag, cell, coef, map] = words.map(u32::from);
+        Self {
+            tag,
+            cell,
+            coef,
+            map,
+        }
+    }
+}
+
+/// An array's row or tuple terms start at half width. One larger public index
+/// promotes that list once. The index into a list always has the full width.
+enum TermList {
+    Narrow(Vec<[u16; 4]>),
+    Wide(Vec<PackedTerm>),
+}
+
+impl Default for TermList {
+    fn default() -> Self {
+        Self::Narrow(Vec::new())
+    }
+}
+
+impl TermList {
+    fn len(&self) -> usize {
+        match self {
+            Self::Narrow(terms) => terms.len(),
+            Self::Wide(terms) => terms.len(),
+        }
+    }
+
+    fn heap_bytes(&self) -> u128 {
+        match self {
+            Self::Narrow(terms) => terms.capacity() as u128 * size_of::<[u16; 4]>() as u128,
+            Self::Wide(terms) => terms.capacity() as u128 * size_of::<PackedTerm>() as u128,
+        }
+    }
+
+    fn reserve_exact(&mut self, count: usize) {
+        match self {
+            Self::Narrow(terms) => terms.reserve_exact(count),
+            Self::Wide(terms) => terms.reserve_exact(count),
+        }
+    }
+
+    fn shrink_to_fit(&mut self) {
+        match self {
+            Self::Narrow(terms) => terms.shrink_to_fit(),
+            Self::Wide(terms) => terms.shrink_to_fit(),
+        }
+    }
+
+    fn wide(&mut self) -> &mut Vec<PackedTerm> {
+        if let Self::Narrow(terms) = self {
+            let mut wide = Vec::with_capacity(terms.capacity());
+            wide.extend(terms.iter().copied().map(PackedTerm::widen));
+            *self = Self::Wide(wide);
+        }
+        let Self::Wide(terms) = self else {
+            unreachable!()
+        };
+        terms
+    }
+
+    fn push(&mut self, term: PackedTerm) {
+        if let Self::Narrow(terms) = self
+            && let Some(words) = term.narrow()
+        {
+            terms.push(words);
+        } else {
+            self.wide().push(term);
+        }
+    }
+
+    fn set(&mut self, index: usize, term: PackedTerm) {
+        if let Self::Narrow(terms) = self
+            && let Some(words) = term.narrow()
+        {
+            terms[index] = words;
+        } else {
+            self.wide()[index] = term;
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> PackedTerm {
+        match self {
+            Self::Narrow(terms) => PackedTerm::widen(terms[index]),
+            Self::Wide(terms) => terms[index],
+        }
+    }
+
+    fn iter(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> impl ExactSizeIterator<Item = PackedTerm> + Clone {
+        range.map(|i| self.get(i))
+    }
 }
 
 /// One array's rows and lookup tuples. Every list is appended to: an index
@@ -68,14 +184,14 @@ struct PackedTerm {
 struct PackedArray {
     /// Per row and matrix, the end of its terms in `terms`.
     lin_ends: Vec<u32>,
-    terms: Vec<PackedTerm>,
+    terms: TermList,
     /// Per lookup, its table id and the end of its tuple's linear
     /// combinations in `tuple_ends`.
     lookup_ids: Vec<u32>,
     lookup_ends: Vec<u32>,
     /// Per tuple linear combination, the end of its terms in `tuple_terms`.
     tuple_ends: Vec<u32>,
-    tuple_terms: Vec<PackedTerm>,
+    tuple_terms: TermList,
 }
 
 /// The item `i` of a list of ends: its range in what the ends index.
@@ -91,9 +207,9 @@ impl PackedArray {
 
     /// The terms of matrix `mat` of row `j` (out of bounds past the array's
     /// rows, as in the builder's form).
-    fn row_lin(&self, j: usize, mat: usize) -> &[PackedTerm] {
+    fn row_lin(&self, j: usize, mat: usize) -> impl ExactSizeIterator<Item = PackedTerm> + Clone {
         assert!(mat < 3, "a row has three matrices");
-        &self.terms[span(&self.lin_ends, 3 * j + mat)]
+        self.terms.iter(span(&self.lin_ends, 3 * j + mat))
     }
 
     /// The linear combinations of lookup `lj`'s tuple, as indices into
@@ -103,9 +219,10 @@ impl PackedArray {
     }
 
     /// The terms of linear combination `k` of lookup `lj`'s tuple.
-    fn tuple_lin(&self, lj: usize, k: usize) -> &[PackedTerm] {
+    fn tuple_lin(&self, lj: usize, k: usize) -> impl ExactSizeIterator<Item = PackedTerm> + Clone {
         let tuple = self.tuple(lj);
-        &self.tuple_terms[span(&self.tuple_ends, tuple.start + k)]
+        self.tuple_terms
+            .iter(span(&self.tuple_ends, tuple.start + k))
     }
 
     /// Every term of lookup `lj`'s tuple, its combinations in order.
@@ -122,11 +239,11 @@ impl PackedArray {
             v.capacity() as u128 * size_of::<T>() as u128
         }
         bytes(&self.lin_ends)
-            + bytes(&self.terms)
+            + self.terms.heap_bytes()
             + bytes(&self.lookup_ids)
             + bytes(&self.lookup_ends)
             + bytes(&self.tuple_ends)
-            + bytes(&self.tuple_terms)
+            + self.tuple_terms.heap_bytes()
     }
 }
 
@@ -416,8 +533,8 @@ impl<F: Scalar> PackedTemplates<F> {
         }
     }
 
-    fn lin(&self, terms: &[PackedTerm]) -> Lin<F> {
-        terms.iter().map(|t| self.term(*t)).collect()
+    fn lin(&self, terms: impl Iterator<Item = PackedTerm>) -> Lin<F> {
+        terms.map(|t| self.term(t)).collect()
     }
 
     /// Array `a`'s packed rows and tuples (none for an array never sealed).
@@ -426,13 +543,23 @@ impl<F: Scalar> PackedTemplates<F> {
     }
 
     /// The terms of matrix `mat` of row `j` of array `a`.
-    fn row_lin(&self, a: usize, j: usize, mat: usize) -> &[PackedTerm] {
+    fn row_lin(
+        &self,
+        a: usize,
+        j: usize,
+        mat: usize,
+    ) -> impl ExactSizeIterator<Item = PackedTerm> + Clone {
         self.arrays[a].row_lin(j, mat)
     }
 
     /// The terms of linear combination `k` of the tuple of lookup `lj` of
     /// array `a`.
-    fn tuple_lin(&self, a: usize, lj: usize, k: usize) -> &[PackedTerm] {
+    fn tuple_lin(
+        &self,
+        a: usize,
+        lj: usize,
+        k: usize,
+    ) -> impl ExactSizeIterator<Item = PackedTerm> + Clone {
         self.arrays[a].tuple_lin(lj, k)
     }
 
@@ -463,7 +590,8 @@ impl<F: Scalar> PackedTemplates<F> {
     fn tuple_term(&self, a: usize, lj: usize, at: usize) -> (TermView<'_, F>, usize) {
         let array = &self.arrays[a];
         let all = array.tuple_all(lj);
-        let term = array.tuple_terms[all.clone()][at];
+        assert!(at < all.len());
+        let term = array.tuple_terms.get(all.start + at);
         // The first combination ending past the term holds it (an empty one
         // before it ends at or before it).
         let ends = &array.tuple_ends[array.tuple(lj)];
@@ -475,7 +603,7 @@ impl<F: Scalar> PackedTemplates<F> {
     /// `hit` names.
     pub(crate) fn rows_read(&self, a: usize, hit: &dyn Fn(usize) -> bool) -> bool {
         self.array(a).is_some_and(|array| {
-            array.terms.iter().any(|term| {
+            array.terms.iter(0..array.terms.len()).any(|term| {
                 let source = (term.tag >> 2) as usize;
                 matches!(term.tag & 3, KIND_LINK | KIND_ALL) && source != a && hit(source)
             })
@@ -486,8 +614,10 @@ impl<F: Scalar> PackedTemplates<F> {
     /// reads it.
     pub(super) fn for_each_term(&self, a: usize, f: &mut dyn FnMut(TermView<'_, F>)) {
         if let Some(array) = self.array(a) {
-            for term in array.terms.iter().chain(&array.tuple_terms) {
-                f(self.view(*term));
+            for list in [&array.terms, &array.tuple_terms] {
+                for term in list.iter(0..list.len()) {
+                    f(self.view(term));
+                }
             }
         }
     }
@@ -499,19 +629,19 @@ impl<F: Scalar> PackedTemplates<F> {
         let Some(array) = self.array(a) else {
             return Vec::new();
         };
-        let single = |lin: &[PackedTerm]| match lin {
-            [term]
-                if term.tag & 3 == KIND_OWN
-                    && self.coef(term.coef).iter().all(|c| *c == F::ONE) =>
-            {
-                Some(term.cell as usize)
-            }
-            _ => None,
-        };
         (0..array.lookup_ids.len())
             .map(|lj| {
                 let cells = (0..array.tuple(lj).len())
-                    .map(|k| single(array.tuple_lin(lj, k)))
+                    .map(|k| {
+                        let mut lin = array.tuple_lin(lj, k);
+                        if lin.len() != 1 {
+                            return None;
+                        }
+                        let term = lin.next()?;
+                        (term.tag & 3 == KIND_OWN
+                            && self.coef(term.coef).iter().all(|c| *c == F::ONE))
+                        .then_some(term.cell as usize)
+                    })
                     .collect();
                 (array.lookup_ids[lj], cells)
             })
@@ -535,9 +665,9 @@ impl<F: Scalar> PackedTemplates<F> {
         );
         for lj in (0..ids.len()).filter(|lj| !removed[*lj]) {
             for k in span(&ends, lj) {
-                array
-                    .tuple_terms
-                    .extend_from_slice(&terms[span(&lin_ends, k)]);
+                for term in terms.iter(span(&lin_ends, k)) {
+                    array.tuple_terms.push(term);
+                }
                 array.tuple_ends.push(small(array.tuple_terms.len()));
             }
             array.lookup_ids.push(ids[lj]);
@@ -565,52 +695,58 @@ impl<F: Scalar> PackedTemplates<F> {
         };
         let mut pool = self.pool.take().unwrap_or_default();
         let mut own: HashMap<usize, u32> = HashMap::new();
-        for term in packed.terms.iter_mut().chain(&mut packed.tuple_terms) {
-            let (array, cell) = ((term.tag >> 2) as usize, term.cell as usize);
-            let (target, map) = match term.tag & 3 {
-                KIND_OWN => {
-                    let Some((chunks, chunk_cell, j)) = moved[a][cell] else {
+        for list in [&mut packed.terms, &mut packed.tuple_terms] {
+            for index in 0..list.len() {
+                let term = list.get(index);
+                let (array, cell) = ((term.tag >> 2) as usize, term.cell as usize);
+                let (target, map) = match term.tag & 3 {
+                    KIND_OWN => {
+                        let Some((chunks, chunk_cell, j)) = moved[a][cell] else {
+                            continue;
+                        };
+                        let map = *own.entry(j).or_insert_with(|| {
+                            let sigma = rhos[a];
+                            let map: Vec<Option<usize>> = (0..1usize << sigma)
+                                .map(|r| field_present(rfield[a], r).then_some((j << sigma) | r))
+                                .collect();
+                            self.store_map(&map, &mut pool)
+                        });
+                        ((chunks, chunk_cell), map)
+                    }
+                    KIND_LINK => {
+                        let Some((chunks, chunk_cell, j)) = moved[array][cell] else {
+                            continue;
+                        };
+                        let sigma = rhos[array];
+                        let map = *shifted.entry((term.map, j, sigma)).or_insert_with(|| {
+                            let map: Vec<Option<usize>> = self
+                                .map(term.map)
+                                .iter()
+                                .map(|m| map_entry(*m).map(|t| (j << sigma) | t))
+                                .collect();
+                            self.store_map(&map, &mut pool)
+                        });
+                        ((chunks, chunk_cell), map)
+                    }
+                    KIND_ALL => {
+                        assert!(
+                            moved[array][cell].is_none(),
+                            "sum over a moved chunk column"
+                        );
                         continue;
-                    };
-                    let map = *own.entry(j).or_insert_with(|| {
-                        let sigma = rhos[a];
-                        let map: Vec<Option<usize>> = (0..1usize << sigma)
-                            .map(|r| field_present(rfield[a], r).then_some((j << sigma) | r))
-                            .collect();
-                        self.store_map(&map, &mut pool)
-                    });
-                    ((chunks, chunk_cell), map)
-                }
-                KIND_LINK => {
-                    let Some((chunks, chunk_cell, j)) = moved[array][cell] else {
-                        continue;
-                    };
-                    let sigma = rhos[array];
-                    let map = *shifted.entry((term.map, j, sigma)).or_insert_with(|| {
-                        let map: Vec<Option<usize>> = self
-                            .map(term.map)
-                            .iter()
-                            .map(|m| map_entry(*m).map(|t| (j << sigma) | t))
-                            .collect();
-                        self.store_map(&map, &mut pool)
-                    });
-                    ((chunks, chunk_cell), map)
-                }
-                KIND_ALL => {
-                    assert!(
-                        moved[array][cell].is_none(),
-                        "sum over a moved chunk column"
-                    );
-                    continue;
-                }
-                _ => continue,
-            };
-            *term = PackedTerm {
-                tag: small(target.0 << 2) | KIND_LINK,
-                cell: small(target.1),
-                coef: term.coef,
-                map,
-            };
+                    }
+                    _ => continue,
+                };
+                list.set(
+                    index,
+                    PackedTerm {
+                        tag: small(target.0 << 2) | KIND_LINK,
+                        cell: small(target.1),
+                        coef: term.coef,
+                        map,
+                    },
+                );
+            }
         }
         self.arrays[a] = packed;
         self.pool = Some(pool);
@@ -739,7 +875,7 @@ impl<F: Scalar> UniformCircuit<F> {
                 let Some(term) = packed
                     .arrays
                     .iter()
-                    .find_map(|array| array.terms.first().copied())
+                    .find_map(|array| array.terms.iter(0..array.terms.len()).next())
                 else {
                     return false;
                 };
@@ -766,7 +902,7 @@ impl<F: Scalar> UniformCircuit<F> {
             }
             2 => {
                 for (array, placed) in packed.arrays.iter_mut().zip(&placed) {
-                    for term in &mut array.terms {
+                    for term in array.terms.wide() {
                         if term.tag & 3 != KIND_OWN {
                             continue;
                         }
@@ -783,19 +919,20 @@ impl<F: Scalar> UniformCircuit<F> {
             }
             3 => {
                 for array in &mut packed.arrays {
-                    let links: Vec<usize> = (0..array.terms.len())
-                        .filter(|t| chunk_link(&array.terms[*t]))
+                    let terms = array.terms.wide();
+                    let links: Vec<usize> = (0..terms.len())
+                        .filter(|t| chunk_link(&terms[*t]))
                         .collect();
                     let Some(&first) = links.first() else {
                         continue;
                     };
-                    let (tag, map) = (array.terms[first].tag, array.terms[first].map);
+                    let (tag, map) = (terms[first].tag, terms[first].map);
                     if let Some(&other) = links
                         .iter()
-                        .find(|t| array.terms[**t].tag == tag && array.terms[**t].map != map)
+                        .find(|t| terms[**t].tag == tag && terms[**t].map != map)
                     {
-                        array.terms[first].map = array.terms[other].map;
-                        array.terms[other].map = map;
+                        terms[first].map = terms[other].map;
+                        terms[other].map = map;
                         return true;
                     }
                 }
@@ -803,10 +940,11 @@ impl<F: Scalar> UniformCircuit<F> {
             }
             _ => {
                 for array in &mut packed.arrays {
+                    let terms = array.terms.wide();
                     for i in 0..array.lin_ends.len() {
                         let lin = span(&array.lin_ends, i);
-                        if lin.len() > 1 && chunk_link(&array.terms[lin.end - 1]) {
-                            array.terms.remove(lin.end - 1);
+                        if lin.len() > 1 && chunk_link(&terms[lin.end - 1]) {
+                            terms.remove(lin.end - 1);
                             for end in &mut array.lin_ends[i..] {
                                 *end -= 1;
                             }
@@ -854,7 +992,13 @@ impl<F: Scalar> UniformCircuit<F> {
         t: usize,
     ) -> TermView<'_, F> {
         match &self.packed {
-            Some(packed) => packed.view(packed.row_lin(a, j, mat)[t]),
+            Some(packed) => {
+                let array = &packed.arrays[a];
+                assert!(mat < 3);
+                let range = span(&array.lin_ends, 3 * j + mat);
+                assert!(t < range.len());
+                packed.view(array.terms.get(range.start + t))
+            }
             None => TermView::of(&self.arrays[a].rows[j][mat][t]),
         }
     }
@@ -909,9 +1053,8 @@ impl<F: Scalar> UniformCircuit<F> {
         let r = i & ((1 << self.arrays[a].rho) - 1);
         packed
             .tuple_lin(a, lj, k)
-            .iter()
             .map(|term| {
-                let term = packed.view(*term);
+                let term = packed.view(term);
                 match term.src {
                     SrcView::One => term.coef.at(r),
                     src => self
@@ -977,6 +1120,55 @@ impl<F: Scalar> UniformCircuit<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_term_lists_promote_at_each_word_boundary_and_preserve_order() {
+        let limit = u32::from(u16::MAX);
+        let small = PackedTerm {
+            tag: limit,
+            cell: 7,
+            coef: 11,
+            map: limit,
+        };
+        let other = PackedTerm { tag: 3, ..small };
+        for wide in [
+            PackedTerm {
+                tag: limit + 1,
+                ..small
+            },
+            PackedTerm {
+                cell: limit + 1,
+                ..small
+            },
+            PackedTerm {
+                coef: limit + 1,
+                ..small
+            },
+            PackedTerm {
+                map: u32::MAX,
+                ..small
+            },
+        ] {
+            let mut terms = TermList::default();
+            terms.reserve_exact(3);
+            terms.push(small);
+            terms.push(other);
+            terms.set(1, small);
+            terms.shrink_to_fit();
+            assert!(matches!(terms, TermList::Narrow(_)));
+            assert_eq!(terms.heap_bytes(), 16);
+            terms.set(1, wide);
+            terms.push(other);
+            assert!(matches!(terms, TermList::Wide(_)));
+            assert_eq!(terms.iter(0..3).collect::<Vec<_>>(), [small, wide, other]);
+
+            let mut appended = TermList::default();
+            appended.push(other);
+            appended.push(wide);
+            appended.set(0, small);
+            assert_eq!(appended.iter(0..2).collect::<Vec<_>>(), [small, wide]);
+        }
+    }
 
     type Fv = iroha_pasta::Fp;
 
@@ -1107,10 +1299,14 @@ mod tests {
             for (j, row) in rows.iter().enumerate() {
                 for mat in 0..3 {
                     let stored = packed.row_lin(a, j, mat);
-                    same_lin(&packed.lin(stored), &row[mat]);
+                    same_lin(&packed.lin(stored.clone()), &row[mat]);
                     assert_eq!(stored.len(), row[mat].len());
                     for (t, built) in row[mat].iter().enumerate() {
-                        same_view(packed.view(stored[t]), TermView::of(built), n);
+                        same_view(
+                            packed.view(stored.clone().nth(t).unwrap()),
+                            TermView::of(built),
+                            n,
+                        );
                     }
                 }
             }
@@ -1212,8 +1408,8 @@ mod tests {
         assert_eq!((coefs, maps), (11, 3));
         // Everything but the coefficient vectors and the terms; then one
         // array's terms (180 of its rows, 4 of its tuples).
-        let list_bytes = packed.heap_bytes() - coef_bytes - terms * 16;
-        let one_array = (180 + 4) * 16;
+        let list_bytes = packed.heap_bytes() - coef_bytes - terms * 8;
+        let one_array = (180 + 4) * 8;
         // (Lists grow by doubling; a hash table holds its old and its new
         // buckets while it grows; one vector is in two buffers while copied.)
         let pass_tables = map_bytes + (coefs + maps) * 256 + (64 << 10);

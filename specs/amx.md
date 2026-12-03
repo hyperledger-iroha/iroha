@@ -16,6 +16,8 @@ This guide describes transparent Native AMX/AXT. The governed, default-off
 notes, auditor-only capsule decryption, exact four-validator committees, and a
 dedicated release-evidence contract; see `private_settlement.md`.
 
+The native AMX Lean proofs cover agreement across participant roots, decision expiry, retention of decision authority through committee handoffs and conditional settlement. They include an execution where a permanent destination-policy veto keeps a committed leg in escrow. [Theorems and progress assumptions](../formal/lean/README.md#native-amx)
+
 The proposed exact-consent `SettleAtomic` batch, its complete movement receipts,
 and the matched confidential/transparent benchmark contract are specified in
 [`native_atomic_settlement.md`](native_atomic_settlement.md). Native compilation

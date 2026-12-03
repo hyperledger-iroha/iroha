@@ -53,8 +53,8 @@ accesses follow the private values; proof bytes are unchanged ([TODO G8](TODO.md
 
 The first streamed inner sumcheck contracts its corner-product matrix one
 coordinate at a time. At grid coordinates 0 and 1 it reads the diagonal
-quadrants. At 2 the multilinear weights are `(-1, 2)`, so the third quadrant
-is computed with field additions, subtractions and doublings. The private
+quadrants. At 2 the multilinear weights are `(-1, 2)`, so the third grid
+value is `Q00 - 2(Q01 + Q10) + 4Q11` for the four matrix quadrants. The private
 round openings are wiped as soon as they have been incorporated into the IPA
 witness. The native verifier evaluates each public IPA fold as
 `u (P + u L) + R`, using the Pasta curve endomorphism for both public
@@ -108,21 +108,48 @@ used 5,523,472 bytes of compressed in-process backing, down from 7,425,128.
 The release tests `measure_public_opening_glv`, `measure_corner_product_grid`
 and `five_kind_signed_delta_backing_sizes` reproduce the component comparisons.
 
-The fresh-process `A Receive` replay used that bundle, one retained capsule
-and Payment, fixed finalization entropy, and eight Rayon workers on a shared
-Mac. The pre-change and optimized binaries used the same compiler, release
-profile and dependency artifacts. Both pairs released the original 29,763-byte
-completion with BLAKE3
-`ffa43fe5024cf93576e77d22c08c8e0089d30578c2ec49fbd873b028554b8232`.
+The two-wallet release test compares complete operations under fixed entropy. On
+the signed bundle above, all eight completion lengths and digests matched
+`a2ba6e9e8c`. The control lifecycle reproduced all 21 reference completions
+in order, including both 10,231-byte Payments.
 
-| Run order | Pre-change process CPU | Optimized process CPU | Pre-change peak RSS | Optimized peak RSS |
+The primary prover writes each field element directly into its slot in the
+public witness layout. Its first-phase preview copies only rows touched by
+masks. ArchiveSent retains the payer and receiver generator decisions until
+the fold, including when the signed receiver status comes from a later Send.
+Recursive point checks batch the inverses for each coordinate column. The
+matrix evaluator uses only the occupied lanes in its last group.
+
+Across the eight instrumented finalizations, the baseline retired 3.179 trillion
+instructions and the optimized prover retired 3.066 trillion.
+Medians on the signed Receive primary matrix tape over 17 points were
+603 ms and 526 ms of worker CPU time over five interleaved runs.
+
+The test models warm-phone live memory by adding peak live allocation growth
+and stored tapes to a 410,636,288-byte starting footprint. The test ceiling
+is 686,335,360 bytes.
+
+| Modeled live peak | `a2ba6e9e8c` | Optimized |
+| --- | ---: | ---: |
+| Bootstrap | 592,566,439 B | 542,601,991 B |
+| Control | 587,273,905 B | 544,456,488 B |
+| Send | 550,824,415 B | 495,618,486 B |
+| Receive | 601,314,644 B | 553,912,492 B |
+| ArchiveSent | 633,346,071 B | 613,936,345 B |
+
+Fresh-process replays used the same retained capsule, signed bundle and
+entropy, with eight Rayon workers. Each number is the mean of four runs per
+binary. Each binary ran first twice for each operation. Finalization wall
+time starts at the end of resume and includes completion encoding. Process
+CPU also covers installation and resume. The shared Mac's load varied across runs.
+
+| Operation | Finalization wall, s | Whole process CPU, s | Kernel peak footprint, MB | Sampled peak RSS, MB |
 | --- | ---: | ---: | ---: | ---: |
-| Pre-change first | 93.50 s | 90.06 s | 730,398,720 B | 449,282,048 B |
-| Optimized first | 88.59 s | 86.12 s | 802,635,776 B | 692,649,984 B |
+| Receive | 53.24 → 49.23 | 84.50 → 84.38 | 616.62 → 545.66 | 739.26 → 670.11 |
+| ArchiveSent | 54.22 → 47.00 | 106.72 → 98.50 | 757.81 → 641.67 | 933.20 → 847.70 |
 
-CPU includes installation, Payment verification, resume and finalization.
-Peak RSS varied substantially between host runs. Physical phone latency and
-memory require device measurements of this build.
+Each pair shows the baseline and optimized values in that order. The
+730,144,440-byte physical phone limit requires a measurement on the device.
 
 The five-family bundle used for the November 23 device run was 6,973,167 bytes and had SHA-256
 `968f70cceba4ca9e7b249ffbb69f559d2a5d0bbc77179ee74effa8c14ee4f980`.

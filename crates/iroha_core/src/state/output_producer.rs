@@ -691,9 +691,10 @@ impl ExecutionOutputProducer<'_, '_, '_> {
                 "execution output coverage differs from its committed services selection".into(),
             );
         }
+        let proposal = self.source.hash();
         validate_execution_outputs_v1(
             &self.rows,
-            self.source.hash(),
+            proposal,
             self.source.header().height().get(),
             &self.source,
         )?;
@@ -730,13 +731,13 @@ impl ExecutionOutputProducer<'_, '_, '_> {
                 }
                 // The seal attaches block-start rows. Every producer-owned row has an
                 // authenticated Network, Pipeline or Time source in its own family.
-                let call = row.execution_call_hash(self.source.hash(), &self.source)?;
+                let call = row.execution_call_hash(proposal, &self.source)?;
                 if original.call() != call {
                     return Err("retained output row differs from its original invocation".into());
                 }
             }
             Some(OwnedExecutionSources {
-                proposal: self.source.hash(),
+                proposal,
                 source_context: iroha_data_model::fastpq::FastpqSourceStatementContextV1 {
                     network_id: self.state.network_id,
                     height: self.state._curr_block.height().get(),
@@ -773,7 +774,7 @@ impl ExecutionOutputProducer<'_, '_, '_> {
                 rows: core::mem::take(&mut self.rows),
                 lifecycle_custody: self.lifecycle_custody.take(),
                 row_bytes,
-                proposal: self.source.hash(),
+                proposal,
                 input_root: MerkleTree::root_from_typed_leaves(
                     self.source
                         .network_entrypoints()

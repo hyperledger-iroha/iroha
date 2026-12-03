@@ -234,6 +234,7 @@ impl State {
                 settlement_engine: settlement_engine.take().expect("prepared State input"),
                 chain_id: chain_id.take().expect("prepared State input"),
                 network_id: self.network_id,
+                prepared_transfer_digests: Default::default(),
                 fastpq_transcripts: fastpq_transcripts.take().expect("prepared State input"),
                 fastpq_quantity_candidate: fastpq_quantity_candidate
                     .take()

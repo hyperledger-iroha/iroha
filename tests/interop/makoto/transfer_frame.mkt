@@ -1,0 +1,85 @@
+mod frame;
+mod payload;
+mod sha256;
+mod vectors;
+
+use payload::Layout;
+
+// Both canonical compact transaction fixtures start immediately after the header.
+const START: usize = 40;
+const ALIGN: usize = 8;
+
+fn corrupt_byte_is_refused(data: &mut [u8], used: usize, index: usize, schema: &[u8]) -> bool {
+    if index >= used || used > data.len() { return false; }
+    data[index] ^= 1;
+    let rejected = frame::open_frame(&data, used, &schema, ALIGN) == None;
+    data[index] ^= 1;
+    rejected
+}
+
+fn check_frame(input: &[u8], scratch: &mut [u8], type_name: &[u8]) -> bool {
+    let used = input.len();
+    if used <= START || used >= scratch.len() { return false; }
+    let schema = sha256::schema_hash(&type_name);
+    let view = frame::open_frame(&input, used, &schema, ALIGN);
+    if !match view {
+        Some(f) => f.start == START && f.layout == Layout::Compact,
+        None => false,
+    } { return false; }
+
+    // Reconstruct the entire header in Makoto using only the opaque body and type name.
+    let mut i: usize = 0;
+    while i < used
+        invariant i <= used
+        decreases used - i
+    {
+        scratch[i] = if i < START { 0 } else { input[i] };
+        i += 1;
+    }
+    let sealed = frame::seal_frame(&mut scratch, &schema, Layout::Compact, ALIGN, used);
+    if sealed != Some(used) { return false; }
+    i = 0;
+    while i < used
+        invariant i <= used
+        decreases used - i
+    {
+        if scratch[i] != input[i] { return false; }
+        i += 1;
+    }
+
+    // Magic, major, schema, compression, payload length, CRC, flags, body.
+    let positions: [usize; 8] = [0, 4, 6, 22, 23, 31, 39, START];
+    i = 0;
+    while i < positions.len()
+        invariant i <= positions.len()
+        decreases positions.len() - i
+    {
+        let rejected = corrupt_byte_is_refused(&mut scratch, used, positions[i], &schema);
+        if !rejected { return false; }
+        i += 1;
+    }
+    // Insert an extra zero between the valid header and intact body.
+    i = used;
+    while i > START
+        invariant START <= i <= used
+        decreases i - START
+    {
+        scratch[i] = scratch[i - 1];
+        i -= 1;
+    }
+    scratch[START] = 0;
+    frame::open_frame(&scratch, used + 1, &schema, ALIGN) == None
+}
+
+fn main() -> u8 {
+    let body = vectors::transfer_payload();
+    let signed = vectors::signed_transfer();
+    let mut scratch = vectors::scratch();
+    let body_name = b"iroha_data_model::transaction::signed::model::TransactionPayload";
+    let signed_name = b"iroha_data_model::transaction::signed::model::SignedTransaction";
+    let body_ok = check_frame(&body, &mut scratch, &body_name);
+    if !body_ok { return 1; }
+    let signed_ok = check_frame(&signed, &mut scratch, &signed_name);
+    if !signed_ok { return 2; }
+    0
+}

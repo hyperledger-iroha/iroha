@@ -107,6 +107,55 @@ fn source_blocks_partition_the_public_generators() {
 }
 
 #[test]
+fn retained_head_matches_stock_with_independently_corrected_peer_claims() {
+    fn check<C: PastaCurve>()
+    where
+        F<C>: Scalar,
+    {
+        let k = 5;
+        let gens = Gens::<C>::new(1 << k);
+        let sources = claims(&gens, k, 0);
+        let heads = [sources[0].clone(), sources[1].clone()];
+        let receipt = heads
+            .each_ref()
+            .map(|c| VerifiedBlocks::decide(&gens, &c.us, c.g).unwrap());
+        let entropy = ProofEntropy::fresh().unwrap();
+        for which in [None, Some(0), Some(1)] {
+            let mut incoming = [sources[2].clone(), sources[3].clone()];
+            if let Some(i) = which {
+                incoming[i].us[k - 1] += F::<C>::ONE;
+            }
+            let peer = Some([incoming[0].us.as_slice(), incoming[1].us.as_slice()]);
+            let prove = |h, blocks| {
+                prove_predecessors(&gens, [5; 32], h, peer, &entropy, b"retained head", blocks)
+            };
+            let stock = prove(heads.clone(), None).unwrap();
+            let retained = prove(heads.clone(), Some(&receipt)).unwrap();
+            assert_same(&stock, &retained, "payer receipt and corrected peer");
+            for (i, original) in incoming.iter().enumerate() {
+                assert_eq!(retained.0.sources[i + 2].g == original.g, which != Some(i));
+            }
+            for i in 0..2 {
+                let mut wrong = heads.clone();
+                wrong[i].g = (C::from(wrong[i].g) + C::generator()).to_affine();
+                assert!(matches!(
+                    prove(wrong, Some(&receipt)),
+                    Err("verified generator claim mismatch")
+                ));
+                let mut wrong = heads.clone();
+                wrong[i].us[0] += F::<C>::ONE;
+                assert!(matches!(
+                    prove(wrong, Some(&receipt)),
+                    Err("verified generator claim mismatch")
+                ));
+            }
+        }
+    }
+    check::<Pallas>();
+    check::<Vesta>();
+}
+
+#[test]
 fn checked_public_blocks_require_the_exact_generator_claim_on_both_curves() {
     fn check<C: PastaCurve>() {
         let gens = Gens::<C>::new(1 << 7);
@@ -247,14 +296,15 @@ fn block_source_checks_refuse_every_wrong_claim() {
                 parents.clone(),
                 Some(incoming),
                 &entropy,
-                b"x"
+                b"x",
+                None
             ),
             Err("generator source dimension")
         ));
         let mut wrong = parents.clone();
         wrong[1].g = wrong[0].g;
         assert!(matches!(
-            prove_predecessors(&gens, [7; 32], wrong, Some(incoming), &entropy, b"x"),
+            prove_predecessors(&gens, [7; 32], wrong, Some(incoming), &entropy, b"x", None),
             Err("wallet predecessor generator claim")
         ));
     }
@@ -287,6 +337,7 @@ fn verified_predecessors_match_the_derived_fold_exactly() {
                         Some([&incoming[0].us, &incoming[1].us]),
                         &entropy,
                         purpose,
+                        None,
                     )
                 };
                 let derived = derive(&incoming).unwrap();
@@ -370,6 +421,7 @@ fn verified_fold_handles_each_false_claim_like_stock() {
                         Some([&incoming[0].us, &incoming[1].us]),
                         &entropy,
                         purpose,
+                        None,
                     );
                     match (verified, stock) {
                         (Err(a), Err(b)) => {
@@ -457,6 +509,7 @@ fn verified_fold_matches_stock_at_production_width() {
                 Some([&incoming[0].us, &incoming[1].us]),
                 &entropy,
                 purpose,
+                None,
             )
             .unwrap()
         };

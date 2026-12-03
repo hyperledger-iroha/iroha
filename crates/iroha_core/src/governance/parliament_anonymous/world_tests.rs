@@ -84,19 +84,26 @@ fn world_with(driver: &Driver) -> World {
     world
 }
 
+fn chain() -> ChainId {
+    ChainId::from("parliament-anonymous-world-tests")
+}
+
 /// A State on the driver's network over [`world_with`].
 fn state_with(driver: &Driver) -> State {
     State::new_with_chain_and_network_id_for_testing(
         world_with(driver),
         crate::kura::Kura::blank_kura_for_testing(),
         crate::query::store::LiveQueryStore::start_test(),
-        ChainId::from("parliament-anonymous-world-tests"),
+        chain(),
         network(),
     )
 }
 
 /// `member`'s direct signed input carrying `input` alone.
-fn signed(member: &AccountId, input: RegisterParliamentCredentialV1) -> SignedTransaction {
+pub(super) fn signed(
+    member: &AccountId,
+    input: RegisterParliamentCredentialV1,
+) -> SignedTransaction {
     TransactionBuilder::new(
         network(),
         member.clone(),
@@ -108,10 +115,15 @@ fn signed(member: &AccountId, input: RegisterParliamentCredentialV1) -> SignedTr
 
 /// Arm `signed` as the executor does right before its sole instruction, at input 3.
 fn arm(tx: &mut StateTransaction<'_, '_>, signed: &SignedTransaction) {
+    arm_at(tx, signed, 3);
+}
+
+/// Arm the exact signed input at its committed position.
+pub(super) fn arm_at(tx: &mut StateTransaction<'_, '_>, signed: &SignedTransaction, index: u64) {
     tx.current_tx_hash = Some(signed.hash());
     tx.tx_call_hash = Some(iroha_crypto::Hash::from(signed.hash_as_entrypoint()));
     tx.current_network_entrypoint_hash = Some(signed.hash_as_entrypoint());
-    tx.current_entrypoint_index = Some(3);
+    tx.current_entrypoint_index = Some(index);
     let Executable::Instructions(instructions) = signed.instructions() else {
         unreachable!("a registration is an instruction executable")
     };
@@ -280,7 +292,7 @@ fn refused(
     fill(&world, driver, records, boards);
     assert!(
         matches!(
-            validate_cut(&world.view(), &network(), driver.height),
+            validate_cut(&world.view(), &chain(), &network(), driver.height),
             Err(AnonymousTablesRestoreError::Invalid(_))
         ),
         "{what} is refused"
@@ -308,7 +320,7 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
     // The attempt, its four credentials and the jury's board.
     let world = activated_world();
     fill(&world, &driver, &records, &[(scope, board.clone())]);
-    validate_cut(&world.view(), &network(), driver.height)
+    validate_cut(&world.view(), &chain(), &network(), driver.height)
         .expect("the reducer's own tables restore");
     // The due index lists the nonterminal attempt with its board; no other index restores.
     assert_eq!(
@@ -323,7 +335,7 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
         block.commit();
         assert!(
             matches!(
-                validate_cut(&disagreeing.view(), &network(), driver.height),
+                validate_cut(&disagreeing.view(), &chain(), &network(), driver.height),
                 Err(AnonymousTablesRestoreError::Invalid(message)) if message.contains("due index")
             ),
             "a due index that disagrees with its tables is refused"
@@ -332,19 +344,19 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
     // Even with every credential already in history, this earlier cut did not seal its
     // juries. The cut check must inspect attempt anchors, not only credential locators.
     assert!(matches!(
-        validate_cut(&world.view(), &network(), driver.height - 1),
+        validate_cut(&world.view(), &chain(), &network(), driver.height - 1),
         Err(AnonymousTablesRestoreError::Invalid(message)) if message.contains("height")
     ));
     // A cut below the registrations' blocks did not execute them.
     assert!(matches!(
-        validate_cut(&world.view(), &network(), driver.height - 2),
+        validate_cut(&world.view(), &chain(), &network(), driver.height - 2),
         Err(AnonymousTablesRestoreError::Invalid(_))
     ));
     // A selection that does not install the family holds none of its rows.
     let uninstalled = World::new();
     fill(&uninstalled, &driver, &records, &[(scope, board.clone())]);
     assert!(matches!(
-        validate_cut(&uninstalled.view(), &network(), driver.height),
+        validate_cut(&uninstalled.view(), &chain(), &network(), driver.height),
         Err(AnonymousTablesRestoreError::Invalid(_))
     ));
 
@@ -353,7 +365,7 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
         iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x5b; 32])),
     );
     assert!(matches!(
-        validate_cut(&world.view(), &other, driver.height),
+        validate_cut(&world.view(), &chain(), &other, driver.height),
         Err(AnonymousTablesRestoreError::Invalid(_))
     ));
 
@@ -432,7 +444,7 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
     }
     assert!(
         matches!(
-            validate_cut(&world.view(), &network(), driver.height),
+            validate_cut(&world.view(), &chain(), &network(), driver.height),
             Err(AnonymousTablesRestoreError::Invalid(_))
         ),
         "an attempt stored under another identifier is refused"
@@ -450,7 +462,7 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
     fill(&world, &substituted, &records, &[(scope, board.clone())]);
     assert!(
         matches!(
-            validate_cut(&world.view(), &network(), driver.height),
+            validate_cut(&world.view(), &chain(), &network(), driver.height),
             Err(AnonymousTablesRestoreError::Invalid(message))
                 if message.contains("proposal_content_id")
         ),
@@ -475,7 +487,7 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
         block.commit();
     }
     assert!(matches!(
-        validate_cut(&world.view(), &network(), driver.height),
+        validate_cut(&world.view(), &chain(), &network(), driver.height),
         Err(AnonymousTablesRestoreError::Invalid(_))
     ));
     let world = activated_world();
@@ -485,7 +497,7 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
         block.commit();
     }
     assert!(matches!(
-        validate_cut(&world.view(), &network(), driver.height),
+        validate_cut(&world.view(), &chain(), &network(), driver.height),
         Err(AnonymousTablesRestoreError::Invalid(_))
     ));
 }
@@ -517,10 +529,10 @@ fn restore_refuses_future_board_anchors_and_corpus_before_rebuilding() {
     let opened = board.record();
     let world = activated_world();
     fill(&world, &driver, &records, &[(scope, opened)]);
-    validate_cut(&world.view(), &network(), driver.height + 1)
+    validate_cut(&world.view(), &chain(), &network(), driver.height + 1)
         .expect("the opening block does not yet have a casting clock");
     assert!(matches!(
-        validate_cut(&world.view(), &network(), driver.height + 2),
+        validate_cut(&world.view(), &chain(), &network(), driver.height + 2),
         Err(AnonymousTablesRestoreError::Invalid(message))
             if message.contains("missing its mandatory casting clock")
     ));
@@ -538,7 +550,8 @@ fn restore_refuses_future_board_anchors_and_corpus_before_rebuilding() {
     let record = board.record();
     let world = activated_world();
     fill(&world, &driver, &records, &[(scope, record.clone())]);
-    validate_cut(&world.view(), &network(), height).expect("all board heights are in the cut");
+    validate_cut(&world.view(), &chain(), &network(), height)
+        .expect("all board heights are in the cut");
 
     for field in [
         "opening",
@@ -575,7 +588,7 @@ fn restore_refuses_future_board_anchors_and_corpus_before_rebuilding() {
         fill(&world, &driver, &records, &[(scope, future)]);
         assert!(
             matches!(
-                validate_cut(&world.view(), &network(), height),
+                validate_cut(&world.view(), &chain(), &network(), height),
                 Err(AnonymousTablesRestoreError::Invalid(message))
                     if message.contains("above restored height")
             ),

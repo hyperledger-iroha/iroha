@@ -669,6 +669,10 @@ impl TransactionGossiper {
         }
         self.expire_peer_recent_suppression();
         self.release_deferred_gossip();
+        if !self.queue.has_gossip_candidates() {
+            self.advance_gossip_tick();
+            return;
+        }
         let (entries, lane_config, lane_catalog, dataspace_catalog, active_lane_ids) = {
             let nexus = self.state.nexus_snapshot();
             let lane_config = nexus.lane_config.clone();
@@ -3454,6 +3458,31 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         );
         assert_eq!(gossiper.tx_frame_cap, expected);
     }
+    #[test]
+    fn idle_gossip_advances_without_losing_a_later_candidate_or_resend() {
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(2).unwrap());
+        assert!(!gossiper.queue.has_gossip_candidates());
+        let tick = gossiper.gossip_tick;
+        gossiper.gossip_transactions();
+        assert_eq!(gossiper.gossip_tick, tick + 1);
+        let (_signed, accepted) = build_transaction("arrived after an empty gossip poll");
+        let hash = accepted.hash_as_entrypoint();
+        gossiper
+            .queue
+            .push(accepted, gossiper.state.view())
+            .unwrap();
+        assert!(gossiper.queue.has_gossip_candidates());
+        let batch = gossiper.queue.gossip_batch(1, &gossiper.state.view());
+        assert_eq!(batch[0].hash, hash);
+        assert!(!gossiper.queue.has_gossip_candidates());
+        gossiper.queue.requeue_gossip_hashes([hash]);
+        assert!(gossiper.queue.has_gossip_candidates());
+        assert_eq!(
+            gossiper.queue.gossip_batch(1, &gossiper.state.view())[0].hash,
+            hash
+        );
+    }
+
     #[test]
     fn gossip_defers_requeue_until_resend_tick() {
         let temp_dir = tempdir().expect("temp dir");

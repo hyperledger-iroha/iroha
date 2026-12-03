@@ -103,6 +103,7 @@ impl StateTransaction<'_, '_> {
             &*self.world,
             &self.chain_id,
             self.network_id,
+            self.block_height(),
         )
         .map(|authority| authority.is_some())
     }

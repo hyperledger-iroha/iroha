@@ -24,6 +24,26 @@ def test_repository_matches_reviewed_models(contract):
     assert contract.differences(actual, pinned) == []
 
 
+def test_availability_checks_all_its_pins_without_changing_other_models(contract, monkeypatch, tmp_path, capsys):
+    manifest = tmp_path / "manifest.json"
+    pins = {"Sumeragi.AvailabilityWeightRules": {"source": "reviewed"}, "Sumeragi.Safety": {}}
+    manifest.write_text(json.dumps(pins))
+    monkeypatch.setattr(contract, "MANIFEST", manifest)
+    monkeypatch.setattr(sys, "argv", ["sumeragi_contract", "--check-availability"])
+
+    def sources(prefix):
+        assert prefix == "Sumeragi.Availability"
+        return {"Sumeragi.AvailabilityWeightRules": {"source": "reviewed"}}
+
+    monkeypatch.setattr(contract, "reviewed_sources", sources)
+    assert contract.main() == 0
+    pins["Sumeragi.AvailabilityRemoved"] = {}
+    manifest.write_text(json.dumps(pins))
+    assert contract.main() == 1
+    assert "Sumeragi.AvailabilityRemoved" in capsys.readouterr().err
+    assert json.loads(manifest.read_text()) == pins
+
+
 def test_missing_extra_and_malformed_pins(contract):
     actual = {"Safety": {"a": "1", "b": "2"}, "Rotation": {"c": "3"}}
     pinned = {"Safety": {"b": "0", "d": "2"}, "Extra": {}, "Rotation": []}

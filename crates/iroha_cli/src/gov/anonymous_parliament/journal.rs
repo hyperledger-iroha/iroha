@@ -102,6 +102,12 @@ pub(super) fn submit(
             .ok_or_else(|| eyre!("transaction expiry overflow"))?;
         let expired = SystemTime::now().duration_since(UNIX_EPOCH)? > expiry;
         let sent = directory.read_optional(&marker, 32)?;
+        if sent.is_none() && !expired {
+            ensure!(
+                fee.has_same_payer_and_gas_bound(tx.fee_payment_intent()),
+                "retained Parliament transaction uses a different fee payer, sponsor revision or gas bound"
+            );
+        }
         if sent.is_none() && publish(directory, &marker, hash.as_ref())? && !expired {
             client.submit_transaction_and_wait(&tx).wrap_err_with(|| {
                 format!("recover Parliament action {hash} by restarting drive")
@@ -151,7 +157,39 @@ pub(super) fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha::data_model::{isi::Log, level::Level};
+    use iroha::data_model::{
+        isi::Log, level::Level, nexus::FeeSponsorProgramId, transaction::TransactionBuilder,
+    };
+
+    #[test]
+    fn restart_before_dispatch_checks_the_selected_fee_payer() -> Result<()> {
+        let config = crate::fallback_config();
+        let instruction = Log::new(Level::INFO, "prepared action".to_owned());
+        let key = action_key(&instruction.clone().into())?;
+        let mut tx = TransactionBuilder::new(
+            config.network_id,
+            config.account.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([instruction.clone()]);
+        tx.set_ttl(std::time::Duration::from_secs(600));
+        let tx = tx.try_sign(config.key_pair.private_key())?;
+        let temp = tempfile::tempdir()?;
+        let dir = PrivateDirectory::open_or_create(temp.path().join("journal"))?;
+        publish(&dir, &format!("{key}-0.nrt"), &tx.encode_wire_v1()?)?;
+        let sponsor = FeeSponsorProgramId::new(config.account.clone(), "governance".parse()?);
+        let err = submit(
+            &Client::new(config)?,
+            &dir,
+            instruction.into(),
+            FeePaymentIntent::sponsor(sponsor, 1, Vec::new(), None),
+            Metadata::default(),
+        )
+        .expect_err("an unsent authority-paid transaction needs its original payer selection");
+        assert!(err.to_string().contains("different fee payer"));
+        assert!(dir.read_optional(format!("{key}-0.sent"), 32)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn different_instructions_have_different_durable_keys() {

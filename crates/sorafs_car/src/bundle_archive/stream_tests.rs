@@ -75,10 +75,13 @@ fn exceeding_the_compressed_limit_reads_only_one_extra_byte() {
 #[test]
 fn rejects_trailing_input_on_either_side_of_a_read_boundary() {
     let archive = gzip(&one_file_tar("service", b"x"));
-    for tail in [vec![0], gzip(&[])] {
-        // The first read from a chained source ends exactly at the gzip footer.
-        let split = archive.as_slice().chain(tail.as_slice());
+    for tail in [vec![0; 80 * 1024], gzip(&[])] {
+        // A read cannot straddle both sides of a chained source. Once the decoder
+        // reaches the footer, one extra byte suffices to reject the entire suffix.
+        let suffix = Fragments::new(&tail, tail.len());
+        let split = archive.as_slice().chain(&suffix);
         assert!(visit_gzip_ustar(split, limits(), consume).is_err());
+        assert_eq!(suffix.position.get(), 1);
         let contiguous = [archive.as_slice(), &tail].concat();
         assert!(visit_gzip_ustar(contiguous.as_slice(), limits(), consume).is_err());
     }
@@ -93,7 +96,9 @@ fn payload_visitor_starts_before_the_compressed_source_has_been_consumed() {
     large.max_file_bytes = payload.len() as u64;
     let summary = visit_gzip_ustar(&source, large, |_entry, reader| {
         assert!(source.position.get() < archive.len());
-        assert_eq!(io::copy(reader, &mut io::sink())?, payload.len() as u64);
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received)?;
+        assert_eq!(received, payload);
         Ok(())
     })
     .unwrap();
@@ -116,4 +121,33 @@ fn an_io_error_after_the_gzip_footer_cannot_stand_in_for_eof() {
         let source = archive.as_slice().chain(FailedSource);
         assert!(visit_gzip_ustar(source, archive_limits, consume).is_err());
     }
+}
+
+#[test]
+fn retrying_a_limit_error_does_not_read_more_source_bytes() {
+    let source = Fragments::new(b"abcd", 4);
+    let mut limited = LimitedArchiveReader::new(&source, 2, "compressed");
+    let mut buffer = [0_u8; 4];
+    assert_eq!(limited.read(&mut buffer).unwrap(), 2);
+    assert_eq!(&buffer[..2], b"ab");
+    for _ in 0..2 {
+        assert_eq!(limited.read(&mut []).unwrap(), 0);
+        assert_eq!(
+            limited.read(&mut buffer).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(source.position.get(), 3);
+    }
+}
+
+#[test]
+fn rejects_an_invalid_read_count_before_it_reaches_the_decoder() {
+    struct InvalidCount;
+    impl Read for InvalidCount {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            Ok(dst.len() + 1)
+        }
+    }
+    let error = visit_gzip_ustar(InvalidCount, limits(), consume).unwrap_err();
+    assert!(error.to_string().contains("more bytes than requested"));
 }

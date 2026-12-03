@@ -447,6 +447,15 @@ impl<T> ChargedBuffer<T> {
         self.values.push(value);
     }
 
+    /// Insert at an initialized boundary, shifting the suffix within the prepaid backing.
+    ///
+    /// # Panics
+    /// Panics when the buffer is full or `index` exceeds its initialized length.
+    pub fn insert_reserved(&mut self, index: usize, value: T) {
+        assert!(self.values.len() < self.capacity);
+        self.values.insert(index, value);
+    }
+
     /// Remove the last initialized value while retaining this backing charge.
     pub fn pop(&mut self) -> Option<T> {
         self.values.pop()

@@ -1,0 +1,354 @@
+"""Exercise the reducer-to-driver source bindings on the production files and isolated mutations."""
+
+import hashlib
+import importlib
+import json
+from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module")
+def gate():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(ROOT / "scripts/formal"))
+        yield importlib.import_module("sumeragi_driver_refinement")
+
+
+@pytest.fixture(scope="module")
+def live(gate):
+    return gate.sources()
+
+
+@pytest.fixture(scope="module")
+def lean(gate):
+    return gate.lean_rules()
+
+
+def replace_one(source, old, new):
+    assert source.count(old) == 1, f"expected exactly one {old!r}"
+    return source.replace(old, new, 1)
+
+
+def test_live_driver_correspondence(gate, live, lean):
+    rules, pins = live
+    manifest = json.loads((ROOT / "formal/lean/sumeragi_anchors.json").read_text())
+    gate.check_wiring(pins, manifest[gate.MODEL])
+    gate.match_rust_tokens(rules, lean, ROOT)
+
+
+@pytest.mark.parametrize(("key", "original", "changed"), [
+    ("actionInventory", "Send Broadcast", "Broadcast Send"),
+    ("applyEnqueue", "push_back(", "push_front("),
+    ("applyNext", "self.halted.is_some() || self.running.is_some()", "self.halted.is_some()"),
+    ("applyNext", "self.stage != Stage::Fresh", "self.stage == Stage::Fresh"),
+    ("applyStep", "ExecOp::Append(commit)", "ExecOp::Commit(commit)"),
+    ("applyPrepare", "if local == commit.qc.result", "if local != commit.qc.result"),
+    ("applyPrepare", "self.stage = if self.appended", "self.stage = if !self.appended"),
+    ("applyAppend", "if durable {", "if !durable {"),
+    ("applyPublish", "self.commits.pop_front()?", "self.commits.pop_back()?"),
+    ("applyPublish", "block_hash: commit.qc.block_hash", "block_hash: commit.qc.result"),
+    ("applyPublish", "config: *config,", "config: Default::default(),"),
+    ("applyUnmatched", "self.running = Some(running);", "self.running = None;"),
+    ("applyDoneHead", "let running = running?;", "let running = Running::Commit;"),
+    ("applyRetryReady", ".is_pending()", ".is_ready()"),
+    ("applyRecoveryRefusal", "Self::Committed(Err(PublicationError::RecoveryRefusal(original)))",
+     "Self::Committed(Err(PublicationError::Retryable(original)))"),
+    ("commitInstallBody", "parent_result: old.result", "parent_result: c.result"),
+    ("commitFlushPending", "header.parent_result != front.parent_result", "false"),
+    ("commitInstallGuard", "c.height != self.height", "c.height < self.height"),
+    ("commitInstallVerify", "!via.trusted()", "via.trusted()"),
+    ("commitInstallTrusted", "Self::Formed | Self::Sync", "Self::Status | Self::Sync"),
+    ("commitInstallKeys", "!bitmap.is_well_formed(self.n())", "false"),
+    ("noticeAccept", "self.applied.checked_add(1)", "self.applied.checked_add(2)"),
+    ("noticeAccept", "bh == self.tip.block_hash", "true"),
+    ("noticeUpdates", "height.checked_add(2)", "height.checked_add(1)"),
+    ("noticeUpdates", "if existing == slot", "if existing != slot"),
+    ("noticeUpdates", "&& crate::pacemaker::validate_height", "&& ignored::validate_height"),
+    ("commitWorkerAppend", "durable: true", "durable: false"),
+    ("commitWorkerAppend", "blocks.append(&commit.block, &commit.qc)", "blocks.append(&old.block, &commit.qc)"),
+    ("commitWorkerPublish", "executor.commit(&commit.block, &commit.qc)", "executor.commit(&commit.block, &old.qc)"),
+    ("commitWorkerPrepare", "executor.prepare(&commit.block, &commit.qc)", "executor.prepare(&other.block, &commit.qc)"),
+    ("commitWorkerLoop", "Input::Done(Completion::Exec(done))", "Input::Done(Completion::Exec(old))"),
+    ("commitWitnessLimit", "= 2048", "= 2047"),
+    ("noticePrune", "*h >= floor", "*h > floor"),
+    ("noticeDispatch", "*header, config", "*header, original"),
+    ("commitCollectEvent", "push_back(event)", "push_front(event)"),
+    ("commitDeliverHead", "exec.commit(block, commit_qc)", "exec.skip(block, commit_qc)"),
+    ("voteRoute", "self.stage >= 2", "self.stage >= 1"),
+    ("voteRoute", "Some(tail) != self.my_index()", "Some(tail) == self.my_index()"),
+    ("castVote", "self.route(&vote);", "self.pool_insert(&vote);"),
+    ("tryCommitVote", "self.safety.is_none()", "self.safety.is_some()"),
+    ("voteHeader", "VoteKind::Commit => crate::api::SigningKind::Commit",
+     "VoteKind::Commit => crate::api::SigningKind::Prepare"),
+    ("commitSign", "self.sign(me.slot,", "self.sign(me.index,"),
+    ("voteFooter", "signer: me.index", "signer: me.slot"),
+    ("coreSendVote", "!self.is_local_key(&to)", "self.is_local_key(&to)"),
+    ("coreBroadcastVote", "!to.is_empty()", "to.is_empty()"),
+    ("voteMemberKey", "committee.get(index)", "committee.get(0)"),
+    ("voteProxyTail", "self.order[self.q - 1]", "self.order[0]"),
+    ("voteCommitteeGet", "self.members.get(usize_of(index))", "self.members.first()"),
+    ("voteUsizeIndex", "usize::try_from(index)", "usize::try_from(0u32)"),
+    ("voteMyIndex", "|me| me.index", "|me| 0"),
+    ("forwardUnicast", "self.send(vec![to], msg)", "self.send(vec![], msg)"),
+    ("deliverWire", "self.shared.frame_limit", "usize::MAX"),
+    ("admitPeer", "own.contains(&from) ||", "own.contains(&from) &&"),
+    ("receiveOuterGuard", "!shared.alive.load", "shared.alive.load"),
+    ("receiveLockedGuard", "try_lock()", "lock()"),
+    ("receiveLockedGuard", "if shared.node_gate.is_closed() ||", "if shared.node_gate.is_closed() &&"),
+    ("receiveEnqueue", "msg.traffic_class()", "TrafficClass::Bulk"),
+    ("lanePush", "queue.remove(oldest)", "queue.pop_back()"),
+    ("lanePush", "!is_status(m)", "is_status(m)"),
+    ("lanePop", "Bound::Excluded(last)", "Bound::Included(last)"),
+    ("lanePop", "queue.pop_front()", "queue.pop_back()"),
+    ("ingressPop", "[2, 0, 1]", "[0, 2, 1]"),
+    ("receiveVoteHeight", "x.height", "x.view"),
+    ("roundHeight", "height <= self.tip.height", "height < self.tip.height"),
+    ("roundHeight", "&& !self.awaiting", "&& self.awaiting"),
+    ("intakeGuard", "msg.instance() != &self.instance", "msg.instance() == &self.instance"),
+    ("receiveOnVote", "!in_window", "in_window"),
+    ("receiveOnVote", "self.verifier(&self.cfg).verify_vote(&x).is_err()", "false"),
+    ("receiveVerifyKey", "epoch != self.epoch", "epoch == self.epoch"),
+    ("receiveSameValue", "a.value() == b.value()", "a.block_hash == b.block_hash"),
+    ("receiveContentValue", "(self.block_hash, self.result)", "(self.result, self.block_hash)"),
+    ("receivePreimage", "result.as_bytes()", "bh.as_bytes()"),
+    ("receiveSigningPrefix", "out.push(kind)", "out.push(KIND_PREPARE)"),
+    ("receiveEpoch", "epoch.context.as_bytes()", "Hash32::ZERO.as_bytes()"),
+    ("receiveKindByte", "Self::Commit => preimage::KIND_COMMIT", "Self::Commit => preimage::KIND_PREPARE"),
+    ("receivePrepareKind", "0x02", "0x03"),
+    ("receiveSigTag", 'b"sumeragi/sig"', 'b"sumeragi/qc"'),
+    ("poolPut", "*slot = Some(vote)", "*slot = None"),
+    ("poolTryForm", "votes.truncate(q)", "votes.truncate(q - 1)"),
+    ("poolInsert", "self.try_form_qc(x)", "self.retry_certificates()"),
+    ("poolSameHeight", "!self.awaiting", "self.awaiting"),
+    ("poolFormQC", "vote.epoch != first.epoch", "vote.epoch == first.epoch"),
+    ("poolFormQC", "vote.result != first.result", "vote.result == first.result"),
+    ("poolFormQC", "signers.get(vote.signer)", "false"),
+    ("poolSeen", "Some(vote.signer) != except", "Some(vote.signer) == except"),
+    ("transportOpGate", "return Err(Worker::Loop);", "continue;"),
+    ("transportOp", "for peer in &to", "for peer in to.iter().rev()"),
+    ("transportOp", "drop(self.net.send(peer, &frame));", "break;"),
+    ("transportOp", "if let Some(frame) = serve::frame(&msg)", "if !to.is_empty() && let Some(frame) = serve::frame(&msg)"),
+    ("transportFrame", "*msg.instance()", "Hash32([0; 32])"),
+    ("transportFrame", "msg.traffic_class()", "TrafficClass::Bulk"),
+    ("transportFrame", "bytes: bytes.into()", "bytes: Vec::new().into()"),
+    ("transportFrame", "None", "Some(dummy_frame())"),
+    ("wireInstance", "Self::Vote(x) => &x.instance", "Self::Vote(x) => &x.epoch"),
+    ("wireInstance", "Self::Timeout(t) => &t.instance", "Self::Timeout(t) => &t.epoch"),
+    ("wireTag", "Self::Vote(_) => 1", "Self::Vote(_) => 3"),
+    ("wireTag", "Self::Timeout(_) => 3", "Self::Timeout(_) => 7"),
+    ("wireTrafficClass", "self.wire_tag()", "7"),
+    ("wireClassOfTag", "1..=6 | 8 | 10", "2..=6 | 8 | 10"),
+    ("wireClassOfTag", "Some(TrafficClass::Control)", "Some(TrafficClass::Bulk)"),
+    ("transportContain", "catch_unwind(AssertUnwindSafe(f))", "f()"),
+    ("physicalSend", "return SendOutcome::Closed;", "return self.net.send(to, frame);"),
+    ("wrapBackpressure", "pending,", "pending: retry(pending),"),
+    ("enterTransportGate", "state & CLOSED != 0", "state & CLOSED == 0"),
+    ("enterTransportGate", "state.checked_add(OPERATION)", "Some(state.wrapping_add(OPERATION))"),
+    ("transportGateConstants", "OPERATION: usize = 2", "OPERATION: usize = 1"),
+    ("wrapTransport", "Arc::clone(&shared.node_gate)", "Arc::new(NodeGate::new())"),
+    ("dispatchOwners", "net,", "net: Arc::clone(&driver.net),"),
+    ("nextInput", "self.core.next_wakeup() <= now", "self.core.next_wakeup() < now"),
+    ("kernelWake", ".min(self.persist.wakeup())", ".max(self.persist.wakeup())"),
+    ("idleWait", ".min(shared.pending_message_wakeup())", ".max(shared.pending_message_wakeup())"),
+    ("idleWait", ".saturating_sub(clock.now())", ".saturating_add(clock.now())"),
+    ("coreWakeup", ".min()", ".max()"),
+    ("coreWakeup", ".unwrap_or(Millis::MAX)", ".unwrap_or(0)"),
+    ("deadlineTable", '("view", self.view_deadline())', '("view", self.probe_deadline())'),
+    ("messagePayloadBytes", "_ => 0,", "_ => 8,"),
+    ("messagePayloadBytes", "_ => 0,", "WireMessage::Timeout(_) => 1, _ => 0,"),
+    ("messagePayloadBytes", "_ => 0,", "WireMessage::Vote(_) => 1, _ => 0,"),
+    ("payloadBytes", "=> message_payload_bytes(msg)", "=> 1"),
+    ("dispatchTick", "self.on_tick()", "self.finish_call()"),
+    ("timeoutAttempt", "filter(|timeout| timeout.view == w)", "filter(|timeout| timeout.view <= w)"),
+    ("timeoutAttempt", "t.view != w", "t.view == w"),
+    ("timeoutAttempt", "t > w || (t == w && !retry)", "t > w"),
+    ("timeoutAttempt", "|| self.high_pqc.clone(), |t| t.high_pqc", "|| self.high_pqc.clone(), |_| self.high_pqc.clone()"),
+    ("recordSnapshot", "record.lock.clone_from", "record.timeout = None; record.lock.clone_from"),
+    ("prepareArm", "vote.result == result", "true"),
+    ("prepareArm", "if admission.result() != result", "if false"),
+    ("prepareArm", "self.safety.as_mut()?.prepare_signature = Some(signature);", "self.safety.as_mut()?.prepare_signature = None;"),
+    ("prepareSigner", "admission.check(request)?;", "let _ = admission;"),
+    ("admissionCheck", "self.0.check(request)", "Ok(())"),
+    ("verifyPrepareSignature", "&self.key,", "&another_key,"),
+    ("buildTimeout", "high_pqc.as_ref().map(|qc| qc.view)", "None"),
+    ("restoreTimeoutFence", "record.timeout_view()", "None"),
+    ("rebuildTimeout", "t.view, t.high_pqc", "t.view, self.high_pqc.clone()"),
+    ("installTimeout", "clone_from(&timeout)", "take()"),
+    ("buildTimeout", "view: w,\n            high_pqc,", "view: w, high_pqc: None,"),
+    ("gated", "Action::StoreBody { .. }", "Action::Broadcast { .. }"),
+    ("droppable", "Action::ServeBlocks { .. }", "Action::CommitBlock { .. }"),
+    ("persisting", "Some(seq)", "None"),
+    ("superseded", "seq >= old", "seq > old"),
+    ("admit", "Some(seq) if gated(&action)", "Some(seq) if !gated(&action)"),
+    ("hold", "self.held.push_back", "self.held.push_front"),
+    ("release", "self.held.front()", "self.held.back()"),
+    ("queueNew", "durable: 0", "durable: 1"),
+    ("queuePush", "self.last_seq += 1", "self.last_seq += 2"),
+    ("pushRecord", "*seq != old", "*seq == old"),
+    ("queuedRecord", "r.key == record.key", "true"),
+    ("queueNext", "self.queue.pop_front()", "self.queue.pop_back()"),
+    ("queueDone", "self.in_flight == Some(seq)", "self.in_flight != Some(seq)"),
+    ("queueFailed", "self.queue.push_front", "self.queue.push_back"),
+    ("backoffDelay", "self.max.max(1)", "self.max.min(1)"),
+    ("routeRecord", "superseded(old, seq)", "superseded(seq, old)"),
+    ("routeHeld", "if let Some(effect) = self.barrier.admit(gated)", "if let Some(effect) = Some(gated)"),
+    ("completeAck", "self.barrier.release(durable)", "self.barrier.release(seq)"),
+    ("completeFailure", "self.persist.failed(seq, write, now)", "self.persist.failed(seq, write, 0)"),
+    ("installHighQC", "view > q.view", "view >= q.view"),
+    ("localKey", "&k.pk == key", "&k.pk != key"),
+    ("timeoutRecipients", "!self.is_local_key(key)", "self.is_local_key(key)"),
+    ("enqueueSend", "!self.own.contains(k)", "self.own.contains(k)"),
+    ("forwardBroadcast", "self.send(to, msg)", "self.send(Vec::new(), msg)"),
+    ("outputLimit", "64", "63"),
+    ("drainOutputs", ".drain(..batch)", ".drain(batch..)"),
+    ("clearOutputs", "Op::Send { .. } | Op::Exec(_)", "Op::Exec(_)"),
+    ("recoveryGuard", "!matches!(", "matches!("),
+    ("fileOrder", "file.write_all(tail)?", "file.write_all(head)?"),
+    ("fileOrder", "iroha_fs::sync_file_before_rename(&file)?", "let _ = iroha_fs::sync_file_before_rename(&file)"),
+    ("fileOrder", "sync_dir(faults, dir)", "Ok(())"),
+])
+def test_changed_decision_rejected(gate, live, lean, key, original, changed):
+    rules, _ = live
+    mutated = replace_one(rules[key], original, changed)
+    with pytest.raises(ValueError, match="Rust items differ"):
+        gate.match_rust_tokens({key: mutated}, {key: lean[key]}, ROOT)
+
+
+def test_premature_rename_rejected(gate, live, lean):
+    tail = live[0]["fileOrder"]
+    segment = "fs::rename(&temp, &target)?;"
+    moved = replace_one(tail, segment, "")
+    moved = replace_one(moved, "file.write_all(tail)?;", segment + "file.write_all(tail)?;")
+    with pytest.raises(ValueError, match="Rust items differ"):
+        gate.match_rust_tokens({"fileOrder": moved}, {"fileOrder": lean["fileOrder"]}, ROOT)
+
+
+def test_signing_before_persistence_is_rejected(gate, live, lean):
+    method = live[0]["timeoutAttempt"]
+    moved = replace_one(method, "self.persist();", "")
+    moved = replace_one(moved, "self.mine.timeout = Some(timeout.clone());",
+                        "self.persist(); self.mine.timeout = Some(timeout.clone());")
+    with pytest.raises(ValueError, match="Rust items differ"):
+        gate.match_rust_tokens({"timeoutAttempt": moved}, {"timeoutAttempt": lean["timeoutAttempt"]}, ROOT)
+
+
+def test_due_tick_after_local_input_is_rejected(gate, live, lean):
+    source = live[0]["nextInput"]
+    begin = source.index("if self.core.next_wakeup()")
+    end = source.index("}", begin) + 1
+    branch = source[begin:end]
+    moved = replace_one(source, branch, "")
+    moved = replace_one(moved, "let (from, msg)", branch + "\n        let (from, msg)")
+    with pytest.raises(ValueError, match="Rust items differ"):
+        gate.match_rust_tokens({"nextInput": moved}, {"nextInput": lean["nextInput"]}, ROOT)
+
+
+@pytest.mark.parametrize(("item", "first", "second"), [
+    ("castVote", "self.route(&vote);", "self.pool_insert(&vote);"),
+    ("tryCommitVote", "self.persist();", "self.cast_vote(me, VoteKind::Commit, (bh, result));"),
+])
+def test_vote_call_order_checked(gate, live, lean, item, first, second):
+    source = live[0][item]
+    moved = replace_one(source, first, "")
+    moved = replace_one(moved, second, second + first)
+    with pytest.raises(ValueError, match="Rust items differ"):
+        gate.match_rust_tokens({item: moved}, {item: lean[item]}, ROOT)
+
+
+@pytest.mark.parametrize(("key", "original", "changed"), [
+    ("deliverDecoded", "if queued {", "if !queued {"),
+    ("wireDecodeBounded", "norito::decode_canonical(bytes)", "norito::decode_canonical(&bytes[1..])"),
+    ("ownedFrameMacro", "Self::PayloadManifest(value)=>Some", "Self::PayloadManifest(value)=>None"),
+    ("messageIntake", "self.on_round_message(from, round)", "self.serve_only(from, round)"),
+    ("headerPreimage", "header.parent_result.as_bytes()", "header.parent_hash.as_bytes()"),
+    ("headerHashMarker", "Self::LENGTH - 1", "0"),
+    ("appliedParentContext", "self.tip.height == self.applied", "self.tip.height >= self.applied"),
+    ("bodyReceived", "block.source().instance() != self.instance", "false"),
+    ("installHeight", "self.install_commit(c);", "drop(c);"),
+    ("handleCore", "self.on_tick()", "self.finish_call()"),
+    ("handle", "self.route(actions);", "self.route(actions.into_iter().rev().collect());"),
+    ("startNode", "FileRecordStore::open(&config.records_dir", "FileRecordStore::open(&config.installation_log"),
+    ("startKernel", "kernel.route(actions.clone())", "kernel.route(Vec::new())"),
+    ("signTimeout", "self.persist();", "if false { self.persist(); }"),
+    ("buildTimeout", "signer: me.index", "signer: 0"),
+    ("nativePrepareSigner", "fn public_key(&self)", "fn sign_prepare_override(&self) {} fn public_key(&self)"),
+    ("certifiedFor", "out.push(q.result)", "out.clear()"),
+    ("route", "for action in actions {", "for action in actions.into_iter().rev() {"),
+    ("effect", "self.exec.halted()", "None"),
+    ("send", "if !to.is_empty()", "if to.is_empty()"),
+    ("complete", "match result {", "match Ok(()) {"),
+    ("poll", "self.persist.next(now)", "self.persist.next(0)"),
+    ("dispatch", ".send((seq, write))", ".send((0, write))"),
+    ("runLoop", "kernel.complete(clock.now(), completion)", "drop(completion)"),
+    ("spawnWorkers", "Completion::Persisted { seq, result }", "Completion::Persisted { seq, result: Ok(()) }"),
+    ("workerAdmission", "let (sender, rx) = mpsc::channel();", "let (sender, _) = mpsc::channel(); let (_, rx) = mpsc::channel();"),
+    ("enqueueInput", "self.sender.send(input)?;", "drop(input);"),
+    ("perform", "Err(write)", "Ok(())"),
+    ("writeRecord", "self.durable_dir(&dir)?;", "let _ = self.durable_dir(&dir);"),
+    ("syncFile", "file.sync_all()", "Ok(())"),
+    ("appleSync", "file.sync_all()", "Ok(())"),
+    ("appleBarrier", "!= -1", "== -1"),
+    ("createDir", "parent.map_or(Ok(()), |parent| sync_dir(faults, parent))", "Ok(())"),
+    ("syncDir", "File::open(dir)?.sync_all()", "Ok(())"),
+])
+def test_changed_enclosing_method_invalidates_its_anchor(gate, live, key, original, changed):
+    path, owner, declaration = gate._WIRING[key]
+    text = (ROOT / path).read_text()
+    _, before = gate._item(text, gate._source_code(text), key, path, owner, declaration)
+    mutated = replace_one(text, before, replace_one(before, original, changed))
+    _, after = gate._item(mutated, gate._source_code(mutated), key, path, owner, declaration)
+    anchor = f"{path}::{declaration}"
+    with pytest.raises(ValueError, match="Review changes"):
+        gate.check_wiring({anchor: hashlib.sha256(after.encode()).hexdigest()}, {anchor: live[1][anchor]})
+
+
+@pytest.mark.parametrize(("key", "old", "new"), [
+    ("wireLimits", "impl WireMessage {", "#[cfg(test)] impl WireMessage {"),
+    ("lanePop", "impl Lane {", "#[cfg(any())] impl Lane {"),
+    ("route", "impl Kernel {", "#[cfg(test)] impl Kernel {"),
+    ("runLoop", "fn run_loop(", "mod alternate { fn run_loop("),
+    ("spawnWorkers", "impl<N, R, B, K, C, E> WorkerStart", "impl<N, R, B, K, C, E> ShadowWorkers"),
+    ("startNode", "impl Prepared {", "#[cfg(test)] impl Prepared {"),
+    ("writeRecord", "impl RecordStore for FileRecordStore", "impl RecordStore for ShadowRecordStore"),
+    ("perform", "pub fn perform<R, B>(", "#[cfg(any())] pub fn perform<R, B>("),
+    ("release", "pub fn release(", "#[cfg(test)] pub fn release("),
+    ("queueDone", "pub fn done(&mut self, seq:", "#[cfg(test)] pub fn done(&mut self, seq:"),
+    ("defaultPrepare", "pub trait Signer: Send + Sync {", "pub trait AlternativeSigner: Send + Sync {"),
+])
+def test_conditional_and_shadow_owners_rejected(gate, key, old, new):
+    path, owner, declaration = (gate._RULES | gate._WIRING)[key]
+    text = replace_one((ROOT / path).read_text(), old, new)
+    with pytest.raises(ValueError):
+        gate._item(text, gate._source_code(text), key, path, owner, declaration)
+
+
+def test_conditional_module_edges_rejected(gate):
+    for path, declarations in gate._BINDINGS.items():
+        text = (ROOT / path).read_text()
+        for edge in declarations:
+            # Keep the expected inner lint attribute, and insert an outer cfg right on the module.
+            old = edge.rsplit("]", 1)[-1].strip()
+            code = replace_one(text, old, "#[cfg(test)] " + old)
+            with pytest.raises(ValueError):
+                gate._declaration(gate._source_code(code), edge, None, path)
+
+
+@pytest.mark.parametrize(("path", "before", "after"), [
+    ("crates/iroha_sumeragi/src/message.rs", "availability_frames_mut, iter_mut, [mut];",
+     "availability_frames_mut, iter_mut, [];"),
+    ("crates/iroha_fs/src/unix.rs", '#[path = "apple_sync.rs"]', '#[path = "alternative.rs"]'),
+    ("crates/iroha_fs/src/lib.rs", '#[path = "unix.rs"]', '#[path = "alternative.rs"]'),
+    ("crates/iroha_fs/src/apple_sync.rs", "const F_BARRIERFSYNC: i32 = 85;", "const F_BARRIERFSYNC: i32 = 1;"),
+    ("crates/iroha_core/src/sumeragi/records.rs", 'const TEMP_SUFFIX: &str = "tmp";', 'const TEMP_SUFFIX: &str = "record";'),
+    ("crates/iroha_core/src/sumeragi/driver/startup.rs", "WorkerAdmission::new(&driver, &config, &start)?", "admit_another_worker(&driver, &config, &start)?"),
+])
+def test_changed_platform_and_worker_links_rejected(gate, path, before, after):
+    paths = set(gate._BINDINGS) | {link[0] for link in gate._BINDING_TOKENS.values()} | {gate.STARTUP}
+    texts = {p: (ROOT / p).read_text() for p in paths}
+    texts[path] = replace_one(texts[path], before, after)
+    with pytest.raises(ValueError):
+        gate._check_links(texts, {p: gate._source_code(text) for p, text in texts.items()})

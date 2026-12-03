@@ -1,4 +1,9 @@
-import Fastpq.Algebra
+import Fastpq.RootTables
+import Fastpq.NumeratorTransform
+import Fastpq.FieldBasis
+import Fastpq.HonestVerifier
+import Fastpq.Geometry
+import Fastpq.Quotient
 import Fastpq.QuerySampler
 import Fastpq.Examples
 import Lean

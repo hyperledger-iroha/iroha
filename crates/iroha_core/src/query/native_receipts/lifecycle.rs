@@ -3,7 +3,7 @@
 use super::*;
 use crate::state::{StorageReadOnly, WorldReadOnly};
 use iroha_data_model::{
-    runtime::definition::DefinitionDescriptorV1,
+    runtime::definition::{DefinitionDescriptorV1, DefinitionId, RootSelectionV1},
     sumeragi_finality::lifecycle_runtime::LifecycleRuntimeProofV1,
 };
 
@@ -220,6 +220,16 @@ fn short_view<'a>(
     }
 }
 
+/// Resolve the lifecycle bundle, authenticating the optional Parliament owner against this
+/// release's composition for the selected services.
+fn lifecycle_implementation(selection: &RootSelectionV1) -> Option<DefinitionId> {
+    let (owner, parliament) = iroha_data_model::runtime::lifecycle_binding_owners(selection)?;
+    let expected = crate::runtime::release_catalog()
+        .ok()?
+        .parliament_binding_owner(selection.services_profile);
+    (parliament == expected).then_some(owner)
+}
+
 /// Produce the exact scheduled-witness JSON using this State's verified prefix ladder.
 ///
 /// No World view spans native history work. Every cut borrows its paid native proof,
@@ -284,22 +294,9 @@ pub fn lifecycle_activation_witness_owned(
                 "current selection has no supported lifecycle capture",
             ));
         }
-        let implementation_id = selection
-            .bindings
-            .first()
-            .ok_or(LifecycleWitnessReadError::Invalid(
-                "lifecycle selection has no bindings",
-            ))?
-            .implementation;
-        if selection
-            .bindings
-            .iter()
-            .any(|binding| binding.implementation != implementation_id)
-        {
-            return Err(LifecycleWitnessReadError::Invalid(
-                "lifecycle witness requires one complete native bundle",
-            ));
-        }
+        let implementation_id = lifecycle_implementation(selection).ok_or(
+            LifecycleWitnessReadError::Invalid("unsupported lifecycle binding owners"),
+        )?;
         let implementation =
             definitions
                 .get(&implementation_id)
@@ -491,18 +488,8 @@ fn lifecycle_activation_witness(
     }) {
         return Err("current selection has no supported lifecycle capture".into());
     }
-    let implementation_id = selection
-        .bindings
-        .first()
-        .ok_or("lifecycle selection has no bindings")?
-        .implementation;
-    if selection
-        .bindings
-        .iter()
-        .any(|binding| binding.implementation != implementation_id)
-    {
-        return Err("lifecycle witness requires one complete native bundle".into());
-    }
+    let implementation_id =
+        lifecycle_implementation(selection).ok_or("unsupported lifecycle binding owners")?;
     let implementation = definitions
         .get(&implementation_id)
         .ok_or("missing lifecycle implementation")?;
@@ -719,6 +706,123 @@ mod tests {
                 AllocationRefusal::DemandOverflow,
             ))
             .is_local_refusal()
+        );
+    }
+
+    /// Stage approved records while the fixture still has a World-only commitment. Each
+    /// native activation updates its own certified cut, including the keyed State import.
+    fn certified_taira_bootstrap() -> (CertifiedTestChain, RootSelectionV1) {
+        use crate::runtime::{
+            catalog::additions, ironwood::test_activation::schedule_change, keyed_state,
+            state_scope_permission,
+        };
+
+        let catalog = crate::runtime::release_catalog().unwrap();
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(crate::state::World::new(), 1000))
+                .unwrap();
+        let network = chain.network_id();
+        let mut selection = catalog
+            .clone()
+            .lifecycle_successor(&catalog.ironwood.as_ref().unwrap().selection)
+            .unwrap();
+        chain.select_runtime_for_testing(1001, &selection);
+        chain.commit_at(1001, Vec::new());
+        let mut published: std::collections::BTreeMap<_, _> = chain
+            .state()
+            .view()
+            .world()
+            .runtime_definitions()
+            .iter()
+            .map(|(id, descriptor)| (*id, descriptor.clone()))
+            .collect();
+        for height in 4..=7 {
+            let change = match height {
+                4 | 5 => {
+                    keyed_state::next_change_set(network, &selection, &published, height, [1; 32])
+                        .unwrap()
+                }
+                6 => state_scope_permission::activation(
+                    &selection, &published, network, height, [1; 32],
+                )
+                .unwrap(),
+                _ => {
+                    assert_eq!(
+                        selection.id().unwrap(),
+                        iroha_data_model::runtime::taira_read_scope::SCOPED_SUCCESSOR
+                    );
+                    catalog
+                        .activation(
+                            additions::PARLIAMENT_ANONYMOUS.module,
+                            &selection,
+                            &published,
+                            network,
+                            height,
+                            [1; 32],
+                        )
+                        .unwrap()
+                }
+            };
+            let applied = change.apply(&selection, &published).unwrap();
+            schedule_change(&chain, 1002, change);
+            selection = applied.selection;
+            published.extend(applied.published);
+        }
+        for height in 3..=9 {
+            chain.commit_at(999 + height, Vec::new());
+        }
+        assert_eq!(*chain.state().view().world().runtime_selection(), selection);
+        (chain, selection)
+    }
+
+    #[test]
+    fn scoped_taira_bootstrap_produces_a_lifecycle_witness_with_the_parliament_owner() {
+        use iroha_data_model::runtime::lifecycle_binding_owners;
+
+        let catalog = crate::runtime::release_catalog().unwrap();
+        let (chain, selection) = certified_taira_bootstrap();
+        let (owner, parliament) = lifecycle_binding_owners(&selection).unwrap();
+        let parliament = parliament.unwrap();
+
+        let mut unrelated = selection.clone();
+        unrelated
+            .bindings
+            .iter_mut()
+            .find(|binding| binding.implementation == owner)
+            .unwrap()
+            .implementation = parliament;
+        assert_eq!(lifecycle_implementation(&unrelated), None);
+        let mut impostor = selection.clone();
+        for binding in &mut impostor.bindings {
+            if binding.implementation == parliament {
+                binding.implementation = catalog.lifecycle.bindings[0].implementation;
+            }
+        }
+        let foreign = catalog.lifecycle.bindings[0].implementation;
+        *impostor
+            .active
+            .iter_mut()
+            .find(|id| **id == parliament)
+            .unwrap() = foreign;
+        impostor.active.sort_unstable();
+        assert_eq!(
+            lifecycle_binding_owners(&impostor),
+            Some((owner, Some(foreign)))
+        );
+        assert_eq!(lifecycle_implementation(&impostor), None);
+
+        let frames = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
+        let paid = paid_read(chain.state(), &frames, 8, 9, 32 * 1024 * 1024, false, false).unwrap();
+        let oracle = lifecycle_activation_witness(&chain.state().view(), 8, 9).unwrap();
+        assert_same_witness(paid.as_ref(), &oracle);
+        let value: norito::json::Value = norito::json::from_json(&oracle).unwrap();
+        assert_eq!(
+            value["selection"],
+            norito::json::to_value(&selection).unwrap()
+        );
+        assert_eq!(
+            value["implementation"],
+            norito::json::to_value(&catalog.definitions[&owner]).unwrap()
         );
     }
 

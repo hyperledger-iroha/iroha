@@ -15,6 +15,7 @@ pub(crate) mod source_prefix_lengths;
 pub(crate) mod source_reservation;
 pub(crate) use source_capture::FastpqSourceTranscriptUsage;
 mod source_context;
+mod transfer_digest_plan;
 pub use quantity_statement::{
     FastpqQuantityStatement, quantity_statement_from_finalized_transcripts,
 };
@@ -28,6 +29,7 @@ pub(crate) use source_context::{FastpqBlockStartSourceContext, FastpqSourceCaptu
 pub use source_context::{
     FastpqCapturedSourceRoute, FastpqCapturedTranscriptSource, FastpqSourceCaptureError,
 };
+pub(crate) use transfer_digest_plan::PreparedTransferDigests;
 #[cfg(test)]
 mod digest_backend_tests;
 #[cfg(test)]
@@ -47,7 +49,6 @@ use iroha_config::parameters::actual::FastpqExecutionMode;
 #[cfg(any(test, feature = "fastpq-gpu"))]
 use iroha_config::parameters::actual::{Fastpq, FastpqPoseidonMode};
 use iroha_crypto::Hash;
-#[cfg(test)]
 use iroha_data_model::account::AccountId;
 #[cfg(test)]
 use iroha_data_model::fastpq::{FastpqPublicTransferStatementV1, FastpqPublicTransferTranscriptV1};
@@ -268,12 +269,19 @@ pub(crate) fn poseidon_preimage_digest_with_scratch(
     batch_hash: &Hash,
     scratch: &mut PoseidonDigestScratch,
 ) -> Hash {
-    scratch.words.clear();
-    scratch
-        .words
-        .reserve(POSEIDON_DIGEST_WORDS_PER_TRANSCRIPT_HINT);
-    append_transfer_digest_words(&mut scratch.words, delta, batch_hash);
-    Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(&scratch.words))
+    Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(
+        scratch.pack(delta, batch_hash),
+    ))
+}
+
+impl PoseidonDigestScratch {
+    fn pack(&mut self, delta: &TransferDeltaTranscript, call: &Hash) -> &[u64] {
+        self.words.clear();
+        self.words
+            .reserve(POSEIDON_DIGEST_WORDS_PER_TRANSCRIPT_HINT);
+        append_transfer_digest_words(&mut self.words, delta, call);
+        &self.words
+    }
 }
 #[inline]
 fn append_encoded_words<W, T>(writer: &mut W, value: &T)
@@ -358,11 +366,29 @@ fn append_transfer_digest_words(
     delta: &TransferDeltaTranscript,
     batch_hash: &Hash,
 ) {
+    append_transfer_fields(
+        words,
+        &delta.from_account,
+        &delta.to_account,
+        &delta.asset_definition,
+        &delta.amount,
+        batch_hash,
+    );
+}
+
+fn append_transfer_fields(
+    words: &mut Vec<u64>,
+    from: &AccountId,
+    to: &AccountId,
+    asset: &AssetDefinitionId,
+    amount: &Quantity,
+    batch_hash: &Hash,
+) {
     let mut packer = PoseidonWordPacker::new(words);
-    append_encoded_words(&mut packer, &delta.from_account);
-    append_encoded_words(&mut packer, &delta.to_account);
-    append_encoded_words(&mut packer, &delta.asset_definition);
-    append_encoded_words(&mut packer, &delta.amount);
+    append_encoded_words(&mut packer, from);
+    append_encoded_words(&mut packer, to);
+    append_encoded_words(&mut packer, asset);
+    append_encoded_words(&mut packer, amount);
     packer.update(batch_hash.as_ref());
     packer.finish();
 }
@@ -526,6 +552,14 @@ pub(crate) fn finalize_transfer_transcript_digests_in_map_with_pending(
     for entries in transcripts.values() {
         debug_assert_precomputed_transfer_transcript_digests(entries);
     }
+    fill_missing_transfer_digests_in_map(transcripts, pending);
+}
+
+/// Fill only absent singleton digests after the caller has checked supplied values.
+pub(crate) fn fill_missing_transfer_digests_in_map(
+    transcripts: &mut BTreeMap<Hash, Vec<TransferTranscript>>,
+    pending: Option<PendingTransferTranscriptDigests>,
+) {
     let digest_count = transcripts
         .values()
         .map(|entries| missing_single_delta_transcript_count(entries))
@@ -734,18 +768,7 @@ fn finalize_transfer_transcript_digest_with_scratch(
     let [delta] = transcript.deltas.as_slice() else {
         return;
     };
-    if let Some(existing) = transcript.poseidon_preimage_digest {
-        #[cfg(debug_assertions)]
-        {
-            let canonical =
-                poseidon_preimage_digest_with_scratch(delta, &transcript.batch_hash, scratch);
-            debug_assert_eq!(
-                existing, canonical,
-                "precomputed FASTPQ transfer transcript digest must match canonical digest",
-            );
-        }
-        #[cfg(not(debug_assertions))]
-        let _ = existing;
+    if transcript.poseidon_preimage_digest.is_some() {
         return;
     }
     let digest = poseidon_preimage_digest_with_scratch(delta, &transcript.batch_hash, scratch);
@@ -783,31 +806,33 @@ fn debug_assert_precomputed_transfer_transcript_digests(transcripts: &[TransferT
 ///
 /// This check never repairs or mutates a supplied digest. Missing digests retain
 /// the existing finalizer path; the strict producer owns multi-delta digest policy.
-/// Canonical CPU hashing is intentional here, independently of acceleration mode.
+/// Supplied values must match the CPU digest of the exact preimage. Returns true
+/// when the finalizer still owes a missing singleton.
 ///
 /// # Errors
 /// Rejects a supplied single-delta digest that differs from its canonical preimage.
 pub(crate) fn validate_precomputed_transfer_transcript_digests_in_map(
     transcripts: &BTreeMap<Hash, Vec<TransferTranscript>>,
-) -> Result<(), String> {
+    prepared: &PreparedTransferDigests,
+) -> Result<bool, String> {
+    let mut missing = false;
     let mut scratch = PoseidonDigestScratch::default();
     for transcript in transcripts.values().flatten() {
         let Some(existing) = transcript.poseidon_preimage_digest else {
+            missing |= is_single_delta_transcript(transcript);
             continue;
         };
         let [delta] = transcript.deltas.as_slice() else {
             continue;
         };
-        if existing
-            != poseidon_preimage_digest_with_scratch(delta, &transcript.batch_hash, &mut scratch)
-        {
+        if existing != prepared.digest(delta, &transcript.batch_hash, &mut scratch) {
             return Err(
                 "FASTPQ precomputed transfer transcript digest differs from its canonical preimage"
                     .into(),
             );
         }
     }
-    Ok(())
+    Ok(missing)
 }
 /// Build a FASTPQ public input template for the supplied block witness.
 #[must_use]
@@ -1077,6 +1102,8 @@ where
                 .map_err(|source| TranscriptBatchError::TransferWitness { source })?,
         )
     };
+    #[cfg(debug_assertions)]
+    debug_assert_precomputed_transfer_transcript_digests(&transcripts);
     finalize_transfer_transcripts_serial(&mut transcripts);
     let mut batch = TransitionBatch::new(parameter_set, public_inputs_from_dto(&public_inputs));
     if let Some((old_root, new_root)) = transfer_roots {

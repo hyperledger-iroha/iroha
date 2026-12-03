@@ -5,6 +5,8 @@ instruction unless a section says otherwise; none was reproduced in a running no
 
 ## Controller replacement moves a permanent reserve out of its custody protection
 
+**Source review** on 2026-12-02 at `09fb4c9460`. The existing Orchard reserve test covers a separate custody type. The three reserve types in this finding still lack a recorded executor result. [Reserve-specific guard test](../../../crates/iroha_core/src/smartcontracts/isi/multisig.rs#L5819)
+
 `rekey_account_id` (`crates/iroha_core/src/smartcontracts/isi/multisig.rs:508`) carries every
 balance of the old identity to the new one. Account removal refuses a SoraFS reserve custody
 account, a KAGEMUSHA reserve account and an SCCP route escrow

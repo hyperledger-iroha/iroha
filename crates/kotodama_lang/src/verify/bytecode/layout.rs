@@ -286,10 +286,14 @@ impl Layout {
                     .map(|variant| variant.code)
                     .collect(),
             ),
+            EntrypointValueTypeNodeV1::List(node) => Self::List {
+                element: Box::new(Self::take_entry(rest)?),
+                capacity: node.capacity,
+            },
             // Admission refuses cursors in events.
-            EntrypointValueTypeNodeV1::List(_) | EntrypointValueTypeNodeV1::StateCursor(_) => {
+            EntrypointValueTypeNodeV1::StateCursor(_) => {
                 return Err(Unsupported::new(
-                    "lists in an event are not compared with bytecode",
+                    "a cursor in an event is not compared with bytecode",
                 ));
             }
         })
@@ -511,12 +515,14 @@ mod tests {
         };
         assert_eq!(len, Poly::zero());
         assert_eq!(items.len(), 3);
-        // Lists in an event payload stay outside the comparison.
+        // An event payload holds the same allocation.
         let event = [
             Entry::List(ivm_abi::entrypoint::EntrypointListTypeNodeV1 { capacity: 3 }),
+            Entry::Tuple(2),
             Entry::Leaf(EntrypointValueKindV1::Int),
+            Entry::Leaf(EntrypointValueKindV1::Bool),
         ];
-        assert!(Layout::of_entry(&event).is_err());
+        assert_eq!(Layout::of_entry(&event), Ok(expected.clone()));
     }
 
     #[test]

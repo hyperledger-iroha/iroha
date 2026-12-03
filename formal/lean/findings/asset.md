@@ -2,6 +2,8 @@
 
 ## A payment fee can have the wrong local post-balance when its two keys coincide
 
+**Source review** on 2026-12-02 at `09fb4c9460`. Retail enrollment rejects the current treasury. That guard constrains which wallets can enroll under a given policy. The balance after transaction finalization with coincident keys remains unverified. [Enrollment guard](../../../crates/iroha_core/src/retail_fee.rs#L912)
+
 The customer fee finalizer reads both balances before its two assignments. It writes the payer's pre-balance minus the fee, then the treasury's pre-balance plus the fee. When both keys denote the same holding, the second assignment replaces the first. For example, in the local arithmetic model a shared balance of 10 minor units and a fee of 1 leave 11 units where a self-movement should leave 10. The checked bounds permit both assignments. [Rust fee assignments](../../../crates/iroha_core/src/retail_fee.rs#L1298)
 
 `Payment.fee_key_alias_counterexample` proves this local disagreement for every positive, funded fee whose credited balance fits in `u64`. `Payment.disjoint_fee_writes_conserve` gives the conservation equation on distinct keys. These results concern the balances at the assignment ports. Acceptance of a transaction with coincident keys through contract execution, reward processing, and the block evidence checks remains unproved. [Lean proofs](../Iroha/Isi/Asset/FeeWriteOrder.lean)

@@ -3698,7 +3698,7 @@ impl Iroha {
                 Some(handle)
             }
         };
-        let da_relay_period = config.transaction_gossiper.gossip_period;
+        let da_relay_period = config.transaction_gossiper.da_relay_period();
         let tx_gossiper = if emergency_fast {
             iroha_logger::warn!(
                 "emergency Fast startup did not launch the transaction-gossip actor"

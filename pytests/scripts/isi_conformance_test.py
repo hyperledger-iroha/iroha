@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -72,14 +75,39 @@ def test_malformed_vectors_are_rejected():
 
 
 def test_the_rust_test_reads_every_committed_file():
-    committed = {path.name for path in isi_conformance.VECTORS.glob("*.json")}
+    committed = set(isi_conformance.owned_files())
     assert committed
     assert committed <= isi_conformance.rust_files()
 
 
+def test_other_tools_vector_files_are_not_this_checkers(tmp_path, monkeypatch):
+    monkeypatch.setattr(isi_conformance, "VECTORS", tmp_path)
+    (tmp_path / "mine.json").write_text(isi_conformance.render(vectors(case("x", OK))))
+    (tmp_path / "other.json").write_text('{"closures": []}\n')
+    (tmp_path / "broken.json").write_text("not json")
+    assert set(isi_conformance.owned_files()) == {"mine.json"}
+
+
 def test_committed_files_are_well_formed():
-    for path in isi_conformance.VECTORS.glob("*.json"):
-        text = path.read_text(encoding="utf-8")
+    for name, text in isi_conformance.owned_files().items():
         content = json.loads(text)
-        assert isi_conformance.shape_problems(path.name, content) == []
+        assert isi_conformance.shape_problems(name, content) == []
         assert isi_conformance.render(content) == text
+
+
+def test_failed_export_names_the_model_case(monkeypatch):
+    result = subprocess.CompletedProcess([], 1, "test/mint: wrong registered model", "")
+    monkeypatch.setattr(isi_conformance.subprocess, "run", lambda *args, **kwargs: result)
+    with pytest.raises(isi_conformance.ConformanceError, match="test/mint: wrong registered model"):
+        isi_conformance.export(build=False)
+
+
+def test_daily_lease_vectors_straddle_the_replay_clock():
+    content = json.loads((isi_conformance.VECTORS / "daily_limits.json").read_text())
+    cases = {row["name"]: row for row in content["cases"]}
+    expired = cases["daily/expired-at-block-time"]
+    live = cases["daily/one-ms-before-expiry"]
+    assert expired["setup"]["daily_aliases"][0]["expires_ms"] == expired["block_time_ms"]
+    assert expired["outcome"] == {"err": "policy"}
+    assert live["setup"]["daily_aliases"][0]["expires_ms"] == live["block_time_ms"] + 1
+    assert live["outcome"]["ok"]["controls"]

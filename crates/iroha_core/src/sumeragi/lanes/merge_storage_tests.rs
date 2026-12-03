@@ -16,6 +16,7 @@ struct OriginalFailure;
     reason = "Independent storage fault axes are combined by these test fixtures."
 )]
 struct Source {
+    tip: u64,
     wait_error: bool,
     read_error: bool,
     available: bool,
@@ -28,7 +29,7 @@ impl LaneBlockSource for Source {
         _: LaneId,
         _: &[u8; 32],
     ) -> Result<Option<u64>, crate::execution_attempt::ExecutionAttemptError<io::Error>> {
-        Ok(Some(1))
+        Ok(Some(self.tip))
     }
     fn block(
         &self,
@@ -148,6 +149,7 @@ fn wait_and_read_errors_preserve_original_io_source_including_would_block() {
     ] {
         for wait_error in [true, false] {
             let source = Source {
+                tip: 1,
                 wait_error,
                 read_error: !wait_error,
                 available: true,
@@ -181,6 +183,7 @@ fn wait_and_read_errors_preserve_original_io_source_including_would_block() {
 fn absence_invalid_reference_and_byzantine_certified_batch_remain_distinct() {
     let (merge, lanes, policy) = inputs();
     let source = Source {
+        tip: 1,
         wait_error: false,
         read_error: false,
         available: false,
@@ -259,4 +262,55 @@ fn absence_invalid_reference_and_byzantine_certified_batch_remain_distinct() {
             .wait_for(merge.lane, &merge.incarnation, 1, Duration::ZERO)
             .unwrap()
     );
+}
+
+#[test]
+fn final_representable_lane_height_can_be_merged_only_once() {
+    let (mut merge, mut lanes, policy) = inputs();
+    merge.from = u64::MAX;
+    merge.to = u64::MAX;
+    let source = Source {
+        tip: u64::MAX,
+        wait_error: false,
+        read_error: false,
+        available: true,
+        block: true,
+        kind: io::ErrorKind::Other,
+    };
+    let mut world = crate::state::World::new();
+    world
+        .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+            policy.clone().into_custom_parameter(),
+        ))
+        .unwrap();
+    let state = State::new_for_testing(
+        world,
+        crate::kura::Kura::blank_kura_for_testing(),
+        crate::query::store::LiveQueryStore::start_test(),
+    );
+    for frontier in [u64::MAX - 1, u64::MAX] {
+        let mut next = state.world.block();
+        lanes.lanes[0].merged.height = frontier;
+        *next.sumeragi_lanes.get_mut() = lanes.clone();
+        next.commit();
+        let view = state.view();
+        let mut request = ProposalReadScope::new();
+        let selected = propose(&view, &source, 3, &mut request).unwrap();
+        let loaded = load(
+            &[merge],
+            view.world().sumeragi_lanes(),
+            &policy,
+            3,
+            &source,
+            Duration::ZERO,
+            &request,
+        );
+        if frontier == u64::MAX {
+            assert!(selected.merges.is_empty());
+            assert!(matches!(loaded, Err(MergeError::Invalid(_))));
+        } else {
+            assert_eq!(selected.merges, [merge]);
+            assert_eq!(loaded.unwrap().len(), 1);
+        }
+    }
 }

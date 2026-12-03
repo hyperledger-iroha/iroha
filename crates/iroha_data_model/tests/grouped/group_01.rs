@@ -16,6 +16,8 @@ mod axt_envelope_fixture;
 mod axt_proof_envelope;
 #[path = "../ballot_proof_json.rs"]
 mod ballot_proof_json;
+#[path = "../fastpq_amx_formal.rs"]
+mod fastpq_amx_formal;
 #[path = "../ballot_proof_roundtrip.rs"]
 mod ballot_proof_roundtrip;
 #[path = "../blockheader_roundtrip.rs"]
@@ -56,3 +58,5 @@ mod mintable_json;
 mod model_derive_repro;
 #[path = "../native_evidence_codec.rs"]
 mod native_evidence_codec;
+#[path = "../parliament_upgrade_formal.rs"]
+mod parliament_upgrade_formal;

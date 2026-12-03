@@ -1164,24 +1164,10 @@ where
             [o(1), o(1), plus(&o(3), &constant(vec![C::b(); n_p]))],
         ];
         if self.complete() {
-            pv.extend((0..5).map(|_| vec![Fb::<C>::ZERO; n_p]));
-            for i in 0..np {
-                let x = pv[0][i];
-                let y = pv[1][i];
-                pv[5][i] = if x == Fb::<C>::ZERO {
-                    one
-                } else {
-                    Fb::<C>::ZERO
-                };
-                pv[6][i] = Option::<Fb<C>>::from(x.invert()).unwrap_or(Fb::<C>::ZERO);
-                pv[7][i] = if y == Fb::<C>::ZERO {
-                    one
-                } else {
-                    Fb::<C>::ZERO
-                };
-                pv[8][i] = Option::<Fb<C>>::from(y.invert()).unwrap_or(Fb::<C>::ZERO);
-                pv[9][i] = pv[5][i] * pv[7][i];
-            }
+            let [zx, ix] = complete::zero_flags_and_inverses(pv[0][..np].iter().copied(), n_p);
+            let [zy, iy] = complete::zero_flags_and_inverses(pv[1][..np].iter().copied(), n_p);
+            let identity = zx.iter().zip(&zy).map(|(&x, &y)| x * y).collect();
+            pv.extend([zx, ix, zy, iy, identity]);
             prow[2][2] = plus(&prow[2][2], &scaled(&o(9), -C::b()));
             for (v, z, inv) in [(0, 5, 6), (1, 7, 8)] {
                 prow.push([o(v), o(z), vec![]]);
@@ -1643,27 +1629,28 @@ where
             let count = self.soft_equal.len();
             let rho = bits_for(count);
             let n = 1usize << rho;
-            let mut values = vec![vec![Fb::<C>::ZERO; n]; 6];
             let left: Vec<_> = (0..n)
                 .map(|r| self.soft_equal.get(r).map(|(l, _, _)| *l))
                 .collect();
             let right: Vec<_> = (0..n)
                 .map(|r| self.soft_equal.get(r).map(|(_, r, _)| *r))
                 .collect();
-            for (i, (l, r, ai)) in self.soft_equal.iter().enumerate() {
-                for (cell, z, inv) in [(8, 1, 2), (9, 3, 4)] {
-                    let d = w.arrays[adds].values[cell][*l] - w.arrays[adds].values[cell][*r];
-                    values[z][i] = if d == Fb::<C>::ZERO {
-                        one
-                    } else {
-                        Fb::<C>::ZERO
-                    };
-                    values[inv][i] = Option::<Fb<C>>::from(d.invert()).unwrap_or(Fb::<C>::ZERO);
-                }
-                values[5][i] = values[1][i] * values[3][i];
-                values[0][i] = values[5][i]
-                    * (one - ai.map_or(Fb::<C>::ZERO, |a| w.arrays[points].values[9][a]));
+            let differences = |cell: usize| {
+                let column = &w.arrays[adds].values[cell];
+                self.soft_equal
+                    .iter()
+                    .map(move |(l, r, _)| column[*l] - column[*r])
+            };
+            let [zx, ix] = complete::zero_flags_and_inverses(differences(8), n);
+            let [zy, iy] = complete::zero_flags_and_inverses(differences(9), n);
+            let mut equal = vec![Fb::<C>::ZERO; n];
+            let mut valid = vec![Fb::<C>::ZERO; n];
+            for (i, (_, _, ai)) in self.soft_equal.iter().enumerate() {
+                equal[i] = zx[i] * zy[i];
+                valid[i] =
+                    equal[i] * (one - ai.map_or(Fb::<C>::ZERO, |a| w.arrays[points].values[9][a]));
             }
+            let values = vec![valid, zx, ix, zy, iy, equal];
             let mut rows = vec![];
             for (cell, z, inv) in [(8, 1, 2), (9, 3, 4)] {
                 let d = plus(

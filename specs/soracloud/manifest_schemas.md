@@ -228,7 +228,9 @@ Validation rejects unsupported versions with
     directory, including directories implied by file paths. For example,
     `App/main` and `app/config` conflict. The bundle writer checks this
     before emitting bytes, and the host checks it before publishing the
-    extracted tree.
+    extracted tree. Extraction streams into private staging. Publication
+    requires a valid gzip footer, end of input immediately after that member,
+    and compliance with both compressed and decoded byte ceilings.
   - Every admitted Inrou guest-image profile must carry one concrete,
     validation-complete `published_artifact` reference. Missing and JSON `null`
     artifact representations are not V1 wire values. Its canonical

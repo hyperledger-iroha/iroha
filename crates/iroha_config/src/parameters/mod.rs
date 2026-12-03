@@ -6,6 +6,7 @@ pub mod inrou_startup_probe;
 pub mod user;
 use iroha_primitives::production_identity::has_reserved_nonproduction_component_v1;
 use url::{Host, Url};
+const MIN_TIMER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 /// Reason a runtime-provider handle cannot identify a production adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProductionRuntimeHandleError {

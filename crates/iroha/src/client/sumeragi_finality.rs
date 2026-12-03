@@ -74,7 +74,7 @@ fn provider_discovery_unavailability_requires_the_exact_http_status_and_error_en
 ///
 /// This is untrusted transport ownership, not authenticated finality. It has no public
 /// constructor, byte accessor or codec implementation. Move it into an admitted native
-/// worker with the original operation custody before calling [`Self::decode_checked`].
+/// worker with the original operation custody before decoding or verifying the proof.
 pub struct SumeragiFinalityProofResponse {
     client: Client,
     response: Response<Vec<u8>>,
@@ -99,9 +99,50 @@ impl SumeragiFinalityProofResponse {
     pub fn decode_checked(
         self,
     ) -> Result<iroha_data_model::sumeragi_finality::SumeragiFinalityProof> {
+        let proof = self.decode_envelope()?;
+        proof.decode_checked(self.scope.into())?;
         self.client.ensure_activation_evidence_deadline()?;
-        self.client
-            .decode_sumeragi_finality_proof_response(&self.response, self.height, self.scope)
+        Ok(proof)
+    }
+
+    /// Authenticate the exact requested successor and return both its original proof and block.
+    /// The contiguous verifier checks the embedded block, roots, committee and certificate in
+    /// one pass. Its prefix advances only after the original request deadline check succeeds.
+    ///
+    /// # Errors
+    /// Refuses a different scope, malformed response, wrong height, invalid proof or expired read.
+    pub fn verify_next(
+        self,
+        verifier: &mut iroha_data_model::sumeragi_finality::SumeragiFinalityVerifier,
+    ) -> Result<(
+        iroha_data_model::sumeragi_finality::SumeragiFinalityProof,
+        iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock,
+    )> {
+        if self.scope != verifier.root_scope() {
+            return Err(eyre!("finality response scope differs from the verifier"));
+        }
+        let proof = self.decode_envelope()?;
+        let block = verifier
+            .verify_before_publish(&proof, || self.client.ensure_activation_evidence_deadline())?;
+        Ok((proof, block))
+    }
+
+    fn decode_envelope(
+        &self,
+    ) -> Result<iroha_data_model::sumeragi_finality::SumeragiFinalityProof> {
+        self.client.ensure_activation_evidence_deadline()?;
+        let proof: iroha_data_model::sumeragi_finality::SumeragiFinalityProof =
+            Client::decode_canonical_norito_response(
+                &self.response,
+                SUMERAGI_FINALITY_RESPONSE_MAX_BYTES,
+                "sumeragi.finality_proof.read",
+            )?;
+        if proof.height() != self.height.get() {
+            return Err(eyre!(
+                "current finality proof differs from requested height"
+            ));
+        }
+        Ok(proof)
     }
 }
 
@@ -633,6 +674,20 @@ impl Client {
         height: NonZeroU64,
         expected_scope: iroha_data_model::block::consensus::SumeragiRootScope,
     ) -> Result<iroha_data_model::sumeragi_finality::SumeragiFinalityProof> {
+        self.read_sumeragi_finality_proof_response(height, expected_scope)?
+            .decode_checked()
+    }
+
+    /// Fetch bounded finality evidence for the selected height and root scope. The response
+    /// retains the request deadline for structural decoding or contiguous verification.
+    ///
+    /// # Errors
+    /// Original compatibility, deadline or bounded transport failure.
+    pub fn read_sumeragi_finality_proof_response(
+        &self,
+        height: NonZeroU64,
+        expected_scope: iroha_data_model::block::consensus::SumeragiRootScope,
+    ) -> Result<SumeragiFinalityProofResponse> {
         self.ensure_data_model_compatibility()?;
         let path = iroha_torii_shared::route_catalog::sumeragi::BRIDGE_FINALITY
             .path()
@@ -643,7 +698,12 @@ impl Client {
             None,
             ActivationEvidenceReadAuth::Public,
         )?;
-        self.decode_sumeragi_finality_proof_response(&response, height, expected_scope)
+        Ok(SumeragiFinalityProofResponse {
+            client: self.clone(),
+            response,
+            height,
+            scope: expected_scope,
+        })
     }
 
     /// Fetch the same structurally checked proof using this context's async transport.
@@ -692,29 +752,6 @@ impl Client {
             height,
             scope: expected_scope,
         })
-    }
-
-    /// One height, scope and bounded canonical-codec gate for either transport capability.
-    fn decode_sumeragi_finality_proof_response(
-        &self,
-        response: &Response<Vec<u8>>,
-        height: NonZeroU64,
-        expected_scope: iroha_data_model::block::consensus::SumeragiRootScope,
-    ) -> Result<iroha_data_model::sumeragi_finality::SumeragiFinalityProof> {
-        let proof: iroha_data_model::sumeragi_finality::SumeragiFinalityProof =
-            Self::decode_canonical_norito_response(
-                response,
-                SUMERAGI_FINALITY_RESPONSE_MAX_BYTES,
-                "sumeragi.finality_proof.read",
-            )?;
-        if proof.height() != height.get() {
-            return Err(eyre!(
-                "current finality proof differs from requested height"
-            ));
-        }
-        proof.decode_checked(expected_scope.into())?;
-        self.ensure_activation_evidence_deadline()?;
-        Ok(proof)
     }
 
     /// Fetch 1 to 64 consecutive canonical full proofs under this client's original deadline.
@@ -949,11 +986,8 @@ impl Client {
         height: NonZeroU64,
         verifier: &mut iroha_data_model::sumeragi_finality::SumeragiFinalityVerifier,
     ) -> Result<iroha_data_model::sumeragi_finality::SumeragiFinalityProof> {
-        let proof = self.get_sumeragi_finality_proof(height, verifier.root_scope())?;
-        let mut candidate = verifier.clone();
-        candidate.verify(&proof)?;
-        self.ensure_activation_evidence_deadline()?;
-        *verifier = candidate;
-        Ok(proof)
+        self.read_sumeragi_finality_proof_response(height, verifier.root_scope())?
+            .verify_next(verifier)
+            .map(|(proof, _)| proof)
     }
 }

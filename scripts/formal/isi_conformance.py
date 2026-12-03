@@ -8,7 +8,9 @@ keeps the committed vectors equal to what the current models compute. It fails w
 
 * a vector file of `formal/lean/vectors/` differs from the export of the current models (run with
   `--write` after changing a model or a case, then run the Rust test);
-* a file is committed that no case module produces, or a produced file is missing;
+* a file is committed that no case module produces, or a produced file is missing (a file of
+  `formal/lean/vectors/` is this checker's when it carries the conformance schema; other tools keep
+  their own vector files there and are left alone);
 * the Rust test does not read every vector file;
 * a file is malformed: a wrong schema, a repeated case name, or an outcome that is neither a
   refusal class nor a successor world.
@@ -36,10 +38,17 @@ SUCCESSOR = {
     "balances",
     "controls",
     "metadata",
+    "domains",
+    "definition_owners",
+    "registry_entities",
+    "ownership_rows",
     "nft_metadata",
+    "registry_metadata",
+    "active_triggers",
     "nfts",
     "permissions",
     "roles",
+    "role_definitions",
     "supplies",
 }
 ERRORS = {
@@ -66,10 +75,12 @@ def export(build: bool) -> dict[str, dict]:
     done = subprocess.run(
         ["lake", "env", "lean", "tools/Conformance.lean"],
         cwd=LEAN,
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
     )
+    if done.returncode:
+        raise ConformanceError(f"Lean vector export failed:\n{done.stdout}{done.stderr}")
     for line in done.stdout.splitlines():
         if line.startswith("{"):
             return json.loads(line)
@@ -115,6 +126,20 @@ def rust_files() -> set[str]:
     return {Path(path).name for path in re.findall(r'"formal/lean/vectors/([^"]+)"', match.group(1))}
 
 
+def owned_files() -> dict[str, str]:
+    """The committed vector files of this checker: those that carry its schema."""
+    owned = {}
+    for path in sorted(VECTORS.glob("*.json")):
+        text = path.read_text(encoding="utf-8")
+        try:
+            content = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(content, dict) and content.get("schema") == SCHEMA:
+            owned[path.name] = text
+    return owned
+
+
 def problems_of(produced: dict[str, dict], committed: dict[str, str], read: set[str]) -> list[str]:
     """Differences between the export, the committed files and the Rust test."""
     problems = []
@@ -143,12 +168,12 @@ def main(argv: list[str] | None = None) -> int:
     produced = export(build=not options.no_build)
     if options.write:
         VECTORS.mkdir(exist_ok=True)
-        for stale in VECTORS.glob("*.json"):
-            if stale.name not in produced:
-                stale.unlink()
+        for stale in owned_files():
+            if stale not in produced:
+                (VECTORS / stale).unlink()
         for name, content in produced.items():
             (VECTORS / name).write_text(render(content), encoding="utf-8")
-    committed = {path.name: path.read_text(encoding="utf-8") for path in VECTORS.glob("*.json")}
+    committed = owned_files()
     problems = problems_of(produced, committed, rust_files())
     cases = sum(len(content["cases"]) for content in produced.values())
     refusals = sum(

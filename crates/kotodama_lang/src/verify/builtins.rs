@@ -938,7 +938,7 @@ fn accepted(
 ) -> Modelled<()> {
     let mut leaves = Vec::new();
     for value in values {
-        value.leaves(&mut machine.arena, &mut leaves)?;
+        Machine::contents(state, value)?.leaves(&mut machine.arena, &mut leaves)?;
     }
     let predicate = machine
         .arena

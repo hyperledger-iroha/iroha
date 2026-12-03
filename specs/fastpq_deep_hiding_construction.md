@@ -29,6 +29,22 @@ is nonzero on every point. Evaluation of the 162 mask coefficients is therefore
 onto the compatible answer space. Fresh uniform masks hide the witness on this
 entire closure, including the next rows used by quotient evaluations.
 
+For fixed q77 verifier coins, Lean constructs reversible pad translations for
+all 301 private columns on both base-row sets and both OOD orbits. The
+off-subgroup proof uses the LDE constants, the non-base OOD check and the
+quartic Frobenius and fixed-field laws. Both traces satisfy every unmasked
+AIR equation on each base-field row and share a checked SMT statement. The compiler checks that its hash graph
+has total degree two. Lean derives the masked degree bound from this check
+and recovers the numerator at every field point from
+the 262,144 producer samples. Vanishing on the trace subgroup gives all
+65,536 zero remainders and both quotient identities. A second translation
+preserves both chunks on the queried
+points and at `z`. Lean derives agreement of the 606 DEEP terms from these
+openings and the coefficient producer's checked synthetic divisions. A third
+translation preserves the full 131,072-coefficient FRI input and all 77 opened
+composition-mask values. Together these translations form a bijection on the
+original independent pads. [Lean theorems and hypotheses](../formal/lean/README.md#fastpq)
+
 The worst-case rank is attained by legal queries `0..76` and `z=u`: the
 independent exact field model gives rank 162. Reducing the mask to 161
 coefficients gives rank 161 and admits a distinguishing linear functional.
@@ -60,8 +76,10 @@ used by the implementation.
 | Randomized high chunk | 65,731 |
 | Independent composition mask and composition | 131,072 |
 
-The high quotient chunk must not be truncated to `N` coefficients: the original
-quotient can have 195 coefficients beyond `2N`. The native degree owner retains
+Lean derives the 131,267-coefficient quotient bound from the numerator's
+196,803-coefficient bound by following each residue class through descending
+division. The original quotient can have 195 coefficients beyond `2N`, which
+the high chunk retains. The native degree owner retains
 the public-column bounds and the actual hash/SMT selector structure. Its
 private-next affine regressions check the compiled numerator expressions; a
 squared private-next mutation exceeds the affine bound.
@@ -82,7 +100,10 @@ quotient polynomials. At an opened point, `R(x)=B(x)-D_lambda(x)`; the right sid
 uses the already simulated trace, quotient and OOD answers. All mixed-arity
 FRI layers, fibers and the complete terminal are deterministic functions of `B`
 and the verifier's folding coins. They add no witness dependence to this
-algebraic answer view.
+algebraic answer view. Lean constructs the masked trace coefficients from the
+65,536-coefficient source columns and applies the paired pad to the raw quotient
+split. For every composition pad it proves equality of the resulting coefficient
+vector with the one used in the fixed-view theorem.
 
 A witnessless algebraic simulator samples compatible trace answers, uniform
 high-chunk answers and uniform `B`, derives low-chunk and mask answers, and

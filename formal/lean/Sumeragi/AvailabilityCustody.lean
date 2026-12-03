@@ -147,7 +147,8 @@ private def authoredArtifact (p : Primitives) (req : Request) (g : Shape) (rows 
 
 /-- Successful author polling. The only variable input during signing is an
 attempt result for the next original signature. The independent source packages
-the worker's epoch configuration and the resulting finalized header hash. -/
+the worker's epoch configuration and the finalized header hash. The template's
+bounded skipped-leader list comes from Core's request_authoring topology lookup. -/
 noncomputable def author (enc : Encoder) (p : Primitives) (src : Source) (pool : Nat)
     (req : Request) (g : Shape) (attempts : List (Option Nat)) (frameOwner : Nat) : Option Artifact := by
   classical
@@ -291,8 +292,7 @@ theorem authoredAndRestored :
   have code : encoder.encode g body = some originalRows := by simp [encoder]
   constructor
   · unfold author
-    change (match encoder.encode g body with | none => _ | some rows => _) = _
-    rw [code]
+    rw [show encoder.encode g req.payload.value = some originalRows from code]
     apply (if_pos ?_).trans (show some (authoredArtifact p req g originalRows 7 102 [23,24,25]) =
       some stored from rfl)
     exact ⟨rfl, rfl, checks⟩

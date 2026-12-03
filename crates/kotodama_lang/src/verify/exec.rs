@@ -797,7 +797,9 @@ impl<'p> Machine<'p> {
                     for (mut state, value) in self.eval(state, value)? {
                         let mut parts = Vec::new();
                         key.key(&mut self.arena, &mut parts)?;
-                        let updated = state.map(&name)?.set(&mut self.arena, &parts, &value)?;
+                        // A map stores the contents of the lists in a value.
+                        let stored = Self::contents(&state, &value)?;
+                        let updated = state.map(&name)?.set(&mut self.arena, &parts, &stored)?;
                         let durable = state.durable_name(&name);
                         state.durable.maps.insert(durable, updated);
                         out.push(state);
@@ -2080,7 +2082,10 @@ impl<'p> Machine<'p> {
     ) -> Modelled<Value> {
         let mut leaves = Vec::new();
         for value in values {
-            if value.leaves(&mut self.arena, &mut leaves).is_err() {
+            // A function of a list is one of its contents.
+            let leaved = Self::contents(state, value)
+                .and_then(|contents| contents.leaves(&mut self.arena, &mut leaves));
+            if leaved.is_err() {
                 return self.unknown(state, ty, label);
             }
         }
@@ -2392,6 +2397,9 @@ impl<'p> Machine<'p> {
                     let (some, payload) =
                         state.map(&name)?.get(&mut self.arena, &parts, &mut facts)?;
                     state.path.extend(facts);
+                    // A read has lists of its own.
+                    let ty = state.map(&name)?.value.clone();
+                    let payload = self.materialize(&mut state, &ty, payload)?;
                     out.push((
                         state,
                         Value::Option {
@@ -2407,7 +2415,8 @@ impl<'p> Machine<'p> {
                 for (mut state, values) in self.eval_declared(state, args, order)? {
                     let mut leaves = Vec::new();
                     for value in &values {
-                        value.leaves(&mut self.arena, &mut leaves)?;
+                        // An event holds the contents of its lists.
+                        Self::contents(&state, value)?.leaves(&mut self.arena, &mut leaves)?;
                     }
                     state
                         .durable
@@ -2616,6 +2625,8 @@ impl<'p> Machine<'p> {
                     let (present, value) =
                         state.map(&name)?.get(&mut self.arena, &parts, &mut facts)?;
                     state.path.extend(facts);
+                    let ty = state.map(&name)?.value.clone();
+                    let value = self.materialize(&mut state, &ty, value)?;
                     out.extend(self.choose(
                         state,
                         present,
@@ -2623,8 +2634,9 @@ impl<'p> Machine<'p> {
                         |machine, state| {
                             let mut out = Vec::new();
                             for (mut state, value) in machine.eval(state, &args[2])? {
+                                let stored = Self::contents(&state, &value)?;
                                 let updated =
-                                    state.map(&name)?.set(&mut machine.arena, &parts, &value)?;
+                                    state.map(&name)?.set(&mut machine.arena, &parts, &stored)?;
                                 let durable = state.durable_name(&name);
                                 state.durable.maps.insert(durable, updated);
                                 out.push((state, value));
@@ -2658,6 +2670,7 @@ impl<'p> Machine<'p> {
                     };
                     let durable = state.durable_name(&name);
                     state.durable.maps.insert(durable, removed);
+                    let payload = self.materialize(&mut state, &map.value, payload)?;
                     out.push((
                         state,
                         Value::Option {

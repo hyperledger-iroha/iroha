@@ -1395,6 +1395,7 @@ impl ReleaseCatalog {
                 network,
                 effective_height,
                 qualification,
+                &[],
             );
         }
         if module == additions::NATIVE_GAME_CAPTURE.module {

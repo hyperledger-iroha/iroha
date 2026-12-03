@@ -2086,6 +2086,113 @@ fn taira_streaming_plan_matches_canonical_eager_directory_plan() {
 }
 #[cfg(unix)]
 #[test]
+fn taira_streaming_plan_matches_eager_for_many_and_spanning_chunks() {
+    let temp = taira_test_tempdir("taira-streaming-boundaries-");
+    let directory = temp.path().join("aarch64");
+    fs::create_dir(&directory).unwrap();
+    let spanning_chunk = 2 * 1024 * 1024 + 17;
+    let files = [
+        ("initrd.img", spanning_chunk),
+        ("rootfs.ext4", 2 * spanning_chunk + 13),
+        ("vmlinuz", 61),
+    ];
+    for (name, size) in files {
+        let mut bytes = vec![0; size];
+        blake3::Hasher::new()
+            .update(name.as_bytes())
+            .finalize_xof()
+            .fill(&mut bytes);
+        fs::write(directory.join(name), bytes).unwrap();
+    }
+    let members: Vec<_> = files
+        .iter()
+        .rev()
+        .map(|(name, _)| format!("aarch64/{name}"))
+        .collect();
+    for chunk_size in [4093, spanning_chunk] {
+        let profile = sorafs_chunker::ChunkProfile {
+            min_size: chunk_size,
+            target_size: chunk_size,
+            max_size: chunk_size,
+            ..sorafs_chunker::ChunkProfile::DEFAULT
+        };
+        let (eager, _) = CarBuildPlan::from_directory_with_profile(temp.path(), profile).unwrap();
+        let streaming = taira_streaming_directory_plan(temp.path(), &members, profile).unwrap();
+        assert_eq!(streaming, eager, "fixed chunk size {chunk_size}");
+        for (file, (_, size)) in streaming.files.iter().zip(files) {
+            assert_eq!(file.chunk_count, size.div_ceil(chunk_size));
+        }
+    }
+}
+#[cfg(unix)]
+#[test]
+fn taira_stage_por_root_preserves_directory_manifest_and_verification() {
+    let temp = taira_test_tempdir("taira-por-");
+    let directory = temp.path().join("guest");
+    fs::create_dir(&directory).expect("create guest image directory");
+    for (name, byte) in [("initrd.img", 1), ("rootfs.ext4", 2), ("vmlinuz", 3)] {
+        fs::write(directory.join(name), vec![byte; 4097]).expect("write guest member");
+    }
+    let (plan, payload) = CarBuildPlan::from_directory(&directory).expect("plan guest image");
+    assert_eq!(
+        plan.chunks.len(),
+        3,
+        "exercise the unpaired rightmost subtree"
+    );
+    let signer = soracloud_fixture_key_pair(0x54);
+    let identity = SorafsReleaseIdentityV1::new(test_sorafs_retention_epoch());
+    let eager = taira_stage_manifest(&plan, &payload, &signer, identity, "guest").unwrap();
+    let staged =
+        taira_stage_directory_manifest(&plan, &directory, &signer, identity, "guest").unwrap();
+    assert_eq!(staged.bytes, eager.bytes, "governed manifest and PoR root");
+
+    let manifest_path = temp.path().join("manifest.norito");
+    write_taira_stage_file(&manifest_path, &staged.bytes).unwrap();
+    let verify = |digest_hex: &str| {
+        load_and_verify_taira_stage_directory_manifest(
+            &manifest_path,
+            &plan,
+            &directory,
+            digest_hex,
+            &encode_content_cid(&staged.manifest.root_cid),
+            &taira_release_signer_bytes(&signer).unwrap(),
+            "guest",
+        )
+    };
+    assert_eq!(verify(&staged.digest_hex).unwrap().bytes, eager.bytes);
+
+    // The CAR and signature still verify when only the signed PoR commitment differs.
+    let mut altered = staged.manifest.clone();
+    altered.por_root[0] ^= 1;
+    altered.governance = GovernanceProofs::default();
+    altered.metadata.clear();
+    let altered = attach_sorafs_release_governance(altered, &signer, identity).unwrap();
+    let (bytes, _) = encode_sorafs_manifest_for_storage(&altered).unwrap();
+    fs::write(&manifest_path, bytes).unwrap();
+    let digest_hex = hex::encode(altered.digest().unwrap().as_bytes());
+    let error = verify(&digest_hex).err().expect("incorrect PoR root");
+    assert!(
+        error.to_string().contains("PoR root does not match"),
+        "{error}"
+    );
+}
+
+#[test]
+fn taira_stage_por_root_rejects_corruption_and_inexact_sources() {
+    use sorafs_car::InMemoryPayload;
+
+    let plan = CarBuildPlan::single_file(b"planned").unwrap();
+    for invalid in [b"changed".as_slice(), b"plan", b"planned extra"] {
+        let mut source = InMemoryPayload::new(invalid);
+        assert!(
+            taira_stage_por_root(&plan, &mut source).is_err(),
+            "{invalid:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn taira_stage_creation_rejects_symlinked_intermediate_parent() {
     use std::os::unix::fs::symlink;
     let temp = taira_test_tempdir("taira-stage-parent-");

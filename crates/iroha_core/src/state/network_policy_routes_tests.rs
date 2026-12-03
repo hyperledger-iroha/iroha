@@ -404,6 +404,14 @@ fn original_source_hash_order_and_carrier_are_required() {
         assert!(owner.get(&source, 2).is_err());
         assert!(owner.get(&foreign, 0).is_err());
         assert!(owner.get(&foreign, 1).is_err());
+        let mut other_view = source.clone();
+        let mut header = other_view.header();
+        header.set_view_change_index(header.view_change_index() + 1);
+        other_view.replace_header_for_testing(header);
+        assert_eq!(
+            owner.validate_carrier(&other_view),
+            Err("physical policy owner belongs to another carrier")
+        );
         // Original owner capture is write-once even with the same valid source.
         let mut owner = block.network_policy_routes.take().unwrap();
         let retained_rows = owner.rows.as_slice().len();

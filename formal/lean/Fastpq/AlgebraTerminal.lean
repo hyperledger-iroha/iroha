@@ -8,18 +8,22 @@ the complete terminal coset. This file proves that these checks accept exactly
 the evaluations of an affine polynomial, using the exact order and nonzero scale
 conditions of the field domain. All sums range over the entire terminal vector.
 -/
+-- Rust: crates/fastpq_prover/src/backend.rs::fn evaluations_have_degree_below(
+-- Rust: crates/fastpq_prover/src/backend.rs::fn folded(self, arity:
+-- Rust: crates/fastpq_prover/src/backend/deep_engine.rs::fn check_terminal_degree(
+
 namespace Fastpq.Algebra.Terminal
 
 open Lean.Grind
 attribute [local instance] Semiring.natCast
 variable {F : Type u} [Field F]
 
-private def total (n : Nat) (f : Nat → F) : F :=
+def total (n : Nat) (f : Nat → F) : F :=
   match n with
   | 0 => 0
   | k+1 => total k f + f k
 
-private theorem sumCongr (n : Nat) (f g : Nat → F) (same : ∀ i, i < n → f i = g i) :
+theorem sumCongr (n : Nat) (f g : Nat → F) (same : ∀ i, i < n → f i = g i) :
     total n f = total n g := by
   induction n with
   | zero => rfl
@@ -34,7 +38,7 @@ private theorem sumAdd (n : Nat) (f g : Nat → F) :
   | zero => simp only [total]; grind
   | succ n ih => simp only [total, ih]; grind
 
-private theorem sumScale (n : Nat) (a : F) (f : Nat → F) :
+theorem sumScale (n : Nat) (a : F) (f : Nat → F) :
     total n (fun i => a * f i) = a * total n f := by
   induction n with
   | zero => simp only [total]; grind
@@ -46,30 +50,30 @@ private theorem sumExchange (m n : Nat) (f : Nat → Nat → F) :
   | zero => simp [total, sumZero]
   | succ m ih => simp only [total, sumAdd, ih]
 
-private theorem sumDiagonal (n j : Nat) (a : F) :
+theorem sumDiagonal (n j : Nat) (a : F) :
     total n (fun i => if i = j then a else 0) = if j < n then a else 0 := by
   induction n with
   | zero => simp [total]
   | succ n ih => simp only [total, ih]; split <;> split <;> split <;> grind
 
-private theorem powers (x : F) (a b : Nat) : (x^a)^b = x^(a*b) := by
+theorem powers (x : F) (a b : Nat) : (x^a)^b = x^(a*b) := by
   induction b with
   | zero => simp [Semiring.pow_zero]
   | succ b ih => rw [Semiring.pow_succ, ih, Nat.mul_succ, Semiring.pow_add]
 
-private theorem swapPowers (x : F) (a b : Nat) : (x^a)^b = (x^b)^a := by
+theorem swapPowers (x : F) (a b : Nat) : (x^a)^b = (x^b)^a := by
   rw [powers, Nat.mul_comm, ← powers]
 
-private theorem invPower (x : F) (i : Nat) : (x⁻¹)^i = (x^i)⁻¹ := by
+theorem invPower (x : F) (i : Nat) : (x⁻¹)^i = (x^i)⁻¹ := by
   induction i <;> simp_all [Semiring.pow_zero, Field.inv_one, Semiring.pow_succ, Field.inv_mul]
 
-private theorem geometricSeries (n : Nat) (x : F) :
+theorem geometricSeries (n : Nat) (x : F) :
     (x-1) * total n (fun k => x^k) = x^n-1 := by
   induction n with
   | zero => simp only [total, Semiring.pow_zero]; grind
   | succ n ih => simp only [total, Semiring.pow_succ]; grind
 
-private theorem sumOnes (n : Nat) : total n (fun _ => (1:F)) = (n:F) := by
+theorem sumOnes (n : Nat) : total n (fun _ => (1:F)) = (n:F) := by
   induction n <;> simp_all [total, Semiring.natCast_zero, Semiring.natCast_succ]
 
 /-- Hypotheses for the verifier's terminal coset. The fixed profile has n = 128.
@@ -84,7 +88,7 @@ structure Domain (F : Type u) [Field F] where
   order : generator^n = 1
   distinct : ∀ i j, i < n → j < n → generator^i = generator^j → i = j
 
-private theorem rootNonzero (d : Domain F) (i : Nat) : d.generator^i ≠ 0 := by
+theorem rootNonzero (d : Domain F) (i : Nat) : d.generator^i ≠ 0 := by
   have hn := d.two_le
   have order : (d.generator^i)^d.n = 1 := by
     rw [swapPowers, d.order, Semiring.one_pow]
@@ -96,7 +100,7 @@ private theorem rootNonzero (d : Domain F) (i : Nat) : d.generator^i ≠ 0 := by
     exact Field.zero_ne_one order
 
 /-- The kernel of forward and inverse Fourier evaluation is one scaled diagonal. -/
-private theorem orthogonal (d : Domain F) (i j : Nat) (hi : i < d.n) (hj : j < d.n) :
+theorem orthogonal (d : Domain F) (i j : Nat) (hi : i < d.n) (hj : j < d.n) :
     total d.n (fun k => (((d.generator⁻¹)^i) * (d.generator^j))^k)
       = if i = j then (d.n:F) else 0 := by
   rw [invPower]
@@ -173,6 +177,29 @@ private theorem inverseTransform (d : Domain F) (values : Nat → F) (j : Nat) (
   rw [sumScale, unnormalized _ _ _ hj]
   have cancel := Field.mul_inv_cancel d.inverseExists
   grind
+
+theorem total_eq_sum (n : Nat) (f : Nat → F) :
+    total n f = ((List.range n).map f).sum := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    have appendLast (xs : List F) (z : F) : (xs ++ [z]).sum = xs.sum + z := by
+      induction xs with
+      | nil => simp [Semiring.add_zero, AddCommMonoid.zero_add]
+      | cons a xs step => simp only [List.cons_append, List.sum_cons, step, Semiring.add_assoc]
+    rw [total, ih, List.range_succ, List.map_append, List.map_singleton, appendLast]
+
+/-- Inverse DFT coefficients as a dot product in input order. -/
+theorem coefficient_eq_sum (d : Domain F) (v : Nat → F) (k : Nat) :
+    coefficient d v k =
+      (d.n:F)⁻¹ * ((List.range d.n).map (fun i => v i * ((d.generator⁻¹)^k)^i)).sum := by
+  rw [coefficient, total_eq_sum]
+
+/-- Evaluating the inverse coefficients at the j-th root reconstructs that sample. -/
+theorem inverseTransform_sum (d : Domain F) (values : Nat → F) (j : Nat) (hj : j < d.n) :
+    ((List.range d.n).map (fun k => coefficient d values k * (d.generator^j)^k)).sum =
+      values j := by
+  rw [← total_eq_sum, inverseTransform d values j hj]
 
 private theorem onlyTwo (n : Nat) (size : 2 ≤ n) (f : Nat → F)
     (others : ∀ k, 2 ≤ k → k < n → f k = 0) : total n f = f 0 + f 1 := by

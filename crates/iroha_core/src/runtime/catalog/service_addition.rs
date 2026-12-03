@@ -28,6 +28,14 @@ impl Composition {
 }
 
 impl ReleaseCatalog {
+    /// Exact auxiliary binding owner of a services profile composed by the Parliament bootstrap.
+    pub(crate) fn parliament_binding_owner(&self, services: DefinitionId) -> Option<DefinitionId> {
+        self.parliament_anonymous_compositions
+            .values()
+            .find(|composition| composition.services == services)
+            .map(|composition| composition.addition.implementation)
+    }
+
     /// Compile every currently supported native service family before publishing migrations.
     ///
     /// With `widen_replacements`, every replaced native implementation also declares the
@@ -97,15 +105,15 @@ impl ReleaseCatalog {
             for &(id, predecessor) in implementations {
                 let mut implementation = predecessor.clone();
                 implementation.services_profile = services;
-                for touched in [
-                    &mut implementation.reads,
-                    &mut implementation.writes,
-                    &mut implementation.scans,
-                ] {
-                    if widen_replacements {
+                if widen_replacements {
+                    for touched in [
+                        &mut implementation.reads,
+                        &mut implementation.writes,
+                        &mut implementation.scans,
+                    ] {
                         touched.extend(base.storage.values().copied());
+                        *touched = sorted(core::mem::take(touched));
                     }
-                    *touched = sorted(core::mem::take(touched));
                 }
                 replacements.insert(
                     id,
@@ -201,7 +209,12 @@ impl ReleaseCatalog {
         Ok(compositions)
     }
 
-    /// Draft only the selected predecessor's bindings, storage and service closure.
+    /// Draft the selected predecessor's bindings and storage. Close the specified
+    /// admission interfaces before computing the successor selection and change-set identity.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the draft binds the release composition, authenticated predecessor, and scheduling inputs"
+    )]
     pub(super) fn draft_service_addition(
         &self,
         composition: &Composition,
@@ -210,6 +223,7 @@ impl ReleaseCatalog {
         network: NetworkId,
         effective_height: u64,
         qualification: [u8; 32],
+        close_admission: &[&str],
     ) -> Result<ChangeSetV1, CatalogError> {
         current.check_closure(&self.definitions)?;
         let failure = |reason: &str| CatalogError::Addition {
@@ -298,6 +312,43 @@ impl ReleaseCatalog {
         transitions.push(SelectionTransitionV1::SetServicesProfile(
             composition.services,
         ));
+        for binding in &current.bindings {
+            if !close_admission.contains(&binding.wire_id.as_str()) {
+                continue;
+            }
+            let closed = RestrictionEntryV1 {
+                definition: binding.interface,
+                restriction: RestrictionKindV1::AdmissionClosed.at(effective_height),
+            };
+            match successor
+                .restrictions
+                .binary_search_by_key(&binding.interface, |r| r.definition)
+            {
+                Ok(index) => {
+                    use iroha_data_model::runtime::definition::RestrictionV1;
+                    match successor.restrictions[index].restriction {
+                        RestrictionV1::Deprecated(_) => successor.restrictions[index] = closed,
+                        RestrictionV1::AdmissionClosed(from)
+                        | RestrictionV1::CompletionOnly(from)
+                        | RestrictionV1::Disabled(from)
+                            if from <= effective_height =>
+                        {
+                            continue;
+                        }
+                        _ => {
+                            return Err(failure(
+                                "admission restriction starts after the effective height",
+                            ));
+                        }
+                    }
+                }
+                Err(index) => successor.restrictions.insert(index, closed),
+            }
+            transitions.push(SelectionTransitionV1::Restrict {
+                definition: binding.interface,
+                restriction: RestrictionKindV1::AdmissionClosed,
+            });
+        }
         successor.check_closure(&self.definitions)?;
         let needed: BTreeSet<_> = successor
             .active

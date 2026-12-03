@@ -61,7 +61,7 @@ impl ReleaseCatalog {
 
     /// The family's one activation from `current`: the composition for its services profile,
     /// then `AdmissionClosed` from `effective_height` on each interface `current` binds to a
-    /// timed-OVN admission wire ID and does not already restrict.
+    /// timed-OVN admission wire ID, preserving stronger existing restrictions.
     pub(super) fn draft_parliament_anonymous(
         &self,
         current: &RootSelectionV1,
@@ -76,48 +76,15 @@ impl ReleaseCatalog {
             .ok_or_else(|| {
                 failure("no compiled anonymous Parliament successor for the selected services")
             })?;
-        let mut change = self.draft_service_addition(
+        self.draft_service_addition(
             composition,
             current,
             published,
             network,
             effective_height,
             qualification,
-        )?;
-        let mut successor = change
-            .apply(current, published)
-            .map_err(|error| failure(&error.to_string()))?
-            .selection;
-        for wire in TIMED_OVN_ADMISSION_WIRE_IDS {
-            let Some(binding) = current
-                .bindings
-                .iter()
-                .find(|binding| binding.wire_id == wire)
-            else {
-                continue;
-            };
-            if current
-                .restrictions
-                .iter()
-                .any(|entry| entry.definition == binding.interface)
-            {
-                continue;
-            }
-            change.transitions.push(SelectionTransitionV1::Restrict {
-                definition: binding.interface,
-                restriction: RestrictionKindV1::AdmissionClosed,
-            });
-            successor.restrictions.push(RestrictionEntryV1 {
-                definition: binding.interface,
-                restriction: RestrictionKindV1::AdmissionClosed.at(effective_height),
-            });
-        }
-        successor.restrictions.sort_by_key(|entry| entry.definition);
-        change.successor = successor.id()?;
-        change
-            .apply(current, published)
-            .map_err(|error| failure(&error.to_string()))?;
-        Ok(change)
+            &TIMED_OVN_ADMISSION_WIRE_IDS,
+        )
     }
 }
 
@@ -135,12 +102,10 @@ pub(crate) fn selected_in(
     catalog: &ReleaseCatalog,
     selection: &RootSelectionV1,
 ) -> Result<bool, String> {
-    // A root that installed the family without the receipt table (an older family descriptor)
-    // has no committed place for a receipt, so it never selects the owner.
     let uninstalled = crate::runtime::uninstalled_world_members(selection)?.members;
-    if uninstalled.contains(&"parliament_anonymous_attempts")
-        || uninstalled
-            .contains(&crate::state::parliament_anonymous_tables::RUNTIME_ENACTMENTS_MEMBER)
+    if crate::state::parliament_anonymous_tables::MEMBERS
+        .iter()
+        .any(|member| uninstalled.contains(member))
     {
         return Ok(false);
     }
@@ -170,16 +135,24 @@ pub(crate) fn check_transition(
     if !crate::runtime::parliament_anonymous_installed(previous)? {
         return Ok(());
     }
-    let pending = world
-        .parliament_anonymous_attempts()
-        .iter()
-        .any(|(_, attempt)| attempt.purpose().is_production() && !attempt.is_terminal());
-    if !pending {
-        return Ok(());
+    let pending = world.parliament_anonymous_due().iter().any(|(id, _)| {
+        world
+            .parliament_anonymous_attempts()
+            .get(id)
+            .is_some_and(|attempt| attempt.purpose().is_production() && !attempt.is_terminal())
+    });
+    if pending {
+        require_production_support(selection)?;
     }
+    Ok(())
+}
+
+/// Check the G3 result owner and every resource needed to finish a production attempt.
+/// Admission and activation use the same rule, regardless of which happens first.
+pub(crate) fn require_production_support(selection: &RootSelectionV1) -> Result<(), String> {
     if !selected(selection)? {
         return Err(
-            "a nonterminal production Parliament attempt needs the family and its G3 result owner"
+            "a production anonymous Parliament attempt requires the family and its selected G3 result owner"
                 .into(),
         );
     }
@@ -225,7 +198,7 @@ pub(crate) fn selected(selection: &RootSelectionV1) -> Result<bool, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use iroha_crypto::{Hash, HashOf};
@@ -310,7 +283,7 @@ mod tests {
 
     /// Taira's last certified selection: release R's keyed cutover after Time and Ironwood,
     /// then the certified scoped-read permission, with everything such a chain published.
-    fn taira_scoped(
+    pub(crate) fn taira_scoped(
         catalog: &ReleaseCatalog,
     ) -> (
         RootSelectionV1,
@@ -545,17 +518,25 @@ mod tests {
     #[test]
     fn a_composed_profile_without_the_family_tables_selects_nothing() {
         let release = release_catalog().expect("release catalog");
-        let mut family = family_selection();
+        let family = family_selection();
         // The same profile on a root without the anonymous family selects nothing.
         let mut baseline = release.baseline.clone();
         baseline.services_profile = family.services_profile;
         assert!(!crate::runtime::parliament_anonymous_installed(&baseline).unwrap());
         assert_eq!(selected_in(release, &baseline), Ok(false));
-        // The same root as an older family descriptor installed it: no receipt table.
-        let table = release.world_storage["world.parliament_anonymous_runtime_enactments"];
-        family.installed_storage.retain(|storage| *storage != table);
-        assert!(crate::runtime::parliament_anonymous_installed(&family).unwrap());
-        assert_eq!(selected_in(release, &family), Ok(false));
+        for field in additions::PARLIAMENT_ANONYMOUS.storage {
+            let mut partial = family.clone();
+            let table = release.world_storage[field.field()];
+            partial
+                .installed_storage
+                .retain(|storage| *storage != table);
+            assert_eq!(
+                selected_in(release, &partial),
+                Ok(false),
+                "missing {}",
+                field.field()
+            );
+        }
     }
 
     #[test]
@@ -613,6 +594,42 @@ mod tests {
     }
 
     #[test]
+    fn parliament_registration_preserves_historical_foundation_and_taira_owners() {
+        let catalog = release_catalog().expect("release catalog");
+        let (scoped, _) = taira_scoped(catalog);
+        // Independent pre-bootstrap pins from the frozen foundation catalog and the
+        // Python verifier's Time/Ironwood pair (both in 5574f0e0bc).
+        assert_eq!(
+            hex::encode(catalog.baseline.id().unwrap().0),
+            "56c2328657d63a48e18c7d1bac5ae8f2406e6e71249a630ece7b504d0f9cd491"
+        );
+        for (selection, pinned) in [
+            (
+                &catalog.baseline,
+                "5587bdd3551853f2939ab29867d92750c117ce001292fd4fb604ddd62e0088e1",
+            ),
+            (
+                &scoped,
+                "f861394da1e3999ba3efe89ed1ec226a1b2cf97ce713434872de3e16c079fac5",
+            ),
+        ] {
+            let owner = selection
+                .bindings
+                .first()
+                .expect("historical bindings")
+                .implementation;
+            assert_eq!(hex::encode(owner.0), pinned);
+            assert!(
+                selection
+                    .bindings
+                    .iter()
+                    .all(|binding| binding.implementation == owner)
+            );
+            assert_eq!(catalog.definitions[&owner].id().unwrap(), owner);
+        }
+    }
+
+    #[test]
     fn taira_s_scoped_keyed_selection_activates_the_family_then_still_drafts_spartan() {
         let catalog = release_catalog().expect("release catalog");
         let (previous, published) = taira_scoped(catalog);
@@ -639,7 +656,40 @@ mod tests {
     }
 
     #[test]
-    fn a_predecessor_restriction_on_timed_ovn_admission_is_kept() {
+    fn node_draft_uses_definitions_published_but_inactive_at_the_taira_cut() {
+        let catalog = release_catalog().unwrap();
+        let (previous, published) = taira_scoped(catalog);
+        let mut world = World::new();
+        world.runtime_selection = mv::cell::Cell::new(previous);
+        for (id, definition) in published {
+            world.runtime_definitions.insert(id, definition);
+        }
+        let draft = |world: &World| {
+            crate::runtime::draft_addition(
+                &world.view(),
+                network(),
+                additions::PARLIAMENT_ANONYMOUS.module,
+                300,
+                [0x28; 32],
+            )
+            .expect("the node drafts against its current World")
+        };
+        let initial = draft(&world);
+        let table = catalog.world_storage["world.parliament_anonymous_boards"];
+        let existing = catalog.definitions[&table].clone();
+        assert!(initial.publish.contains(&existing));
+        world.runtime_definitions.insert(table, existing.clone());
+        let incremental = draft(&world);
+        let mut expected = initial.clone();
+        expected
+            .publish
+            .retain(|definition| definition != &existing);
+        assert_eq!(incremental, expected);
+        assert_ne!(incremental.id().unwrap(), initial.id().unwrap());
+    }
+
+    #[test]
+    fn timed_ovn_closure_strengthens_deprecation_and_preserves_disabled() {
         let catalog = release_catalog().expect("release catalog");
         let published: BTreeMap<_, _> = catalog
             .baseline_definitions
@@ -654,6 +704,11 @@ mod tests {
             definition: create,
             restriction: RestrictionKindV1::Disabled.at(7),
         });
+        previous.restrictions.push(RestrictionEntryV1 {
+            definition: submit,
+            restriction: RestrictionKindV1::Deprecated.at(9),
+        });
+        previous.restrictions.sort_by_key(|entry| entry.definition);
         let change = catalog
             .activation(
                 additions::PARLIAMENT_ANONYMOUS.module,

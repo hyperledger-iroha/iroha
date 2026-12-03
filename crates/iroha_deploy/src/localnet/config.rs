@@ -13,7 +13,7 @@
 use super::*;
 use iroha_config::parameters::{
     actual::{self, DataDir, NodeSecretFile},
-    defaults::data_dir as layout,
+    defaults::{data_dir as layout, network as network_defaults},
 };
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::block::BlockHeader;
@@ -44,8 +44,6 @@ const PERF_QUEUE_CAPACITY: i64 = 4_096;
 const QUEUE_TTL_MS: i64 = 600_000;
 /// Loopback sources that bypass Torii pre-authorization and API rate limits.
 const LOOPBACK_CIDRS: [&str; 2] = ["127.0.0.0/8", "::1/128"];
-/// Transaction gossip cadence for one-second (or faster) blocks.
-const FAST_TX_GOSSIP_MS: i64 = 100;
 /// Logger filter for throughput presets, which would otherwise log every transaction.
 const PERF_LOGGER_FILTER: &str = "info,iroha_torii::routing=warn";
 /// Ed25519 signature batch size for throughput presets.
@@ -400,15 +398,28 @@ impl Layout<'_> {
                 Value::String(request.public_host.addr_literal(peer.p2p_port)),
             ),
         ]);
-        if request.block_cadence_ms <= DEFAULT_BLOCK_CADENCE_MS {
-            for key in [
-                "transaction_gossip_period_ms",
-                "transaction_gossip_public_target_reshuffle_ms",
-                "transaction_gossip_restricted_target_reshuffle_ms",
+        if request.block_cadence_ms <= DEFAULT_BLOCK_CADENCE_MS
+            || request.opts.perf_profile.is_some()
+        {
+            let horizon = network_defaults::LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS;
+            let (period, resend_ticks) =
+                request.opts.perf_profile.map_or((horizon, 1), |profile| {
+                    network_defaults::benchmark_transaction_gossip(
+                        request.block_cadence_ms,
+                        profile.inputs(),
+                    )
+                });
+            for (key, value) in [
+                ("transaction_gossip_period_ms", period),
+                ("transaction_gossip_resend_ticks", u64::from(resend_ticks)),
+                ("transaction_gossip_public_target_reshuffle_ms", horizon),
+                ("transaction_gossip_restricted_target_reshuffle_ms", horizon),
             ] {
-                network.insert(key.into(), Value::Integer(FAST_TX_GOSSIP_MS));
+                network.insert(
+                    key.into(),
+                    Value::Integer(i64::try_from(value).expect("bounded localnet gossip setting")),
+                );
             }
-            network.insert("transaction_gossip_resend_ticks".into(), Value::Integer(1));
         }
         if self.all_loopback() {
             let pow = Table::from_iter([

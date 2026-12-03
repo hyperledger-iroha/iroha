@@ -38,6 +38,7 @@ impl Execute for CreateAnonymousRuntimeUpgradeAttemptV1 {
             && !crate::runtime::taira_parliament_bootstrap::certified_runtime_proposer(
                 state, authority,
             )
+            .map_err(|reason| attempt_refusal(state, ExecutionAttemptError::Deferred(reason)))?
         {
             return Err(refused(
                 "not permitted: CanProposeRuntimeChangeSet required",

@@ -462,6 +462,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn select_basis_preserves_and_refreshes_weights_across_stripes() {
+        const K: usize = 4;
+        const ROW: [u8; 2] = [0, 0];
+        let mut nodes = [0xdead; K];
+        let mut weights = [0xbeef; K];
+        let mut coefficients = [0xface; K];
+
+        // Sparse data compacts indices 1 and 3 into slots 0 and 1. All-data
+        // skips weight preparation. All-parity must then replace those old weights.
+        for (available, erased) in [
+            ([1_usize, 3, 5, 7], &[0_usize, 2][..]),
+            ([0, 1, 2, 3], &[][..]),
+            ([4, 5, 6, 7], &[0, 1, 2, 3][..]),
+        ] {
+            let rows: [Option<&[u8]>; 2 * K] =
+                core::array::from_fn(|i| available.contains(&i).then_some(ROW.as_slice()));
+            let before_weights = weights;
+            let before_coefficients = coefficients;
+            let missing = line::select_basis(
+                &rows,
+                ROW.len(),
+                &mut nodes,
+                &mut weights,
+                &mut coefficients,
+            )
+            .unwrap();
+
+            assert_eq!(missing, erased.len());
+            let point = |i| reference::pow(2, u64::try_from(i).unwrap());
+            let points = available.map(point);
+            assert_eq!(nodes, points);
+            for (&actual, &i) in coefficients.iter().zip(erased) {
+                assert_eq!(actual, point(i));
+            }
+
+            let expected = points.map(|x| {
+                let denominator = points
+                    .iter()
+                    .copied()
+                    .filter(|&y| y != x)
+                    .fold(1, |product, y| reference::mul(product, x ^ y));
+                reference::inv(denominator)
+            });
+            if erased.is_empty() {
+                assert_eq!(weights, before_weights);
+                assert_eq!(coefficients, before_coefficients);
+                assert_ne!(weights, expected, "the retained scratch really is stale");
+            } else {
+                assert_ne!(before_weights, expected);
+                assert_eq!(weights, expected);
+            }
+        }
+    }
+
     /// Every backend writes exactly the reference codeword, whose digest is pinned, over
     /// dirty output and scratch buffers.
     #[test]

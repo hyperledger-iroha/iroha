@@ -3,6 +3,10 @@ import Std
 /-! Public complete-effect arithmetic after typed key checks, common-scale normalization,
 representability checks and exact unsigned addition/subtraction. The unit domain here is ℕ;
 correct interpretation of the 19 checked Rust limbs at that scale is a refinement premise. -/
+-- Rust: crates/fastpq_prover/src/gadgets/public_transfer_statement/execution_effect.rs::fn check_effect_arithmetic(
+-- Rust: crates/fastpq_prover/src/gadgets/public_transfer_statement/execution_effect/funded_preparation.rs::fn build_rows(
+-- Rust: crates/fastpq_prover/src/gadgets/public_transfer_statement/execution_effect/funded_preparation.rs::fn chronology(
+
 namespace Fastpq.Effects
 
 structure Port where
@@ -93,7 +97,7 @@ theorem replay_telescopes {key first last : Nat} {rows : List (Nat × Port)}
     by_cases hk : k = key
     · by_cases hv : p.before = first
       · simp [replay, hk, hv] at ok
-        simp only [net, hk, if_pos rfl, ih ok, change]
+        simp [net, hk, ih ok, change, hv]
         omega
       · simp [replay, hk, hv] at ok
     · simp [replay, hk] at ok

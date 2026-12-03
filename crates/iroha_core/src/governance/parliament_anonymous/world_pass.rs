@@ -33,17 +33,19 @@
 //! list their exact due G3 work. Application consumes the prepared effect only through the
 //! distinct selected result owner (`world_pass::runtime_upgrade`), which admits the complete
 //! receipt before applying it; a root that selects no such owner refuses as unsupported before
-//! effects. This release composes the owner's service into no services profile. Candidate
-//! certificates never list an enactment.
+//! effects. The anonymous family's activation installs its tables and selects the owner's
+//! services profile. Candidate certificates never list an enactment.
 //! The owner commits each receipt to `world.parliament_anonymous_runtime_enactments` in its
 //! effect's own transaction, so the certified World state root of the block's result binds it;
 //! the native block outputs stay closed.
-//! TODO(design §12.3, slice 5; N14): compose the result service, qualify production ballot
-//! authority (P1) and implement the remaining proposal effects. Qualification remains `None`.
+//! Taira's activated bootstrap plan authorizes runtime-upgrade attempts on its universal root.
+//! TODO(design §12.3, slice 5; N14): qualify the ballot authority (P1) and implement the
+//! remaining proposal effects. Qualification remains `None`.
 
 use core::cell::RefCell;
 
 mod runtime_upgrade;
+pub(crate) use runtime_upgrade::SelectedResultOwner;
 
 use iroha_data_model::{
     block::output_budget::{

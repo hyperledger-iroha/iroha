@@ -94,8 +94,8 @@ structure Admin where
   nextNonce : Nat
   deriving DecidableEq
 
-/-- The two owner-authorized one-time Taira activations. -/
-inductive Activation | timeIronwood | readScope deriving DecidableEq
+/-- The three separately tagged owner-authorized Taira activations. -/
+inductive Activation | timeIronwood | readScope | parliamentBootstrap deriving DecidableEq
 
 /-- A retained certificate: the plan identity and the change set it authorizes. -/
 structure Certificate where
@@ -109,6 +109,8 @@ structure Certificate where
   expiresMs : Nat
   /-- The exact canonical frame stored as the receipt. -/
   frame : Nat
+  /-- Account named by the Parliament bootstrap plan. The other activation kinds ignore it. -/
+  runtimeProposer : AccountId
   deriving DecidableEq
 
 structure State where
@@ -142,6 +144,10 @@ structure State where
   boundary : Option (Activation × Nat)
   /-- Retained Taira certificates in `smart_contract_state`. -/
   receipts : Activation → Option Certificate
+  /-- Authenticated execution scope of the original signed transaction. -/
+  globalScope : Bool := false
+  /-- Committed account lookup for the bootstrap proposer. -/
+  registeredAccount : AccountId → Bool := fun _ => false
 
 structure Crypto where
   digest : List Nat → Nat
@@ -152,7 +158,8 @@ structure Crypto where
   change set for a selection, and a canonical frame. -/
   certified : Activation → Certificate → Bool
   ownerDigest : Nat
-  authorized : Activation → Nat → ChangeSet → Bool
+  /-- Exact release draft checked against this World and its published definitions. -/
+  authorized : Activation → State → ChangeSet → Bool
   framed : Certificate → Bool
 
 /-- `record_attestation`: replace the validator's earlier attestation in the sorted list. -/

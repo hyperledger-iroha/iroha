@@ -804,9 +804,91 @@ fn relay_lease_reservation_maps(
     }
     Ok((relay_lease_charges, relay_lease_remaining))
 }
+#[cfg(test)]
+#[path = "queue/fee_total_tests.rs"]
+mod fee_total_tests;
+
+/// Per-resource sum of live positive charges. An unusually wide sum keeps the original
+/// hash-ordered checked fold, including any intermediate decimal range error.
+#[derive(Clone)]
+struct LiveFeeTotals<K>(BTreeMap<K, (usize, Option<Quantity>)>);
+
+impl<K> Default for LiveFeeTotals<K> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<K: Ord + Clone> LiveFeeTotals<K> {
+    fn required<'a>(
+        &self,
+        key: &K,
+        amount: &Quantity,
+        mut originals: impl Iterator<Item = &'a Quantity>,
+        context: &'static str,
+    ) -> Result<Quantity, Error> {
+        let sum = match self.0.get(key) {
+            None => Quantity::zero(),
+            Some((_, Some(total))) => {
+                return FeeAdmissionReservationStore::checked_add(total, amount, context);
+            }
+            Some((_, None)) => originals.try_fold(Quantity::zero(), |total, charge| {
+                FeeAdmissionReservationStore::checked_add(&total, charge, context)
+            })?,
+        };
+        FeeAdmissionReservationStore::checked_add(&sum, amount, context)
+    }
+
+    fn order_independent(total: &Quantity) -> bool {
+        use iroha_primitives::numeric::{MAX_DECIMAL_SCALE, MAX_MANTISSA_BITS};
+        // All charges are nonnegative. If this sum fits at the maximum scale,
+        // every prefix in hash order and every removal fits too. 10^d <= 2^(4d).
+        total.mantissa().bit_len() + 4 * ((MAX_DECIMAL_SCALE - total.scale()) as usize)
+            < MAX_MANTISSA_BITS
+    }
+
+    fn add(&mut self, charges: &BTreeMap<K, Quantity>) {
+        for (key, amount) in charges.iter().filter(|(_, amount)| !amount.is_zero()) {
+            if let Some((count, cached)) = self.0.get_mut(key) {
+                *count += 1;
+                if let Some(sum) = cached {
+                    *cached = sum.checked_add(amount).ok().filter(Self::order_independent);
+                }
+            } else {
+                let cached = Self::order_independent(amount).then(|| amount.clone());
+                self.0.insert(key.clone(), (1, cached));
+            }
+        }
+    }
+
+    fn release(&mut self, charges: &BTreeMap<K, Quantity>) {
+        for (key, amount) in charges.iter().filter(|(_, amount)| !amount.is_zero()) {
+            let (count, cached) = self.0.get_mut(key).expect("indexed original fee hold");
+            *count -= 1;
+            if *count == 0 {
+                self.0.remove(key);
+            } else if let Some(sum) = cached {
+                *cached = sum.checked_sub(amount).ok();
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct FeeAdmissionReservationStore {
-    live_by_entrypoint: BTreeMap<EntrypointHash, FeeAdmissionReservation>,
+    assets: LiveFeeTotals<FeeReservationAssetSource>,
+    windows: LiveFeeTotals<FeeSponsorBudgetCounterKey>,
+    leases: LiveFeeTotals<Hash>,
+    live_by_entrypoint: BTreeMap<EntrypointHash, LiveFeeHold>,
+}
+
+/// Only the charges need to survive admission. A new quote supplies the current
+/// available balances, window capacities and lease capacities on each attempt.
+#[derive(Clone)]
+struct LiveFeeHold {
+    asset_charges: BTreeMap<FeeReservationAssetSource, Quantity>,
+    window_charges: BTreeMap<FeeSponsorBudgetCounterKey, Quantity>,
+    relay_lease_charges: BTreeMap<Hash, Quantity>,
 }
 impl FeeAdmissionReservationStore {
     fn checked_add(
@@ -822,14 +904,14 @@ impl FeeAdmissionReservationStore {
     }
     fn ensure_capacity(&self, reservation: &FeeAdmissionReservation) -> Result<(), Error> {
         for (source, amount) in &reservation.asset_charges {
-            let already_reserved = self
-                .live_by_entrypoint
-                .values()
-                .filter_map(|existing| existing.asset_charges.get(source))
-                .try_fold(Quantity::zero(), |total, amount| {
-                    Self::checked_add(&total, amount, "payer balance capacity")
-                })?;
-            let required = Self::checked_add(&already_reserved, amount, "payer balance capacity")?;
+            let required = self.assets.required(
+                source,
+                amount,
+                self.live_by_entrypoint
+                    .values()
+                    .filter_map(|r| r.asset_charges.get(source)),
+                "payer balance capacity",
+            )?;
             let available = reservation
                 .asset_remaining
                 .get(source)
@@ -868,14 +950,14 @@ impl FeeAdmissionReservationStore {
             }
         }
         for (key, amount) in &reservation.window_charges {
-            let already_reserved = self
-                .live_by_entrypoint
-                .values()
-                .filter_map(|existing| existing.window_charges.get(key))
-                .try_fold(Quantity::zero(), |total, amount| {
-                    Self::checked_add(&total, amount, "budget-window capacity")
-                })?;
-            let required = Self::checked_add(&already_reserved, amount, "budget-window capacity")?;
+            let required = self.windows.required(
+                key,
+                amount,
+                self.live_by_entrypoint
+                    .values()
+                    .filter_map(|r| r.window_charges.get(key)),
+                "budget-window capacity",
+            )?;
             let available = reservation
                 .window_remaining
                 .get(key)
@@ -908,15 +990,14 @@ impl FeeAdmissionReservationStore {
             }
         }
         for (lease_id, amount) in &reservation.relay_lease_charges {
-            let already_reserved = self
-                .live_by_entrypoint
-                .values()
-                .filter_map(|existing| existing.relay_lease_charges.get(lease_id))
-                .try_fold(Quantity::zero(), |total, amount| {
-                    Self::checked_add(&total, amount, "relay spend-lease capacity")
-                })?;
-            let required =
-                Self::checked_add(&already_reserved, amount, "relay spend-lease capacity")?;
+            let required = self.leases.required(
+                lease_id,
+                amount,
+                self.live_by_entrypoint
+                    .values()
+                    .filter_map(|r| r.relay_lease_charges.get(lease_id)),
+                "relay spend-lease capacity",
+            )?;
             let available = reservation
                 .relay_lease_remaining
                 .get(lease_id)
@@ -942,11 +1023,25 @@ impl FeeAdmissionReservationStore {
             return Err(Error::IsInQueue);
         }
         self.ensure_capacity(&reservation)?;
-        self.live_by_entrypoint.insert(hash, reservation);
+        self.assets.add(&reservation.asset_charges);
+        self.windows.add(&reservation.window_charges);
+        self.leases.add(&reservation.relay_lease_charges);
+        self.live_by_entrypoint.insert(
+            hash,
+            LiveFeeHold {
+                asset_charges: reservation.asset_charges,
+                window_charges: reservation.window_charges,
+                relay_lease_charges: reservation.relay_lease_charges,
+            },
+        );
         Ok(())
     }
     fn release(&mut self, hash: &EntrypointHash) {
-        self.live_by_entrypoint.remove(hash);
+        if let Some(reservation) = self.live_by_entrypoint.remove(hash) {
+            self.assets.release(&reservation.asset_charges);
+            self.windows.release(&reservation.window_charges);
+            self.leases.release(&reservation.relay_lease_charges);
+        }
     }
 }
 
@@ -1713,6 +1808,14 @@ impl Queue {
                 removed
             },
         )
+    }
+    /// Retire fees charged by these entries under the State publication generation.
+    /// Queue ownership, gossip and notifications remain with normal committed cleanup.
+    pub(crate) fn release_published_fees(&self, hashes: &[EntrypointHash]) {
+        let mut fees = self.fee_admission_reservations.lock();
+        for hash in hashes {
+            fees.release(hash);
+        }
     }
     /// Clear local pending inputs and gossip when this node stops accepting work.
     pub fn clear_all(&self) {
@@ -3644,6 +3747,11 @@ impl Queue {
     ) -> Option<Vec<AcceptedTransaction<'static>>> {
         self.bounded_pending_snapshot_for_testing(state_view, max_scan)
     }
+    /// Whether this poll has candidates to inspect, including deferred resends already released.
+    pub(crate) fn has_gossip_candidates(&self) -> bool {
+        !self.tx_gossip.is_empty()
+    }
+
     /// Returns `n` transactions in a batch for gossiping
     pub fn gossip_batch(&self, n: u32, state_view: &StateView) -> Vec<GossipBatchEntry> {
         if self.admission_faulted() {
@@ -4151,18 +4259,21 @@ impl Queue {
         transaction: &AcceptedTransaction<'_>,
         state: &State,
     ) -> bool {
+        let hash = transaction.hash_as_entrypoint();
+        // A missing resident cannot acknowledge a retry. Release the shard
+        // before acquiring State, then recheck any hit under the queue fence.
+        if !self.contains_entrypoint_hash(hash) {
+            return false;
+        }
         let view = state.view();
         let _guard = self.push_remove_lock.lock();
         !self.admission_faulted()
-            && self
-                .txs
-                .get(&transaction.hash_as_entrypoint())
-                .is_some_and(|tracked| {
-                    tracked.as_accepted().entrypoint_bytes() == transaction.entrypoint_bytes()
-                        && !tracked.is_in_blockchain(&view)
-                        && !self.is_expired(tracked.as_accepted())
-                        && !self.anonymous_ballot_decided(&transaction.hash_as_entrypoint(), &view)
-                })
+            && self.txs.get(&hash).is_some_and(|tracked| {
+                tracked.as_accepted().entrypoint_bytes() == transaction.entrypoint_bytes()
+                    && !tracked.is_in_blockchain(&view)
+                    && !self.is_expired(tracked.as_accepted())
+                    && !self.anonymous_ballot_decided(&hash, &view)
+            })
     }
     /// Return transactions back to the gossip backlog by their hashes.
     pub fn requeue_gossip_hashes(&self, hashes: impl IntoIterator<Item = EntrypointHash>) {
@@ -10005,6 +10116,33 @@ pub mod tests {
     include!("queue/runtime_envelope_admission_tests.rs");
     include!("queue/keepalive_tests.rs");
     include!("queue/domain_admission_tests.rs");
+
+    /// Reserve one unit of the same authority asset using an externally observed State balance.
+    pub(crate) fn reserve_unit_fee_for_visibility_test(
+        queue: &Queue,
+        hash: EntrypointHash,
+        available: u32,
+    ) -> Result<(), Error> {
+        let payer = iroha_test_samples::ALICE_ID.clone();
+        let definition = AssetDefinitionId::derive_from_components(
+            iroha_model_base::domain::DomainId::try_new("fees", "universal").unwrap(),
+            "unit".parse().unwrap(),
+        );
+        let asset = FeeReservationAssetSource::Authority(AssetId::of(definition, payer.clone()));
+        queue.fee_admission_reservations.lock().reserve(
+            hash,
+            FeeAdmissionReservation {
+                program_revision: None,
+                beneficiary: payer,
+                asset_charges: BTreeMap::from([(asset.clone(), Quantity::one())]),
+                asset_remaining: BTreeMap::from([(asset, available.into())]),
+                window_charges: BTreeMap::new(),
+                window_remaining: BTreeMap::new(),
+                relay_lease_charges: BTreeMap::new(),
+                relay_lease_remaining: BTreeMap::new(),
+            },
+        )
+    }
     include!("queue/resource_contract_tests.rs");
     #[test]
     fn push_wakes_sumeragi_when_configured() {

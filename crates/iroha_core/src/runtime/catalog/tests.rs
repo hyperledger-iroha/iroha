@@ -594,6 +594,7 @@ mod addition_tests {
             .retirement_compositions
             .values()
             .chain(catalog.c10_compositions.values())
+            .chain(catalog.parliament_anonymous_compositions.values())
             .chain(catalog.child_admin_compositions.values())
         {
             expected.extend(composition.definitions());

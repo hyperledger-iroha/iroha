@@ -6,6 +6,11 @@ import Iroha.Isi.Amx.Veto
 The coordinator trace starts with zero AMX transactions and two registered data spaces.
 Only the vote and settlement examples rely on the fixture's permissive proof predicates. -/
 
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/tests.rs::fn sumeragi_amx_commit_needs_every_yes_by_the_deadline(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/tests.rs::fn sumeragi_amx_first_no_or_the_deadline_aborts(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/tests.rs::fn sumeragi_amx_participant_escrows_once_and_applies_on_commit(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/tests.rs::fn sumeragi_amx_delayed_decisions_survive_three_rotations_and_restart(
+
 namespace Amx.Examples
 open Iroha Iroha.Isi.Amx Iroha.Isi.Witness.Amx
 
@@ -21,7 +26,7 @@ private theorem beginStep : SysStep crypto initial begun := by
   show SysStep crypto initial { initial with coordinator := after (begin gctx tx) initial.coordinator }
   apply SysStep.begin gctx tx _ rfl rfl rfl
   change (begin gctx tx).run ⟨noLedger, noAuthz, twoSpaces⟩ = .ok ((), after (begin gctx tx) _)
-  simp [after, hv]
+  simp [after, initial, hv]
 
 private theorem initiallyPending : Pending begun.coordinator.fam txBegun :=
   ⟨newEntry gctx twoSpaces tx, by decide +kernel, rfl, rfl⟩
@@ -62,7 +67,9 @@ replace the assumption that a global deadline block or a deciding vote is finali
 theorem idle_open_forever : ∀ i, Pending (idle.atStep (i+1)).coordinator.fam txBegun ∧
     ∀ o, ¬Decided (idle.atStep (i+1)).coordinator.fam txBegun.tx o := by
   intro i
-  exact ⟨initiallyPending, fun o => by cases o <;> decide +kernel⟩
+  refine ⟨initiallyPending, fun o => ?_⟩
+  change ¬Decided begun.coordinator.fam txBegun.tx o
+  cases o <;> unfold Decided <;> decide +kernel
 
 private def firstYes : World GState := after (relay gctx voteProof) begun.coordinator
 private def vote₂ (v : Option Nat) : RecordProof := ⟨.prepared ⟨3, 2, v⟩, block1⟩
@@ -91,6 +98,31 @@ theorem release_or_refund : ∀ o,
       (if o = .commit then 40 else 0) ∧
     (attempt pctx (decideArgs o) prepared).ledger.amount (custodyOf custody leg) = 0 := by
   intro o; cases o <;> decide +kernel
+
+/-- Three effective handoffs move the prepared transaction's decision epoch
+outside both live slots. All three use the registered native instruction model. -/
+private def rotated : World (PState Unit) :=
+  let second := after (globalHandoff pctx 1 boundary) prepared
+  let third := after (globalHandoff pctx 1 ⟨3, 2, 200, 300, some ⟨3, 201, 300, 9⟩⟩) second
+  after (globalHandoff pctx 1 ⟨4, 3, 300, 400, some ⟨4, 301, 400, 10⟩⟩) third
+
+/-- This certificate fixture accepts only the originally enrolled first epoch
+of the global tracker and the exact certified block. Its inclusion predicate
+also binds the precise decision. -/
+private def delayedCtx (o : Outcome) : PCtx Unit :=
+  { pctx with crypto := { crypto with
+      certified := fun _ global epoch block => global && epoch == epoch1 && block == commitArgs.proof.block
+      included := fun _ record => record == .decision ⟨3, o⟩ } }
+
+/-- A retained authority pays or refunds the original escrow after all three rotations.
+Changing the certified block refuses settlement on that same ledger. -/
+theorem delayed_after_three_handoffs (o : Outcome) :
+    (rotated.fam.participant.map (fun p => (p.tracker.current.number, p.contexts))) =
+      some (4, [epoch1]) ∧
+    (settle (delayedCtx o) (decideArgs o)).succeeds rotated = true ∧
+    (attempt (delayedCtx o) (decideArgs o) rotated).ledger.amount (custodyOf custody leg) = 0 ∧
+    (settle (delayedCtx o) { decideArgs o with proof.block.id := 999 }).succeeds rotated = false := by
+  cases o <;> decide +kernel
 
 /-- Repeatedly submitting the same authenticated decision cannot make a permanently vetoed
 delivery succeed. The participant keeps its open Yes and its original escrow on every retry. -/

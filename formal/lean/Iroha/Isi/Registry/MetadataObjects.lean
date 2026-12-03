@@ -54,7 +54,7 @@ def nativeGuards (w : World State) (t : Target) (a : AccountId) (k : String)
     | none => [])
   | .definition _ =>
     if k = issuerKey && !w.fam.ctx.genesis then
-      [((owner w t).isSome, .notFound), (owner w t == some a, .unauthorized)]
+      [((owner w t).isSome, .notFound), (owner w t == some a, .policy)]
     else []
 
 def guards (w : World State) (t : Target) (a : AccountId) (k : String) (v : Option String) :

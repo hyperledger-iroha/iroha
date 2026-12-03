@@ -2274,6 +2274,71 @@ fn inrou_lease_disk_binding_covers_the_admitted_revision_and_volume_contract() -
 }
 #[cfg(unix)]
 #[test]
+fn inrou_root_disk_copy_handles_empty_zero_and_non_aligned_images() -> Result<()> {
+    use std::os::unix::fs::FileExt as _;
+
+    let bundle = sample_inrou_test_bundle()?;
+    let (temp, plan, _) = materialize_inrou_replica_plan_for_tests(&bundle)?;
+    let root_volume = plan
+        .lease_volumes
+        .iter()
+        .find(|volume| volume.kind == SoraLeaseVolumeKindV1::PersistentRootLeaseVolume)
+        .expect("root lease");
+    let source_path = temp.path().join("base");
+    let source = fs::File::create(&source_path)?;
+    let length = 64 * 1024 * 1024 + 19;
+    source.set_len(length)?;
+    source.write_all_at(b"first", 24 * 1024 * 1024 - 2)?;
+    source.write_all_at(b"last", 48 * 1024 * 1024 + 8)?;
+    source.sync_all()?;
+    let (input, metadata) = open_soracloud_regular_file_no_follow(&source_path, "test rootfs")?;
+    assert!(rustix::fs::fcntl_getfl(&input)?.contains(rustix::fs::OFlags::NONBLOCK));
+    let prepared = ensure_inrou_portable_root_disk(&source_path, root_volume, Hash::new(b"base"))?;
+    let disk = fs::metadata(&prepared.image_path)?;
+    assert_eq!(prepared.exact_bytes, length);
+    assert_eq!(disk.len(), length);
+    assert_eq!(
+        Hash::new_from_reader_bounded(fs::File::open(&prepared.image_path)?, length)?,
+        Hash::new_from_reader_bounded(input, length)?,
+    );
+    if metadata.blocks() * 512 < length / 2 {
+        assert!(disk.blocks() * 512 < length / 2);
+    }
+
+    for size in [0_usize, 65_537] {
+        let path = temp.path().join(format!("zero-{size}"));
+        let mut disk = fs::File::create_new(&path)?;
+        let zeros = vec![0_u8; size];
+        copy_inrou_root_disk(&mut zeros.as_slice(), &mut disk, size as u64)?;
+        assert_eq!(fs::read(path)?, zeros);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn inrou_root_disk_copy_rejects_length_changes_with_a_one_byte_probe() -> Result<()> {
+    let admitted = 512 * 1024 + 17;
+    let long = vec![0x5a; admitted + 256 * 1024];
+    let mut source = io::Cursor::new(&long);
+    let mut disk = tempfile::tempfile()?;
+    let error = copy_inrou_root_disk(&mut source, &mut disk, admitted as u64)
+        .expect_err("source grew past the lease-admitted length");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(source.position(), admitted as u64 + 1);
+    assert_eq!(disk.metadata()?.len(), admitted as u64);
+
+    let mut short = &long[..admitted - 1];
+    let mut disk = tempfile::tempfile()?;
+    let error = copy_inrou_root_disk(&mut short, &mut disk, admitted as u64)
+        .expect_err("truncated source cannot be extended with synthetic zeros");
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(disk.metadata()?.len() < admitted as u64);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn ensure_inrou_portable_root_disk_is_a_standalone_authenticated_copy() -> Result<()> {
     let bundle = sample_inrou_test_bundle()?;
     let (temp_dir, replica_plan, _cache_key) = materialize_inrou_replica_plan_for_tests(&bundle)?;

@@ -97,6 +97,14 @@ theorem runtime_succeeds :
   decide +kernel
 witness "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1" := runtime_succeeds
 
+/-- The plan authorizes exactly its named operator when neither signer holds the permission. -/
+theorem bootstrap_proposer_only :
+    let w := { mk a0 with fam := { st a0 with bootstrapProposer := some (m 12) } }
+    let submits := fun signer => (CreateRuntimeUpgradeAttempt.exec env signer 77 true
+      (.initial 9 true ⟨66, some signer, true, true, 0, [.rules, .policy]⟩)).succeeds w
+    submits (m 12) = true ∧ submits (m 13) = false := by decide +kernel
+
+
 theorem submit_succeeds : (Submit.exec env (m 11) aid (.escalateRisk 1) true).succeeds (mk a0) = true := by
   decide +kernel
 witness "iroha.governance.parliament.anonymous.transition.submit.v1" := submit_succeeds

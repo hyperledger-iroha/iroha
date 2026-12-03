@@ -260,6 +260,70 @@ where
     (Ok(()), exact)
 }
 
+/// Stream a prefixed canonical frame and return its complete size. Check the payload
+/// limit before emitting the prefix. The checksum pass supplies the exact length
+/// without an extra size-only traversal. Bounded callers retain the original
+/// preflight charge and refusal order, including the nested counting allowance.
+///
+/// # Errors
+/// Returns the original serialization, size or writer error. A failed emission can
+/// leave a partial frame. Successful emission checks length, checksum and layout.
+#[doc(hidden)]
+pub fn write_canonical_with_checked_prefix<T, W>(
+    value: &T,
+    writer: &mut W,
+    prefix: &[u8],
+    max_payload_len: u64,
+) -> Result<usize, Error>
+where
+    T: NoritoSerialize,
+    W: Write + ?Sized,
+{
+    let flags = default_encode_flags();
+    let header_len = Header::SIZE + payload_padding_for::<T>(flags);
+    let check_size = |payload_len: usize| {
+        let length = u64::try_from(payload_len).map_err(|_| Error::LengthMismatch)?;
+        if length > max_payload_len {
+            return Err(Error::ArchiveLengthExceeded {
+                length,
+                limit: max_payload_len,
+            });
+        }
+        payload_len
+            .checked_add(header_len)
+            .and_then(|n| n.checked_add(prefix.len()))
+            .ok_or(Error::LengthMismatch)
+    };
+    let preflight = || {
+        let _canonical = DecodeFlagsGuard::enter(flags);
+        check_size(super::encoded_payload_len(value)?)
+    };
+    if super::encode_work::thread_accounting_active() {
+        let size = preflight()?;
+        writer.write_all(prefix)?;
+        write_frame_to_writer_with_flags(value, writer, flags)?;
+        return Ok(size);
+    }
+    let mut measured = false;
+    let mut size = 0;
+    let result = write_frame_to_writer_with_prefix(value, writer, flags, |writer, frame_len| {
+        measured = true;
+        size = check_size(
+            frame_len
+                .checked_sub(header_len)
+                .ok_or(Error::LengthMismatch)?,
+        )?;
+        writer.write_all(prefix)?;
+        Ok(())
+    });
+    if result.is_err() && !measured {
+        // A serializer can fail only on a byte destination. Preserve an earlier
+        // length-only refusal in that case, before reporting the checksum-pass error.
+        preflight()?;
+    }
+    result.map(|()| size)
+}
+
 pub(super) fn write_frame_to_writer_with_flags<T, W>(
     value: &T,
     writer: &mut W,

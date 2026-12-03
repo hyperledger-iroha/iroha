@@ -274,3 +274,139 @@ fn planning_crosses_the_eager_directory_bound() {
         .unwrap();
     assert!(stats.car_size > size);
 }
+
+fn payload_file(path: &[&str], size: u64) -> FilePlan {
+    FilePlan {
+        path: path.iter().map(|part| (*part).to_owned()).collect(),
+        size,
+        first_chunk: usize::MAX,
+        chunk_count: usize::MAX,
+    }
+}
+
+#[test]
+fn payload_reader_derives_file_ranges_and_matches_eager_plans() {
+    let body = bytes(READ_BUFFER_BYTES + 117);
+    let raw = CarBuildPlan::single_file(&body).unwrap();
+    let files = vec![payload_file(&[], body.len() as u64)];
+    let streamed =
+        CarBuildPlan::from_payload_reader(ChunkProfile::DEFAULT, files, &mut body.as_slice())
+            .unwrap();
+    assert_eq!(streamed, raw);
+
+    let (eager, payload) = CarBuildPlan::from_files(vec![
+        crate::FileEntry {
+            path: vec!["a".into()],
+            data: vec![123],
+        },
+        crate::FileEntry {
+            path: vec!["empty".into()],
+            data: vec![],
+        },
+        crate::FileEntry {
+            path: vec!["z".into()],
+            data: body,
+        },
+    ])
+    .unwrap();
+    let files = vec![
+        payload_file(&["a"], 1),
+        payload_file(&["empty"], 0),
+        payload_file(&["z"], eager.files[2].size),
+    ];
+    let streamed =
+        CarBuildPlan::from_payload_reader(ChunkProfile::DEFAULT, files, &mut payload.as_slice())
+            .unwrap();
+    assert_eq!(streamed, eager);
+
+    let empty = CarBuildPlan::from_payload_reader(
+        ChunkProfile::DEFAULT,
+        vec![payload_file(&["empty"], 0)],
+        &mut io::empty(),
+    )
+    .unwrap();
+    assert_eq!(empty.content_length, 0);
+    assert_eq!(empty.payload_digest, blake3::hash(&[]));
+    assert_eq!(empty.files[0].first_chunk, 0);
+    assert_eq!(empty.files[0].chunk_count, 0);
+    assert!(empty.chunks.is_empty());
+}
+
+#[test]
+fn payload_reader_checks_profile_paths_and_bounds_before_reading() {
+    let normal = ChunkProfile::DEFAULT;
+    for (profile, files) in [
+        (
+            ChunkProfile {
+                min_size: 0,
+                ..normal
+            },
+            vec![payload_file(&[], 1)],
+        ),
+        (
+            ChunkProfile {
+                max_size: crate::CHUNK_STORE_MAX_CHUNK_BYTES as usize + 1,
+                ..normal
+            },
+            vec![payload_file(&[], 1)],
+        ),
+        (normal, vec![]),
+        (normal, vec![payload_file(&[], u64::MAX)]),
+        (
+            normal,
+            vec![
+                payload_file(&["a"], MAX_STREAMING_INPUT_BYTES),
+                payload_file(&["b"], 1),
+            ],
+        ),
+        (
+            ChunkProfile {
+                min_size: 1,
+                ..normal
+            },
+            vec![payload_file(&[], CAR_PLAN_MAX_CHUNKS as u64 + 1)],
+        ),
+        (normal, vec![payload_file(&[".."], 1)]),
+        (normal, vec![payload_file(&[], 1), payload_file(&["b"], 1)]),
+        (
+            normal,
+            vec![payload_file(&["b"], 1), payload_file(&["a"], 1)],
+        ),
+        (
+            normal,
+            vec![payload_file(&["a"], 1), payload_file(&["a"], 1)],
+        ),
+        (
+            normal,
+            vec![payload_file(&["a"], 1), payload_file(&["a", "b"], 1)],
+        ),
+    ] {
+        let mut reader = io::Cursor::new([5; 8]);
+        assert_eq!(
+            CarBuildPlan::from_payload_reader(profile, files, &mut reader)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(reader.position(), 0);
+    }
+}
+
+#[test]
+fn payload_reader_checks_exact_eof_and_consumes_at_most_one_trailing_byte() {
+    for (declared, kind, consumed) in [
+        (2, io::ErrorKind::InvalidData, 3),
+        (0, io::ErrorKind::InvalidData, 1),
+        (9, io::ErrorKind::UnexpectedEof, 8),
+    ] {
+        let mut reader = io::Cursor::new([4; 8]);
+        let error = CarBuildPlan::from_payload_reader(
+            ChunkProfile::DEFAULT,
+            vec![payload_file(&[], declared)],
+            &mut reader,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert_eq!(reader.position(), consumed);
+    }
+}

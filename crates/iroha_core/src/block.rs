@@ -651,18 +651,25 @@ pub(crate) fn resolve_network_xor_asset_definition(
     input: &str,
     now_ms: u64,
 ) -> Result<Option<AssetDefinitionId>, crate::execution_attempt::ExecutionDeferred> {
-    use iroha_data_model::parameter::system::SumeragiNposParameters;
-
-    if input.trim() != input
-        || (input != "xor#universal" && AssetDefinitionId::parse_address_literal(input).is_err())
-    {
-        return Ok(None);
-    }
-    let Some(asset) = parse_asset_definition_literal_with_world(world, input, now_ms) else {
+    let asset = if input == "xor#universal" {
+        parse_asset_definition_literal_with_world(world, input, now_ms)
+    } else {
+        AssetDefinitionId::parse_address_literal(input).ok()
+    };
+    let Some(asset) = asset else {
         return Ok(None);
     };
+    Ok(committed_network_xor_asset_definition(world)?.filter(|pin| pin == &asset))
+}
+
+/// Read the committed XOR identity for callers that already hold a typed definition.
+pub(crate) fn committed_network_xor_asset_definition(
+    world: &impl WorldReadOnly,
+) -> Result<Option<AssetDefinitionId>, crate::execution_attempt::ExecutionDeferred> {
+    use iroha_data_model::parameter::system::SumeragiNposParameters;
+
     let parameter_id = SumeragiNposParameters::parameter_id();
-    let pin = if let Some(custom) = world.parameters().custom().get(&parameter_id) {
+    if let Some(custom) = world.parameters().custom().get(&parameter_id) {
         if custom.id() != &parameter_id {
             return Ok(None);
         }
@@ -686,16 +693,19 @@ pub(crate) fn resolve_network_xor_asset_definition(
         if params.validate().is_err() {
             return Ok(None);
         }
-        params.xor_asset_definition_id
+        Ok(Some(params.xor_asset_definition_id))
     } else {
-        let Ok(default) = AssetDefinitionId::parse_address_literal(
-            &iroha_config::parameters::defaults::nexus::fees::fee_asset_id(),
-        ) else {
-            return Ok(None);
-        };
-        default
-    };
-    Ok((asset == pin).then_some(asset))
+        // Only this compile-time network default is shared. A signed NPoS
+        // parameter is always read and validated from the supplied World.
+        static DEFAULT: std::sync::LazyLock<Option<AssetDefinitionId>> =
+            std::sync::LazyLock::new(|| {
+                AssetDefinitionId::parse_address_literal(
+                    &iroha_config::parameters::defaults::nexus::fees::fee_asset_id(),
+                )
+                .ok()
+            });
+        Ok(DEFAULT.clone())
+    }
 }
 #[cfg(test)]
 #[test]
@@ -703,6 +713,10 @@ fn network_xor_resolver_requires_exact_committed_identity() {
     use iroha_data_model::parameter::{Parameter, system::SumeragiNposParameters};
     let world = crate::state::World::new();
     let canonical = iroha_config::parameters::defaults::nexus::fees::fee_asset_id();
+    assert_eq!(
+        committed_network_xor_asset_definition(&world.view()).unwrap(),
+        Some(AssetDefinitionId::parse_address_literal(&canonical).unwrap()),
+    );
     let other = AssetDefinitionId::derive_from_components(
         iroha_model_base::domain::DomainId::try_new("test", "universal").expect("test domain"),
         "currency".parse().expect("name"),
@@ -731,6 +745,10 @@ fn network_xor_resolver_requires_exact_committed_identity() {
     )
     .expect("valid fixture parameters");
     parameters.commit();
+    assert_eq!(
+        committed_network_xor_asset_definition(&world.view()).unwrap(),
+        Some(other.clone()),
+    );
     assert_eq!(
         resolve_network_xor_asset_definition(&world.view(), &other.to_string(), 0)
             .expect("completed pin read"),
@@ -7064,9 +7082,6 @@ pub(crate) mod valid {
                 }
                 crate::state::ExecutionOutputSealError::Finalizer(error) => error,
             })?;
-            state_block
-                .verify_execution_output_seal(block)
-                .map_err(Self::execution_context_error)?;
             if let Some(timings) = timings {
                 let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 timings.execution_tx_apply_ms = elapsed;
