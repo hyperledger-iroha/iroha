@@ -51,6 +51,17 @@ impl EnrollmentConfigV1 {
             self.enrollment_certificate
                 .verify_role(&self.scheme, KagemushaWalletSignerRoleV1::Enrollment),
         )?;
+        let previous = &self.previous_enrollment_releases;
+        if !previous.is_empty()
+            && (self.release.len() != 32
+                || previous.len() > 8
+                || previous.windows(2).any(|pair| pair[0] >= pair[1])
+                || previous
+                    .iter()
+                    .any(|hash| *hash == [0; 32] || hash.as_slice() == self.release.as_slice()))
+        {
+            return Err(Error::Original("pre-key previous releases"));
+        }
         self.scopes().map(|_| ())
     }
     fn scopes(&self) -> Result<[[u8; 32]; 4], Error> {
@@ -332,14 +343,30 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
             self.config
                 .dispatch(id, account, asset, client_nonce, nonce()?, None)?;
         let proposed = dispatch.encode().map_err(Error::Original)?;
-        let retained = match self
-            .provider
-            .prekey_retain(&id, PreKeyRecordV1::Client, &proposed)?
-        {
-            PreKeyPublicationV1::Published => proposed,
-            PreKeyPublicationV1::Existing(bytes) => bytes,
-        };
+        let (retained, was_retained) =
+            match self
+                .provider
+                .prekey_retain(&id, PreKeyRecordV1::Client, &proposed)?
+            {
+                PreKeyPublicationV1::Published => (proposed, false),
+                PreKeyPublicationV1::Existing(bytes) => {
+                    let was_retained = existing.as_ref() == Some(&bytes);
+                    (bytes, was_retained)
+                }
+            };
         let initial = PreKeyDispatchV1::decode(&retained).map_err(Error::Original)?;
+        // Only the immutable Client read back from this provider may retain an earlier
+        // release. The normal stable-selection check below still covers every field.
+        if was_retained && initial.release_digest != dispatch.release_digest {
+            for hash in &self.config.previous_enrollment_releases {
+                if scope(KagemushaEnrollmentPermitScopeRoleV1::Release, hash)?
+                    == initial.release_digest
+                {
+                    dispatch.release_digest = initial.release_digest;
+                    break;
+                }
+            }
+        }
         if initial.purpose != KagemushaEnrollmentPermitPurposeV1::Fresh
             || initial.previous_permit.is_some()
             || initial.request_id != id

@@ -37,6 +37,10 @@ pub struct EnrollmentConfigV1 {
     pub actor: Vec<u8>,
     /// Exact independently approved release-selection original.
     pub release: Vec<u8>,
+    /// Earlier application manifest hashes authenticated by the BOI Model release. A
+    /// provider-retained Client may keep its matching release. An empty list admits only
+    /// the current release, as required for other authorities and the Spartan profile.
+    pub previous_enrollment_releases: Vec<[u8; 32]>,
     /// Independently authenticated session lower bound, in Unix milliseconds.
     pub session_valid_from_ms: u64,
     /// Exclusive session/proof deadline, carried through the immediate key-effect check.
@@ -195,7 +199,9 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
         config: EnrollmentConfigV1,
         profile: SpartanCredentialProfileV1,
     ) -> Result<Self, (NativeProviderV1<F, P>, Error)> {
-        if *profile.manifest_digest() != config.installation.manifest_digest {
+        if *profile.manifest_digest() != config.installation.manifest_digest
+            || !config.previous_enrollment_releases.is_empty()
+        {
             return Err((provider, Error::Original("installed credential profile")));
         }
         Self::with_profile(provider, config, CredentialProfile::Spartan(profile))
@@ -284,6 +290,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
             || config.fi != self.config.fi
             || config.actor != self.config.actor
             || config.release != self.config.release
+            || config.previous_enrollment_releases != self.config.previous_enrollment_releases
             || config.session_valid_from_ms >= config.session_expires_at_ms
         {
             return Err(Error::Original(
