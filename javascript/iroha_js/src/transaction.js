@@ -726,11 +726,11 @@ export function hashInstructionBatch(instructions, networkPrefix, options = {}) 
 
 /**
  * Re-sign an explicitly selected signed archive (current version-1 by default) for one exact
- * NetworkId with the provided Ed25519 private key. Foreign-network and genesis
+ * NetworkId with its single-key authority’s private key. Foreign-network and genesis
  * payloads are rejected by the native boundary before signing.
  * @param {import("./networkId.js").NetworkId} networkId
  * @param {ArrayBufferView | ArrayBuffer | Buffer} signedTransaction
- * @param {ArrayBufferView | ArrayBuffer | Buffer} privateKey 32- or 64-byte Ed25519 key.
+ * @param {ArrayBufferView | ArrayBuffer | Buffer} privateKey Raw private key for the transaction’s single-key authority.
  * @returns {Buffer}
  */
 export function resignSignedTransaction(networkId, signedTransaction, privateKey, options = {}) {
@@ -744,9 +744,6 @@ export function resignSignedTransaction(networkId, signedTransaction, privateKey
   );
   const txBuffer = toBuffer(signedTransaction);
   const keyBuffer = toBuffer(privateKey);
-  if (keyBuffer.byteLength !== 32 && keyBuffer.byteLength !== 64) {
-    throw new Error("private key must be a 32- or 64-byte Ed25519 key");
-  }
   return Buffer.from(
     native.signTransaction(expectedNetworkId, txBuffer, keyBuffer, wire.layout, wire.format),
   );
@@ -1183,11 +1180,11 @@ export async function quoteAndSignTransaction(client, input, options = {}) {
 }
 
 /**
- * Return the exact 32 bytes an external Ed25519 wallet signs for one payload.
+ * Return the exact 32 bytes an external wallet signs for one payload.
  *
  * This is the native `HashOf<TransactionPayload>` of the canonical payload bytes
  * (BLAKE2b-256 with the Iroha marker bit set); the wallet signs these 32 bytes
- * as its plain Ed25519 message, with no prehash mode or prefix. The payload is
+ * as its transaction signing message, with no prehash mode or prefix. The payload is
  * decoded natively first, so noncanonical or trailing bytes are rejected.
  * @param {ArrayBufferView | ArrayBuffer | Buffer} payloadBytes
  * @returns {Buffer}
@@ -1204,7 +1201,7 @@ export function transactionPayloadSigningHash(payloadBytes, options = {}) {
 }
 
 /**
- * Attach an external Ed25519 signature to exact canonical payload bytes.
+ * Attach an external account signature to exact canonical payload bytes.
  *
  * The native finalizer checks the payload's network, that `publicKey` is the
  * single signatory of `authority`, and the signature over
@@ -1234,13 +1231,7 @@ export function finalizeSignedTransaction(input, options = {}) {
     }
   }
   const signature = toBuffer(input.signature, "input.signature");
-  if (signature.length !== 64) {
-    throw new TypeError("input.signature must contain exactly 64 Ed25519 signature bytes");
-  }
   const publicKey = toBuffer(input.publicKey, "input.publicKey");
-  if (publicKey.length !== 32) {
-    throw new TypeError("input.publicKey must contain exactly 32 Ed25519 public-key bytes");
-  }
   const result = native.finalizeSignedTransaction({
     networkId,
     payloadBytes: toBuffer(input.payloadBytes, "input.payloadBytes"),

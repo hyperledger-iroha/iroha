@@ -5752,7 +5752,7 @@ async fn mcp_jsonrpc_connect_session_create_derives_sid_from_exact_identity() {
     for (id, tool_name, app_key_byte, nonce_byte) in
         [(2081, "iroha.connect.session.create", 0x42u8, 0x22u8)]
     {
-        let app_pk = B64.encode([app_key_byte; 32]);
+        let app_pk = B64.encode([app_key_byte; 1184]);
         let nonce = B64.encode([nonce_byte; 16]);
         let (status, call) = post_mcp(
             &app,

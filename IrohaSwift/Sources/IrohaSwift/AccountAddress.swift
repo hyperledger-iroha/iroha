@@ -131,7 +131,7 @@ public struct AccountAddress {
         public let digestBlake2b256Hex: String
     }
 
-    public static func fromAccount(publicKey: Data, algorithm: String = "ed25519", distid: String? = nil) throws -> AccountAddress {
+    public static func fromAccount(publicKey: Data, algorithm: String = SigningAlgorithm.mlDsa.wireName, distid: String? = nil) throws -> AccountAddress {
         let header = try AddressHeader.new(version: 0, classId: .singleKey, normVersion: 1)
         let controller = try ControllerPayload.singleKey(publicKey: publicKey, algorithm: algorithm, distid: distid)
         var canonical = Data([header.encode()])

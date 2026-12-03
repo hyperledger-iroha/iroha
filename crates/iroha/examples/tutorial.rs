@@ -302,7 +302,7 @@ mod tests {
                 .public_key()
                 .try_algorithm()
                 .expect("generated public key algorithm"),
-            Algorithm::Ed25519
+            Algorithm::MlDsa
         );
     }
 }

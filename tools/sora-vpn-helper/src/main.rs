@@ -5023,12 +5023,12 @@ fn build_tls_client_config(relay_tls_spki_sha256: [u8; 32]) -> rustls::ClientCon
     let verifier: Arc<dyn ServerCertVerifier> = Arc::new(PinnedSpkiVerifier {
         relay_tls_spki_sha256,
     });
-    // Match Quinn's Ring provider without consulting a process-wide default.
+    // Match Quinn's AWS-LC provider without consulting a process-wide default.
     let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .expect("Ring supports the default TLS protocol versions")
+    .expect("AWS-LC supports the default TLS protocol versions")
     .dangerous()
     .with_custom_certificate_verifier(verifier)
     .with_no_client_auth();
@@ -11102,7 +11102,7 @@ fn verifier_for_signature_cert(
     roots.add(CertificateDer::from(cert.as_ref().to_vec()))?;
     WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .build()
     .map_err(|error| rustls::Error::General(format!("TLS verifier config error: {error}")))

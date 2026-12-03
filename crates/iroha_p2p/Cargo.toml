@@ -43,10 +43,10 @@ base64 = { workspace = true }
 socket2 = "0.6.3"
 # Authenticated transports. TLS-over-TCP is mandatory in the first release;
 # QUIC is the only optional transport.
-quinn = { version = "0.11.12", optional = true }
+quinn = { workspace = true, optional = true, features = ["bloom", "log", "platform-verifier"] }
 rcgen = "0.14.5"
-rustls = { workspace = true, features = ["ring"] }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring"] }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [features]
 # Non-shipping adapters for Criterion measurements of the production record path.

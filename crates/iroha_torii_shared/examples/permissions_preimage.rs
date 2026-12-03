@@ -8,7 +8,7 @@ use iroha_data_model::{NetworkId, account::AccountId, block::BlockHeader};
 use iroha_model_base::domain::DomainId;
 use iroha_torii_shared::{connect as proto, connect_sdk as sdk};
 fn deterministic_wallet_keypair() -> Result<KeyPair, iroha_crypto::Error> {
-    KeyPair::try_from_seed(vec![0xAB; 32], Algorithm::Ed25519)
+    KeyPair::try_from_seed(vec![0xAB; 32], Algorithm::MlDsa)
 }
 fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -22,8 +22,8 @@ fn hex(bytes: &[u8]) -> String {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Sample session parameters
     let sid = [0x11u8; 32];
-    let app_pk = [0x22u8; 32];
-    let wallet_pk = [0x33u8; 32];
+    let app_pk = [0x22u8; 1184];
+    let wallet_ct = [0x33u8; 1088];
     let _domain: DomainId = DomainId::try_new("wonderland", "universal").expect("domain parses");
     let keypair = deterministic_wallet_keypair()?;
     let account_id = AccountId::new(keypair.public_key().clone()).to_string();
@@ -64,17 +64,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         constraints,
         permissions: Some(req_perms.clone()),
     };
-    // Build Approve control
-    let _approve = proto::ConnectControlV1::Approve {
-        wallet_pk,
-        account_id: account_id.clone(),
-        permissions: Some(acc_perms.clone()),
-        proof: Some(proof.clone()),
-        sig_wallet: proto::WalletSignatureV1::new(
-            Algorithm::Ed25519,
-            Signature::try_from_bytes(&[0xA6u8; 64])?,
-        ),
-    };
     // Compute deterministic hashes and signature preimage
     let perms_hash = sdk::hash_permissions_current(&acc_perms);
     let proof_hash = sdk::hash_signin_proof_current(&proof);
@@ -82,12 +71,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &constraints,
         &sid,
         &app_pk,
-        &wallet_pk,
+        &wallet_ct,
         &account_id,
         Some(&acc_perms),
         Some(&proof),
         &relay_auth,
     );
+    // Build Approve control
+    let _approve = proto::ConnectControlV1::Approve {
+        wallet_ct,
+        account_id: account_id.clone(),
+        permissions: Some(acc_perms.clone()),
+        proof: Some(proof.clone()),
+        sig_wallet: proto::WalletSignatureV1::new(
+            Algorithm::MlDsa,
+            Signature::try_new(keypair.private_key(), &preimage)?,
+        ),
+    };
     println!(
         "Permissions (accepted): methods={:?} events={:?}",
         acc_perms.methods, acc_perms.events
@@ -106,7 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     #[test]
-    fn deterministic_wallet_keypair_uses_checked_ed25519_derivation() {
+    fn deterministic_wallet_keypair_uses_default_ml_dsa_derivation() {
         let keypair =
             deterministic_wallet_keypair().expect("checked deterministic wallet key derivation");
         assert_eq!(
@@ -114,7 +114,7 @@ mod tests {
                 .public_key()
                 .try_algorithm()
                 .expect("wallet public key algorithm"),
-            Algorithm::Ed25519
+            Algorithm::MlDsa
         );
     }
 }

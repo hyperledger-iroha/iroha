@@ -359,7 +359,7 @@ fn public_network_context_rejects_credentials_and_mismatched_taira_binding() {
 fn bounded_reads_and_retained_directory_identity_reject_malformed_files() {
     let (temporary, store) = fixture();
     let key_path = temporary.path().join("large.key");
-    write_private(&key_path, &vec![b'x'; MAX_KEY_BYTES + 1]);
+    write_private(&key_path, &vec![b'x'; MAX_PRIVATE_KEY_FILE_BYTES + 1]);
     assert!(
         store
             .import_key_file("large", &network(), &key_path)

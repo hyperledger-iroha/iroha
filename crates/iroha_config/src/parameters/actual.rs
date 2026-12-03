@@ -1917,7 +1917,7 @@ impl_default!(SoranetHandshake => {
             client_capabilities: WithOrigin::inline(DEFAULT_CLIENT_CAPABILITIES.to_vec()),
             relay_capabilities: WithOrigin::inline(DEFAULT_RELAY_CAPABILITIES.to_vec()),
             trust_gossip: true,
-            kem_id: 1,
+            kem_id: soranet_pq::MlKemSuite::DEFAULT.kem_id(),
             sig_id: 1,
             resume_hash: None,
             pow: SoranetPow::default(),

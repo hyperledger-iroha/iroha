@@ -12,7 +12,7 @@ const NETWORK_ID = NetworkId.parse(
   "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
 );
 const AUTHORITY = AccountAddress.fromAccount({
-  publicKey: Buffer.from(
+  algorithm: "ed25519", publicKey: Buffer.from(
     "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
     "hex",
   ),

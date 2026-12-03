@@ -336,7 +336,7 @@ test("canonical header builders enforce the prepared wire-query byte cap", () =>
 
 test("canonical request signing: headers include a verifiable signature", () => {
   const { privateKey, publicKey } = deterministicKeyPair(7);
-  const accountAddress = AccountAddress.fromAccount({ publicKey });
+  const accountAddress = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey });
   const accountId = accountAddress.toI105();
   const accountAlias = "alice-1@wonderland";
   const body = Buffer.from('{"foo":1}');
@@ -429,7 +429,7 @@ test("canonical request signing: exact NetworkId separates same-label deployment
 
 test("canonical request signing: rejects padded auth fields", async () => {
   const { privateKey, publicKey } = deterministicKeyPair(11);
-  const accountId = AccountAddress.fromAccount({ publicKey }).toI105();
+  const accountId = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
   const accountAlias = "alice-1@wonderland";
   const timestampMs = 1_717_171_717_003;
 

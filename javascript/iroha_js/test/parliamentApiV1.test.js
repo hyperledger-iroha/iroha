@@ -1009,7 +1009,7 @@ function fixtureAccountId(label) {
   for (let attempt = 0; attempt < 1024; attempt += 1) {
     const publicKey = sha256(new TextEncoder().encode(`parliament:${label}:${attempt}`));
     try {
-      return AccountAddress.fromAccount({ publicKey }).toI105(0x2f1);
+      return AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105(0x2f1);
     } catch (error) {
       if (
         !(error instanceof AccountAddressError) ||

@@ -28,7 +28,7 @@ const deterministicPublicKey = (seedByte) =>
 
 test("ensureCanonicalAccountId preserves the parsed network discriminant", () => {
   const address = AccountAddress.fromAccount({
-    publicKey: deterministicPublicKey(7),
+    algorithm: "ed25519", publicKey: deterministicPublicKey(7),
   });
 
   for (const chainDiscriminant of [753, 369, 42]) {
@@ -127,7 +127,7 @@ test("rejects malformed account and asset aliases adversarially", () => {
 test("validates canonical asset definition ids and asset holdings", () => {
   const assetId = "66owaQmAQMuHxPzxUN3bqZ6FJfDa";
   const accountId = AccountAddress.fromAccount({
-    publicKey: deterministicPublicKey(0x11),
+    algorithm: "ed25519", publicKey: deterministicPublicKey(0x11),
   }).toI105();
   assert.equal(normalizeAssetDefinitionId(assetId), assetId);
   assert.equal(
@@ -142,7 +142,7 @@ test("rejects malformed asset definitions and holdings instead of matching by sh
   const assetId = "66owaQmAQMuHxPzxUN3bqZ6FJfDa";
   const badChecksumAssetId = "66owaQmAQMuHxPzxUN3bqZ6FJfDb";
   const accountId = AccountAddress.fromAccount({
-    publicKey: deterministicPublicKey(0x22),
+    algorithm: "ed25519", publicKey: deterministicPublicKey(0x22),
   }).toI105();
 
   for (const value of [
@@ -178,7 +178,7 @@ test("rejects malformed asset definitions and holdings instead of matching by sh
 
 test("normalizes Torii account references without accepting aliases", () => {
   const accountId = AccountAddress.fromAccount({
-    publicKey: deterministicPublicKey(0x11),
+    algorithm: "ed25519", publicKey: deterministicPublicKey(0x11),
   }).toI105();
   assert.equal(normalizeToriiAccountReference(accountId), accountId);
   assert.equal(normalizeToriiAccountReference("treasury@boi.is2"), "");

@@ -13,8 +13,8 @@ final class ConnectCryptoTests: XCTestCase {
     func testGenerateKeyPairProducesDeterministicLengths() throws {
         try requireBridge()
         let pair = try ConnectCrypto.generateKeyPair()
-        XCTAssertEqual(pair.publicKey.count, 32)
-        XCTAssertEqual(pair.privateKey.count, 32)
+        XCTAssertEqual(pair.publicKey.count, 1184)
+        XCTAssertEqual(pair.privateKey.count, 2400)
 
         let derivedPublic = try ConnectCrypto.publicKey(fromPrivateKey: pair.privateKey)
         XCTAssertEqual(derivedPublic, pair.publicKey)
@@ -25,48 +25,19 @@ final class ConnectCryptoTests: XCTestCase {
         let pair = try ConnectCrypto.generateKeyPair()
         let sessionID = Data(repeating: 0xAB, count: 32)
 
-        let keys = try ConnectCrypto.deriveDirectionKeys(localPrivateKey: pair.privateKey,
-                                                         peerPublicKey: pair.publicKey,
-                                                         sessionID: sessionID)
-        XCTAssertEqual(keys.appToWallet.count, 32)
-        XCTAssertEqual(keys.walletToApp.count, 32)
-        XCTAssertNotEqual(keys.appToWallet, keys.walletToApp, "directional keys should differ")
-    }
-
-    func testDeriveDirectionKeysRejectsInvalidLengths() throws {
-        try requireBridge()
-        let validKey = Data(repeating: 0x01, count: 32)
-        let sessionID = Data(repeating: 0x02, count: 32)
-
-        XCTAssertThrowsError(
-            try ConnectCrypto.deriveDirectionKeys(localPrivateKey: Data(),
-                                                  peerPublicKey: validKey,
-                                                  sessionID: sessionID)
-        ) { error in
-            guard case ConnectCryptoError.invalidPrivateKeyLength = error else {
-                return XCTFail("expected invalidPrivateKeyLength")
-            }
-        }
-
-        XCTAssertThrowsError(
-            try ConnectCrypto.deriveDirectionKeys(localPrivateKey: validKey,
-                                                  peerPublicKey: Data(),
-                                                  sessionID: sessionID)
-        ) { error in
-            guard case ConnectCryptoError.invalidPublicKeyLength = error else {
-                return XCTFail("expected invalidPublicKeyLength")
-            }
-        }
-
-        XCTAssertThrowsError(
-            try ConnectCrypto.deriveDirectionKeys(localPrivateKey: validKey,
-                                                  peerPublicKey: validKey,
-                                                  sessionID: Data())
-        ) { error in
-            guard case ConnectCryptoError.invalidSessionIdentifierLength = error else {
-                return XCTFail("expected invalidSessionIdentifierLength")
-            }
-        }
+        let wallet = try ConnectCrypto.encapsulate(appPublicKey: pair.publicKey, sessionID: sessionID)
+        let keys = try ConnectCrypto.decapsulate(privateKey: pair.privateKey, walletCiphertext: wallet.walletCiphertext, sessionID: sessionID)
+        XCTAssertEqual(wallet.walletCiphertext.count, 1088)
+        XCTAssertEqual(keys.appToWallet, wallet.keys.appToWallet)
+        XCTAssertEqual(keys.walletToApp, wallet.keys.walletToApp)
+        XCTAssertNotEqual(keys.appToWallet, keys.walletToApp)
+        var changed = wallet.walletCiphertext
+        changed[0] ^= 1
+        XCTAssertNotEqual(try ConnectCrypto.decapsulate(privateKey: pair.privateKey, walletCiphertext: changed, sessionID: sessionID).appToWallet, keys.appToWallet)
+        XCTAssertThrowsError(try ConnectCrypto.encapsulate(appPublicKey: Data(repeating: 1, count: 32), sessionID: sessionID))
+        XCTAssertThrowsError(try ConnectCrypto.decapsulate(privateKey: Data(), walletCiphertext: changed, sessionID: sessionID))
+        XCTAssertThrowsError(try ConnectCrypto.decapsulate(privateKey: pair.privateKey, walletCiphertext: Data(), sessionID: sessionID))
+        XCTAssertThrowsError(try ConnectCrypto.decapsulate(privateKey: pair.privateKey, walletCiphertext: changed, sessionID: Data()))
     }
 
     func testRelayAuthHashUsesConnectDomain() throws {
@@ -88,7 +59,7 @@ final class ConnectCryptoTests: XCTestCase {
     }
 
     func testSessionIDBindsExactNetworkAppKeyAndNonce() throws {
-        let appPublicKey = Data((1...32).map(UInt8.init))
+        let appPublicKey = Data(repeating: 1, count: 1184)
         let nonce = Data((65...80).map(UInt8.init))
         let sid = try ConnectCrypto.deriveSessionID(
             networkID: TestNetworkIds.canonical,
@@ -117,7 +88,7 @@ final class ConnectCryptoTests: XCTestCase {
         XCTAssertThrowsError(
             try ConnectCrypto.deriveSessionID(
                 networkID: TestNetworkIds.canonical,
-                appPublicKey: Data(repeating: 0, count: 32),
+                appPublicKey: Data(repeating: 0, count: 1184),
                 nonce: nonce
             )
         )
@@ -132,10 +103,10 @@ final class ConnectCryptoTests: XCTestCase {
 
     func testApprovalSignatureRejectsNetworkAccountRelayAndSignatureSubstitution() throws {
         let signingKey = try SigningKey.ed25519(privateKey: Data(repeating: 0x42, count: 32))
-        let accountID = try AccountId.makeI105(publicKey: signingKey.publicKey())
+        let accountID = try AccountId.makeI105(publicKey: signingKey.publicKey(), algorithm: signingKey.algorithm.wireName)
         let sessionID = Data((1...32).map(UInt8.init))
-        let appPublicKey = Data((33...64).map(UInt8.init))
-        let walletPublicKey = Data((65...96).map(UInt8.init))
+        let appPublicKey = Data(repeating: 0x22, count: 1184)
+        let walletCiphertext = Data(repeating: 0x42, count: 1088)
         let relayAuth = try ConnectCrypto.relayAuthHash(
             sessionID: sessionID,
             relayToken: "relay-token"
@@ -144,7 +115,7 @@ final class ConnectCryptoTests: XCTestCase {
             networkID: TestNetworkIds.canonical,
             sessionID: sessionID,
             appPublicKey: appPublicKey,
-            walletPublicKey: walletPublicKey,
+            walletCiphertext: walletCiphertext,
             accountID: accountID,
             permissions: nil,
             proof: nil,
@@ -160,7 +131,7 @@ final class ConnectCryptoTests: XCTestCase {
             networkID: TestNetworkIds.canonical,
             sessionID: sessionID,
             appPublicKey: appPublicKey,
-            walletPublicKey: walletPublicKey,
+            walletCiphertext: walletCiphertext,
             accountID: accountID,
             permissions: nil,
             proof: nil,
@@ -177,7 +148,7 @@ final class ConnectCryptoTests: XCTestCase {
                 networkID: networkID,
                 sessionID: sessionID,
                 appPublicKey: appPublicKey,
-                walletPublicKey: walletPublicKey,
+                walletCiphertext: walletCiphertext,
                 accountID: accountID,
                 permissions: nil,
                 proof: nil,
@@ -197,7 +168,7 @@ final class ConnectCryptoTests: XCTestCase {
         ))
         let otherKey = try SigningKey.ed25519(privateKey: Data(repeating: 0x43, count: 32))
         XCTAssertThrowsError(try verify(
-            accountID: AccountId.makeI105(publicKey: otherKey.publicKey()),
+            accountID: AccountId.makeI105(publicKey: otherKey.publicKey(), algorithm: otherKey.algorithm.wireName),
             relayAuth: relayAuth,
             signature: signature
         ))

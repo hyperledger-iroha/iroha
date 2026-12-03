@@ -394,7 +394,7 @@ struct Session {
     // Canonical approval-preimage relay binding derived from the raw relay token.
     relay_auth_hash: Mutex<Option<[u8; 32]>>,
     // Application public key committed by the canonical registration SID.
-    expected_app_pk: Mutex<Option<[u8; 32]>>,
+    expected_app_pk: Mutex<Option<proto::AppPublicKey>>,
     // Whether this session was created locally or learned from P2P.
     origin: SessionOrigin,
     // Absolute validity ceiling advertised by the peer session claim. Local
@@ -443,7 +443,7 @@ enum SessionOrigin {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OpenBinding {
-    app_pk: [u8; 32],
+    app_pk: proto::AppPublicKey,
     constraints: proto::Constraints,
 }
 impl SessionOrigin {
@@ -871,7 +871,7 @@ impl Bus {
     pub async fn register_tokens(
         &self,
         sid: Sid,
-        app_pk: [u8; 32],
+        app_pk: proto::AppPublicKey,
         nonce: [u8; 16],
         SessionTokens {
             app: token_app,
@@ -880,7 +880,9 @@ impl Bus {
             relay: token_relay,
         }: SessionTokens,
     ) -> Result<(), RegisterSessionError> {
-        if connect_sdk::derive_session_id(&self.network_id, &app_pk, &nonce) != sid {
+        if connect_sdk::validate_app_public_key(&app_pk).is_err()
+            || connect_sdk::derive_session_id(&self.network_id, &app_pk, &nonce) != sid
+        {
             return Err(RegisterSessionError::InvalidIdentity);
         }
         let app_hash = connect_sdk::token_auth_hash(connect_sdk::TokenKind::App, &sid, &token_app);
@@ -1560,7 +1562,7 @@ impl Bus {
                     }
                 }
                 proto::ConnectControlV1::Approve {
-                    wallet_pk,
+                    wallet_ct,
                     account_id,
                     permissions,
                     proof,
@@ -1647,7 +1649,7 @@ impl Bus {
                         &open_binding.constraints,
                         &frame.sid,
                         &open_binding.app_pk,
-                        wallet_pk,
+                        wallet_ct,
                         account_id,
                         permissions.as_ref(),
                         proof.as_ref(),
@@ -1918,8 +1920,9 @@ impl Bus {
             );
             return;
         }
-        if connect_sdk::derive_session_id(&claim.network_id, &claim.app_pk, &claim.nonce)
-            != claim.sid
+        if connect_sdk::validate_app_public_key(&claim.app_pk).is_err()
+            || connect_sdk::derive_session_id(&claim.network_id, &claim.app_pk, &claim.nonce)
+                != claim.sid
         {
             self.shared
                 .p2p_session_claim_conflicts_total

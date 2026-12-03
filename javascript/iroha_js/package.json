@@ -362,11 +362,14 @@
   "license": "Apache-2.0",
   "private": false,
   "dependencies": {
+    "@li0ard/gost": "0.3.4",
     "@noble/ciphers": "^2.4.0",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
+    "@noble/post-quantum": "0.7.1",
     "@scure/bip39": "^2.4.0",
-    "buffer": "^6.0.3"
+    "buffer": "^6.0.3",
+    "sm-crypto-v2": "2.0.2"
   },
   "devDependencies": {
     "@types/node": "^22.20.5",

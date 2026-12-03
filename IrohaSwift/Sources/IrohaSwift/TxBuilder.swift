@@ -803,7 +803,7 @@ public final class IrohaSDK: @unchecked Sendable {
                 localSigningContext: ToriiLocalSigningContext? = nil,
                 canonicalRequestAuth: ToriiCanonicalRequestAuth? = nil,
                 operatorSigningContext: ToriiOperatorSigningContext? = nil,
-                defaultSigningAlgorithm: SigningAlgorithm = .ed25519,
+                defaultSigningAlgorithm: SigningAlgorithm = .mlDsa,
                 accelerationSettings: AccelerationSettings? = nil,
                 pipelineSubmitOptions: PipelineSubmitOptions = .default,
                 pipelinePollOptions: PipelineStatusPollOptions = .default,
@@ -830,7 +830,7 @@ public final class IrohaSDK: @unchecked Sendable {
 
     public init(toriiClient: ToriiTransactionSubmitting,
                 baseURL: URL,
-                defaultSigningAlgorithm: SigningAlgorithm = .ed25519,
+                defaultSigningAlgorithm: SigningAlgorithm = .mlDsa,
                 accelerationSettings: AccelerationSettings? = nil,
                 pipelineSubmitOptions: PipelineSubmitOptions = .default,
                 pipelinePollOptions: PipelineStatusPollOptions = .default,
@@ -855,7 +855,7 @@ public final class IrohaSDK: @unchecked Sendable {
     }
 
     public convenience init(toriiClient: ToriiClient,
-                             defaultSigningAlgorithm: SigningAlgorithm = .ed25519,
+                             defaultSigningAlgorithm: SigningAlgorithm = .mlDsa,
                              accelerationSettings: AccelerationSettings? = nil,
                              pipelineSubmitOptions: PipelineSubmitOptions = .default,
                              pipelinePollOptions: PipelineStatusPollOptions = .default,

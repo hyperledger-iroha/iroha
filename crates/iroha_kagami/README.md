@@ -220,10 +220,11 @@ docker compose -f docker-compose.yml up
 `localnet generate` uses operating-system-random keys by default and refuses a non-empty
 output directory. Pass `--seed` only for reproducible development fixtures.
 
-Ed25519 or BLS keys:
+New signing keys default to ML-DSA-65. Select the algorithm explicitly for streaming and consensus identities.
 
 ```bash
-kagami keys --algorithm ed25519 --out-dir ./key-custody
+kagami keys --out-dir ./account-custody
+kagami keys --algorithm ed25519 --out-dir ./streaming-custody
 kagami keys --algorithm bls_normal --pop --out-dir ./validator-custody
 ```
 
@@ -456,7 +457,7 @@ target/debug/kagami genesis generate \
   --profile iroha3-dev \
   --ivm-dir ./ivm_libs \
   --genesis-public-key ed25519:... \
-  --allowed-signing ed25519 --allowed-signing secp256k1 --allowed-signing bls_normal \
+  --allowed-signing ed25519 --allowed-signing secp256k1 --allowed-signing bls_normal --allowed-signing ml-dsa \
   --consensus-mode permissioned \
   default
 ```

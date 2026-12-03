@@ -39,13 +39,13 @@ const DIST_BROWSER_OPERATOR_CONTEXT = new browserDistSdk.OperatorSigningContext(
   },
 );
 const FIXTURE_ALICE_ID = AccountAddress.fromAccount({
-  publicKey: Buffer.from(
+  algorithm: "ed25519", publicKey: Buffer.from(
     "68F4B6017D0F876A55C80A82B8388A54AAD264D367269E2DE8BE079C935B5F96",
     "hex",
   ),
 }).toI105();
 const FIXTURE_BOB_ID = AccountAddress.fromAccount({
-  publicKey: Buffer.from(
+  algorithm: "ed25519", publicKey: Buffer.from(
     "EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245",
     "hex",
   ),
@@ -77,7 +77,7 @@ function compactHashSignedTransactionFixture() {
   const networkId = NetworkId.parse(
     "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
   );
-  const authority = AccountAddress.fromAccount({ publicKey }).toI105();
+  const authority = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
   const payload = buildBrowserTransferPayload({
     networkPrefix: 753,
     networkId,

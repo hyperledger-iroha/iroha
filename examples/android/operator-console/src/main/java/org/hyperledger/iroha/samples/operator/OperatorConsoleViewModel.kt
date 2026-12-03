@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import org.hyperledger.iroha.sdk.IrohaKeyManager
 import org.hyperledger.iroha.sdk.crypto.keystore.KeySecurityPreference
 import org.hyperledger.iroha.sdk.crypto.KeyManagementException
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.crypto.SigningException
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.tx.norito.NoritoException
@@ -27,7 +28,7 @@ class OperatorConsoleViewModel(application: Application) : AndroidViewModel(appl
 
     private val environment = SampleEnvironment.fromBuildConfig()
     private val harnessArtifacts = environment.harnessArtifacts()
-    private val keyManager = IrohaKeyManager.withDefaultProviders()
+    private val keyManager = IrohaKeyManager.withDefaultProviders(SigningAlgorithm.ED25519)
 
     private val clientFactory = SampleClientFactory(application.applicationContext, environment)
     private val clientArtifactsResult = runCatching { clientFactory.createArtifacts() }

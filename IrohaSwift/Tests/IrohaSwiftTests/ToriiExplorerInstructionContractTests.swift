@@ -8,7 +8,7 @@ import XCTest
 // accepted by the production decoder.
 func explorerAccountFixture(seed: UInt8) throws -> String {
     let keypair = try Keypair(privateKeyBytes: Data(repeating: seed, count: 32))
-    return try AccountAddress.fromAccount(publicKey: keypair.publicKey)
+    return try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
         .toI105(networkPrefix: AccountId.defaultNetworkPrefix)
 }
 
@@ -107,7 +107,7 @@ final class ToriiExplorerInstructionContractTests: XCTestCase {
 
     func testRustAssetFrameProjectsExactTransferOnAuthorityNetwork() throws {
         let authority = try AccountAddress.fromAccount(publicKey: Data(hexString:
-            "93db9f2ee0f7e39e942fb59441190bf20b9c43cfcc8a051a152499cf392b7a37")!).toI105(networkPrefix: 369)
+            "93db9f2ee0f7e39e942fb59441190bf20b9c43cfcc8a051a152499cf392b7a37")!, algorithm: "ed25519").toI105(networkPrefix: 369)
         let item = try decodeItem(box: boxObject(), authority: authority)
         guard case let .asset(asset)? = item.transferDetails() else { return XCTFail("Missing Rust transfer") }
         XCTAssertEqual(asset.amount, "7")

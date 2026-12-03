@@ -566,7 +566,7 @@ impl SoranetHandshakeConfig {
                 relay_capabilities: iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES
                     .to_vec(),
                 trust_gossip: true,
-                kem_id: 1,
+                kem_id: MlKemSuite::DEFAULT.kem_id(),
                 sig_id: 1,
                 resume_hash: None,
                 puzzle_params: PuzzleParameters::try_new(

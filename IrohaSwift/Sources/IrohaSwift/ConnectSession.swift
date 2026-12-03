@@ -37,7 +37,7 @@ public enum ConnectSessionError: Error, LocalizedError, Sendable {
 
 /// High-level helper managing a Connect session over a `ConnectClient`.
 /// NOTE: Uses `ConnectCodec` (Norito bridge required) for frame serialization.
-/// Set `directionKeys` via the initializer or `setDirectionKeys(_:)` to enable ciphertext decryption.
+/// Direction keys are installed after the signed wallet approval has been verified.
 public final class ConnectSession: @unchecked Sendable {
     public typealias ConnectEventStreamBuilder = (_ session: ConnectSession,
                                                   _ filter: ConnectEventFilter) -> AsyncThrowingStream<ConnectEvent, Error>
@@ -60,7 +60,7 @@ public final class ConnectSession: @unchecked Sendable {
 
     private struct SecurityBinding {
         let networkID: NetworkId
-        let appPublicKey: Data
+        let appKeyPair: ConnectKeyPair
         let nonce: Data
         let relayToken: String
     }
@@ -75,17 +75,19 @@ public final class ConnectSession: @unchecked Sendable {
 
     /// Creates a launch-bound Connect session with the exact SID derivation inputs.
     public init(networkID: NetworkId,
-                appPublicKey: Data,
+                appKeyPair: ConnectKeyPair,
                 nonce: Data,
                 relayToken: String,
                 client: ConnectClient,
-                directionKeys: ConnectDirectionKeys? = nil,
                 flowControl: ConnectFlowControlWindow? = nil,
                 diagnostics: ConnectSessionDiagnostics? = nil,
                 eventStreamBuilder: ConnectEventStreamBuilder? = nil) throws {
+        guard try ConnectCrypto.publicKey(fromPrivateKey: appKeyPair.privateKey) == appKeyPair.publicKey else {
+            throw ConnectSessionError.protocolViolation("Connect app keys do not match.")
+        }
         let sessionID = try ConnectCrypto.deriveSessionID(
             networkID: networkID,
-            appPublicKey: appPublicKey,
+            appPublicKey: appKeyPair.publicKey,
             nonce: nonce
         )
         _ = try ConnectCrypto.relayAuthHash(sessionID: sessionID, relayToken: relayToken)
@@ -93,7 +95,7 @@ public final class ConnectSession: @unchecked Sendable {
         self.client = client
         self.securityBinding = SecurityBinding(
             networkID: networkID,
-            appPublicKey: appPublicKey,
+            appKeyPair: appKeyPair,
             nonce: nonce,
             relayToken: relayToken
         )
@@ -101,7 +103,7 @@ public final class ConnectSession: @unchecked Sendable {
         self.mutableState = MutableState(sequence: 0,
                                          walletSequence: 1,
                                          sessionState: .idle,
-                                         directionKeys: directionKeys,
+                                         directionKeys: nil,
                                          flowControl: flowController,
                                          open: nil,
                                          approvalAccepted: false)
@@ -176,7 +178,7 @@ public final class ConnectSession: @unchecked Sendable {
     }
 
     /// Update the symmetric keys used to decrypt ciphertext frames.
-    public func setDirectionKeys(_ keys: ConnectDirectionKeys) {
+    func setDirectionKeys(_ keys: ConnectDirectionKeys) {
         withLockedState { state in
             state.directionKeys = keys
         }
@@ -289,7 +291,7 @@ public final class ConnectSession: @unchecked Sendable {
                 "Connect Open requires exact network_id, app_pk, nonce, and relay binding."
             )
         }
-        guard open.appPublicKey == securityBinding.appPublicKey else {
+        guard open.appPublicKey == securityBinding.appKeyPair.publicKey else {
             throw ConnectSessionError.protocolViolation(
                 "Connect Open app_pk does not match the launch session."
             )
@@ -344,6 +346,7 @@ public final class ConnectSession: @unchecked Sendable {
             }
             return (state.walletSequence, open, state.approvalAccepted)
         }
+        var keys: ConnectDirectionKeys?
         if case .approve(let approve) = control {
             guard !snapshot.2 else {
                 throw ConnectSessionError.protocolViolation(
@@ -357,28 +360,31 @@ public final class ConnectSession: @unchecked Sendable {
             try ConnectCrypto.verifyApprovalSignature(
                 networkID: securityBinding.networkID,
                 sessionID: sessionID,
-                appPublicKey: securityBinding.appPublicKey,
-                walletPublicKey: approve.walletPublicKey,
+                appPublicKey: securityBinding.appKeyPair.publicKey,
+                walletCiphertext: approve.walletCiphertext,
                 accountID: approve.accountID,
                 permissions: approve.permissions,
                 proof: approve.proof,
                 relayAuthHash: relayAuth,
                 walletSignature: approve.walletSignature
             )
+            keys = try ConnectCrypto.decapsulate(privateKey: securityBinding.appKeyPair.privateKey,
+                walletCiphertext: approve.walletCiphertext, sessionID: sessionID)
         }
         try withLockedState { state in
-            guard state.walletSequence == snapshot.0 else {
+            guard state.sessionState == .opened, state.walletSequence == snapshot.0 else {
                 throw ConnectSessionError.protocolViolation("Connect wallet frame was replayed.")
             }
-            state.walletSequence &+= 1
-            if case .approve = control {
+            if let keys {
                 guard !state.approvalAccepted else {
                     throw ConnectSessionError.protocolViolation(
                         "Connect approval may be accepted exactly once."
                     )
                 }
+                state.directionKeys = keys
                 state.approvalAccepted = true
             }
+            state.walletSequence &+= 1
         }
     }
 

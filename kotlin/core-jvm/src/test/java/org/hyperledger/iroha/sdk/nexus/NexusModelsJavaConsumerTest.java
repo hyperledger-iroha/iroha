@@ -103,8 +103,8 @@ final class NexusModelsJavaConsumerTest {
     final byte[] payload = {1, 2, 3};
     final byte[] key = bytes(32, 7);
     final byte[] signature = bytes(64, 9);
-    final NexusSignableTransaction signable = new NexusSignableTransaction(payload, ACCOUNT, key);
-    final NexusWalletSignature wallet = new NexusWalletSignature(signature);
+    final NexusSignableTransaction signable = new NexusSignableTransaction(payload, ACCOUNT, key, "ed25519");
+    final NexusWalletSignature wallet = new NexusWalletSignature(signature, "ed25519");
     final String hash = signable.payloadHashHex;
     final int signableHash = signable.hashCode();
     final int walletHash = wallet.hashCode();
@@ -124,13 +124,13 @@ final class NexusModelsJavaConsumerTest {
     assertEquals(expected.toString(), hash);
     assertEquals(hash, signable.payloadHashHex);
     final NexusSignableTransaction equal = new NexusSignableTransaction(new byte[] {1, 2, 3},
-        ACCOUNT, bytes(32, 7));
+        ACCOUNT, bytes(32, 7), "ed25519");
     assertEquals(equal, signable);
     assertEquals(signableHash, equal.hashCode());
-    assertEquals(new NexusWalletSignature(bytes(64, 9)), wallet);
+    assertEquals(new NexusWalletSignature(bytes(64, 9), "ed25519"), wallet);
     assertEquals(walletHash, wallet.hashCode());
-    assertNotEquals(new NexusWalletSignature(bytes(64, 8)), wallet);
-    assertNotEquals(new NexusSignableTransaction(new byte[] {0, 2, 3}, ACCOUNT, bytes(32, 7)), signable);
+    assertNotEquals(new NexusWalletSignature(bytes(64, 8), "ed25519"), wallet);
+    assertNotEquals(new NexusSignableTransaction(new byte[] {0, 2, 3}, ACCOUNT, bytes(32, 7), "ed25519"), signable);
     final NexusTransferDraft draft = new NexusTransferDraft(input(bytes(32, 7), Collections.emptyMap()), signable);
     final NexusTransferDraft same = new NexusTransferDraft(input(bytes(32, 7), Collections.emptyMap()), equal);
     assertEquals(same, draft);
@@ -145,12 +145,12 @@ final class NexusModelsJavaConsumerTest {
       assertThrows(IllegalArgumentException.class, () -> new NexusConnectSession("s1", blank));
       assertThrows(IllegalArgumentException.class, () -> new NexusTransferInput(blank, "1", DESTINATION, FEE));
       assertThrows(IllegalArgumentException.class, () -> new NexusTransferInput(ASSET, "1", blank, FEE));
-      assertThrows(IllegalArgumentException.class, () -> new NexusSignableTransaction(new byte[] {1}, blank, bytes(32, 7)));
+      assertThrows(IllegalArgumentException.class, () -> new NexusSignableTransaction(new byte[] {1}, blank, bytes(32, 7), "ed25519"));
     }
     for (int discriminant : new int[] {-1, 65_536}) {
       assertThrows(IllegalArgumentException.class, () -> new NexusAppConfig(network(), "chain", discriminant));
     }
-    for (String algorithm : Arrays.asList("0", "ED25519", "ed25519 ", "", "secp256k1")) {
+    for (String algorithm : Arrays.asList("0", "ED25519", "ed25519 ", "", "Secp256k1")) {
       assertEquals("unsupported_signature_algorithm", assertThrows(NexusAppError.class,
           () -> new NexusWalletSignature(bytes(64, 9), algorithm)).code);
       assertEquals("unsupported_signature_algorithm", assertThrows(NexusAppError.class,

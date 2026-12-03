@@ -13,7 +13,10 @@ class ReflectionFreeCryptoTest {
     @Test
     fun bouncyCastleGeneratorIsLinkedDirectly() {
         val generator = assertNotNull(SoftwareKeyProvider.tryBouncyCastleGenerator())
-        val keyPair = SoftwareKeyProvider(SoftwareKeyProvider.ProviderPolicy.BOUNCY_CASTLE_REQUIRED)
+        val keyPair = SoftwareKeyProvider(
+            SoftwareKeyProvider.ProviderPolicy.BOUNCY_CASTLE_REQUIRED,
+            signingAlgorithm = SigningAlgorithm.ED25519,
+        )
             .generateEphemeral()
 
         assertEquals("BC", generator.provider.name)
@@ -24,7 +27,10 @@ class ReflectionFreeCryptoTest {
 
     @Test
     fun directArgon2ExporterRoundTripsEd25519Key() {
-        val keyPair = SoftwareKeyProvider(SoftwareKeyProvider.ProviderPolicy.BOUNCY_CASTLE_REQUIRED)
+        val keyPair = SoftwareKeyProvider(
+            SoftwareKeyProvider.ProviderPolicy.BOUNCY_CASTLE_REQUIRED,
+            signingAlgorithm = SigningAlgorithm.ED25519,
+        )
             .generateEphemeral()
         val passphrase = "reflection-free-export".toCharArray()
         try {

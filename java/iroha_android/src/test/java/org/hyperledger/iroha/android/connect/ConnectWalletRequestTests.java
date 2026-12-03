@@ -17,7 +17,7 @@ import org.junit.Test;
 public final class ConnectWalletRequestTests {
 
   private final NetworkId networkId = TestNetworkIds.canonical();
-  private final byte[] appPublicKey = sequence(32, 1);
+  private final byte[] appPublicKey = ConnectCrypto.generateKeyPair().publicKey();
   private final byte[] nonce = sequence(16, 65);
   private final byte[] sid = deriveSid(networkId, appPublicKey, nonce);
 
@@ -114,7 +114,7 @@ public final class ConnectWalletRequestTests {
   @Test
   public void approvalRequiresOpenAndVerifiesExactBindings() throws Exception {
     final ConnectWalletRequest request = parseRequest();
-    final byte[] walletPublicKey = sequence(32, 99);
+    final byte[] walletCiphertext = sequence(1088, 99);
     final Ed25519PrivateKeyParameters signer =
         new Ed25519PrivateKeyParameters(fill(0x42, 32), 0);
     final String account =
@@ -122,10 +122,10 @@ public final class ConnectWalletRequestTests {
             .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT);
 
     expectProtocolFailure(
-        () -> request.buildApprovePreimage(walletPublicKey, account, null, null));
+        () -> request.buildApprovePreimage(walletCiphertext, account, null, null));
     request.acceptOpen(ConnectFrameCodec.encodeOpenFrame(sid, appPublicKey, networkId));
     final byte[] preimage =
-        request.buildApprovePreimage(walletPublicKey, account, null, null);
+        request.buildApprovePreimage(walletCiphertext, account, null, null);
     final Ed25519Signer edSigner = new Ed25519Signer();
     edSigner.init(true, signer);
     edSigner.update(preimage, 0, preimage.length);
@@ -136,7 +136,7 @@ public final class ConnectWalletRequestTests {
         networkId,
         sid,
         appPublicKey,
-        walletPublicKey,
+        walletCiphertext,
         account,
         null,
         null,
@@ -144,19 +144,19 @@ public final class ConnectWalletRequestTests {
         "ed25519",
         signature) : "exact approval must verify";
     assert !verifyApproval(
-        TestNetworkIds.fromSeed(8), account, relayAuth, signature, walletPublicKey)
+        TestNetworkIds.fromSeed(8), account, relayAuth, signature, walletCiphertext)
         : "wrong network must fail";
-    assert !verifyApproval(networkId, sampleI105(0x45), relayAuth, signature, walletPublicKey)
+    assert !verifyApproval(networkId, sampleI105(0x45), relayAuth, signature, walletCiphertext)
         : "substituted account must fail";
     assert !verifyApproval(
         networkId,
         account,
         ConnectCrypto.relayAuthHash(sid, "other-relay"),
         signature,
-        walletPublicKey) : "wrong relay must fail";
+        walletCiphertext) : "wrong relay must fail";
     final byte[] forged = signature.clone();
     forged[0] ^= 1;
-    assert !verifyApproval(networkId, account, relayAuth, forged, walletPublicKey)
+    assert !verifyApproval(networkId, account, relayAuth, forged, walletCiphertext)
         : "forged signature must fail";
   }
 
@@ -203,12 +203,12 @@ public final class ConnectWalletRequestTests {
       final String account,
       final byte[] relayAuth,
       final byte[] signature,
-      final byte[] walletPublicKey) {
+      final byte[] walletCiphertext) {
     return ConnectCrypto.verifyApprovalSignature(
         network,
         sid,
         appPublicKey,
-        walletPublicKey,
+        walletCiphertext,
         account,
         null,
         null,

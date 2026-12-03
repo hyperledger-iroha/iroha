@@ -88,7 +88,7 @@ def auth() -> ToriiCanonicalRequestAuth:
 
     network = NetworkId.from_bytes(bytes([0xA5]) * 32)
     key = Ed25519KeyPair.from_private_key(bytes([0x11]) * 32)
-    account = AccountAddress.from_account(public_key=key.public_key).to_i105(0x02F1)
+    account = AccountAddress.from_account(algorithm="ed25519", public_key=key.public_key).to_i105(0x02F1)
     return ToriiCanonicalRequestAuth(
         network_id=network.literal,
         account_id=account,

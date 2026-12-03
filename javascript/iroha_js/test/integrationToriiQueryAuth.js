@@ -39,7 +39,7 @@ const OPERATOR_PRIVATE_KEY = OPERATOR_PRIVATE_KEY_WIRE.length === 35
   ? OPERATOR_PRIVATE_KEY_WIRE.subarray(3)
   : OPERATOR_PRIVATE_KEY_WIRE;
 const OPERATOR_PUBLIC_KEY = process.env.IROHA_TORII_INTEGRATION_OPERATOR_PUBLIC_KEY
-  ?? publicKeyMultihash(publicKeyFromPrivate(OPERATOR_PRIVATE_KEY));
+  ?? publicKeyMultihash(publicKeyFromPrivate(OPERATOR_PRIVATE_KEY, { algorithm: "ed25519" }), { algorithm: "ed25519" });
 export const INTEGRATION_OPERATOR_SIGNING_CONTEXT = new OperatorSigningContext(NETWORK_ID, {
   publicKey: OPERATOR_PUBLIC_KEY,
   sign: (message) => signEd25519(message, OPERATOR_PRIVATE_KEY),

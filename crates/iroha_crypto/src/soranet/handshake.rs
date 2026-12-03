@@ -3823,7 +3823,7 @@ impl RuntimeParams<'_> {
             descriptor_commit: &DEFAULT_DESCRIPTOR_COMMIT,
             client_capabilities: &DEFAULT_CLIENT_CAPABILITIES,
             relay_capabilities: &DEFAULT_RELAY_CAPABILITIES,
-            kem_id: 1,
+            kem_id: MlKemSuite::DEFAULT.kem_id(),
             sig_id: 1,
             transport_alpn: SORANET_QUIC_ALPN,
             tls_server_name: DEFAULT_TLS_SERVER_NAME,

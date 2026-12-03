@@ -8093,8 +8093,8 @@ export class ToriiClient {
     }
     const appPublicKey = normalizeBytes(input.appPublicKey);
     const nonce = normalizeBytes(input.nonce);
-    if (appPublicKey.length !== 32 || nonce.length !== 16) {
-      rejectType("Connect appPublicKey and nonce must be exactly 32 and 16 bytes");
+    if (appPublicKey.length !== 1184 || nonce.length !== 16) {
+      rejectType("Connect appPublicKey and nonce must be exactly 1184 and 16 bytes");
     }
     networkIdBytes(input.networkId, "networkId");
     const sid = normalizeConnectSid(input.sid, "sid");
@@ -27697,8 +27697,8 @@ function normalizeConnectSessionResponse(payload, context) {
   );
   const appPk = requireNonEmptyString(record.app_pk, `${context}.app_pk`);
   const nonce = requireNonEmptyString(record.nonce, `${context}.nonce`);
-  if (Buffer.from(appPk, "base64url").length !== 32 || Buffer.from(appPk, "base64url").toString("base64url") !== appPk) {
-    rejectError(`${context}.app_pk must be canonical base64url for 32 bytes`);
+  if (Buffer.from(appPk, "base64url").length !== 1184 || Buffer.from(appPk, "base64url").toString("base64url") !== appPk) {
+    rejectError(`${context}.app_pk must be canonical base64url for 1184 bytes`);
   }
   if (Buffer.from(nonce, "base64url").length !== 16 || Buffer.from(nonce, "base64url").toString("base64url") !== nonce) {
     rejectError(`${context}.nonce must be canonical base64url for 16 bytes`);

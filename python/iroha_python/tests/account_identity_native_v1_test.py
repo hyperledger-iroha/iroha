@@ -49,6 +49,27 @@ def _literal_for_malformed_bytes(raw: bytes) -> str:
     return "sora" + "".join(_account_id.I105_ALPHABET[digit] for digit in digits + [(checksum >> (5 * (5 - i))) & 31 for i in range(6)])
 
 
+@pytest.mark.parametrize("algorithm", ["ml-dsa", "ml-dsa-87", "ed25519", "sm2", "gost3410-2012-256-paramset-a"])
+def test_external_transaction_signature_uses_exact_authority_algorithm(algorithm):
+    from iroha_python import crypto
+
+    native = require_account_codec_v1()
+    pair = crypto.derive_keypair_from_seed(bytes([0x52]) * 32, algorithm)
+    authority = AccountAddress.from_account(public_key=pair.public_key, algorithm=algorithm).to_i105(753)
+    network = native.NetworkId.parse("hash:" + "A5" * 32 + "#95D7")
+    fee = json.dumps({"payer": "authority", "value": {"charge_limits": [], "gas_limit": None}})
+    builder = native.TransactionBuilder(network, authority, fee, chain_discriminant=753)
+    builder.add_instruction(native.Instruction.register_account(authority, None))
+    signature = crypto.sign(algorithm, pair.private_key, bytes(builder.payload_hash()))
+    changed = bytearray(signature)
+    changed[-1] ^= 1
+    with pytest.raises(ValueError):
+        builder.build_with_signature(bytes(changed))
+    envelope = builder.build_with_signature(signature)
+    assert envelope.authority == authority
+    assert bytes(envelope.signature) == signature
+
+
 def _malformed_keys():
     cases = [(1, b"\x01" + bytes(31)), (1, b"\xff" * 32), (4, b"\x02" + b"\xff" * 32),
              (3, b"\xff" * 48), (5, b"\xff" * 96), (2, bytes(1952))]
@@ -87,7 +108,7 @@ def test_all_full_controller_owners_preserve_rust_fixture(item):
     builder.add_instruction(instructions[0])
     assert json.loads(builder.payload_json())["authority"] == item["i105"]
     if item["name"] != "ed25519":
-        # Unsigned identity support does not broaden the Ed25519 signing contract.
+        # Unsigned raw Ed25519 signing and malformed external signatures remain invalid for this authority.
         with pytest.raises(ValueError):
             builder.sign(bytes(32))
         with pytest.raises(ValueError):

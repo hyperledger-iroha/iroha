@@ -266,7 +266,7 @@ impl StreamingServer {
         let certificate_fingerprint = crate::transport::certificate_fingerprint(cert_der.as_ref());
         let priv_key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
         let mut rustls_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| Error::TlsServer(error.to_string()))?
@@ -359,7 +359,7 @@ impl StreamingClient {
             crate::transport::CertificateKeyProofVerifier::pinned(expected_certificate_fingerprint),
         );
         let mut tls_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(|error| Error::TlsClient(error.to_string()))?
@@ -2154,7 +2154,7 @@ mod tests {
                 crate::transport::CertificateKeyProofVerifier::pinned(fingerprint),
             );
             let mut tls_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .expect("test TLS provider")
@@ -2419,7 +2419,7 @@ mod tests {
                     server_certificate_fingerprint,
                 ));
             let mut tls_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .expect("test TLS provider")

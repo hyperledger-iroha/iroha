@@ -1,3 +1,4 @@
+import type { CryptoAlgorithm } from "./index.js";
 import type { Buffer } from "buffer";
 import type { NetworkId } from "./index.js";
 
@@ -115,7 +116,7 @@ export interface NexusSignableTransaction {
   payloadHashHex: string;
   authority: string;
   signingPublicKey: Buffer | null;
-  signatureAlgorithm: "ed25519";
+  signatureAlgorithm: CryptoAlgorithm;
 }
 
 export interface NexusTransferDraft {
@@ -124,7 +125,7 @@ export interface NexusTransferDraft {
 }
 
 export interface NexusWalletSignature {
-  algorithm?: "ed25519" | "0" | 0;
+  algorithm?: CryptoAlgorithm;
   signature?: Buffer | Uint8Array | ArrayBuffer | string;
   bytes?: Buffer | Uint8Array | ArrayBuffer | string;
   payload?: Buffer | Uint8Array | ArrayBuffer | string;
@@ -242,7 +243,7 @@ export interface NexusTransactionCodec {
   /** Must return canonical version-1 single-signature Transfer::Asset bytes and their exact hash. */
   finalizeSignedTransaction(
     signable: NexusSignableTransaction,
-    signature: { algorithm: "ed25519"; signature: Buffer },
+    signature: { algorithm: CryptoAlgorithm; signature: Buffer },
     signingPublicKey: Buffer,
   ): NexusFinalizedTransactionResult;
 }
@@ -299,7 +300,7 @@ export class NexusAppClient {
   requestSignature(
     session: NexusConnectSession,
     signable: NexusSignableTransaction,
-  ): Promise<{ algorithm: "ed25519"; signature: Buffer }>;
+  ): Promise<{ algorithm: CryptoAlgorithm; signature: Buffer }>;
   finalizeAndSubmit(
     signable: NexusSignableTransaction,
     signature: NexusWalletSignature | Buffer | Uint8Array | string,

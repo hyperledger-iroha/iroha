@@ -5,6 +5,7 @@ import org.hyperledger.iroha.sdk.norito.NoritoCodec
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder
 import org.hyperledger.iroha.sdk.norito.NoritoEncoder
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
+import org.hyperledger.iroha.sdk.norito.WireLayout
 import org.hyperledger.iroha.sdk.norito.TypeAdapter
 
 /** Norito codec for encrypted Connect envelopes used by wallet-role flows. */
@@ -321,7 +322,7 @@ object ConnectEnvelopeCodec {
     @Throws(ConnectProtocolException::class)
     fun decodeEnvelope(framedEnvelope: ByteArray): DecodedEnvelope {
         try {
-            val decoded = NoritoCodec.decode(framedEnvelope, ENVELOPE_ADAPTER, null)
+            val decoded = NoritoCodec.decode(framedEnvelope, ENVELOPE_ADAPTER, ENVELOPE_SCHEMA_PATH, WireLayout.FIXED)
             return DecodedEnvelope(decoded.sequence, decoded.payload)
         } catch (ex: RuntimeException) {
             throw ConnectProtocolException("Failed to decode Connect envelope", ex)
@@ -431,14 +432,14 @@ object ConnectEnvelopeCodec {
     }
 
     private fun algorithmTag(algorithm: String?): Int {
-        if (algorithm == null) return 0
+        if (algorithm == null) throw IllegalArgumentException("Wallet signature algorithm is required")
         if (!algorithm.all { it.code in 0x20..0x7e }) {
             throw IllegalArgumentException("Unsupported wallet signature algorithm: $algorithm")
         }
-        if (algorithm == "ed25519") return 0
+        org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.entries.firstOrNull { it.wireName == algorithm }?.let { return it.bridgeCode }
         throw IllegalArgumentException("Unsupported wallet signature algorithm: $algorithm")
     }
 
     private fun algorithmName(tag: Int): String =
-        if (tag == 0) "ed25519" else "unknown($tag)"
+        org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.fromBridgeCode(tag).wireName
 }

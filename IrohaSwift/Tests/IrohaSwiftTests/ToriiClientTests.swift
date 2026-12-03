@@ -675,14 +675,14 @@ final class ToriiClientTests: XCTestCase {
         chainDiscriminant: UInt16 = AccountId.defaultNetworkPrefix
     ) throws -> String {
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 1, count: 32))
-        let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey)
+        let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
         let i105 = try address.toI105(networkPrefix: chainDiscriminant)
         return i105
     }
 
     private func noncanonicalOwnerLiteral(domain: String = "wonderland") throws -> String {
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 2, count: 32))
-        let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey)
+        let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
         let canonicalHex = try address.canonicalHex()
         return canonicalHex
     }
@@ -6162,7 +6162,7 @@ final class ToriiClientTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testCreateConnectSessionPostsPayload() async throws {
         let networkID = TestNetworkIds.canonical
-        let appPublicKey = Data(repeating: 0x31, count: 32)
+        let appPublicKey = Data(repeating: 0x31, count: 1184)
         let nonce = Data(repeating: 0x32, count: 16)
         let sid = try ConnectCrypto.deriveSessionID(
             networkID: networkID,

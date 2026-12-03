@@ -702,12 +702,12 @@ import IrohaSwift
 
 let toriiURL = URL(string: "https://torii.example")!
 let sdk = IrohaSDK(baseURL: toriiURL)
-let pqSDK = IrohaSDK(baseURL: toriiURL, defaultSigningAlgorithm: .mlDsa)
 let gostSDK = IrohaSDK(baseURL: toriiURL, defaultSigningAlgorithm: .gost2012_256A)
 
-// Generate a signing key using the SDK default (Ed25519 unless overridden)
+// Generate an ML-DSA-65 signing key
 let signingKey = try sdk.generateSigningKey()
-let accountId = try AccountId.make(publicKey: try signingKey.publicKey())
+let accountId = try AccountId.makeI105(publicKey: try signingKey.publicKey(),
+                                      algorithm: signingKey.algorithm.wireName)
 let asset = "66owaQmAQMuHxPzxUN3bqZ6FJfDa"
 
 let walletToken = "<wallet-session-token>"
@@ -835,7 +835,6 @@ try await sdk.submitAliasSetupPlan(
 )
 
 // Or opt into any native-bridge signing algorithm explicitly.
-let pqSigningKey = try pqSDK.generateSigningKey()
 let gostSigningKey = try gostSDK.signingKey(fromSeed: Data("seed".utf8))
 
 // Read the account's balance of one asset (see "Collection queries")
@@ -2652,8 +2651,9 @@ it only in the `Authorization` header.
 Wallet approval code can derive the relay binding with
 `ConnectCrypto.relayAuthHash(sessionID:relayToken:)` before signing the approval
 preimage. Verify approvals with `ConnectCrypto.verifyApprovalSignature`; it binds
-the exact network constraints, SID, app/wallet keys, canonical single-key Ed25519
-I105 account, accepted permissions/proof, and relay authorization. Keep
+the exact network constraints, SID, app ML-KEM encapsulation key, wallet ciphertext,
+canonical single-key I105 account, accepted permissions/proof, and relay authorization.
+The approval signature uses the algorithm registered for that account. Keep
 `session.tokenManagement` server-side for deletion and per-session status calls.
 
 Encryption/decryption of ciphertext envelopes is handled by the bridge-backed helpers:
@@ -2661,7 +2661,7 @@ derive keys via `ConnectCrypto`, call `session.setDirectionKeys(_:)`, and `Conne
 will decrypt ciphertext frames into `ConnectEnvelope` instances automatically (use
 `nextControlFrame()` or `await session.nextEnvelope()` for decrypted payloads).
 
-Persist Connect X25519 keys via `ConnectKeyStore` so wallet approvals can include the
+Store the application’s session-scoped ML-KEM-768 keys via `ConnectKeyStore` to retain the
 attestation bundle (SHA-256 digest + device label + created-at). The default store writes
 to Application Support; inject a custom directory if you need sandboxed storage. Integrity
 checks use a canonical JSON ordering; noncanonical HMAC orderings are rejected.

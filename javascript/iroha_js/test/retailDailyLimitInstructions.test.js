@@ -17,12 +17,12 @@ const ASSET_DEFINITION_ID = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
 const builderTest = makeNativeTest(test, { require: noritoRequiredMethods });
 const ACCOUNT = hasNoritoBinding()
   ? AccountAddress.fromAccount({
-      publicKey: Buffer.from("D04AB232742BB4AB3A1368BD4615E4E6D0224AB71A016BAF8520A332C9778737", "hex"),
+      algorithm: "ed25519", publicKey: Buffer.from("D04AB232742BB4AB3A1368BD4615E4E6D0224AB71A016BAF8520A332C9778737", "hex"),
     }).toI105(0x2f1)
   : null;
 const RESERVE = hasNoritoBinding()
   ? AccountAddress.fromAccount({
-      publicKey: Buffer.from("641297079357229F295938A4B5A333DE35069BF47B9D0704E45805713D13C201", "hex"),
+      algorithm: "ed25519", publicKey: Buffer.from("641297079357229F295938A4B5A333DE35069BF47B9D0704E45805713D13C201", "hex"),
     }).toI105(0x2f1)
   : null;
 const digest = (byte) => Array(32).fill(byte);

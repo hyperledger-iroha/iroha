@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { AccountAddress } from "../src/address.js";
 import { blake2b256 } from "../src/blake2b.js";
+import { CRYPTO_ALGORITHMS } from "../src/cryptoAlgorithms.js";
 import { getNativeBinding } from "../src/native.js";
 import { NetworkId } from "../src/networkId.js";
 import {
@@ -493,6 +494,43 @@ test("browser payload rejects retired admission fields bound to the signature", 
     );
   }
 });
+
+for (const algorithm of Object.values(CRYPTO_ALGORITHMS)) {
+  test(`browser transfer matches native signed wire for ${algorithm}`, () => {
+    const native = getNativeBinding();
+    const keys = native.cryptoKeypair(algorithm, Buffer.alloc(32, 0x51));
+    const publicKey = Buffer.from(keys.publicKey);
+    const authority = AccountAddress.fromAccount({ algorithm, publicKey }).toI105(753);
+    const input = sampleInput({ authority, sourceAssetHoldingId: `${ASSET_DEFINITION}#${authority}` });
+    const payloadBytes = buildBrowserTransferPayload(input);
+    const payload = nativeBuild(input);
+    assert.deepEqual(payloadBytes, Buffer.from(payload.payloadBytes));
+    const payloadHashHex = browserTransactionPayloadHashHex(payloadBytes, input.networkPrefix);
+    assert.equal(payloadHashHex, Buffer.from(payload.payloadHash).toString("hex"));
+
+    const signable = validateBrowserTransferSignable({
+      networkPrefix: input.networkPrefix, networkId: input.networkId,
+      authority, signingPublicKey: publicKey, signatureAlgorithm: algorithm, payloadBytes, payloadHashHex,
+    });
+    assert.equal(signable.signatureAlgorithm, algorithm);
+    const signature = Buffer.from(native.cryptoSign(algorithm, keys.privateKey, payload.payloadHash));
+    const browser = finalizeBrowserSignedTransaction(signable, { algorithm, signature }, publicKey);
+    const rust = native.finalizeSignedTransaction({
+      networkId: input.networkId.toBytes(), authority, publicKey, payloadBytes, payloadHashHex, signature,
+    });
+    assert.deepEqual(browser.signedTransaction, Buffer.from(rust.signedTransaction));
+    assert.deepEqual(browser.hash, Buffer.from(rust.hash));
+    assert.equal(browserSignedTransactionHashHex(browser.signedTransaction, input.networkPrefix), browser.hashHex);
+
+    const other = algorithm === "ed25519" ? "ml-dsa" : "ed25519";
+    expectCodecError(() => finalizeBrowserSignedTransaction(signable, { algorithm: other, signature }, publicKey),
+      "unsupported_algorithm");
+    const damaged = Buffer.from(signature);
+    damaged[0] ^= 1;
+    expectCodecError(() => finalizeBrowserSignedTransaction(signable, { algorithm, signature: damaged }, publicKey),
+      "invalid_signature");
+  });
+}
 
 test("browser finalizer matches the native N-API bytes and entrypoint hash", () => {
   const input = sampleInput();
@@ -1267,13 +1305,9 @@ test("browser finalizer fails closed on contradictory signer and payload state",
   };
   const otherKey = Buffer.from(DESTINATION_PUBLIC_KEY);
 
-  assert.equal(
-    validateBrowserTransferSignable({
-      ...signable,
-      signatureAlgorithm: "0",
-    }).signatureAlgorithm,
-    "ed25519",
-    "the validator must retain the canonical string-zero algorithm alias",
+  expectCodecError(
+    () => validateBrowserTransferSignable({ ...signable, signatureAlgorithm: "0" }),
+    "unsupported_algorithm",
   );
   expectCodecError(
     () =>
@@ -1481,7 +1515,7 @@ test("browser hash rejects wrong versions, trailing data, and overlong field len
   );
 });
 
-test("browser transfer rejects valid multisig and non-Ed25519 authorities", () => {
+test("browser transfer accepts secp256k1 and rejects multisig authorities", () => {
   const vectors = JSON.parse(
     fs.readFileSync(new URL("../../../fixtures/account/address_vectors.json", import.meta.url), "utf8"),
   );
@@ -1501,24 +1535,14 @@ test("browser transfer rejects valid multisig and non-Ed25519 authorities", () =
       "hex",
     ),
   });
-  for (const [kind, address] of [["multisig", multisig], ["secp256k1", secp256k1]]) {
-    const accountId = address.toI105(753);
-    assert.deepEqual(
-      Buffer.from(AccountAddress.fromI105(accountId).canonicalBytes()),
-      Buffer.from(address.canonicalBytes()),
-      `${kind}: native-admitted canonical account`,
-    );
-    assert.throws(
-      () => buildBrowserTransferPayload(sampleInput({
-        authority: accountId,
-        sourceAssetHoldingId: `${ASSET_DEFINITION}#${accountId}`,
-      })),
-      (error) => {
-        assert.ok(error instanceof BrowserTransactionCodecError, kind);
-        assert.equal(error.code, "unsupported_authority", kind);
-        assert.equal(error.message, "authority must be a single-key Ed25519 I105 account", kind);
-        return true;
-      },
-    );
-  }
+  const accountId = secp256k1.toI105(753);
+  assert.ok(buildBrowserTransferPayload(sampleInput({
+    authority: accountId,
+    sourceAssetHoldingId: `${ASSET_DEFINITION}#${accountId}`,
+  })).length > 0);
+  const multisigId = multisig.toI105(753);
+  expectCodecError(() => buildBrowserTransferPayload(sampleInput({
+    authority: multisigId,
+    sourceAssetHoldingId: `${ASSET_DEFINITION}#${multisigId}`,
+  })), "unsupported_authority");
 });

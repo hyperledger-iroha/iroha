@@ -139,7 +139,8 @@ function normalizeNativeKeyPair(result, algorithm) {
 }
 
 /**
- * Generate a key pair. Ed25519 remains available in all Node builds; other algorithms require the native binding.
+ * Generate an ML-DSA-65 key pair by default using the native binding.
+ * Explicit Ed25519 generation is also available in portable builds.
  *
  * If supplied, `seed` must be a 32-byte secret generated with at least 256
  * bits of entropy. It is a deterministic key-generation seed, not a password.
@@ -149,17 +150,14 @@ function normalizeNativeKeyPair(result, algorithm) {
  */
 function generateKeyPairWithRuntime(nativeRuntime, options = {}) {
   const algorithm = normalizeCryptoAlgorithm(options.algorithm);
+  const seed = options.seed === undefined ? undefined : normalizeSeed(options.seed);
   if (algorithm !== CRYPTO_ALGORITHMS.ED25519) {
     const native = ensureGenericCryptoNative(
       resolveNativeRuntimeBinding(nativeRuntime),
       "cryptoKeypair",
     );
-    const seed =
-      options.seed === undefined ? undefined : normalizeSeed(options.seed);
     return normalizeNativeKeyPair(native.cryptoKeypair(algorithm, seed), algorithm);
   }
-  const seed =
-    options.seed === undefined ? undefined : normalizeSeed(options.seed);
   const native = resolveOptionalNativeRuntimeBinding(nativeRuntime);
   if (typeof native?.ed25519Keypair === "function") {
     const result = native.ed25519Keypair(seed);
@@ -212,6 +210,7 @@ function loadKeyPairWithRuntime(nativeRuntime, privateKey, options = {}) {
       publicKey: publicKeyFromPrivateWithRuntime(
         nativeRuntime,
         privateKeyBuffer,
+        { algorithm },
       ),
       privateKey: extractSeed(privateKeyBuffer),
       distid: null,

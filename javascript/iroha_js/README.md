@@ -9,6 +9,8 @@ workflows.
 TypeScript consumers can import the bundled `index.d.ts` definitions for the
 SDK surface.
 
+Generic key generation and signing default to ML-DSA-65 in Node and browser builds. Browser key generation and signing also support explicit ML-DSA-87 and Ed25519 keys. Connect v1 uses ML-KEM-768 for key exchange and verifies transaction signatures with the approved account’s registered algorithm.
+
 ## Quickstart
 
 Every Torii collection is a property of the client with the same three
@@ -906,17 +908,15 @@ caller.
 From Node.js 22 or later, `createConnectAppSession` from
 `@iroha/iroha-js/connect-browser` uses the global `WebSocket` and sends the
 token only as `Sec-WebSocket-Protocol: iroha-connect.token.v1.<b64url>`; Torii
-echoes that subprotocol. Wallet approvals are verified natively.
+echoes that subprotocol. The SDK verifies wallet approvals against the canonical account controller.
 
-Plain Connect frames use the native Norito layout that the Torii relay decodes
-and re-encodes: `frame.sid`, `Open.app_pk` and `Approve.wallet_pk` are `[u8; 32]`
-fields with one u64-length-prefixed element per byte, and `Approve.sig_wallet`
-is a u32 algorithm field followed by a u64 count and element-framed signature
-bytes. The app session encodes this layout and rejects the raw-array layout.
-`fixtures/connect/relay_frames_v1.json` pins live relay frames that both the
-Rust codec and the SDK reproduce byte for byte. The end-to-end encrypted
-envelope is unchanged: inside it, `SignResultOk` carries a u8 algorithm and raw
-signature bytes.
+Plain Connect frames use Torii’s Norito wire layout. Each byte of the 32-byte
+session ID has its own length prefix. `Open.app_pk` and `Approve.wallet_ct`
+each carry a little-endian u64 byte count followed by the raw ML-KEM-768 bytes
+(1,184 and 1,088 respectively). Both `Approve.sig_wallet` and the encrypted
+`SignResultOk` use the account’s u32 algorithm tag and a length-prefixed
+sequence of signature bytes. The shared vectors in `fixtures/connect/` cover
+the approval, direction keys and encrypted signing reply.
 
 ## Native Privacy Bridge
 
@@ -1112,9 +1112,11 @@ from payload contents.
 `decodeTransactionPayloadJson` and `encodeTransactionPayloadJson` exchange exact
 native model JSON text, preserving large integers. `decodeSignedTransaction` with
 `parseJson: false` supplies the same lossless text for `encodeSignedTransaction`.
-`signTransactionPayload` signs a typed payload for the caller's pinned `NetworkId`;
-it and `transactionPayloadSigningHash` default to bare payloads and accept explicit
-framed payloads. These native paths reuse Rust's `WireLayout` codecs and signing
+`signTransactionPayload` and `resignSignedTransaction` use the algorithm of the
+transaction’s single-key authority and require its matching private key and pinned
+`NetworkId`. This supports ML-DSA-65 keys and Ed25519 seeds or seed-plus-public-key
+pairs. `signTransactionPayload` and `transactionPayloadSigningHash` default to bare
+payloads and accept explicit framed payloads. These native paths reuse Rust's `WireLayout` codecs and signing
 APIs. Fixture coverage includes every dense vector and all 27 typed RPC transaction
 pairs, hashes and deterministic signatures. Native JS tests skip only when the
 addon is absent; the pure-JS fixture tests run independently. None of these offline
@@ -1321,8 +1323,8 @@ Requests omit ambient credentials and referrers and reject redirects.
 
 The built-in browser Connect session returns a frozen approval with the wallet
 `accountId`, a branded `networkId`, and three proof fields. Each consumer gets
-its own copy of the 32-byte Ed25519 controller `signingPublicKey`, the 32-byte
-X25519 session `walletPublicKey`, and the 64-byte Ed25519 approval `signature`.
+its own copy of the account controller’s `signingPublicKey`, the 1,088-byte
+ML-KEM-768 `walletCiphertext`, and the approval `signature` for that controller’s signing suite.
 A session using Torii's native account inspector also returns its opaque
 `nativeIdentity`.
 
@@ -1681,7 +1683,7 @@ import { Torii, Norito, Crypto } from "@iroha/iroha-js";
 
 const torii = new Torii.ToriiClient("https://torii.example");
 const encoded = Norito.noritoEncodeInstruction({ Register: { Domain: { id: "wonderland" } } }, networkPrefix);
-const keys = Crypto.generateKeyPair();
+const keys = Crypto.generateKeyPair(); // ML-DSA-65 using the Node native binding
 ```
 
 > **Key storage:** Store Ed25519 seed material in dedicated key vaults or
@@ -1694,9 +1696,8 @@ const keys = Crypto.generateKeyPair();
 ```js
 import { AccountAddress, generateKeyPair } from "@iroha/iroha-js";
 
-const address = AccountAddress.fromAccount({
-  publicKey: generateKeyPair().publicKey,
-});
+const { algorithm, publicKey } = generateKeyPair();
+const address = AccountAddress.fromAccount({ algorithm, publicKey });
 console.log(address.canonicalHex());
 console.log(address.toI105(753));
 console.log(address.toI105());
@@ -1859,7 +1860,7 @@ const register = buildRegisterMultisigTransaction({
   authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
   accountId: "sorauﾛ1Ni1A1mYｲzｳﾚﾊGﾆｲgｵ4ﾜｾﾒﾔzｺﾍz6ﾀFoVDﾇXzｹCkﾙ4CQVXL",
   spec,
-  privateKey: generateKeyPair().privateKey, // controller key is NOT used for signing
+  privateKey: generateKeyPair({ algorithm: "ed25519" }).privateKey, // controller key is NOT used for signing
 });
 ```
 
@@ -1965,7 +1966,7 @@ import {
   normalizeRwaId,
 } from "@iroha/iroha-js";
 
-const { publicKey, privateKey } = generateKeyPair();
+const { publicKey, privateKey } = generateKeyPair({ algorithm: "ed25519" });
 const authorityInput =
   "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
 const newAccountIdInput =
@@ -1987,7 +1988,7 @@ console.log(supportedCryptoAlgorithms());
 
 // Native builds also expose generic helpers for secp256k1, ML-DSA-65,
 // GOST R 34.10-2012 parameter sets, BLS normal/small, and SM2.
-const pqKeys = generateKeyPair({ algorithm: "ml-dsa" });
+const pqKeys = generateKeyPair(); // ML-DSA-65
 const pqSignature = sign(message, pqKeys.privateKey, { algorithm: pqKeys.algorithm });
 console.log(verify(message, pqSignature, pqKeys.publicKey, { algorithm: pqKeys.algorithm }));
 

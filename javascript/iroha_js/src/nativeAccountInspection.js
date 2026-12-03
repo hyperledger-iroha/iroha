@@ -108,7 +108,7 @@ export async function inspectToriiAccountIdentityViaNativeTransport(input, trans
   networkIdBytes(input.networkId, "Torii native account networkId");
   const networkId = input.networkId.toString();
   const baseUrl = nativeInspectionBaseUrl(input.baseUrl);
-  const accountId = text(input.accountId, 2048, "accountId");
+  const accountId = text(input.accountId, 32 * 1024, "accountId");
   if (typeof transport !== "function") throw new TypeError("native account transport must be a function");
   const uuid = nativeInspectionRandomBytes(16);
   uuid[6] = (uuid[6] & 0x0f) | 0x40;
@@ -127,7 +127,7 @@ export async function inspectToriiAccountIdentityViaNativeTransport(input, trans
   }
   // These are response-shape checks only. Rust owns the I105/controller codec.
   const canonicalHex = response.canonical_hex;
-  if (typeof canonicalHex !== "string" || canonicalHex.length > 4098
+  if (typeof canonicalHex !== "string" || canonicalHex.length > 2 + 2 * 16384
       || !/^0x(?:[0-9a-f]{2})+$/u.test(canonicalHex)) {
     throw new TypeError("Torii native account canonical_hex must be bounded exact lowercase hex");
   }
@@ -140,7 +140,9 @@ export async function inspectToriiAccountIdentityViaNativeTransport(input, trans
     const value = object(response.controller, ["kind", "algorithm", "public_key_hex"], "Torii native account controller");
     const entry = getCurveEntryByAlgorithm(value.algorithm);
     if (value.kind !== "single" || !entry || typeof value.public_key_hex !== "string"
-        || value.public_key_hex.length !== entry.publicKeyLength * 2
+        || (entry.algorithm === "sm2"
+          ? value.public_key_hex.length !== (67 + Number.parseInt(value.public_key_hex.slice(0, 4), 16)) * 2 || value.public_key_hex.length > 2 * (8191 + 67)
+          : value.public_key_hex.length !== entry.publicKeyLength * 2)
         || !/^[0-9a-f]+$/u.test(value.public_key_hex)) {
       throw new TypeError("Torii native account controller has an invalid algorithm or public key");
     }

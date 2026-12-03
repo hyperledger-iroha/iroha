@@ -1485,7 +1485,6 @@ dependencies = [
  "sorafs_manifest",
  "tempfile",
  "tracing",
- "x25519-dalek",
  "zeroize",
 ]
 
@@ -5132,6 +5131,7 @@ dependencies = [
  "ratatui",
  "rcgen",
  "reqwest",
+ "rustls",
  "tokio",
  "tokio-rustls",
 ]
@@ -5434,7 +5434,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
- "x25519-dalek",
  "zeroize",
  "zk_ace_prover",
 ]
@@ -5485,6 +5484,7 @@ dependencies = [
  "norito",
  "rand 0.10.3",
  "reqwest",
+ "rustls",
  "sha2 0.11.1",
  "tempfile",
  "x25519-dalek",
@@ -5618,6 +5618,7 @@ dependencies = [
  "norito",
  "prometheus",
  "reqwest",
+ "rustls",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -5796,6 +5797,7 @@ dependencies = [
  "rand 0.10.3",
  "reqwest",
  "sha2 0.11.1",
+ "soranet_pq",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "zstd",
@@ -9271,7 +9273,6 @@ checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

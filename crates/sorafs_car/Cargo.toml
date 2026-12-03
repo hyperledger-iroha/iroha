@@ -18,7 +18,6 @@ manifest = [
     "dep:ed25519-dalek",
     "dep:httpdate",
     "dep:url",
-    "dep:rustls",
     "dep:zstd",
     "dep:toml",
 ]
@@ -41,7 +40,7 @@ cli = [
 ]
 fetch_cli = ["cli"]
 [dependencies]
-rustls = { workspace = true, optional = true, features = ["ring"] }
+rustls = { workspace = true }
 iroha_fs = { workspace = true }
 iroha_model_base = { workspace = true, optional = true }
 iroha_service_model = { workspace = true }
@@ -75,7 +74,7 @@ rustix = { version = "1.1.4", features = ["fs"] }
 
 [dev-dependencies]
 rcgen = { version = "0.14.5", default-features = false, features = ["crypto", "ring"] }
-tokio-rustls = { workspace = true, features = ["ring"] }
+tokio-rustls = { workspace = true }
 iroha_model_base = { workspace = true }
 assert_cmd = "2.1.1"
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "test-util", "net", "io-util"] }

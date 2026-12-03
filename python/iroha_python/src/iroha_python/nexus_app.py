@@ -356,8 +356,8 @@ class NexusConnectSession:
             self.app_public_key, "NexusConnectSession.app_public_key"
         )
         nonce = _bytes(self.nonce, "NexusConnectSession.nonce")
-        if len(app_public_key) != 32 or not any(app_public_key):
-            raise ValueError("NexusConnectSession.app_public_key must be 32 nonzero bytes")
+        if len(app_public_key) != 1184 or not any(app_public_key):
+            raise ValueError("NexusConnectSession.app_public_key must be a nonzero 1184-byte ML-KEM-768 key")
         if len(nonce) != 16 or not any(nonce):
             raise ValueError("NexusConnectSession.nonce must be 16 nonzero bytes")
         if not isinstance(self.sid, str) or not self.sid or self.sid != self.sid.strip():
@@ -417,8 +417,8 @@ class NexusSignableTransaction:
     payload_bytes: bytes
     payload_hash_hex: str
     authority: str
+    signature_algorithm: str
     signing_public_key: Optional[bytes] = None
-    signature_algorithm: str = "ed25519"
     native: Any = None
 
 
@@ -435,7 +435,7 @@ class NexusWalletSignature:
     """Wallet signature response."""
 
     signature: bytes
-    algorithm: str = "ed25519"
+    algorithm: str
 
 
 @dataclass(frozen=True)
@@ -616,11 +616,12 @@ def _source_asset_owner(source_asset_id: Any) -> str:
     return parts[1]
 
 
-def _account_ed25519_public_key(
+def _account_controller(
     account_id: str,
     expected_chain_discriminant: int,
-) -> bytes:
+) -> tuple[str, bytes]:
     from .address import AccountAddress, ControllerPayload, CurveId
+    from .crypto import SUPPORTED_CRYPTO_ALGORITHMS
 
     try:
         exact = _exact_account_id_for_chain(
@@ -635,27 +636,20 @@ def _account_ed25519_public_key(
     except Exception as exc:
         raise NexusAppError(
             "missing_signing_public_key",
-            "approved account must be a canonical single-key Ed25519 I105 account",
+            "approved account must be a canonical single-key I105 account",
         ) from exc
     controller = address.controller
     if (
         not isinstance(controller, ControllerPayload)
-        or controller.tag != ControllerPayload.CONTROLLER_SINGLE_KEY_TAG
-        or controller.curve != CurveId.ED25519
+        or controller.tag not in (ControllerPayload.CONTROLLER_SINGLE_KEY_TAG,
+                                  ControllerPayload.CONTROLLER_SINGLE_KEY_EXTENDED_TAG)
     ):
         raise NexusAppError(
             "missing_signing_public_key",
-            "approved account must be a canonical single-key Ed25519 I105 account",
+            "approved account must be a canonical single-key I105 account",
         )
-    public_key = bytes(controller.public_key)
-    return _validate_ed25519_public_key(public_key, "approved Ed25519 public key")
-
-
-def _validate_ed25519_public_key(value: BytesLike, field: str) -> bytes:
-    public_key = _bytes(value, field)
-    if len(public_key) != 32:
-        raise NexusAppError("invalid_signing_public_key", f"{field} must be 32 bytes")
-    return public_key
+    algorithm = next(name for name in SUPPORTED_CRYPTO_ALGORITHMS if CurveId.from_algorithm(name) == controller.curve)
+    return algorithm, bytes(controller.public_key)
 
 
 def _resolve_signing_public_key(
@@ -675,14 +669,16 @@ def _require_account_signing_key(
     expected_chain_discriminant: int,
     *sources: tuple[str, Optional[BytesLike]],
 ) -> bytes:
-    account_public_key = _account_ed25519_public_key(
+    _, account_public_key = _account_controller(
         authority,
         expected_chain_discriminant,
     )
     for field, value in sources:
         if value is None:
             continue
-        supplied = _validate_ed25519_public_key(value, field)
+        supplied = _bytes(value, field)
+        if len(supplied) != len(account_public_key):
+            raise NexusAppError("invalid_signing_public_key", f"{field} must match the controller key length")
         if supplied != account_public_key:
             raise NexusAppError(
                 "approval_account_mismatch",
@@ -691,30 +687,13 @@ def _require_account_signing_key(
     return account_public_key
 
 
-def _normalize_algorithm(algorithm: Any) -> str:
-    if algorithm is None:
-        return "ed25519"
-    if not isinstance(algorithm, str):
+def _require_account_algorithm(algorithm: Any, expected: str) -> str:
+    if not isinstance(algorithm, str) or algorithm != expected:
         raise NexusAppError(
             "unsupported_signature_algorithm",
-            f"unsupported signature algorithm {algorithm}",
+            f"signature algorithm must match the account controller ({expected})",
         )
-    if not algorithm or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in algorithm):
-        raise NexusAppError(
-            "unsupported_signature_algorithm",
-            f"unsupported signature algorithm {algorithm}",
-        )
-    if algorithm != algorithm.strip():
-        raise NexusAppError(
-            "unsupported_signature_algorithm",
-            f"unsupported signature algorithm {algorithm}",
-        )
-    if algorithm != "ed25519":
-        raise NexusAppError(
-            "unsupported_signature_algorithm",
-            f"unsupported signature algorithm {algorithm}",
-        )
-    return "ed25519"
+    return algorithm
 
 
 _RETIRED_SUBMISSION_HASH_FIELDS = frozenset(
@@ -791,42 +770,37 @@ def _submission_hash_hex(submission: Any) -> Optional[str]:
     )
 
 
-def _normalize_signature(value: Union[NexusWalletSignature, Mapping[str, Any], BytesLike]) -> NexusWalletSignature:
+def _normalize_signature(value: Union[NexusWalletSignature, Mapping[str, Any], BytesLike], expected: str) -> NexusWalletSignature:
     if isinstance(value, NexusWalletSignature):
         signature = value
     elif isinstance(value, Mapping):
-        algorithm = _normalize_algorithm(value.get("algorithm", "ed25519"))
+        algorithm = _require_account_algorithm(value.get("algorithm"), expected)
         payload = value.get("signature", value.get("bytes", value.get("payload")))
         signature = NexusWalletSignature(_bytes(payload, "signature"), algorithm)
     else:
-        signature = NexusWalletSignature(_bytes(value, "signature"), "ed25519")
-    _normalize_algorithm(signature.algorithm)
-    if len(signature.signature) != 64:
-        raise NexusAppError(
-            "invalid_signature",
-            f"Ed25519 signature must be 64 bytes, got {len(signature.signature)}",
-        )
-    return NexusWalletSignature(signature.signature, "ed25519")
+        signature = NexusWalletSignature(_bytes(value, "signature"), expected)
+    _require_account_algorithm(signature.algorithm, expected)
+    return signature
 
 
-def _validate_ed25519_signature_for_payload(
+def _validate_signature_for_payload(
     public_key: bytes,
     payload_bytes: bytes,
-    signature: bytes,
+    signature: NexusWalletSignature,
 ) -> None:
-    from .crypto import verify_ed25519
+    from .crypto import verify
 
     try:
-        verified = verify_ed25519(public_key, hash_blake2b_32(payload_bytes), signature)
+        verified = verify(signature.algorithm, public_key, hash_blake2b_32(payload_bytes), signature.signature)
     except Exception as exc:
         raise NexusAppError(
             "invalid_signature",
-            "Ed25519 signature does not verify for the signable payload",
+            "Account signature does not verify for the signable payload",
         ) from exc
     if not verified:
         raise NexusAppError(
             "invalid_signature",
-            "Ed25519 signature does not verify for the signable payload",
+            "Account signature does not verify for the signable payload",
         )
 
 
@@ -963,6 +937,7 @@ class DefaultNexusConnectTransport:
             ConnectPermissions,
             ConnectSession,
             ConnectSessionKeys,
+            ConnectSessionState,
             generate_connect_sid,
             verify_connect_approval_signature,
         )
@@ -1025,28 +1000,10 @@ class DefaultNexusConnectTransport:
                     "The first wallet frame must be exactly one approval",
                 )
             approval = frame.control
-            try:
-                _normalize_algorithm(approval.algorithm)
-            except NexusAppError as exc:
-                raise NexusAppError(
-                    "unsupported_signature_algorithm",
-                    f"unsupported Connect approval signature algorithm {approval.algorithm}",
-                ) from exc
-            account_public_key = _account_ed25519_public_key(
-                approval.account_id,
-                config.account_chain_discriminant,
+            signing_public_key = _require_account_signing_key(
+                approval.account_id, config.account_chain_discriminant,
+                ("config.signing_public_key", config.signing_public_key),
             )
-            if config.signing_public_key is not None:
-                configured_public_key = _validate_ed25519_public_key(
-                    config.signing_public_key,
-                    "config.signing_public_key",
-                )
-                if configured_public_key != account_public_key:
-                    raise NexusAppError(
-                        "approval_account_mismatch",
-                        "configured signing key does not control the approved account",
-                    )
-            signing_public_key = account_public_key
             if not session.token_relay:
                 raise NexusAppError(
                     "connect_approval_invalid",
@@ -1058,7 +1015,7 @@ class DefaultNexusConnectTransport:
                     sid=state.preview.sid_bytes,
                     app_public_key=state.preview.app_key_pair.public_key,
                     nonce=state.preview.nonce,
-                    wallet_public_key=approval.wallet_public_key,
+                    wallet_ciphertext=approval.wallet_ciphertext,
                     account_id=approval.account_id,
                     permissions=approval.permissions,
                     proof=approval.proof,
@@ -1076,12 +1033,22 @@ class DefaultNexusConnectTransport:
                     "connect_approval_invalid",
                     "Connect approval signature verification failed",
                 )
-            keys = ConnectSessionKeys.derive(
-                local_private_key=state.preview.app_key_pair.private_key,
-                peer_public_key=approval.wallet_public_key,
+            keys = ConnectSessionKeys.decapsulate(
+                private_key=state.preview.app_key_pair.private_key,
+                wallet_ciphertext=approval.wallet_ciphertext,
                 sid=state.preview.sid_bytes,
             )
-            state.connect_session = ConnectSession(sid=state.preview.sid_bytes, keys=keys)
+            # Open and Approve consumed sequence one in their respective directions.
+            state.connect_session = ConnectSession.from_state(
+                keys=keys,
+                state=ConnectSessionState(
+                    sid=state.preview.sid_bytes,
+                    next_sequence_app_to_wallet=2,
+                    next_sequence_wallet_to_app=2,
+                    last_received_app_to_wallet=1,
+                    last_received_wallet_to_app=1,
+                ),
+            )
             state.approved_account = approval.account_id
             state.signing_public_key = bytes(signing_public_key)
             return {
@@ -1363,6 +1330,7 @@ class NexusAppClient:
             payload_hash_hex=payload_hash_hex,
             authority=authority,
             signing_public_key=signing_public_key,
+            signature_algorithm=_account_controller(authority, self.config.account_chain_discriminant)[0],
             native=native,
         )
         return NexusTransferDraft(
@@ -1412,9 +1380,12 @@ class NexusAppClient:
             ("Connect session signing_public_key", session.signing_public_key),
             ("config.signing_public_key", self.config.signing_public_key),
         )
-        _normalize_algorithm(signable.signature_algorithm)
+        expected, _ = _account_controller(signable.authority, self.config.account_chain_discriminant)
+        _require_account_algorithm(signable.signature_algorithm, expected)
         response = self.connect_transport.request_signature(session, signable, self.config)
-        return _normalize_signature(response)
+        signature = _normalize_signature(response, expected)
+        _validate_signature_for_payload(signable.signing_public_key, signable.payload_bytes, signature)
+        return signature
 
     def finalize_and_submit(
         self,
@@ -1433,8 +1404,9 @@ class NexusAppClient:
         """
 
         options = _transaction_wait_options(wait_options)
-        _normalize_algorithm(signable.signature_algorithm)
-        normalized = _normalize_signature(signature)
+        expected, _ = _account_controller(signable.authority, self.config.account_chain_discriminant)
+        _require_account_algorithm(signable.signature_algorithm, expected)
+        normalized = _normalize_signature(signature, expected)
         if self.transaction_codec is None or not hasattr(self.transaction_codec, "finalize_signed_transaction"):
             raise NexusAppError(
                 "transaction_codec_unavailable",
@@ -1446,10 +1418,10 @@ class NexusAppClient:
             ("signable.signing_public_key", signable.signing_public_key),
             ("config.signing_public_key", self.config.signing_public_key),
         )
-        _validate_ed25519_signature_for_payload(
+        _validate_signature_for_payload(
             signing_public_key,
             signable.payload_bytes,
-            normalized.signature,
+            normalized,
         )
         finalized = self.transaction_codec.finalize_signed_transaction(
             signable,

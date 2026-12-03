@@ -1233,7 +1233,10 @@ mod tests {
         for (name, replacement) in [
             ("network.identity", Vec::new()),
             ("network.identity", vec![b'x'; 513]),
-            ("account.key", vec![b'x'; 4097]),
+            (
+                "account.key",
+                vec![b'x'; iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES + 1],
+            ),
             ("account.key", b"not a canonical key\n".to_vec()),
         ] {
             let key = path.with_file_name(name);

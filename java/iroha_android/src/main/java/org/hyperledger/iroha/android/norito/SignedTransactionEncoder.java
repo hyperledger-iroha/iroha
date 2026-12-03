@@ -33,7 +33,7 @@ public final class SignedTransactionEncoder {
   public static byte[] encode(final SignedTransaction transaction) throws NoritoException {
     try {
       final byte[] payloadBytes = transaction.encodedPayload();
-      TransactionPayloadAdapter.validateCanonicalPayloadBytes(payloadBytes);
+      NoritoJavaCodecAdapter.validateCanonicalTransactionPayload(payloadBytes);
       final SignedRecord record =
           new SignedRecord(
               transaction.signature(), payloadBytes, transaction.multisigSignatures());
@@ -54,7 +54,7 @@ public final class SignedTransactionEncoder {
   public static SignedTransaction decode(final byte[] encoded) throws NoritoException {
     try {
       final SignedRecord record = NoritoCodec.decodeAdaptive(encoded, SignedTransactionAdapter.INSTANCE);
-      TransactionPayloadAdapter.validateCanonicalPayloadBytes(record.payloadBytes());
+      NoritoJavaCodecAdapter.validateCanonicalTransactionPayload(record.payloadBytes());
       return SignedTransaction.builder()
           .setEncodedPayload(record.payloadBytes())
           .setSignature(record.signature())

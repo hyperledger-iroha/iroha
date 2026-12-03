@@ -465,6 +465,16 @@ def test_aigis_signs_and_verifies_the_pqmagic_reference_fixture() -> None:
     assert not keypair.verify(b"", signature)
 
 
+def test_default_key_generation_uses_mldsa65() -> None:
+    seed = bytes(range(32))
+    expected = derive_keypair_from_seed(seed, ML_DSA_ALGORITHM)
+    assert derive_keypair_from_seed(seed).public_key == expected.public_key
+    assert CryptoKeyPair.from_seed(seed).public_key == expected.public_key
+    for keypair in (generate_keypair(), CryptoKeyPair.generate()):
+        assert keypair.algorithm == ML_DSA_ALGORITHM
+        assert keypair.verify(seed, keypair.sign(seed))
+
+
 def test_all_supported_algorithms_sign_verify_and_roundtrip_keys() -> None:
     message = b"python sdk all-algorithm signing smoke"
 

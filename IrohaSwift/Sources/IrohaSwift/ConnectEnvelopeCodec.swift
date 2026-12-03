@@ -32,16 +32,10 @@ public enum ConnectEnvelopeCodec {
     private static let keyLength = 32
 
     public static func encodeSignResultOk(sequence: UInt64,
-                                          algorithm: String? = nil,
+                                          algorithm: String,
                                           signature: Data) throws -> Data {
-        let normalizedAlgorithm: String?
-        if let algorithm {
-            guard let normalized = ConnectWalletSignatureAlgorithm.normalize(algorithm) else {
-                throw ConnectEnvelopeCodecError.unsupportedSignatureAlgorithm(algorithm)
-            }
-            normalizedAlgorithm = normalized
-        } else {
-            normalizedAlgorithm = nil
+        guard let normalizedAlgorithm = ConnectWalletSignatureAlgorithm.normalize(algorithm) else {
+            throw ConnectEnvelopeCodecError.unsupportedSignatureAlgorithm(algorithm)
         }
         guard let envelope = NoritoNativeBridge.shared.encodeEnvelopeSignResultOk(sequence: sequence,
                                                                                   algorithm: normalizedAlgorithm,
@@ -112,7 +106,7 @@ public enum ConnectEnvelopeCodec {
 
     public static func encryptSignResultOk(sequence: UInt64,
                                            signature: Data,
-                                           algorithm: String? = nil,
+                                           algorithm: String,
                                            key: Data,
                                            sessionID: Data,
                                            direction: ConnectDirection) throws -> Data {

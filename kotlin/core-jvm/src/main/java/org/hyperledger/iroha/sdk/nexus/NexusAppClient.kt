@@ -1,8 +1,10 @@
 package org.hyperledger.iroha.sdk.nexus
 
+import org.hyperledger.iroha.sdk.address.SingleKeyPayload
+import org.hyperledger.iroha.sdk.address.algorithmForCurveId
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import java.util.concurrent.CompletionException
-import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
-import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.client.ClientResponse
 import org.hyperledger.iroha.sdk.client.IrohaClient
@@ -90,7 +92,7 @@ class NexusAppClient @JvmOverloads constructor(
                 )
             }
         }
-        val publicKey = requireAccountSigningKey(
+        val controller = requireAccountSigningKey(
             accountId,
             "wallet approval account",
             "wallet approval signingPublicKey" to approved.signingPublicKey,
@@ -105,11 +107,11 @@ class NexusAppClient @JvmOverloads constructor(
             node = session.node,
             metadata = session.metadata,
             approvedAccount = accountId,
-            signingPublicKey = publicKey.copyOf(),
+            signingPublicKey = controller.publicKey,
         )
         return NexusApprovedAccount(
             accountId = accountId,
-            signingPublicKey = publicKey.copyOf(),
+            signingPublicKey = controller.publicKey,
             session = approvedSession,
         )
     }
@@ -128,7 +130,7 @@ class NexusAppClient @JvmOverloads constructor(
             sourceAssetOwner(input.sourceAssetId),
             "transfer source asset owner",
         )
-        val signingPublicKey = requireAccountSigningKey(
+        val controller = requireAccountSigningKey(
             authority,
             "transfer authority",
             "transfer input signingPublicKey" to input.signingPublicKey,
@@ -144,7 +146,7 @@ class NexusAppClient @JvmOverloads constructor(
             nonce = input.nonce,
             metadata = input.metadata,
             authority = authority,
-            signingPublicKey = signingPublicKey.copyOf(),
+            signingPublicKey = controller.publicKey,
         )
         val instruction = TransferWirePayloadEncoder.encodeAssetTransfer(
             normalized.sourceAssetId,
@@ -166,7 +168,8 @@ class NexusAppClient @JvmOverloads constructor(
         val signable = NexusSignableTransaction(
             payloadBytes = payloadBytes,
             authority = authority,
-            signingPublicKey = signingPublicKey.copyOf(),
+            signingPublicKey = controller.publicKey,
+            signatureAlgorithm = checkNotNull(algorithmForCurveId(controller.curveId)),
         )
         return NexusTransferDraft(normalized, signable)
     }
@@ -197,15 +200,16 @@ class NexusAppClient @JvmOverloads constructor(
                 )
             }
         }
-        requireAccountSigningKey(
+        val controller = requireAccountSigningKey(
             signable.authority,
             "signable authority",
             "signable signingPublicKey" to signable.signingPublicKey,
             "Connect session signingPublicKey" to session.signingPublicKey,
             "config.signingPublicKey" to config.signingPublicKey,
         )
+        val algorithm = requireTransactionSigner(controller, signable)
         val signature = transport.requestSignature(session, signable, config)
-        validateEd25519Signature(signature.signature)
+        verifyWalletSignature(algorithm, signable, signature)
         return signature
     }
 
@@ -214,19 +218,14 @@ class NexusAppClient @JvmOverloads constructor(
         signature: NexusWalletSignature,
         options: NexusFinalizeOptions = NexusFinalizeOptions(),
     ): NexusTransferReceipt {
-        requireAccountSigningKey(
+        val controller = requireAccountSigningKey(
             signable.authority,
             "signable authority",
             "signable signingPublicKey" to signable.signingPublicKey,
             "config.signingPublicKey" to config.signingPublicKey,
         )
-        validateEd25519PublicKey(signable.signingPublicKey)
-        validateEd25519Signature(signature.signature)
-        validateEd25519SignatureForPayload(
-            signable.signingPublicKey,
-            signable.payloadBytes,
-            signature.signature,
-        )
+        val algorithm = requireTransactionSigner(controller, signable)
+        verifyWalletSignature(algorithm, signable, signature)
 
         val signed = SignedTransaction.builder()
             .setEncodedPayload(signable.payloadBytes)
@@ -292,7 +291,7 @@ class NexusAppClient @JvmOverloads constructor(
                 "transfer authority does not match the approved wallet account",
             )
         }
-        val signingPublicKey = requireAccountSigningKey(
+        val controller = requireAccountSigningKey(
             authority,
             "transfer authority",
             "transfer input signingPublicKey" to input.signingPublicKey,
@@ -310,7 +309,7 @@ class NexusAppClient @JvmOverloads constructor(
                 nonce = input.nonce,
                 metadata = input.metadata,
                 authority = authority,
-                signingPublicKey = signingPublicKey.copyOf(),
+                signingPublicKey = controller.publicKey,
             ),
         )
         val walletSignature = requestSignature(session, draft.signable)
@@ -358,7 +357,7 @@ class NexusAppClient @JvmOverloads constructor(
         accountId: String,
         context: String,
         vararg sources: Pair<String, ByteArray?>,
-    ): ByteArray {
+    ): SingleKeyPayload {
         val address = try {
             AccountAddress.parseEncoded(
                 requireCanonicalAccountId(accountId, context),
@@ -369,7 +368,7 @@ class NexusAppClient @JvmOverloads constructor(
         } catch (error: Exception) {
             throw NexusAppError(
                 "missing_signing_public_key",
-                "$context must encode one Ed25519 controller",
+                "$context must encode one signing-key controller",
                 error,
             )
         }
@@ -378,23 +377,22 @@ class NexusAppClient @JvmOverloads constructor(
         } catch (error: Exception) {
             throw NexusAppError(
                 "missing_signing_public_key",
-                "$context must encode one Ed25519 controller",
+                "$context must encode one signing-key controller",
                 error,
             )
         }
-        if (controller == null || controller.curveId != 0x01) {
+        if (controller == null) {
             throw NexusAppError(
                 "missing_signing_public_key",
-                "$context must encode one Ed25519 controller",
+                "$context must encode one signing-key controller",
             )
         }
         val controllerKey = controller.publicKey
-        validateEd25519PublicKey(controllerKey)
         var supplied = false
         for ((field, value) in sources) {
             if (value == null) continue
             supplied = true
-            validateEd25519PublicKey(value)
+            if (controller.curveId == 0x01) validateEd25519PublicKey(value)
             if (!value.contentEquals(controllerKey)) {
                 throw NexusAppError(
                     "approval_account_mismatch",
@@ -408,7 +406,29 @@ class NexusAppClient @JvmOverloads constructor(
                 "$context did not provide a signing public key",
             )
         }
-        return controllerKey.copyOf()
+        return controller
+    }
+
+    private fun requireTransactionSigner(controller: SingleKeyPayload, signable: NexusSignableTransaction): SigningAlgorithm {
+        val algorithm = nexusSigningAlgorithm(signable.signatureAlgorithm)
+        if (algorithmForCurveId(controller.curveId) != algorithm.wireName) {
+            throw NexusAppError("unsupported_signature_algorithm", "Transaction algorithm does not match its authority")
+        }
+        val payload = try {
+            val bytes = signable.payloadBytes
+            codecAdapter.decodeTransaction(bytes).also { decoded ->
+                if (!codecAdapter.encodeTransaction(decoded).contentEquals(bytes)) {
+                    throw NexusAppError("invalid_signature", "Wallet transaction payload is not canonical")
+                }
+            }
+        } catch (error: org.hyperledger.iroha.sdk.tx.norito.NoritoException) {
+            throw NexusAppError("invalid_signature", "Wallet transaction payload is malformed", error)
+        }
+        if (payload.authority != signable.authority || payload.networkId != config.networkId ||
+            (config.authority != null && config.authority != payload.authority)) {
+            throw NexusAppError("approval_account_mismatch", "Transaction payload does not match the authorized account and network")
+        }
+        return algorithm
     }
 
     private fun sourceAssetOwner(sourceAssetId: String): String {
@@ -449,31 +469,14 @@ private fun validateEd25519PublicKey(publicKey: ByteArray) {
     }
 }
 
-private fun validateEd25519Signature(signature: ByteArray) {
-    if (signature.size != 64) {
-        throw NexusAppError("invalid_signature", "Ed25519 signature must be 64 bytes")
+private fun verifyWalletSignature(algorithm: SigningAlgorithm, signable: NexusSignableTransaction, signature: NexusWalletSignature) {
+    if (signature.algorithm != algorithm.wireName) {
+        throw NexusAppError("unsupported_signature_algorithm", "Wallet signature algorithm does not match the transaction authority")
     }
-}
-
-private fun validateEd25519SignatureForPayload(
-    publicKey: ByteArray,
-    payloadBytes: ByteArray,
-    signature: ByteArray,
-) {
-    val message = IrohaHash.prehash(payloadBytes)
-    val verified = try {
-        val verifier = Ed25519Signer()
-        verifier.init(false, Ed25519PublicKeyParameters(publicKey, 0))
-        verifier.update(message, 0, message.size)
-        verifier.verifySignature(signature)
-    } catch (ex: RuntimeException) {
-        false
-    }
-    if (!verified) {
-        throw NexusAppError(
-            "invalid_signature",
-            "Ed25519 signature does not verify for the signable payload",
-        )
+    if (signature.signature.isEmpty() || !NativeSignerBridge.verifyDetached(
+            algorithm, signable.signingPublicKey, IrohaHash.prehash(signable.payloadBytes), signature.signature
+        )) {
+        throw NexusAppError("invalid_signature", "Wallet signature does not verify for this transaction payload and authority")
     }
 }
 

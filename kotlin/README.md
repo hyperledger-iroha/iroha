@@ -1537,8 +1537,8 @@ import org.hyperledger.iroha.sdk.IrohaKeyManager
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.crypto.keystore.KeyGenParameters
 
-val ed25519Manager = IrohaKeyManager.withSoftwareProvider()
-val mlDsaManager = IrohaKeyManager.withSoftwareProvider(SigningAlgorithm.ML_DSA)
+val mlDsaManager = IrohaKeyManager.withSoftwareProvider()
+val ed25519Manager = IrohaKeyManager.withSoftwareProvider(SigningAlgorithm.ED25519)
 val gostManager = IrohaKeyManager.withSoftwareProvider(SigningAlgorithm.GOST_2012_256_A)
 
 val tunedManager = IrohaKeyManager.withDefaultProviders(
@@ -1548,7 +1548,9 @@ val tunedManager = IrohaKeyManager.withDefaultProviders(
 )
 ```
 
-`ED25519` remains the default. `SECP256K1`, `BLS_NORMAL`, `BLS_SMALL`,
+App-level signing defaults to ML-DSA-65. Use `KeySecurityPreference.SOFTWARE_ONLY`
+with this suite. Explicit Android Keystore requests through `KeyGenParameters`
+default to Ed25519 for hardware-backed keys. `SECP256K1`, `BLS_NORMAL`, `BLS_SMALL`,
 `ML_DSA`, the five `GOST_2012_*` variants, and `SM2` use the shared native
 bridge and are software-only in this SDK pass, so hardware/StrongBox
 preferences fail fast instead of silently downgrading.

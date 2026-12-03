@@ -50,11 +50,11 @@ def _session_fixture(
 ) -> tuple[Dict[str, str], Dict[str, Any]]:
     network_id = _canonical_hash(network_seed)
     network_bytes = bytes.fromhex(network_id[5:69])
-    app_pk_bytes = bytes([app_seed]) * 32
+    app_pk_bytes = bytes([app_seed]) * 1184
     nonce_bytes = bytes([nonce_seed]) * 16
     sid = _base64url(
         hashlib.blake2b(
-            b"iroha-connect|sid|" + network_bytes + app_pk_bytes + nonce_bytes,
+            b"iroha-connect|sid|ml-kem-768|" + network_bytes + app_pk_bytes + nonce_bytes,
             digest_size=32,
         ).digest()
     )
@@ -95,17 +95,26 @@ def _session_fixture(
 
 
 def test_request_matches_exact_sid_vector() -> None:
+    fixture = json.loads((Path(__file__).resolve().parents[3] / "fixtures/connect/session_vectors.json").read_text())
     request = {
-        "sid": "zUU9qC43rOABcvuk8riGm7tXx8LsMAYuYmcBQiOmzDc",
-        "network_id": _canonical_hash(0xA5),
-        "app_pk": _base64url(bytes(range(32))),
-        "nonce": _base64url(bytes(range(0xA0, 0xB0))),
+        "sid": fixture["sid_base64url"],
+        "network_id": fixture["network_id"],
+        "app_pk": fixture["app_pk_base64url"],
+        "nonce": fixture["nonce_base64url"],
     }
 
     assert normalize_connect_session_request(
         request,
         hash_literal=client_module._offline_hash_literal,
     ) == request
+
+
+def test_noncanonical_kem_key_is_rejected_before_sid_validation() -> None:
+    request, _ = _session_fixture()
+    key = bytes([0xff]) * 1184
+    request["app_pk"] = _base64url(key)
+    with pytest.raises(ValueError, match="noncanonical coefficient"):
+        normalize_connect_session_request(request, hash_literal=client_module._offline_hash_literal)
 
 
 def test_create_and_delete_session() -> None:

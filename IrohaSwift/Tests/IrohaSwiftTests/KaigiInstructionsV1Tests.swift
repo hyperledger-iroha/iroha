@@ -209,7 +209,7 @@ final class KaigiInstructionsV1Tests: XCTestCase {
     XCTAssertEqual(manifest.hops[0].hpkePublicKey, Data([1, 2, 3]))
 
     let address = try AccountAddress.fromAccount(
-      publicKey: Keypair(privateKeyBytes: Data(repeating: 0x41, count: 32)).publicKey
+      publicKey: Keypair(privateKeyBytes: Data(repeating: 0x41, count: 32)).publicKey, algorithm: "ed25519"
     )
     let mainnet = try address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
     let alternate = try address.toI105(networkPrefix: 42)
@@ -407,7 +407,7 @@ final class KaigiInstructionsV1Tests: XCTestCase {
     let publicKey = try Keypair(
       privateKeyBytes: Data(repeating: byte, count: 32)
     ).publicKey
-    return try AccountId.makeI105(publicKey: publicKey)
+    return try AccountId.makeI105(publicKey: publicKey, algorithm: "ed25519")
   }
 
   private func scalar(_ byte: UInt8) throws -> KaigiAuthorizationScalarV1 {

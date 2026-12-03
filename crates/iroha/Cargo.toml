@@ -54,18 +54,21 @@ tls-native-vendored = [
     "tungstenite/native-tls-vendored",
 ]
 tls-rustls-native-roots = [
+    "dep:rustls",
     "reqwest/rustls",
     "tokio-tungstenite/rustls-tls-native-roots",
     "tungstenite/rustls-tls-native-roots",
 ]
 tls-rustls-webpki-roots = [
     "dep:webpki-root-certs",
+    "dep:rustls",
     "reqwest/rustls",
     "tokio-tungstenite/rustls-tls-webpki-roots",
     "tungstenite/rustls-tls-webpki-roots",
 ]
 
 [dependencies]
+rustls = { workspace = true, optional = true }
 iroha_fs = { workspace = true }
 iroha_model_base = { workspace = true }
 iroha_service_model = { workspace = true }
@@ -114,7 +117,7 @@ iroha_test_samples = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 tempfile = { workspace = true }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
-rustls = { workspace = true, features = ["ring", "tls12"] }
+rustls = { workspace = true, features = ["tls12"] }
 
 [[example]]
 name = "parliament_ballot_wallet"

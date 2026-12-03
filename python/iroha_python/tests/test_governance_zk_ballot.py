@@ -32,7 +32,7 @@ def test_prebuffered_stub_response_supports_requests_streaming() -> None:
 
 def _canonical_owner_literal() -> str:
     public_key = Ed25519KeyPair.from_private_key(bytes([0x11]) * 32).public_key
-    address = AccountAddress.from_account(public_key=public_key)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=public_key)
     return address.to_i105(0x02F1)
 
 
@@ -78,7 +78,7 @@ TEST_SORAFS_ALIAS_POLICY = SorafsAliasPolicy(
 
 def _noncanonical_owner_literal() -> str:
     public_key = Ed25519KeyPair.from_private_key(bytes([0x22]) * 32).public_key
-    address = AccountAddress.from_account(public_key=public_key)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=public_key)
     return address.canonical_hex()
 
 
@@ -291,7 +291,7 @@ def test_governance_ballot_binds_canonical_principal_before_dispatch() -> None:
     client = _governance_client(session)
     other_public_key = Ed25519KeyPair.from_private_key(bytes([0x33]) * 32).public_key
     other = AccountAddress.from_account(
-        public_key=other_public_key,
+        algorithm="ed25519", public_key=other_public_key,
     ).to_i105(0x02F1)
     mismatched_auth = ToriiCanonicalRequestAuth(
         network_id=GOVERNANCE_NETWORK_ID.literal,
