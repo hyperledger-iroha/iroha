@@ -82,7 +82,7 @@ def test_native_c_contracts_exclude_retired_kagemusha_exports() -> None:
 def test_current_wallet_export_contract_matches_every_apple_inventory() -> None:
     """Keep the independently reviewed publication and admission inventories exact."""
     expected = MODULE.KAGEMUSHA_WALLET_C_EXPORTS
-    assert len(expected) == len(set(expected)) == 53
+    assert len(expected) == len(set(expected)) == 54
     for relative, start, end in (
         ("scripts/build_norito_xcframework.sh", '"required_symbols": [', '"forbidden_symbols": ['),
         ("scripts/validate_norito_bridge_xcframework.py", "EXPECTED_REQUIRED_SYMBOLS = [", "EXPECTED_FORBIDDEN_SYMBOLS = ["),
@@ -103,7 +103,7 @@ def test_current_wallet_exports_are_accepted_and_unknown_names_are_rejected() ->
         + MODULE.KAGEMUSHA_WALLET_JNI_EXPORTS
         + MODULE.KAGEMUSHA_LOAD_ORIGINAL_JNI_EXPORTS
     )
-    assert len(current) == len(set(current)) == 100
+    assert len(current) == len(set(current)) == 101
     for sdk in ("c-jni", "csharp"):
         MODULE.validate_retired_protocol_symbols(current, sdk=sdk)
         for symbol in (*current, "connect_norito_free"):
@@ -1155,6 +1155,7 @@ def test_swift_retained_bridge_exports_have_one_canonical_header_owner() -> None
         "connect_norito_kagemusha_spartan_credit_status_v1",
         "connect_norito_kagemusha_spartan_epoch_v1",
         "connect_norito_kagemusha_spartan_activation_settlement_v1",
+        "connect_norito_kagemusha_spartan_prepare_ledger_load_v1",
         "connect_norito_kagemusha_spartan_unload_settlement_v1",
         "connect_norito_kagemusha_spartan_issue_open_request_v1",
         "connect_norito_kagemusha_spartan_install_blacklist_v1",

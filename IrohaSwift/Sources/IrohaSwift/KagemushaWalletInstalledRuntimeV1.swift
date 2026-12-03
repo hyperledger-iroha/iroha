@@ -171,6 +171,42 @@ public final class KagemushaWalletInstalledRuntimeV1: KagemushaWalletCleanupReso
     fenced = true; closed = true
     return selected
   }
+  /// Open only a signed, preinstalled Spartan owner with its exact enrollment result and the existing account.
+  public func openEnrolledSpartanResult(resultOriginal: Data, accountOriginal: Data,
+    signExistingAccount: @escaping @Sendable (Data) async throws -> Data,
+    requireCurrent: @escaping @Sendable () throws -> Void) async throws -> KagemushaSpartanWalletV1 {
+    guard (1...KagemushaWalletEnrollmentV1.RESULT_MAX_BYTES).contains(resultOriginal.count),
+          (1...4096).contains(accountOriginal.count) else { throw KagemushaWalletErrorV1.invalidInput }
+    @Sendable func current() throws { try Task.checkCancellation(); try requireCurrent() }
+    try current()
+    let selected = try await walletAdmissionWorkerV1 {
+      try requireCurrent(); try Self.requireNoUnreleasedAdmissions(); return try self.openInstalledSpartan()
+    }
+    var wallet: KagemushaSpartanWalletV1?
+    do {
+      try current()
+      let challenge = try await walletAdmissionWorkerV1 {
+        try requireCurrent()
+        return try selected.beginAccount(resultOriginal: resultOriginal, accountOriginal: accountOriginal)
+      }
+      try current()
+      let signature = try await signExistingAccount(challenge)
+      try current()
+      let admitted = try await walletAdmissionWorkerV1 {
+        try requireCurrent(); return try selected.authorizeAccount(signature: signature)
+      }
+      wallet = admitted
+      try current()
+      return admitted
+    } catch {
+      let primary = error, admitted = wallet
+      throw await walletAdmissionWorkerResultV1 {
+        if let admitted { return Self.cleanup(primary, resource: admitted) { try admitted.close() } }
+        return Self.cleanup(primary, resource: selected) { try selected.close() }
+      }
+    }
+  }
+
   /// Retry ordinary refusal with the same original frames, Native Pending and exact signature.
   /// Explicit Task cancellation retires custody; successful admission transfers it once.
   public func open(originals: KagemushaWalletOpenOriginalsV1,

@@ -6,6 +6,9 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use iroha_core_zk::kagemusha_wallet_artifacts_v1::producer_inventory::spartan::ReleasePins as SpartanReleasePins;
+use iroha_core_zk::kagemusha_wallet_artifacts_v1::producer_inventory::spartan::{
+    MAX_INVENTORY_BYTES, MAX_JSON_BYTES, MAX_PACK_BYTES,
+};
 use iroha_crypto::{Algorithm, PublicKey, Signature};
 use iroha_data_model::{
     NetworkId,
@@ -66,6 +69,8 @@ impl FinancialSelection {
 pub(super) struct SpartanSelection {
     /// Exact identities of the carrier's pack, inventory, catalog digest and transport.
     pub release: SpartanReleasePins,
+    /// BOI separately pins the canonical five-program ledger installation.
+    pub installation_sha256: Option<[u8; 32]>,
     /// Digest of the registered asset; `Selection::load` requires the Native asset original's.
     pub asset: [u8; 32],
     /// Separately selected digest of the signed parameter manifest.
@@ -271,6 +276,52 @@ pub(super) fn sha(value: &str) -> Result<[u8; 32]> {
     }
     Ok(value)
 }
+fn blob(value: &Value, maximum: usize) -> Result<BlobV1> {
+    let value = exact(value, &["bytes", "sha256"])?;
+    let bytes = field(value, "bytes")?
+        .as_u64()
+        .filter(|bytes| (1..=maximum as u64).contains(bytes))
+        .ok_or(invalid())?;
+    Ok(BlobV1 {
+        bytes,
+        sha256: sha(text(value, "sha256")?)?,
+    })
+}
+/// The four carrier pins plus the registered asset and manifest pins, all signed. The two
+/// offered metadata frames must be byte-identical to their pins; the programs themselves are
+/// never offered and are read only from the installed carrier.
+fn spartan_profile(value: &Value, input: &RuntimeOriginals<'_>) -> Result<SpartanSelection> {
+    let record = exact(
+        value,
+        &[
+            "schema",
+            "verifierPack",
+            "producerInventory",
+            "transport",
+            "producerCatalogDigest",
+            "assetDigest",
+            "manifestDigest",
+        ],
+    )?;
+    let pack = blob(field(record, "verifierPack")?, MAX_PACK_BYTES)?;
+    let inventory = blob(field(record, "producerInventory")?, MAX_INVENTORY_BYTES)?;
+    let transport = blob(field(record, "transport")?, MAX_JSON_BYTES)?;
+    if pack != BlobV1::of(input.verifier_pack) || inventory != BlobV1::of(input.producer_inventory)
+    {
+        return Err(invalid());
+    }
+    Ok(SpartanSelection {
+        installation_sha256: None,
+        release: SpartanReleasePins {
+            pack,
+            inventory,
+            catalog_digest: sha(text(record, "producerCatalogDigest")?)?,
+            transport,
+        },
+        asset: sha(text(record, "assetDigest")?)?,
+        manifest_digest: sha(text(record, "manifestDigest")?)?,
+    })
+}
 fn raw(map: &Map, key: &str, maximum: usize) -> Result<Vec<u8>> {
     let value = text(map, key)?;
     if value.is_empty() || value.len() > maximum.div_ceil(3) * 4 {
@@ -450,7 +501,7 @@ impl Selection {
         if !input.registration_source.is_empty() {
             return Err(invalid());
         }
-        // Only the BPNG release grammar can name the explicit Spartan profile.
+        let mut boi_spartan_scheme = None;
         let mut spartan = None;
         let (app, application, financial) = match trust.authority {
             RuntimeAuthority::ApplicationReleaseV1 => return Err(invalid()),
@@ -475,7 +526,11 @@ impl Selection {
             }
             RuntimeAuthority::BoiTairaV1 => {
                 let app = boi::application(&document)?;
-                let (digest, financial) = boi::require_runtime(app, input)?;
+                let (digest, financial, selected) = boi::require_runtime(app, input)?;
+                if let Some((scheme, profile)) = selected {
+                    boi_spartan_scheme = Some(scheme);
+                    spartan = Some(profile);
+                }
                 (
                     app,
                     ApplicationBinding::Boi {
@@ -539,7 +594,16 @@ impl Selection {
                 "bpng.current-wallet-core-runtime.v1"
             }
         };
+        if boi_spartan_scheme.is_some() {
+            runtime_fields.push("spartan_generation");
+        }
         let runtime = exact(&runtime, &runtime_fields)?;
+        let generation = if let Some(scheme) = boi_spartan_scheme {
+            let profile = spartan.as_mut().ok_or(invalid())?;
+            boi::spartan_generation(runtime, scheme, profile)?
+        } else {
+            runtime
+        };
         if text(runtime, "schema")? != runtime_schema
             || field(runtime, "version")?.as_u64() != Some(1)
         {
@@ -558,11 +622,11 @@ impl Selection {
         }
         let scheme = KagemushaWalletSchemeV1::decode_canonical(
             &raw(
-                runtime,
+                generation,
                 "scheme_original_base64",
                 KAGEMUSHA_WALLET_SCHEME_MAX_BYTES_V1,
             )?,
-            &sha(text(runtime, "scheme_id")?)?,
+            &sha(text(generation, "scheme_id")?)?,
         )
         .map_err(|_| invalid())?;
         if matches!(
@@ -572,7 +636,7 @@ impl Selection {
             use iroha_data_model::kagemusha::{
                 KAGEMUSHA_ELIGIBILITY_MAX_BYTES_V1, KagemushaEligibilityPolicyTemplateV1,
             };
-            let encoded = text(runtime, "eligibility_template_hex")?;
+            let encoded = text(generation, "eligibility_template_hex")?;
             if encoded.len() > KAGEMUSHA_ELIGIBILITY_MAX_BYTES_V1 * 2 {
                 return Err(invalid());
             }
@@ -593,7 +657,7 @@ impl Selection {
             return Err(invalid());
         }
         let artifact_certificate = raw(
-            runtime,
+            generation,
             "artifact_signer_certificate_original_base64",
             KAGEMUSHA_WALLET_CERTIFICATE_MAX_BYTES_V1,
         )?;
@@ -604,15 +668,19 @@ impl Selection {
             .verify_role(&scheme, KagemushaWalletSignerRoleV1::Artifact)
             .map_err(|_| invalid())?;
         use iroha_core_zk::kagemusha_wallet_artifacts_v1::producer_inventory::spartan as program_carrier;
-        let artifact_manifest = raw(
-            runtime,
-            "artifact_manifest_original_base64",
-            if spartan.is_some() {
-                program_carrier::MAX_PACK_BYTES
-            } else {
-                KAGEMUSHA_WALLET_ARTIFACT_MANIFEST_MAX_BYTES_V1
-            },
-        )?;
+        let artifact_manifest = if boi_spartan_scheme.is_some() {
+            input.verifier_pack.to_vec()
+        } else {
+            raw(
+                runtime,
+                "artifact_manifest_original_base64",
+                if spartan.is_some() {
+                    program_carrier::MAX_PACK_BYTES
+                } else {
+                    KAGEMUSHA_WALLET_ARTIFACT_MANIFEST_MAX_BYTES_V1
+                },
+            )?
+        };
         let selected_manifest_digest = if let Some(profile) = spartan {
             if BlobV1::of(&artifact_manifest) != profile.release.pack {
                 return Err(invalid());
@@ -656,7 +724,7 @@ impl Selection {
         asset.validate().map_err(|_| invalid())?;
         let enrollment_certificate = KagemushaWalletSignerCertificateV1::decode_canonical(
             &raw(
-                runtime,
+                generation,
                 "enrollment_certificate_original_base64",
                 KAGEMUSHA_WALLET_CERTIFICATE_MAX_BYTES_V1,
             )?,
@@ -695,12 +763,20 @@ impl Selection {
                     fields.push("attestation_root_der_base64");
                 }
             }
-            let platform = exact(field(runtime, name)?, &fields)?;
+            if boi_spartan_scheme.is_some() {
+                fields.push("verifier_configuration_sha256");
+            }
+            let platform = exact(field(generation, name)?, &fields)?;
+            let verifier = if boi_spartan_scheme.is_some() {
+                sha(text(platform, "verifier_configuration_sha256")?)?;
+                format!("srv/etc/kagemusha/wallet-e1-spartan-{name}.json")
+            } else {
+                format!("srv/etc/kagemusha/wallet-e1-{name}.json")
+            };
             if matches!(
                 trust.authority,
                 RuntimeAuthority::BpngTairaV7 | RuntimeAuthority::BoiTairaV1
-            ) && text(platform, "verifier_configuration_path")?
-                != format!("srv/etc/kagemusha/wallet-e1-{name}.json")
+            ) && text(platform, "verifier_configuration_path")? != verifier
             {
                 return Err(invalid());
             }
@@ -961,7 +1037,7 @@ impl Selection {
                 field(runtime, "enrollment_sessions")?,
                 input.app_manifest,
                 raw(
-                    object(field(runtime, "apple")?)?,
+                    object(field(generation, "apple")?)?,
                     "attestation_root_der_base64",
                     16_384,
                 )?,

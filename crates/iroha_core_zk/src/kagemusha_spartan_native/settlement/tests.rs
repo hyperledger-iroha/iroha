@@ -30,6 +30,35 @@ impl state::ObjectStore for Archive {
 }
 
 #[test]
+fn protected_spartan_load_plan_survives_restart_and_rejects_another_debit_at_the_same_ordinal() {
+    let mut store = Archive::default();
+    let empty = IndexRoot([0; 32]);
+    let id = [3; 32];
+    assert!(
+        retained_load_plan(&mut store, empty, &id, None)
+            .unwrap()
+            .is_none()
+    );
+    let selected = IndexRoot(reserve_load_plan(&mut store, empty, &id, 19, 4).unwrap());
+    let mut restored = store.clone();
+    assert_eq!(
+        retained_load_plan(&mut restored, selected, &id, None).unwrap(),
+        Some((4, 19))
+    );
+    assert!(retained_load_plan(&mut restored, selected, &id, Some(20)).is_err());
+    assert!(reserve_load_plan(&mut restored, selected, &[4; 32], 1, 4).is_err());
+    let next = IndexRoot(reserve_load_plan(&mut restored, selected, &[4; 32], 1, 5).unwrap());
+    assert_eq!(
+        retained_load_plan(&mut restored, next, &id, Some(19)).unwrap(),
+        Some((4, 19))
+    );
+    assert_eq!(
+        retained_load_plan(&mut restored, next, &[4; 32], None).unwrap(),
+        Some((5, 1))
+    );
+}
+
+#[test]
 fn certified_spartan_payout_survives_a_rejected_relay_and_restart() {
     certified_outcome_and_restart(false);
 }

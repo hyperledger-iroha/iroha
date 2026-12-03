@@ -143,6 +143,16 @@ impl Installation {
         {
             return Err(Failure::code(INVALID));
         }
+        if let Some(expected) = profile.installation_sha256 {
+            if !matches!(producer, carrier::CompiledPrograms::Five(_)) {
+                return Err(Failure::code(INVALID));
+            }
+            let _fixed = norito::core::WireLayoutGuard::enter(norito::core::WireLayout::Fixed);
+            let bytes = norito::to_bytes(&install).map_err(|_| Failure::code(INVALID))?;
+            if BlobV1::of(&bytes).sha256 != expected {
+                return Err(Failure::code(INVALID));
+            }
+        }
         opening.lap("spartan_carrier");
         let finality =
             SumeragiCommitVerifierV1::new(&selected.genesis).map_err(|_| Failure::code(INVALID))?;
