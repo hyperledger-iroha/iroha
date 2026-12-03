@@ -750,7 +750,13 @@ async fn capabilities_list_paths_profiles_and_limits() {
     let capabilities: SccpCapabilitiesV1 =
         decode(respond(Some(&norito_accept()), offered.data())).await;
     assert_eq!(capabilities.limits, SccpReadLimitsV1::v1());
-    assert_eq!(capabilities.profiles.len(), 3);
+    assert_eq!(capabilities.profiles.len(), 4);
+    assert!(
+        capabilities
+            .profiles
+            .iter()
+            .any(|p| p.network == SccpNetworkV1::TonTestnet)
+    );
     for route in iroha_torii_shared::route_catalog::sccp::ROUTES {
         assert!(
             capabilities

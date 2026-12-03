@@ -14,7 +14,7 @@ inductive Step (e : Env) (dflt : Clock) : World State → World State → Prop
   | custom {w w' a id p} : (setCustom e a id p).run w = .ok ((), w') → Step e dflt w w'
   /-- A later block: the height grows and only block-local observations change. -/
   | next {w : World State} {h us pt tt fs} : w.fam.height ≤ h → Step e dflt w { w with fam := { w.fam with
-      height := h, uploads := us, pipelineTriggers := pt, timeTriggers := tt, feeScope := fs, candidate := none } }
+      height := h, uploads := us, pipelineTriggers := pt, timeTriggers := tt, feeScope := fs, candidate := none, authenticatedGlobalInput := false } }
 
 /-- Coherence of one post-genesis parameter state. -/
 structure Sound (e : Env) (dflt : Clock) (s : State) : Prop where
@@ -159,6 +159,9 @@ isi "iroha.set_parameter" / "Custom" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for SetParameter {",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
     "crates/iroha_core/src/state/parliament_candidate_testing.rs::pub(crate) fn consume_parliament_candidate_testing_parameter(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(crate) fn admit_test_network_operator(",
+    "crates/iroha_core/src/state/network_policy_routes.rs::pub(crate) fn for_transaction(",
+    "crates/iroha_data_model/src/parameter/sccp_operator.rs::pub fn account_id(",
     "crates/iroha_core/src/smartcontracts/isi/world/parameter_validation.rs::pub(super) fn prepare_private_settlement_parameter(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub(crate) fn admit_parameter(",
     "crates/iroha_core/src/runtime/committed_policy.rs::pub(crate) fn admit_parameter(",
@@ -171,6 +174,6 @@ isi "iroha.set_parameter" / "Custom" where
   characterization := [setCustom_ok]
   effects := [setCustom_within]
   authority := [setCustom_authority]
-  invariant := [custom_sound, setCustom_handshake, setCustom_npos, setCustom_reserved]
+  invariant := [custom_sound, setCustom_handshake, setCustom_npos, setCustom_reserved, setCustom_operator_once]
 
 end Iroha.Isi.Runtime.Parameters

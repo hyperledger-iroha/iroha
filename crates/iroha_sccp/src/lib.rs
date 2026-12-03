@@ -24,6 +24,7 @@ pub use ethereum_native::*;
 pub mod test_support;
 mod ton_cell_hash;
 mod ton_native;
+pub use ton_native::storage_prices::{TonStoragePricesV1, ton_open_storage_prices};
 pub use ton_native::watch as ton_watch;
 // Explicit list of the public `ton_native` primitives. The raw `BoC`/cell types and the
 // block-opening helpers are `pub` inside this private module for crate-internal use only.

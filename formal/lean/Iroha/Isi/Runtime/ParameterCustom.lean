@@ -15,6 +15,7 @@ def codeCapId : String := "max_contract_code_bytes"
 def childId : String := "runtime_child_foundation_v1"
 def candidateId : String := "parliament_candidate_testing_v1"
 def checkpointId : String := "runtime_checkpoint_policy_v1"
+def operatorId : String := "sccp_test_network_operator"
 
 /-- Runtime policies and other typed values whose payload alone decides admission. -/
 def policyIds : List String :=
@@ -58,6 +59,8 @@ def feeGuards (e : Env) (p : Nat) (s : State) : Guards :=
 
 def classGuards (e : Env) (a : AccountId) (id : String) (p : Nat) (s : State) : Guards :=
   [(!reservedIds.contains id, .closed), (!commandIds.contains id, .malformed),
+   (id != operatorId || (initialGenesis s && s.authenticatedGlobalInput && (s.custom id).isNone), .policy),
+   (id != operatorId || (e.operatorAccount p).isSome, .malformed),
    (id != candidateId || (!s.callback && (s.custom candidateId).isNone && s.candidate == some (p, a)), .unauthorized),
    (id != childId || !s.childFounded || s.genesisChild == some p, .policy),
    (!policyIds.contains id || e.policyOk id p, .malformed),
@@ -105,6 +108,20 @@ theorem setCustom_reserved {e a id p} {w w' : World State} (r : id ∈ reservedI
   rcases r with r | r
   · have := g.1.1.1.1.1; simp [r] at this
   · have := g.1.1.1.1.2.1; simp [r] at this
+
+/-- Installing the test-network operator requires the authenticated Global genesis input, a vacant
+slot and a decodable account. Even an identical second assignment fails the vacancy check. -/
+theorem setCustom_operator_once {e a p} {w w' : World State}
+    (h : (setCustom e a operatorId p).run w = .ok ((), w')) :
+    initialGenesis w.fam = true ∧ w.fam.authenticatedGlobalInput = true ∧
+      w.fam.custom operatorId = none ∧ ∃ account, e.operatorAccount p = some account := by
+  have g := ((setCustom_ok ..).1 h).2.1
+  have slot := g (initialGenesis w.fam && w.fam.authenticatedGlobalInput && (w.fam.custom operatorId).isNone, .policy)
+    (by simp [classGuards])
+  have payload := g ((e.operatorAccount p).isSome, .malformed) (by simp [classGuards])
+  obtain ⟨auth, empty⟩ := Bool.and_eq_true_iff.mp slot
+  obtain ⟨gen, source⟩ := Bool.and_eq_true_iff.mp auth
+  exact ⟨gen, source, by simpa using empty, Option.isSome_iff_exists.mp payload⟩
 
 /-- The signed handshake metadata and the cadence it fixes are immutable after genesis. -/
 theorem setCustom_handshake {e a id p} {w w' : World State} (hg : w.fam.height ≠ 1)

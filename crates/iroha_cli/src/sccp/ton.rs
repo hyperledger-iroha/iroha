@@ -29,8 +29,8 @@ use iroha_sccp_wallet::pure::{
     rotation::verify_rotation_steps,
     ton::{
         SEND_MODE_PAY_FEES_SEPARATELY_IGNORE_ERRORS, TonAccountV1, TonWalletKeyV1, TvmIntV1,
-        TvmStackValueV1, WALLET_V5R1_MAINNET_ID, checkpoint_body, finalize_body, get_method_id,
-        internal_message, parse_stack, quote_with_margin, stack_of_uints, wallet_v5_transfer,
+        TvmStackValueV1, checkpoint_body, finalize_body, get_method_id, internal_message,
+        parse_stack, quote_with_margin, stack_of_uints, wallet_v5_transfer, wallet_v5r1_id,
     },
 };
 use std::collections::BTreeMap;
@@ -40,13 +40,22 @@ const EXTERNAL_LIFETIME_S: u32 = 120;
 
 /// Configured liteservers and deadlines, with an optional explicit list override.
 pub(super) fn connect_config(
+    network: SccpNetworkV1,
     config: &iroha_sccp_wallet::config::SccpClientConfig,
     liteservers: &str,
 ) -> Result<LiteClient> {
     let servers = if liteservers.trim().is_empty() {
-        LiteServerSet::from_config(&config.endpoints.ton_liteservers)?
+        let entries = match network {
+            SccpNetworkV1::TonMainnet => &config.endpoints.ton_liteservers,
+            SccpNetworkV1::TonTestnet => &config.endpoints.ton_testnet_liteservers,
+            _ => return Err(eyre!("expected a TON profile")),
+        };
+        LiteServerSet::from_config(network, entries)?
     } else {
-        LiteServerSet::parse(&liteservers.split(',').map(str::trim).collect::<Vec<_>>())?
+        LiteServerSet::parse(
+            network,
+            &liteservers.split(',').map(str::trim).collect::<Vec<_>>(),
+        )?
     };
     Ok(LiteClient::new(
         servers,
@@ -83,11 +92,48 @@ pub(super) fn block_time_ms(lite: &LiteClient, block: BlockIdExt) -> Result<u64>
         .get_block_header(block, 0)
         .map_err(|error| eyre!("getBlockHeader: {error}"))?;
     let seconds = iroha_sccp::ton_masterchain_generation_time_seconds(
+        lite.network(),
         iroha_sccp_rpc::builders::ton::block_id(&block),
         &proof.header_proof,
     )
     .map_err(|error| eyre!("opened requested masterchain header: {error}"))?;
     Ok(u64::from(seconds) * 1000)
+}
+
+/// The `ConfigParam 18` storage prices in force at masterchain block `block` (`specs/sccp.md`
+/// §5.3.5), opened against the block's own header and state. As for [`block_time_ms`], the
+/// independently selected liteserver remains the external-chain observation boundary.
+pub(super) fn storage_prices(
+    lite: &LiteClient,
+    block: BlockIdExt,
+) -> Result<iroha_sccp::TonStoragePricesV1> {
+    let header = lite
+        .get_block_header(block, iroha_sccp_rpc::builders::ton::HEADER_MODE)
+        .map_err(|error| eyre!("getBlockHeader: {error}"))?;
+    let config = lite
+        .get_config_params(0, block, vec![18])
+        .map_err(|error| eyre!("getConfigParams 18: {error}"))?;
+    iroha_sccp::ton_open_storage_prices(
+        lite.network(),
+        iroha_sccp_rpc::builders::ton::block_id(&block),
+        &header.header_proof,
+        &config.config_proof,
+    )
+    .map_err(|error| {
+        eyre!(
+            "ConfigParam 18 storage prices at block {}: {error}",
+            block.seqno
+        )
+    })
+}
+
+/// Nanotons as a decimal TON amount.
+pub(super) fn ton_text(nanotons: u128) -> String {
+    format!(
+        "{}.{:09}",
+        nanotons / 1_000_000_000,
+        nanotons % 1_000_000_000
+    )
 }
 
 /// Run a current result stack at one explicitly selected masterchain block.
@@ -203,7 +249,7 @@ impl TonWallet {
         let (seqno, valid_until) = wallet_coordinates(lite, &self.address)?;
         let boc = wallet_v5_transfer(
             &self.address,
-            WALLET_V5R1_MAINNET_ID,
+            wallet_v5r1_id(lite.network()).ok_or_else(|| eyre!("expected a TON profile"))?,
             seqno,
             valid_until,
             messages,
@@ -274,7 +320,7 @@ pub(super) fn account_state_evidence(
         .transpose()?;
     let client = bounded_client.as_ref().unwrap_or(client);
     let profiles = origin.light_client_profiles(client)?;
-    let network = SccpNetworkV1::TonMainnet;
+    let network = lite.network();
     let light_client = client.sccp().light_client(network)?.light_client;
     let newest = client
         .sccp()
@@ -297,7 +343,12 @@ pub(super) fn account_state_evidence(
         FailoverPolicy::default(),
     )
     .with_budget(lite.budget().clone());
-    let builder = iroha_sccp_rpc::builders::ton::TonBuilder::new(profiles.ton, proof_lite);
+    let builder = iroha_sccp_rpc::builders::ton::TonBuilder::new(
+        *profiles
+            .ton_for(network)
+            .ok_or_else(|| eyre!("missing TON profile"))?,
+        proof_lite,
+    );
     let proof = match builder.account_state_proof(account, &replay, now) {
         Ok(proof) => proof,
         Err(BuildError::Unavailable(_)) => return Ok(None),
@@ -327,7 +378,10 @@ pub(super) fn wallet_retirement(
         return Ok(None);
     };
     let verified = verify_wallet_state(
-        &evidence.profiles.ton,
+        evidence
+            .profiles
+            .ton_for(lite.network())
+            .ok_or_else(|| eyre!("missing TON profile"))?,
         evidence.replay.state(),
         &evidence.proof,
         account,
@@ -353,7 +407,7 @@ pub(super) fn unsigned_wallet_request(
 ) -> Result<Cell> {
     let (seqno, valid_until) = wallet_coordinates(lite, wallet)?;
     Ok(iroha_sccp_wallet::pure::ton::wallet_v5_unsigned_request(
-        WALLET_V5R1_MAINNET_ID,
+        wallet_v5r1_id(lite.network()).ok_or_else(|| eyre!("expected a TON profile"))?,
         seqno,
         valid_until,
         messages,
@@ -440,7 +494,7 @@ impl TonDestination {
         destination: DestinationV1,
     ) -> Result<Self> {
         Ok(Self {
-            lite: connect_config(config, liteservers)?,
+            lite: connect_config(destination.network, config, liteservers)?,
             config: config.clone(),
             liteservers: liteservers.to_owned(),
             minter,
@@ -865,6 +919,13 @@ mod tests {
     use super::*;
     use crate::sccp::flows;
 
+    #[test]
+    fn nanotons_print_as_exact_decimal_ton() {
+        assert_eq!(ton_text(0), "0.000000000");
+        assert_eq!(ton_text(100_000_000), "0.100000000");
+        assert_eq!(ton_text(19_426_242_067), "19.426242067");
+    }
+
     pub(super) fn retirement(observed_seqno: u32) -> WalletRetirement {
         use iroha_data_model::sccp::light_client::{
             SccpLcInitExpectationV1, SccpLightClientParamsV1,
@@ -900,7 +961,7 @@ mod tests {
                 .unwrap();
         let proof = chain.wallet_state_proof(
             [9; 32],
-            WALLET_V5R1_MAINNET_ID,
+            iroha_sccp_wallet::pure::ton::WALLET_V5R1_MAINNET_ID,
             observed_seqno,
             code_hash,
             time,
@@ -910,7 +971,7 @@ mod tests {
             &state,
             &proof,
             [9; 32],
-            WALLET_V5R1_MAINNET_ID,
+            iroha_sccp_wallet::pure::ton::WALLET_V5R1_MAINNET_ID,
             now,
         )
         .unwrap();
@@ -1107,7 +1168,7 @@ mod tests {
             std::path::Path::new("target/sccp-continuation/ton-config-test"),
         )
         .unwrap();
-        assert!(connect_config(&config, "not-a-server").is_err());
+        assert!(connect_config(SccpNetworkV1::TonTestnet, &config, "not-a-server").is_err());
     }
     fn uint(value: u64) -> TvmIntV1 {
         let mut bytes = [0; 33];
@@ -1275,7 +1336,8 @@ impl TonDestination {
             .lite
             .get_account_state(at, account)
             .map_err(|error| eyre!("minter account: {error}"))?;
-        let Some(head) = ton_watch::account_cursor(&state.proof, &self.minter) else {
+        let Some(head) = ton_watch::account_cursor(self.lite.network(), &state.proof, &self.minter)
+        else {
             return Ok(None);
         };
         let mut cursor = history_start(step, self.minter, head)?;
@@ -1308,8 +1370,10 @@ impl TonDestination {
             message_index: event.message_index,
         };
         let builder = iroha_sccp_rpc::builders::ton::TonBuilder::new(
-            profiles.ton,
-            connect_config(&self.config, &self.liteservers)?
+            *profiles
+                .ton_for(self.lite.network())
+                .ok_or_else(|| eyre!("missing TON profile"))?,
+            connect_config(self.lite.network(), &self.config, &self.liteservers)?
                 .with_budget(self.lite.budget().clone()),
         );
         let bounded_client = self
@@ -1323,7 +1387,7 @@ impl TonDestination {
             profiles,
             client,
             original,
-            iroha::data_model::bridge::SccpNetworkV1::TonMainnet,
+            self.lite.network(),
             &builder,
             &reference,
         )?;
@@ -1506,7 +1570,8 @@ impl TonDestination {
             .lite
             .get_account_state(last_block(&self.lite)?, account)
             .map_err(|error| eyre!("burn minter state: {error}"))?;
-        let Some(head) = ton_watch::account_cursor(&state.proof, &self.minter) else {
+        let Some(head) = ton_watch::account_cursor(self.lite.network(), &state.proof, &self.minter)
+        else {
             return Ok(None);
         };
         let mut cursor = history_start(step, self.minter, head)?;
@@ -1525,7 +1590,7 @@ impl TonDestination {
                     let mut sender = vec![0; 4];
                     sender.extend_from_slice(owner);
                     if let Ok(payload) = iroha_sccp::v1::payload::SccpTransferPayloadV1::inbound(
-                        iroha::data_model::bridge::SccpNetworkV1::TonMainnet,
+                        self.lite.network(),
                         burn.nonce,
                         self.destination.route_revision,
                         amount,
@@ -1556,8 +1621,10 @@ impl TonDestination {
             message_index: burn.message_index,
         };
         let builder = iroha_sccp_rpc::builders::ton::TonBuilder::new(
-            profiles.ton,
-            connect_config(&self.config, &self.liteservers)?
+            *profiles
+                .ton_for(self.lite.network())
+                .ok_or_else(|| eyre!("missing TON profile"))?,
+            connect_config(self.lite.network(), &self.config, &self.liteservers)?
                 .with_budget(self.lite.budget().clone()),
         );
         let bounded_client = self
@@ -1571,7 +1638,7 @@ impl TonDestination {
             profiles,
             client,
             original,
-            iroha::data_model::bridge::SccpNetworkV1::TonMainnet,
+            self.lite.network(),
             &builder,
             &reference,
         )?;

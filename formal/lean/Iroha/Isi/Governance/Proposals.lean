@@ -98,6 +98,16 @@ structure FeeRegistry where
   /-- Version, hash and activation instant of the pricing head. -/
   pricing : Option (Nat × Nat × Nat)
 
+/-- The SCCP projection used by direct route governance. The action kernels interpret
+`tables` as the route, light-client, control and movement-policy tables. -/
+structure SccpGovernanceState where
+  initialized : Bool := false
+  /-- Absent parameter, malformed stored parameter, or the account fixed in Global genesis. -/
+  operator : Option (Option AccountId) := none
+  revision : Nat → Nat := fun _ => 0
+  wordUsed : Nat → Bool := fun _ => false
+  tables : Nat := 0
+
 structure State (R : Type) where
   height : Nat
   bondAmount : Nat
@@ -120,6 +130,7 @@ structure State (R : Type) where
   fees : Option (Option FeeRegistry)
   /-- Runtime lifecycle tables. -/
   runtime : R
+  sccp : SccpGovernanceState := {}
 
 variable {R : Type}
 

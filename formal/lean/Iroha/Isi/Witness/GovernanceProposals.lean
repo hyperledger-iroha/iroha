@@ -4,7 +4,7 @@ import Iroha.Isi.Governance.HoldProposals
 import Iroha.Isi.Governance.RuntimeProposals
 
 /-! Success witnesses of the typed governance proposals: contracts, emergency holds, data triggers,
-Parliament delegation, validation fees and runtime upgrades. Account 1 is a bonded citizen (60 of the
+Parliament delegation, validation fees, runtime upgrades and direct SCCP enactment. Account 1 is a bonded citizen (60 of the
 50 required) and the direct owner of contract 9, whose code 123 is live at revision 1. -/
 
 namespace Iroha.Isi.Witness.GovernanceProposals
@@ -107,5 +107,35 @@ theorem endorsed_succeeds :
     (ProposeEndorsedRuntimeUpgradeProposal.exec codec rc alice (.schedule changeSet)
       [⟨55, 1, true⟩, ⟨55, 2, true⟩]).succeeds wr = true := by decide +kernel
 witness "iroha.instruction.v1::governance::ProposeEndorsedRuntimeUpgradeProposal" := endorsed_succeeds
+
+/-- An initialized route with a genesis-bound operator and a valid SetTairaPaused action,
+encoded here as table action 7. The ledger and its captured route value remain unchanged. -/
+def pauseEnv : ProposeSccpRouteGovernance.Env where
+  validPayload := fun i => i.bases == [(1, 0)] && i.actions == [.updateTables 7]
+  subject := fun _ => 1
+  fingerprint := fun _ => 17
+  operatorCertificate := fun _ _ _ => 29
+  timestampMs := 5000
+  tableAction := fun _ action tables _ =>
+    if action == .updateTables 7 && tables == 0 then some 1 else none
+  release := fun _ _ _ _ => none
+  capture := fun _ _ => some 0
+  balanced := fun _ _ _ => true
+
+def operatorWorld : World (State Unit) :=
+  { w with fam := { w.fam with sccp := { initialized := true, operator := some (some bob) } } }
+
+def pauseRoute : ProposeSccpRouteGovernance.Input := ⟨1, [(1, 0)], [.updateTables 7]⟩
+
+theorem sccp_operator_succeeds :
+    (ProposeSccpRouteGovernance.exec pauseEnv bob pauseRoute).succeeds operatorWorld = true := by
+  decide +kernel
+
+witness "iroha.instruction.v1::governance::ProposeSccpRouteGovernance" := sccp_operator_succeeds
+
+/-- The same proposal and state refuse an ordinary bonded citizen at the ballot gate. -/
+theorem sccp_citizen_closed :
+    (ProposeSccpRouteGovernance.exec pauseEnv alice pauseRoute).run operatorWorld =
+      .error .closed := rfl
 
 end Iroha.Isi.Witness.GovernanceProposals
