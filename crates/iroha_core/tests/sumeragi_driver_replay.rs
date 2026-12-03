@@ -3,6 +3,9 @@
 
 #[path = "sumeragi_driver_replay/apply.rs"]
 mod apply;
+#[cfg(feature = "iroha-core-tests")]
+#[path = "sumeragi_driver_replay/store.rs"]
+mod store;
 #[path = "sumeragi_driver_replay/votes.rs"]
 mod votes;
 

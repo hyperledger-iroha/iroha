@@ -1877,18 +1877,18 @@ impl Queue {
                 for _ in 0..txs.len() {
                     retired.push_reserved(QueuePrivacyRetirements::default());
                 }
-                let _lifecycle = state.lock_lane_lifecycle_work_admission();
-                let view = state.view();
-                let mut accepted = 0;
-                for ((tx, plan), retired) in txs.into_iter().zip(retired.as_mut_slice()) {
-                    if let Err(original) = self.sync_nexus_routing_with_view(&view, retired) {
-                        return Err(Failure {
-                            tx: Box::new(tx),
-                            err: Error::Deferred(original),
-                        });
-                    }
-                    let plan =
-                        match self.resolve_precomputed_routing_plan_with_view(&tx, &view, plan) {
+                state.with_lane_admission_view(|view| {
+                    let mut accepted = 0;
+                    for ((tx, plan), retired) in txs.into_iter().zip(retired.as_mut_slice()) {
+                        if let Err(original) = self.sync_nexus_routing_with_view(view, retired) {
+                            return Err(Failure {
+                                tx: Box::new(tx),
+                                err: Error::Deferred(original),
+                            });
+                        }
+                        let plan = match self
+                            .resolve_precomputed_routing_plan_with_view(&tx, view, plan)
+                        {
                             Ok(plan) => plan,
                             Err(error) => {
                                 return Err(Failure {
@@ -1897,17 +1897,18 @@ impl Queue {
                                 });
                             }
                         };
-                    self.admit_in_view(
-                        tx,
-                        plan,
-                        &view,
-                        retired,
-                        SubmissionOrigin::Remote,
-                        TeuBacklogPublication::AfterAdmission,
-                    )?;
-                    accepted += 1;
-                }
-                Ok(accepted)
+                        self.admit_in_view(
+                            tx,
+                            plan,
+                            view,
+                            retired,
+                            SubmissionOrigin::Remote,
+                            TeuBacklogPublication::AfterAdmission,
+                        )?;
+                        accepted += 1;
+                    }
+                    Ok(accepted)
+                })
             })
     }
     /// Number of locally pending inputs, anonymous ballots included.
@@ -4360,20 +4361,20 @@ impl Queue {
         state
             .ivm_execution_budget()
             .with_deferred_refund_notifications(|_| {
-                let _lifecycle = state.lock_lane_lifecycle_work_admission();
-                let view = state.view();
-                let routing_plan = routing_plan.map(|plan| LocalRoutingPlan {
-                    plan,
-                    view_router: None,
-                });
-                self.push_in_fenced_view(
-                    tx,
-                    &view,
-                    routing_plan,
-                    &mut retired,
-                    origin,
-                    TeuBacklogPublication::AfterAdmission,
-                )
+                state.with_lane_admission_view(|view| {
+                    let routing_plan = routing_plan.map(|plan| LocalRoutingPlan {
+                        plan,
+                        view_router: None,
+                    });
+                    self.push_in_fenced_view(
+                        tx,
+                        view,
+                        routing_plan,
+                        &mut retired,
+                        origin,
+                        TeuBacklogPublication::AfterAdmission,
+                    )
+                })
             })
     }
     /// Admit `tx` against `view`, validating any supplied plan against the current router.

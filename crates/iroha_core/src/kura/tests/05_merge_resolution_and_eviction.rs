@@ -393,6 +393,12 @@ fn startup_recovers_both_abrupt_da_rewrite_boundaries() {
     );
     drop(block_store);
     let mut block_store = BlockStore::new(dir.path());
+    FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| remaining.set(1));
+    block_store
+        .create_files_if_they_do_not_exist()
+        .expect_err("confirm the marker before promoting the staged replacement");
+    assert!(block_store.da_block_rewrite_stage_path().is_file());
+    assert_eq!(std::fs::read(&sidecar_path).unwrap(), original_sidecar);
     block_store
         .create_files_if_they_do_not_exist()
         .expect("new marker promotes the staged replacement body");

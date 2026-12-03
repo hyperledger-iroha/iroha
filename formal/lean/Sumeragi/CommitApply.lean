@@ -258,20 +258,25 @@ theorem oneHeadProgress (b : DriverPersistence.Backoff) (previous : UInt64) (h :
   rw [preparedClean]
   exact ⟨rfl,rfl,rfl⟩
 
+theorem preparedWorkerTrace (b : DriverPersistence.Backoff) (previous : UInt64) (h : Head)
+    (tail : List Head) (reply : Reply) (checked : reply = .prepared (some h.qc.fields.value.result)) :
+    Trace b previous h .prepared {tail} [.checked h] := by
+  let t0 := Trace.initial (b := b) (previous := previous) (h := h) tail
+  let t1 := t0.step (.poll 0 (fun _ => false) false)
+  have t2 := t1.step (.done 0 reply)
+  rw [checked] at t2
+  let receipt := complete b previous h .fresh {tail,busy := true} 0
+    (.prepared (some h.qc.fields.value.result))
+  have raw : Trace b previous h receipt.phase receipt.cursor (receipt.edge.marks h) := t2
+  have eq : receipt = ⟨.prepared,.verified,{tail},none⟩ := preparedClean ..
+  exact (congrArg (fun r : Result .fresh => Trace b previous h r.phase r.cursor (r.edge.marks h)) eq).mp raw
+
 /-- A concrete execution of the public trace starting with this head and
 arbitrary queued successors. The two polls after preparation may see discards. -/
 theorem successfulTrace (b : DriverPersistence.Backoff) (previous : UInt64) (h : Head)
     (tail : List Head) (cfg : Nat) : Trace b previous h (.applied cfg) {tail}
       [.checked h,.durable h,.applied (appliedEvent h cfg)] := by
-  let t0 := Trace.initial (b := b) (previous := previous) (h := h) tail
-  let t1 := t0.step (.poll 0 (fun _ => false) false)
-  let t2 := t1.step (.done 0 (.prepared (some h.qc.fields.value.result)))
-  have p2 : Trace b previous h .prepared {tail} [.checked h] := by
-    let receipt := complete b previous h .fresh {tail,busy := true} 0
-      (.prepared (some h.qc.fields.value.result))
-    have raw : Trace b previous h receipt.phase receipt.cursor (receipt.edge.marks h) := t2
-    have eq : receipt = ⟨.prepared,.verified,{tail},none⟩ := preparedClean ..
-    exact (congrArg (fun r : Result .fresh => Trace b previous h r.phase r.cursor (r.edge.marks h)) eq).mp raw
+  have p2 := preparedWorkerTrace b previous h tail _ rfl
   exact (((p2.step (.poll 0 (fun _ => false) true)).step (.done 0 (.appended true none))).step
     (.poll 0 (fun _ => false) true)) |>.step (.done 0 (.published cfg))
 

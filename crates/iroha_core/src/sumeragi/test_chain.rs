@@ -2019,6 +2019,14 @@ impl PendingTestExecution<'_> {
             .inspect_pending(self.block_hash, inspect)
     }
 
+    /// Observe the exact frame and QC handed from preparation to the block store.
+    /// The staging slot is available before the State overlay is ready for publication.
+    pub fn inspect_staged<R>(&self, inspect: impl FnOnce(&SignedBlock, &Qc) -> R) -> Option<R> {
+        let (_, qc) = self.certificate.as_ref()?;
+        let staged = self.chain.blocks.staging().get(&self.block_hash)?;
+        Some(inspect(&staged.executed, qc))
+    }
+
     /// Inspect the immutable original certified overlay retained for publication.
     /// No mutable source or publication capability escapes this callback.
     ///

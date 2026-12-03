@@ -634,6 +634,10 @@ MUTATIONS = [
 # Ids HC900-HC999 are reserved for the S8 original-pool custody controls of the SCCP
 # workstream; other Core owners continue from the highest id below HC900.
 CORE_MUTATIONS = [
+    m("HC816", "Kura accepts a visible marker after publication error without confirming durability",
+      ["kura::tests::visible_marker_requires_successful_directory_sync_before_acknowledgement"],
+      causes=(ExpectedFailure("a visible marker requires a second directory sync",
+          "crates/iroha_core/src/kura/tests/13_manifests_and_fsync.rs"),)),
     m("HC487", "Parent service binds an expanded execution header instead of the original signed proposal",
       ["sumeragi::lanes::merge::tests::parent_service_projection::parent_service_original_proposal_survives_actual_nonempty_lane_expansion"],
       causes=(ExpectedFailure("parent service must retain the original signed proposal through nonempty lane expansion",

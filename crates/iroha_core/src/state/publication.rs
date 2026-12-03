@@ -174,25 +174,18 @@ impl<'state> StateBlock<'state> {
     /// Try the sole publication engine while retaining this original allocation.
     /// Only `Deferred` grants another attempt; callers never mutate a pending owner.
     pub(crate) fn try_publish(&mut self) -> StatePublicationOutcome {
-        self.try_publish_inner(None)
-    }
-
-    /// Publish State and retire the certified block's exact queue fee holds before a
-    /// reader can pair its debited balances with the preceding queue reservations.
-    pub(crate) fn try_publish_with_queue_fees(
-        &mut self,
-        fees: Option<(&crate::queue::Queue, &[HashOf<TransactionEntrypoint>])>,
-    ) -> StatePublicationOutcome {
-        self.try_publish_inner(fees)
+        self.try_publish_with_queue_fees(None)
     }
 
     /// Existing consuming callers explicitly abandon their original on any refusal.
     /// This convenience delegates once to the same engine used by native retry.
     pub(super) fn commit_inner(mut self) -> Result<(), TransactionsBlockError> {
-        self.try_publish_inner(None).into_result()
+        self.try_publish().into_result()
     }
 
-    fn try_publish_inner(
+    /// Publish State and retire the certified block's exact queue fee holds before a
+    /// reader can pair its debited balances with the preceding queue reservations.
+    pub(crate) fn try_publish_with_queue_fees(
         &mut self,
         fees: Option<(&crate::queue::Queue, &[HashOf<TransactionEntrypoint>])>,
     ) -> StatePublicationOutcome {

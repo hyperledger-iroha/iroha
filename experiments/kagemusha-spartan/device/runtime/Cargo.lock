@@ -1958,6 +1958,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "iroha_aigis"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "sm3",
+ "sm3-neon",
+ "zeroize",
+]
+
+[[package]]
 name = "iroha_allocation"
 version = "2.0.0-rc.2.0"
 
@@ -2113,6 +2122,7 @@ dependencies = [
  "hex",
  "hex-literal",
  "hkdf",
+ "iroha_aigis",
  "iroha_allocation",
  "iroha_fhe",
  "iroha_primitives",

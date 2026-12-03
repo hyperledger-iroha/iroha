@@ -14,6 +14,8 @@ from pathlib import Path
 import re
 import subprocess
 
+import sumeragi_kura_append_rules as kura_append
+import sumeragi_kura_durability_rules as kura_disk
 from sumeragi_rust_source import _declaration, _scope, _source_code, _token_pattern, match_rust_tokens, read_body
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,6 +39,10 @@ MESSAGE = f"{CORE}/message.rs"
 PREIMAGE = f"{CORE}/preimage.rs"
 PERSIST = f"{NODE}/driver/persist.rs"
 EXEC = f"{NODE}/driver/exec.rs"
+EXECUTOR = f"{NODE}/executor.rs"
+PUBLICATION = f"{NODE}/executor/publication.rs"
+PREPARATION = f"{NODE}/executor/preparation.rs"
+EXECUTOR_WORKER = "impl <'s> Worker<'s>"
 BARRIER = f"{NODE}/driver/barrier.rs"
 NODE_GATE = f"{NODE}/driver/node_gate.rs"
 RECORDS = f"{NODE}/records.rs"
@@ -53,12 +59,26 @@ _BINDINGS = {
     f"{CORE}/types.rs": ("pub type ValidatorIndex = u32;", "mod control_witness;",
                          "pub use control_witness::{ControlWitness, MAX_CONTROL_WITNESS_BYTES};"),
     "crates/iroha_core/src/lib.rs": ("#[cfg_attr(test, deny(clippy::large_stack_arrays))] pub mod sumeragi;",),
-    f"{NODE}/mod.rs": ("pub mod driver;", "pub mod records;", "pub mod node;", "pub mod crypto;"),
+    f"{NODE}/mod.rs": ("pub mod driver;", "pub mod records;", "pub mod node;", "pub mod crypto;", "pub mod executor;"),
+    EXECUTOR: ("pub(crate) mod publication;", "mod preparation;"),
     DRIVER: ("pub mod ingress;", "pub mod barrier;", "pub mod persist;", "pub mod exec;", "mod startup;", "pub mod serve;", "mod node_gate;"),
 }
 
 # Every model renderer in this group supplies the complete method definition.
 _RULES = {
+    "executorPrepareEntry": (EXECUTOR, "impl Executor for StateExecutor", "fn prepare( &mut self, block: &AvailableBody, commit_qc:"),
+    "executorPrepareCall": (EXECUTOR, "StateExecutor", "fn prepare_with_origin( &mut self, block: &AvailableBody, commit_qc:"),
+    "executorParentApplied": (EXECUTOR, EXECUTOR_WORKER, "fn parent_applied("),
+    "executorPublicationPending": (EXECUTOR, EXECUTOR_WORKER, "fn publication_pending("),
+    "executorStage": (kura_append.STORE, "Staging", "pub fn stage("),
+    "executorAdmission": (EXECUTOR, None, "fn require_body_admission("),
+    "executorCall": (EXECUTOR, "StateExecutor", "fn call<T>("),
+    "executorCommit": (EXECUTOR, "impl Executor for StateExecutor", "fn commit( &mut self, block: &AvailableBody, commit_qc:"),
+    "executorPending": (EXECUTOR, "PendingCommit", "fn matches("),
+    "executorWorkerCommit": (EXECUTOR, EXECUTOR_WORKER, "fn commit( &mut self, block: &AvailableBody, qc:"),
+    "executorCommitWith": (EXECUTOR, EXECUTOR_WORKER, "fn commit_with("),
+    "executorCommitInner": (EXECUTOR, EXECUTOR_WORKER, "fn commit_inner("),
+    "executorFinish": (EXECUTOR, EXECUTOR_WORKER, "fn finish_commit("),
     "applyEnqueue": (EXEC, "ExecSched", "pub fn commit(&mut self, block:"),
     "applyStep": (EXEC, "ExecSched", "fn commit_step("),
     "applyRetryReady": (EXEC, "ExecSched", "fn commit_retry_ready("),
@@ -167,6 +187,17 @@ _WORKER_NEW = """fn new(driver: Driver<N, R, B, K, C, E>, config: DriverConfig, 
 # These complete items are reviewed source anchors. Their opaque helper calls,
 # filesystem and worker scheduling are interfaces to the proofs.
 _WIRING = {
+    "executorVerifyPrepared": (EXECUTOR, EXECUTOR_WORKER, "fn verify_prepared_certificate("),
+    "executorWorkerOrigin": (EXECUTOR, EXECUTOR_WORKER, "fn prepare_with_origin( &mut self, block: &AvailableBody, qc:"),
+    "executorEncoder": (EXECUTOR, EXECUTOR_WORKER, "fn prepare_with_encoder("),
+    "executorOperations": (EXECUTOR, EXECUTOR_WORKER, "fn prepare_with_operations("),
+    "executorEncodingFailure": (PREPARATION, None, "pub(super) fn encoding_failure("),
+    "executorCertificateFailure": (PREPARATION, None, "pub(super) fn certificate_failure("),
+    "executorBlockFailure": (PREPARATION, None, "pub(super) fn block_failure("),
+    "executorServe": (EXECUTOR, EXECUTOR_WORKER, "fn serve(&mut self, request: Request)"),
+    "executorPrepareInner": (EXECUTOR, EXECUTOR_WORKER, "fn prepare_inner("),
+    "executorRefusal": (PUBLICATION, None, "pub(crate) fn original_refusal("),
+    "executorRecovery": (PUBLICATION, None, "pub(super) fn original_recovery("),
     "readControlContext": (MACHINE, "Core", "pub fn control_work_context("),
     "appliedParentContext": (f"{CORE}/machine/control.rs", "Core", "pub(super) fn application_control_context("),
     "blockHeaderHash": (MESSAGE, "BlockHeader", "pub fn hash(&self, crypto: &dyn Crypto)"),
@@ -293,6 +324,15 @@ _ATTRIBUTES = {
 # Each match arm is a complete brace-delimited token group. The surrounding
 # pinned item fixes its outer match, evaluation order and reachability.
 _ARMS = {
+    "executorPrepareDispatch": ("executorServe", "Request::Prepare(block, qc, origin, reply) => {"),
+    "executorResultMismatch": ("executorPrepareInner", "if live.result != qc.result {"),
+    "executorEncodeParts": ("executorPrepareInner", """for (slot, part) in [
+        (header_wire, super::commitment::CertificatePart::Header(block.header()),),
+        (qc_wire, super::commitment::CertificatePart::Qc(qc)),
+        (availability_wire, super::commitment::CertificatePart::Availability(&live.availability),),
+    ] {"""),
+    "executorCertRefused": ("executorPrepareInner", "Err((original, error)) => {"),
+    "executorDispatch": ("executorServe", "Request::Commit(block, qc, reply) => {"),
     "commitWorkerPoll": ("poll", "if let Some(op) = self.exec.next(now) {"),
     "commitWorkerAppend": ("runExec", "ExecOp::Append(commit) => {"),
     "commitWorkerPublish": ("runExec", "ExecOp::Commit(commit) => {"),
@@ -306,6 +346,17 @@ _ARMS = {
     "completeAck": ("complete", "Ok(()) => {"),
     "completeFailure": ("complete", "Err(write) => {"),
 }
+
+for key in ("executorPrepareCall", "executorVerifyPrepared", "executorWorkerOrigin", "executorEncoder",
+            "executorOperations", "executorAdmission", "executorWorkerCommit", "executorCommitWith", "executorCommitInner",
+            "executorFinish", "executorPrepareInner"):
+    _ATTRIBUTES[key] = _ATTRIBUTES["applyRecoveryRefusal"]
+
+_RULES.update(kura_append.RULES | kura_disk.RULES)
+_WIRING.update(kura_append.WIRING | kura_disk.WIRING)
+_ATTRIBUTES.update(kura_append.ATTRIBUTES | kura_disk.ATTRIBUTES)
+_BINDING_TOKENS.update(kura_append.BINDING_TOKENS | kura_disk.BINDING_TOKENS)
+_ARMS.update(kura_disk.ARMS)
 
 
 def wiring_anchors() -> dict[str, tuple[str, ...]]:
@@ -386,6 +437,9 @@ def _statements(item: str, prefix: str, count: int = 1) -> str:
 
 
 def _check_links(texts, masked):
+    masked = {**masked, kura_append.LIB: kura_append.mask_test_lint(masked[kura_append.LIB])}
+    _declaration(masked[kura_append.BLOCK], "pub const WIRE_VERSION: u8 = 1;", "SignedBlock", kura_append.BLOCK)
+    kura_disk.check_includes(texts[kura_disk.KURA], masked[kura_disk.KURA])
     for path, declarations in _BINDINGS.items():
         for declaration in declarations:
             _declaration(masked[path], declaration, None, path)
@@ -420,6 +474,8 @@ def sources(root: Path = ROOT):
         if key in _WIRING:
             pins[f"{path}::{declaration}"] = hashlib.sha256(original.encode()).hexdigest()
     rules = {key: items[key] for key in _RULES}
+    for key, (method, prefix, count) in kura_disk.STATEMENTS.items():
+        rules[key] = _statements(items[method], prefix, count)
     # Retain all executable tokens before the next scheduler family. The
     # done prefix includes extraction of terminal originals before tag checks.
     for key, method, begin, end in (
@@ -551,7 +607,9 @@ def check_wiring(actual: dict[str, str], pinned: dict[str, str]) -> None:
 def lean_rules() -> dict[str, str]:
     lean = ROOT / "formal/lean"
     subprocess.run(["lake", "build", MODEL, "Sumeragi.VoteIngress", "Sumeragi.ReceiveVote",
-                    "Sumeragi.VotePreimage", "Sumeragi.CommitInstall", "Sumeragi.CommitApply", "Sumeragi.CertifiedApply", "Sumeragi.CommitWorker"], cwd=lean, check=True)
+                    "Sumeragi.VotePreimage", "Sumeragi.CommitInstall", "Sumeragi.CommitApply", "Sumeragi.CertifiedApply", "Sumeragi.CommitWorker",
+                    "Sumeragi.KuraAppend", "Sumeragi.KuraReopen", "Sumeragi.ExecutorPublication",
+                    "Sumeragi.ExecutorPrepare"], cwd=lean, check=True)
     output = subprocess.check_output(["lake", "env", "lean", "--run", "tools/SumeragiDriver.lean"], cwd=lean, text=True)
     return json.loads(output)
 

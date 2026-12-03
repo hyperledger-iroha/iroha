@@ -550,6 +550,23 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
         assert f"SPEC: §13.4 {identifier}" in text
 
 
+def test_visible_commit_marker_has_a_sync_recovery_control():
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC816"]
+    name = "visible_marker_requires_successful_directory_sync_before_acknowledgement"
+    assert rule.tests == ("kura::tests::" + name,)
+    (cause,) = rule.causes
+    assert cause.source == "crates/iroha_core/src/kura/tests/13_manifests_and_fsync.rs"
+    control = (ROOT / cause.source).read_text().split("fn " + name + "()", 1)[1].split("#[test]", 1)[0]
+    assert cause.cause in control
+    assert "for failures in [1, 2]" in control
+    assert "DaBlockRewriteCommitStateUnknown" in control
+    assert "reopened.prepare_strict_journals(true).unwrap()" in control
+    owner = (ROOT / "crates/iroha_core/src/kura.rs").read_text()
+    assert 'cfg!(all(test, sumeragi_core_mutation = "HC816"))' in owner
+    row = re.search(r"^\| HC816 \| .+$", (ROOT / "specs/sumeragi.md").read_text(), re.MULTILINE)
+    assert row and rule.tests[0] in row.group(0)
+
+
 def test_core_custody_mutations_have_distinct_source_owners():
     expected = {
         "HC120": {"sumeragi/evidence_history.rs"},
@@ -4527,7 +4544,8 @@ def test_detached_native_amx_source_has_exact_transfer_mutation_and_control():
     record = tracker_source.split("pub fn verify_record(", 1)[1].split("/// Apply a handoff proof", 1)[0]
     assert "result_scope: CertifiedResultScope" in constructor
     assert "instance,result_scope,current:anchor,previous:None," in re.sub(r"\s+", "", constructor)
-    assert "CertifiedResultV1::decode(&block.result_preimage,self.result_scope)" in re.sub(r"\s+", "", verifier)
+    decode = "CertifiedResultV1::decode_with_validation(&block.result_preimage, self.result_scope, &mut validation,)"
+    assert re.sub(r"\s+", "", decode) in re.sub(r"\s+", "", verifier)
     assert "&self,proof:&AmxRecordProofV1" in re.sub(r"\s+", "", record)
     assert "self.verify_record_with_contexts(proof, &[])" in record
     assert "let verified = self.verify_block_with_contexts(&proof.block, decision_contexts)?;" in record
@@ -7023,11 +7041,16 @@ def test_native_cursor_output_retention_has_original_owner_and_causal_control():
     assert "ProofError::Deferred(_)" in mutation and "self.projecting = None;" in mutation
     compact = re.sub(r"\s+", "", source)
     for obligation in (
-        "projecting: Option<OutputRead>", "original.finish_output(view, budget, deadline, current)?",
+        "projecting: Option<OutputRead>", "original.finish_output(view, budget, deadline, current, typed)?",
         "if original.native_height == target", "drop(completed)",
         "checkpoint: Option<SumeragiFinalityCheckpoint>", "carrier: Option<Carrier>",
         "admit_verification_slot(budget).map_err(ProofError::from)?",
-        "coherent_height(view)? != current", "authenticated.block().hash() != *hash",
+        "if !typed { return coherent_height(view).map(Cut::Continue); }",
+        "let cut = captured_cut(view, typed)?;",
+        "let captured = match cut { Cut::Continue(count) => count, Cut::Break(cut) => cut.height, };",
+        "if captured != current", "authenticated.block().hash() != *hash",
+        "Ok(match cut { Cut::Continue(_) => None, Cut::Break(cut) => Some(cut), })",
+        "if let Some(cut) = completed? { return Ok(Projection::Superseded(cut)); }",
         "receipt.result() != authenticated.result()", "receipt.id().0.as_ref() != authenticated.context_id().as_ref()",
         "read_frame(durable.clone(), *height, authenticated.root_scope())",
         "receipt.block_hash() != authenticated.block().hash()", "receipt.core_hash() != authenticated.core_hash()",
@@ -10213,7 +10236,12 @@ def test_p2p_constructor_mutation_owns_exact_refusal_controls_and_source_order()
     assert compact.index("super::writer_partitions(maximum,limits)?") < compact.index(late)
     assert 'letpeer_matches=source.peer==*peer.id();' in compact
     assert 'letpeer_matches=transport.source.peer==*peer.id();' in compact
-    assert "record::encrypted_len::<E>(0)?>64" in compact
+    reading = "Reading::new(ncore::archived_payload_align::<T>(),record::encrypted_len::<E>(0)?,)?"
+    assert compact.index(reading) < compact.index(late)
+    assert "const MAX_CRYPTO_OVERHEAD: usize = 64;" in texts["peer/receive_credit.rs"]
+    reader = source.split("impl Reading {", 1)[1].split("Ok(Self {", 1)[0]
+    assert "if crypto_overhead > MAX_CRYPTO_OVERHEAD" in reader
+    assert "return Err(Error::Format);" in reader
     manifest = (root / "Cargo.toml").read_text()
     assert "mutation-testing = []" in manifest and "/mutation-testing" not in manifest
     build = (root / "build.rs").read_text()

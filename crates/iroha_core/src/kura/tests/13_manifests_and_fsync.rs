@@ -755,6 +755,49 @@ fn commit_marker_ack_failure_with_new_readback_commits_append() {
     );
 }
 #[test]
+fn visible_marker_requires_successful_directory_sync_before_acknowledgement() {
+    for failures in [1, 2] {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let blocks_dir = primary_blocks_dir(&temp_dir);
+        let mut store =
+            BlockStore::with_fsync(&blocks_dir, FsyncMode::Batched, Duration::from_secs(60));
+        store.create_files_if_they_do_not_exist().unwrap();
+        let block = NativeBlocks::new().next();
+        store.append_block_to_chain(block.as_ref()).unwrap();
+        FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| remaining.set(failures));
+        let result = store.flush_pending_fsync(true);
+        assert_eq!(
+            FAIL_COMMIT_MARKER_DIR_SYNCS.with(|n| n.get()),
+            0,
+            "a visible marker requires a second directory sync"
+        );
+        assert_eq!(
+            store.read_commit_marker().unwrap().unwrap().tip_hash,
+            Some(block.hash())
+        );
+        assert!(store.commit_marker_pending.is_none());
+        if failures == 1 {
+            result.expect("second sync confirms the visible marker");
+            assert_eq!(store.commit_marker_count, 1);
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::DaBlockRewriteCommitStateUnknown { .. })
+            ));
+            assert_eq!(store.commit_marker_count, 0);
+            drop(store);
+            let mut reopened = BlockStore::new(&blocks_dir);
+            FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| remaining.set(1));
+            reopened
+                .prepare_strict_journals(true)
+                .expect_err("restart must confirm the visible rename before adopting the tip");
+            assert_eq!(reopened.commit_marker_count, 0);
+            reopened.prepare_strict_journals(true).unwrap();
+            assert_eq!(reopened.commit_marker_count, 1);
+        }
+    }
+}
+#[test]
 fn deterministic_commit_marker_temp_recovers_or_rolls_back_exactly() {
     let temp_dir = TempDir::new().expect("temp dir");
     let blocks_dir = primary_blocks_dir(&temp_dir);

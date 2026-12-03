@@ -443,6 +443,7 @@ impl CompletedOutputWork {
 
 #[path = "output_seal.rs"]
 mod seal;
+pub(crate) use seal::VerifiedExecutionOutput;
 pub use seal::{ExecutionOutputSealError, ExecutionOutputSealMetadata};
 
 #[path = "output_lifecycle.rs"]

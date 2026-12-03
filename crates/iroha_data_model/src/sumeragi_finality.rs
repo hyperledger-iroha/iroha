@@ -12,6 +12,7 @@
 //! and publishes these same results; portable readers authenticate the
 //! resulting commit-finality chain without introducing another result layout or authority source.
 
+mod checked_wire;
 mod schedule;
 pub use schedule::{
     GenesisCommitteeError, ScheduleError, ScheduleSourceError, consensus_key,
@@ -371,6 +372,13 @@ fn malformed(error: impl std::fmt::Display) -> FinalityError {
 // Stream the exact borrowed resultless view; never clone the executed block graph.
 fn proposal_wire(block: &SignedBlock) -> Result<Vec<u8>, FinalityReadError> {
     let length = block.resultless_proposal_wire_len().map_err(malformed)?;
+    collect_proposal(length, |bytes| block.write_resultless_proposal_wire(bytes))
+}
+
+fn collect_proposal(
+    length: usize,
+    write: impl FnOnce(&mut Vec<u8>) -> Result<(), norito::Error>,
+) -> Result<Vec<u8>, FinalityReadError> {
     need(
         length <= MAX_FINALITY_BLOCK_BYTES,
         "proposal exceeds portable reader bound",
@@ -383,9 +391,7 @@ fn proposal_wire(block: &SignedBlock) -> Result<Vec<u8>, FinalityReadError> {
             original, layout,
         ))
     })?;
-    block
-        .write_resultless_proposal_wire(&mut bytes)
-        .map_err(malformed)?;
+    write(&mut bytes).map_err(malformed)?;
     need(bytes.len() == length, "canonical proposal length differs")?;
     Ok(bytes)
 }
@@ -631,6 +637,51 @@ impl DecodedSumeragiBlock {
     }
 }
 
+/// An owned candidate whose original frame, proposal and proof keys have been checked together.
+/// It confers no authority. Only the selected verifier can authenticate its parent, schedule,
+/// availability and chain. Keeping all fields private prevents swapping the proof after decoding.
+pub struct PreparedSumeragiProof {
+    scope: crate::block::consensus::SumeragiRootScope,
+    proof: SumeragiFinalityProof,
+    decoded: DecodedSumeragiBlock,
+    proposal: Option<Vec<u8>>,
+    crypto: ProofCrypto,
+}
+
+impl PreparedSumeragiProof {
+    /// Authenticate this candidate in prefix order and return its exact proof and verified block.
+    /// A refused final check leaves the prefix unchanged.
+    ///
+    /// # Errors
+    /// Refuses a different scope, gap, invalid successor, unavailable payload or failed final check.
+    pub fn verify_before_publish<E: From<FinalityReadError>>(
+        self,
+        verifier: &mut SumeragiFinalityVerifier,
+        final_check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(SumeragiFinalityProof, VerifiedSumeragiBlock), E> {
+        let Self {
+            scope,
+            proof,
+            decoded,
+            proposal,
+            crypto,
+        } = self;
+        let verified = verifier.publish_successor(
+            proof.height(),
+            |selected| {
+                need(
+                    scope == selected.root_scope(),
+                    "prepared proof scope differs from the verifier",
+                )?;
+                selected.check_trusted(&proof, &decoded, proposal.as_deref(), &crypto, None)?;
+                Ok(decoded)
+            },
+            final_check,
+        )?;
+        Ok((proof, verified))
+    }
+}
+
 impl SumeragiFinalityProof {
     /// One-based height claimed by the proof; a verifier checks its frame binding.
     #[must_use]
@@ -648,6 +699,26 @@ impl SumeragiFinalityProof {
         scope: CertifiedResultScope,
     ) -> Result<DecodedSumeragiBlock, FinalityReadError> {
         self.decode_parts(scope).map(|(decoded, _, _)| decoded)
+    }
+
+    /// Check the independent part of a candidate before its parent is ready.
+    /// Callers can prepare a bounded number concurrently, then authenticate in height order.
+    /// Preparation and publication each use the codec allowances of their calling thread.
+    ///
+    /// # Errors
+    /// Returns the original structural, resource or candidate certificate refusal.
+    pub fn prepare(
+        self,
+        scope: crate::block::consensus::SumeragiRootScope,
+    ) -> Result<PreparedSumeragiProof, FinalityReadError> {
+        let (decoded, proposal, crypto) = self.decode_parts(scope.into())?;
+        Ok(PreparedSumeragiProof {
+            scope,
+            proof: self,
+            decoded,
+            proposal,
+            crypto,
+        })
     }
 
     // Preserve the exact proposal image and admitted proof-key context until the trusted
@@ -671,11 +742,11 @@ impl SumeragiFinalityProof {
             !self.block_wire.is_empty() && self.block_wire.len() <= MAX_FINALITY_BLOCK_BYTES,
             "block frame exceeds its finite bound",
         )?;
-        let block = norito::core::classify_decode_attempt(|| {
+        let checked = norito::core::classify_decode_attempt(|| {
             norito::core::with_decode_limits_scope(
                 norito::canonical_decode_limits(self.block_wire.len()),
                 || {
-                    decode_framed_signed_block(&self.block_wire)
+                    checked_wire::CheckedWire::decode(&self.block_wire)
                         .map_err(norito::core::DecodeAttemptError::into_error)
                 },
             )
@@ -685,12 +756,14 @@ impl SumeragiFinalityProof {
         // limits. Retire payload/layout state before the independent certificate decoders,
         // without materializing another complete block frame.
         norito::core::reset_decode_state();
+        let block = checked.block();
         need(
             block.header() == self.block_header && block.has_results(),
             "header or execution-result binding differs",
         )?;
-        block.validate_proposal_commitments().map_err(malformed)?;
-        block.validate_output_merkle_cache().map_err(malformed)?;
+        let checked_inputs = block
+            .validate_finality_merkle_commitments()
+            .map_err(malformed)?;
         let (crypto, committee) = ProofCrypto::new(&self.committee)?;
         let committee_digest = chain_hash(&committee_digest_preimage(&committee)).0;
         let certificate = block
@@ -743,15 +816,18 @@ impl SumeragiFinalityProof {
             .map_err(malformed)?;
         let result = result_of_preimage(certificate.result_preimage())
             .ok_or_else(|| FinalityError("invalid certified result preimage".into()))?;
-        let (len, hash) = block.executed_block_wire_identity().map_err(malformed)?;
+        let (len, hash) = checked.executed_identity().map_err(malformed)?;
+        let mismatch = "execution commitment differs from canonical result-bearing block";
         need(
             commitment.execution.executed_block_wire_len == len
-                && commitment.execution.executed_block_wire_hash == hash
-                && commitment.execution.transaction_input_commitment
-                    == block.network_input_merkle_commitment()
+                && commitment.execution.executed_block_wire_hash == hash,
+            mismatch,
+        )?;
+        need(
+            commitment.execution.transaction_input_commitment == checked_inputs()
                 && commitment.execution.transaction_output_commitment
                     == block.output_merkle_commitment(),
-            "execution commitment differs from canonical result-bearing block",
+            mismatch,
         )?;
         let (header, core_hash, availability, payload) = if self.height() == 1 {
             need(
@@ -782,7 +858,7 @@ impl SumeragiFinalityProof {
                 availability.has_valid_structure(),
                 "availability table structure is invalid",
             )?;
-            let payload = proposal_wire(&block)?;
+            let payload = checked.proposal()?;
             let core_hash = header.hash(&crypto);
             need(
                 header.height == self.height()
@@ -815,7 +891,7 @@ impl SumeragiFinalityProof {
         };
         Ok((
             DecodedSumeragiBlock {
-                block,
+                block: checked.into_block(),
                 header,
                 availability,
                 core_hash,
@@ -1278,6 +1354,19 @@ impl SumeragiFinalityVerifier {
         proof: &SumeragiFinalityProof,
         final_check: impl FnOnce() -> Result<(), E>,
     ) -> Result<VerifiedSumeragiBlock, E> {
+        self.publish_successor(
+            proof.height(),
+            |selected| selected.check(proof),
+            final_check,
+        )
+    }
+
+    fn publish_successor<E: From<FinalityReadError>>(
+        &mut self,
+        height: u64,
+        check: impl FnOnce(&Self) -> Result<DecodedSumeragiBlock, FinalityReadError>,
+        final_check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<VerifiedSumeragiBlock, E> {
         let next = self
             .authenticated_height()
             .unwrap_or(0)
@@ -1286,11 +1375,11 @@ impl SumeragiFinalityVerifier {
                 FinalityReadError::from(FinalityError("authenticated height exhausted".into()))
             })?;
         need(
-            proof.height() == next,
+            height == next,
             "proof must immediately extend the authenticated prefix",
         )
         .map_err(FinalityReadError::from)?;
-        let decoded = self.check(proof)?;
+        let decoded = check(self)?;
         let decision = Self::decision(&decoded);
         let verified = VerifiedSumeragiBlock(decoded, self.root_scope());
         final_check()?;

@@ -41,6 +41,25 @@ def test_live_driver_correspondence(gate, live, lean):
 
 
 @pytest.mark.parametrize(("key", "original", "changed"), [
+    ("executorResultMismatch", "live.result != qc.result", "false"),
+    ("executorEncodeParts", "if slot.is_some()", "if false"),
+    ("executorCertRefused", "*parts = Some(original);", "*parts = None;"),
+    ("executorPending", "self.qc == *qc", "true"),
+    ("executorCommitInner", "live.result != qc.result", "false"),
+    ("executorCommitInner", "!certificate.admitted_to(&self.state.ivm_execution_budget())", "false"),
+    ("executorFinish", "view.latest_block_hash() != Some(pending.state_hash)", "false"),
+    ("kuraWrite", "original_qc != *qc", "false"),
+    ("kuraCompareProposal", "compare.position == compare.expected.len()", "true"),
+    ("kuraValidateExecuted", "result.execution.transaction_input_commitment != checked_inputs()", "false"),
+    ("kuraCleanRestart", "self.confirm_commit_marker(&marker)?;", ""),
+    ("kuraAuditRestart", "self.confirm_commit_marker(marker)?;", ""),
+    ("kuraStageRestart", "self.confirm_commit_marker(&marker)?;", ""),
+    ("kuraSyncSequence", "FsyncTarget::Hashes", "FsyncTarget::Index"),
+    ("kuraConfirmMarker", "Self::sync_commit_marker_file(&path, parent)?;", "let _ = parent;"),
+    ("kuraConfirmMarker", "self.read_commit_marker()?.as_ref() != Some(expected)", "false"),
+    ("kuraExactWire", "Hash::new(&bytes) != wire_hash", "false"),
+    ("kuraExactWire", "confirmed.length != slot.length", "false"),
+    ("kuraHeightGuard", "actual_height > expected_next_height", "false"),
     ("actionInventory", "Send Broadcast", "Broadcast Send"),
     ("applyEnqueue", "push_back(", "push_front("),
     ("applyNext", "self.halted.is_some() || self.running.is_some()", "self.halted.is_some()"),
@@ -277,6 +296,9 @@ def test_vote_call_order_checked(gate, live, lean, item, first, second):
     ("buildTimeout", "signer: me.index", "signer: 0"),
     ("nativePrepareSigner", "fn public_key(&self)", "fn sign_prepare_override(&self) {} fn public_key(&self)"),
     ("certifiedFor", "out.push(q.result)", "out.clear()"),
+    ("kuraCommitPending", "self.read_synced_commit_marker(&expected_marker)", "self.read_commit_marker()"),
+    ("kuraAppendBatch", "self.read_synced_commit_marker(&stage.new_marker)", "self.read_commit_marker()"),
+    ("kuraSyncMarker", "sync_dir(parent)", "Ok(())"),
     ("route", "for action in actions {", "for action in actions.into_iter().rev() {"),
     ("effect", "self.exec.halted()", "None"),
     ("send", "if !to.is_empty()", "if to.is_empty()"),
@@ -338,6 +360,9 @@ def test_conditional_module_edges_rejected(gate):
 
 
 @pytest.mark.parametrize(("path", "before", "after"), [
+    ("crates/iroha_core/src/kura.rs", 'include!("kura/canonical_wire_identity.rs");',
+     '#[cfg(test)] include!("kura/canonical_wire_identity.rs");'),
+    ("crates/iroha_data_model/src/block/mod.rs", "pub const WIRE_VERSION: u8 = 1;", "pub const WIRE_VERSION: u8 = 2;"),
     ("crates/iroha_sumeragi/src/message.rs", "availability_frames_mut, iter_mut, [mut];",
      "availability_frames_mut, iter_mut, [];"),
     ("crates/iroha_fs/src/unix.rs", '#[path = "apple_sync.rs"]', '#[path = "alternative.rs"]'),
@@ -347,7 +372,7 @@ def test_conditional_module_edges_rejected(gate):
     ("crates/iroha_core/src/sumeragi/driver/startup.rs", "WorkerAdmission::new(&driver, &config, &start)?", "admit_another_worker(&driver, &config, &start)?"),
 ])
 def test_changed_platform_and_worker_links_rejected(gate, path, before, after):
-    paths = set(gate._BINDINGS) | {link[0] for link in gate._BINDING_TOKENS.values()} | {gate.STARTUP}
+    paths = set(gate._BINDINGS) | {link[0] for link in gate._BINDING_TOKENS.values()} | {gate.STARTUP, gate.kura_append.BLOCK}
     texts = {p: (ROOT / p).read_text() for p in paths}
     texts[path] = replace_one(texts[path], before, after)
     with pytest.raises(ValueError):

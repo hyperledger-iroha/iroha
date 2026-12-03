@@ -839,6 +839,13 @@ fn merged_execution_projects_exact_original_signed_proposal_in_every_borrowed_op
     let (original, mut expanded) = merged_projection_fixture();
     expanded.result = Some(BlockResult::default());
     let expected = original.encode_wire().unwrap();
+    assert!(expanded.matches_original_proposal_wire(&expected).unwrap());
+    assert!(
+        !expanded
+            .matches_original_proposal_wire(&expanded.encode_wire().unwrap())
+            .unwrap()
+    );
+    assert!(!expanded.matches_original_proposal_wire(&[]).unwrap());
     assert_ne!(expanded.header(), original.header());
     assert_eq!(
         original.canonical_resultless_header().unwrap(),
@@ -977,6 +984,7 @@ fn merged_projection_rejects_impossible_suffix_before_writing() {
         }
         let mut destination = vec![0xa5];
         assert!(malformed.canonical_resultless_header().is_err());
+        assert!(malformed.matches_original_proposal_wire(&[]).is_err());
         assert!(malformed.resultless_proposal_wire_len().is_err());
         assert!(
             malformed

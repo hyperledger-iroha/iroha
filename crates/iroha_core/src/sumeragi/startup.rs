@@ -290,16 +290,15 @@ fn finish_genesis(
             CutError::Deferred(original) => StartupError::Deferred(original),
             CutError::Invalid(reason) => StartupError::Local(reason),
         })?;
-    let header = overlay
-        .sealed_sccp_finality_header(valid.as_ref())
+    let verified = overlay
+        .verified_execution_output(valid.as_ref())
         .map_err(StartupError::Local)?;
     let retained_result = execution_result(
         &mut witness,
-        valid.as_ref(),
+        verified,
         &transition,
         inputs,
         native_lanes,
-        header,
         root_scope.into(),
     )
     .map_err(StartupError::ExecutionCommitment)?;

@@ -14,6 +14,16 @@ pub struct Encoder<'a> {
     written: usize,
     limit: Option<usize>,
     rejected_write: bool,
+    lengths: Option<&'a mut ChildLengths>,
+}
+
+/// Lengths in preorder for one immutable subtree. Counting reserves a slot on entry
+/// and fills it on exit. If it does not fit, discard the entire plan and measure
+/// smaller subtrees as the stream reaches them. No payload bytes are retained.
+pub(super) struct ChildLengths {
+    entries: [usize; 128],
+    used: usize,
+    next: usize,
 }
 enum EncoderSink<'a> {
     Buffer(&'a mut Vec<u8>),
@@ -119,6 +129,7 @@ impl<'a> Encoder<'a> {
             written: 0,
             limit: None,
             rejected_write: false,
+            lengths: None,
         }
     }
     /// Create an encoder over an arbitrary byte writer.
@@ -139,6 +150,78 @@ impl<'a> Encoder<'a> {
     }
     pub(super) fn for_counting(counter: &'a mut LengthCountingWriter) -> Self {
         Self::with_sink(EncoderSink::Counting(counter))
+    }
+
+    /// Stream a deterministic immutable source with a fixed stack allowance for
+    /// nested lengths. The source must emit the same field traversal on every pass.
+    /// General serializers, non-stream destinations and metered work keep their
+    /// ordinary measurement semantics.
+    ///
+    /// # Errors
+    /// Propagates source and destination errors. Every emitted child must still
+    /// exactly fill its measured length. Discard the destination on error.
+    #[doc(hidden)]
+    pub fn write_immutable_payload(
+        &mut self,
+        value: &dyn super::SerializePayload,
+    ) -> Result<(), Error> {
+        if self.limit.is_some()
+            || self.rejected_write
+            || self.lengths.is_some()
+            || super::encode_work::thread_accounting_active()
+            || super::decode_limits_active()
+        {
+            return value.serialize(self);
+        }
+        let EncoderSink::Writer(destination) = &mut self.sink else {
+            return value.serialize(self);
+        };
+        let mut lengths = ChildLengths {
+            entries: [0; 128],
+            used: 0,
+            next: 0,
+        };
+        // No enclosing exact scope needs offsets. Reborrow the destination directly so
+        // each leaf crosses one writer boundary. Preserve any sticky child overrun.
+        let mut stream = Encoder::new(&mut **destination);
+        stream.lengths = Some(&mut lengths);
+        let result = value.serialize(&mut stream);
+        self.rejected_write = stream.rejected_write;
+        result?;
+        if self.rejected_write || lengths.next != lengths.used {
+            return Err(Error::LengthMismatch);
+        }
+        Ok(())
+    }
+
+    pub(super) fn measure_child(
+        &mut self,
+        value: &dyn super::SerializePayload,
+    ) -> Result<usize, Error> {
+        // A counting encoder records lengths but never consumes them, even if a nested
+        // exact scope forces the ordinary measured path for one of its children.
+        if !matches!(self.sink, EncoderSink::Writer(_)) {
+            return super::encoded_payload_len(value);
+        }
+        let Some(lengths) = self.lengths.as_deref_mut() else {
+            return super::encoded_payload_len(value);
+        };
+        if lengths.next < lengths.used {
+            let length = lengths.entries[lengths.next];
+            lengths.next += 1;
+            return Ok(length);
+        }
+        lengths.next = 0;
+        lengths.used = 0;
+        let length = super::encoded_payload_len_recording(value, Some(lengths))?;
+        if lengths.used > lengths.entries.len() {
+            lengths.used = 0;
+        }
+        Ok(length)
+    }
+
+    pub(super) fn record_lengths(&mut self, lengths: Option<&'a mut ChildLengths>) {
+        self.lengths = lengths;
     }
 
     pub(super) fn is_counting(&self) -> bool {
@@ -339,6 +422,11 @@ impl<'a> Encoder<'a> {
             EncoderSink::Counting(counter) => counter.len,
             EncoderSink::Writer(_) | EncoderSink::Compare(_) => return Ok(false),
         };
+        let slot = self.lengths.as_deref_mut().map(|lengths| {
+            let index = lengths.used;
+            lengths.used = index.saturating_add(1);
+            index
+        });
         value.serialize(self)?;
         if self.rejected_write {
             return Err(Error::LengthMismatch);
@@ -353,6 +441,11 @@ impl<'a> Encoder<'a> {
                     .len
                     .checked_sub(prefix_at)
                     .ok_or_else(|| Error::LengthMismatch)?;
+                if let (Some(index), Some(lengths)) = (slot, self.lengths.as_deref_mut())
+                    && let Some(entry) = lengths.entries.get_mut(index)
+                {
+                    *entry = length;
+                }
                 let prefix_len = if compact {
                     super::varint_encoded_len(
                         u64::try_from(length).map_err(|_| Error::LengthMismatch)?,

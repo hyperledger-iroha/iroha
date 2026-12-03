@@ -141,6 +141,7 @@ mod attempt;
 #[path = "output_producer.rs"]
 mod producer;
 pub use attempt::ExecutionOutputAttemptError;
+pub(crate) use producer::VerifiedExecutionOutput;
 pub use producer::{ExecutionOutputSealError, ExecutionOutputSealMetadata};
 pub use producer::{
     SorafsRepairRehearsalReport, SorafsRepairWorldChange, TairaActivationRehearsalReport,

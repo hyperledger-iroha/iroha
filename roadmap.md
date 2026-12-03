@@ -165,7 +165,7 @@ and [schema contract](specs/norito_schema_identity.md) define the boundaries.
 | A6 | CI/generated ownership | CI/generators/SDKs | Execute affected/full selection, distinct message-control builds and network corridors with correct aggregation; one drift-checked Norito fixture producer and complete generated inventory. |
 | A7 | One Kotlin/JVM SDK | Kotlin/Android/Java consumers | Migrate capability/fixture/native/publication gaps before deleting duplicates; preserve assertions, JDK 8 guard, Java-callable APIs, no reflection and Android isolation. |
 | A8 | Current documentation | Component/docs owners | Concise status/outcomes, accurate source-coupled specs and working links; public guides in optional `iroha-docs`, with no mandatory development diary. |
-| A9 | Two maintained Iroha 3 nodes | Rust node, Makoto node and protocol maintainers | Qualify [independent Rust and Makoto implementations](specs/makoto_rewrite_plan.md) against shared wire, execution and finality vectors. Release each independently and demonstrate mixed-validator finality, recovery and governed upgrades. |
+| A9 | Two maintained Iroha 3 nodes | Rust node, Makoto node and protocol maintainers | Qualify [independent Rust and Makoto implementations](specs/makoto_rewrite_plan.md) against shared wire, execution and finality vectors. Implement and test the Makoto libraries for the [Rust crate inventory](specs/makoto_crate_inventory.tsv). Extend the [read-only Makoto follower](makoto/iroha3_shadow/README.md) to authenticated replay and independent peer catch-up. Release each independently and demonstrate mixed-validator finality, recovery and governed upgrades. |
 
 ## Ledger, consensus and configuration
 

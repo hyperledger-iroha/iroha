@@ -955,6 +955,7 @@ enum PublicationPhase {
         refusal: Option<iroha_data_model::block::CertificateAdmissionError>,
     },
     Prepared {
+        hashes: Vec<iroha_crypto::HashOf<TransactionEntrypoint>>,
         committed: CommittedBlock,
         staged: StagedBlock,
         qc: Qc,
@@ -2528,9 +2529,9 @@ impl<'s> Worker<'s> {
             return Err(failure);
         }
         let original = self.finishing.as_mut().unwrap();
-        let header = original
+        let verified = original
             .overlay
-            .sealed_sccp_finality_header(original.valid.as_ref())
+            .verified_execution_output(original.valid.as_ref())
             .map_err(|error| {
                 let reason = format!("original sealed finality header requires recovery: {error}");
                 self.recovery = Some(reason.clone());
@@ -2543,11 +2544,10 @@ impl<'s> Worker<'s> {
         };
         let commitment = execution_result(
             &mut original.witness,
-            original.valid.as_ref(),
+            verified,
             &transition,
             inputs,
             proof,
-            header,
             self.context.root_scope.into(),
         )
         .map_err(|error| {
@@ -3355,7 +3355,14 @@ impl<'s> Worker<'s> {
             block_hash,
             executed: committed.shared().clone(),
         };
+        let hashes: Vec<_> = committed
+            .as_ref()
+            .external_entrypoints_slice()
+            .iter()
+            .map(TransactionEntrypoint::hash)
+            .collect();
         live.phase = PublicationPhase::Prepared {
+            hashes,
             committed,
             staged: staged.clone(),
             qc: qc.clone(),
@@ -3454,6 +3461,7 @@ impl<'s> Worker<'s> {
             _ => return Err("commit without its exact prepared certificate".into()),
         }
         let PublicationPhase::Prepared {
+            hashes,
             committed,
             staged,
             state_events,
@@ -3532,12 +3540,6 @@ impl<'s> Worker<'s> {
             );
         }
         self.recovery = Some("publishing original State; recovery required on failure".into());
-        let hashes: Vec<_> = committed
-            .as_ref()
-            .external_entrypoints_slice()
-            .iter()
-            .map(TransactionEntrypoint::hash)
-            .collect();
         let fees = self
             .queue
             .as_deref()
@@ -3562,6 +3564,7 @@ impl<'s> Worker<'s> {
         // have published. State's Drop releases siblings before refunds and notices.
         drop(live.overlay.take().expect("original published overlay"));
         let PublicationPhase::Prepared {
+            hashes,
             committed,
             staged,
             qc,

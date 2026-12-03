@@ -91,6 +91,32 @@ impl std::fmt::Debug for SumeragiFinalityProofResponse {
     }
 }
 
+/// A structurally checked HTTP candidate retaining the original request deadline.
+/// It becomes authenticated only when the selected verifier admits its exact successor.
+pub struct PreparedFinalityResponse {
+    client: Client,
+    candidate: iroha_data_model::sumeragi_finality::PreparedSumeragiProof,
+}
+
+impl PreparedFinalityResponse {
+    /// Authenticate in prefix order, checking the original deadline before publishing.
+    ///
+    /// # Errors
+    /// Refuses expiration or any chain, schedule, scope or availability mismatch.
+    pub fn verify_next(
+        self,
+        verifier: &mut iroha_data_model::sumeragi_finality::SumeragiFinalityVerifier,
+    ) -> Result<(
+        iroha_data_model::sumeragi_finality::SumeragiFinalityProof,
+        iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock,
+    )> {
+        self.client.ensure_activation_evidence_deadline()?;
+        self.candidate.verify_before_publish(verifier, || {
+            self.client.ensure_activation_evidence_deadline()
+        })
+    }
+}
+
 impl SumeragiFinalityProofResponse {
     /// Consume the original bounded response through the canonical structural decoder.
     /// Committee, chain and execution authentication still require independent genesis.
@@ -103,6 +129,20 @@ impl SumeragiFinalityProofResponse {
         proof.decode_checked(self.scope.into())?;
         self.client.ensure_activation_evidence_deadline()?;
         Ok(proof)
+    }
+
+    /// Check the bounded envelope and candidate proof independently of its predecessor.
+    /// A caller with several ready heights can do this concurrently and admit them in order.
+    ///
+    /// # Errors
+    /// Returns the original transport, deadline, height, codec or structural proof error.
+    pub fn prepare_next(self) -> Result<PreparedFinalityResponse> {
+        let candidate = self.decode_envelope()?.prepare(self.scope)?;
+        self.client.ensure_activation_evidence_deadline()?;
+        Ok(PreparedFinalityResponse {
+            client: self.client,
+            candidate,
+        })
     }
 
     /// Authenticate the exact requested successor and return both its original proof and block.

@@ -113,3 +113,18 @@ def test_application_capture_is_required_and_checked(runner, tmp_path, monkeypat
         ["lake", "build", "Sumeragi.ApplyReplay"],
         ["lake", "env", "lean", "tools/SumeragiApplyReplay.lean"],
     ]
+
+
+def test_storage_capture_requires_feature_and_producer_output(runner, tmp_path, monkeypatch):
+    capture = tmp_path / "store"
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: calls.append(argv))
+    with pytest.raises(SystemExit, match="Missing Sumeragi Kura storage trace"):
+        runner.replay(None, True, store=capture)
+    assert calls[0][calls[0].index("--features") + 1] == "iroha-core-tests"
+    capture.write_text("observations\n")
+    runner.replay(None, False, store=capture)
+    assert calls[1:] == [
+        ["lake", "build", "Sumeragi.StoreReplay"],
+        ["lake", "env", "lean", "tools/SumeragiStoreReplay.lean"],
+    ]

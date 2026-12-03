@@ -392,6 +392,7 @@ pub use output_capacity::{
 mod output_publication;
 pub(crate) use output_capacity::{
     ExecutionOutputAttemptError, ExecutionOutputSealError, ExecutionOutputSealMetadata,
+    VerifiedExecutionOutput,
 };
 mod fastpq_governance_source;
 mod fastpq_quantity_archive;
@@ -33229,12 +33230,39 @@ impl State {
     /// without deriving a partial view or substituting configured runtime values.
     #[track_caller]
     pub fn try_view(&self) -> Result<StateView<'_>, LaneLifecycleError> {
+        self.try_with_view_guard(|| (), std::convert::identity)
+    }
+
+    /// Acquire and consume one current view under the lane admission fence.
+    /// Prepare reader bookkeeping before locking and deliver unlock notices
+    /// after releasing the fence, including on a busy attempt or unwind.
+    #[track_caller]
+    pub(crate) fn with_lane_admission_view<T>(&self, admit: impl FnOnce(&StateView<'_>) -> T) -> T {
+        self.try_with_view_guard(
+            || self.lock_lane_lifecycle_work_admission(),
+            |view| admit(&view),
+        )
+        .expect("persisted canonical runtime projection must be valid")
+    }
+
+    #[track_caller]
+    fn try_with_view_guard<'state, G, T>(
+        &'state self,
+        acquire: impl Fn() -> G,
+        consume: impl FnOnce(StateView<'state>) -> T,
+    ) -> Result<T, LaneLifecycleError> {
         loop {
-            match self.try_view_once() {
-                Ok(view) => return Ok(view),
-                Err(StateViewError::Busy(_)) => {}
-                Err(StateViewError::Runtime(error)) => return Err(error),
-                Err(error) => return Err(LaneLifecycleError::Storage(error.to_string())),
+            {
+                // Drop order matters. A busy attempt releases both owners before
+                // retrying, and only a stable observation consumes the operation.
+                let mut releases = StateViewReleases::new(self);
+                let _guard = acquire();
+                match releases.try_view_once() {
+                    Ok(view) => return Ok(consume(view)),
+                    Err(StateViewError::Busy(_)) => {}
+                    Err(StateViewError::Runtime(error)) => return Err(error),
+                    Err(error) => return Err(LaneLifecycleError::Storage(error.to_string())),
+                }
             }
             self.note_view_generation_contention(core::panic::Location::caller());
             std::thread::yield_now();

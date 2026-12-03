@@ -74,6 +74,28 @@ inputs = [
 check = "python3 scripts/sdk_operation_inventory.py"
 
 [[generated]]
+name = "makoto-crate-inventory"
+kind = "file"
+outputs = ["specs/makoto_crate_inventory.tsv"]
+generator = "python3 scripts/makoto_crate_inventory.py --write"
+generator_sources = ["scripts/makoto_crate_inventory.py"]
+inputs = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "**/Cargo.toml",
+  "**/Cargo.lock",
+  "**/build.rs",
+  "**/src/lib.rs",
+  "**/src/main.rs",
+  "**/src/bin/**/*.rs",
+  "**/examples/**/*.rs",
+  "**/benches/**/*.rs",
+  "**/tests/**/*.rs",
+  "specs/makoto_crate_coverage.json",
+]
+check = "python3 scripts/makoto_crate_inventory.py --check"
+
+[[generated]]
 name = "musubi-v1-signed-fixtures"
 kind = "file"
 outputs = [

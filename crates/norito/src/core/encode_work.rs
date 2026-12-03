@@ -44,7 +44,7 @@ pub(super) fn any_bounded_scope() -> bool {
 /// Those scopes fix the charge of every measurement and write, so codec paths
 /// that frame a child from its actual output stay off while one is active.
 #[inline]
-pub(super) fn thread_accounting_active() -> bool {
+pub fn thread_accounting_active() -> bool {
     any_bounded_scope() && (ACTIVE.get().is_some() || super::encode_writers::count_budget_active())
 }
 
@@ -352,6 +352,22 @@ mod cumulative_tests {
             max_operations: 100,
             max_depth: 8,
         }
+    }
+
+    #[test]
+    fn accounting_predicate_tracks_only_the_calling_threads_active_work() {
+        assert!(!super::super::encode_work_accounting_active());
+        super::super::with_bounded_encode_work(limits(), || {
+            assert!(super::super::encode_work_accounting_active());
+            assert!(
+                !std::thread::spawn(super::super::encode_work_accounting_active)
+                    .join()
+                    .unwrap()
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(!super::super::encode_work_accounting_active());
     }
 
     #[test]

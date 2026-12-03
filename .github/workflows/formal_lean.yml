@@ -18,6 +18,7 @@ on:
       - "scripts/formal/sumeragi_contract.py"
       - "scripts/formal/sumeragi_replay.py"
       - "scripts/formal/sumeragi_driver_refinement.py"
+      - "scripts/formal/sumeragi_kura_*_rules.py"
       - "scripts/formal/sumeragi_driver_replay.py"
       - "pytests/scripts/sumeragi_driver_refinement_test.py"
       - "pytests/scripts/sumeragi_driver_replay_test.py"
@@ -236,7 +237,14 @@ jobs:
           runtime::change_set::tests::block_start_stops_a_release_that_cannot_execute_the_successor
           runtime::change_set::tests::block_start_stops_a_release_that_cannot_install_the_successor_storage
       - *install_pinned_lean
-      - name: Replay node timeout persistence, quorum formation and certified block application
+      - name: Replay node timeout persistence, quorum formation, certified application and Kura storage
         run: python3 -B scripts/formal/sumeragi_driver_replay.py
+      - name: Check Kura commit-marker sync recovery
+        run: >-
+          cargo test --locked -p iroha_core --lib --
+          kura::tests::visible_marker_requires_successful_directory_sync_before_acknowledgement
+          kura::tests::commit_marker_ack_failure_with_new_readback_commits_append
+          kura::tests::startup_recovers_both_abrupt_da_rewrite_boundaries
+          --exact
       - name: Replay the conformance vectors against the Rust handlers
         run: cargo test --locked -p iroha_core --features iroha-core-tests --test isi_conformance

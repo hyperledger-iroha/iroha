@@ -47,6 +47,28 @@ fn bridge_finality_response_checks_scope_and_returns_the_authenticated_block() {
         .0
         .unwrap()
     };
+    let mut staged = verifier.clone();
+    assert!(
+        read(wrong_scope)
+            .prepare_next()
+            .and_then(|candidate| candidate.verify_next(&mut staged))
+            .is_err()
+    );
+    let mut expired = read(staged.root_scope()).prepare_next().unwrap();
+    expired.client = expired
+        .client
+        .with_request_deadline(std::time::Instant::now());
+    let error = expired.verify_next(&mut staged).unwrap_err();
+    assert!(error.to_string().contains("deadline elapsed"));
+    assert_eq!(staged.authenticated_height(), None);
+    let prepared = read(staged.root_scope()).prepare_next().unwrap();
+    let (prepared_proof, prepared_block) = prepared.verify_next(&mut staged).unwrap();
+    assert_eq!(prepared_proof, proof);
+    assert_eq!(
+        prepared_block.block().encode_wire().unwrap(),
+        proof.block_wire
+    );
+    assert_eq!(staged.authenticated_height(), Some(height.get()));
     assert!(read(wrong_scope).verify_next(&mut verifier).is_err());
     assert_eq!(verifier.authenticated_height(), None);
     let (original, block) = read(verifier.root_scope())

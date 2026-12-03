@@ -28,6 +28,10 @@ impl Schedule {
         Duration::from_nanos((index as u64 * 1_000_000_000) / self.offer_tps as u64)
     }
 
+    pub fn observation_limit(self) -> Duration {
+        self.arrival(self.offers()) + Duration::from_secs(30)
+    }
+
     fn window(self, time: Duration) -> Option<usize> {
         let elapsed = time.as_secs().checked_sub(self.warmup_secs as u64)?;
         let index = usize::try_from(elapsed / self.window_secs as u64).ok()?;
@@ -39,6 +43,7 @@ impl Schedule {
             return Err("offer set changed after scheduling");
         }
         let warmup = Duration::from_secs(self.warmup_secs as u64);
+        let limit = self.observation_limit();
         let mut latencies = Vec::new();
         let mut buckets = vec![0; self.windows];
         let mut missing_per_arrival_window = vec![0; self.windows];
@@ -59,6 +64,9 @@ impl Schedule {
                 }
                 Outcome::Applied(completed) => completed,
             };
+            if *completed >= limit {
+                return Err("completion outside observation deadline");
+            }
             let arrival = self.arrival(index);
             let latency = completed
                 .checked_sub(arrival)
@@ -230,6 +238,11 @@ mod tests {
         assert!(!rejected.passes(S));
         rows[0] = Outcome::Missing;
         assert!(!S.report(&rows).unwrap().passes(S));
+        assert_eq!(S.observation_limit(), Duration::from_secs(33));
+        rows[59] = Outcome::Applied(S.observation_limit() - Duration::from_nanos(1));
+        assert!(S.report(&rows).is_ok());
+        rows[59] = Outcome::Applied(S.observation_limit());
+        assert!(S.report(&rows).is_err());
         rows[59] = Outcome::Applied(Duration::ZERO);
         assert!(S.report(&rows).is_err());
         assert!(S.report(&rows[..59]).is_err());

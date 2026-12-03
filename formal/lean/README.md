@@ -358,9 +358,8 @@ on the issued body and QC. `CommitWorker.appendRetry` shows that a failed
 append retains the original head and queue suffix. When its retry becomes
 ready, that same head advances if the new store call succeeds. The executor
 thread processes its received operations
-in order while its gate and completion channel remain open. Native execution
-correctness, publication and the block store's durability contract remain
-backend assumptions.
+in order while its gate and completion channel remain open. The global worker
+proof below derives all three replies from the executor and store models.
 
 `AppliedNotice.accepted` checks the next applied height without wraparound,
 the header hash and height, and commitment at the tip or its immediate parent.
@@ -381,6 +380,88 @@ proposal. The Rust harness
 supplies successful execution-worker replies and checks the complete emitted
 header, configuration, body and QC. Recheck a saved capture with
 `python3 scripts/formal/sumeragi_driver_replay.py --apply-capture FILE`.
+
+### Global Kura append, retry and recovery
+
+`NativeApply.applied` follows a locally formed CommitQC across the persistence
+barrier, the older FIFO entries, the forward execution worker and the live
+Core. It derives the three worker replies on the same job. The prepared owner
+retains the certified frame placed in the staging slot. Kura acknowledges a
+fresh durable slot, State publishes that execution and Core advances the
+applied height on the matching notice. The proof allows any finite number of
+earlier refused appends. It assumes service of the older entries, a ready
+retry, successful primitive operations and delivery to a receptive Core.
+
+* `StoreAuthority.signers` derives the exact quorum and canonical bitmap index
+  order from the receiver's vote pool. Historical membership, raw bitmap
+  validation and aggregate verification connect this list to the store.
+* `ExecutorPrepare` covers cold execution and matching retained execution,
+  including reuse of partially encoded certificate parts.
+  `NativeApply.Ready.checked` derives the frame checks from
+  encoder consistency, the executed commitment and the original proposal.
+  On a divergent local result, `NativeApply.divergence` preserves the previous
+  staging slot and halts dispatch before append.
+* `ExecutorPublication.publicationAgreement` proves that two successful
+  publications for locally formed CommitQCs in one authenticated domain agree
+  on block hash and execution result under the honest signing rules. This
+  holds across views and arbitrary prior calls on each retained owner.
+  `atMostOnce` bounds metadata finalization, State visibility and notification
+  separately for that owner.
+* `ArchiveRetry.appliedAfterCaptures` covers any finite sequence of recoverable
+  archive failures after State becomes visible. Each retry waits for its own
+  release signal or deadline and rechecks the pending original. Successful
+  capture reaches Core acknowledgement with one durable append, one State
+  publication and the original queue suffix.
+
+`CertifiedStore.applied` specializes the CommitQC-to-Core proof to the global
+block store. `durable_iff` characterizes the worker's successful append reply.
+`durableSource` traces that reply to an existing certified body, matching wire
+bytes or a newly confirmed marker. An existing height must restore the same
+body and full QC. At the next height,
+`KuraAppend` checks custody, historical authority, the original proposal,
+the execution commitment and the certificate on the staged block. The disk
+adapter receives that checked frame. A concurrent append can move the disk
+lookup onto the retry path even while the outer check selected a fresh append.
+
+`KuraDurability.store_existing_bytes` proves retry identity given a binding
+wire digest. It checks both index observations, length, count and header hash,
+including the sidecar read for an evicted slot. A fresh append takes the next
+writer-locked slot. Ordinary publication synchronizes data, hashes and index
+before the marker. If publication reports an error, a matching marker must
+survive file sync, parent directory sync and a second read. Strict writable
+reopening also confirms an existing tip before adopting it. `KuraReopen`
+renders the same statement sequences it interprets for the clean tip, prefix
+audit and staged replacement. `unconfirmed` rules out even starting promotion
+on failed confirmation. `recoveredTip` connects a recovered append to a later
+successful reopen when the marker remains stable. The source gate checks
+these sequences and pins their enclosing Rust branches.
+
+`CertifiedStore.freshProgress` derives append success from a checked staged
+frame, consecutive height and successful journal, marker and index operations.
+`scheduleRetry` ties retry readiness to the original State writer's release.
+`appliedAfterRetries` follows any finite sequence of refused appends. Once a
+ready append succeeds and State publication returns the expected configuration,
+the original head reaches Core application and the queued successors survive.
+
+These proofs assume serialized normal worker returns, faithful projections
+of immutable owners and configuration, authentication, codec and digest
+binding, a consistent initial prefix, exclusive writer observations and the
+platform's sync guarantees. Execution, State visibility, archive operations
+and staged body promotion supply native observations. Panic recovery, lost
+replies and indefinite refusals are outside the progress result. Rust token
+comparisons and reviewed caller hashes tie the models to the implementation.
+Whole-program Rust refinement remains open.
+
+`NativeApplyControls` supplies a concrete model witness for the worker
+premises, including a failed first directory sync and successful confirmation.
+Changing the QC bytes, result digest or confirmation prevents append.
+
+The storage replay prepares one certified execution, holds a State writer to
+refuse the first append, releases it, appends, repeats the append and publishes
+State. Rust reads the stored bytes through an independent journal handle. Lean
+checks the three heights and the block, result, QC and complete wire identities
+at each step. Recheck a capture with
+`python3 scripts/formal/sumeragi_driver_replay.py --store-capture FILE`.
 
 ### Rust consensus trace conformance
 

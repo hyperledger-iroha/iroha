@@ -2,6 +2,11 @@ import Lean
 import Sumeragi.CommitInstall
 import Sumeragi.CommitApply
 import Sumeragi.CommitWorker
+import Sumeragi.ExecutorPrepare
+import Sumeragi.ExecutorPublication
+import Sumeragi.KuraAppend
+import Sumeragi.KuraDurability
+import Sumeragi.KuraReopen
 import Sumeragi.CertifiedApply
 import Sumeragi.DriverPipeline
 import Sumeragi.DriverTimeoutReservation
@@ -40,6 +45,6 @@ def main : IO Unit := do
     ("outputLimit", DriverOutbox.limitRust), ("clearOutputs", DriverOutbox.clearRust),
     ("recoveryGuard", DriverOutbox.recoveryGuardRust), ("forwardBroadcast", DriverOutbox.broadcastRust),
     ("fileOrder", DriverPipeline.fileOrderRust)]
-  IO.println (Lean.Json.mkObj ((CommitWorker.rustRules ++ CommitInstall.rustRules ++ CommitApply.rustRules ++ AppliedNotice.rustRules ++ VotePreimage.rustRules ++ VoteIngress.rustRules ++ ReceiveVote.rustRules ++ VotePool.rustRules ++ DriverVoteFrame.rustRules ++ DriverTransport.rustRules ++ DriverVoteRoute.rustRules ++ DriverBarrier.rustRules ++ DriverPersistence.rustRules ++ DriverTick.rustRules ++
+  IO.println (Lean.Json.mkObj ((ExecutorPrepare.rustRules ++ ExecutorPublication.rustRules ++ KuraAppend.rustRules ++ KuraDurability.rustRules ++ KuraReopen.rustRules ++ CommitWorker.rustRules ++ CommitInstall.rustRules ++ CommitApply.rustRules ++ AppliedNotice.rustRules ++ VotePreimage.rustRules ++ VoteIngress.rustRules ++ ReceiveVote.rustRules ++ VotePool.rustRules ++ DriverVoteFrame.rustRules ++ DriverTransport.rustRules ++ DriverVoteRoute.rustRules ++ DriverBarrier.rustRules ++ DriverPersistence.rustRules ++ DriverTick.rustRules ++
     DriverPrepare.prepareRules ++ DriverTimeoutReservation.restoreRules ++ routing).map
     (fun (key, text) => (key, Lean.Json.str text)))).compress

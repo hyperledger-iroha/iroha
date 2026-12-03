@@ -109,8 +109,8 @@ The release tests `measure_public_opening_glv`, `measure_corner_product_grid`
 and `five_kind_signed_delta_backing_sizes` reproduce the component comparisons.
 
 The two-wallet release test compares complete operations under fixed entropy. On
-the signed bundle above, all eight completion lengths and digests matched
-`a2ba6e9e8c`. The control lifecycle reproduced all 21 reference completions
+the signed bundle above, all eight completion lengths and digests at
+`521f7d5565` matched `a2ba6e9e8c`. The control lifecycle reproduced all 21 reference completions
 in order, including both 10,231-byte Payments.
 
 The primary prover writes each field element directly into its slot in the
@@ -129,7 +129,7 @@ The test models warm-phone live memory by adding peak live allocation growth
 and stored tapes to a 410,636,288-byte starting footprint. The test ceiling
 is 686,335,360 bytes.
 
-| Modeled live peak | `a2ba6e9e8c` | Optimized |
+| Modeled live peak | `a2ba6e9e8c` | `521f7d5565` |
 | --- | ---: | ---: |
 | Bootstrap | 592,566,439 B | 542,601,991 B |
 | Control | 587,273,905 B | 544,456,488 B |
@@ -148,8 +148,16 @@ CPU also covers installation and resume. The shared Mac's load varied across run
 | Receive | 53.24 → 49.23 | 84.50 → 84.38 | 616.62 → 545.66 | 739.26 → 670.11 |
 | ArchiveSent | 54.22 → 47.00 | 106.72 → 98.50 | 757.81 → 641.67 | 933.20 → 847.70 |
 
-Each pair shows the baseline and optimized values in that order. The
+Each pair compares `a2ba6e9e8c` with `521f7d5565` in that order. The
 730,144,440-byte physical phone limit requires a measurement on the device.
+
+The next placement change exploits two properties of the public layout.
+Copies of a constraint block have identical occupied offsets, so each copy
+can continue the aligned search where its predecessor stopped. For witness
+rows, tightening the row budget preserves the earliest admissible placement
+or rules out every placement at that step. The builder therefore tries each
+geometry once, combines adjacent stripe masks as the width doubles, and
+releases the placement buffers before allocating indexed witness rows.
 
 The five-family bundle used for the November 23 device run was 6,973,167 bytes and had SHA-256
 `968f70cceba4ca9e7b249ffbb69f559d2a5d0bbc77179ee74effa8c14ee4f980`.

@@ -278,19 +278,67 @@ gate reconciles all payer and recipient balances against their starting snapshot
 and checks the burned fee supply on all four validators. Failed runs record each
 validator’s terminal consensus status or status-read error before shutdown.
 
-The observer times the bounded HTTP read separately from proof decoding and
-authentication. It passes the original response to the contiguous verifier
-once. A scope, height, certificate or deadline failure preserves the previously
-authenticated prefix.
+When more than one height is ready, the observer fetches and prepares up to
+four consecutive candidates concurrently. A single ready height proceeds
+immediately on the calling thread. Preparation checks the exact canonical
+frame, execution commitments and candidate certificate. The observer admits
+each height in order against the independently selected root, parent, schedule
+and payload availability. A gap, failed check or expired original request
+leaves that height unpublished. Later candidates in the batch are discarded.
+
+Per-block timings separate HTTP fetch, independent preparation, waiting for
+earlier heights, ordered admission and signed outcome matching. The reported
+verification time adds preparation and admission. These times can overlap
+across heights. The completion clock still runs through ordered authentication
+and matching. For a single serial stage handling 2,048 payments per block,
+20,000 payments/s allows 102.4 ms per block on average.
+
+After strict decoding the portable reader can reuse unchanged fields of that
+exact immutable frame to derive the certificate-free hash and proposal. A
+merged proposal still reconstructs its original inputs and header. Both native
+append and the portable reader check all proposal and output commitments
+before reusing the input root with the observed leaf count. Enclosing codec
+budgets retain their original traversals and refusal order.
+
+When building the native execution commitment, State checks the complete
+output seal and returns its original finality header with an immutable borrow
+of the measured block. Once the commitment builder rejects certificates and
+checks the output tree, that measurement is also the complete wire identity.
+The borrow ends before the block can change. Standalone commitments and
+calls under codec limits still stream the full frame.
+
+Run `cargo bench -p iroha_data_model --bench chain_wire -- chain_wire/block_identity`
+to compare the original and revised hash traversals. The benchmark checks both
+identities against materialized canonical bytes before timing. It uses a
+checked-in history block by default. Set the benchmark-only
+`IROHA_BENCH_SIGNED_BLOCK` to the absolute path of a captured signed transfer
+block to measure a particular workload. Report block size and input count
+alongside these component measurements.
+
+For single submissions and ordered queue batches, State prepares the reader
+notification records before taking the lane lifecycle lock. It acquires the
+current view, validates routing and admits work under that lock. A busy view
+releases the lock and delivers pending notifications before retrying. Only a
+stable view can consume the submitted inputs. On success, rejection or unwind,
+reader notifications run after the lock is released.
 
 Queue admission tracks live charges by payer or sponsor asset, budget window
 and spend lease. It checks each new charge against a fresh capacity quote.
 Ordinary fees use the sum for that resource. If a decimal sum can approach
 the signed mantissa limit when aligned to the maximum scale, the queue checks
 the original holds in transaction-hash order. Releasing a hold retires its
-charges from all three indexes.
+charges from all three indexes. Publishing a new state generation releases
+the exact certified fee holds under the admission fence. This prevents charging
+a newly visible debited balance for those same pending fees during archival.
 
-Run the small functional trial with a matching local daemon and test binary. The
+Run the small functional trial with a matching local daemon and test binary.
+For an intermediate comparison use `disjoint_pairs_diagnostic` and
+`shared_recipient_diagnostic`. Both use 128 payers, the same six windows
+and the one-second p95 limit. Each offers 204/s and requires 200/s, one
+percent of the qualification rates. Passing these diagnostics leaves the
+20,000 TPS target unverified.
+
+The
 release qualification cases use the same commands with `--release` on both builds
 and `disjoint_pairs_20000_committed_tps` or `shared_recipient_20000_committed_tps`
 in place of `four_validator_transfer_throughput_smoke`.

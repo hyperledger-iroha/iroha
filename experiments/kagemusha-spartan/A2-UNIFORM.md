@@ -1108,9 +1108,11 @@ Log: `../../output/kagemusha-100x-20261108/spike/runs/zks-uniform-full-v8.log`. 
   The witness fill and M(r_x, ·) skip absent instances.
 - **Width bands.** A row commits at its widest cell, so first-phase cells go on bands of rows by width class (1, 11, 20,
   88, 180 and 255 bits). A class smaller than one row joins the next wider class. Constants take the trailing rows. The
-  row budget is the smallest that fits, found by bisection.
-- **Placement key.** The placement that ends earliest wins.
-  - Taking the fewest wasted cells first fragments the rows: P-recv grew to 128 rows.
+  builder tries each candidate geometry once.
+- **Placement key.** Minimize the last occupied row, then the end of the aligned window. Each doubling of the stripe
+  width joins adjacent row masks and preserves the number of occupied stripes. A tighter row limit either admits
+  the same earliest placement or excludes every candidate at that step. By induction, all successful limits produce
+  the same blocks.
   - Tagging rows by class instead of using bands lets one tall, one-stripe block claim a band of rows.
   - 128-column stripes give the same rows as 1,024-column ones, with more verifier products for S-recv (5,702 against
     5,551).

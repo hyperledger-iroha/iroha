@@ -20,6 +20,8 @@ use super::*;
 mod accounting;
 #[path = "transfer_throughput/connectivity.rs"]
 mod connectivity;
+#[path = "transfer_throughput/ordered.rs"]
+mod ordered;
 use accounting::{Outcome, Schedule, SubmissionCounts};
 
 type TxHash = HashOf<SignedTransaction>;
@@ -31,6 +33,14 @@ const QUALIFICATION: Schedule = Schedule {
     window_secs: 5,
     windows: 6,
     latency_limit: Duration::from_secs(1),
+};
+
+// Keep the same payer population, timing and offered-to-required ratio while
+// reducing the load enough to isolate admission and shared-recipient contention.
+const DIAGNOSTIC: Schedule = Schedule {
+    offer_tps: QUALIFICATION.offer_tps / 100,
+    target_tps: QUALIFICATION.target_tps / 100,
+    ..QUALIFICATION
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -360,6 +370,55 @@ fn dispatch(
     })
 }
 
+enum CandidateRead {
+    Retry(String),
+    Ready {
+        candidate: Box<iroha::client::PreparedFinalityResponse>,
+        fetch: Duration,
+        preparation: Duration,
+        ready: Instant,
+    },
+}
+
+fn prepare_height(
+    client: &iroha::blocking::Client,
+    height: u64,
+    scope: iroha_data_model::block::consensus::SumeragiRootScope,
+    deadline: Instant,
+) -> Result<CandidateRead> {
+    let reader = client.with_request_deadline(deadline)?;
+    let fetch_start = Instant::now();
+    let response = match reader.client().read_sumeragi_finality_proof_response(
+        NonZeroU64::new(height).ok_or_else(|| eyre!("zero proof height"))?,
+        scope,
+    ) {
+        Ok(response) => response,
+        Err(error) => return Ok(CandidateRead::Retry(error.to_string())),
+    };
+    let prepare_start = Instant::now();
+    let candidate = match response.prepare_next() {
+        Ok(candidate) => candidate,
+        // A peer may still be publishing this height. Preserve transport retries and fail
+        // on invalid canonical proofs even when another worker already prepared a successor.
+        Err(error)
+            if matches!(
+                error.downcast_ref::<iroha::Error>(),
+                Some(iroha::Error::Decode { .. })
+            ) =>
+        {
+            return Ok(CandidateRead::Retry(error.to_string()));
+        }
+        Err(error) => return Err(error).wrap_err("invalid certified transfer block"),
+    };
+    let ready = Instant::now();
+    Ok(CandidateRead::Ready {
+        candidate: Box::new(candidate),
+        fetch: prepare_start - fetch_start,
+        preparation: ready - prepare_start,
+        ready,
+    })
+}
+
 fn observe(
     clients: &[iroha::blocking::Client],
     verifier: &mut SumeragiFinalityVerifier,
@@ -382,11 +441,11 @@ fn observe(
     while remaining > 0 && Instant::now() < deadline {
         // A status height is only a hint for polling. Only verified consecutive proofs advance
         // the cursor or admit an outcome, even when switching to a different validator.
-        let reader = &clients[source % clients.len()];
+        let peer = source % clients.len();
         source += 1;
         let read_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
-        let reader = reader.with_request_deadline(read_deadline)?;
         if known_height < height {
+            let reader = clients[peer].with_request_deadline(read_deadline)?;
             match reader.client().get_sumeragi_status() {
                 Ok(status) => known_height = known_height.max(status.applied_height),
                 Err(error) => last_error = Some(error.to_string()),
@@ -396,91 +455,109 @@ fn observe(
                 continue;
             }
         }
-        let fetch_start = Instant::now();
-        let response = match reader.client().read_sumeragi_finality_proof_response(
-            NonZeroU64::new(height).unwrap(),
-            verifier.root_scope(),
-        ) {
-            Ok(proof) => proof,
-            Err(error) => {
-                last_error = Some(error.to_string());
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-        };
-        let verify_start = Instant::now();
-        let (proof, verified) = match response.verify_next(verifier) {
-            Ok(authenticated) => authenticated,
-            // Another peer may still be publishing the reported height. HTTP status and
-            // media errors precede the canonical decoder and contiguous proof verification.
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<iroha::Error>(),
-                    Some(iroha::Error::Decode { .. })
-                ) =>
-            {
-                last_error = Some(error.to_string());
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            Err(error) => return Err(error).wrap_err("invalid certified transfer block"),
-        };
-        let match_start = Instant::now();
-        let before = remaining;
-        let block = verified.block();
-        for (input_index, entry) in block.network_entrypoints().enumerate() {
-            let TransactionEntrypoint::External(signed) = entry else {
-                continue;
-            };
-            let hash = signed.hash();
-            let Some(&offer) = expected.get(&hash) else {
-                continue;
-            };
-            // Iroha's canonical transaction hash excludes the authorization proof. Authenticate
-            // the independently signed offer as well as the certified input/result position.
-            ensure!(
-                signed.encode_versioned().as_slice() == payments[offer].as_bytes(),
-                "substituted signed transfer {hash}"
-            );
-            let (_, output) = block
-                .network_execution_output_at(u32::try_from(input_index)?)
-                .ok_or_else(|| eyre!("missing certified result for {hash}"))?;
-            ensure!(
-                completions[offer] == Outcome::Missing,
-                "duplicate certified transfer {hash}"
-            );
-            remaining -= 1;
-            if output.result().is_err() {
-                completions[offer] = Outcome::Rejected;
-                continue;
-            }
-            let fee = output
-                .result()
-                .nexus_fee_receipt()
-                .ok_or_else(|| eyre!("missing fee for paid transfer {hash}"))?;
-            ensure!(
-                fee.source_id == *hash.as_ref()
-                    && fee.block_height == height
-                    && fee.fee_asset_id == charged_asset
-                    && fee.fee_amount == Quantity::one()
-                    && fee.debit_source == FeeDebitSource::Account(signed.authority().clone())
-                    && fee.settlement == NexusFeeSettlementV1::Burn,
-                "unexpected certified fee outcome for {hash}"
-            );
-            completions[offer] = Outcome::Applied(start.elapsed());
-        }
-        eprintln!(
-            "authenticated_height={height} observed_applied_height={known_height} signed_creation_ms={} observed_since_start_us={} block_inputs={} offered_matches={} executed_wire_bytes={} proof_fetch_us={} proof_verify_us={} match_signed_outcomes_us={}",
-            block.header().creation_time().as_millis(),
-            start.elapsed().as_micros(),
-            block.network_entrypoint_count(),
-            before - remaining,
-            proof.block_wire.len(),
-            (verify_start - fetch_start).as_micros(),
-            (match_start - verify_start).as_micros(),
-            match_start.elapsed().as_micros()
-        );
-        height += 1;
+        let first = height;
+        let scope = verifier.root_scope();
+        ordered::visit(
+            first,
+            known_height,
+            |requested| {
+                let offset = usize::try_from(requested - first)?;
+                prepare_height(
+                    &clients[(peer + offset) % clients.len()],
+                    requested,
+                    scope,
+                    read_deadline,
+                )
+            },
+            |read| {
+                let (candidate, fetch, preparation, ready) = match read {
+                    CandidateRead::Retry(error) => {
+                        last_error = Some(error);
+                        thread::sleep(Duration::from_millis(10));
+                        return Ok(false);
+                    }
+                    CandidateRead::Ready {
+                        candidate,
+                        fetch,
+                        preparation,
+                        ready,
+                    } => (candidate, fetch, preparation, ready),
+                };
+                let admit_start = Instant::now();
+                let (proof, verified) = candidate
+                    .verify_next(verifier)
+                    .wrap_err("invalid certified transfer successor")?;
+                let match_start = Instant::now();
+                let before = remaining;
+                let block = verified.block();
+                for (input_index, entry) in block.network_entrypoints().enumerate() {
+                    let TransactionEntrypoint::External(signed) = entry else {
+                        continue;
+                    };
+                    let hash = signed.hash();
+                    let Some(&offer) = expected.get(&hash) else {
+                        continue;
+                    };
+                    // Iroha's canonical transaction hash excludes the authorization proof. Authenticate
+                    // the independently signed offer as well as the certified input/result position.
+                    ensure!(
+                        signed.encode_versioned().as_slice() == payments[offer].as_bytes(),
+                        "substituted signed transfer {hash}"
+                    );
+                    let (_, output) = block
+                        .network_execution_output_at(u32::try_from(input_index)?)
+                        .ok_or_else(|| eyre!("missing certified result for {hash}"))?;
+                    ensure!(
+                        completions[offer] == Outcome::Missing,
+                        "duplicate certified transfer {hash}"
+                    );
+                    if output.result().is_err() {
+                        remaining -= 1;
+                        completions[offer] = Outcome::Rejected;
+                        continue;
+                    }
+                    let fee = output
+                        .result()
+                        .nexus_fee_receipt()
+                        .ok_or_else(|| eyre!("missing fee for paid transfer {hash}"))?;
+                    ensure!(
+                        fee.source_id == *hash.as_ref()
+                            && fee.block_height == height
+                            && fee.fee_asset_id == charged_asset
+                            && fee.fee_amount == Quantity::one()
+                            && fee.debit_source
+                                == FeeDebitSource::Account(signed.authority().clone())
+                            && fee.settlement == NexusFeeSettlementV1::Burn,
+                        "unexpected certified fee outcome for {hash}"
+                    );
+                    // Matching a large authenticated block can itself cross the drain deadline.
+                    let matched = Instant::now();
+                    if matched >= deadline {
+                        break;
+                    }
+                    completions[offer] = Outcome::Applied(matched.duration_since(start));
+                    remaining -= 1;
+                }
+                eprintln!(
+                    "authenticated_height={height} observed_applied_height={known_height} signed_creation_ms={} observed_since_start_us={} block_inputs={} offered_matches={} executed_wire_bytes={} proof_fetch_us={} proof_verify_us={} match_signed_outcomes_us={} proof_prepare_us={} proof_wait_us={} proof_admit_us={}",
+                    block.header().creation_time().as_millis(),
+                    start.elapsed().as_micros(),
+                    block.network_entrypoint_count(),
+                    before - remaining,
+                    proof.block_wire.len(),
+                    fetch.as_micros(),
+                    (preparation + (match_start - admit_start)).as_micros(),
+                    match_start.elapsed().as_micros(),
+                    preparation.as_micros(),
+                    (admit_start - ready).as_micros(),
+                    (match_start - admit_start).as_micros(),
+                );
+                height = height
+                    .checked_add(1)
+                    .ok_or_else(|| eyre!("proof height overflow"))?;
+                Ok(remaining > 0 && Instant::now() < deadline)
+            },
+        )?;
     }
     if remaining > 0 {
         eprintln!(
@@ -606,7 +683,7 @@ fn run(schedule: Schedule, pairs: usize, recipients: Recipients) -> Result<()> {
         );
         runtime.block_on(connectivity::wait(&network, &http))?;
         let start = Instant::now() + Duration::from_millis(200);
-        let deadline = start + schedule.arrival(payments.len()) + Duration::from_secs(30);
+        let deadline = start + schedule.observation_limit();
         let senders = clients
             .iter()
             .map(|client| client.with_request_deadline(deadline))
@@ -653,17 +730,14 @@ fn run(schedule: Schedule, pairs: usize, recipients: Recipients) -> Result<()> {
                     .ok_or_else(|| eyre!("missing verified tip"))?,
             ))?;
             for (index, pair) in accounts.iter().enumerate() {
-                ensure!(
-                    holdings(reader, pair)?
-                        == expected_holdings(
-                            &initial[index],
-                            index,
-                            pairs,
-                            payments.len(),
-                            recipients
-                        )?,
-                    "unexpected final balances for pair {index}"
-                );
+                let expected =
+                    expected_holdings(&initial[index], index, pairs, payments.len(), recipients)?;
+                for (peer_index, peer) in network.validators().iter().enumerate() {
+                    ensure!(
+                        holdings(peer, pair)? == expected,
+                        "unexpected final balances for pair {index} on validator {peer_index}"
+                    );
+                }
             }
             let expected_supply =
                 initial_fee_supply.checked_sub(&Quantity::from(u64::try_from(payments.len())?))?;
@@ -800,6 +874,18 @@ fn four_validator_transfer_throughput_smoke() -> Result<()> {
         4,
         Recipients::DisjointPairs,
     )
+}
+
+#[test]
+#[ignore = "four validators at one percent of qualification load"]
+fn disjoint_pairs_diagnostic() -> Result<()> {
+    run(DIAGNOSTIC, 128, Recipients::DisjointPairs)
+}
+
+#[test]
+#[ignore = "four validators at one percent of qualification load with a shared recipient"]
+fn shared_recipient_diagnostic() -> Result<()> {
+    run(DIAGNOSTIC, 128, Recipients::Shared)
 }
 
 #[test]

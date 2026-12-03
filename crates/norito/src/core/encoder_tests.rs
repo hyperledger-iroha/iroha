@@ -802,3 +802,133 @@ fn actual_nested_frame_still_rejects_same_length_checksum_drift() {
         assert_eq!(value.calls.get(), 4);
     }
 }
+
+#[test]
+fn immutable_stream_reuses_nested_lengths_and_splits_overfull_plans() {
+    struct Nested<'a> {
+        depth: usize,
+        visits: &'a Cell<usize>,
+    }
+    impl SerializePayload for Nested<'_> {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            if self.depth == 0 {
+                self.visits.set(self.visits.get() + 1);
+                return writer.write_all(&[7; 129]).map_err(Error::from);
+            }
+            let child = Nested {
+                depth: self.depth - 1,
+                visits: self.visits,
+            };
+            if self.depth.is_multiple_of(2) {
+                write_fixed_len_prefixed(writer, &child)
+            } else {
+                write_len_prefixed(writer, &child)
+            }
+        }
+    }
+    for flags in [0, header_flags::COMPACT_LEN, default_encode_flags()] {
+        let _layout = DecodeFlagsGuard::enter(flags);
+        let visits = Cell::new(0);
+        let nested = Nested {
+            depth: 10,
+            visits: &visits,
+        };
+        let mut expected = Vec::new();
+        nested.serialize(&mut Encoder::new(&mut expected)).unwrap();
+        assert_eq!(visits.replace(0), 11);
+        let mut actual = Vec::new();
+        Encoder::new(&mut actual)
+            .write_immutable_payload(&nested)
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(visits.replace(0), 2);
+        let mut scoped = Vec::new();
+        with_decode_limits_scope(crate::canonical_decode_limits(1024), || {
+            Encoder::new(&mut scoped)
+                .write_immutable_payload(&nested)
+                .unwrap();
+        });
+        assert_eq!(scoped, expected);
+        assert_eq!(visits.get(), 11);
+        for count in [0, 1, 127, 128, 129, 2048] {
+            let rows = vec![vec![vec![1u16, 2, 3]; count], vec![vec![], vec![4]]];
+            let mut expected = Vec::new();
+            serialize_to_buffer(&rows, &mut expected).unwrap();
+            let mut actual = Vec::new();
+            Encoder::new(&mut actual)
+                .write_immutable_payload(&rows)
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
+fn immutable_stream_enforces_measured_children_and_destination_errors() {
+    struct Changed(Cell<bool>);
+    impl SerializePayload for Changed {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            write_len_prefixed(
+                writer,
+                &Bytes(if self.0.replace(true) { b"long" } else { b"x" }),
+            )
+        }
+    }
+    struct Parent<T>(T);
+    impl<T: SerializePayload> SerializePayload for Parent<T> {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            write_len_prefixed(writer, &self.0)
+        }
+    }
+    assert!(matches!(
+        Encoder::new(&mut Vec::new()).write_immutable_payload(&Parent(Changed(Cell::new(false)))),
+        Err(Error::LengthMismatch)
+    ));
+    let mut destination = Destination::default();
+    destination.steps.extend([Step::Accept(1), Step::Error]);
+    let result = Encoder::new(&mut destination).write_immutable_payload(&Parent(Bytes(b"payload")));
+    assert!(result.is_err());
+    assert_eq!(destination.bytes.len(), 1);
+}
+
+#[test]
+fn immutable_stream_keeps_exact_bounds_and_original_metered_charges() {
+    let rows = vec![vec![1_u16, 2, 3], vec![4, 5]];
+    let run = |reuse| {
+        let mut out = Vec::new();
+        let mut budget = EncodeWorkBudget::new(1_000_000, 1_000_000);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 1_000_000,
+            max_byte_visits: 1_000_000,
+            max_operations: 1_000_000,
+            max_depth: 128,
+        };
+        with_cumulative_encode_work(&mut budget, || {
+            with_bounded_encode_work(limits, || {
+                let mut encoder = Encoder::new(&mut out);
+                if reuse {
+                    encoder.write_immutable_payload(&rows)
+                } else {
+                    rows.serialize(&mut encoder)
+                }
+            })
+        })
+        .unwrap()
+        .unwrap();
+        assert!(budget.remaining_byte_visits() < 1_000_000);
+        (
+            out,
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    assert_eq!(run(true), run(false));
+    let mut out = Vec::new();
+    let mut encoder = Encoder::new(&mut out);
+    assert!(matches!(
+        encoder.with_exact_length(0, |writer| writer.write_immutable_payload(&rows)),
+        Err(Error::LengthMismatch)
+    ));
+    assert!(encoder.write_all(b"after").is_err());
+    assert!(out.is_empty());
+}

@@ -44,7 +44,8 @@ pub use prepaid_validation::{
 mod encode_writers;
 pub use encode_work::{
     BoundedEncodeWorkError, EncodeWorkBudget, EncodeWorkLimits, EncodeWorkRefusal,
-    charge_encode_prewrite, refuse_encode_source, with_cumulative_encode_work,
+    charge_encode_prewrite, refuse_encode_source,
+    thread_accounting_active as encode_work_accounting_active, with_cumulative_encode_work,
 };
 mod fixed_frame;
 mod heap_payload;
@@ -2372,7 +2373,7 @@ fn write_framed_payload(
     if writer.write_framed_child(value, prefix)? {
         return Ok(());
     }
-    let measured_len = encoded_payload_len(value)?;
+    let measured_len = writer.measure_child(value)?;
     let length = u64::try_from(measured_len).map_err(|_| Error::LengthMismatch)?;
     match prefix {
         LengthPrefix::Layout(flags) => write_len_with_flags(writer, length, flags)?,
@@ -7071,6 +7072,13 @@ pub(crate) fn encode_bare_with_flags<T: SerializePayload>(
 ///
 /// Returns the underlying serialization error.
 pub fn encoded_payload_len(value: &dyn SerializePayload) -> Result<usize, Error> {
+    encoded_payload_len_recording(value, None)
+}
+
+fn encoded_payload_len_recording(
+    value: &dyn SerializePayload,
+    lengths: Option<&mut encoder::ChildLengths>,
+) -> Result<usize, Error> {
     let _work = encode_work::ValueGuard::enter()?;
     let encode_guard = EncodeContextGuard::enter();
     let flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
@@ -7079,6 +7087,7 @@ pub fn encoded_payload_len(value: &dyn SerializePayload) -> Result<usize, Error>
     {
         let _guard = DecodeFlagsGuard::enter(flags);
         let mut encoder = Encoder::for_counting(&mut counted);
+        encoder.record_lengths(lengths);
         value.serialize(&mut encoder)?;
     }
     let payload_len = counted.finish()?;

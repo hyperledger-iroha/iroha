@@ -35,6 +35,7 @@
 //! [`iroha_data_model::sumeragi_finality`]; this module produces those canonical values from
 //! Core's execution witnesses and retained schedule without defining a parallel wire layout.
 
+use crate::state::VerifiedExecutionOutput;
 use iroha_crypto::{HashOf, MerkleTree, MerkleTreeCommitment};
 use iroha_data_model::{
     block::{SignedBlock, consensus::ExecWitness},
@@ -109,6 +110,32 @@ pub fn execution_commitment(
     executed: &SignedBlock,
     transition: &WorldStateTransition,
 ) -> Result<ExecutionCommitment, CommitmentError> {
+    build_execution_commitment(witness, CommitmentSource::Standalone(executed), transition)
+}
+
+/// Use only the measurement bound to this very borrow by State's complete seal check.
+pub(crate) fn sealed_execution_commitment(
+    witness: &ExecWitness,
+    verified: &VerifiedExecutionOutput<'_>,
+    transition: &WorldStateTransition,
+) -> Result<ExecutionCommitment, CommitmentError> {
+    build_execution_commitment(witness, CommitmentSource::Sealed(verified), transition)
+}
+
+enum CommitmentSource<'a> {
+    Standalone(&'a SignedBlock),
+    Sealed(&'a VerifiedExecutionOutput<'a>),
+}
+
+fn build_execution_commitment(
+    witness: &ExecWitness,
+    source: CommitmentSource<'_>,
+    transition: &WorldStateTransition,
+) -> Result<ExecutionCommitment, CommitmentError> {
+    let (executed, measured) = match source {
+        CommitmentSource::Standalone(block) => (block, None),
+        CommitmentSource::Sealed(verified) => (verified.block(), verified.reusable_wire_identity()),
+    };
     if !executed.has_results() {
         return Err(CommitmentError::MissingResult);
     }
@@ -118,12 +145,14 @@ pub fn execution_commitment(
     executed
         .validate_output_merkle_cache()
         .map_err(|error| CommitmentError::InvalidOutputs(error.to_string()))?;
-    // The certificate was refused above, so this complete stored-frame identity is exactly
-    // the result-bearing wire R authenticates. Stream its original graph instead of creating
-    // uncharged payload and frame buffers solely to count and hash their bytes.
-    let (executed_block_wire_len, executed_block_wire_hash) = executed
-        .canonical_wire_identity()
-        .map_err(|error| CommitmentError::Encoding(error.to_string()))?;
+    // Refuse certificates and check the output cache even when State just measured
+    // the identical certificate-free frame. Standalone and metered callers stream it.
+    let (executed_block_wire_len, executed_block_wire_hash) = match measured {
+        Some(identity) => identity,
+        None => executed
+            .canonical_wire_identity()
+            .map_err(|error| CommitmentError::Encoding(error.to_string()))?,
+    };
     if executed_block_wire_len == 0 || executed_block_wire_len > MAX_EXECUTED_BLOCK_WIRE_BYTES {
         return Err(CommitmentError::WireLength(executed_block_wire_len));
     }
@@ -153,7 +182,7 @@ pub fn execution_commitment(
 
 /// The certified result of an executed block and its original sealed finality header.
 /// `scope` comes from the authenticated execution context, never from X or untrusted bytes.
-/// The caller obtains X from `StateBlock::sealed_sccp_finality_header` on the same overlay.
+/// State binds X to the verified immutable attachment on the same overlay.
 /// The returned owner retains the original execution inputs. Encode only after storing this
 /// owner beside the original overlay, so resource refusal retries encoding without execution.
 ///
@@ -162,15 +191,16 @@ pub fn execution_commitment(
 #[allow(unsafe_code)]
 pub(crate) fn execution_result(
     witness: &mut crate::state::CapturedExecWitness,
-    executed: &SignedBlock,
+    verified: VerifiedExecutionOutput<'_>,
     transition: &WorldStateTransition,
     inputs: CompletedExecution,
     native_lanes: NativeLaneStateProof,
-    header: SccpFinalityHeaderV1,
     scope: CertifiedResultScope,
 ) -> Result<CompletedResult, CertifiedResultError> {
+    let executed = verified.block();
+    let header = verified.header();
     let height = executed.header().height().get();
-    let execution = witness.prepare_native_execution(executed, transition)?;
+    let execution = witness.prepare_native_execution(&verified, transition)?;
     // SAFETY: only the two original canonical fields move, without clone, growth, sharing or
     // extraction. The new height, slim execution commitment and fixed context proof contain
     // no owned allocations; the original sealed X is an inline fixed-size array.

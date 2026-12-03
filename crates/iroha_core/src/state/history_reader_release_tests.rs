@@ -48,6 +48,109 @@ fn waits(state: &State) -> [iroha_allocation::release::ReleaseWait; 2] {
 }
 
 #[test]
+fn lane_admission_holds_the_fence_through_consumption_and_wakes_after_unlock() {
+    for unwind in [false, true] {
+        let state = state();
+        let probe = probe(&state);
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut context = Context::from_waker(&waker);
+        let mut registration =
+            crate::unit_test_support::release_registration(&state.ivm_execution_budget());
+        let wait = state.transactions.reader_release_wait_for_tests();
+        let mut pending = std::pin::pin!(wait.wait_for_release(&mut registration));
+        assert!(pending.as_mut().poll(&mut context).is_pending());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.with_lane_admission_view(|view| {
+                assert!(state.lane_lifecycle_lock.try_lock().is_none());
+                assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+                assert!(!unwind, "exercise admission unwind");
+                view.block_hashes.len()
+            })
+        }));
+        assert_eq!(result.ok(), (!unwind).then_some(0));
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        assert!(!probe.blocked.load(Ordering::SeqCst));
+        assert!(pending.as_mut().poll(&mut context).is_ready());
+    }
+}
+
+#[test]
+fn busy_view_releases_the_outer_guard_before_retry_and_consumes_once() {
+    let state = state();
+    let attempts = std::cell::Cell::new(0);
+    let original = String::from("original admission");
+    let result = state
+        .try_with_view_guard(
+            || {
+                let attempt = attempts.get();
+                attempts.set(attempt + 1);
+                assert!(attempt < 2, "the first attempt must release its writer");
+                (attempt == 0).then(|| state.pipeline_ivm_prepared_cache.write())
+            },
+            |_| original,
+        )
+        .unwrap();
+    assert_eq!(result, "original admission");
+    assert_eq!(attempts.get(), 2);
+}
+
+/// Compare the original lock placement and the queue's current view acquisition
+/// on the same idle State. This isolates contention before transaction validation.
+#[test]
+#[ignore = "timing diagnostic for four concurrent admission readers"]
+fn contended_admission_view_throughput() {
+    use std::{hint::black_box, sync::Barrier, time::Instant};
+
+    const READERS: usize = 4;
+    const VIEWS: usize = 256;
+    let state = state();
+    let measure = |defer: bool| {
+        let ready = Barrier::new(READERS + 1);
+        std::thread::scope(|scope| {
+            let readers = (0..READERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        ready.wait();
+                        for _ in 0..VIEWS {
+                            if defer {
+                                state.with_lane_admission_view(|view| {
+                                    black_box(view.block_hashes.len())
+                                });
+                            } else {
+                                let _guard = state.lock_lane_lifecycle_work_admission();
+                                black_box(state.view().block_hashes.len());
+                            }
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            let start = Instant::now();
+            ready.wait();
+            for reader in readers {
+                reader.join().unwrap();
+            }
+            start.elapsed().as_secs_f64() * 1e6 / (READERS * VIEWS) as f64
+        })
+    };
+    let mut samples = [Vec::new(), Vec::new()];
+    for round in 0..10 {
+        for index in [round % 2, 1 - round % 2] {
+            let elapsed = measure(index == 1);
+            if round != 0 {
+                samples[index].push(elapsed);
+            }
+        }
+    }
+    for (name, mut times) in ["original", "deferred"].into_iter().zip(samples) {
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "{name} wall_us_per_view median={} samples={times:?}",
+            times[times.len() / 2]
+        );
+    }
+}
+
+#[test]
 fn complete_view_retains_both_native_reader_notices_beyond_state_fences() {
     for unwind in [false, true] {
         let state = state();

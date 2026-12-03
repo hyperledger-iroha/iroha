@@ -64,32 +64,5 @@ fn codec(error: norito::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 pub(super) fn matches_payload(block: &SignedBlock, payload: &[u8]) -> io::Result<bool> {
-    struct Compare<'a> {
-        expected: &'a [u8],
-        position: usize,
-        equal: bool,
-    }
-    impl io::Write for Compare<'_> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let end = self
-                .position
-                .checked_add(bytes.len())
-                .ok_or_else(|| invalid("proposal comparison offset overflow"))?;
-            self.equal &= self.expected.get(self.position..end) == Some(bytes);
-            self.position = end;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut compare = Compare {
-        expected: payload,
-        position: 0,
-        equal: true,
-    };
-    block
-        .write_resultless_proposal_wire(&mut compare)
-        .map_err(codec)?;
-    Ok(compare.equal && compare.position == payload.len())
+    block.matches_original_proposal_wire(payload).map_err(codec)
 }

@@ -179,13 +179,14 @@ impl CapturedExecWitness {
     /// The native caller already owns the sealed output and its original World cut.
     pub(crate) fn prepare_native_execution(
         &mut self,
-        executed: &iroha_data_model::block::SignedBlock,
+        verified: &crate::state::VerifiedExecutionOutput<'_>,
         transition: &crate::sumeragi::commitment::WorldStateTransition,
     ) -> Result<
         iroha_data_model::sumeragi_finality::ExecutionCommitment,
         iroha_data_model::sumeragi_finality::CommitmentError,
     > {
         use iroha_data_model::sumeragi_finality::CommitmentError;
+        let executed = verified.block();
         self.verify_source_binding()
             .map_err(CommitmentError::InvalidOutputs)?;
         if self.wire() != self.wire.get()
@@ -195,8 +196,11 @@ impl CapturedExecWitness {
                 "native commitment requires the exact original captured quantity source".into(),
             ));
         }
-        let execution =
-            crate::sumeragi::commitment::execution_commitment(self.wire(), executed, transition)?;
+        let execution = crate::sumeragi::commitment::sealed_execution_commitment(
+            self.wire(),
+            verified,
+            transition,
+        )?;
         let binding = (executed.hash(), execution);
         if self.native.is_some_and(|original| original != binding) {
             return Err(CommitmentError::InvalidOutputs(

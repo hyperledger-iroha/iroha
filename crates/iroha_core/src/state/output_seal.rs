@@ -118,20 +118,47 @@ impl<'block> MeasuredOutputAttachment<'block> {
     }
 }
 
-impl StateBlock<'_> {
-    /// Return the original header after rejoining the exact completed output owner.
-    /// No current World view can replace or recompute this retained fixed-size value.
-    pub(crate) fn sealed_sccp_finality_header(
+/// The original finality header and the exact attachment checked against its seal.
+/// The immutable borrow prevents substitution or mutation before the commitment is built.
+pub(crate) struct VerifiedExecutionOutput<'block> {
+    attachment: MeasuredOutputAttachment<'block>,
+    header: iroha_data_model::sumeragi_finality::certified_result::SccpFinalityHeaderV1,
+}
+
+impl<'block> VerifiedExecutionOutput<'block> {
+    pub(crate) fn block(&self) -> &'block SignedBlock {
+        self.attachment.block
+    }
+
+    pub(crate) fn header(
         &self,
-        block: &SignedBlock,
-    ) -> Result<iroha_data_model::sumeragi_finality::certified_result::SccpFinalityHeaderV1, String>
-    {
-        self.verify_execution_output_seal(block)?;
-        let Some(ExecutionOutputPlanState::Sealed(sealed)) = self.execution_output_plan.as_ref()
-        else {
-            return Err("SCCP header requires the original completed output seal".into());
-        };
-        Ok(sealed.sccp_finality_header)
+    ) -> iroha_data_model::sumeragi_finality::certified_result::SccpFinalityHeaderV1 {
+        self.header
+    }
+
+    /// Only a certificate-free block has the same complete and executed wire images.
+    /// Keep the original traversal whenever a caller accounts for codec work.
+    pub(crate) fn reusable_wire_identity(&self) -> Option<(u64, Hash)> {
+        (self.block().commit_certificate().is_none()
+            && !norito::core::decode_limits_active()
+            && !norito::core::encode_work_accounting_active())
+        .then_some((self.attachment.wire_bytes, self.attachment.wire_hash))
+    }
+}
+
+impl StateBlock<'_> {
+    /// Rejoin the original header and attachment after checking the complete output seal.
+    pub(crate) fn verified_execution_output<'block>(
+        &self,
+        block: &'block SignedBlock,
+    ) -> Result<VerifiedExecutionOutput<'block>, String> {
+        let sealed = self.validated_output_seal(block)?;
+        let attachment = MeasuredOutputAttachment::measure(block)?;
+        self.verify_measured_output_seal(sealed, &attachment)?;
+        Ok(VerifiedExecutionOutput {
+            attachment,
+            header: sealed.sccp_finality_header,
+        })
     }
 
     /// Bind the recorder's actual complete witness before extraction. A second
@@ -675,8 +702,7 @@ impl StateBlock<'_> {
     /// signatures or result changes require the eventual final publication owner;
     /// they cannot reuse this earlier attachment's binding.
     pub(crate) fn verify_execution_output_seal(&self, block: &SignedBlock) -> Result<(), String> {
-        let sealed = self.validated_output_seal(block)?;
-        self.verify_measured_output_seal(sealed, &MeasuredOutputAttachment::measure(block)?)
+        self.verified_execution_output(block).map(|_| ())
     }
 
     fn validated_output_seal(

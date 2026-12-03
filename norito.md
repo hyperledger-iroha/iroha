@@ -412,7 +412,16 @@ destination:
   same verifier on the complete Norito frame. Versioned signed transaction and
   entrypoint decoders compare their measured V1 wire against the input in
   place, charging the full measured wire extent to the admission budget.
-- Any other streaming destination (a writer or a checksum) must emit the length
+- Both the certificate-free and complete stored block hashes can retain up
+  to 128 nested lengths on the stack during a counting pass. Counting reserves
+  each position before visiting its children and fills it with the actual byte
+  count on return.
+  The writer consumes those lengths in the same order and enforces each
+  exact bound. An overflowing subtree discards its entire list and measures
+  smaller children as it reaches them. Each checksum and hash pass owns its
+  measurements. Nothing survives the call. Enclosing decode, count and work
+  limits retain the ordinary traversals.
+- Other streaming destinations (a writer or a checksum) must emit the length
   first. It measures the child with a counting pass, then constrains the write
   to that length and fails with a length mismatch if a stateful serializer
   changes between the two passes.

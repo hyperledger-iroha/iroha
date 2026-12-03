@@ -1613,6 +1613,36 @@ fn borrowed_proposal_wire_comparison_binds_every_original_byte() {
     assert!(!certified.matches_resultless_proposal_wire(&bytes).unwrap());
 }
 
+#[cfg(feature = "transparent_api")]
+#[test]
+fn native_proposal_comparison_preserves_nested_mismatches_and_work_refusal() {
+    let block = super::output_test_support::proposal(3);
+    let wire = block.encode_wire().unwrap();
+    assert!(block.matches_resultless_proposal_wire(&wire).unwrap());
+    let payload = 1 + norito::core::Header::SIZE;
+    for index in [payload, payload + 1, wire.len() / 2, wire.len() - 2] {
+        let mut changed = wire.clone();
+        changed[index] ^= 0x80;
+        assert!(!block.matches_resultless_proposal_wire(&changed).unwrap());
+    }
+    let refused = norito::core::with_bounded_encode_work(
+        norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: 0,
+            max_operations: usize::MAX,
+            max_depth: usize::MAX,
+        },
+        || block.matches_resultless_proposal_wire(&wire),
+    );
+    assert!(matches!(
+        refused,
+        Err(norito::core::BoundedEncodeWorkError::Refused(
+            norito::core::EncodeWorkRefusal::ByteVisits
+        ))
+    ));
+    assert!(block.matches_resultless_proposal_wire(&wire).unwrap());
+}
+
 fn sample_commit_certificate() -> CommitCertificate {
     CommitCertificate::from_untrusted_parts(
         vec![0xA1; 97],
@@ -1744,6 +1774,34 @@ fn commit_certificate_bytes_are_carried_by_the_stored_frame() {
         plain.executed_block_wire_identity().unwrap(),
         certified.executed_block_wire_identity().unwrap()
     );
+}
+#[test]
+fn stored_wire_measurement_matches_full_stream_across_certificate_lengths() {
+    let plain = plain_block_at(4);
+    for len in [0, 1, 127, 128, 16_383, 16_384] {
+        let block =
+            plain
+                .clone()
+                .with_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
+                    vec![7; len],
+                    vec![8],
+                    vec![9],
+                    vec![10],
+                )));
+        let bytes = block.encode_wire().unwrap();
+        let expected = (bytes.len() as u64, Hash::new(&bytes));
+        assert_eq!(
+            SignedBlock::hash_immutable_block(&block, u64::MAX).unwrap(),
+            expected
+        );
+        assert_eq!(block.canonical_wire_identity().unwrap(), expected);
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 128);
+        assert_eq!(
+            norito::with_decode_limits_scope(limits, || block.canonical_wire_identity()).unwrap(),
+            expected
+        );
+        assert_ne!(block.executed_block_wire_identity().unwrap(), expected);
+    }
 }
 #[test]
 fn framed_signed_block_uses_v1_layout_flags() {

@@ -21,7 +21,8 @@ private def invalid : Error := .rejected none
 structure Config where
   id : Nat
   epoch : Nat
-  first last : UInt64
+  first : UInt64
+  last : UInt64
   members : List Nat
   deriving DecidableEq, Repr
 
@@ -33,7 +34,10 @@ structure Source where
   deriving DecidableEq, Repr
 
 structure Header where
-  id hash instanceId epoch : Nat
+  id : Nat
+  hash : Nat
+  instanceId : Nat
+  epoch : Nat
   height : UInt64
   deriving DecidableEq, Repr
 
@@ -41,12 +45,14 @@ structure Header where
 structure BodyValue where
   source : Source
   header : Header
-  availability payload : Bytes
+  availability : Bytes
+  payload : Bytes
   deriving DecidableEq, Repr
 
 structure Body extends BodyValue where
   id : Nat
-  availabilityPool payloadPool : Option Nat
+  availabilityPool : Option Nat
+  payloadPool : Option Nat
   deriving DecidableEq, Repr
 
 def Body.head (b : Body) (qc : QC) : CommitApply.Head :=
@@ -54,11 +60,17 @@ def Body.head (b : Body) (qc : QC) : CommitApply.Head :=
 
 structure Certificate where
   pool : Option Nat
-  consensusHeader commitQC availability resultPreimage : Bytes
+  consensusHeader : Bytes
+  commitQC : Bytes
+  availability : Bytes
+  resultPreimage : Bytes
   deriving DecidableEq, Repr
 
 structure ExecutedIdentity where
-  wireLen wireHash inputRoot outputRoot : Nat
+  wireLen : Nat
+  wireHash : Nat
+  inputRoot : Nat
+  outputRoot : Nat
   deriving DecidableEq, Repr
 
 structure ResultCommitment where
@@ -69,7 +81,12 @@ structure ResultCommitment where
   deriving DecidableEq, Repr
 
 /-- `wire` is the complete canonical stored frame. The executed-wire identity in
-the result commitment and the streamed resultless proposal are separate projections. -/
+the result commitment and the original proposal are separate projections.
+The Merkle inputs summarize proposal validation, the selected metered cache or
+attached-output validation, and the returned checked input commitment.
+`proposalChunks` contains the canonical Norito encoding of the original
+projection after preflight. A failed projection or codec operation gives none.
+The version byte is supplied by the block wire format. -/
 structure Frame where
   id : Nat
   height : UInt64
@@ -78,15 +95,20 @@ structure Frame where
   pool : Option Nat
   hasResults : Bool
   cert : Option Certificate
-  proposalCommitmentsOk outputCacheOk : Bool
+  proposalCommitmentsOk : Bool
+  outputMerkleOk : Bool
   timestampMs : Nat
   wireIdentity : Option (Nat × Nat)
-  inputRoot outputRoot : Nat
+  inputRoot : Nat
+  outputRoot : Nat
   proposalChunks : Option (List Bytes)
+  fastComparison : Bool
   deriving DecidableEq, Repr
 
 structure Env where
-  pool instanceId rootScope : Nat
+  pool : Nat
+  instanceId : Nat
+  rootScope : Nat
   tip : UInt64
   config : UInt64 → Attempt (Option Config)
   bitmapOk : Config → QC → Bool
@@ -109,6 +131,7 @@ def validQC (env : Env) (cfg : Config) (hdr : Header) (qc : QC) : Bool :=
   qc.fields.kind == .commit && hdr.epoch == cfg.epoch && hdr.height == qc.fields.height &&
     hdr.hash == qc.fields.value.blockHash && qc.fields.instanceId == env.instanceId &&
     qc.fields.epoch == cfg.epoch && env.bitmapOk cfg qc &&
+    qc.signers == (List.range cfg.members.length).filter qc.signers.contains &&
     qc.signers.length == VotePool.quorum cfg.members.length && env.verifyAggregate cfg qc
 
 def certifiedSource (env : Env) (height : UInt64) (hdr : Header) (qc : QC) : Attempt Source := do
@@ -138,10 +161,30 @@ theorem streamMatches_iff (expected : Bytes) (chunks : List Bytes) :
     simp only [streamMatches,Bool.and_eq_true,beq_iff_eq,ih,List.flatten_cons]
     constructor
     · rintro ⟨head,tail⟩
-      rw [← head,← tail,List.length_take]
-      rw [List.take_append_drop]
+      calc expected = expected.take chunk.length ++ expected.drop chunk.length := (List.take_append_drop ..).symm
+           _ = chunk ++ rest.flatten := by rw [head,tail]
     · rintro rfl
       simp
+
+def wireVersion : UInt8 := 1
+
+/-- On unmetered inputs the native exact-frame verifier may establish equality
+early. Its successful result is interpreted as exact canonical byte equality.
+A mismatch still passes through the streaming comparison. Encoding errors in
+either path are represented by the absent chunk projection. -/
+def matchesProposal (fast : Bool) (wire : Bytes) (chunks : List Bytes) : Bool :=
+  match wire with
+  | [] => false
+  | version :: payload =>
+    version == wireVersion &&
+      ((fast && payload == chunks.flatten) || streamMatches payload chunks)
+
+theorem matchesProposal_iff (fast wire chunks) :
+    matchesProposal fast wire chunks = true ↔ wire = wireVersion :: chunks.flatten := by
+  cases wire with
+  | nil => simp [matchesProposal]
+  | cons version payload =>
+    cases fast <;> simp [matchesProposal,streamMatches_iff]
 
 inductive Part where | header | qc | availability
 private def parts : List Part := [.header,.qc,.availability]
@@ -158,7 +201,7 @@ theorem exactFrames_iff (env b qc cert) : exactFrames env b qc cert = true ↔
     env.canonicalHeader b.header = some cert.consensusHeader ∧
     env.canonicalQC qc = some cert.commitQC ∧
     env.canonicalAvailability b.availability = some cert.availability := by
-  simp [exactFrames,parts,Part.exact,and_assoc]
+  simp [exactFrames,parts,Part.exact]
 
 /-- The proposal and execution commitment validators may reject and the scoped
 result decoder may defer. The decoded commitment is compared with projections
@@ -167,7 +210,7 @@ def validate (env : Env) (f : Frame) : Attempt Unit := do
   let cert ← get f.cert
   require (f.hasResults = true)
   require (f.proposalCommitmentsOk = true)
-  require (f.outputCacheOk = true)
+  require (f.outputMerkleOk = true)
   let r ← env.decodeResult env.rootScope cert.resultPreimage
   require (f.timestampMs < 2^64)
   require (r.headerHeight = f.height ∧ r.timestamp.toNat = f.timestampMs)
@@ -183,7 +226,7 @@ def checkFrame (env : Env) (b : Body) (qc : QC) (f : Frame) : Attempt Unit := do
   require (env.resultOf cert.resultPreimage = some qc.fields.value.result)
   validate env f
   let chunks ← get f.proposalChunks
-  require (streamMatches b.payload chunks = true)
+  require (matchesProposal f.fastComparison b.payload chunks = true)
 
 inductive Evidence where
   | alreadyStored
@@ -222,6 +265,11 @@ private theorem require_ok {p : Prop} [Decidable p] {u : Unit} :
     require p = .ok u ↔ p := by
   cases u; by_cases hp : p <;> simp [require,hp]
 
+private theorem exists_unit_ok (x : Attempt Unit) : (∃ u, x = .ok u) ↔ x = .ok () := by
+  constructor
+  · rintro ⟨⟨⟩, h⟩; exact h
+  · exact fun h => ⟨(), h⟩
+
 private theorem get_ok {x : Option α} {v : α} : get x = .ok v ↔ x = some v := by
   cases x <;> simp [get]
 
@@ -234,11 +282,11 @@ theorem source_iff (env : Env) (h : UInt64) (hdr : Header) (qc : QC) (s : Source
     qc.fields.height = h ∧ ∃ cfg, env.config h = .ok (some cfg) ∧ validQC env cfg hdr qc = true ∧
       cfg.first ≤ h ∧ h ≤ cfg.last ∧ cfg.first < cfg.last ∧
       s = ⟨env.instanceId,h,qc.fields.value.blockHash,cfg⟩ := by
-  simp [certifiedSource,bind_ok,get_ok,require_ok,Pure.pure,Except.pure,and_assoc,eq_comm]
+  simp [certifiedSource,bind_ok,get_ok,require_ok,Pure.pure,Except.pure,and_assoc] <;> grind
 
 theorem validated_iff (env : Env) (f : Frame) : validate env f = .ok () ↔
     ∃ cert, f.cert = some cert ∧ f.hasResults = true ∧ f.proposalCommitmentsOk = true ∧
-      f.outputCacheOk = true ∧ ∃ r, env.decodeResult env.rootScope cert.resultPreimage = .ok r ∧
+      f.outputMerkleOk = true ∧ ∃ r, env.decodeResult env.rootScope cert.resultPreimage = .ok r ∧
         f.timestampMs < 2^64 ∧ r.headerHeight = f.height ∧ r.timestamp.toNat = f.timestampMs ∧
         ∃ len hash, f.wireIdentity = some (len,hash) ∧ r.height = f.height ∧
           r.identity = ⟨len,hash,f.inputRoot,f.outputRoot⟩ := by
@@ -248,23 +296,31 @@ theorem checked_iff (env : Env) (b : Body) (qc : QC) (f : Frame) :
     checkFrame env b qc f = .ok () ↔ f.pool = some env.pool ∧ f.height = b.header.height ∧
     f.hasResults = true ∧ ∃ c, f.cert = some c ∧ c.pool = some env.pool ∧
       exactFrames env b qc c = true ∧ env.resultOf c.resultPreimage = some qc.fields.value.result ∧
-      validate env f = .ok () ∧ ∃ chunks, f.proposalChunks = some chunks ∧ b.payload = chunks.flatten := by
-  simp [checkFrame,bind_ok,get_ok,require_ok,and_assoc,streamMatches_iff]
+      validate env f = .ok () ∧ ∃ chunks, f.proposalChunks = some chunks ∧ b.payload = wireVersion :: chunks.flatten := by
+  simp [checkFrame,bind_ok,get_ok,require_ok,and_assoc,matchesProposal_iff,exists_unit_ok]
 
 theorem alreadyStored_iff (env : Env) (b : Body) (qc : QC) :
     write env b qc = .ok .alreadyStored ↔ Authenticated env b qc ∧
       b.header.height ≤ env.tip ∧ env.read b.header.height = .ok (some (b.toBodyValue,qc)) := by
   by_cases old : b.header.height ≤ env.tip <;>
-    simp [write,Authenticated,old,bind_ok,get_ok,require_ok,Pure.pure,Except.pure,and_assoc]
+    simp [write,Authenticated,old,bind_ok,get_ok,require_ok,Pure.pure,Except.pure,and_assoc] <;> grind
 
 theorem appended_iff (env : Env) (b : Body) (qc : QC) (f : Frame) :
     write env b qc = .ok (.appended f) ↔ Authenticated env b qc ∧
       env.tip < b.header.height ∧ env.tip.toNat + 1 = b.header.height.toNat ∧
       stagedFor env qc.fields.value.blockHash = some f ∧ checkFrame env b qc f = .ok () ∧
       env.store f = true := by
-  by_cases old : b.header.height ≤ env.tip <;>
-    simp [write,Authenticated,old,bind_ok,get_ok,require_ok,Pure.pure,Except.pure,and_assoc,
-      UInt64.not_lt_of_ge,UInt64.lt_of_not_ge]
+  by_cases old : b.header.height ≤ env.tip
+  · have lt : ¬ env.tip < b.header.height := by
+      change b.header.height.toNat ≤ env.tip.toNat at old
+      change ¬ env.tip.toNat < b.header.height.toNat
+      omega
+    simp [write,Authenticated,old,lt,bind_ok,get_ok,require_ok,Pure.pure,Except.pure]
+  · have lt : env.tip < b.header.height := by
+      change ¬ b.header.height.toNat ≤ env.tip.toNat at old
+      change env.tip.toNat < b.header.height.toNat
+      omega
+    simp [write,Authenticated,old,lt,bind_ok,get_ok,require_ok,Pure.pure,Except.pure,and_assoc,exists_unit_ok] <;> grind
 
 theorem stored_iff (r : Attempt Evidence) : result r = .stored ↔ ∃ e, r = .ok e := by
   cases r with
@@ -284,5 +340,326 @@ theorem replayAfterAppend (before after : Env) (b : Body) (qc : QC) (f : Frame)
   have adv : before.tip.toNat < after.tip.toNat := advanced
   change b.header.height.toNat ≤ after.tip.toNat
   omega
+
+theorem verifiedQC_iff (env cfg hdr qc) : validQC env cfg hdr qc = true ↔
+    qc.fields.kind = .commit ∧ hdr.epoch = cfg.epoch ∧ hdr.height = qc.fields.height ∧
+    hdr.hash = qc.fields.value.blockHash ∧ qc.fields.instanceId = env.instanceId ∧
+    qc.fields.epoch = cfg.epoch ∧ env.bitmapOk cfg qc = true ∧
+    qc.signers = (List.range cfg.members.length).filter qc.signers.contains ∧
+    qc.signers.length = VotePool.quorum cfg.members.length ∧ env.verifyAggregate cfg qc = true := by
+  simp [validQC,and_assoc]
+
+/-- The schedule read may return the original busy writer before the adapter
+can select the already-stored or fresh branch. The worker receives that owner. -/
+theorem scheduleBusy (env : Env) (b : Body) (qc : QC) (r : CommitApply.Refusal)
+    (availability : b.availabilityPool = some env.pool) (payload : b.payloadPool = some env.pool)
+    (instanceId : b.header.instanceId = env.instanceId) (height : qc.fields.height = b.header.height)
+    (blocked : env.config b.header.height = .error (.rejected (some r))) :
+    result (write env b qc) = .rejected (some r) := by
+  simp [write,availability,payload,certifiedSource,require,instanceId,height,blocked,result,
+    Bind.bind,Except.bind]
+
+/-- A deferral reading the committed original returns its exact owner to the
+worker. Even an available fresh staged frame cannot bypass that read. -/
+theorem readDeferred (env : Env) (b : Body) (qc : QC) (r : CommitApply.Refusal)
+    (auth : Authenticated env b qc) (old : b.header.height ≤ env.tip)
+    (deferred : env.read b.header.height = .error (.deferred r)) :
+    result (write env b qc) = .deferred r := by
+  obtain ⟨af,pf,src⟩ := auth
+  simp [write,af,pf,require,src,old,deferred,result,Bind.bind,Except.bind]
+
+/-- Each retry samples the current backend. Once independent authority and the
+original read are available the same body and QC can complete. -/
+theorem readRetryProgress (before after : Env) (b : Body) (qc : QC) (r : CommitApply.Refusal)
+    (initial : Authenticated before b qc) (old : b.header.height ≤ before.tip)
+    (refused : before.read b.header.height = .error (.deferred r))
+    (restored : Authenticated after b qc) (stillOld : b.header.height ≤ after.tip)
+    (readBack : after.read b.header.height = .ok (some (b.toBodyValue,qc))) :
+    result (write before b qc) = .deferred r ∧ write after b qc = .ok .alreadyStored :=
+  ⟨readDeferred before b qc r initial old refused,(alreadyStored_iff ..).mpr ⟨restored,stillOld,readBack⟩⟩
+
+private def publicationControls : Prop :=
+  let qc : QC := ⟨⟨.commit,3,8,9,2,⟨41,52⟩⟩,[0,2,3],71⟩
+  let config : Config := ⟨61,8,4,10,[10,11,12,13]⟩
+  let hdr : Header := ⟨101,41,3,8,9⟩
+  let b : Body := ⟨⟨⟨3,9,41,config⟩,hdr,[12],[1,8,9,10]⟩,202,some 1,some 1⟩
+  let c : Certificate := ⟨some 1,[2],[3],[4],[5]⟩
+  let f : Frame := ⟨34,9,57,[6,7],some 1,true,some c,true,true,40,some (9,18),25,50,some [[8],[],[9,10]],false⟩
+  let commitment : ResultCommitment := ⟨9,40,9,⟨9,18,25,50⟩⟩
+  let env : Env := {
+    pool := 1, instanceId := 3, rootScope := 24, tip := 8, config := fun _ => .ok (some config),
+    bitmapOk := fun _ _ => true, verifyAggregate := fun _ _ => true, read := fun _ => .ok none,
+    staging := some (41,f), canonicalHeader := fun _ => some [2], canonicalQC := fun _ => some [3],
+    canonicalAvailability := fun _ => some [4], resultOf := fun _ => some 52,
+    decodeResult := fun scope bytes => if scope = 24 ∧ bytes = [5] then .ok commitment else .error invalid,
+    store := fun frame => frame == f }
+  let old := {env with tip := 9, staging := none, read := fun _ => .ok (some (b.toBodyValue,qc)), store := fun _ => false}
+  let rejected := CommitWorker.AppendResult.rejected none
+  let refusal : CommitApply.Refusal := ⟨16,some 27⟩
+  write env b qc = .ok (.appended f) ∧ write old b qc = .ok .alreadyStored ∧
+    matchesProposal true b.payload [[8,9,10]] = true ∧
+    matchesProposal true [2,8,9,10] [[8,9,10]] = false ∧
+    result (write old b {qc with signature := 72}) = rejected ∧
+    result (write env b {qc with signers := [0,0,3]}) = rejected ∧
+    result (write env {b with payloadPool := some 2} qc) = rejected ∧
+    result (write {env with staging := some (41,{f with outputRoot := 10}), store := fun _ => true} b qc) = rejected ∧
+    result (write {env with staging := some (41,{f with proposalChunks := some [[8,9]]}), store := fun _ => true} b qc) = rejected ∧
+    result (write {env with decodeResult := fun _ _ => .error (.deferred refusal)} b qc) = .deferred refusal ∧
+    result (write {old with read := fun _ => .error (.deferred refusal)} b qc) = .deferred refusal
+
+example : publicationControls := by
+  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
+
+private def Part.rustCheck : Part → String
+  | .header => "norito::verify_exact_canonical_frame(body.header(), certificate.consensus_header())
+            .map_err(codec)?;"
+  | .qc => "norito::verify_exact_canonical_frame(qc, certificate.commit_qc()).map_err(codec)?;"
+  | .availability => "norito::verify_exact_canonical_frame(body.availability(), certificate.availability())
+            .map_err(codec)?;"
+
+private def writeRust := "pub(super) fn write(&self, body: &AvailableBody, qc: &Qc) -> Result<(), Attempt<io::Error>> {
+        if !body.admitted_to(&self.execution_budget) {
+            return Err(invalid(\"publication uses another allocation pool\").into());
+        }
+        let height = body.header().height;
+        let source = certified_source(&*self.schedule, &*self.hasher, height, body.header(), qc)?;
+        if body.source() != &source {
+            return Err(invalid(\"body custody uses another historical authority\").into());
+        }
+        let tip = self.height();
+        if height <= tip {
+            let (stored, original_qc) = self
+                .committed_body(height)?
+                .ok_or_else(|| invalid(\"committed retry has no original frame\"))?;
+            if stored != *body || original_qc != *qc {
+                return Err(invalid(\"another committed decision is already stored\").into());
+            }
+            return Ok(());
+        }
+        if tip.checked_add(1) != Some(height) {
+            return Err(invalid(\"publication would leave a committed height gap\").into());
+        }
+        let staged = self
+            .staging
+            .get(&qc.block_hash)
+            .ok_or_else(|| invalid(\"no original executed frame staged for commit\"))?;
+        let executed = &staged.executed;
+        if !executed.belongs_to(&self.execution_budget) {
+            return Err(invalid(\"staged block control uses another allocation pool\").into());
+        }
+        if executed.header().height().get() != height || !executed.has_results() {
+            return Err(invalid(\"staged frame has another height or no execution result\").into());
+        }
+        let certificate = executed
+            .commit_certificate()
+            .ok_or_else(|| invalid(\"staged frame has no commit certificate\"))?;
+        if !certificate.admitted_to(&self.execution_budget) {
+            return Err(invalid(\"staged certificate uses another allocation pool\").into());
+        }" ++ "\n" ++
+  String.intercalate "\n" (parts.map Part.rustCheck) ++ "\n" ++
+  "if result_of_preimage(certificate.result_preimage()) != Some(qc.result) {
+            return Err(invalid(\"staged result preimage differs from the certified result\").into());
+        }
+        super::execution::validate(executed, self.root_scope)?;
+        if !matches_payload(executed, body.payload().as_slice())? {
+            return Err(invalid(\"staged proposal differs from the original signed payload\").into());
+        }
+        self.kura
+            .store_block(executed.clone())
+            .map_err(|error| io::Error::other(error).into())
+    }"
+
+/-- Token-checked complete methods from the global Kura publication path. -/
+def rustRules : List (String × String) := [
+  ("kuraWrite", writeRust),
+  ("kuraAppendDelegate", "fn append(&self, body: &AvailableBody, qc: &Qc) -> Result<(), Attempt<io::Error>> {
+        self.write(body, qc)
+    }"),
+  ("kuraStagingGet", "pub fn get(&self, block_hash: &Hash32) -> Option<StagedBlock> {
+        self.slot
+            .lock()
+            .as_ref()
+            .filter(|staged| staged.block_hash == *block_hash)
+            .cloned()
+    }"),
+  ("kuraCertifiedSource", "pub(super) fn certified_source(
+    schedule: &dyn AvailabilitySchedule,
+    crypto: &dyn iroha_sumeragi::crypto::Crypto,
+
+    height: u64,
+    header: &BlockHeader,
+    qc: &Qc,
+) -> Result<AvailabilitySource, Attempt<io::Error>> {
+    let instance = schedule.instance();
+    if header.height != height || header.instance != instance || qc.height != height {
+        return Err(invalid(\"committed source height or instance mismatch\").into());
+    }
+    let config = schedule
+        .height_config(height)?
+        .ok_or_else(|| busy(\"authenticated historical authority unavailable\"))?;
+    if !Verifier::new(crypto, &instance, &config.epoch.id, &config.committee)
+        .verify_commit_qc(qc, Some(header))
+    {
+        return Err(invalid(\"original commit certificate does not verify\").into());
+    }
+    AvailabilitySource::new(instance, height, qc.block_hash, config)
+        .map_err(|error| invalid(format!(\"invalid committed source: {error:?}\")).into())
+}"),
+  ("kuraMatchesPayload", "pub(super) fn matches_payload(block: &SignedBlock, payload: &[u8]) -> io::Result<bool> {
+    block.matches_original_proposal_wire(payload).map_err(codec)
+}"),
+  ("kuraOriginalProposal", "pub fn matches_original_proposal_wire(&self, wire: &[u8]) -> Result<bool, NoritoFrameError> {
+        let proposal = proposal::Proposal::new(self)?;
+        proposal.checked_payload_len()?;
+        Self::matches_preflighted_proposal(&proposal, wire)
+    }"),
+  ("kuraCompareProposal", "fn matches_preflighted_proposal(
+        proposal: &impl norito::NoritoSerialize,
+        wire: &[u8],
+    ) -> Result<bool, NoritoFrameError> {
+        struct Compare<'a> {
+            expected: &'a [u8],
+            position: usize,
+            equal: bool,
+        }
+        impl std::io::Write for Compare<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let end = self
+                    .position
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+                self.equal &= self.expected.get(self.position..end) == Some(bytes);
+                self.position = end;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let version_matches = wire.first() == Some(&Self::WIRE_VERSION);
+        let expected = wire.get(1..).unwrap_or_default();
+        // A matching frame supplies each nested length as we check its actual bytes.
+        // On a mismatch the comparison may stop early, so finish the original writer
+        // below to surface any later serialization error. Metered callers retain all passes.
+        if version_matches
+            && !norito::core::decode_limits_active()
+            && !norito::core::encode_work_accounting_active()
+        {
+            match norito::verify_exact_canonical_frame(proposal, expected) {
+                Ok(()) => return Ok(true),
+                Err(NoritoFrameError::NonCanonicalEncoding) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let mut compare = Compare {
+            expected,
+            position: 0,
+            equal: version_matches,
+        };
+        norito::core::write_canonical_to_writer(proposal, &mut compare)?;
+        Ok(compare.equal && compare.position == compare.expected.len())
+    }"),
+  ("kuraFinalityMerkle", "pub fn validate_finality_merkle_commitments(
+        &self,
+    ) -> Result<
+        impl FnOnce() -> Option<MerkleTreeCommitment<TransactionEntrypoint>> + '_,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        self.validate_proposal_commitments()?;
+        let metered =
+            norito::core::decode_limits_active() || norito::core::encode_work_accounting_active();
+        if metered {
+            self.validate_output_merkle_cache()?;
+        } else {
+            let result = self
+                .result
+                .as_ref()
+                .ok_or_else(|| MerkleError::InvalidLayout(\"block outputs are missing\".into()))?;
+            self.validate_attached_output_merkle(result)?;
+        }
+        Ok(move || {
+            if metered {
+                return self.network_input_merkle_commitment();
+            }
+            let count =
+                std::num::NonZeroU64::new(u64::try_from(self.network_entrypoint_count()).ok()?)?;
+            Some(MerkleTreeCommitment::new(
+                self.header().merkle_root()?,
+                count,
+            ))
+        })
+    }"),
+  ("kuraAttachedOutputMerkle", "fn validate_attached_output_merkle(&self, result: &BlockResult) -> Result<(), MerkleError> {
+        self.validate_attached_result_structure(result)
+            .map_err(MerkleError::InvalidLayout)?;
+        result
+            .output_merkle
+            .validate_leaves(result.outputs.iter().map(HashOf::new))
+    }"),
+  ("kuraValidateExecuted", "pub(super) fn validate(
+    block: &SignedBlock,
+    root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
+) -> Result<(), Attempt<io::Error>> {
+    let invalid = |message: &'static str| io::Error::new(io::ErrorKind::InvalidData, message);
+    let certificate = block
+        .commit_certificate()
+        .ok_or_else(|| invalid(\"executed block has no result certificate\"))?;
+    if !block.has_results() {
+        return Err(invalid(\"certified block has no execution results\").into());
+    }
+    let checked_inputs = block
+        .validate_finality_merkle_commitments()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    // The owning decoder enforces the finite result-preimage ceiling and input-derived
+    // cumulative decode budgets. No schedule decoded here selects availability authority.
+    let result = CertifiedResultV1::decode(certificate.result_preimage(), root_scope.into())
+        .map_err(|error| {
+            if let CertifiedResultError::Body(CommitmentError::Resource(resource)) = error {
+                if !cfg!(all(test, sumeragi_core_mutation = \"HC20\")) {
+                    #[cfg(all(test, sumeragi_core_mutation = \"HC24\"))]
+                    return io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        CommitmentError::Resource(resource),
+                    )
+                    .into();
+                    #[cfg(not(all(test, sumeragi_core_mutation = \"HC24\")))]
+                    return crate::execution_attempt::canonical_decode_attempt_error(
+                        resource,
+                        |resource| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                CommitmentError::Resource(resource),
+                            )
+                        },
+                    );
+                }
+                return io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    CommitmentError::Resource(resource),
+                )
+                .into();
+            }
+            io::Error::new(io::ErrorKind::InvalidData, error).into()
+        })?;
+    let timestamp_ms = u64::try_from(block.header().creation_time().as_millis())
+        .map_err(|_| invalid(\"block time exceeds u64 milliseconds\"))?;
+    result
+        .check_block(block.header().height().get(), timestamp_ms)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let result = result.commitment();
+    let (len, hash) = block
+        .executed_block_wire_identity()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if result.height != block.header().height().get()
+        || result.execution.executed_block_wire_len != len
+        || result.execution.executed_block_wire_hash != hash
+        || result.execution.transaction_input_commitment != checked_inputs()
+        || result.execution.transaction_output_commitment != block.output_merkle_commitment()
+    {
+        return Err(invalid(\"executed block differs from its certified result commitment\").into());
+    }
+    Ok(())
+}")
+]
 
 end Sumeragi.KuraAppend

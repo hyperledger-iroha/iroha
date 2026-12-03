@@ -3525,6 +3525,16 @@ pending bodies. They cover the node scheduler's prepare, durable append and publ
 order and the Core's checked applied-height and epoch-window updates. A native replay
 exercises both delayed application and a parent-result mismatch. Progress assumes
 body availability, scheduler service and successful correlated worker replies.
+The [global worker proof](../formal/lean/README.md#global-kura-append-retry-and-recovery)
+derives those replies from execution, historical authority, frame identity,
+Kura journals, State visibility and archive observations. Under the honest signing
+rules, successful publications for locally formed CommitQCs agree on the block and
+execution digests across views in the same domain. The progress proof covers finite
+append refusals and retry after an archive refusal on the visible execution.
+
+After a marker publication error, accepting a visible
+new marker requires successful file and directory sync and matching reread.
+Strict writable recovery confirms an existing marker before adopting the tip.
 The linked theorem inventory records the synchronization, storage, cryptographic and
 Rust refinement obligations.
 
@@ -4954,6 +4964,7 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC813 | Anonymous ballot queue lets a second ballot claim a pending `(scope, nullifier)` | `queue::anonymous_ballots::tests::an_identity_has_one_verified_pending_holder_until_its_carrier_leaves` | A verified pending ballot is the one resident holder of its identity until its carrier leaves the queue, so rerandomized copies are dropped before verification and only one is offered to a proposer |
 | HC814 | Anonymous ballot route gives a ballot a lane on a global root whose selection does not install the family | `sumeragi::lanes::routing::tests::an_anonymous_ballot_routes_to_lane_zero_only_where_the_global_root_installs_the_family` | A ballot routes to lane zero only on a global root whose committed selection installs the anonymous family; every other root, and every native lane, gives it no route |
 | HC815 | Network output owner executes a ballot in a block whose governance pass ran no Parliament item | `state::output_capacity::producer::tests::network::ballots::a_ballot_needs_a_block_whose_governance_pass_ran_parliaments_items` | Only a block whose pass ran Parliament's items has boards to decide a ballot against; any other block that carries one is invalid and records nothing |
+| HC816 | Kura accepts a visible marker after publication error without confirming durability | `kura::tests::visible_marker_requires_successful_directory_sync_before_acknowledgement` | A matching marker requires successful file and directory sync and a matching reread before acknowledgement. A repeated sync failure leaves publication indeterminate. |
 | HC985 | Native execution omits the deterministic parent/input time-floor check before CT1/CT5 | `deterministic_time_floor_rejects_before_local_clock_refusal`: a genuinely authored proposal below its parent cadence floor returns `Invalid` under a clock that would otherwise defer it; retry and certified execution preserve that verdict without State effects | Original native rejection before local clock refusal |
 
 These consumer and source-binding controls do not qualify missing Parliament

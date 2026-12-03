@@ -1,9 +1,9 @@
 mod frame;
 mod payload;
 mod sha256;
-mod vectors;
 
 use payload::Layout;
+use base64::Profile;
 
 // Both canonical compact transaction fixtures start immediately after the header.
 const START: usize = 40;
@@ -71,15 +71,53 @@ fn check_frame(input: &[u8], scratch: &mut [u8], type_name: &[u8]) -> bool {
     frame::open_frame(&scratch, used + 1, &schema, ALIGN) == None
 }
 
-fn main() -> u8 {
-    let body = vectors::transfer_payload();
-    let signed = vectors::signed_transfer();
-    let mut scratch = vectors::scratch();
+fn check_transaction(
+    body: &mut [u8], encoded: &[u8], signed: &mut [u8], scratch: &mut [u8],
+    text: &[u8], identity: &[u8], preimage: &mut [u8], network: &mut [u8], created: u64, ttl: Option<u64>, nonce: Option<u32>,
+) -> u8 {
+    let decoded = base64::decode(&encoded, &mut signed, Profile::Standard);
+    if decoded != Some(signed.len()) { return 2; }
     let body_name = b"iroha_data_model::transaction::signed::model::TransactionPayload";
     let signed_name = b"iroha_data_model::transaction::signed::model::SignedTransaction";
     let body_ok = check_frame(&body, &mut scratch, &body_name);
     if !body_ok { return 1; }
     let signed_ok = check_frame(&signed, &mut scratch, &signed_name);
     if !signed_ok { return 2; }
+
+    // The published payload_hash covers the entire encoded payload, including its header.
+    let mut expected = [0u8; 32];
+    let error = hex::decode(&text, &mut expected);
+    if error != None { return 3; }
+    let digest = iroha_hash::hash_bytes(&body);
+    if digest != expected { return 3; }
+    let timing = match transaction::timing(&body) {
+        Some(t) => t,
+        None => { return 4; }
+    };
+    if timing.creation_time_ms != created
+        || transaction::time_to_live_ms(&timing) != ttl
+        || transaction::nonce(&timing) != nonce { return 4; }
+    if !transaction::contains_payload(&signed, &body) { return 5; }
+
+    // Rust hashes the compact external-entrypoint projection without the signatures.
+    let size = transaction::write_external_entrypoint(&body, &mut preimage);
+    if size != Some(preimage.len()) { return 6; }
+    let identity_error = hex::decode(&identity, &mut expected);
+    if identity_error != None { return 6; }
+    let actual = iroha_hash::hash_bytes(&preimage);
+    if actual != expected { return 6; }
+
+    if !transaction::matches_network(&body, &network) { return 7; }
+    if network.len() != 74 { return 7; }
+    network[73] ^= 1;
+    if transaction::matches_network(&body, &network) { return 7; }
+
+    // A valid header and checksum alone must never establish payload equality.
+    let n = body.len();
+    if n <= START { return 5; }
+    body[n - 1] ^= 1;
+    let schema = sha256::schema_hash(&body_name);
+    let sealed = frame::seal_frame(&mut body, &schema, Layout::Compact, ALIGN, n);
+    if sealed != Some(n) || transaction::contains_payload(&signed, &body) { return 5; }
     0
 }

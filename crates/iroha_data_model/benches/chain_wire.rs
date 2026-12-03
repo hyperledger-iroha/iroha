@@ -375,6 +375,45 @@ fn bench_transaction_entrypoint(c: &mut Criterion) {
     });
     bench_layout_candidates(c, "transaction_entrypoint", &entrypoint);
 }
+/// Compare identical typed inputs against the original traversals retained under
+/// codec limits. Verify both hashes against independently materialized bytes first.
+fn bench_block_identity(c: &mut Criterion) {
+    let (name, wire) = match std::env::var_os("IROHA_BENCH_SIGNED_BLOCK") {
+        Some(path) => (
+            "supplied",
+            std::fs::read(path).expect("read signed block fixture"),
+        ),
+        None => (
+            "history",
+            include_bytes!("../../../fixtures/core/first_release_history/block-2.wire").to_vec(),
+        ),
+    };
+    let block = decode_framed_signed_block(&wire).expect("canonical signed block fixture");
+    assert_eq!(block.encode_wire().unwrap(), wire);
+    let executed = block
+        .clone()
+        .with_commit_certificate(None)
+        .encode_wire()
+        .unwrap();
+    let limits =
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
+    let mut group = c.benchmark_group(format!("chain_wire/block_identity/{name}"));
+    for (kind, bytes) in [("stored", &wire), ("executed", &executed)] {
+        let identity = || match kind {
+            "stored" => black_box(&block).canonical_wire_identity().unwrap(),
+            _ => black_box(&block).executed_block_wire_identity().unwrap(),
+        };
+        let reference = || norito::with_decode_limits_scope(limits, identity);
+        let expected = (bytes.len() as u64, Hash::new(bytes));
+        assert_eq!(identity(), expected);
+        assert_eq!(reference(), expected);
+        group.throughput(criterion::Throughput::Bytes(expected.0));
+        group.bench_function(format!("{kind}/original_traversals"), |b| b.iter(reference));
+        group.bench_function(format!("{kind}/measured_lengths"), |b| b.iter(identity));
+    }
+    group.finish();
+}
+
 fn bench_signed_block(c: &mut Criterion) {
     let genesis =
         include_bytes!("../../iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt");
@@ -465,6 +504,7 @@ fn main() {
     bench_signed_transaction(&mut c);
     bench_signed_transaction_large(&mut c);
     bench_transaction_entrypoint(&mut c);
+    bench_block_identity(&mut c);
     bench_signed_block(&mut c);
     bench_signed_block_mixed(&mut c);
     bench_history_archives(&mut c);

@@ -503,12 +503,57 @@ impl SignedBlock {
             .result
             .as_ref()
             .ok_or_else(|| MerkleError::InvalidLayout("block outputs are missing".into()))?;
-        self.validate_execution_result_structure()
+        self.validate_proposal_commitments()
+            .map_err(MerkleError::InvalidLayout)?;
+        self.validate_attached_output_merkle(result)
+    }
+
+    fn validate_attached_output_merkle(&self, result: &BlockResult) -> Result<(), MerkleError> {
+        self.validate_attached_result_structure(result)
             .map_err(MerkleError::InvalidLayout)?;
         result
             .output_merkle
             .validate_leaves(result.outputs.iter().map(HashOf::new))
     }
+
+    /// Validate proposal commitments, output structure and every cached output node.
+    /// Call the returned reader at the input commitment comparison, in the same codec scope.
+    /// Ordinary callers reuse the root just checked against all actual network entries.
+    /// Metered callers retain the original traversals, including the conditional last one.
+    ///
+    /// # Errors
+    /// Returns the original proposal error first, then any missing or invalid output error.
+    pub fn validate_finality_merkle_commitments(
+        &self,
+    ) -> Result<
+        impl FnOnce() -> Option<MerkleTreeCommitment<TransactionEntrypoint>> + '_,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        self.validate_proposal_commitments()?;
+        let metered =
+            norito::core::decode_limits_active() || norito::core::encode_work_accounting_active();
+        if metered {
+            self.validate_output_merkle_cache()?;
+        } else {
+            let result = self
+                .result
+                .as_ref()
+                .ok_or_else(|| MerkleError::InvalidLayout("block outputs are missing".into()))?;
+            self.validate_attached_output_merkle(result)?;
+        }
+        Ok(move || {
+            if metered {
+                return self.network_input_merkle_commitment();
+            }
+            let count =
+                std::num::NonZeroU64::new(u64::try_from(self.network_entrypoint_count()).ok()?)?;
+            Some(MerkleTreeCommitment::new(
+                self.header().merkle_root()?,
+                count,
+            ))
+        })
+    }
+
     /// Proof for one typed output position, independently of network-input positions.
     pub fn output_proof(&self, index: u32) -> Option<MerkleProof<ExecutionOutputV1>> {
         self.result.as_ref()?.output_merkle.get_proof(index)

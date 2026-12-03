@@ -191,13 +191,113 @@ fn ordinary_attachment_reuse_still_rejects_a_later_signature_on_the_same_proposa
 }
 
 #[test]
+fn sealed_commitment_reuses_only_the_exact_uncertified_unmetered_attachment() {
+    use crate::sumeragi::commitment::{
+        CommitmentError, WorldStateTransition, execution_commitment, sealed_execution_commitment,
+    };
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_cumulative_encode_work,
+        write_canonical_payload_bounded,
+    };
+
+    let (state, mut source) = seal_fixture();
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    block
+        .execute_and_seal_ordinary_outputs(&mut source, None, metadata)
+        .unwrap();
+    let verified = block.verified_execution_output(&source).unwrap();
+    assert!(std::ptr::eq(verified.block(), &source));
+    assert_eq!(
+        verified.reusable_wire_identity(),
+        Some(source.canonical_wire_identity().unwrap())
+    );
+    let witness = iroha_data_model::block::consensus::ExecWitness {
+        reads: Vec::new(),
+        writes: Vec::new(),
+        fastpq_transcripts: Vec::new(),
+        fastpq_batches: Vec::new(),
+    };
+    let transition = WorldStateTransition {
+        parent_world_state_root: Hash::new(b"parent").into(),
+        world_state_root: Hash::new(b"post").into(),
+        event_commitment: None,
+    };
+    let expected = execution_commitment(&witness, &source, &transition).unwrap();
+    assert_eq!(
+        sealed_execution_commitment(&witness, &verified, &transition).unwrap(),
+        expected
+    );
+
+    // Enter a real bounded frame. A cumulative budget alone only accounts for
+    // work inside such a frame. Compare both charges with a fresh traversal.
+    #[derive(norito::NoritoSchema, norito::codec::Encode)]
+    #[norito_schema(name = "iroha_core::state::output_seal_tests::Meter")]
+    struct Meter(u32);
+    let run = |reuse: bool| {
+        let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 4096,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        };
+        with_cumulative_encode_work(&mut budget, || {
+            write_canonical_payload_bounded::<Meter, _, _, _>(
+                &Meter(1),
+                &mut std::io::sink(),
+                limits,
+                |_, _| {
+                    assert!(verified.reusable_wire_identity().is_none());
+                    let result = if reuse {
+                        sealed_execution_commitment(&witness, &verified, &transition)
+                    } else {
+                        execution_commitment(&witness, &source, &transition)
+                    };
+                    assert_eq!(result.unwrap(), expected);
+                    Ok(())
+                },
+            )
+        })
+        .unwrap()
+        .unwrap();
+        (
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    let reference = run(false);
+    assert!(reference.0 < usize::MAX);
+    assert_eq!(run(true), reference);
+    norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        || {
+            assert!(verified.reusable_wire_identity().is_none());
+        },
+    );
+    let certified = source.clone().with_commit_certificate(Some(
+        iroha_data_model::block::CommitCertificate::from_untrusted_parts(
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![4],
+        ),
+    ));
+    let certified = block.verified_execution_output(&certified).unwrap();
+    assert!(certified.reusable_wire_identity().is_none());
+    assert!(matches!(
+        sealed_execution_commitment(&witness, &certified, &transition),
+        Err(CommitmentError::CertifiedBlock)
+    ));
+}
+
+#[test]
 fn actual_three_phase_seal_keeps_proposal_and_exact_wire_and_blocks_publication() {
     let (state, mut source) = seal_fixture();
     let header = source.header();
     let signatures = source.signatures().cloned().collect::<Vec<_>>();
     let (mut block, _recording) = recorded_network_block(&state, &source);
     run(&mut block, &source);
-    assert!(block.sealed_sccp_finality_header(&source).is_err());
+    assert!(block.verified_execution_output(&source).is_err());
     let expected_x = iroha_data_model::sumeragi_finality::SccpFinalityHeaderV1::inactive(
         *block.network_id().as_bytes(),
         header.height().get(),
@@ -217,7 +317,7 @@ fn actual_three_phase_seal_keeps_proposal_and_exact_wire_and_blocks_publication(
     block.seal_execution_outputs(&mut source, metadata).unwrap();
     assert_eq!(source.header(), header);
     assert_eq!(
-        block.sealed_sccp_finality_header(&source).unwrap(),
+        block.verified_execution_output(&source).unwrap().header(),
         expected_x
     );
     assert_eq!(source.signatures().cloned().collect::<Vec<_>>(), signatures);
@@ -231,7 +331,7 @@ fn actual_three_phase_seal_keeps_proposal_and_exact_wire_and_blocks_publication(
         3
     );
     block.verify_execution_output_seal(&source).unwrap();
-    let original_x = block.sealed_sccp_finality_header(&source).unwrap();
+    let original_x = block.verified_execution_output(&source).unwrap().header();
     assert_eq!(original_x.network_id(), *block.network_id().as_bytes());
     assert_eq!(original_x.height(), source.header().height().get());
     assert_eq!(original_x.timestamp_ms(), source.header().creation_time_ms);
@@ -253,7 +353,7 @@ fn foreign_finality_header_cannot_replace_original_output_coordinates() {
     for changed in 0..3 {
         let (state, mut source) = seal_fixture();
         let (mut block, _recording) = recorded_network_block(&state, &source);
-        assert!(block.sealed_sccp_finality_header(&source).is_err());
+        assert!(block.verified_execution_output(&source).is_err());
         run(&mut block, &source);
         let result = block.seal_execution_outputs(&mut source, |state, source, routes| {
             let mut exact = metadata(state, source, routes)?;
@@ -275,7 +375,7 @@ fn foreign_finality_header_cannot_replace_original_output_coordinates() {
         assert!(
             matches!(result, Err(ExecutionOutputSealError::Owner(reason)) if reason.contains("SCCP finality header"))
         );
-        assert!(block.sealed_sccp_finality_header(&source).is_err());
+        assert!(block.verified_execution_output(&source).is_err());
         assert!(!source.has_results());
         assert!(matches!(
             block.execution_output_plan,
@@ -445,7 +545,7 @@ fn changed_signature_invalidates_exact_attachment_without_changing_proposal() {
         .unwrap();
     assert_eq!(source.hash(), proposal);
     assert!(block.verify_execution_output_seal(&source).is_err());
-    assert!(block.sealed_sccp_finality_header(&source).is_err());
+    assert!(block.verified_execution_output(&source).is_err());
 }
 
 #[test]
@@ -568,12 +668,12 @@ fn sccp_header_requires_original_completed_seal_and_rejects_later_world_changes(
             source.header().creation_time_ms,
         )
         .unwrap();
-    assert!(block.sealed_sccp_finality_header(&source).is_err());
+    assert!(block.verified_execution_output(&source).is_err());
     run(&mut block, &source);
-    assert!(block.sealed_sccp_finality_header(&source).is_err());
+    assert!(block.verified_execution_output(&source).is_err());
     block.seal_execution_outputs(&mut source, metadata).unwrap();
     assert_eq!(
-        block.sealed_sccp_finality_header(&source).unwrap(),
+        block.verified_execution_output(&source).unwrap().header(),
         expected
     );
     let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -581,7 +681,7 @@ fn sccp_header_requires_original_completed_seal_and_rejects_later_world_changes(
     }));
     assert!(refusal.is_err());
     assert_eq!(
-        block.sealed_sccp_finality_header(&source).unwrap(),
+        block.verified_execution_output(&source).unwrap().header(),
         expected
     );
 }

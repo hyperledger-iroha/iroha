@@ -1595,12 +1595,58 @@ fn copy_layout<F: Scalar>(
     (sites, mask, mask_col, index_arrays, helpers)
 }
 
-/// Places the cell blocks into stripes of `2^c` active columns. Returns the
-/// blocks, the rows used and each row's bit bound.
-/// Placement key: fewest wasted cells first (`ZKS_PLACE_KEY=waste`) or the
-/// earliest end first (the default).
-fn by_waste() -> bool {
-    false
+/// Place equal-sized constraint blocks in stable array order. All blocks of
+/// one array have the same occupied offsets. Once a base collides it can
+/// never become available again, and a nonempty block occupies its own base
+/// for every subsequent copy. Only a change of array restarts the search.
+fn place_constraints(
+    bits: &[usize],
+    counts: &[usize],
+    present: &[Vec<usize>],
+) -> (Vec<Vec<usize>>, usize) {
+    let mut order: Vec<_> = (0..counts.len()).filter(|&a| counts[a] != 0).collect();
+    order.sort_by_key(|&a| std::cmp::Reverse(bits[a]));
+    let mut bases = vec![Vec::new(); counts.len()];
+    let mut used = Vec::<u64>::new();
+    let mut first_free = 0usize;
+    let mut extent = 1;
+    for a in order {
+        let size = 1usize << bits[a];
+        let mut base = first_free / size * size;
+        let rows = &present[a];
+        let Some(&last) = rows.last() else {
+            bases[a] = vec![base; counts[a]];
+            extent = extent.max(base);
+            continue;
+        };
+        bases[a].reserve_exact(counts[a]);
+        for _ in 0..counts[a] {
+            while rows.iter().any(|i| {
+                let x = base + i;
+                used.get(x >> 6)
+                    .is_some_and(|word| word & (1 << (x & 63)) != 0)
+            }) {
+                base += size;
+            }
+            extent = extent.max(base + last + 1);
+            used.resize(extent.div_ceil(64), 0);
+            for i in rows {
+                let x = base + i;
+                used[x >> 6] |= 1 << (x & 63);
+            }
+            bases[a].push(base);
+            base += size;
+        }
+        // All lower bits of the current word are already occupied.
+        while let Some(word) = used.get(first_free >> 6) {
+            let occupied = word.trailing_ones() as usize;
+            first_free = (first_free & !63) + occupied;
+            if occupied < 64 {
+                break;
+            }
+        }
+    }
+    (bases, extent)
 }
 
 /// Witness rows being filled: taken stripes per row, each row's class (0
@@ -1623,16 +1669,33 @@ fn claims(present: &[usize], m: usize, c: usize, max_g: usize) -> Vec<Claim> {
     if m < c {
         return Vec::new();
     }
-    (0..=(m - c).min(max_g))
-        .map(|g| {
-            let lo = c + g;
-            let mut rows: BTreeMap<usize, u128> = BTreeMap::new();
-            for &i in present {
-                *rows.entry(i >> lo).or_default() |= 1u128 << ((i & ((1usize << lo) - 1)) >> c);
+    // Instances arrive in ascending order. At width one, each distinct
+    // stripe occupies its own row. Doubling the width joins adjacent rows:
+    // the odd child's bits become the high half of the parent mask.
+    let mut stripes = Claim::new();
+    for &i in present {
+        let row = i >> c;
+        if stripes.last().is_none_or(|&(last, _)| last != row) {
+            stripes.push((row, 1));
+        }
+    }
+    let mut levels = vec![stripes];
+    for g in 0..(m - c).min(max_g) {
+        let mut parents = Claim::new();
+        for &(row, mask) in &levels[g] {
+            let parent = row >> 1;
+            let bits = mask << ((row & 1) << g);
+            if let Some((last, occupied)) = parents.last_mut()
+                && *last == parent
+            {
+                *occupied |= bits;
+            } else {
+                parents.push((parent, bits));
             }
-            rows.into_iter().collect()
-        })
-        .collect()
+        }
+        levels.push(parents);
+    }
+    levels
 }
 
 /// Places blocks of `2^m` cells on stripes of `2^c` columns, at rows from
@@ -1644,14 +1707,13 @@ fn claims(present: &[usize], m: usize, c: usize, max_g: usize) -> Vec<Claim> {
 /// or the tail of its last row, take other blocks.
 /// A row holds one class (`class` from 1: rows commit at their widest cell).
 /// Among the placements whose claimed rows end by `limits.0` and whose
-/// windows end by `limits.1`, the earliest end wins (the fewest wasted cells
-/// first with `ZKS_PLACE_KEY=waste`). `None` when a block has no such
-/// placement.
+/// windows end by `limits.1`, minimize the occupied end, then the window
+/// end. Every width represents the same set of occupied stripes, so the
+/// number of unused cells within them cannot break a tie.
 #[allow(clippy::too_many_arguments)]
 fn place(
     sizes: &[(usize, usize, usize, u16, u8)],
     claims: &[Vec<Claim>],
-    present: &[usize],
     min_row: usize,
     limits: (usize, usize),
     cols_bits: usize,
@@ -1683,7 +1745,7 @@ fn place(
     for &(a, k, m, width, class) in sizes {
         let block = if m >= c {
             // Key, then g, s0, start, height.
-            let mut best: Option<((usize, usize, usize), usize, usize, usize, usize)> = None;
+            let mut best: Option<((usize, usize), usize, usize, usize, usize)> = None;
             for (g, claim) in claims[a].iter().enumerate() {
                 let w = 1usize << g;
                 if w > stripes {
@@ -1691,12 +1753,6 @@ fn place(
                 }
                 let h = 1usize << (m - c - g);
                 let last = claim.last().map_or(0, |(r, _)| r + 1);
-                let claimed = claim
-                    .iter()
-                    .map(|(_, s)| s.count_ones() as usize)
-                    .sum::<usize>()
-                    << c;
-                let waste = claimed - present[a];
                 for s0 in (0..stripes).step_by(w).filter(|s0| s0 + w <= stripes) {
                     let mut start = min_row.div_ceil(h) * h;
                     while start + last <= limits.0
@@ -1710,11 +1766,7 @@ fn place(
                     if start + last > limits.0 || start + h > limits.1 {
                         continue;
                     }
-                    let key = if by_waste() {
-                        (waste, start + last, start + h)
-                    } else {
-                        (start + last, start + h, waste)
-                    };
+                    let key = (start + last, start + h);
                     if best.is_none_or(|bst| key < bst.0) {
                         best = Some((key, g, s0, start, h));
                     }
@@ -2628,17 +2680,6 @@ impl<F: Scalar> UniformCircuit<F> {
             crate::prof::release_free_memory();
             heap_mark("packed");
         }
-        // Constraint blocks, largest first, each aligned to its size. A block's
-        // rows of absent instances have zero coefficients, so other blocks'
-        // present rows may sit there: each block takes the lowest aligned base
-        // where its present rows meet no placed present row.
-        let mut cblocks: Vec<(usize, usize, usize)> = row_counts
-            .iter()
-            .enumerate()
-            .flat_map(|(a, rows)| (0..*rows).map(move |j| (a, j, m_of(a))))
-            .collect();
-        cblocks.sort_by_key(|(_, _, m)| std::cmp::Reverse(*m));
-        let mut row_base: Vec<Vec<usize>> = row_counts.iter().map(|rows| vec![0; *rows]).collect();
         let present_rows: Vec<Vec<usize>> = (0..arrays.len())
             .map(|a| {
                 let (rho, fam) = (arrays[a].rho, arrays[a].family);
@@ -2649,47 +2690,16 @@ impl<F: Scalar> UniformCircuit<F> {
                     .collect()
             })
             .collect();
-        let mut used: Vec<u64> = Vec::new();
-        let is_used =
-            |used: &Vec<u64>, x: usize| used.get(x >> 6).is_some_and(|w| (w >> (x & 63)) & 1 == 1);
-        let mut first_free = 0usize;
-        let mut constraints = 0usize;
-        for (a, j, m) in &cblocks {
-            let size = 1usize << m;
-            let rows = &present_rows[*a];
-            let mut base = (first_free / size) * size;
-            while rows.iter().any(|i| is_used(&used, base + i)) {
-                base += size;
-            }
-            for i in rows {
-                let x = base + i;
-                if used.len() <= x >> 6 {
-                    used.resize((x >> 6) + 1, 0);
-                }
-                used[x >> 6] |= 1 << (x & 63);
-            }
-            while is_used(&used, first_free) {
-                first_free += 1;
-            }
-            row_base[*a][*j] = base;
-            constraints = constraints.max(base + rows.last().map_or(0, |i| i + 1));
-        }
-        let constraints = constraints.max(1);
+        let (row_base, constraints) = place_constraints(&m_bits, &row_counts, &present_rows);
         if std::env::var("ZKS_CPLACE").is_ok() {
-            // Constraint blocks by base: size, present rows, end.
-            let mut v: Vec<(usize, usize, usize, usize, &str, usize)> = cblocks
-                .iter()
-                .map(|&(a, j, m)| {
-                    (
-                        row_base[a][j],
-                        1usize << m,
-                        present_rows[a].len(),
-                        row_base[a][j] + present_rows[a].last().map_or(0, |i| i + 1),
-                        arrays[a].name,
-                        j,
-                    )
-                })
-                .collect();
+            let mut v = Vec::new();
+            for (a, bases) in row_base.iter().enumerate() {
+                let rows = &present_rows[a];
+                for (j, &base) in bases.iter().enumerate() {
+                    let end = base + rows.last().map_or(0, |i| i + 1);
+                    v.push((base, 1usize << m_of(a), rows.len(), end, arrays[a].name, j));
+                }
+            }
             v.sort();
             for (base, size, n, end, name, j) in v {
                 eprintln!(
@@ -2745,7 +2755,6 @@ impl<F: Scalar> UniformCircuit<F> {
         // A block claims only the stripes holding its array's present
         // instances: no row reads an absent instance with a nonzero
         // coefficient, so other blocks' cells may sit on the rest.
-        let present_n: Vec<usize> = present_rows.iter().map(Vec::len).collect();
         // First-phase cells by width class: a row holds one class (it commits
         // at its widest cell); a class smaller than about a row joins the next
         // wider one. Second-phase cells are a class of their own.
@@ -2800,7 +2809,7 @@ impl<F: Scalar> UniformCircuit<F> {
         let by_value_cells: usize = p2_sizes
             .iter()
             .filter(|&&(a, k, _, _)| by_value_of(a, k))
-            .map(|&(a, _, _, _)| present_n[a])
+            .map(|&(a, _, _, _)| present_rows[a].len())
             .sum();
         let split = by_value_cells >= 2usize << col_bits;
         let is_by_value = |a: usize, k: usize| !split || by_value_of(a, k);
@@ -2884,7 +2893,6 @@ impl<F: Scalar> UniformCircuit<F> {
                 place(
                     &fixed_list,
                     &claims_v,
-                    &present_n,
                     0,
                     all,
                     col_bits,
@@ -2926,77 +2934,59 @@ impl<F: Scalar> UniformCircuit<F> {
             // The wallet rows sit just before the constants' rows.
             let frows = room + wallet_rows;
             if frows < s.rows() {
-                // The fewest rows that hold both phases: a row budget for the
-                // marked rows (full blocks may run on to the end), by bisection.
-                let attempt = |budget: usize,
-                               blocks: &mut Vec<Vec<Block>>|
-                 -> Option<(Rows, usize, usize, usize)> {
-                    let limits = (budget, s.rows());
-                    let mut rows = Rows::default();
-                    // Classes on bands of rows, narrowest first.
-                    let (mut e1, mut x1) = (0, 0);
-                    for class in 1..=classes.len() as u8 {
-                        let list: Vec<_> =
-                            p1_list.iter().copied().filter(|e| e.4 == class).collect();
-                        if !list.is_empty() {
-                            let (e, x) = place(
-                                &list, &claims_v, &present_n, e1, limits, col_bits, active, c,
-                                &mut rows, blocks,
-                            )?;
-                            e1 = e;
-                            x1 = x1.max(x);
+                // A tighter occupied-row limit can only reject a placement.
+                // If any candidate fits it, the earliest-ending candidate
+                // also fits, with identical ties. Inductively every successful
+                // limit gives the same blocks, so place each shape once.
+                let attempt =
+                    |blocks: &mut Vec<Vec<Block>>| -> Option<(Rows, usize, usize, usize)> {
+                        let limits = (s.rows() - frows, s.rows());
+                        let mut rows = Rows::default();
+                        // Classes on bands of rows, narrowest first.
+                        let (mut e1, mut x1) = (0, 0);
+                        for class in 1..=classes.len() as u8 {
+                            let list: Vec<_> =
+                                p1_list.iter().copied().filter(|e| e.4 == class).collect();
+                            if !list.is_empty() {
+                                let (e, x) = place(
+                                    &list, &claims_v, e1, limits, col_bits, active, c, &mut rows,
+                                    blocks,
+                                )?;
+                                e1 = e;
+                                x1 = x1.max(x);
+                            }
                         }
-                    }
-                    let p1 = e1.max(1).max(p1_min);
-                    // The link phase, from the first phase's end.
-                    let (el, xl) = if link_list.is_empty() {
-                        (p1, p1)
-                    } else {
-                        place(
-                            &link_list, &claims_v, &present_n, p1, limits, col_bits, active, c,
-                            &mut rows, blocks,
-                        )?
-                    };
-                    let el = el.max(p1 + pl_min);
-                    let (e2, x2) = if p2_list.is_empty() {
-                        (el, el)
-                    } else {
-                        place(
-                            &p2_list, &claims_v, &present_n, el, limits, col_bits, active, c,
-                            &mut rows, blocks,
-                        )?
-                    };
-                    let (e2, x2) = if p2_rest.is_empty() {
-                        (e2, x2)
-                    } else {
-                        let (e, x) = place(
-                            &p2_rest, &claims_v, &present_n, e2, limits, col_bits, active, c,
-                            &mut rows, blocks,
-                        )?;
-                        (e, x2.max(x))
-                    };
-                    (x1.max(xl).max(x2) <= s.rows()).then_some((rows, p1, el, e2))
-                };
-                let max_budget = s.rows() - frows;
-                if attempt(max_budget, &mut blocks).is_some() {
-                    let cap = (active >> c) << c;
-                    let need: usize = sizes
-                        .iter()
-                        .chain(&link_sizes)
-                        .chain(&p2_sizes)
-                        .map(|&(a, _, _, _)| present_n[a])
-                        .sum();
-                    let (mut lo, mut hi) = (need.div_ceil(cap).min(max_budget), max_budget);
-                    while lo < hi {
-                        let mid = (lo + hi) / 2;
-                        if attempt(mid, &mut blocks).is_some() {
-                            hi = mid;
+                        let p1 = e1.max(1).max(p1_min);
+                        // The link phase, from the first phase's end.
+                        let (el, xl) = if link_list.is_empty() {
+                            (p1, p1)
                         } else {
-                            lo = mid + 1;
-                        }
-                    }
-                    let (rows, p1, el, e2) =
-                        attempt(hi, &mut blocks).expect("the bisection's budget fits");
+                            place(
+                                &link_list, &claims_v, p1, limits, col_bits, active, c, &mut rows,
+                                blocks,
+                            )?
+                        };
+                        let el = el.max(p1 + pl_min);
+                        let (e2, x2) = if p2_list.is_empty() {
+                            (el, el)
+                        } else {
+                            place(
+                                &p2_list, &claims_v, el, limits, col_bits, active, c, &mut rows,
+                                blocks,
+                            )?
+                        };
+                        let (e2, x2) = if p2_rest.is_empty() {
+                            (e2, x2)
+                        } else {
+                            let (e, x) = place(
+                                &p2_rest, &claims_v, e2, limits, col_bits, active, c, &mut rows,
+                                blocks,
+                            )?;
+                            (e, x2.max(x))
+                        };
+                        (x1.max(xl).max(x2) <= s.rows()).then_some((rows, p1, el, e2))
+                    };
+                if let Some((rows, p1, el, e2)) = attempt(&mut blocks) {
                     let shift = (s.rows() - room) * s.cols();
                     for &(a, k, _, _) in &fixed_sizes {
                         blocks[a][k].base += shift;
@@ -3129,6 +3119,28 @@ impl<F: Scalar> UniformCircuit<F> {
                 }
             }
         }
+        if std::env::var("ZKS_PLACE").is_ok() {
+            // Per row: present cells and the row's bound.
+            let mut per_row = vec![0usize; shape.rows()];
+            for (a, arr) in arrays
+                .iter()
+                .enumerate()
+                .filter(|(a, _)| !is_io.get(*a).copied().unwrap_or(false))
+            {
+                for k in (0..arr.cells()).filter(|k| moved[a][*k].is_none()) {
+                    for &i in &present_rows[a] {
+                        per_row[blocks[a][k].index(i) / shape.cols()] += 1;
+                    }
+                }
+            }
+            for (r, n) in per_row.iter().enumerate() {
+                eprintln!("row {r:3}: {n:6} present cells, bound {}", bounds[r]);
+            }
+        }
+        // The row and width plans have served their last reader. Release
+        // their buffers before allocating any private witness rows.
+        drop((sizes, link_sizes, p2_sizes, fixed_sizes));
+        drop((p1_list, link_list, p2_list, p2_rest, fixed_list));
         heap_mark("layout");
         let cols = shape.cols();
         // Only the public layout decides which pages to touch and which rows
@@ -3193,7 +3205,7 @@ impl<F: Scalar> UniformCircuit<F> {
         };
         // Rank each row's occupied columns before writing private values.
         // The present-instance lists, moves, helper columns and padding are public.
-        if let Some(output) = indexed.as_deref_mut() {
+        if indexed.is_some() {
             for (a, arr) in arrays.iter().enumerate() {
                 if is_io.get(a).copied().unwrap_or(false) {
                     continue;
@@ -3221,6 +3233,13 @@ impl<F: Scalar> UniformCircuit<F> {
                 );
                 taken[(r * cols) >> 6] |= 1;
             }
+        }
+        // Only the endpoints are needed to check the final physical addresses.
+        let endpoints: Vec<_> = present_rows
+            .into_iter()
+            .map(|rows| rows.first().copied().zip(rows.last().copied()))
+            .collect();
+        if let Some(output) = indexed.as_deref_mut() {
             output.allocate(cols, shape.active_cols(), &taken, &fill_for(&written));
         }
         // An array is placed with the lookup chunks that read its columns,
@@ -3240,6 +3259,11 @@ impl<F: Scalar> UniformCircuit<F> {
                 let (rho, fam) = (arr.rho, arr.family);
                 for k in (0..arr.cells()).filter(|k| moved[a][*k].is_none()) {
                     let deferred = helper_columns.contains(&(a, k));
+                    if deferred && indexed.is_some() {
+                        // The public placement pass already reserved these
+                        // cells. Their first values depend on later challenges.
+                        continue;
+                    }
                     for i in 0..1usize << m_bits[a] {
                         if (i >> rho) < counts[fam]
                             && field_present(rfield[a], i & ((1 << rho) - 1))
@@ -3312,24 +3336,6 @@ impl<F: Scalar> UniformCircuit<F> {
                 "witness layout {label}: {cells} present of {} positions; {touched} of {pages} 16 KiB pages hold a present cell",
                 shape.rows() * cols
             );
-        }
-        if std::env::var("ZKS_PLACE").is_ok() {
-            // Per row: present cells and the row's bound.
-            let mut per_row = vec![0usize; shape.rows()];
-            for (a, arr) in arrays
-                .iter()
-                .enumerate()
-                .filter(|(a, _)| !is_io.get(*a).copied().unwrap_or(false))
-            {
-                for k in (0..arr.cells()).filter(|k| moved[a][*k].is_none()) {
-                    for &i in &present_rows[a] {
-                        per_row[blocks[a][k].index(i) / shape.cols()] += 1;
-                    }
-                }
-            }
-            for (r, n) in per_row.iter().enumerate() {
-                eprintln!("row {r:3}: {n:6} present cells, bound {}", bounds[r]);
-            }
         }
         heap_mark("witness");
         // Reserved ordinary IO has one deterministic reconstruction. Concrete
@@ -3458,8 +3464,7 @@ impl<F: Scalar> UniformCircuit<F> {
         let witness_end = shape.rows() * shape.cols();
         let fixed_start = (shape.rows() - fixed_rows) * shape.cols();
         for (a, array) in circuit.arrays.iter().enumerate() {
-            let present = &present_rows[a];
-            let (Some(&lo), Some(&hi)) = (present.first(), present.last()) else {
+            let Some((lo, hi)) = endpoints[a] else {
                 continue;
             };
             for k in 0..array.cells() {
@@ -8680,6 +8685,121 @@ pub(crate) mod tests {
     use iroha_pasta::Eq as Vesta;
 
     type Fv = <Vesta as iroha_pasta::PastaCurve>::ScalarExt;
+
+    #[test]
+    fn folded_stripes_match_direct_masks_and_every_successful_row_limit() {
+        let present = [
+            vec![],
+            vec![0, 1, 3, 127, 128, 255, 256, 511],
+            (0..512).collect(),
+        ];
+        let claims_by_array: Vec<_> = present.iter().map(|rows| claims(rows, 9, 2, 7)).collect();
+        for (rows, levels) in present.iter().zip(&claims_by_array) {
+            assert_eq!(levels.len(), 8);
+            for (g, claim) in levels.iter().enumerate() {
+                let mut direct = BTreeMap::new();
+                for i in rows {
+                    let stripe = i >> 2;
+                    *direct.entry(stripe >> g).or_insert(0u128) |= 1u128 << (stripe % (1 << g));
+                }
+                assert_eq!(*claim, direct.into_iter().collect::<Claim>());
+            }
+        }
+
+        // Exercise sparse and full blocks, shared small stripes and class
+        // changes. Compare every successful tighter limit with the full one.
+        let sizes = [
+            (1, 0, 9, 11, 1),
+            (2, 0, 9, 11, 1),
+            (1, 1, 9, 11, 1),
+            (0, 0, 1, 64, 2),
+            (0, 1, 1, 64, 2),
+        ];
+        let layout = |limit| {
+            let mut rows = Rows::default();
+            let mut blocks = vec![
+                vec![
+                    Block {
+                        base: 0,
+                        lo: 0,
+                        hi: 0
+                    };
+                    2
+                ];
+                3
+            ];
+            let ends = place(
+                &sizes,
+                &claims_by_array,
+                0,
+                (limit, 32),
+                7,
+                112,
+                2,
+                &mut rows,
+                &mut blocks,
+            )?;
+            let addresses: Vec<_> = sizes
+                .iter()
+                .map(|&(a, k, _, _, _)| {
+                    let b = &blocks[a][k];
+                    (b.base, b.lo, b.hi)
+                })
+                .collect();
+            Some((ends, rows.occ, rows.bounds, addresses))
+        };
+        let full = layout(32).expect("fixture fits");
+        let (occupied_end, _) = full.0;
+        assert!(occupied_end < 32);
+        for limit in 0..=32 {
+            assert_eq!(
+                layout(limit).as_ref(),
+                (limit >= occupied_end).then_some(&full)
+            );
+        }
+    }
+
+    #[test]
+    fn constraint_placement_matches_first_fit_across_gaps_and_word_boundaries() {
+        // The reference restarts at the first available row for every block.
+        // Equal-sized arrays can occupy each other's holes in stable order.
+        let bits = [2, 7, 7, 6, 1, 7, 0, 3];
+        let counts = [4, 11, 7, 4, 5, 3, 12, 0];
+        for mask in 0u32..256 {
+            let present = [
+                vec![0, 2],
+                (0..128).filter(|i| mask & (1 << (i % 8)) != 0).collect(),
+                vec![0, 63, 64, 127],
+                (0..64).collect(),
+                vec![],
+                vec![1, 65],
+                vec![0],
+                vec![3],
+            ];
+            let mut occupied = std::collections::BTreeSet::new();
+            let mut reference = vec![Vec::new(); counts.len()];
+            let mut extent = 1;
+            let mut order: Vec<_> = (0..counts.len()).collect();
+            order.sort_by_key(|&a| std::cmp::Reverse(bits[a]));
+            for a in order {
+                let size = 1usize << bits[a];
+                for _ in 0..counts[a] {
+                    let first = (0..).find(|i| !occupied.contains(i)).unwrap();
+                    let mut base = first / size * size;
+                    while present[a].iter().any(|i| occupied.contains(&(base + i))) {
+                        base += size;
+                    }
+                    occupied.extend(present[a].iter().map(|i| base + i));
+                    reference[a].push(base);
+                    extent = extent.max(base + present[a].last().map_or(0, |i| i + 1));
+                }
+            }
+            assert_eq!(
+                place_constraints(&bits, &counts, &present),
+                (reference, extent)
+            );
+        }
+    }
 
     #[test]
     fn block_prefix_masks_match_witness_bit_positions() {

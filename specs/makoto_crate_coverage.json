@@ -1,0 +1,250 @@
+[
+  {
+    "crate": "adler2",
+    "version": "2.0.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "adler2",
+    "status": "partial",
+    "evidence": "makoto/libraries/adler2/Kamotsu.toml — incremental Adler-32 with arbitrary initial state, known answers and Rust comparison"
+  },
+  {
+    "crate": "base64",
+    "version": "0.22.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "base64",
+    "status": "partial",
+    "evidence": "makoto/libraries/base64/Kamotsu.toml — standard padded and URL-safe unpadded RFC 4648, caller-owned buffers"
+  },
+  {
+    "crate": "base64",
+    "version": "0.23.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "base64",
+    "status": "partial",
+    "evidence": "makoto/libraries/base64/Kamotsu.toml — standard padded and URL-safe unpadded RFC 4648, caller-owned buffers"
+  },
+  {
+    "crate": "blake2",
+    "version": "0.11.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "blake2",
+    "status": "partial",
+    "evidence": "makoto/libraries/blake2/Kamotsu.toml — unkeyed sequential BLAKE2b, output widths 1–64 bytes, block-boundary tests and Iroha payload hash fixture, bounded prefixes and incremental BLAKE2b-256"
+  },
+  {
+    "crate": "byteorder",
+    "version": "1.5.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "byteorder",
+    "status": "partial",
+    "evidence": "makoto/libraries/byteorder/Kamotsu.toml — signed and unsigned integers of widths 1–8 bytes, both byte orders, Rust comparison"
+  },
+  {
+    "crate": "byteorder-lite",
+    "version": "0.1.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "byteorder",
+    "status": "partial",
+    "evidence": "makoto/libraries/byteorder/Kamotsu.toml — signed and unsigned integers of widths 1–8 bytes, both byte orders, Rust comparison"
+  },
+  {
+    "crate": "bytes",
+    "version": "1.12.1",
+    "source": "path:vendor/bytes",
+    "package": "bytes",
+    "status": "partial",
+    "evidence": "makoto/libraries/bytes/Kamotsu.toml — bounded byte cursors, split spans, compaction and integer I/O compared with the vendored Rust crate"
+  },
+  {
+    "crate": "crc32fast",
+    "version": "1.5.3",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "crc32fast",
+    "status": "partial",
+    "evidence": "makoto/libraries/crc32fast/Kamotsu.toml — portable IEEE CRC-32, seed, stream, reset, combine and known answers"
+  },
+  {
+    "crate": "hex",
+    "version": "0.4.3",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "hex",
+    "status": "partial",
+    "evidence": "makoto/libraries/hex/Kamotsu.toml — lower/upper hexadecimal encoding and mixed-case decoding, caller-owned buffers"
+  },
+  {
+    "crate": "hkdf",
+    "version": "0.13.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "hkdf",
+    "status": "partial",
+    "evidence": "makoto/libraries/hkdf/Kamotsu.toml — HKDF-SHA-256 extract and expand, single info slice, Rust comparison through 8160 output bytes"
+  },
+  {
+    "crate": "hmac",
+    "version": "0.13.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "hmac",
+    "status": "partial",
+    "evidence": "makoto/libraries/hmac/Kamotsu.toml — HMAC-SHA-256 with full tags and pinned Rust vectors"
+  },
+  {
+    "crate": "iroha_core",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_core",
+    "package": "iroha_core",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_core/Kamotsu.toml — Kura publication markers, resident indexes, pinned ancestry and journal checks against a Rust BlockStore writer"
+  },
+  {
+    "crate": "iroha_crypto",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_crypto",
+    "package": "iroha_crypto",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_crypto/Kamotsu.toml — Hash::new over bytes with BLAKE2b-256 and the Iroha low-bit marker; real transfer payload hash and both marker cases, typed V1 Merkle roots including odd promotion"
+  },
+  {
+    "crate": "iroha_data_model",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_data_model",
+    "package": "iroha_data_model",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_data_model/Kamotsu.toml — deployment identity, creation time, lifetime, nonce, embedded payload comparison and compact external-entrypoint preimage against Rust fixtures, compact V1 block framing, header projection, external entrypoint roots and directly hashed bundles against Rust history"
+  },
+  {
+    "crate": "iroha_p2p",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_p2p",
+    "package": "iroha_p2p",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_p2p/Kamotsu.toml — offline receive-credit geometry offer encoding and decoding only"
+  },
+  {
+    "crate": "iroha_sumeragi",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_sumeragi",
+    "package": "iroha_sumeragi",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_sumeragi/Kamotsu.toml — committee, exact signer bitmap and certificate shape checks against Lean vectors, without authentication or reducer transitions"
+  },
+  {
+    "crate": "itoa",
+    "version": "1.0.18",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "itoa",
+    "status": "partial",
+    "evidence": "makoto/libraries/itoa/Kamotsu.toml — decimal ASCII output through signed and unsigned 128-bit integers, 364 pinned Rust comparisons"
+  },
+  {
+    "crate": "keccak",
+    "version": "0.1.6",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "keccak",
+    "status": "partial",
+    "evidence": "makoto/libraries/keccak/Kamotsu.toml — Keccak-f[1600] and the final 0–24 rounds of Keccak-p[1600]"
+  },
+  {
+    "crate": "keccak",
+    "version": "0.2.2",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "keccak",
+    "status": "partial",
+    "evidence": "makoto/libraries/keccak/Kamotsu.toml — Keccak-f[1600] and the final 0–24 rounds of Keccak-p[1600]"
+  },
+  {
+    "crate": "memchr",
+    "version": "2.8.3",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "memchr",
+    "status": "partial",
+    "evidence": "makoto/libraries/memchr/Kamotsu.toml — first and last positions for one to three bytes and substrings, caller-owned prefix table, 256 pinned Rust comparison rows"
+  },
+  {
+    "crate": "norito",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/norito",
+    "package": "norito",
+    "status": "partial",
+    "evidence": "makoto/libraries/norito/Kamotsu.toml — uncompressed Norito frame/payload modules and bidirectional frame vectors, header inspection and incremental CRC64-XZ"
+  },
+  {
+    "crate": "percent-encoding",
+    "version": "2.3.2",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "percent_encoding",
+    "status": "partial",
+    "evidence": "makoto/libraries/percent_encoding/Kamotsu.toml — custom ASCII sets and byte encoding and decoding, including malformed escapes, pinned Rust comparison"
+  },
+  {
+    "crate": "sha1",
+    "version": "0.10.7",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sha1",
+    "status": "partial",
+    "evidence": "makoto/libraries/sha1/Kamotsu.toml — one-shot and incremental SHA-1 for existing protocol fields, pinned Rust comparisons"
+  },
+  {
+    "crate": "sha1",
+    "version": "0.11.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sha1",
+    "status": "partial",
+    "evidence": "makoto/libraries/sha1/Kamotsu.toml — one-shot and incremental SHA-1 for existing protocol fields, pinned Rust comparisons"
+  },
+  {
+    "crate": "sha2",
+    "version": "0.10.9",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sha2",
+    "status": "partial",
+    "evidence": "makoto/libraries/sha2/Kamotsu.toml — SHA-224/256/384/512, SHA-512/224 and SHA-512/256 with padding and incremental tests"
+  },
+  {
+    "crate": "sha2",
+    "version": "0.11.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sha2",
+    "status": "partial",
+    "evidence": "makoto/libraries/sha2/Kamotsu.toml — SHA-224/256/384/512, SHA-512/224 and SHA-512/256 with padding and incremental tests"
+  },
+  {
+    "crate": "sha3",
+    "version": "0.10.9",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sha3",
+    "status": "partial",
+    "evidence": "makoto/libraries/sha3/Kamotsu.toml — SHA3-224/256/384/512, Keccak-256 and incremental SHAKE128/256"
+  },
+  {
+    "crate": "sha3",
+    "version": "0.12.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sha3",
+    "status": "partial",
+    "evidence": "makoto/libraries/sha3/Kamotsu.toml — SHA3-224/256/384/512, Keccak-256 and incremental SHAKE128/256"
+  },
+  {
+    "crate": "shake",
+    "version": "0.1.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sha3",
+    "status": "partial",
+    "evidence": "makoto/libraries/sha3/Kamotsu.toml — SHAKE128 and SHAKE256 with successive reads"
+  },
+  {
+    "crate": "simdutf8",
+    "version": "0.1.5",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "simdutf8",
+    "status": "partial",
+    "evidence": "makoto/libraries/simdutf8/Kamotsu.toml — bounded UTF-8 validity and Rust differential tests; detailed error locations remain open"
+  },
+  {
+    "crate": "unicode-ident",
+    "version": "1.0.27",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "unicode_ident",
+    "status": "implemented",
+    "evidence": "makoto/libraries/unicode_ident/Kamotsu.toml — both XID predicates and Unicode version, exhaustive checked native comparison against unicode-ident 1.0.27"
+  }
+]

@@ -8911,6 +8911,7 @@ impl BlockStore {
             )?;
             self.restore_old_da_block_rewrite_stage(&stage)?;
         } else if marker == stage.new_marker {
+            self.confirm_commit_marker(&marker)?;
             self.promote_new_da_block_rewrite_stage(&stage)?;
             self.commit_marker_count = stage.new_marker.count;
             self.commit_marker_pending = None;
@@ -9109,6 +9110,62 @@ impl BlockStore {
         let marker = self.commit_marker_for_count(count)?;
         self.write_commit_marker_value(&marker)
     }
+    fn sync_commit_marker_file(path: &Path, parent: &Path) -> Result<()> {
+        let persisted = std::fs::OpenOptions::new()
+            .read(true)
+            // FlushFileBuffers requires write access on Windows, even after a synced rename.
+            .write(cfg!(windows))
+            .open(path)
+            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        persisted
+            .sync_all()
+            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        #[cfg(test)]
+        if FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| {
+            let count = remaining.get();
+            remaining.set(count.saturating_sub(1));
+            count > 0
+        }) {
+            return Err(Error::IO(
+                std::io::Error::other("injected commit-marker directory sync failure"),
+                parent.to_path_buf(),
+            ));
+        }
+        sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+        Ok(())
+    }
+
+    // A visible rename can precede a failed file or directory sync, even
+    // across a process restart. Confirm it before adopting a writable tip.
+    fn confirm_commit_marker(&mut self, expected: &BlockStoreCommitMarker) -> Result<()> {
+        let path = self.commit_marker_path();
+        let parent = path.parent().ok_or_else(|| {
+            Error::IO(
+                std::io::Error::new(ErrorKind::InvalidInput, "commit marker has no parent"),
+                path.clone(),
+            )
+        })?;
+        Self::sync_commit_marker_file(&path, parent)?;
+        if self.read_commit_marker()?.as_ref() != Some(expected) {
+            return Err(Error::IO(
+                std::io::Error::new(ErrorKind::InvalidData, "commit marker changed during sync"),
+                path,
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_synced_commit_marker(
+        &mut self,
+        expected: &BlockStoreCommitMarker,
+    ) -> Result<Option<BlockStoreCommitMarker>> {
+        let marker = self.read_commit_marker()?;
+        // §13.4 HC816 tests visibility without a confirmed sync.
+        if marker.as_ref() == Some(expected) && !cfg!(all(test, sumeragi_core_mutation = "HC816")) {
+            self.confirm_commit_marker(expected)?;
+        }
+        Ok(marker)
+    }
     fn write_commit_marker_value(&mut self, marker: &BlockStoreCommitMarker) -> Result<()> {
         let path = self.commit_marker_path();
         if path.as_os_str().is_empty() {
@@ -9201,16 +9258,7 @@ impl BlockStore {
         }
         self.maybe_fail_commit_marker_after_temp_sync(&temporary_path)?;
         std::fs::rename(&temporary_path, &path).map_err(|error| Error::IO(error, path.clone()))?;
-        let persisted = std::fs::OpenOptions::new()
-            .read(true)
-            // FlushFileBuffers requires write access on Windows, even after a synced rename.
-            .write(cfg!(windows))
-            .open(&path)
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        persisted
-            .sync_all()
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+        Self::sync_commit_marker_file(&path, parent)?;
         let readback = Self::read_bounded_commit_marker_bytes(&path)?.ok_or_else(|| {
             Error::IO(
                 std::io::Error::new(
@@ -9539,6 +9587,7 @@ impl BlockStore {
                 && matches!(secure_file_metadata::from_path(&temp), Err(error) if error.kind() == ErrorKind::NotFound)
             {
                 self.validate_commit_marker_tip(&marker, marker.count)?;
+                self.confirm_commit_marker(&marker)?;
                 self.commit_marker_count = marker.count;
                 return Ok(());
             }
@@ -9575,6 +9624,7 @@ impl BlockStore {
             let count = usize::try_from(marker.count)?;
             let hashes = self.read_block_hashes(0, count)?;
             Kura::validate_committed_block_prefix(self, &hashes, None)?;
+            self.confirm_commit_marker(marker)?;
         }
         let data_backed_count = self.data_backed_count(logical_count, hashes_count)?;
         if existing_marker.is_none()
@@ -9712,7 +9762,7 @@ impl BlockStore {
                 Ok(())
             }
             Err(publication_error) => {
-                let readback = match self.read_commit_marker() {
+                let readback = match self.read_synced_commit_marker(&expected_marker) {
                     Ok(readback) => readback,
                     Err(readback_error) => {
                         self.commit_marker_pending = None;
@@ -10842,7 +10892,7 @@ impl BlockStore {
                 self.write_commit_marker_value(&stage.new_marker)
             })();
             if let Err(publication_error) = publication_result {
-                let marker = match self.read_commit_marker() {
+                let marker = match self.read_synced_commit_marker(&stage.new_marker) {
                     Ok(marker) => marker,
                     Err(marker_error) => {
                         self.commit_marker_pending = None;
