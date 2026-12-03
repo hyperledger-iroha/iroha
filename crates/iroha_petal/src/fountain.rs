@@ -62,40 +62,57 @@ pub fn mix32(mut x: u32) -> u32 {
 /// single bit `id mod k`.
 #[must_use]
 pub fn mask_words(k: usize, crc: u32, id: u32) -> Vec<u32> {
-    let mut mask = vec![0u32; mask_len(k)];
     if (id as usize) < k {
+        let mut mask = vec![0u32; mask_len(k)];
         mask[id as usize / 32] = 1 << (id % 32);
         return mask;
     }
-    let seed = mix32(id.wrapping_mul(0x9E37_79B1) ^ crc ^ 0xA5A5_A5A5);
-    for (w, word) in mask.iter_mut().enumerate() {
-        *word = mix32(seed.wrapping_add((w as u32 + 1).wrapping_mul(0x9E37_79B9)));
-    }
-    let tail = k % 32;
-    if tail != 0 {
-        let last = mask.len() - 1;
-        mask[last] &= (1u32 << tail) - 1;
-    }
+    let mut mask: Vec<_> = repair_words(k, crc, id).collect();
     if mask.iter().all(|&w| w == 0) {
         let bit = id as usize % k;
-        mask[bit / 32] |= 1 << (bit % 32);
+        mask[bit / 32] = 1 << (bit % 32);
     }
     mask
 }
 
-/// Encodes atom `id` from the source atoms.
+/// Generates the first `k` repair coefficients before the zero-mask fallback.
+fn repair_words(k: usize, crc: u32, id: u32) -> impl Iterator<Item = u32> {
+    let seed = mix32(id.wrapping_mul(0x9E37_79B1) ^ crc ^ 0xA5A5_A5A5);
+    let word = move |w: usize| mix32(seed.wrapping_add((w as u32 + 1).wrapping_mul(0x9E37_79B9)));
+    let full = k / 32;
+    let tail = k % 32;
+    (0..full)
+        .map(word)
+        .chain((tail != 0).then(|| word(full) & ((1u32 << tail) - 1)))
+}
+
+/// Encodes atom `id` from the source atoms. Systematic atoms use a direct lookup.
+/// Repair atoms XOR the selected sources one mask word at a time.
+///
+/// # Panics
+/// Panics when `source` is empty.
 #[must_use]
 pub fn encode_atom(source: &[Atom], crc: u32, id: u32) -> Atom {
-    let mask = mask_words(source.len(), crc, id);
+    if let Some(atom) = source.get(id as usize) {
+        return *atom;
+    }
     let mut out = [0u8; ATOM_LEN];
-    for (index, atom) in source.iter().enumerate() {
-        if mask[index / 32] >> (index % 32) & 1 == 1 {
-            for (o, a) in out.iter_mut().zip(atom) {
+    let mut selected = 0u32;
+    for (w, mut bits) in repair_words(source.len(), crc, id).enumerate() {
+        selected |= bits;
+        while bits != 0 {
+            let index = w * 32 + bits.trailing_zeros() as usize;
+            for (o, a) in out.iter_mut().zip(&source[index]) {
                 *o ^= a;
             }
+            bits &= bits - 1;
         }
     }
-    out
+    if selected == 0 {
+        source[id as usize % source.len()]
+    } else {
+        out
+    }
 }
 
 struct Row {
@@ -242,6 +259,44 @@ mod tests {
             assert!(decoder.add_encoded(7, id as u32, *atom));
         }
         assert_eq!(reassemble(&decoder.solve().unwrap(), 100), data);
+    }
+
+    #[test]
+    fn encoded_atoms_match_the_dense_mask_product() {
+        let crc = 99;
+        for k in [1, 5, 31, 32, 33, 63, 64, 65, 257] {
+            let source = split_payload(&payload(k * ATOM_LEN, 42));
+            for id in (0..k as u32 + 80).chain([0x8000_0000, u32::MAX]) {
+                let mask = mask_words(k, crc, id);
+                let mut expected = [0; ATOM_LEN];
+                for (i, atom) in source.iter().enumerate() {
+                    if mask[i / 32] & (1 << (i % 32)) != 0 {
+                        for (dest, byte) in expected.iter_mut().zip(atom) {
+                            *dest ^= byte;
+                        }
+                    }
+                }
+                assert_eq!(encode_atom(&source, crc, id), expected, "k={k} id={id}");
+            }
+        }
+    }
+
+    #[test]
+    fn repair_coefficients_clip_the_tail_before_the_zero_mask_fallback() {
+        assert_eq!(
+            repair_words(65, 99, u32::MAX).collect::<Vec<_>>(),
+            [0xdd38_0c54, 0xabfa_a8ba, 1]
+        );
+        // The raw word for id 37 is 0x58a92da0, whose low five bits are zero.
+        assert_eq!(repair_words(5, 99, 37).collect::<Vec<_>>(), [0]);
+        assert_eq!(mask_words(5, 99, 37), [1 << 2]);
+        let source = split_payload(&payload(5 * ATOM_LEN, 7));
+        assert_eq!(encode_atom(&source, 99, 37), source[2]);
+
+        // A nonempty selection can also produce zero when two equal atoms cancel.
+        let equal = [[0xA5; ATOM_LEN]; 2];
+        assert_eq!(mask_words(2, 99, 8), [0b11]);
+        assert_eq!(encode_atom(&equal, 99, 8), [0; ATOM_LEN]);
     }
 
     #[test]

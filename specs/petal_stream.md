@@ -301,6 +301,10 @@ A payload of `len` bytes (1 ≤ `len` ≤ 2²⁴−1) is cut into `K = ⌈len / 
   replaced by a GF(2)-linear generator such as xorshift: all masks would then lie in a subspace of
   dimension ≤ 32 and the code could never complete for `K > 32`.
 
+The Rust sender copies a systematic atom directly. For a repair atom it consumes one mask word
+at a time, XORing the source at each set bit and clearing that bit with `word & (word − 1)`.
+It tracks whether any bit was set so that selected atoms which XOR to zero still encode as zero.
+
 A receiver recovers the payload by Gaussian elimination over GF(2) once it holds `K` linearly
 independent atoms; about `K + 2` random atoms suffice. Verification is by the payload CRC-32C.
 
@@ -508,8 +512,9 @@ The reference algorithm, which the golden captures are calibrated to:
       The centroid's canvas offset `(eₐ cos θ − e_b sin θ, eₐ sin θ + e_b cos θ)` is fitted, per axis, by the least-squares
       cubic in `x = (X − 512)/384`, `y = (Y − 512)/384` at the cell centres `(X, Y)`, with the monomials
       `1, x, y, x², xy, y², x³, x²y, xy², y³` (normal equations summed in sample order, 10⁻⁶ added to the diagonal,
-      Gauss–Jordan elimination with partial pivoting, a pivot below 10⁻¹² skipping its column). Every carrier's window is then
-      sampled centred on its cell centre plus the fitted offset, and normalised.
+      Gauss–Jordan elimination with partial pivoting, a pivot below 10⁻¹² skipping its column). Each corrected window is
+      sampled at its cell centre plus the fitted offset and normalised. The blur fit needs only the sampled carriers and
+      their lit carrier neighbours. The remaining windows can wait until the fitted blur passes step 6.
    4. *Templates and kernels.* The template of blur `σ` (`σ = 1.0, 1.4, 1.9, 2.5, 3.2, 4.0` canvas units) is the unturned
       petal of §2.3 tabulated on 73 × 73 cells: cell `(i, j)` covers `along = −9 + i/4`, `across = −9 + j/4`, and its coverage is
       the share of the 4 × 4 points `(along + (m − 1.5)/16, across + (n − 1.5)/16)` inside the petal. The coverage is blurred by
@@ -518,7 +523,8 @@ The reference algorithm, which the golden captures are calibrated to:
       0 outside `−9 ≤ along, across < 9`. The *kernel* of turn position `p` is the template on the window grid turned by
       `φ = π·p/4`, weighted: `w(a, b) · T(a cos φ + b sin φ, −a sin φ + b cos φ)` with `w(a, b) = exp(−(a² + b²) / (2·3.6²))`.
       A window's *score* for `p` is the sum of window × kernel; its best position is the highest score (ties to the lower `p`),
-      and its *lead* is the best score minus the next highest.
+      and its *lead* is the best score minus the next highest. The Rust reader tabulates the four rotated templates and
+      accumulates all four scores in one pass over the window, summing each in grid order.
    5. *Neighbours.* The lit cells (of decoded sectors) within 19 units of a carrier, itself excluded, are its neighbours. A
       neighbour is modelled by the template turned to its own axis (its outward direction plus its turn, 0 when it carries
       none), added to or subtracted from a window at the grid points within 9.5 units of the neighbour's centre.
