@@ -110,8 +110,8 @@ and `five_kind_signed_delta_backing_sizes` reproduce the component comparisons.
 
 The two-wallet release test compares complete operations under fixed entropy. On
 the signed bundle above, all eight completion lengths and digests at
-`521f7d5565` matched `a2ba6e9e8c`. The control lifecycle reproduced all 21 reference completions
-in order, including both 10,231-byte Payments.
+`521f7d5565` matched `a2ba6e9e8c`. The control lifecycle reproduced all 21
+reference completions in order, including both 10,231-byte Payments.
 
 The primary prover writes each field element directly into its slot in the
 public witness layout. Its first-phase preview copies only rows touched by
@@ -129,13 +129,13 @@ The test models warm-phone live memory by adding peak live allocation growth
 and stored tapes to a 410,636,288-byte starting footprint. The test ceiling
 is 686,335,360 bytes.
 
-| Modeled live peak | `a2ba6e9e8c` | `521f7d5565` |
-| --- | ---: | ---: |
-| Bootstrap | 592,566,439 B | 542,601,991 B |
-| Control | 587,273,905 B | 544,456,488 B |
-| Send | 550,824,415 B | 495,618,486 B |
-| Receive | 601,314,644 B | 553,912,492 B |
-| ArchiveSent | 633,346,071 B | 613,936,345 B |
+| Modeled live peak | `a2ba6e9e8c` | `521f7d5565` | `9f22fe3d1e` |
+| --- | ---: | ---: | ---: |
+| Bootstrap | 592,566,439 B | 542,601,991 B | 542,601,991 B |
+| Control | 587,273,905 B | 544,456,488 B | 544,456,488 B |
+| Send | 550,824,415 B | 495,618,486 B | 495,618,486 B |
+| Receive | 601,314,644 B | 553,912,492 B | 551,590,615 B |
+| ArchiveSent | 633,346,071 B | 613,936,345 B | 597,966,767 B |
 
 Fresh-process replays used the same retained capsule, signed bundle and
 entropy, with eight Rayon workers. Each number is the mean of four runs per
@@ -151,13 +151,55 @@ CPU also covers installation and resume. The shared Mac's load varied across run
 Each pair compares `a2ba6e9e8c` with `521f7d5565` in that order. The
 730,144,440-byte physical phone limit requires a measurement on the device.
 
-The next placement change exploits two properties of the public layout.
+The placement change in `9f22fe3d1e` uses two properties of the public layout.
 Copies of a constraint block have identical occupied offsets, so each copy
 can continue the aligned search where its predecessor stopped. For witness
 rows, tightening the row budget preserves the earliest admissible placement
 or rules out every placement at that step. The builder therefore tries each
 geometry once, combines adjacent stripe masks as the width doubles, and
 releases the placement buffers before allocating indexed witness rows.
+
+With the same compiler settings and dependencies as the `521f7d5565`
+measurement, the eight finalizations retired 2.999 trillion instructions,
+down 2.18%. BLAKE3 digests of the primary and secondary proof bytes matched
+at all 17 logged proof pairs. All eight wallet completions and all 21
+lifecycle completions matched the reference lengths and digests.
+
+In the allocation trace, primary construction fell from 137.8 to 122.1 MB
+of live growth for Receive and from 197.8 to 175.7 MB for ArchiveSent.
+Live memory now peaks during the secondary proof for
+Receive and the primary proof for ArchiveSent.
+
+A separate set of four sequential pairs per operation compared
+`521f7d5565` with `9f22fe3d1e` under the same replay protocol. The table
+reports means. Every pair retired fewer process instructions, averaging
+2.67% fewer for Receive and 2.41% fewer for ArchiveSent. Elapsed time and
+resident memory varied with the shared Mac's load. ArchiveSent finalization
+ranged from 9.45% faster to 59.84% slower across pairs.
+
+| Operation | Finalization wall, s | Process wall, s | Process CPU, s | Kernel peak footprint, MB | Sampled peak RSS, MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Receive | 31.51 → 30.81 | 38.49 → 37.50 | 77.455 → 77.645 | 537.19 → 526.78 | 697.50 → 650.44 |
+| ArchiveSent | 33.40 → 35.67 | 41.52 → 43.76 | 89.358 → 88.785 | 601.66 → 625.98 | 849.95 → 871.43 |
+
+To compare under simultaneous load, eight further pairs per operation
+ran both binaries together, each with eight workers. The harness launched
+each binary first four times. All 32 completions matched. Finalization and whole-process
+wall time fell in every pair. Median paired reductions were 4.37% and 4.04%
+for Receive, and 4.11% and 3.25% for ArchiveSent. Mean kernel peak footprint
+rose from 435.57 to 437.29 MB and from 523.26 to 534.81 MB respectively.
+The live allocation savings therefore give no reliable estimate of the
+change in physical footprint.
+
+The original timing fixture binds its signed manifest to the test network
+whose ID starts with `F6F003A5`. At `b8a14c8a12`, the explicit-parameter
+fixture creates network `3573757E…`. Both placement implementations reject
+the original manifest on that network. For the merged comparison,
+`qualify_wallet_program_release_from_compiled_bundle` produced a separate
+software fixture for the new genesis using the same program bundle. With
+network, manifest, wallet inputs and entropy fixed within each comparison,
+both placers reproduced the same primary and secondary proof digests, all
+29 completion digests and both 10,231-byte Payments on each network.
 
 The five-family bundle used for the November 23 device run was 6,973,167 bytes and had SHA-256
 `968f70cceba4ca9e7b249ffbb69f559d2a5d0bbc77179ee74effa8c14ee4f980`.
