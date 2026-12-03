@@ -2551,7 +2551,7 @@
   "crates/iroha_data_model/src/sumeragi_amx/state.rs::pub fn expire_one": "8796ad30e97e5b01b436e61205d75306dd0d076b153f5bc856a2b4a6053928d9",
   "crates/iroha_data_model/src/sumeragi_amx/state.rs::pub fn register_dataspace": "07e658aeb2418b0ac5c4bae4833cea056ee55e512ecc89056832f3bb22d85d78",
   "crates/iroha_data_model/src/sumeragi_amx/state.rs::pub fn relay_prepared": "7aaa09c9a9d7e17f0659c153cb2774d1b4850d14c04441799a643ef18b31c112",
-  "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::pub(super) fn apply_handoff_retaining_evicted": "03fe17857813252fa950b0ed805b8cff48bb5932740a9a347089ca60ced9580d",
+  "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::pub(super) fn apply_handoff_retaining_evicted": "9d5517d804d8d1cfe27bbdf33c0435d6677474c07ec9089ab9e26b1be8d24fc1",
   "crates/iroha_data_model/src/validation_fee.rs::fn validate_registry_entry_authorization(": "6007ce2d71719be7324c9a1f2dd4f9e853478c599c4f6c742d692a95be5e0f4e",
   "crates/iroha_data_model/src/validation_fee.rs::impl ValidationFeeParliamentAuthorizationV1": "d03e0e64f98cfb529f7d963324d6c39b5ea6774992b4cd88765c4ededf3f986e",
   "crates/iroha_data_model/src/validation_fee.rs::impl ValidationFeeParliamentAuthorizationV1 {": "d03e0e64f98cfb529f7d963324d6c39b5ea6774992b4cd88765c4ededf3f986e",
