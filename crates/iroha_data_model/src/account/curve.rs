@@ -17,6 +17,8 @@ impl CurveId {
     pub const MLDSA: Self = Self(2);
     /// Identifier for ML-DSA-87 controllers.
     pub const MLDSA87: Self = Self(16);
+    /// Identifier for Aigis-Sig2-SM3 controllers.
+    pub const AIGIS_SIG2_SM3: Self = Self(17);
     /// Identifier for GOST R 34.10-2012 256-bit curve, param set A.
     pub const GOST_256_A: Self = Self(10);
     /// Identifier for GOST R 34.10-2012 256-bit curve, param set B.
@@ -40,6 +42,7 @@ impl CurveId {
             Algorithm::BlsSmall => Self::BLS_SMALL,
             Algorithm::MlDsa => Self::MLDSA,
             Algorithm::MlDsa87 => Self::MLDSA87,
+            Algorithm::AigisSig2Sm3 => Self::AIGIS_SIG2_SM3,
             Algorithm::Gost3410_2012_256ParamSetA => Self::GOST_256_A,
             Algorithm::Gost3410_2012_256ParamSetB => Self::GOST_256_B,
             Algorithm::Gost3410_2012_256ParamSetC => Self::GOST_256_C,
@@ -63,6 +66,7 @@ impl CurveId {
             5 => Algorithm::BlsSmall,
             2 => Algorithm::MlDsa,
             16 => Algorithm::MlDsa87,
+            17 => Algorithm::AigisSig2Sm3,
 
             10 => Algorithm::Gost3410_2012_256ParamSetA,
 
@@ -91,6 +95,7 @@ impl TryFrom<u8> for CurveId {
             5 => Ok(Self::BLS_SMALL),
             2 => Ok(Self::MLDSA),
             16 => Ok(Self::MLDSA87),
+            17 => Ok(Self::AIGIS_SIG2_SM3),
 
             10 => Ok(Self::GOST_256_A),
 
@@ -124,7 +129,7 @@ mod tests {
     use super::*;
     #[test]
     fn every_canonical_algorithm_has_one_feature_independent_curve() {
-        let published = [1, 4, 3, 5, 2, 10, 11, 12, 13, 14, 15, 16];
+        let published = [1, 4, 3, 5, 2, 10, 11, 12, 13, 14, 15, 16, 17];
         assert_eq!(Algorithm::ALL.len(), published.len());
         for (&algorithm, expected) in Algorithm::ALL.iter().zip(published) {
             let curve = CurveId::from_algorithm(algorithm);

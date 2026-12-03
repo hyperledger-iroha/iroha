@@ -323,7 +323,7 @@ does not claim direct live SWIFT, Fedwire, SEPA, or CSD network connectivity.
   original's business transaction hash comes from `business_settlement.transaction_hash`.
   A populated native payment additionally requires `iroha-verify-iso-native-payment`
   from the matching Torii revision on `PATH`. Install it with
-  `cargo install --locked --path crates/iroha_torii --bin iroha-verify-iso-native-payment`.
+  `cargo install --locked --path crates/iroha_torii --features iso-native-payment-verifier --bin iroha-verify-iso-native-payment`.
   It reads the payment from standard input and checks its typed Norito projections
   with the journal recovery decoder. A context update can advance the record time
   while the last status transition retains its original timestamp, status, detail,

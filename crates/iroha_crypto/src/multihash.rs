@@ -327,6 +327,8 @@ mod digest_function_public {
     // Provisional multicodec for ML‑DSA (Dilithium3) public keys; align with upstream when assigned.
     const ML_DSA_DILITHIUM3_PK: DigestFunction = 0xee;
     const ML_DSA_87_PK: DigestFunction = 0x1212;
+    // Iroha private-use multicodec for the Aigis-Sig2-SM3 public key.
+    const AIGIS_SIG2_SM3_PK: DigestFunction = 0x300011;
     // Provisional multicodec assignments for TC26 parameter sets; replace with canonical codes once allocated.
     const GOST_3410_2012_256_A: DigestFunction = 0x1200;
     const GOST_3410_2012_256_B: DigestFunction = 0x1201;
@@ -345,6 +347,7 @@ mod digest_function_public {
             BLS12_381_G2 => Algorithm::BlsSmall,
             ML_DSA_DILITHIUM3_PK => Algorithm::MlDsa,
             ML_DSA_87_PK => Algorithm::MlDsa87,
+            AIGIS_SIG2_SM3_PK => Algorithm::AigisSig2Sm3,
             GOST_3410_2012_256_A => Algorithm::Gost3410_2012_256ParamSetA,
             GOST_3410_2012_256_B => Algorithm::Gost3410_2012_256ParamSetB,
             GOST_3410_2012_256_C => Algorithm::Gost3410_2012_256ParamSetC,
@@ -364,6 +367,7 @@ mod digest_function_public {
             Algorithm::Secp256k1 => SECP_256_K1,
             Algorithm::MlDsa => ML_DSA_DILITHIUM3_PK,
             Algorithm::MlDsa87 => ML_DSA_87_PK,
+            Algorithm::AigisSig2Sm3 => AIGIS_SIG2_SM3_PK,
             Algorithm::Gost3410_2012_256ParamSetA => GOST_3410_2012_256_A,
             Algorithm::Gost3410_2012_256ParamSetB => GOST_3410_2012_256_B,
             Algorithm::Gost3410_2012_256ParamSetC => GOST_3410_2012_256_C,
@@ -383,6 +387,8 @@ mod digest_function_private {
     // Provisional multicodec for ML‑DSA (Dilithium3) private keys; align with upstream when assigned.
     const ML_DSA_DILITHIUM3_SK: DigestFunction = 0x130b;
     const ML_DSA_87_SK: DigestFunction = 0x1319;
+    // Iroha private-use multicodec for the Aigis-Sig2-SM3 private seed.
+    const AIGIS_SIG2_SM3_SK: DigestFunction = 0x300012;
     // Provisional multicodec assignments for TC26 private keys.
     const GOST_3410_2012_256_A: DigestFunction = 0x130c;
     const GOST_3410_2012_256_B: DigestFunction = 0x130d;
@@ -401,6 +407,7 @@ mod digest_function_private {
             BLS12_381_G2 => Algorithm::BlsSmall,
             ML_DSA_DILITHIUM3_SK => Algorithm::MlDsa,
             ML_DSA_87_SK => Algorithm::MlDsa87,
+            AIGIS_SIG2_SM3_SK => Algorithm::AigisSig2Sm3,
             GOST_3410_2012_256_A => Algorithm::Gost3410_2012_256ParamSetA,
             GOST_3410_2012_256_B => Algorithm::Gost3410_2012_256ParamSetB,
             GOST_3410_2012_256_C => Algorithm::Gost3410_2012_256ParamSetC,
@@ -417,6 +424,7 @@ mod digest_function_private {
             Algorithm::Secp256k1 => SECP_256_K1,
             Algorithm::MlDsa => ML_DSA_DILITHIUM3_SK,
             Algorithm::MlDsa87 => ML_DSA_87_SK,
+            Algorithm::AigisSig2Sm3 => AIGIS_SIG2_SM3_SK,
             Algorithm::Gost3410_2012_256ParamSetA => GOST_3410_2012_256_A,
             Algorithm::Gost3410_2012_256ParamSetB => GOST_3410_2012_256_B,
             Algorithm::Gost3410_2012_256ParamSetC => GOST_3410_2012_256_C,

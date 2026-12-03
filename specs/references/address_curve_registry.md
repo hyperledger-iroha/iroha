@@ -6,7 +6,7 @@ description: Canonical account-controller identities, committed admission policy
 # Account Curve Registry
 
 `iroha_crypto::Algorithm::ALL` and `account::curve::CurveId` define the same
-12 first-release signing identities in every build. Algorithm wire tags and
+13 first-release signing identities in every build. Algorithm wire tags and
 account curve IDs are different mappings; `CurveId::from_algorithm` is total.
 Optional backends do not remove identities from binary decoding, JSON names,
 address tags, or schema metadata. Unknown curve IDs still fail with
@@ -26,6 +26,17 @@ address tags, or schema metadata. Unknown curve IDs still fail with
 | `0x0E` | `gost3410-2012-512-paramset-b` | `gost` | 128 | 128 |
 | `0x0F` | `sm2` | `sm` | 2 + DistID bytes + 65 | 64 |
 | `0x10` | `ml-dsa-87` | `pqc` for private-key operations and verification | 2592 | 4627 |
+| `0x11` | `aigis-sig2-sm3` | `pqc` for private-key operations and verification | 1312 | 2445 |
+
+`aigis-sig2-sm3` is Chinese-designed Aigis-Sig parameter set 2 with PQMagic's SM3
+expansion and empty signing context. The account wire tag is 12. The Iroha
+private-use multicodecs are `0x300011` for public keys and `0x300012` for the
+32-byte private key-generation seed. Importing a private seed uses it directly.
+The generic seeded key generator first applies HKDF-SHA-512 with salt
+`iroha:aigis-sig2-sm3:keygen:v1` and info `iroha:aigis-sig2-sm3:keypair`.
+Generate an account with `kagami crypto --algorithm aigis-sig2-sm3 --out-dir ./aigis-account`. Add
+`--allowed-signing aigis-sig2-sm3` when authoring a genesis policy that permits it.
+
 
 The algorithm wire tag for `ml-dsa-87` is 11. Its public multicodec is
 `0x1212` and its expanded private-key multicodec is `0x1319`. Selecting

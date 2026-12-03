@@ -108,7 +108,12 @@ fn signature_geometry_and_batch_errors_remain_deterministic() {
                 Err(Rejection::Signature)
             );
             assert_eq!(
-                crate::pqc_verify_batch_deterministic(&[b""], &[signature], &[&key], [0; 32]),
+                crate::pqc_verify_batch_deterministic(
+                    crate::MlDsaSuite::MlDsa65,
+                    &[b""],
+                    &[signature],
+                    &[&key]
+                ),
                 Err(Error::BadSignature)
             );
         }
@@ -123,19 +128,65 @@ fn signature_geometry_and_batch_errors_remain_deterministic() {
                 Err(Rejection::UnsupportedImplementation(original))
             );
             assert_eq!(
-                crate::pqc_verify_batch_deterministic(&[b""], &[signature], &[&key], [0; 32]),
+                crate::pqc_verify_batch_deterministic(
+                    crate::MlDsaSuite::MlDsa65,
+                    &[b""],
+                    &[signature],
+                    &[&key]
+                ),
                 Err(Error::UnsupportedImplementation(original))
             );
         }
     }
     assert!(matches!(
-        crate::pqc_verify_batch_deterministic(&[], &[], &[], [0; 32]),
+        crate::pqc_verify_batch_deterministic(crate::MlDsaSuite::MlDsa65, &[], &[], &[]),
         Err(Error::BadSignature)
     ));
     assert!(matches!(
-        crate::pqc_verify_batch_deterministic(&[b""], &[], &[&key], [0; 32]),
+        crate::pqc_verify_batch_deterministic(crate::MlDsaSuite::MlDsa65, &[b""], &[], &[&key]),
         Err(Error::BadSignature)
     ));
+}
+
+#[cfg(not(feature = "pqc"))]
+#[test]
+fn batch_unavailable_reports_the_selected_suite_after_key_admission() {
+    use crate::{MlDsaSuite, pqc_verify_aggregate, pqc_verify_batch_deterministic};
+    for (suite, expected) in [
+        (
+            MlDsaSuite::MlDsa44,
+            Error::UnsupportedMlDsaSuite(MlDsaSuite::MlDsa44),
+        ),
+        (
+            MlDsaSuite::MlDsa65,
+            Error::UnsupportedImplementation(UnsupportedImplementation {
+                algorithm: Algorithm::MlDsa,
+                operation: CryptoOperation::VerifySignature,
+            }),
+        ),
+        (
+            MlDsaSuite::MlDsa87,
+            Error::UnsupportedImplementation(UnsupportedImplementation {
+                algorithm: Algorithm::MlDsa87,
+                operation: CryptoOperation::VerifySignature,
+            }),
+        ),
+    ] {
+        let key = vec![1; suite.public_key_len()];
+        let zeros = vec![0; key.len()];
+        for verify in [pqc_verify_batch_deterministic, pqc_verify_aggregate] {
+            for invalid in [&zeros[..], &key[..key.len() - 1]] {
+                assert_eq!(
+                    verify(suite, &[b""], &[b""], &[invalid]),
+                    Err(Error::BadSignature)
+                );
+            }
+            assert_eq!(
+                verify(suite, &[b""], &[b""], &[&key]).unwrap_err(),
+                expected
+            );
+        }
+    }
 }
 
 #[test]

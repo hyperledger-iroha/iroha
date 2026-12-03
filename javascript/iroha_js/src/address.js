@@ -136,6 +136,16 @@ function validatePublicKeyShapeForCurve(curveId, keyBytes, context = "public key
       { details: { curveId: entry.id, length: keyBytes.length, expectedLength } },
     );
   }
+  if (entry.id === CurveId.AIGIS_SIG2_SM3) {
+    const coefficients = keyBytes.subarray(32);
+    if (coefficients.some((byte) => byte > 236) || coefficients.every((byte) => byte === 0)) {
+      throw new AccountAddressError(
+        AccountAddressErrorCode.INVALID_PUBLIC_KEY,
+        `invalid ${entry.algorithm} ${context}: invalid public polynomial`,
+        { details: { curveId: entry.id } },
+      );
+    }
+  }
   if ((entry.id === CurveId.MLDSA || entry.id === CurveId.MLDSA87) && keyBytes.every((byte) => byte === 0)) {
     throw new AccountAddressError(
       AccountAddressErrorCode.INVALID_PUBLIC_KEY,

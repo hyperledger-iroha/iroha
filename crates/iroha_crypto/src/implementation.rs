@@ -75,7 +75,7 @@ impl std::error::Error for UnsupportedImplementation {}
 impl Algorithm {
     /// Require a local implementation without changing protocol identity or policy validity.
     ///
-    /// ML-DSA public-key encoding can be validated without its optional native
+    /// ML-DSA and Aigis-Sig public-key encodings can be validated without the optional native
     /// signing/verifying implementation. Every other operation requires that backend.
     ///
     /// # Errors
@@ -86,7 +86,7 @@ impl Algorithm {
     ) -> Result<(), UnsupportedImplementation> {
         let available = match self {
             Self::Ed25519 | Self::Secp256k1 => true,
-            Self::MlDsa | Self::MlDsa87 => {
+            Self::MlDsa | Self::MlDsa87 | Self::AigisSig2Sm3 => {
                 matches!(operation, CryptoOperation::ParsePublicKey) || cfg!(feature = "pqc")
             }
             Self::BlsNormal | Self::BlsSmall => cfg!(feature = "bls"),

@@ -263,6 +263,26 @@
           "Check signature framing and verify the ML-DSA-87 relation over the signed message."
         ]
       }
+    },
+    {
+      "id": 17,
+      "hex": "0x11",
+      "algorithm": "aigis-sig2-sm3",
+      "status": "registered",
+      "feature": "pqc",
+      "public_key_encoding": "32-byte matrix seed followed by 1280 rounded coefficients",
+      "signature_encoding": "2445-byte Aigis-Sig2-SM3 detached signature",
+      "notes": [
+        "Ordinary account admission requires explicit selection in the committed crypto policy."
+      ],
+      "validation": {
+        "public_key_bytes": 1312,
+        "signature_bytes": 2445,
+        "checks": [
+          "Validate the public polynomial coefficients and reject an all-zero polynomial vector.",
+          "Verify the Aigis-Sig2 relation with the SM3 transcript and empty context."
+        ]
+      }
     }
   ],
   "identity_source": "iroha_crypto::Algorithm::ALL and iroha_data_model::account::curve::CurveId",

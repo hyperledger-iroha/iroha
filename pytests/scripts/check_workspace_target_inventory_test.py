@@ -40,6 +40,19 @@ def test_musubi_fixture_owner_is_declared_but_never_default() -> None:
     assert target not in TARGET_INVENTORY.resolved_default_bins(metadata)
 
 
+def test_iso_payment_verifier_is_available_to_operators_and_notary_tests() -> None:
+    metadata = TARGET_INVENTORY.load_metadata(ROOT)
+    owner = ("iroha_torii", "iroha-verify-iso-native-payment")
+    package = next(package for package in metadata["packages"] if package["name"] == owner[0])
+    binary = next(target for target in package["targets"] if target["name"] == owner[1])
+    feature = "iso-native-payment-verifier"
+
+    assert binary["required-features"] == [feature]
+    assert package["features"][feature] == []
+    assert feature in package["features"]["test-fixtures"]
+    assert owner not in TARGET_INVENTORY.resolved_default_bins(metadata)
+
+
 def test_external_software_signer_is_declared_but_never_default() -> None:
     metadata = TARGET_INVENTORY.load_metadata(ROOT)
     target = ("irohad", "sorafs_external_software_signer")

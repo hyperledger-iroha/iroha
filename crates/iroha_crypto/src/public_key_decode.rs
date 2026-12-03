@@ -21,6 +21,7 @@ pub fn validate(algorithm: Algorithm, payload: &[u8]) -> Result<(), Error> {
             signature::secp256k1::EcdsaSecp256k1Sha256::validate_public_key_for_decode(payload)
                 .is_ok()
         }
+        Algorithm::AigisSig2Sm3 => super::public_key_structural_envelope_reason(algorithm, payload).is_ok(),
         Algorithm::MlDsa => {
             signature::mldsa::validate_public_key(signature::mldsa::Parameters::Dsa65, payload)
                 .is_ok()

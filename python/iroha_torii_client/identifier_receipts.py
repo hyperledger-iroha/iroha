@@ -41,6 +41,7 @@ _IDENTIFIER_PUBLIC_KEY_MULTICODEC = {
     0xED: "ed25519",
     0xEE: "ml-dsa",
     0x1212: "ml-dsa-87",
+    0x300011: "aigis-sig2-sm3",
     0xEA: "bls_normal",
     0xE7: "secp256k1",
     0xEB: "bls_small",

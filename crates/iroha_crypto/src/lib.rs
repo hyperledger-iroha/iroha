@@ -32,6 +32,7 @@ mod merkle;
 mod merkle_map;
 #[cfg(feature = "pqc")]
 mod mldsa_seed;
+pub use soranet_pq::MlDsaSuite;
 /// ML-DSA-65 typed-key operations with the shared portable `AArch64` fallback.
 #[cfg(feature = "pqc")]
 pub use soranet_pq::{sign_mldsa65_detached, verify_mldsa65_detached};
@@ -272,6 +273,10 @@ pub const ML_DSA_87_PUBLIC_KEY_BYTES: usize = 2_592;
 pub const ML_DSA_87_SIGNATURE_BYTES: usize = 4_627;
 /// Length of an expanded FIPS 204 ML-DSA-87 private key.
 pub const ML_DSA_87_SECRET_KEY_BYTES: usize = 4_896;
+/// Encoded Aigis-Sig2-SM3 public key length.
+pub const AIGIS_SIG2_PUBLIC_KEY_BYTES: usize = iroha_aigis::PUBLIC_KEY_BYTES;
+/// Detached Aigis-Sig2-SM3 signature length.
+pub const AIGIS_SIG2_SIGNATURE_BYTES: usize = iroha_aigis::SIGNATURE_BYTES;
 /// Protocol-wide ceiling for the raw payload of any canonical public key.
 ///
 /// This excludes the one-byte algorithm tag stored by [`PublicKey`]. The
@@ -316,6 +321,7 @@ fn public_key_structural_envelope_reason(
         }
         Algorithm::MlDsa => exact_len(ML_DSA_65_PUBLIC_KEY_BYTES),
         Algorithm::MlDsa87 => exact_len(ML_DSA_87_PUBLIC_KEY_BYTES),
+        Algorithm::AigisSig2Sm3 => iroha_aigis::valid_public_key(payload).then_some(()).ok_or("invalid Aigis-Sig2-SM3 public key"),
         Algorithm::BlsNormal => exact_len(48),
         Algorithm::BlsSmall => exact_len(96),
         Algorithm::Gost3410_2012_256ParamSetA
@@ -418,6 +424,8 @@ impl KeyPair {
                 secp256k1::EcdsaSecp256k1Sha256::try_keypair(KeyGenOption::Random).map(Into::into)
             }
             #[cfg(feature = "pqc")]
+            Algorithm::AigisSig2Sm3 => signature::aigis::random_keypair(),
+            #[cfg(feature = "pqc")]
             Algorithm::MlDsa | Algorithm::MlDsa87 => mldsa_seed::derivation::random_keypair(
                 MlDsaParameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm"),
             )
@@ -454,7 +462,7 @@ impl KeyPair {
                 Self::from_private_key(private_key)
             }
             #[cfg(not(feature = "pqc"))]
-            Algorithm::MlDsa | Algorithm::MlDsa87 => Err(Error::UnsupportedImplementation(
+            Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3 => Err(Error::UnsupportedImplementation(
                 UnsupportedImplementation {
                     algorithm,
                     operation: CryptoOperation::GenerateKeyPair,
@@ -545,6 +553,8 @@ impl KeyPair {
                     .map(Into::into)
             }
             #[cfg(feature = "pqc")]
+            Algorithm::AigisSig2Sm3 => signature::aigis::keypair_from_seed(Zeroizing::new(seed)),
+            #[cfg(feature = "pqc")]
             Algorithm::MlDsa | Algorithm::MlDsa87 => {
                 let parameters =
                     MlDsaParameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm");
@@ -587,7 +597,7 @@ impl KeyPair {
                 Self::from_private_key(private_key)
             }
             #[cfg(not(feature = "pqc"))]
-            Algorithm::MlDsa | Algorithm::MlDsa87 => {
+            Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3 => {
                 let _secret_seed = Zeroizing::new(seed);
                 Err(Error::UnsupportedImplementation(
                     UnsupportedImplementation {
@@ -747,6 +757,10 @@ impl KeyPair {
             return KeyPair::new(public_key, private_key);
         }
         let public_key = PublicKey::from_private_key(&private_key)?;
+        #[cfg(feature = "pqc")]
+        if private_key.algorithm() == Algorithm::AigisSig2Sm3 {
+            return Ok(Self { public_key, private_key });
+        }
         #[cfg(feature = "sm")]
         if private_key.algorithm() == Algorithm::Sm2 {
             // SM2 derivation already produces the canonical point for this scalar and DistID.
@@ -832,6 +846,7 @@ impl From<(bls::BlsSmallPublicKey, bls::BlsSmallPrivateKey)> for KeyPair {
 )]
 enum PublicKeyMaterial<'a> {
     MlDsa(MlDsaParameters, &'a [u8]),
+    AigisSig2Sm3(&'a [u8]),
     #[cfg(feature = "gost")]
     Gost {
         algorithm: Algorithm,
@@ -844,6 +859,7 @@ enum PublicKeyMaterial<'a> {
 impl PublicKeyMaterial<'_> {
     fn into_public_key(self) -> PublicKey {
         match self {
+            Self::AigisSig2Sm3(bytes) => PublicKey(PublicKeyCompact::new(Algorithm::AigisSig2Sm3, bytes)),
             Self::MlDsa(parameters, bytes) => {
                 PublicKey(PublicKeyCompact::new(parameters.algorithm(), bytes))
             }
@@ -885,6 +901,10 @@ fn parse_public_key_material(
         }
         Algorithm::Secp256k1 => {
             secp256k1::EcdsaSecp256k1Sha256::parse_public_key(payload).map(PublicKeyFull::Secp256k1)
+        }
+        Algorithm::AigisSig2Sm3 => {
+            validate_public_key_structural_envelope(algorithm, payload)?;
+            return Ok(PublicKeyMaterial::AigisSig2Sm3(payload));
         }
         Algorithm::MlDsa | Algorithm::MlDsa87 => {
             let parameters =
@@ -1309,38 +1329,58 @@ pub fn secp256k1_verify_batch_deterministic(
         seed32,
     )
 }
-/// Deterministic ML-DSA-65 batch verification wrapper.
-/// Verifies each signature independently.
+/// Verify a nonempty batch of detached FIPS 204 signatures for the selected suite.
+/// Select [`MlDsaSuite::MlDsa44`], [`MlDsaSuite::MlDsa65`], or [`MlDsaSuite::MlDsa87`].
+/// Each signature is checked against its corresponding message and key with an empty context.
 ///
 /// # Errors
-/// Returns [`Error::BadSignature`] when the input is empty, the input lengths differ,
-/// or when signature validation fails. Returns [`Error::UnsupportedImplementation`]
-/// when a structurally valid ML-DSA key requires an unavailable verifier.
+/// Returns [`Error::BadSignature`] for empty or mismatched inputs, malformed keys, or
+/// invalid signatures. A valid key with a disabled verifier yields a capability error.
 pub fn pqc_verify_batch_deterministic(
+    suite: MlDsaSuite,
     messages: &[&[u8]],
     signatures: &[&[u8]],
     public_keys: &[&[u8]],
-    _seed32: [u8; 32],
 ) -> Result<(), Error> {
     if messages.is_empty()
-        || !(messages.len() == signatures.len() && signatures.len() == public_keys.len())
+        || messages.len() != signatures.len()
+        || messages.len() != public_keys.len()
     {
         return Err(Error::BadSignature);
     }
-    for ((message, signature), public_key) in messages.iter().zip(signatures).zip(public_keys) {
-        signature::mldsa::verify(MlDsaParameters::Dsa65, public_key, signature, message).map_err(
-            |error| match error {
-                #[cfg(not(feature = "pqc"))]
-                signature::mldsa::Rejection::UnsupportedImplementation(original) => {
-                    Error::UnsupportedImplementation(original)
-                }
-                signature::mldsa::Rejection::Key(_) => Error::BadSignature,
-                #[cfg(any(feature = "pqc", test))]
-                signature::mldsa::Rejection::Signature => Error::BadSignature,
-            },
-        )?;
+    #[cfg(feature = "pqc")]
+    {
+        for ((message, signature), key) in messages.iter().zip(signatures).zip(public_keys) {
+            // Keep malformed widths on the same allocation-free rejection path as invalid signatures.
+            if key.len() != suite.public_key_len() || signature.len() != suite.signature_len() {
+                return Err(Error::BadSignature);
+            }
+            soranet_pq::verify_mldsa(suite, key, &[], message, signature)
+                .map_err(|_| Error::BadSignature)?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    #[cfg(not(feature = "pqc"))]
+    {
+        // As for individual verification, reject a malformed key before reporting
+        // that its signature relation is unavailable.
+        let key = public_keys[0];
+        if key.len() != suite.public_key_len() || key.iter().all(|&byte| byte == 0) {
+            return Err(Error::BadSignature);
+        }
+        let algorithm = match suite {
+            MlDsaSuite::MlDsa65 => Algorithm::MlDsa,
+            MlDsaSuite::MlDsa87 => Algorithm::MlDsa87,
+            MlDsaSuite::MlDsa44 => return Err(Error::UnsupportedMlDsaSuite(suite)),
+        };
+        Err(Error::UnsupportedImplementation(
+            UnsupportedImplementation {
+                algorithm,
+                operation: CryptoOperation::VerifySignature,
+            },
+        ))
+    }
 }
 /// Deterministic BLS (normal) batch verification wrapper.
 /// Verifies each signature independently using `w3f_bls` (public key in G1, signature in G2).
@@ -1917,34 +1957,18 @@ pub fn ed25519_verify_aggregate(
 ) -> Result<(), Error> {
     ed25519_verify_batch_deterministic(messages, signatures, public_keys)
 }
-/// Aggregate-style check for ML-DSA-65: verifies each signature on the shared or unique message.
+/// Verify all individual ML-DSA signatures on shared or distinct messages.
+/// The caller supplies one signature and public key per message and selects one suite for the batch.
 ///
 /// # Errors
-/// Returns [`Error::BadSignature`] when the inputs are inconsistent or any signature fails verification.
+/// Returns the same errors as [`pqc_verify_batch_deterministic`].
 pub fn pqc_verify_aggregate(
+    suite: MlDsaSuite,
     messages: &[&[u8]],
     signatures: &[&[u8]],
     public_keys: &[&[u8]],
 ) -> Result<(), Error> {
-    // ML-DSA has no standard aggregate signature; fall back to per-signature checks.
-    if messages.is_empty()
-        || !(messages.len() == signatures.len() && signatures.len() == public_keys.len())
-    {
-        return Err(Error::BadSignature);
-    }
-    for ((m, s), pk) in messages
-        .iter()
-        .zip(signatures.iter())
-        .zip(public_keys.iter())
-    {
-        pqc_verify_batch_deterministic(
-            core::slice::from_ref(m),
-            core::slice::from_ref(s),
-            core::slice::from_ref(pk),
-            [0u8; 32],
-        )?;
-    }
-    Ok(())
+    pqc_verify_batch_deterministic(suite, messages, signatures, public_keys)
 }
 impl PublicKeyCompact {
     fn algorithm_tag(algorithm: Algorithm) -> u8 {
@@ -2130,6 +2154,10 @@ impl PublicKey {
                 ))
                 .0,
             ),
+            #[cfg(feature = "pqc")]
+            PrivateKeyInner::AigisSig2Sm3(seed) => {
+                return Ok(Self(PublicKeyCompact::new(Algorithm::AigisSig2Sm3, &iroha_aigis::public_key(seed))));
+            }
             #[cfg(feature = "pqc")]
             PrivateKeyInner::MlDsa(secret) => {
                 return secret.public_key();
@@ -2682,6 +2710,8 @@ enum PrivateKeyInner {
     Secp256k1(secp256k1::PrivateKey),
     #[cfg(feature = "pqc")]
     MlDsa(MlDsaSecretKey),
+    #[cfg(feature = "pqc")]
+    AigisSig2Sm3(Zeroizing<[u8; iroha_aigis::SEED_BYTES]>),
     #[cfg(feature = "gost")]
     Gost {
         algorithm: Algorithm,
@@ -2712,6 +2742,8 @@ impl PartialEq for PrivateKey {
             (PrivateKeyInner::Secp256k1(l), PrivateKeyInner::Secp256k1(r)) => l == r,
             #[cfg(feature = "pqc")]
             (PrivateKeyInner::MlDsa(l), PrivateKeyInner::MlDsa(r)) => l == r,
+            #[cfg(feature = "pqc")]
+            (PrivateKeyInner::AigisSig2Sm3(l), PrivateKeyInner::AigisSig2Sm3(r)) => bool::from(subtle::ConstantTimeEq::ct_eq(l.as_slice(), r.as_slice())),
             #[cfg(feature = "gost")]
             (
                 PrivateKeyInner::Gost {
@@ -2759,6 +2791,8 @@ impl PrivateKey {
             Algorithm::Secp256k1 => secp256k1::EcdsaSecp256k1Sha256::parse_private_key(payload)
                 .map(PrivateKeyInner::Secp256k1),
             #[cfg(feature = "pqc")]
+            Algorithm::AigisSig2Sm3 => signature::aigis::parse_seed(payload).map(PrivateKeyInner::AigisSig2Sm3),
+            #[cfg(feature = "pqc")]
             Algorithm::MlDsa | Algorithm::MlDsa87 => MlDsaSecretKey::from_bytes(
                 MlDsaParameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm"),
                 payload,
@@ -2789,7 +2823,7 @@ impl PrivateKey {
                 bls::BlsSmall::parse_private_key(payload).map(PrivateKeyInner::BlsSmall)
             }
             #[cfg(not(feature = "pqc"))]
-            Algorithm::MlDsa | Algorithm::MlDsa87 => Err(ParseError::UnsupportedImplementation(
+            Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3 => Err(ParseError::UnsupportedImplementation(
                 UnsupportedImplementation {
                     algorithm,
                     operation: CryptoOperation::ParsePrivateKey,
@@ -2854,6 +2888,8 @@ impl PrivateKey {
             PrivateKeyInner::Secp256k1(_) => Algorithm::Secp256k1,
             #[cfg(feature = "pqc")]
             PrivateKeyInner::MlDsa(key) => key.parameters().algorithm(),
+            #[cfg(feature = "pqc")]
+            PrivateKeyInner::AigisSig2Sm3(_) => Algorithm::AigisSig2Sm3,
             #[cfg(feature = "gost")]
             PrivateKeyInner::Gost { algorithm, .. } => *algorithm,
             #[cfg(feature = "sm")]
@@ -2880,6 +2916,8 @@ impl PrivateKey {
             PrivateKeyInner::Secp256k1(key) => zeroizing_secret_bytes_to_vec(key.to_bytes()),
             #[cfg(feature = "pqc")]
             PrivateKeyInner::MlDsa(key) => key.to_vec(),
+            #[cfg(feature = "pqc")]
+            PrivateKeyInner::AigisSig2Sm3(key) => key.to_vec(),
             #[cfg(feature = "gost")]
             PrivateKeyInner::Gost { secret, .. } => secret.as_bytes().to_vec(),
             #[cfg(feature = "sm")]
@@ -3001,6 +3039,8 @@ impl Drop for PrivateKeyInner {
             PrivateKeyInner::Secp256k1(key) => {
                 assert_will_zeroize_on_drop(key);
             }
+            #[cfg(feature = "pqc")]
+            PrivateKeyInner::AigisSig2Sm3(key) => assert_will_zeroize_on_drop(key),
             #[cfg(feature = "pqc")]
             PrivateKeyInner::MlDsa(key) => {
                 assert_will_zeroize_on_drop(key);
@@ -3309,6 +3349,8 @@ pub mod error {
     pub enum Error {
         /// The known algorithm lacks this local operation's implementation.
         UnsupportedImplementation(UnsupportedImplementation),
+        /// A raw ML-DSA suite without an Iroha account algorithm lacks a local verifier.
+        UnsupportedMlDsaSuite(MlDsaSuite),
         /// Returned when trying to create an algorithm which does not exist
         NoSuchAlgorithm(String),
         /// Occurs during deserialization of a private or public key
@@ -3326,6 +3368,12 @@ pub mod error {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
                 Self::UnsupportedImplementation(original) => fmt::Display::fmt(original, f),
+                Self::UnsupportedMlDsaSuite(suite) => {
+                    write!(
+                        f,
+                        "signature verification implementation unavailable for {suite:?}"
+                    )
+                }
                 Self::NoSuchAlgorithm(algorithm) => {
                     write!(f, "Algorithm '{algorithm}' is not supported")
                 }

@@ -12,7 +12,7 @@ Prerequisites:
   Python 3.11+. No third party Python packages are required.
 
   To check populated native payments, install the same-revision offline decoder
-  with ``cargo install --locked --path crates/iroha_torii --bin iroha-verify-iso-native-payment``
+  with ``cargo install --locked --path crates/iroha_torii --features iso-native-payment-verifier --bin iroha-verify-iso-native-payment``
   and place it on PATH.
 
 Safety:

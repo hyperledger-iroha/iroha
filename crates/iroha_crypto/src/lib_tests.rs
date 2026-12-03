@@ -184,18 +184,23 @@ mod tests {
             verify_signature_for_admission(&signature, different_keypair.public_key(), message),
             Err(Error::BadSignature),
         ));
-        pqc_verify_batch_deterministic(&[message], &[signature.payload()], &[public_key], [0; 32])
-            .expect("batch verification");
+        pqc_verify_batch_deterministic(
+            crate::MlDsaSuite::MlDsa65,
+            &[message],
+            &[signature.payload()],
+            &[public_key],
+        )
+        .expect("batch verification");
         assert!(matches!(
             signature.verify(keypair.public_key(), b"changed"),
             Err(Error::BadSignature),
         ));
         assert!(matches!(
             pqc_verify_batch_deterministic(
+                crate::MlDsaSuite::MlDsa65,
                 &[b"changed"],
                 &[signature.payload()],
                 &[public_key],
-                [0; 32],
             ),
             Err(Error::BadSignature),
         ));
@@ -222,17 +227,22 @@ mod tests {
                 Err(Error::BadSignature),
             ));
             assert!(matches!(
-                pqc_verify_batch_deterministic(&[message], &[&invalid], &[public_key], [0; 32]),
+                pqc_verify_batch_deterministic(
+                    crate::MlDsaSuite::MlDsa65,
+                    &[message],
+                    &[&invalid],
+                    &[public_key]
+                ),
                 Err(Error::BadSignature),
             ));
         }
         for invalid_key in [public_key[1..].to_vec(), vec![0; public_key.len()]] {
             assert!(matches!(
                 pqc_verify_batch_deterministic(
+                    crate::MlDsaSuite::MlDsa65,
                     &[message],
                     &[signature.payload()],
                     &[&invalid_key],
-                    [0; 32],
                 ),
                 Err(Error::BadSignature),
             ));
@@ -1022,7 +1032,7 @@ mod tests {
     #[cfg(feature = "pqc")]
     fn pqc_verify_aggregate_rejects_empty_input() {
         let empty: [&[u8]; 0] = [];
-        let err = pqc_verify_aggregate(&empty, &empty, &empty)
+        let err = pqc_verify_aggregate(crate::MlDsaSuite::MlDsa65, &empty, &empty, &empty)
             .expect_err("empty ML-DSA aggregate verification must fail closed");
         assert_eq!(err, Error::BadSignature);
     }

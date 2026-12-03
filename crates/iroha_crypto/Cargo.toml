@@ -50,9 +50,10 @@ rayon = ["dep:rayon"]
 # - Ed25519 uses ed25519-dalek's MSM-based batch verify with a deterministic transcript
 # - Secp256k1 remains per-signature (no secure MSM batch included); kept for symmetry
 ecc-batch = ["ed25519-dalek/batch", "dep:strobe-rs"]
-pqc = ["dep:soranet_pq"]
+pqc = ["soranet_pq/pqc", "soranet_pq/simd", "iroha_aigis/crypto", "iroha_aigis/simd"]
 
 [dependencies]
+iroha_aigis = { path = "../iroha_aigis", default-features = false }
 shake = { version = "0.1.0", default-features = false, features = ["zeroize"] }
 iroha_allocation = { workspace = true }
 fastpq_isi = { path = "../fastpq_isi" }
@@ -66,7 +67,8 @@ hex-literal = { workspace = true }
 thiserror = { version = "2.0.17" }
 blake3 = { workspace = true, features = ["zeroize"] }
 base64 = { workspace = true }
-soranet_pq = { workspace = true, optional = true }
+# The suite and wire widths are available even when the verifier is disabled.
+soranet_pq = { path = "../soranet_pq", default-features = false }
 
 digest = { version = "0.11.3", default-features = false, features = ["alloc"] }
 blake2 = { version = "0.11.0", default-features = false, features = ["alloc"] }
