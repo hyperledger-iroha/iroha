@@ -78,6 +78,8 @@ structure State where
   height : Nat
   /-- `block_hashes.is_empty()`. -/
   noHistory : Bool
+  /-- The original signed Global genesis header, entrypoint and input index match this transaction. -/
+  authenticatedGlobalInput : Bool
   sumeragi : Sumeragi
   block : Block
   transaction : TxKey → Nat
@@ -115,6 +117,8 @@ structure Env where
   codeCap : Nat → Option Nat
   cadence : Nat → Option Nat
   fee : Nat → Option FeePolicy
+  /-- Decode the canonical I105 account from the SCCP operator custom parameter. -/
+  operatorAccount : Nat → Option AccountId
   feeScopeOk : Nat → Nat → Bool
   /-- Typed canonical decoding and validation of a runtime policy payload. -/
   policyOk : String → Nat → Bool

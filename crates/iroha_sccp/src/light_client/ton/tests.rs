@@ -13,6 +13,7 @@ use iroha_data_model::sccp::light_client::SccpLcInitExpectationV1;
 
 use crate::v1::payload::SccpTransferPayloadV1;
 
+const NETWORK: SccpNetworkV1 = SccpNetworkV1::TonMainnet;
 pub(super) const T0: u32 = 1_790_000_000;
 const UNTIL0: u32 = T0 + 65_536;
 const MINTER: [u8; 32] = [0x4d; 32];
@@ -56,6 +57,71 @@ fn advance(
     let delta = apply_advance_with_profiles(&profiles(), memory, NETWORK, &bytes, now)?;
     memory.apply(NETWORK, &delta);
     Ok(delta)
+}
+
+#[test]
+fn testnet_accepts_its_own_key_blocks_and_refuses_relabelled_mainnet_headers() {
+    let testnet = SccpNetworkV1::TonTestnet;
+    let chain = SyntheticTonChainV1::testnet([2; 32]);
+    let params = SccpLightClientParamsV1::defaults_for(testnet).unwrap();
+    let now = u64::from(T0 + 1_000) * 1_000;
+    let mut memory = SccpLcMemoryStateV1::new();
+    let bootstrap = chain.bootstrap(100, 0, T0, UNTIL0);
+    let initial = initialize_light_client_with_profiles(
+        &profiles(),
+        &memory,
+        testnet,
+        SccpLcInitExpectationV1::Absent,
+        &params,
+        &bootstrap,
+        now,
+    )
+    .unwrap();
+    memory.install(testnet, &initial);
+    assert!(memory.light_client(NETWORK).is_none());
+    // A testnet minter burn can carry only the testnet-to-Taira payload.
+    let verify_burn = |payload_network| {
+        let event = SyntheticTonEventV1::Transfer {
+            message_id: [7; 32],
+            nonce: 3,
+            sender: OWNER,
+            amount: 5_000_000_000,
+            payload: burn_payload(payload_network, 3, 5_000_000_000),
+        };
+        let proof = SccpSourceProofV1::TonTestnet(event_proof(&chain, event, true))
+            .to_bytes()
+            .unwrap();
+        verify_proof_with_profiles(&profiles(), &memory, testnet, &proof, now)
+    };
+    assert!(matches!(
+        verify_burn(testnet).unwrap().event,
+        SccpNormalizedEventV1::TransferToTaira { nonce: 3, .. }
+    ));
+    assert!(matches!(
+        verify_burn(NETWORK),
+        Err(SccpLcError::Ton(TonLcError::MalformedEvent))
+    ));
+
+    let hop = chain
+        .key_block(200, 100, 0, 1, T0 + 100, T0 + 80_000, 4)
+        .hop;
+    let advance = |hop| {
+        SccpLcAdvanceV1::TonTestnet(TonLcAdvanceV1 { hops: vec![hop] })
+            .to_bytes()
+            .unwrap()
+    };
+    let delta =
+        apply_advance_with_profiles(&profiles(), &memory, testnet, &advance(hop), now).unwrap();
+    assert_eq!(delta.head.unwrap().latest_set_id, 200);
+    let foreign = SyntheticTonChainV1::new([2; 32])
+        .key_block(200, 100, 0, 1, T0 + 100, T0 + 80_000, 4)
+        .hop;
+    assert!(matches!(
+        apply_advance_with_profiles(&profiles(), &memory, testnet, &advance(foreign), now),
+        Err(SccpLcError::Ton(TonLcError::Native(
+            TonNativeSourceError::WrongNetwork
+        )))
+    ));
 }
 
 #[test]
@@ -144,12 +210,12 @@ fn hops_need_a_quorum_and_the_next_key_block() {
 }
 
 /// The payload the minter builds for a burn of `amount` by `OWNER` under `nonce` (§5.3.4).
-fn burn_payload(nonce: u64, amount: u128) -> Vec<u8> {
+fn burn_payload(network: SccpNetworkV1, nonce: u64, amount: u128) -> Vec<u8> {
     let mut sender = vec![0_u8; 4];
     sender.extend_from_slice(&OWNER);
     let mut recipient = vec![0x02, 0x01, 0x20];
     recipient.extend_from_slice(&[0x5a; 32]);
-    SccpTransferPayloadV1::inbound(NETWORK, nonce, 1, amount, sender, recipient)
+    SccpTransferPayloadV1::inbound(network, nonce, 1, amount, sender, recipient)
         .and_then(|payload| payload.encode())
         .expect("valid payload")
 }
@@ -160,7 +226,7 @@ fn transfer() -> SyntheticTonEventV1 {
         nonce: 3,
         sender: OWNER,
         amount: 5_000_000_000,
-        payload: burn_payload(3, 5_000_000_000),
+        payload: burn_payload(NETWORK, 3, 5_000_000_000),
     }
 }
 
@@ -227,7 +293,7 @@ fn proofs_walk_the_shard_chain_to_the_minter_transaction() {
     assert_eq!(nonce, 3);
     assert_eq!(sender.codec, CODEC_TON_ACCOUNT36);
     assert_eq!(&sender.bytes[4..], &OWNER);
-    assert_eq!(hash, payload_hash(&burn_payload(3, 5_000_000_000)));
+    assert_eq!(hash, payload_hash(&burn_payload(NETWORK, 3, 5_000_000_000)));
     assert_eq!(locator.source_height, 10);
     let mut swapped = proof.clone();
     swapped.shard_blocks.reverse();
@@ -290,6 +356,65 @@ fn finalized_proof_binds_the_minter_transaction_without_inventing_an_amount() {
     let mut other = proof;
     other.minter = [9; 32];
     assert!(verify(&memory, &other, LATER_MS).is_err());
+}
+
+/// Taira → TON testnet receipts: the testnet minter's `SccpFinalizedEvent` and an expiry
+/// `sccp_voided` verify through the testnet light client only, framed as testnet proofs.
+#[test]
+fn testnet_finalized_and_expiry_receipts_verify_only_under_the_testnet_profile() {
+    let testnet = SccpNetworkV1::TonTestnet;
+    let chain = SyntheticTonChainV1::testnet([8; 32]);
+    let mut memory = SccpLcMemoryStateV1::new();
+    let initial = initialize_light_client_with_profiles(
+        &profiles(),
+        &memory,
+        testnet,
+        SccpLcInitExpectationV1::Absent,
+        &SccpLightClientParamsV1::defaults_for(testnet).unwrap(),
+        &chain.bootstrap(100, 0, T0, UNTIL0),
+        u64::from(T0) * 1_000 + 60_000,
+    )
+    .expect("testnet bootstrap verifies");
+    memory.install(testnet, &initial);
+    let finalized = SyntheticTonEventV1::Finalized {
+        message_id: [0x73; 32],
+        nonce: 19,
+    };
+    let as_testnet = |event| {
+        SccpSourceProofV1::TonTestnet(event_proof(&chain, event, true))
+            .to_bytes()
+            .expect("bounded")
+    };
+    let verify_on = |network, bytes: &iroha_data_model::sccp::inbound::SccpSourceProofBytesV1| {
+        verify_proof_with_profiles(&profiles(), &memory, network, bytes, LATER_MS)
+    };
+    let verified = verify_on(testnet, &as_testnet(finalized.clone())).expect("testnet receipt");
+    assert!(matches!(verified.event, SccpNormalizedEventV1::Finalized {
+        emitter: SccpSourceEmitterV1::Ton(MINTER), message_id, nonce: 19,
+        amount: None, locator: SccpSourceLocatorV1 { source_height: 10, .. },
+    } if message_id == [0x73; 32]));
+    // The same transaction framed as a TON mainnet proof, or checked against TON mainnet
+    // (which has no light client here), is no testnet receipt.
+    let as_mainnet = SccpSourceProofV1::Ton(event_proof(&chain, finalized.clone(), true))
+        .to_bytes()
+        .expect("bounded");
+    assert!(verify_on(testnet, &as_mainnet).is_err());
+    assert!(verify_on(NETWORK, &as_testnet(finalized)).is_err());
+    let expired = SyntheticTonEventV1::Voided {
+        message_id: [0x74; 32],
+        first_nonce: 20,
+        count: 1,
+    };
+    let verified = verify_on(testnet, &as_testnet(expired)).expect("testnet expiry receipt");
+    assert!(matches!(
+        verified.event,
+        SccpNormalizedEventV1::Void {
+            kind: SccpVoidKindV1::Expired,
+            first_nonce: 20,
+            count: 1,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -376,15 +501,30 @@ fn transfer_events_must_carry_their_own_payload_fields() {
     for (label, event) in [
         (
             "amount",
-            mismatched(3, OWNER, 4_999_999_999, burn_payload(3, 5_000_000_000)),
+            mismatched(
+                3,
+                OWNER,
+                4_999_999_999,
+                burn_payload(NETWORK, 3, 5_000_000_000),
+            ),
         ),
         (
             "nonce",
-            mismatched(4, OWNER, 5_000_000_000, burn_payload(3, 5_000_000_000)),
+            mismatched(
+                4,
+                OWNER,
+                5_000_000_000,
+                burn_payload(NETWORK, 3, 5_000_000_000),
+            ),
         ),
         (
             "sender",
-            mismatched(3, [0x0b; 32], 5_000_000_000, burn_payload(3, 5_000_000_000)),
+            mismatched(
+                3,
+                [0x0b; 32],
+                5_000_000_000,
+                burn_payload(NETWORK, 3, 5_000_000_000),
+            ),
         ),
         (
             "payload",
@@ -413,9 +553,13 @@ fn captured_mainnet_key_block_bootstraps_and_its_epoch_verifies_a_signed_block()
         header_proof: link.dest_proof.clone(),
         signatures: link.signatures.clone(),
     };
-    let (header, _) =
-        crate::ton_native::ton_open_masterchain_block(block.block_id, &block.header_proof, None)
-            .expect("header");
+    let (header, _) = crate::ton_native::ton_open_masterchain_block(
+        iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+        block.block_id,
+        &block.header_proof,
+        None,
+    )
+    .expect("header");
     let now = u64::from(header.gen_utime) * 1_000 + 60_000;
     let bootstrap = crate::light_client::SccpLcBootstrapDataV1::Ton(key_block_bootstrap())
         .to_bootstrap()

@@ -55,7 +55,7 @@ def fixedNames : List String :=
    "validator_committee_operation_v1", "iroha:hijiri_parameters_v1", "private_dataspace_admission_v1",
    "iroha:fx_corridor_policies", "iroha:validation_fee_policy_registry_v1",
    "iroha:default_account_admission_policy", "root_fees_v1", "public_lane_staking_v1",
-   "parliament_candidate_testing_v1", "private_settlement_policy_v1",
+   "sccp_test_network_operator", "parliament_candidate_testing_v1", "private_settlement_policy_v1",
    "sorafs_reputation_finalized_archive_retention_request_v1", "ivm_gas_tech_account_id",
    "ivm_gas_accepted_assets", "ivm_gas_units_per_gas"]
 

@@ -164,9 +164,14 @@ fn ton_code(build_dir: &std::path::Path, name: &str) -> Result<iroha_sccp::v1::t
     Ok(cell)
 }
 
-/// `iroha sccp deploy --network ton-mainnet`: deploy the minter pinned to a Taira generation
-/// from the user's wallet (with `sccp_init`) and print its `RegisterRoute` action.
-fn deploy_ton<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<()> {
+/// `iroha sccp deploy --network ton-mainnet|ton-testnet`: deploy the minter pinned to a Taira
+/// generation from the user's wallet (with `sccp_init`) funded at the storage prices in force,
+/// and print its `RegisterRoute` action.
+fn deploy_ton<C: RunContext>(
+    context: &mut C,
+    args: &DeployArgs,
+    network: SccpNetworkV1,
+) -> Result<()> {
     use iroha::data_model::sccp::{
         deployment::{SccpDeploymentV1, SccpTonCodeRefV1, SccpTonDeploymentV1},
         governance::{SccpGovernanceActionV1, SccpRegisterRouteActionV1},
@@ -204,7 +209,7 @@ fn deploy_ton<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<()> {
     let flow = open_flow(
         context,
         args,
-        SccpNetworkV1::TonMainnet,
+        network,
         max_wrapped_supply,
         &[
             *minter_code.hash(),
@@ -226,6 +231,7 @@ fn deploy_ton<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<()> {
         "original deployment pin changed"
     );
     let init = TonMinterInitV1 {
+        network,
         taira_network_id: original.network,
         consensus_instance: original.instance,
         route_revision: args.revision,
@@ -240,7 +246,7 @@ fn deploy_ton<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<()> {
     let state = state_init(minter_code.clone(), data.root)
         .map_err(|error| eyre!("minter StateInit: {error}"))?;
     let minter = *state.hash();
-    let lite = ton::connect_config(&context.sccp_config()?, &args.rpc_url)?;
+    let lite = ton::connect_config(network, &context.sccp_config()?, &args.rpc_url)?;
     let wallet = ton::TonWallet::load(
         &lite,
         args.ton_wallet
@@ -248,11 +254,30 @@ fn deploy_ton<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<()> {
             .ok_or_else(|| eyre!("TON deployments need `--ton-wallet 0:<hex>`"))?,
         &args.key_file,
     )?;
-    // §5.3.5: the deployment funds MINTER_FLOOR plus a margin, so the minter starts above its
-    // floor instead of charging the deficit to its first caller.
+    // §5.3.5: the deployment funds MINTER_FLOOR at the storage prices in force (ConfigParam 18)
+    // plus a margin, so the minter starts above its floor instead of charging the deficit to its
+    // first caller. Prices that cannot be read or decoded stop the deployment.
+    let priced_at = ton::last_block(&lite)?;
+    let prices = ton::storage_prices(&lite, priced_at)?;
+    let value = minter_deploy_value(prices.bit_price_ps, prices.cell_price_ps);
+    context.println(format!(
+        "minter deploy value {} TON = MINTER_FLOOR {} TON + 25% {} TON + init headroom {} TON; \
+         ConfigParam 18 basechain prices: {} per bit, {} per cell per 2^16 s (entry since {}) \
+         at {} masterchain block {} (generated {})",
+        ton::ton_text(value.total),
+        ton::ton_text(value.floor),
+        ton::ton_text(value.margin),
+        ton::ton_text(value.headroom),
+        prices.bit_price_ps,
+        prices.cell_price_ps,
+        prices.utime_since,
+        network.profile_key(),
+        priced_at.seqno,
+        prices.block_gen_utime,
+    ))?;
     let message = internal_message(
         &minter,
-        minter_deploy_value(),
+        value.total,
         false,
         init_body(0).map_err(|error| eyre!("sccp_init: {error}"))?,
         Some(state),
@@ -297,7 +322,7 @@ fn deploy_ton<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<()> {
         return Ok(());
     }
     let action = SccpGovernanceActionV1::RegisterRoute(SccpRegisterRouteActionV1 {
-        network: SccpNetworkV1::TonMainnet,
+        network,
         revision: args.revision,
         deployment: SccpDeploymentV1::Ton(SccpTonDeploymentV1 {
             master_account: minter,
@@ -321,7 +346,9 @@ pub(super) fn run<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<(
     let network = parse_network(&args.network)?;
     match network {
         SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => {}
-        SccpNetworkV1::TonMainnet => return deploy_ton(context, args),
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
+            return deploy_ton(context, args, network);
+        }
         SccpNetworkV1::SoraTaira => {
             return Err(eyre!("{} is not a destination", network.profile_key()));
         }

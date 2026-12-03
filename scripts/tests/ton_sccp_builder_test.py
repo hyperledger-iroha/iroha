@@ -421,7 +421,7 @@ def test_minter_initial_data_layout() -> None:
     bucket = OpaqueCell("bb" * 32, 5)
     keys = _committee_keys("n4")
     network, instance = int("11" * 32, 16), int("77" * 32, 16)
-    cells = builder.minter_initial_data(network, instance, 1, 10**18, 7, 7000, 1234, keys, wallet, bucket)
+    cells = builder.minter_initial_data(-239, network, instance, 1, 10**18, 7, 7000, 1234, keys, wallet, bucket)
     root = cells["root"]
     # minter_data: 331 zero bits and four mandatory references, including recovery.
     assert len(root.bits) == 331 and set(root.bits) == {"0"}
@@ -434,9 +434,25 @@ def test_minter_initial_data_layout() -> None:
     assert missing_recovery.end().hash != root.hash
     config = cells["config"]
     assert config.refs == [cells["initial_pin"], wallet, bucket]
-    assert config.bits[:256] == format(network, "0256b") and config.bits[256:512] == format(instance, "0256b")
-    assert config.bits[512:544] == format(1, "032b")
-    assert len(config.bits) == 544 + 4 + 8 * 8  # Coins of 10^18: 4-bit length and 8 bytes
+    # minter_config starts with the bound TON global id as a two's-complement int32
+    assert config.bits[:32] == format((1 << 32) - 239, "032b")
+    assert config.bits[32:288] == format(network, "0256b") and config.bits[288:544] == format(instance, "0256b")
+    assert config.bits[544:576] == format(1, "032b")
+    assert len(config.bits) == 576 + 4 + 8 * 8  # Coins of 10^18: 4-bit length and 8 bytes
+    # the other profile differs in those 32 bits alone, which moves every hash above them
+    testnet = builder.minter_initial_data(-3, network, instance, 1, 10**18, 7, 7000, 1234, keys, wallet, bucket)
+    assert testnet["config"].bits[:32] == format((1 << 32) - 3, "032b")
+    assert testnet["config"].bits[32:] == config.bits[32:]
+    assert [(cell.hash, cell.depth) for cell in testnet["config"].refs] == [
+        (cell.hash, cell.depth) for cell in config.refs
+    ]
+    assert testnet["root"].bits == root.bits and testnet["root"].hash != root.hash
+    for name in ("initial_pin", "committee", "checkpoints", "recovery", "keys"):
+        assert testnet[name].hash == cells[name].hash
+    # the inventory is closed: no other global id builds
+    for unknown in (0, -1, -217, 239, 3):
+        with pytest.raises(builder.TonBuilderError):
+            builder.minter_initial_data(unknown, network, instance, 1, 10**18, 7, 7000, 1234, keys, wallet, bucket)
     pin = cells["initial_pin"]
     committee_root = builder.committee_root(keys)
     assert len(pin.bits) == 448 and not pin.refs
@@ -455,15 +471,17 @@ def test_minter_initial_data_layout() -> None:
     assert si.bits == "00110"
     for generation, start in ((0, 7000), (7, 0)):
         with pytest.raises(builder.TonBuilderError):
-            builder.minter_initial_data(network, instance, 1, 1, generation, start, 1234, keys, wallet, bucket)
+            builder.minter_initial_data(-239, network, instance, 1, 1, generation, start, 1234, keys, wallet, bucket)
     with pytest.raises(builder.TonBuilderError):
-        builder.minter_initial_data(network, instance, 1, 1, 7, 7000, 1234, keys[:3], wallet, bucket)
+        builder.minter_initial_data(-239, network, instance, 1, 1, 7, 7000, 1234, keys[:3], wallet, bucket)
     # the cap is a TON amount: `sccp_init` refuses 0 and 2^96 or more
     for cap in (0, 1 << 96, (1 << 120) - 1):
         with pytest.raises(builder.TonBuilderError):
-            builder.minter_initial_data(network, instance, 1, cap, 7, 7000, 1234, keys, wallet, bucket)
-    largest = builder.minter_initial_data(network, instance, 1, (1 << 96) - 1, 7, 7000, 1234, keys, wallet, bucket)
-    assert len(largest["config"].bits) == 544 + 4 + 12 * 8
+            builder.minter_initial_data(-239, network, instance, 1, cap, 7, 7000, 1234, keys, wallet, bucket)
+    largest = builder.minter_initial_data(
+        -239, network, instance, 1, (1 << 96) - 1, 7, 7000, 1234, keys, wallet, bucket
+    )
+    assert len(largest["config"].bits) == 576 + 4 + 12 * 8
 
 
 def test_bucket_initial_data_layout() -> None:
@@ -680,20 +698,40 @@ def test_test_vectors_render_the_fixture_rows() -> None:
     assert "VEC_X_INACTIVE_ID" not in text  # the inactive form has no checkpoint id
     assert f"const VEC_VALID_HEADER_COUNT = {len(finality['headers']['valid'])}\n" in text
     assert f"const VEC_INVALID_HEADER_COUNT = {len(finality['headers']['invalid'])}\n" in text
-    # only the control leaves of the TON lane, each with its two HASHEXT builders
+    # only the control leaves of the two TON lanes, each with its two HASHEXT builders
     control = builder.load_fixture("control_v1.json")
-    ton = [row for row in control["controls"] if row["target"] == "ton-mainnet"]
-    assert f"const VEC_CONTROL_LEAF_COUNT = {len(ton)}\n" in text and len(ton) == 12
-    for row in ton:
-        assert f'b1: "{row["ton_b1"][2:]}".hexToSlice()' in text
-        assert f'b2: "{row["ton_b2"][2:]}".hexToSlice()' in text
-        assert f"leaf: {word(row['leaf'])}," in text
+    for network, count_name in (
+        ("ton-mainnet", "VEC_CONTROL_LEAF_COUNT"),
+        ("ton-testnet", "VEC_TESTNET_CONTROL_LEAF_COUNT"),
+    ):
+        ton = [row for row in control["controls"] if row["target"] == network]
+        assert f"const {count_name} = {len(ton)}\n" in text and len(ton) == 12
+        for row in ton:
+            assert f'b1: "{row["ton_b1"][2:]}".hexToSlice()' in text
+            assert f'b2: "{row["ton_b2"][2:]}".hexToSlice()' in text
+            assert f"leaf: {word(row['leaf'])}," in text
     foreign = control["controls"][0]
-    assert foreign["target"] != "ton-mainnet" and word(foreign["leaf"]) not in text
-    payloads = {row["label"]: row for row in builder.load_fixture("payload_v1.json")["directions"]}
-    inbound, outbound = payloads["sora-taira->ton-mainnet"], payloads["ton-mainnet->sora-taira"]
-    assert f"const VEC_INBOUND_MESSAGE_ID = {word(inbound['message_id'])}\n" in text
-    assert f"const VEC_OUTBOUND_MESSAGE_ID = {word(outbound['message_id'])}\n" in text
+    assert foreign["target"] not in builder.TON_GLOBAL_IDS and word(foreign["leaf"]) not in text
+    fixture = builder.load_fixture("payload_v1.json")
+    payloads = {row["label"]: row for row in fixture["directions"]}
+    for network, prefix in (("ton-mainnet", ""), ("ton-testnet", "TESTNET_")):
+        inbound, outbound = payloads[f"sora-taira->{network}"], payloads[f"{network}->sora-taira"]
+        assert f"const VEC_{prefix}INBOUND_MESSAGE_ID = {word(inbound['message_id'])}\n" in text
+        assert f"const VEC_{prefix}OUTBOUND_MESSAGE_ID = {word(outbound['message_id'])}\n" in text
+    # the two TON profiles as the payload fixture states them
+    profiles = {row["profile"]: row for row in fixture["networks"]}
+    for network, prefix, tag, domain, global_id, route in (
+        ("ton-mainnet", "MAINNET", 0x44, 4, -239, b"taira_ton_xor"),
+        ("ton-testnet", "TESTNET", 0x45, 6, -3, b"taira_ton_testnet_xor"),
+    ):
+        row = profiles[network]
+        assert (row["tag"], row["domain"], row["route_id"]) == (tag, domain, route.decode("ascii"))
+        assert builder.TON_GLOBAL_IDS[network] == global_id
+        assert f"const VEC_TON_{prefix}_TAG = {tag}\n" in text
+        assert f"const VEC_TON_{prefix}_DOMAIN = {domain}\n" in text
+        assert f"const VEC_TON_{prefix}_IDENTITY_WORD = 0x{(1 << 256) + global_id:x}\n" in text
+        assert f"const VEC_TON_{prefix}_ROUTE_ID = 0x{route.hex()}\n" in text
+        assert f"const VEC_TON_{prefix}_ROUTE_ID_LEN = {len(route)}\n" in text
     # nothing of the retired attestation design is rendered
     for retired in ("ECDSA", "ROSTER", "DOMAIN_SEPARATOR", "vecKeyAddresses"):
         assert retired not in text
@@ -712,10 +750,10 @@ def test_committee_renderer_rejects_stateinit_keys_from_another_committee() -> N
 def test_complete_fixture_replay_counts_and_rendered_ledger() -> None:
     counts = builder.fixture_coverage_counts()
     assert counts == {
-        "payload_directions": 2, "payload_rejections": 33,
+        "payload_directions": 4, "payload_rejections": 33,
         "tree_roots": 18, "tree_paths": 665, "tree_negatives": 6,
         "history_roots": 40, "history_paths": 820, "history_leaves": 40,
-        "native_transfers": 1, "bls_verifications": 187,
+        "native_transfers": 2, "bls_verifications": 187,
         "fast_pause_controls": 4, "forgery_evidence": 19,
     }
     rendered = builder.render_test_vectors()
@@ -793,11 +831,14 @@ def test_complete_payload_refusals_and_native_event_keep_original_bytes() -> Non
     native = builder.load_fixture("native_transfer_event_v1.json")
     rendered = builder._render_native_transfers(native)
     for row in native["transfers"]:
-        if row["source_profile"] == builder.TON_NETWORK:
+        if row["source_profile"] in builder.TON_GLOBAL_IDS:
+            assert f'globalId: {builder.TON_GLOBAL_IDS[row["source_profile"]]},' in rendered
+            assert f'minter: {row["minter"]},' in rendered
             assert f'parseCellFromHex("{builder._hex_body(row["ext_out_body"])}")' in rendered
-            row["sender"]["bytes"] = "0x01"
-            with pytest.raises(builder.TonBuilderError, match="another sender format"):
-                builder._render_native_transfers(native)
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setitem(row["sender"], "bytes", "0x01")
+                with pytest.raises(builder.TonBuilderError, match="another sender format"):
+                    builder._render_native_transfers(native)
 
 
 def test_bls_replay_rows_have_unique_labels_and_explicit_ton_outcomes() -> None:
@@ -986,7 +1027,10 @@ def test_fixture_is_canonical_json() -> None:
     assert golden.render(fixture) == golden.FIXTURE.read_text(encoding="utf-8")
     assert fixture["schema"] == golden.SCHEMA
     assert fixture["toolchain"] == {"acton": "1.2.0", "tolk": "1.4.2"}
-    assert [vector["label"] for vector in fixture["vectors"]] == ["n4", "n31"]
+    assert [vector["label"] for vector in fixture["vectors"]] == ["n4", "n31", "n4_testnet"]
+    assert [(vector["network"], vector["global_id"]) for vector in fixture["vectors"]] == [
+        ("ton-mainnet", -239), ("ton-mainnet", -239), ("ton-testnet", -3),
+    ]
 
 
 def test_golden_context_is_the_finality_fixture() -> None:
@@ -994,7 +1038,7 @@ def test_golden_context_is_the_finality_fixture() -> None:
     finality = _finality()
     assert context["network_id"] == int(finality["verification_context"]["taira_network_id"], 16)
     assert context["consensus_instance"] == int("77" * 32, 16)
-    assert sorted(context["committees"]) == sorted(spec["committee"] for spec in golden.VECTORS)
+    assert sorted(context["committees"]) == sorted({spec["committee"] for spec in golden.VECTORS})
     for name, (keys, root) in context["committees"].items():
         assert keys == _committee_keys(name)
         assert root == int(finality["committees"][name]["root"], 16)
@@ -1012,7 +1056,10 @@ def test_fixture_reproduces_from_code_hashes_and_depths_alone() -> None:
             spec["generation"], spec["start_height"], spec["until_ms"]
         )
         assert f"{builder.committee_root(keys):064x}" == pin["committee_root"]
+        assert vector["network"] == spec["network"]
+        assert vector["global_id"] == builder.TON_GLOBAL_IDS[spec["network"]]
         cells = builder.minter_initial_data(
+            vector["global_id"],
             int(vector["taira_network_id"], 16),
             int(vector["consensus_instance"], 16),
             vector["route_revision"],
@@ -1042,10 +1089,22 @@ def test_fixture_reproduces_from_code_hashes_and_depths_alone() -> None:
         assert f"{golden.bucket_address(account, 0, code['bucket']):064x}" == children["bucket_0_account_id"]
         assert f"{golden.bucket_address(account, 1, code['bucket']):064x}" == children["bucket_1_account_id"]
         assert vector["q"] == builder.committee_quorum(vector["n"]) and vector["n"] == len(keys)
-    n4, n31 = fixture["vectors"]
+    n4, n31, n4_testnet = fixture["vectors"]
     assert [cell["bit_len"] for cell in n4["initial_data"]["keys"]] == [769, 769]
     assert [cell["bit_len"] for cell in n31["initial_data"]["keys"]] == [769] * 15 + [385]
     assert n31["initial_data"]["keys"][-1]["refs"] == [] and n31["initial_data"]["depth"] == 17
+    # One minter code for both TON networks: `n4_testnet` is `n4` with the other bound global
+    # id. Only `minter_config`, the data root above it and the addresses derived from it move.
+    mainnet, testnet = n4["initial_data"], n4_testnet["initial_data"]
+    for name in ("initial_pin", "committee", "checkpoints", "recovery", "keys"):
+        assert mainnet[name] == testnet[name], name
+    assert mainnet["config"]["bit_len"] == testnet["config"]["bit_len"] == 576 + 4 + 8 * 8
+    assert mainnet["config"]["data"][:8] == "ffffff11" and testnet["config"]["data"][:8] == "fffffffd"
+    assert mainnet["config"]["data"][8:] == testnet["config"]["data"][8:]
+    assert mainnet["root"]["data"] == testnet["root"]["data"]
+    for moved in (mainnet["config"]["hash"], mainnet["hash"], n4["state_init_hash"], n4["address"]["raw"]):
+        assert moved not in golden.render({"vector": n4_testnet})
+    assert set(n4["children"].values()) & set(n4_testnet["children"].values()) == {n4["children"]["wallet_owner"]}
 
 
 def test_fixture_bag_of_cells_is_the_initial_data() -> None:
@@ -1085,6 +1144,7 @@ def test_script_output_parser_and_cross_check() -> None:
         label = vector["label"]
         data = vector["initial_data"]
         lines += [
+            f"sccp-stateinit {label} global_id={vector['global_id']}",
             f"sccp-stateinit {label} committee_root={vector['pin']['committee_root']}",
             f"sccp-stateinit {label} pin_hash={data['initial_pin']['hash']}",
             f"sccp-stateinit {label} config_hash={data['config']['hash']}",
