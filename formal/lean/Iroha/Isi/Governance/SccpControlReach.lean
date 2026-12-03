@@ -14,7 +14,8 @@ inductive Step (v : Verifier) : World State → World State → Prop
   | block : w'.fam.clients = w.fam.clients → Step v w w'
 
 /-- A frozen client stays frozen for the same reason at the same head: neither instruction unfreezes
-or advances it. Only a Parliament re-initialization, which is not an instruction, replaces it. -/
+or advances it. Governance re-initialization, through Parliament or the genesis-bound operator,
+lies outside these light-client steps. -/
 theorem step_frozen {v w w'} (h : Step v w w') (n : Nat) (c : Client) (hc : w.fam.clients n = some c)
     (hf : c.frozen ≠ none) : w'.fam.clients n = some c := by
   cases h with
