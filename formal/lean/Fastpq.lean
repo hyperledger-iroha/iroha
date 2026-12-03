@@ -1,5 +1,5 @@
 import Fastpq.RootTables
-import Fastpq.NumeratorTransform
+import Fastpq.StripeTransform
 import Fastpq.FieldBasis
 import Fastpq.HonestVerifier
 import Fastpq.Geometry

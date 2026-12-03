@@ -599,6 +599,50 @@ theorem occupied_retry (cap : Nat) (r : Request) (enc : Key → Nat) (f : Files)
   | power b => cases b <;> rfl
   | attempt inv cut clean => simp [step,visit,RelayHistory.closed,no_gaps full]
 
+private theorem occupied_permanent {cap r enc start events f u}
+    (full : Occupied r f) (first : atTime cap r enc start events u = RelayHistory.closed f) :
+    ∀ n ≥ u, atTime cap r enc start events n = RelayHistory.closed f := by
+  intro n after
+  obtain ⟨delta,rfl⟩ := Nat.exists_eq_add_of_le after
+  clear after
+  induction delta with
+  | zero => exact first
+  | succ n ih => rw [Nat.add_succ,atTime,ih,occupied_retry _ _ _ _ full]
+
+/-- If the final published name survives until inventory sync, that sync seals
+the whole group even when neither creator received its acknowledgement. -/
+theorem inventory_seals_group {cap r enc start events u inv cut clean}
+    (visible : Occupied r (atTime cap r enc start events u).visible)
+    (sync : events u = .attempt inv cut clean) :
+    ∀ n ≥ u+1, atTime cap r enc start events n =
+      RelayHistory.closed (atTime cap r enc start events u).visible := by
+  apply occupied_permanent visible
+  simp only [atTime, sync, step, visit, no_gaps visible]
+  rfl
+
+/-- Start with no files. Each of two visits loses its acknowledgement just
+after publishing one member. If both names survive, a third inventory makes
+both exact reservations permanent through all further same-group retries. -/
+theorem handoff_without_ack (cap : Nat) (g : Group) (enc : Key → Nat) (events : Nat → Event)
+    (first : events 0 = .attempt [] (.interrupted 0 true) (.stop 0))
+    (second : events 1 = .attempt [.carrier g] (.interrupted 0 true) (.stop 0))
+    (sync : ∃ cut clean, events 2 = .attempt [.carrier g, .handoff g] cut clean) :
+    ∀ n ≥ 3, ∀ k ∈ keys (.pair g),
+      Stored (atTime cap (.pair g) enc (RelayHistory.closed empty) events n) k (.reserved (enc k)) := by
+  let disk := atTime cap (.pair g) enc (RelayHistory.closed empty) events 2
+  have contents : ∀ k ∈ keys (.pair g), disk.visible k = some (.reserved (enc k)) := by
+    intro k hk
+    simp [keys] at hk
+    rcases hk with rfl | rfl <;>
+      simp [disk, atTime, first, second, step, visit, missing, keys, stage, admit, hands,
+        groupOf, interruptedVisit, fill, member, empty, put, RelayHistory.closed]
+  have full : Occupied (.pair g) disk.visible := fun k hk => by rw [contents k hk]; rfl
+  obtain ⟨cut,clean,synced⟩ := sync
+  intro n after k hk
+  rw [inventory_seals_group (cap := cap) (enc := enc) (start := RelayHistory.closed empty)
+    (events := events) (u := 2) full synced n after]
+  exact ⟨contents k hk, contents k hk⟩
+
 /-- Fairness refers to an admitted, uninterrupted service visit after every restart
 time. From any starting disk, even entirely absent, one such visit suffices and every
 subsequent cut or same-group retry preserves the exact resulting records. -/
@@ -623,13 +667,7 @@ theorem fair_reservation (cap : Nat) (r : Request) (enc : Key → Nat) (start : 
     change result = _
     show (⟨result.durable,result.visible⟩ : Disk) = ⟨result.durable,result.durable⟩
     rw [seen]
-  refine ⟨u+1,by omega,result.durable,full,?_⟩
-  intro n after
-  obtain ⟨delta,rfl⟩ := Nat.exists_eq_add_of_le after
-  clear after
-  induction delta with
-  | zero => exact first
-  | succ n ih => rw [Nat.add_succ,atTime,ih,occupied_retry _ _ _ _ full]
+  exact ⟨u+1,by omega,result.durable,full,occupied_permanent full first⟩
 
 /-- A cold ordinary slot can now enter the existing-slot CAS proof. Its encoding is
 the digest-bound abstraction of this newly created record, and the native carrier

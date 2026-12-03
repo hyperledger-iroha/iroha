@@ -2,7 +2,7 @@ import Amx.RelayReservation
 import Amx.RelayHistory
 import Amx.RelayRestartWindow
 import Amx.RelayExpiry
-import Amx.DecisionContext
+import Amx.RestoredDecision
 import Amx.HandoffSettlement
 import Amx.Examples
 import Amx.Voting
