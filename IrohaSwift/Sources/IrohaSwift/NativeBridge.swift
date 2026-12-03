@@ -3319,6 +3319,13 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             return secp256k1Supported && hasAlgorithmEncoders
         case .mlDsa, .mlDsa87:
             return mldsaSupported && hasAlgorithmEncoders
+        case .aigisSig2Sm3:
+            // The generic detached entry points also exist in bridge builds without PQC.
+            guard hasAlgorithmEncoders, signDetachedFn != nil, verifyDetachedFn != nil,
+                  let key = publicKeyFromPrivate(algorithm: .aigisSig2Sm3,
+                                                 privateKey: Data(repeating: 0xA5, count: AigisSig2Sm3.seedLength))
+            else { return false }
+            return AigisSig2Sm3.isValidPublicKey(key)
         case .blsNormal, .blsSmall,
              .gost2012_256A, .gost2012_256B, .gost2012_256C,
              .gost2012_512A, .gost2012_512B:

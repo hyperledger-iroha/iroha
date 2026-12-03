@@ -52,7 +52,10 @@ fn structural_shapes() -> Vec<(Algorithm, Vec<u8>)> {
         (Algorithm::Secp256k1, [vec![2], vec![7; 32]].concat()),
         (Algorithm::MlDsa, vec![7; ML_DSA_65_PUBLIC_KEY_BYTES]),
         (Algorithm::MlDsa87, vec![7; ML_DSA_87_PUBLIC_KEY_BYTES]),
-        (Algorithm::AigisSig2Sm3, vec![7; AIGIS_SIG2_PUBLIC_KEY_BYTES]),
+        (
+            Algorithm::AigisSig2Sm3,
+            vec![7; AIGIS_SIG2_PUBLIC_KEY_BYTES],
+        ),
     ];
     shapes.extend([
         (Algorithm::BlsNormal, vec![7; 48]),

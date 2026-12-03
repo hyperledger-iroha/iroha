@@ -116,6 +116,7 @@ fun algorithmForCurveId(curveId: Int): String? = when (curveId) {
     0x0E -> "gost3410-2012-512-paramset-b"
     0x0F -> "sm2"
     0x10 -> "ml-dsa-87"
+    0x11 -> "aigis-sig2-sm3"
     else -> null
 }
 
@@ -147,6 +148,7 @@ private fun compactAlgorithmTagForCurveId(curveId: Int): Int = when (curveId) {
     0x0E -> 9
     0x0F -> 10
     0x10 -> 11
+    0x11 -> 12
     else -> throw IllegalArgumentException("Unsupported curve id: $curveId")
 }
 
@@ -163,6 +165,7 @@ private fun curveIdForCompactAlgorithmTag(tag: Int): Int = when (tag) {
     9 -> 0x0E
     10 -> 0x0F
     11 -> 0x10
+    12 -> 0x11
     else -> -1
 }
 
@@ -179,6 +182,7 @@ private fun curveIdForMultihashCode(code: Long): Int = when (code) {
     0x1204L -> 0x0E
     0x1306L -> 0x0F
     0x1212L -> 0x10
+    0x300011L -> 0x11
     else -> -1
 }
 
@@ -195,6 +199,7 @@ private fun multihashCodeForCurveId(curveId: Int): Long = when (curveId) {
     0x0E -> 0x1204L
     0x0F -> 0x1306L
     0x10 -> 0x1212L
+    0x11 -> 0x300011L
     else -> throw IllegalArgumentException("Unsupported curve id: $curveId")
 }
 

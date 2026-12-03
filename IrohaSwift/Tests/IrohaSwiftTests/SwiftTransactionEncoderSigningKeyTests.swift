@@ -38,6 +38,24 @@ final class SwiftTransactionEncoderSigningKeyTests: XCTestCase {
         XCTAssertFalse(envelope.transactionHash.isEmpty)
     }
 
+    func testAigisSig2Sm3KeyEncodesTransfer() throws {
+        let key = try SigningKey.native(algorithm: .aigisSig2Sm3,
+                                        privateKey: Data((0..<32).map(UInt8.init)))
+        let authority = try AccountId.makeI105(publicKey: key.publicKey(), algorithm: key.algorithm.wireName)
+        let request = TransferRequest(networkId: TestNetworkIds.canonical,
+                                      authority: authority,
+                                      assetDefinitionId: Self.fixtureAssetDefinitionId,
+                                      quantity: "1",
+                                      destination: authority,
+                                      feePayment: .authority(chargeLimits: [], gasLimit: nil),
+                                      ttlMs: 240)
+        let envelope = try SwiftTransactionEncoder.encodeTransfer(transfer: request,
+                                                                  signingKey: key,
+                                                                  creationTimeMs: 1_717_000_123)
+        XCTAssertGreaterThan(envelope.signedTransaction.count, AigisSig2Sm3.signatureLength)
+        XCTAssertEqual(envelope.transactionHash.count, 32)
+    }
+
     func testSm2SigningKeyEncodesTransfer() throws {
         try requireNativeTestCapability(
             NoritoNativeBridge.shared.supportsTransactions(using: .sm2),

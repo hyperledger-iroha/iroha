@@ -1,6 +1,8 @@
 package org.hyperledger.iroha.sdk.crypto
 
+import java.io.File
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import org.hyperledger.iroha.sdk.tx.MultisigSignature
@@ -8,6 +10,33 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class NativeSignerBridgeSignatureAdmissionTest {
+    @Test
+    fun aigisSm3UsesItsOwnWireTagAndVerifier() {
+        val algorithm = SigningAlgorithm.fromAlgorithmName("aigis-sig2-sm3")
+        assertEquals(12, algorithm.bridgeCode)
+        val (secret, public) = NativeSignerBridge.keypairFromSeed(algorithm, ByteArray(32) { 31 })
+        val message = "Aigis account".toByteArray()
+        val proof = NativeSignerBridge.signDetached(algorithm, secret, message)
+        assertEquals(32, secret.size)
+        assertEquals(1312, public.size)
+        assertEquals(2445, proof.size)
+        assertTrue(SignatureAdmission.isValidForCurveId(17, proof))
+        assertTrue(NativeSignerBridge.verifyDetached(algorithm, public, message, proof))
+        assertFalse(NativeSignerBridge.verifyDetached(algorithm, public, byteArrayOf(0), proof))
+
+        val vector = generateSequence(File(".").canonicalFile) { it.parentFile }
+            .map { File(it, "crates/iroha_aigis/tests/fixtures/empty-context.bin") }
+            .first(File::isFile)
+            .readBytes()
+        val referenceMessage = "Iroha Aigis-Sig2 SM3".toByteArray(Charsets.US_ASCII)
+        val rawSeed = ByteArray(32) { it.toByte() }
+        val referencePublic = vector.copyOfRange(0, 1_312)
+        val referenceSignature = vector.copyOfRange(1_312, vector.size)
+        assertContentEquals(referencePublic, NativeSignerBridge.publicKeyFromPrivate(algorithm, rawSeed))
+        assertContentEquals(referenceSignature, NativeSignerBridge.signDetached(algorithm, rawSeed, referenceMessage))
+        assertTrue(NativeSignerBridge.verifyDetached(algorithm, referencePublic, referenceMessage, referenceSignature))
+    }
+
     @Test
     fun mldsaVerifyRejectsMalformedSignatureMaterial() {
         assertTrue(

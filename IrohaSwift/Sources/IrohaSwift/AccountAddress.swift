@@ -351,6 +351,8 @@ private extension CurveId {
             return "ml-dsa"
         case .mldsa87:
             return "ml-dsa-87"
+        case .aigisSig2Sm3:
+            return "aigis-sig2-sm3"
         case .blsNormal:
             return "bls_normal"
         case .blsSmall:
@@ -380,6 +382,8 @@ private extension CurveId {
             return .mlDsa
         case .mldsa87:
             return .mlDsa87
+        case .aigisSig2Sm3:
+            return .aigisSig2Sm3
         case .blsNormal:
             return .blsNormal
         case .blsSmall:
@@ -735,6 +739,7 @@ private enum CurveId: UInt8 {
     case secp256k1 = 4
     case mldsa = 2
     case mldsa87 = 16
+    case aigisSig2Sm3 = 17
     case blsNormal = 3
     case blsSmall = 5
     case gost256A = 10
@@ -754,6 +759,8 @@ private enum CurveId: UInt8 {
             return .mldsa
         case CurveId.mldsa87.rawValue:
             return .mldsa87
+        case CurveId.aigisSig2Sm3.rawValue:
+            return .aigisSig2Sm3
         case CurveId.blsNormal.rawValue:
             return .blsNormal
         case CurveId.blsSmall.rawValue:
@@ -781,6 +788,7 @@ private enum CurveId: UInt8 {
         case "secp256k1": return .secp256k1
         case "ml-dsa": return .mldsa
         case "ml-dsa-87": return .mldsa87
+        case "aigis-sig2-sm3": return .aigisSig2Sm3
         case "bls_normal": return .blsNormal
         case "bls_small": return .blsSmall
         case "gost3410-2012-256-paramset-a": return .gost256A
@@ -803,6 +811,8 @@ private enum CurveId: UInt8 {
             return 1_952
         case .mldsa87:
             return 2_592
+        case .aigisSig2Sm3:
+            return AigisSig2Sm3.publicKeyLength
         case .blsNormal:
             return 48
         case .blsSmall:
@@ -1384,6 +1394,8 @@ extension AccountAddress {
             isValid = publicKey.count == 33
                 && (publicKey.first == 0x02 || publicKey.first == 0x03)
                 && publicKey.dropFirst().contains(where: { $0 != 0 })
+        case .aigisSig2Sm3:
+            isValid = AigisSig2Sm3.isValidPublicKey(publicKey)
         case .mldsa, .mldsa87:
             isValid = publicKey.count == curve.expectedPublicKeyLength
                 && publicKey.contains(where: { $0 != 0 })
@@ -1564,6 +1576,8 @@ extension AccountAddress {
             return .mlDsa
         case .mldsa87:
             return .mlDsa87
+        case .aigisSig2Sm3:
+            return .aigisSig2Sm3
         case .blsNormal:
             return .blsNormal
         case .blsSmall:
@@ -1737,6 +1751,8 @@ public final class MultisigPolicyBuilder {
             return .mldsa
         case .mlDsa87:
             return .mldsa87
+        case .aigisSig2Sm3:
+            return .aigisSig2Sm3
         case .blsNormal:
             return .blsNormal
         case .blsSmall:

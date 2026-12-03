@@ -686,6 +686,7 @@ internal fun curveIdForAlgorithm(algorithm: String): Byte {
         "gost3410-2012-512-paramset-b" -> 14
         "sm2" -> 15
         "ml-dsa-87" -> 16
+        "aigis-sig2-sm3" -> 17
         else -> throw AccountAddressException(
             AccountAddressErrorCode.UNKNOWN_ALGORITHM,
             "unknown canonical signing algorithm: $algorithm",

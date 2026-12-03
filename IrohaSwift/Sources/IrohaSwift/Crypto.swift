@@ -14,6 +14,7 @@ public enum SigningAlgorithm: UInt8, CaseIterable, Sendable {
     case gost2012_512B = 9
     case sm2 = 10
     case mlDsa87 = 11
+    case aigisSig2Sm3 = 12
 
     public var noritoDiscriminant: UInt8 { rawValue }
 
@@ -44,6 +45,8 @@ public enum SigningAlgorithm: UInt8, CaseIterable, Sendable {
             return "ml-dsa"
         case .mlDsa87:
             return "ml-dsa-87"
+        case .aigisSig2Sm3:
+            return "aigis-sig2-sm3"
         case .gost2012_256A:
             return "gost3410-2012-256-paramset-a"
         case .gost2012_256B:
@@ -57,6 +60,34 @@ public enum SigningAlgorithm: UInt8, CaseIterable, Sendable {
         case .sm2:
             return "sm2"
         }
+    }
+}
+
+/// Aigis-Sig parameter set 2 with SM3 and the empty Iroha signing context.
+public enum AigisSig2Sm3 {
+    /// Size of the raw private key-generation seed.
+    public static let seedLength = 32
+    /// Size of the canonical public-key payload.
+    public static let publicKeyLength = 1_312
+    /// Size of the detached signature.
+    public static let signatureLength = 2_445
+
+    static func isValidPublicKey(_ bytes: Data) -> Bool {
+        let coefficients = bytes.dropFirst(seedLength)
+        return bytes.count == publicKeyLength
+            && coefficients.allSatisfy { $0 <= 236 }
+            && coefficients.contains { $0 != 0 }
+    }
+
+    /// Verify a detached signature with the authenticated native implementation.
+    public static func verify(publicKey: Data, message: Data, signature: Data) throws -> Bool {
+        guard isValidPublicKey(publicKey), signature.count == signatureLength else { return false }
+        guard let valid = NoritoNativeBridge.shared.verifyDetached(
+            algorithm: .aigisSig2Sm3, publicKey: publicKey, message: message, signature: signature
+        ) else {
+            throw SigningKeyError.unsupportedAlgorithm(SigningAlgorithm.aigisSig2Sm3.wireName)
+        }
+        return valid
     }
 }
 
@@ -717,6 +748,8 @@ private enum MultihashPrivateKey {
             return .mlDsa
         case 0x1319:
             return .mlDsa87
+        case 0x300012:
+            return .aigisSig2Sm3
         case 0x130c:
             return .gost2012_256A
         case 0x130d:

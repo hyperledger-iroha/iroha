@@ -855,7 +855,7 @@ Generate cryptographic key pairs and optional validator Proofs-of-Possession
 
   Default value: `ed25519`
 
-  Possible values: `ed25519`, `secp256k1`, `ml-dsa`, `ml-dsa-87`, `gost3410-2012-256-paramset-a`, `gost3410-2012-256-paramset-b`, `gost3410-2012-256-paramset-c`, `gost3410-2012-512-paramset-a`, `gost3410-2012-512-paramset-b`, `bls_normal`, `bls_small`
+  Possible values: `ed25519`, `secp256k1`, `ml-dsa`, `ml-dsa-87`, `aigis-sig2-sm3`, `gost3410-2012-256-paramset-a`, `gost3410-2012-256-paramset-b`, `gost3410-2012-256-paramset-c`, `gost3410-2012-512-paramset-a`, `gost3410-2012-512-paramset-b`, `bls_normal`, `bls_small`
 
 * `--seed-hex <HEX>` — A 32-byte secret key-generation seed encoded as 64 hexadecimal characters.
 

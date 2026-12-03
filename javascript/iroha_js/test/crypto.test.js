@@ -1,7 +1,7 @@
 import { kaigiScalarBytesV1, sampleKaigiBlindingV1 } from "../src/kaigiScalarV1.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,6 +10,8 @@ import {
   generateKeyPair,
   normalizeCryptoAlgorithm,
   publicKeyFromPrivate,
+  sign,
+  verify,
   normalizeRecoveryPhrase,
   validateRecoveryPhrase,
   generateRecoveryPhrase,
@@ -366,6 +368,7 @@ test("crypto algorithm labels cover every known Rust signing algorithm", () => {
     "bls_small",
     "ml-dsa",
     "ml-dsa-87",
+    "aigis-sig2-sm3",
     "gost3410-2012-256-paramset-a",
     "gost3410-2012-256-paramset-b",
     "gost3410-2012-256-paramset-c",
@@ -433,6 +436,22 @@ test("crypto algorithm labels reject every noncanonical alias and Unicode confus
       );
     }
   }
+});
+
+test("Aigis-Sig2-SM3 signs and verifies the PQMagic reference fixture", () => {
+  const fixture = readFileSync(new URL(
+    "../../../crates/iroha_aigis/tests/fixtures/empty-context.bin", import.meta.url,
+  ));
+  const publicKey = fixture.subarray(0, 1312);
+  const signature = fixture.subarray(1312);
+  const seed = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
+  const message = Buffer.from("Iroha Aigis-Sig2 SM3");
+  const options = { algorithm: CRYPTO_ALGORITHMS.AIGIS_SIG2_SM3 };
+
+  assert.deepEqual(publicKeyFromPrivate(seed, options), publicKey);
+  assert.deepEqual(sign(message, seed, options), signature);
+  assert.equal(verify(message, signature, publicKey, options), true);
+  assert.equal(verify(Buffer.alloc(0), signature, publicKey, options), false);
 });
 
 test("generic crypto helpers delegate non-Ed25519 algorithms to native binding", () => {

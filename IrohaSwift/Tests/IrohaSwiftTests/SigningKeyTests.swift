@@ -22,6 +22,64 @@ private struct Ed25519PublicKeyAdmissionFixture: Decodable {
 }
 
 final class SigningKeyTests: XCTestCase {
+    func testAigisSig2Sm3SigningAndPublicKeyInteroperability() throws {
+        let fixtureURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("crates/iroha_aigis/tests/fixtures/empty-context.bin")
+        let fixture = try Data(contentsOf: fixtureURL)
+        let publicKey = Data(fixture.prefix(AigisSig2Sm3.publicKeyLength))
+        let signature = Data(fixture.dropFirst(AigisSig2Sm3.publicKeyLength))
+        let seed = Data((0..<32).map(UInt8.init))
+        let message = Data("Iroha Aigis-Sig2 SM3".utf8)
+        let algorithm = SigningAlgorithm.aigisSig2Sm3
+        XCTAssertEqual(algorithm.noritoDiscriminant, 12)
+        XCTAssertEqual(algorithm.wireName, "aigis-sig2-sm3")
+        XCTAssertTrue(ToriiSumeragiParameters.admittedKeyAlgorithms.contains(algorithm.wireName))
+        let key = try SigningKey.native(algorithm: algorithm, privateKey: seed)
+        XCTAssertEqual(try key.publicKey(), publicKey)
+        XCTAssertEqual(try key.sign(message), signature)
+        XCTAssertTrue(try AigisSig2Sm3.verify(publicKey: publicKey, message: message, signature: signature))
+        XCTAssertFalse(try AigisSig2Sm3.verify(publicKey: publicKey, message: Data(), signature: signature))
+        let imported = try SigningKey.fromMultihashPrivateKey(Data([0x92, 0x80, 0xc0, 0x01, 0x20]) + seed)
+        XCTAssertEqual(try imported.publicKey(), publicKey)
+
+        let publicLiteral = CanonicalNorito.publicKeyMultihash(algorithm: algorithm, payload: publicKey)
+        XCTAssertTrue(publicLiteral.lowercased().hasPrefix("9180c001a00a"))
+        let resolverKey = try ToriiIdentifierReceiptVerifier.parsePublicKey(algorithm.wireName + ":" + publicLiteral)
+        XCTAssertEqual(resolverKey.algorithm, algorithm)
+        XCTAssertEqual(resolverKey.publicKey, publicKey)
+        XCTAssertTrue(try ToriiIdentifierReceiptVerifier.verify(algorithm: algorithm, publicKey: publicKey,
+                                                               message: message, signature: signature))
+        XCTAssertEqual(try governancePublicKeyOrderV1(publicLiteral, codingPath: []).algorithm, 12)
+
+        let account = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: algorithm.wireName)
+        XCTAssertEqual(Data(try account.canonicalBytes().prefix(5)), Data([0x02, 0x02, 0x11, 0x05, 0x20]))
+        let literal = try account.toI105(networkPrefix: 753)
+        XCTAssertEqual(try AccountAddress.fromI105(literal, expectedPrefix: 753).canonicalBytes(),
+                       try account.canonicalBytes())
+        let compactController = try account.compactNoritoAccountControllerPayload()
+        XCTAssertTrue(AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(compactController))
+        XCTAssertTrue(NoritoNativeBridge.shared.supportsTransactions(using: algorithm))
+    }
+
+    func testAigisSig2Sm3RejectsMalformedPublicCoefficientsAndSizes() throws {
+        var publicKey = Data(repeating: 0, count: AigisSig2Sm3.publicKeyLength)
+        publicKey[0] = 1
+        XCTAssertFalse(AigisSig2Sm3.isValidPublicKey(publicKey))
+        publicKey[32] = 236
+        XCTAssertTrue(AigisSig2Sm3.isValidPublicKey(publicKey))
+        XCTAssertFalse(AigisSig2Sm3.isValidPublicKey(publicKey.dropFirst()))
+        XCTAssertFalse(try AigisSig2Sm3.verify(publicKey: publicKey, message: Data(), signature: Data()))
+        publicKey[32] = 237
+        let literal = CanonicalNorito.publicKeyMultihash(algorithm: .aigisSig2Sm3, payload: publicKey)
+        XCTAssertFalse(AigisSig2Sm3.isValidPublicKey(publicKey))
+        XCTAssertThrowsError(try governancePublicKeyOrderV1(literal, codingPath: []))
+        XCTAssertThrowsError(try ToriiIdentifierReceiptVerifier.parsePublicKey(literal))
+        XCTAssertThrowsError(try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "aigis-sig2-sm3"))
+        XCTAssertThrowsError(try SigningKey.native(algorithm: .aigisSig2Sm3, privateKey: Data(repeating: 0, count: 31)))
+    }
+
     func testConcurrentPublicKeyAdmissionKeepsMixedInputsExact() async throws {
         let fixtureURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
