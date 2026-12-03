@@ -269,6 +269,7 @@ impl AmxParticipantStateV1 {
             .previous
             .as_ref()
             .unwrap_or(&self.global.current);
+        let mut needs_context = decision_context_filter(&self.prepared);
         let mut prior: Option<&ValidatorEpochContextV1> = None;
         for context in &self.decision_contexts {
             context.validate().map_err(AmxError::Anchor)?;
@@ -279,7 +280,7 @@ impl AmxParticipantStateV1 {
                 || context.network_id != self.global.current.network_id
                 || context.mode != self.global.current.mode
                 || context.da_layout != self.global.current.da_layout
-                || !self.needs_decision_context(context)
+                || !needs_context(context)
             {
                 return Err(rejected(
                     "retained decision context is outside its obligations",
@@ -309,64 +310,70 @@ impl AmxParticipantStateV1 {
                 .validate_successor(previous)
                 .map_err(AmxError::Anchor)?;
         }
-        // Every already authenticated epoch in an unresolved obligation's decision interval
-        // remains available. A missing archive member must fail restoration, not strand escrow.
-        for entry in self.prepared.iter().filter(|entry| unresolved_yes(entry)) {
-            let end = entry
-                .deadline
-                .saturating_add(1)
-                .min(self.global.current.authorization.last_height);
-            let mut next_height = entry.begun_at;
-            let mut covered = false;
-            for context in self
-                .decision_contexts
-                .iter()
-                .chain(self.global.previous.iter())
-                .chain(std::iter::once(&self.global.current))
-            {
-                if context.authorization.last_height < next_height {
-                    continue;
-                }
-                if context.authorization.first_height > next_height {
-                    break;
-                }
-                if context.authorization.last_height >= end {
-                    covered = true;
-                    break;
-                }
-                next_height = context.authorization.last_height + 1;
-            }
-            if !covered {
-                return Err(rejected(
-                    "unresolved Yes is missing authenticated decision context",
-                ));
-            }
+        if !self.covers_decision_intervals(oldest_live.authorization.first_height) {
+            return Err(rejected(
+                "unresolved Yes is missing authenticated decision context",
+            ));
         }
         Ok(())
+    }
+
+    // The caller has validated the epoch relationships and checked the archive's
+    // ascending, disjoint height ranges. The two live epochs, when present, are consecutive.
+    fn covers_decision_intervals(&self, mut contiguous_start: u64) -> bool {
+        let tip = self.global.current.authorization.last_height;
+        let mut older = self.decision_contexts.as_slice();
+        while let Some((last, rest)) = older.split_last() {
+            if last.authorization.last_height.checked_add(1) != Some(contiguous_start) {
+                break;
+            }
+            contiguous_start = last.authorization.first_height;
+            older = rest;
+        }
+
+        self.prepared
+            .iter()
+            .filter(|entry| unresolved_yes(entry))
+            .all(|entry| {
+                if entry.begun_at >= contiguous_start {
+                    // This whole suffix is present, up to the latest height we can authenticate.
+                    return entry.begun_at <= tip;
+                }
+                let end = entry.deadline.saturating_add(1);
+                // A gap separates the older runs from the contiguous suffix.
+                if end >= contiguous_start {
+                    return false;
+                }
+                let mut needed = entry.begun_at;
+                let start =
+                    older.partition_point(|context| context.authorization.last_height < needed);
+                for context in &older[start..] {
+                    if context.authorization.first_height > needed {
+                        return false;
+                    }
+                    if context.authorization.last_height >= end {
+                        return true;
+                    }
+                    needed = context.authorization.last_height + 1;
+                }
+                false
+            })
     }
 
     /// Whether an authenticated context intersects any unresolved `Yes` decision interval.
     /// Native executors use this before admitting the evicted context into their original pool.
     #[must_use]
     pub fn needs_decision_context(&self, context: &ValidatorEpochContextV1) -> bool {
-        self.prepared.iter().any(|entry| {
-            unresolved_yes(entry)
-                && entry.begun_at <= context.authorization.last_height
-                && context.authorization.first_height <= entry.deadline.saturating_add(1)
-        })
+        self.prepared
+            .iter()
+            .any(|entry| requires_context(entry, context))
     }
 
     /// Reclaim archived authority once no unresolved `Yes` can need it. This never changes
     /// escrow or discards the authority of an unresolved obligation because time elapsed.
     pub fn prune_decision_contexts(&mut self) {
-        let prepared = &self.prepared;
-        self.decision_contexts.retain(|context| {
-            prepared.iter().any(|entry| {
-                unresolved_yes(entry)
-                    && entry.begun_at <= context.authorization.last_height
-                    && context.authorization.first_height <= entry.deadline.saturating_add(1)
-            })
-        });
+        self.decision_contexts
+            .retain(decision_context_filter(&self.prepared));
     }
 
     /// Prepare `transaction` with the proof of its `Begin` (§11.3); the returned `Prepared`
@@ -582,4 +589,92 @@ impl AmxParticipantStateV1 {
 
 fn unresolved_yes(entry: &AmxPreparedEntryV1) -> bool {
     entry.settled.is_none() && matches!(entry.vote, AmxVoteV1::Yes(_))
+}
+
+fn requires_context(entry: &AmxPreparedEntryV1, context: &ValidatorEpochContextV1) -> bool {
+    unresolved_yes(entry)
+        && entry.begun_at <= context.authorization.last_height
+        && context.authorization.first_height <= entry.deadline.saturating_add(1)
+}
+
+fn decision_context_filter(
+    prepared: &[AmxPreparedEntryV1],
+) -> impl FnMut(&ValidatorEpochContextV1) -> bool + '_ {
+    let mut witness: Option<&AmxPreparedEntryV1> = None;
+    move |context| {
+        // One delayed Yes may cover successive epochs. Only reuse its original
+        // entry while this immutable prepared slice is borrowed and it still overlaps.
+        if witness.is_some_and(|entry| requires_context(entry, context)) {
+            return true;
+        }
+        witness = prepared
+            .iter()
+            .find(|entry| requires_context(entry, context));
+        witness.is_some()
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::sumeragi::epoch::tests::fixture;
+    use crate::sumeragi_finality::CertifiedResultScope;
+
+    #[test]
+    fn decision_coverage_matches_each_authenticated_height_at_gaps_and_bounds() {
+        let global =
+            AmxForeignInstanceV1::new([1; 32], fixture(4), CertifiedResultScope::TairaGlobal)
+                .unwrap();
+        let mut state = AmxParticipantStateV1::new(DataSpaceId::new(1), global);
+        state.prepared.push(AmxPreparedEntryV1 {
+            tx: [1; 32],
+            begun_at: 0,
+            begun_time_ms: 1,
+            deadline: 1,
+            expires_at_ms: 2,
+            vote: AmxVoteV1::Yes([2; 32]),
+            settled: None,
+        });
+
+        // Five two-height archived epochs precede the four live heights. Test the
+        // interval check after the caller's authority and epoch-order preflights.
+        for base in [1, u64::MAX - 15] {
+            let live_start = base + 10;
+            let tip = base + 13;
+            state.global.current.authorization.last_height = tip;
+            for mask in 0_u32..32 {
+                state.decision_contexts = (0_u32..5)
+                    .filter(|epoch| mask & (1 << epoch) != 0)
+                    .map(|epoch| {
+                        let mut context = state.global.current.clone();
+                        context.authorization.first_height = base + 2 * u64::from(epoch);
+                        context.authorization.last_height = context.authorization.first_height + 1;
+                        context
+                    })
+                    .collect();
+                for begin in base - 1..=base + 14 {
+                    for deadline in begin + 1..=base + 15 {
+                        state.prepared[0].begun_at = begin;
+                        state.prepared[0].deadline = deadline;
+                        let end = deadline.saturating_add(1).min(tip);
+                        let expected = begin <= tip
+                            && (begin..=end).all(|h| {
+                                h >= live_start
+                                    || (h >= base && mask & (1 << ((h - base) / 2)) != 0)
+                            });
+                        assert_eq!(
+                            state.covers_decision_intervals(live_start),
+                            expected,
+                            "base={base}, mask={mask:#07b}, begin={begin}, deadline={deadline}"
+                        );
+                    }
+                }
+            }
+        }
+        state.prepared[0].vote = AmxVoteV1::No;
+        assert!(state.covers_decision_intervals(u64::MAX - 5));
+        state.prepared[0].vote = AmxVoteV1::Yes([2; 32]);
+        state.prepared[0].settled = Some(AmxOutcomeV1::Abort);
+        assert!(state.covers_decision_intervals(u64::MAX - 5));
+    }
 }
