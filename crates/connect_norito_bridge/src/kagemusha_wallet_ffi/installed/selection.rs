@@ -128,6 +128,7 @@ enum ApplicationBinding {
     },
     Boi {
         _wallet_runtime_sha256: [u8; 32],
+        previous_enrollment_releases: Vec<[u8; 32]>,
     },
 }
 
@@ -526,17 +527,18 @@ impl Selection {
             }
             RuntimeAuthority::BoiTairaV1 => {
                 let app = boi::application(&document)?;
-                let (digest, financial, selected) = boi::require_runtime(app, input)?;
-                if let Some((scheme, profile)) = selected {
+                let selected = boi::require_runtime(app, input)?;
+                if let Some((scheme, profile)) = selected.spartan {
                     boi_spartan_scheme = Some(scheme);
                     spartan = Some(profile);
                 }
                 (
                     app,
                     ApplicationBinding::Boi {
-                        _wallet_runtime_sha256: digest,
+                        _wallet_runtime_sha256: selected.digest,
+                        previous_enrollment_releases: selected.previous_enrollment_releases,
                     },
-                    financial,
+                    selected.financial,
                 )
             }
             RuntimeAuthority::BpngTairaV7 => {

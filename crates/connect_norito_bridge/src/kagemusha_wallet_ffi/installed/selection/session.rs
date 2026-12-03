@@ -527,6 +527,7 @@ impl Selection {
                 fi: selected.dataspace.as_bytes().to_vec(),
                 actor,
                 release: selected.release.clone(),
+                previous_enrollment_releases: Vec::new(),
                 session_valid_from_ms: valid_from,
                 session_expires_at_ms: valid_until,
             },
