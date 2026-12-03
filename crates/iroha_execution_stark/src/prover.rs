@@ -3,12 +3,12 @@
 use rayon::prelude::*;
 
 use crate::air::{BetaPowers, CompiledAir, quotient_log_blowup};
-use crate::circuit::Circuit;
+use crate::circuit::{Circuit, Lin, Var};
 use crate::field::{Fp, Fp4, GENERATOR, batch_inverse_ext};
 use crate::fri::FriCommitment;
 use crate::hash::{DIGEST_BYTES, FramedHash, hash};
 use crate::merkle::{Digest, MerkleTree, hash_leaf};
-use crate::ntt::{CosetPowers, Domain, evaluate_with_weights};
+use crate::ntt::{CosetTransforms, Domain, IntervalExtension, evaluate_with_weights};
 use crate::params::Params;
 use crate::proof::{Proof, Statement};
 use crate::trace::{self, TraceError};
@@ -121,62 +121,179 @@ const ROW_BLOCK: usize = 64;
 
 /// A committed matrix: low-degree extensions (coset-major per column) and its row tree.
 struct Committed {
-    /// `lde[c][j * n + k]` is column `c` at LDE point `shift * v^(j + blowup*k)`.
+    /// Each coefficient polynomial is extended once. The map retains the circuit's column order.
     lde: Vec<Vec<Fp>>,
+    column_indices: Vec<usize>,
     tree: MerkleTree,
 }
 
-fn commit_columns(coefficients: &[Vec<Fp>], domain: &Domain, powers: &CosetPowers) -> Committed {
+/// Pack a tile of canonical field bytes in logical row order. Eight columns at a time
+/// write 64 contiguous bytes per row while retaining one contiguous read stream per column.
+fn pack_commitment_rows(
+    lde: &[Vec<Fp>],
+    indices: &[usize],
+    base: usize,
+    rows: usize,
+    tile: &mut [u8],
+) {
+    let width = indices.len();
+    let first_scalar = if rows == ROW_BLOCK && width >= 8 {
+        let (groups, _) = indices.as_chunks::<8>();
+        for (g, group) in groups.iter().enumerate() {
+            let columns: [&[Fp; ROW_BLOCK]; 8] = group.map(|i| {
+                lde[i][base..base + ROW_BLOCK]
+                    .try_into()
+                    .expect("full row tile")
+            });
+            let start = g * 64;
+            for (r, row) in (0..ROW_BLOCK).zip(tile.chunks_exact_mut(width * 8)) {
+                let (words, _) = row[start..start + 64].as_chunks_mut::<8>();
+                for lane in 0..8 {
+                    words[lane] = columns[lane][r].to_le_bytes();
+                }
+            }
+        }
+        groups.len() * 8
+    } else {
+        0
+    };
+    // Also handles short tiles, narrow matrices and an empty logical row.
+    for (c, &index) in indices.iter().enumerate().skip(first_scalar) {
+        for (r, value) in lde[index][base..base + rows].iter().enumerate() {
+            let offset = (r * width + c) * 8;
+            tile[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
+/// Transposes consecutive rows of one quotient coset and appends the successor of the last row.
+/// The final block wraps to row zero. Groups of eight columns write adjacent row entries.
+fn pack_quotient_rows(columns: &[&[Fp]], start: usize, rows: usize, n: usize, tile: &mut [Fp]) {
+    let width = columns.len();
+    if width == 0 {
+        return;
+    }
+    let (body, next) = tile.split_at_mut(rows * width);
+    let next_row = (start + rows) % n;
+    let (groups, remaining) = columns.as_chunks::<8>();
+    for (g, group) in groups.iter().enumerate() {
+        let offset = 8 * g;
+        let sources = group.map(|column| &column[start..start + rows]);
+        for (r, row) in body.chunks_exact_mut(width).enumerate() {
+            let dest = &mut row[offset..offset + 8];
+            for (value, column) in dest.iter_mut().zip(sources.iter()) {
+                *value = column[r];
+            }
+        }
+        for (value, column) in next[offset..offset + 8].iter_mut().zip(group) {
+            *value = column[next_row];
+        }
+    }
+    for (c, &column) in remaining.iter().enumerate() {
+        let offset = groups.len() * 8 + c;
+        for (row, &value) in body
+            .chunks_exact_mut(width)
+            .zip(&column[start..start + rows])
+        {
+            row[offset] = value;
+        }
+        next[offset] = column[next_row];
+    }
+}
+
+fn commit_columns(
+    coefficients: &[Vec<Fp>],
+    domain: &Domain,
+    cosets: &CosetTransforms,
+    trace: Option<&[Vec<Fp>]>,
+) -> Committed {
     let n = domain.size();
-    let blowup = powers.powers.len();
-    let lde: Vec<Vec<Fp>> = coefficients
+    let blowup = cosets.blowup();
+    // Most distinct polynomials already differ at these two coefficients. Confirm every match
+    // on the full slice. If distinct polynomials share the pair, key the remainder by full slice.
+    let mut unique: Vec<usize> = Vec::new();
+    let mut by_endpoints = std::collections::HashMap::new();
+    let mut collisions = std::collections::HashMap::new();
+    let column_indices: Vec<usize> = coefficients
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let endpoints = (column[0], column[n - 1]);
+            let first = by_endpoints.entry(endpoints).or_insert(unique.len());
+            if *first == unique.len() {
+                unique.push(index);
+                *first
+            } else if coefficients[unique[*first]] == *column {
+                *first
+            } else {
+                *collisions.entry(column.as_slice()).or_insert_with(|| {
+                    unique.push(index);
+                    unique.len() - 1
+                })
+            }
+        })
+        .collect();
+    let intervals = IntervalExtension::new(domain, cosets);
+    let lde: Vec<Vec<Fp>> = unique
         .par_iter()
-        .map(|coeffs| {
+        .map(|&index| {
+            let coeffs = &coefficients[index];
             let mut flat = vec![Fp::ZERO; n * blowup];
-            domain.low_degree_extend_into(coeffs, powers, &mut flat);
+            if !trace.is_some_and(|rows| intervals.try_extend(&rows[index], &mut flat)) {
+                cosets.extend_into(coeffs, &mut flat);
+            }
             flat
         })
         .collect();
-    let width = lde.len();
-    let leaves = n * blowup;
-    let mut digests = vec![[0u8; DIGEST_BYTES]; leaves];
-    // Leaf i is (coset j = i % blowup, position k = i / blowup); hash blocks of positions per coset.
-    let blocks: Vec<(usize, usize)> = (0..blowup)
-        .flat_map(|j| (0..n).step_by(ROW_BLOCK).map(move |k0| (j, k0)))
-        .collect();
-    let block_digests: Vec<(usize, usize, Vec<Digest>)> = blocks
-        .par_iter()
-        .map(|&(j, k0)| {
-            let rows = ROW_BLOCK.min(n - k0);
-            let mut tile = vec![0u8; rows * width * 8];
-            for (c, column) in lde.iter().enumerate() {
-                let base = j * n + k0;
-                for r in 0..rows {
-                    let offset = (r * width + c) * 8;
-                    tile[offset..offset + 8].copy_from_slice(&column[base + r].to_le_bytes());
+    drop(intervals);
+    let width = column_indices.len();
+    let row_bytes = width * size_of::<u64>();
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let leaf_pairs = crate::hash::LeafPairs::new(row_bytes);
+    let mut digests = vec![[0u8; DIGEST_BYTES]; n * blowup];
+    // Output index j + blowup*k is position k in coset j. Each worker owns all cosets for a
+    // block of positions. The portable path reuses one row-byte buffer per task.
+    digests
+        .par_chunks_mut(ROW_BLOCK * blowup)
+        .enumerate()
+        .for_each_init(Vec::new, |tile, (block, output)| {
+            let rows = output.len() / blowup;
+            for j in 0..blowup {
+                let base = j * n + block * ROW_BLOCK;
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                if rows == ROW_BLOCK {
+                    let mut leaves = [[0u8; DIGEST_BYTES]; ROW_BLOCK];
+                    leaf_pairs.hash_tile(&lde, &column_indices, base, &mut leaves);
+                    for (row, leaf) in output.chunks_exact_mut(blowup).zip(leaves) {
+                        row[j] = leaf;
+                    }
+                    continue;
+                }
+                tile.resize(rows * row_bytes, 0);
+                pack_commitment_rows(&lde, &column_indices, base, rows, tile);
+                for (r, row) in output.chunks_exact_mut(blowup).enumerate() {
+                    row[j] = hash_leaf(&tile[r * row_bytes..(r + 1) * row_bytes]);
                 }
             }
-            let digests = (0..rows)
-                .map(|r| hash_leaf(&tile[r * width * 8..(r + 1) * width * 8]))
-                .collect();
-            (j, k0, digests)
-        })
-        .collect();
-    for (j, k0, block) in block_digests {
-        for (r, digest) in block.into_iter().enumerate() {
-            digests[j + blowup * (k0 + r)] = digest;
-        }
-    }
+        });
     Committed {
         lde,
+        column_indices,
         tree: MerkleTree::new(digests),
     }
 }
 
 impl Committed {
+    fn column(&self, c: usize) -> &[Fp] {
+        &self.lde[self.column_indices[c]]
+    }
+
     fn row(&self, index: usize, n: usize, blowup: usize) -> Vec<Fp> {
-        let (j, k) = (index % blowup, index / blowup);
-        self.lde.iter().map(|column| column[j * n + k]).collect()
+        let offset = (index % blowup) * n + index / blowup;
+        self.column_indices
+            .iter()
+            .map(|&c| self.lde[c][offset])
+            .collect()
     }
 }
 
@@ -191,6 +308,45 @@ fn coefficient_powers(point: Fp4, count: usize) -> Vec<Fp4> {
     std::iter::successors(Some(Fp4::ONE), |power| Some(*power * point))
         .take(count)
         .collect()
+}
+
+/// Combines polynomials in coefficient form after the transcript fixes their weights.
+fn combine_coefficients(n: usize, mut terms: Vec<(&[Fp], Fp4)>) -> Vec<Fp4> {
+    let mut constant = Fp4::ZERO;
+    terms.retain(|&(coefficients, weight)| {
+        if weight.is_zero() {
+            return false;
+        }
+        if coefficients[1..].iter().all(|v| v.is_zero()) {
+            constant += weight.mul_base(coefficients[0]);
+            return false;
+        }
+        true
+    });
+    const TILE: usize = 128;
+    let mut result = vec![Fp4::ZERO; n];
+    if !terms.is_empty() {
+        result
+            .par_chunks_mut(TILE)
+            .enumerate()
+            .for_each(|(i, chunk)| {
+                Fp4::weighted_column_tile::<TILE>(&terms, i * TILE, chunk);
+            });
+    }
+    result[0] += constant;
+    result
+}
+
+/// Divides a coefficient polynomial by `X - point` in place, returning its remainder.
+/// The top coefficient of the result is zero, retaining the trace-domain length for the LDE.
+fn divide_by_linear(coefficients: &mut [Fp4], point: Fp4) -> Fp4 {
+    let mut carry = Fp4::ZERO;
+    for coefficient in coefficients.iter_mut().rev() {
+        let next = *coefficient + point * carry;
+        *coefficient = carry;
+        carry = next;
+    }
+    carry
 }
 
 /// Canonical bytes of the table multiplicities (range values, then fixed-table rows), absorbed before
@@ -273,6 +429,148 @@ pub fn table_sum(multiplicities: &[u64], inverses: &[Fp4]) -> Fp4 {
         .zip(inverses)
         .map(|(m, inv)| inv.mul_base(Fp::new(*m)))
         .reduce(|| Fp4::ZERO, |a, b| a + b)
+}
+
+/// Linear lookup bound to its original trace columns for a contiguous walk down the rows.
+struct WitnessLookup<'a> {
+    constant: Fp,
+    terms: Vec<(&'a [Fp], Fp)>,
+}
+
+impl<'a> WitnessLookup<'a> {
+    fn bind(lin: &Lin, main: &'a [Vec<Fp>], public: &'a [Vec<Fp>]) -> Self {
+        let terms = lin
+            .terms
+            .iter()
+            .filter_map(|&(var, weight)| {
+                let column = match var {
+                    Var::Main(i) => main[i as usize].as_slice(),
+                    Var::Public(i) => public[i as usize].as_slice(),
+                    // Honest lookups only read the current row. The old witness row buffer
+                    // assigned zero to every next-row slot.
+                    Var::Next(_) => return None,
+                };
+                Some((column, Fp::from_i64(weight)))
+            })
+            .collect();
+        Self {
+            constant: Fp::from_i64(lin.constant),
+            terms,
+        }
+    }
+
+    fn values<'b>(&'b self, start: usize, scratch: &'b mut [Fp]) -> &'b [Fp] {
+        let end = start + scratch.len();
+        if let [(column, weight)] = self.terms.as_slice()
+            && self.constant.is_zero()
+            && *weight == Fp::ONE
+        {
+            return &column[start..end];
+        }
+        scratch.fill(self.constant);
+        for &(column, weight) in &self.terms {
+            let items = scratch.iter_mut().zip(&column[start..end]);
+            if weight == Fp::ONE {
+                for (value, x) in items {
+                    *value += *x;
+                }
+            } else if weight == -Fp::ONE {
+                for (value, x) in items {
+                    *value -= *x;
+                }
+            } else {
+                for (value, x) in items {
+                    *value += *x * weight;
+                }
+            }
+        }
+        scratch
+    }
+}
+
+/// Computes each helper down its own four columns, then sums their row deltas and scans each
+/// coordinate of the cyclic accumulator. Range and fixed-table helper groups remain independent.
+fn lookup_witness_columns(
+    circuit: &Circuit,
+    main: &[Vec<Fp>],
+    public: &[Vec<Fp>],
+    table_inverses: &[Fp4],
+    table_per_row: Fp4,
+) -> Result<Vec<Vec<Fp>>, ProveError> {
+    if !circuit.has_lookups() {
+        return Ok(Vec::new());
+    }
+    let bind = |lookups: &[Lin]| {
+        lookups
+            .iter()
+            .map(|lin| WitnessLookup::bind(lin, main, public))
+            .collect::<Vec<_>>()
+    };
+    let range = bind(&circuit.lookups);
+    let fixed = bind(&circuit.table_lookups);
+    let per = circuit.lookups_per_helper;
+    let groups = range
+        .par_chunks(per)
+        .map(|forms| (forms, false))
+        .chain(fixed.par_chunks(per).map(|forms| (forms, true)));
+    let helpers = groups.len();
+    let n = circuit.rows();
+    let range_size = 1usize << circuit.range_bits;
+    let mut columns = vec![vec![Fp::ZERO; n]; 4 * (helpers + 1)];
+    let (helper_columns, accumulator) = columns.split_at_mut(4 * helpers);
+    helper_columns
+        .par_chunks_exact_mut(4)
+        .zip(groups)
+        .for_each(|(outputs, (forms, is_fixed))| {
+            let mut sums = [Fp4::ZERO; ROW_BLOCK];
+            let mut values = [Fp::ZERO; ROW_BLOCK];
+            for start in (0..n).step_by(ROW_BLOCK) {
+                let count = ROW_BLOCK.min(n - start);
+                let sums = &mut sums[..count];
+                sums.fill(Fp4::ZERO);
+                for form in forms {
+                    let values = form.values(start, &mut values[..count]);
+                    if is_fixed {
+                        for (sum, value) in sums.iter_mut().zip(values) {
+                            let index = circuit
+                                .fixed_row_index(value.as_u64())
+                                .expect("table lookup in table");
+                            *sum += table_inverses[range_size + index];
+                        }
+                    } else {
+                        for (sum, value) in sums.iter_mut().zip(values) {
+                            let index =
+                                usize::try_from(value.as_u64()).expect("range lookup in table");
+                            *sum += table_inverses[index];
+                        }
+                    }
+                }
+                for (c, output) in outputs.iter_mut().enumerate() {
+                    for (out, value) in output[start..start + count].iter_mut().zip(sums.iter()) {
+                        *out = value.0[c];
+                    }
+                }
+            }
+        });
+    let closed = accumulator.par_iter_mut().enumerate().all(|(c, output)| {
+        output.fill(-table_per_row.0[c]);
+        for helper in helper_columns.chunks_exact(4) {
+            for (delta, value) in output.iter_mut().zip(&helper[c]) {
+                *delta += *value;
+            }
+        }
+        let mut running = Fp::ZERO;
+        for cell in output {
+            let delta = *cell;
+            *cell = running;
+            running += delta;
+        }
+        running.is_zero()
+    });
+    if !closed {
+        return Err(ProveError::Unsatisfied);
+    }
+    Ok(columns)
 }
 
 /// Digest of the public columns, bound into the transcript.
@@ -442,14 +740,19 @@ fn prove_inner(
     let blowup = 1usize << params.log_blowup;
     let shift = Fp::new(GENERATOR);
     let domain = Domain::new(log_n);
-    let powers = CosetPowers::new(&domain, blowup, shift);
+    let cosets = CosetTransforms::new(&domain, blowup, shift);
     let mut transcript = initial_transcript(circuit, params, statement, &public);
 
     // Main trace.
     // The lookup helpers still need the original evaluations after the main commitment.
     let mut main_coefficients: Vec<_> = main_trace.columns.par_iter().cloned().collect();
     interpolate_columns(&mut main_coefficients, &domain);
-    let main = commit_columns(&main_coefficients, &domain, &powers);
+    let main = commit_columns(
+        &main_coefficients,
+        &domain,
+        &cosets,
+        Some(&main_trace.columns),
+    );
     transcript.absorb_digest(b"main-root", &main.tree.root());
     phases.mark("main commit (LDE+Merkle)");
 
@@ -461,7 +764,6 @@ fn prove_inner(
             &encode_multiplicities(&main_trace.multiplicities),
         );
     }
-    let width = air.layout().width();
     let mut public_columns: Vec<Vec<Fp>> = public
         .into_iter()
         .map(|column| column.into_iter().map(Fp::from_i64).collect())
@@ -474,60 +776,13 @@ fn prove_inner(
         let table_inverses = all_table_inverses(beta, beta_tables, circuit);
         let table_per_row =
             table_sum(&main_trace.multiplicities, &table_inverses).mul_base(n_inverse);
-        let helper_count = aux_width - 1;
-        let (range_lookups, range_table) = (air.range_lookups(), 1usize << circuit.range_bits);
-        let rows: Vec<Vec<Fp4>> = (0..n)
-            .into_par_iter()
-            .map(|k| {
-                let mut row = vec![Fp::ZERO; width];
-                for (c, column) in main_trace.columns.iter().enumerate() {
-                    row[c] = column[k];
-                }
-                for (p, column) in public_columns.iter().enumerate() {
-                    row[air.layout().main + p] = column[k];
-                }
-                let mut values = Vec::new();
-                air.lookup_values(&row, &mut values);
-                let inverses: Vec<Fp4> = values
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        let position = if i < range_lookups {
-                            usize::try_from(v.as_u64()).expect("range lookup in table")
-                        } else {
-                            range_table
-                                + circuit
-                                    .fixed_row_index(v.as_u64())
-                                    .expect("table lookup in table")
-                        };
-                        table_inverses[position]
-                    })
-                    .collect();
-                let mut helpers = Vec::with_capacity(helper_count);
-                air.helper_values(&inverses, &mut helpers);
-                helpers
-            })
-            .collect();
-        // Accumulator: S_0 = 0, S_{k+1} = S_k + sum(helpers_k) - table/n, returning to 0 after n rows.
-        // Write the four coordinates straight into the columns that will be interpolated.
-        let mut columns = vec![vec![Fp::ZERO; n]; 4 * aux_width];
-        let mut running = Fp4::ZERO;
-        for (k, row) in rows.into_iter().enumerate() {
-            debug_assert_eq!(row.len(), helper_count);
-            let delta = row.iter().fold(-table_per_row, |sum, value| sum + *value);
-            for (coords, value) in columns
-                .chunks_exact_mut(4)
-                .zip(row.into_iter().chain([running]))
-            {
-                for (column, coord) in coords.iter_mut().zip(value.0) {
-                    column[k] = coord;
-                }
-            }
-            running += delta;
-        }
-        if !running.is_zero() {
-            return Err(ProveError::Unsatisfied);
-        }
+        let columns = lookup_witness_columns(
+            circuit,
+            &main_trace.columns,
+            &public_columns,
+            &table_inverses,
+            table_per_row,
+        )?;
         (beta, beta_tables, table_per_row, columns)
     } else {
         (Fp4::ZERO, Fp4::ZERO, Fp4::ZERO, Vec::new())
@@ -536,7 +791,7 @@ fn prove_inner(
     debug_assert_eq!(aux_coefficients.len(), 4 * aux_width);
     interpolate_columns(&mut aux_coefficients, &domain);
     phases.mark("logup columns");
-    let aux = has_lookups.then(|| commit_columns(&aux_coefficients, &domain, &powers));
+    let aux = has_lookups.then(|| commit_columns(&aux_coefficients, &domain, &cosets, None));
     if let Some(aux) = &aux {
         transcript.absorb_digest(b"aux-root", &aux.tree.root());
     }
@@ -550,9 +805,11 @@ fn prove_inner(
         alphas.push(acc);
         acc *= alpha;
     }
+    let low_plan = air.low_plan(&alphas, table_per_row);
     let shape = air.shape();
     let beta_powers = BetaPowers::new(beta);
     let beta_tables_powers = BetaPowers::new(beta_tables);
+    let helper_plan = air.base_helper_plan(&beta_powers, &beta_tables_powers, &alphas);
     let (low_chunks, high_chunks) = (shape.low_chunks(), shape.high_chunks());
     let q_low_log = quotient_log_blowup(shape.low_degree);
     let q_high_log = if high_chunks > 0 {
@@ -561,6 +818,7 @@ fn prove_inner(
         0
     };
     let q_max_log = q_low_log.max(q_high_log);
+    let compact_rows = (q_high_log > q_low_log).then(|| helper_plan.compact_rows());
     debug_assert!(1usize << q_max_log <= blowup, "checked by Params::check");
     let v = Fp::two_adic_generator(log_n + params.log_blowup);
     interpolate_columns(&mut public_columns, &domain);
@@ -574,12 +832,17 @@ fn prove_inner(
         let j = u * (blowup >> q_max_log);
         let in_low = j % low_stride == 0;
         let in_high = high_chunks > 0 && j % high_stride == 0;
+        let compact = compact_rows.as_ref().filter(|_| !in_low);
         let coset_shift = shift * v.pow(j as u64);
         let public_coset: Vec<Vec<Fp>> = public_coefficients
             .par_iter()
-            .map(|coeffs| {
-                let mut values = coeffs.clone();
-                domain.forward_on_coset(&mut values, coset_shift);
+            .enumerate()
+            .map(|(index, coeffs)| {
+                if compact.is_some_and(|plan| !plan.public_used[index]) {
+                    return Vec::new();
+                }
+                let mut values = vec![Fp::ZERO; n];
+                cosets.evaluate_coset_into(j, coeffs, &mut values);
                 values
             })
             .collect();
@@ -587,8 +850,18 @@ fn prove_inner(
         let zerofier_inverse = (coset_shift.pow(n as u64) - Fp::ONE)
             .inverse()
             .ok_or(ProveError::BadSample)?;
-        let layout = air.layout();
-        let row_width = layout.row();
+        let full_columns: Vec<&[Fp]> = main
+            .column_indices
+            .iter()
+            .map(|&index| &main.lde[index][j * n..(j + 1) * n])
+            .chain(public_coset.iter().map(Vec::as_slice))
+            .collect();
+        let columns = if let Some(plan) = compact {
+            plan.columns.iter().map(|&c| full_columns[c]).collect()
+        } else {
+            full_columns
+        };
+        let row_width = columns.len();
         let block_values: Vec<(usize, Vec<Fp4>, Vec<Fp4>)> = (0..n)
             .step_by(EVAL_BLOCK)
             .collect::<Vec<_>>()
@@ -597,24 +870,14 @@ fn prove_inner(
                 let rows = EVAL_BLOCK.min(n - k0);
                 // Row-major tile of rows k0..=k0+rows (the last one is the "next" of the block's end).
                 let mut tile = vec![Fp::ZERO; (rows + 1) * row_width];
-                for (c, column) in main.lde.iter().enumerate() {
-                    let coset = &column[j * n..(j + 1) * n];
-                    for r in 0..=rows {
-                        tile[r * row_width + c] = coset[(k0 + r) % n];
-                    }
-                }
-                for (p, column) in public_coset.iter().enumerate() {
-                    for r in 0..=rows {
-                        tile[r * row_width + layout.main + p] = column[(k0 + r) % n];
-                    }
-                }
+                pack_quotient_rows(&columns, k0, rows, n, &mut tile);
                 let mut aux_tile = vec![Fp4::ZERO; (rows + 1) * aux_width];
                 if let Some(aux) = &aux {
                     for a in 0..aux_width {
                         let parts: [&[Fp]; 4] =
-                            std::array::from_fn(|c| &aux.lde[4 * a + c][j * n..(j + 1) * n]);
+                            std::array::from_fn(|c| &aux.column(4 * a + c)[j * n..(j + 1) * n]);
                         for r in 0..=rows {
-                            let k = (k0 + r) % n;
+                            let k = (k0 + r) & (n - 1);
                             aux_tile[r * aux_width + a] =
                                 Fp4([parts[0][k], parts[1][k], parts[2][k], parts[3][k]]);
                         }
@@ -632,23 +895,18 @@ fn prove_inner(
                         } else {
                             Fp4::ZERO
                         };
-                        let (every, transition) =
-                            air.combine_low(row, aux_row, accumulator_next, table_per_row, &alphas);
+                        let (every, transition) = low_plan.evaluate(row, aux_row, accumulator_next);
                         let x = coset_shift * domain.element(k);
-                        let numerator = every + transition * Fp4::from_base(x - last_point);
+                        let numerator = every + transition.mul_base(x - last_point);
                         low.push(numerator.mul_base(zerofier_inverse));
                     }
                     if in_high {
-                        high.push(
-                            air.combine_helpers(
-                                row,
-                                aux_row,
-                                &beta_powers,
-                                &beta_tables_powers,
-                                &alphas,
-                            )
-                            .mul_base(zerofier_inverse),
-                        );
+                        let value = if let Some(plan) = compact {
+                            helper_plan.evaluate_compact(plan, row, aux_row)
+                        } else {
+                            helper_plan.evaluate(row, aux_row)
+                        };
+                        high.push(value.mul_base(zerofier_inverse));
                     }
                 }
                 (k0, low, high)
@@ -698,7 +956,7 @@ fn prove_inner(
     }
     let chunks = low_chunks + high_chunks;
     debug_assert!(quotient_polys.iter().all(|column| column.len() == n));
-    let quotient = commit_columns(&quotient_polys, &domain, &powers);
+    let quotient = commit_columns(&quotient_polys, &domain, &cosets, None);
     transcript.absorb_digest(b"quotient-root", &quotient.tree.root());
     phases.mark("quotient commit");
 
@@ -762,11 +1020,18 @@ fn prove_inner(
         next_aux: has_lookups,
     };
     let (gamma_z, gamma_wz) = deep.coefficients(gamma);
-    // (base polynomial, multiplier) pairs.
-    let mut z_terms: Vec<(&[Fp], Fp4)> = Vec::new();
-    for (c, coeffs) in main_coefficients.iter().enumerate() {
-        z_terms.push((coeffs, gamma_z[c]));
+    // The commitment established exact equality of columns with the same index. Combine
+    // their assigned powers of gamma before reading their coefficients.
+    let mut main_terms = vec![None; main.lde.len()];
+    for ((column, &index), &weight) in main_coefficients
+        .iter()
+        .zip(&main.column_indices)
+        .zip(&gamma_z)
+    {
+        let (_, total) = main_terms[index].get_or_insert((column.as_slice(), Fp4::ZERO));
+        *total += weight;
     }
+    let mut z_terms: Vec<_> = main_terms.into_iter().flatten().collect();
     for a in 0..aux_width {
         for c in 0..4 {
             z_terms.push((
@@ -796,25 +1061,8 @@ fn prove_inner(
             ));
         }
     }
-    let combine_coefficients = |terms: &[(&[Fp], Fp4)]| -> Vec<Fp4> {
-        (0..n)
-            .into_par_iter()
-            .with_min_len(256)
-            .map(|k| {
-                let mut acc = [Fp::ZERO; 4];
-                for (coeffs, m) in terms {
-                    let v = coeffs[k];
-                    acc[0] += m.0[0] * v;
-                    acc[1] += m.0[1] * v;
-                    acc[2] += m.0[2] * v;
-                    acc[3] += m.0[3] * v;
-                }
-                Fp4(acc)
-            })
-            .collect()
-    };
-    let g_z = combine_coefficients(&z_terms);
-    let g_wz = combine_coefficients(&wz_terms);
+    let mut g_z = combine_coefficients(n, z_terms);
+    let mut g_wz = combine_coefficients(n, wz_terms);
     drop((main_coefficients, aux_coefficients, quotient_polys));
     let claim_z = ood_main
         .iter()
@@ -827,46 +1075,35 @@ fn prove_inner(
         .chain(&ood_aux_next)
         .zip(&gamma_wz)
         .fold(Fp4::ZERO, |acc, (v, g)| acc + *v * *g);
-    let extend = |poly: &[Fp4]| -> Vec<Fp4> {
-        let components: Vec<Vec<Vec<Fp>>> = (0..4)
-            .into_par_iter()
-            .map(|c| {
-                let coeffs: Vec<Fp> = poly.iter().map(|v| v.0[c]).collect();
-                domain.low_degree_extend(&coeffs, blowup, shift)
-            })
-            .collect();
-        let mut out = vec![Fp4::ZERO; n * blowup];
-        for j in 0..blowup {
-            for k in 0..n {
-                out[j + blowup * k] = Fp4([
-                    components[0][j][k],
-                    components[1][j][k],
-                    components[2][j][k],
-                    components[3][j][k],
-                ]);
-            }
-        }
-        out
-    };
-    let g_z_lde = extend(&g_z);
-    let g_wz_lde = extend(&g_wz);
-    let lde_points: Vec<Fp> = {
-        let mut points = Vec::with_capacity(n * blowup);
-        let mut x = shift;
-        for _ in 0..n * blowup {
-            points.push(x);
-            x *= v;
-        }
-        points
-    };
-    let mut inv_z: Vec<Fp4> = lde_points.iter().map(|x| Fp4::from_base(*x) - z).collect();
-    let mut inv_wz: Vec<Fp4> = lde_points.iter().map(|x| Fp4::from_base(*x) - wz).collect();
-    inv_z.par_chunks_mut(4096).for_each(batch_inverse_ext);
-    inv_wz.par_chunks_mut(4096).for_each(batch_inverse_ext);
+    // Divide before extending. The remainders are the openings bound into the transcript, so
+    // Q_z + Q_wz evaluates to the verifier's two pointwise DEEP quotients everywhere on the LDE.
+    let (remainder_z, remainder_wz) = rayon::join(
+        || divide_by_linear(&mut g_z, z),
+        || divide_by_linear(&mut g_wz, wz),
+    );
+    if remainder_z != claim_z || remainder_wz != claim_wz {
+        return Err(ProveError::Unsatisfied);
+    }
+    for (q_z, q_wz) in g_z.iter_mut().zip(g_wz) {
+        *q_z += q_wz;
+    }
+    let components: Vec<Vec<Fp>> = (0..4)
+        .into_par_iter()
+        .map(|c| {
+            let coeffs: Vec<Fp> = g_z.iter().map(|value| value.0[c]).collect();
+            let mut column = vec![Fp::ZERO; n * blowup];
+            cosets.extend_into(&coeffs, &mut column);
+            column
+        })
+        .collect();
     let deep_values: Vec<Fp4> = (0..n * blowup)
         .into_par_iter()
-        .map(|i| (g_z_lde[i] - claim_z) * inv_z[i] + (g_wz_lde[i] - claim_wz) * inv_wz[i])
+        .map(|i| {
+            let offset = (i % blowup) * n + i / blowup;
+            Fp4(std::array::from_fn(|c| components[c][offset]))
+        })
         .collect();
+    drop(components);
 
     phases.mark("DEEP composition");
     let fri = FriCommitment::commit(deep_values, shift, log_n, params, &mut transcript);
@@ -1000,6 +1237,237 @@ mod hash_binding_tests {
     use super::*;
 
     #[test]
+    fn column_lookup_witness_matches_row_helpers_and_cyclic_accumulator() {
+        use crate::circuit::{Builder, Lin, Var};
+
+        let mut builder = Builder::new("lookup witness", 8);
+        builder.set_range_bits(8);
+        let register = builder.register("witness", 0, 7);
+        builder.set_next(&register, &register);
+        builder.fixed_table("first", &[5, 7]);
+        builder.fixed_table("second", &[-12, -3]);
+        let mut circuit = builder.finish();
+        let rows = circuit.rows();
+        let main = vec![
+            (0..rows)
+                .map(|k| Fp::new((k % 8) as u64))
+                .collect::<Vec<_>>(),
+        ];
+        let mut public = vec![vec![Fp::ZERO; rows]; circuit.public.len()];
+        for (row, x) in public[0].iter_mut().enumerate() {
+            *x = Fp::new((row % 2) as u64);
+        }
+
+        let range = vec![
+            Lin::var(Var::Main(0)),
+            Lin::constant(34),
+            Lin {
+                constant: 9,
+                terms: vec![(Var::Main(0), -1), (Var::Public(0), 3)],
+            },
+            Lin::var(Var::Public(0)),
+            Lin::var(Var::Main(0)),
+        ];
+        let fixed = (0..2)
+            .map(|idx| {
+                let a = i64::try_from(circuit.fixed_table_entry(idx, 0)).unwrap();
+                let b = i64::try_from(circuit.fixed_table_entry(idx, 1)).unwrap();
+                Lin {
+                    constant: a,
+                    terms: vec![(Var::Public(0), b - a)],
+                }
+            })
+            .collect::<Vec<_>>();
+        for (use_range, use_fixed) in [(false, false), (true, false), (false, true), (true, true)] {
+            circuit.lookups = if use_range { range.clone() } else { Vec::new() };
+            circuit.table_lookups = if use_fixed { fixed.clone() } else { Vec::new() };
+            if !circuit.has_lookups() {
+                assert!(
+                    lookup_witness_columns(&circuit, &main, &public, &[], Fp4::ZERO)
+                        .unwrap()
+                        .is_empty()
+                );
+                continue;
+            }
+            let inverses = all_table_inverses(
+                Fp4([3, 5, 7, 11].map(Fp::new)),
+                Fp4([17, 19, 23, 29].map(Fp::new)),
+                &circuit,
+            );
+            for per in 1..=4 {
+                circuit.lookups_per_helper = per;
+                let air = CompiledAir::new(&circuit, &[0], &[0], &[0]);
+                let mut counts = vec![0; inverses.len()];
+                let mut helper_rows = Vec::new();
+                for k in 0..rows {
+                    let mut row = vec![Fp::ZERO; air.layout().width()];
+                    row[0] = main[0][k];
+                    row[air.layout().main] = public[0][k];
+                    let mut values = Vec::new();
+                    air.lookup_values(&row, &mut values);
+                    let terms = values
+                        .iter()
+                        .enumerate()
+                        .map(|(i, x)| {
+                            let index = if i < air.range_lookups() {
+                                x.as_u64() as usize
+                            } else {
+                                (1 << circuit.range_bits)
+                                    + circuit.fixed_row_index(x.as_u64()).unwrap()
+                            };
+                            counts[index] += 1;
+                            inverses[index]
+                        })
+                        .collect::<Vec<_>>();
+                    let mut sums = Vec::new();
+                    air.helper_values(&terms, &mut sums);
+                    helper_rows.push(sums);
+                }
+                let per_row =
+                    table_sum(&counts, &inverses).mul_base(Fp::new(rows as u64).inverse().unwrap());
+                let witness =
+                    lookup_witness_columns(&circuit, &main, &public, &inverses, per_row).unwrap();
+                let mut running = Fp4::ZERO;
+                for (k, sums) in helper_rows.iter().enumerate() {
+                    for (coords, value) in
+                        witness.chunks_exact(4).zip(sums.iter().chain([&running]))
+                    {
+                        for (column, expected) in coords.iter().zip(value.0) {
+                            assert_eq!(column[k], expected);
+                        }
+                    }
+                    running += sums.iter().fold(-per_row, |s, value| s + *value);
+                }
+                assert_eq!(running, Fp4::ZERO);
+                assert_eq!(
+                    lookup_witness_columns(&circuit, &main, &public, &inverses, per_row + Fp4::ONE),
+                    Err(ProveError::Unsatisfied)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quotient_tiles_include_the_successor_at_the_domain_boundary() {
+        for n in [4, 64] {
+            for width in [0, 2, 8, 19] {
+                let columns: Vec<Vec<_>> = (0..width)
+                    .map(|c| (0..n).map(|r| Fp::new((c * n + r + 1) as u64)).collect())
+                    .collect();
+                let slices: Vec<_> = columns.iter().map(Vec::as_slice).collect();
+                for start in (0..n).step_by(EVAL_BLOCK) {
+                    let rows = EVAL_BLOCK.min(n - start);
+                    let mut tile = vec![Fp::ZERO; (rows + 1) * width];
+                    pack_quotient_rows(&slices, start, rows, n, &mut tile);
+                    for r in 0..=rows {
+                        for c in 0..width {
+                            assert_eq!(tile[r * width + c], columns[c][(start + r) % n]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn committed_rows_match_direct_evaluation_in_leaf_order() {
+        for (log_n, blowup) in [(2, 1usize), (4, 4), (7, 2)] {
+            let domain = Domain::new(log_n);
+            let n = domain.size();
+            let shift = Fp::new(GENERATOR);
+            let root = Fp::two_adic_generator(log_n + blowup.trailing_zeros());
+            let cosets = CosetTransforms::new(&domain, blowup, shift);
+            let dense: Vec<_> = (0..n).map(|i| Fp::new((i * i + 11) as u64)).collect();
+            let mut other = dense.clone();
+            other[n / 2] += Fp::ONE;
+            let mut constant = vec![Fp::ZERO; n];
+            constant[0] = Fp::new(17);
+            // Nonadjacent duplicates and distinct polynomials with the same endpoint coefficients.
+            let mut columns = vec![
+                dense.clone(),
+                constant.clone(),
+                other.clone(),
+                dense,
+                other,
+                constant,
+            ];
+            // Nineteen columns exercise two full groups and a remainder in a full row tile.
+            for c in 6..19 {
+                let mut column = columns[c % 3].clone();
+                column[1] = Fp::new(c as u64);
+                columns.push(column);
+            }
+            let matrix = commit_columns(&columns, &domain, &cosets, None);
+            let mut x = shift;
+            let mut expected_leaves = Vec::new();
+            for i in 0..n * blowup {
+                let row: Vec<Fp> = columns
+                    .iter()
+                    .map(|column| column.iter().rev().fold(Fp::ZERO, |acc, &c| acc * x + c))
+                    .collect();
+                assert_eq!(matrix.row(i, n, blowup), row);
+                let bytes: Vec<_> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+                expected_leaves.push(hash_leaf(&bytes));
+                x *= root;
+            }
+            assert_eq!(matrix.tree.root(), MerkleTree::new(expected_leaves).root());
+            let empty = commit_columns(&[], &domain, &cosets, None);
+            assert!(empty.row(0, n, blowup).is_empty());
+            assert_eq!(
+                empty.tree.root(),
+                MerkleTree::new(vec![hash_leaf(&[]); n * blowup]).root()
+            );
+        }
+    }
+
+    #[test]
+    fn interval_and_dense_trace_columns_commit_in_logical_order() {
+        let domain = Domain::new(6);
+        let n = domain.size();
+        let cosets = CosetTransforms::new(&domain, 4, Fp::new(7));
+        let mut pulse = vec![Fp::new(3); n];
+        pulse[6..42].fill(-Fp::ONE);
+        let dense = (0..n as u64).map(|i| Fp::new(i * i)).collect();
+        let trace = vec![pulse.clone(), dense, vec![Fp::ONE; n], pulse];
+        let mut coefficients = trace.clone();
+        interpolate_columns(&mut coefficients, &domain);
+        let standard = commit_columns(&coefficients, &domain, &cosets, None);
+        let optimized = commit_columns(&coefficients, &domain, &cosets, Some(&trace));
+        assert_eq!(standard.tree.root(), optimized.tree.root());
+        assert_eq!(standard.column_indices, optimized.column_indices);
+        assert_eq!(standard.lde, optimized.lde);
+    }
+
+    #[test]
+    fn deep_combinations_match_termwise_sums_across_tile_boundaries() {
+        for n in [1, 17, 128, 129, 257] {
+            let dense: Vec<_> = (0..n).map(|i| -Fp::new((i * i + 23) as u64)).collect();
+            let mut constant = vec![Fp::ZERO; n];
+            constant[0] = -Fp::ONE;
+            let zeros = vec![Fp::ZERO; n];
+            let weight = Fp4([Fp::ONE, -Fp::ONE, Fp::TWO, -Fp::new(17)]);
+            let terms = vec![
+                (dense.as_slice(), weight),
+                (constant.as_slice(), weight),
+                (dense.as_slice(), Fp4::ONE),
+                (zeros.as_slice(), Fp4::ONE),
+                (dense.as_slice(), Fp4::ZERO),
+            ];
+            for count in 0..=terms.len() {
+                let chosen = &terms[..count];
+                let expected: Vec<_> = (0..n)
+                    .map(|i| {
+                        chosen
+                            .iter()
+                            .fold(Fp4::ZERO, |s, (c, w)| s + w.mul_base(c[i]))
+                    })
+                    .collect();
+                assert_eq!(combine_coefficients(n, chosen.to_vec()), expected);
+            }
+        }
+    }
+
+    #[test]
     fn coefficient_powers_match_barycentric_evaluation_at_both_openings() {
         use crate::ntt::barycentric_weights;
 
@@ -1014,6 +1482,42 @@ mod hash_binding_tests {
                     evaluate_with_weights(&columns[0], &coefficient_powers(point, domain.size())),
                     evaluate_with_weights(&evaluations, &barycentric_weights(&domain, point)),
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn synthetic_division_matches_pointwise_deep_quotients() {
+        let z = Fp4([3, 1, 4, 1].map(Fp::new));
+        for log_n in [1, 3, 5] {
+            let domain = Domain::new(log_n);
+            let n = domain.size();
+            let wz = z.mul_base(domain.generator());
+            let input = |i: u64| Fp4([i + 2, i * i, i + 5, 3 * i].map(Fp::new));
+            let evaluate =
+                |coeffs: &[Fp4], x| coeffs.iter().rev().fold(Fp4::ZERO, |acc, c| acc * x + *c);
+            for degree in [0, 1, n - 1] {
+                let poly: Vec<_> = (0..n)
+                    .map(|i| {
+                        if i <= degree {
+                            input(i as u64)
+                        } else {
+                            Fp4::ZERO
+                        }
+                    })
+                    .collect();
+                for point in [z, wz, Fp4::ZERO] {
+                    let mut quotient = poly.clone();
+                    let remainder = divide_by_linear(&mut quotient, point);
+                    assert_eq!(remainder, evaluate(&poly, point));
+                    assert_eq!(quotient.last(), Some(&Fp4::ZERO));
+                    for k in 0..n {
+                        let x = Fp4::from_base(Fp::new(GENERATOR) * domain.element(k));
+                        let expected = (evaluate(&poly, x) - remainder)
+                            * (x - point).inverse().expect("distinct evaluation points");
+                        assert_eq!(evaluate(&quotient, x), expected);
+                    }
+                }
             }
         }
     }

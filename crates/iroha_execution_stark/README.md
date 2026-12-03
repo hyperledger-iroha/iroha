@@ -64,9 +64,12 @@ Where the speed comes from, in order of effect:
    helper column, comparisons as one lookup of `(a - b) + 2^K * bit`. Fixed tables (a game's map)
    are a second LogUp argument with its own challenge: one column and two lookups per read, instead
    of one selector column per table row.
-4. **Engine.** Quotient split into a degree-3 group on a 2n domain and a degree-5 helper group on a
-   4n domain; coefficient-space DEEP batching; cache-tiled constraint evaluation; shared coset
-   powers and per-stage twiddles in the NTT; parallel everything.
+4. **Engine.** The prover evaluates the degree-3 constraints on a 2n domain and the degree-5
+   helpers on a 4n domain. On helper-only cosets it gathers just the referenced columns. It
+   computes lookup witnesses in column order, batches inverse hints, and combines equal main
+   polynomials before DEEP composition. Trace commitments reuse identical columns and extend
+   single-interval columns by rotating a shared ramp. On AArch64 NEON, pairs of rows and
+   consecutive grinding nonces use independent lanes of BLAKE2b-384.
 
 ## Fixed tables
 

@@ -47,42 +47,64 @@ pub struct FriCommitment {
     arity: usize,
 }
 
-fn leaf_bytes(values: &[Fp4], leaf: usize, leaves: usize, arity: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(arity * 32);
-    for t in 0..arity {
-        bytes.extend_from_slice(&values[leaf + t * leaves].to_le_bytes());
+fn hash_leaf_values<'a, I>(values: I, bytes: &mut Vec<u8>) -> Digest
+where
+    I: Iterator<Item = &'a Fp4>,
+{
+    bytes.clear();
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
     }
-    bytes
+    hash_leaf(bytes)
 }
 
-fn inverse_two() -> Fp {
-    Fp::TWO.inverse().expect("2 != 0")
+/// The challenge and inverse-root factors shared by every leaf of one layer.
+struct FoldPlan {
+    /// Stage with half-width h occupies h entries, in descending order of h.
+    weights: Vec<Fp4>,
+    inverse_arity: Fp,
 }
 
-/// Folds one leaf whose first point is `x` (with `x_inverse = 1/x`).
-fn fold_leaf(values: &[Fp4], x: Fp, x_inverse: Fp, beta: Fp4) -> Fp4 {
-    let half_inverse = inverse_two();
-    let mut current: Vec<Fp4> = values.to_vec();
-    let mut len = current.len();
-    let (mut xc, mut xc_inv, mut r) = (x, x_inverse, beta);
-    while len > 1 {
-        let half = len / 2;
-        let w_inv = Fp::two_adic_generator(len.trailing_zeros())
+impl FoldPlan {
+    fn new(arity: usize, mut beta: Fp4) -> Self {
+        let mut root_inverse = Fp::two_adic_generator(arity.trailing_zeros())
             .inverse()
             .expect("root is nonzero");
-        let mut y_inv = xc_inv;
-        for t in 0..half {
-            let (a, b) = (current[t], current[t + half]);
-            current[t] = ((a + b) + (r * (a - b)).mul_base(y_inv)).mul_base(half_inverse);
-            y_inv *= w_inv;
+        let mut weights = Vec::with_capacity(arity - 1);
+        let mut half = arity / 2;
+        while half != 0 {
+            let mut twiddle = Fp::ONE;
+            for _ in 0..half {
+                weights.push(beta.mul_base(twiddle));
+                twiddle *= root_inverse;
+            }
+            half /= 2;
+            beta = beta.square();
+            root_inverse *= root_inverse;
         }
-        len = half;
-        xc *= xc;
-        xc_inv *= xc_inv;
-        r = r * r;
+        Self {
+            weights,
+            inverse_arity: Fp::new(arity as u64).inverse().expect("nonzero arity"),
+        }
     }
-    let _ = xc;
-    current[0]
+
+    /// Folds in place at x, x*w, ..., moving the factor 1/2 of each linear
+    /// butterfly to one final multiplication by 1/arity.
+    fn fold(&self, values: &mut [Fp4], mut x_inverse: Fp) -> Fp4 {
+        let mut half = values.len() / 2;
+        let mut weights = self.weights.as_slice();
+        while half != 0 {
+            let (stage, rest) = weights.split_at(half);
+            let (left, right) = values.split_at_mut(half);
+            for ((a, b), weight) in left.iter_mut().zip(right.iter()).zip(stage) {
+                *a = *a + *b + ((*a - *b) * *weight).mul_base(x_inverse);
+            }
+            weights = rest;
+            half /= 2;
+            x_inverse *= x_inverse;
+        }
+        values[0].mul_base(self.inverse_arity)
+    }
 }
 
 fn coefficient_components(values: &[Fp4], shift: Fp) -> [Vec<Fp>; 4] {
@@ -119,7 +141,12 @@ impl FriCommitment {
             let leaves = n / arity;
             let leaf_digests: Vec<Digest> = (0..leaves)
                 .into_par_iter()
-                .map(|leaf| hash_leaf(&leaf_bytes(&values, leaf, leaves, arity)))
+                .map_init(
+                    || Vec::with_capacity(arity * 32),
+                    |bytes, leaf| {
+                        hash_leaf_values((0..arity).map(|t| &values[leaf + t * leaves]), bytes)
+                    },
+                )
                 .collect();
             let tree = MerkleTree::new(leaf_digests);
             let root = tree.root();
@@ -128,16 +155,28 @@ impl FriCommitment {
             let v = Fp::two_adic_generator(n.trailing_zeros());
             let v_inv = v.inverse().expect("nonzero");
             let shift_inv = shift.inverse().expect("nonzero");
-            let folded: Vec<Fp4> = (0..leaves)
-                .into_par_iter()
-                .map(|leaf| {
-                    let x = shift * v.pow(leaf as u64);
-                    let x_inv = shift_inv * v_inv.pow(leaf as u64);
-                    let leaf_values: Vec<Fp4> =
-                        (0..arity).map(|t| values[leaf + t * leaves]).collect();
-                    fold_leaf(&leaf_values, x, x_inv, beta)
-                })
-                .collect();
+            let fold = FoldPlan::new(arity, beta);
+            // Consecutive leaves lie on the same geometric progression. Seed each
+            // parallel block once, then advance x^-1 by multiplying by v^-1.
+            const LEAVES_PER_BLOCK: usize = 64;
+            let mut folded = vec![Fp4::ZERO; leaves];
+            folded
+                .par_chunks_mut(LEAVES_PER_BLOCK)
+                .enumerate()
+                .for_each_init(
+                    || vec![Fp4::ZERO; arity],
+                    |scratch, (block, result)| {
+                        let first = block * LEAVES_PER_BLOCK;
+                        let mut x_inverse = shift_inv * v_inv.pow(first as u64);
+                        for (offset, output) in result.iter_mut().enumerate() {
+                            for (t, slot) in scratch.iter_mut().enumerate() {
+                                *slot = values[first + offset + t * leaves];
+                            }
+                            *output = fold.fold(scratch, x_inverse);
+                            x_inverse *= v_inv;
+                        }
+                    },
+                );
             layers.push(Layer { values, tree });
             roots.push(root);
             values = folded;
@@ -259,7 +298,12 @@ pub(crate) fn verify_queries(
     let mut positions: Vec<usize> = queries.to_vec();
     let mut expected: Vec<Fp4> = initial.to_vec();
     let mut n = 1usize << log_domain;
+    if positions.iter().any(|&position| position >= n) {
+        return false;
+    }
     let mut shift = shift;
+    let mut leaf_bytes = Vec::with_capacity(arity * 32);
+    let mut scratch = Vec::with_capacity(arity);
     for (layer, (opening, beta)) in proof.layers.iter().zip(betas).enumerate() {
         let leaves = n / arity;
         let mut leaf_indices: Vec<usize> = positions.iter().map(|p| p % leaves).collect();
@@ -273,33 +317,36 @@ pub(crate) fn verify_queries(
         let digests: Vec<(usize, Digest)> = leaf_indices
             .iter()
             .zip(&opening.leaves)
-            .map(|(index, values)| {
-                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-                (*index, hash_leaf(&bytes))
-            })
+            .map(|(index, values)| (*index, hash_leaf_values(values.iter(), &mut leaf_bytes)))
             .collect();
         let depth = leaves.trailing_zeros();
         if !verify_batch(&proof.roots[layer], depth, &digests, &opening.siblings) {
             return false;
         }
-        let v = Fp::two_adic_generator(n.trailing_zeros());
-        let mut next_expected = Vec::with_capacity(positions.len());
+        // Every incoming query still checks its own authenticated slot. Queries that
+        // meet at this leaf then have only one outgoing value to check at the next layer.
         for (position, value) in positions.iter().zip(&expected) {
             let leaf = position % leaves;
             let slot = position / leaves;
             let index = leaf_indices.binary_search(&leaf).expect("leaf was opened");
-            let leaf_values = &opening.leaves[index];
-            if leaf_values[slot] != *value {
+            if opening.leaves[index][slot] != *value {
                 return false;
             }
-            let x = shift * v.pow(leaf as u64);
-            let Some(x_inv) = x.inverse() else {
-                return false;
-            };
-            next_expected.push(fold_leaf(leaf_values, x, x_inv, *beta));
         }
-        positions = positions.iter().map(|p| p % leaves).collect();
-        expected = next_expected;
+        let Some(shift_inverse) = shift.inverse() else {
+            return false;
+        };
+        let v_inv = Fp::two_adic_generator(n.trailing_zeros())
+            .inverse()
+            .expect("root is nonzero");
+        let fold = FoldPlan::new(arity, *beta);
+        expected.clear();
+        for (index, values) in leaf_indices.iter().zip(&opening.leaves) {
+            scratch.clear();
+            scratch.extend_from_slice(values);
+            expected.push(fold.fold(&mut scratch, shift_inverse * v_inv.pow(*index as u64)));
+        }
+        positions = leaf_indices;
         n = leaves;
         shift = shift.pow(arity as u64);
     }
@@ -346,6 +393,84 @@ mod tests {
                 ])
             })
             .collect()
+    }
+
+    #[test]
+    fn folds_each_coset_monomial_at_the_challenge() {
+        // For degree j < arity, folding (X^j) on any leaf must return beta^j.
+        // These monomials span all possible input leaf values.
+        let coefficient = Fp4([3, 5, 8, 13].map(Fp::new));
+        for log_arity in 1..=4 {
+            let arity = 1 << log_arity;
+            let root = Fp::two_adic_generator(log_arity);
+            for beta in [Fp4::ZERO, Fp4::ONE, Fp4([1, 2, 3, 4].map(Fp::new))] {
+                let fold = FoldPlan::new(arity, beta);
+                for x in [Fp::ONE, Fp::new(7), Fp::new(21)] {
+                    for degree in 0..arity {
+                        let mut values: Vec<_> = (0..arity)
+                            .map(|t| {
+                                coefficient.mul_base((x * root.pow(t as u64)).pow(degree as u64))
+                            })
+                            .collect();
+                        assert_eq!(
+                            fold.fold(&mut values, x.inverse().unwrap()),
+                            coefficient * beta.pow(degree as u64)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merging_queries_check_every_slot_before_folding() {
+        let log_degree = 8;
+        let shift = Fp::new(7);
+        for fri_log_arity in 1..=4 {
+            let params = Params {
+                log_blowup: 3,
+                queries: 5,
+                fri_log_arity,
+                fri_log_final_degree: 4,
+                grinding_bits: 0,
+            };
+            let values = low_degree_codeword(log_degree, params.log_blowup, shift);
+            let leaves = values.len() >> fri_log_arity;
+            let queries = [leaves + 1, 0, 1, leaves, values.len() - 1];
+            let mut initial = queries.map(|i| values[i]);
+            let proof = FriCommitment::commit(
+                values,
+                shift,
+                log_degree,
+                &params,
+                &mut Transcript::new(b"joined queries"),
+            )
+            .open(&queries);
+            let betas = verifier_challenges(
+                &proof,
+                log_degree,
+                &params,
+                &mut Transcript::new(b"joined queries"),
+            )
+            .unwrap();
+            let verify = |initial: &[Fp4]| {
+                verify_queries(
+                    &proof,
+                    &betas,
+                    &queries,
+                    initial,
+                    log_degree + params.log_blowup,
+                    shift,
+                    &params,
+                )
+            };
+            assert!(verify(&initial));
+            for index in 0..queries.len() {
+                initial[index] += Fp4::ONE;
+                assert!(!verify(&initial));
+                initial[index] -= Fp4::ONE;
+            }
+        }
     }
 
     #[test]

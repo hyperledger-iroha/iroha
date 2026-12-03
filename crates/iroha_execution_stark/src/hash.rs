@@ -31,8 +31,12 @@ impl FramedHash {
 
     /// Absorbs one complete item, prefixed with its byte length as a little-endian `u64`.
     pub fn update(&mut self, item: &[u8]) {
-        self.0.update((item.len() as u64).to_le_bytes());
+        self.begin_item(item.len());
         self.0.update(item);
+    }
+
+    fn begin_item(&mut self, len: usize) {
+        self.0.update((len as u64).to_le_bytes());
     }
 
     /// Finishes the native 48-byte hash.
@@ -116,5 +120,369 @@ mod tests {
         assert_ne!(hash(b"domain", &[b"a"]), hash(b"domain", &[b"a", b""]));
         assert_ne!(hash(b"domain", &[]), hash(b"domain", &[b""]));
         assert_ne!(hash(b"domain a", &[b"b"]), hash(b"domain", &[b"ab"]));
+    }
+}
+
+#[cfg(any(test, all(target_arch = "aarch64", target_feature = "neon")))]
+pub(crate) use pairs::{GrindingPairs, LeafPairs};
+
+#[cfg(any(test, all(target_arch = "aarch64", target_feature = "neon")))]
+#[allow(
+    clippy::inline_always,
+    reason = "specialize the measured BLAKE2b SIMD round schedule and keep its state in registers"
+)]
+mod pairs {
+    use super::{DIGEST_BYTES, Digest, FramedHash};
+    use crate::field::Fp;
+    use crate::merkle::LEAF_CONTEXT;
+    use crate::transcript::GRIND_CONTEXT;
+    use blake2::digest::block_api::CoreProxy as _;
+    use wide::u64x2 as Pair;
+
+    // The initial schedule depends on the nonce starting two bytes into message word 15.
+    const BLOCK_BYTES: usize = 128;
+    const PREFIX_BYTES: usize =
+        super::SUITE_PREFIX.len() + 3 * size_of::<u64>() + GRIND_CONTEXT.len() + DIGEST_BYTES;
+    const _: () = assert!(PREFIX_BYTES == 15 * 8 + 2);
+
+    // RFC 7693 §2.6 and §2.7. Each vector lane is a complete, independent BLAKE2b message.
+    const IV: [u64; 8] = [
+        0x6a09e667f3bcc908,
+        0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,
+        0xa54ff53a5f1d36f1,
+        0x510e527fade682d1,
+        0x9b05688c2b3e6c1f,
+        0x1f83d9abfb41bd6b,
+        0x5be0cd19137e2179,
+    ];
+    const SIGMA: [[usize; 16]; 10] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+        [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+        [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+        [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+        [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+        [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+        [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+        [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+        [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+    ];
+
+    fn initial_hash() -> [Pair; 8] {
+        let mut h = IV;
+        // Sequential, unkeyed BLAKE2b with the native digest length in bytes (RFC 7693 §2.5).
+        h[0] ^= 0x0101_0000 | DIGEST_BYTES as u64;
+        h.map(Pair::splat)
+    }
+
+    #[inline(always)]
+    fn initialize(h: [Pair; 8], bytes: u64, last: bool) -> [Pair; 16] {
+        let mut v = [Pair::ZERO; 16];
+        v[..8].copy_from_slice(&h);
+        v[8..].copy_from_slice(&IV.map(Pair::splat));
+        v[12] ^= Pair::splat(bytes);
+        if last {
+            v[14] = !v[14];
+        }
+        v
+    }
+
+    #[inline(always)]
+    fn rotr<const N: u32>(word: Pair) -> Pair {
+        (word >> N) | (word << (64 - N))
+    }
+
+    #[inline(always)]
+    fn half_g<const R: u32, const S: u32>(
+        state: &mut [Pair; 16],
+        [a, b, c, d]: [usize; 4],
+        word: Pair,
+    ) {
+        state[a] = state[a] + state[b] + word;
+        state[d] = rotr::<R>(state[d] ^ state[a]);
+        state[c] += state[d];
+        state[b] = rotr::<S>(state[b] ^ state[c]);
+    }
+
+    #[inline(always)]
+    fn g(v: &mut [Pair; 16], indices: [usize; 4], x: Pair, y: Pair) {
+        half_g::<32, 24>(v, indices, x);
+        half_g::<16, 63>(v, indices, y);
+    }
+
+    #[inline(always)]
+    fn first_seven(v: &mut [Pair; 16], m: &[Pair; 16], s: &[usize; 16]) {
+        g(v, [0, 4, 8, 12], m[s[0]], m[s[1]]);
+        g(v, [1, 5, 9, 13], m[s[2]], m[s[3]]);
+        g(v, [2, 6, 10, 14], m[s[4]], m[s[5]]);
+        g(v, [3, 7, 11, 15], m[s[6]], m[s[7]]);
+        g(v, [0, 5, 10, 15], m[s[8]], m[s[9]]);
+        g(v, [1, 6, 11, 12], m[s[10]], m[s[11]]);
+        g(v, [2, 7, 8, 13], m[s[12]], m[s[13]]);
+    }
+
+    const LAST_G: [usize; 4] = [3, 4, 9, 14];
+
+    #[inline(always)]
+    fn round(v: &mut [Pair; 16], m: &[Pair; 16], s: &[usize; 16]) {
+        first_seven(v, m, s);
+        g(v, LAST_G, m[s[14]], m[s[15]]);
+    }
+
+    // The caller supplies round zero. RFC 7693 §3.2 repeats permutations 0 and 1 at the end.
+    #[inline(always)]
+    fn remaining_rounds(v: &mut [Pair; 16], m: &[Pair; 16]) {
+        round(v, m, &SIGMA[1]);
+        round(v, m, &SIGMA[2]);
+        round(v, m, &SIGMA[3]);
+        round(v, m, &SIGMA[4]);
+        round(v, m, &SIGMA[5]);
+        round(v, m, &SIGMA[6]);
+        round(v, m, &SIGMA[7]);
+        round(v, m, &SIGMA[8]);
+        round(v, m, &SIGMA[9]);
+        round(v, m, &SIGMA[0]);
+        round(v, m, &SIGMA[1]);
+    }
+
+    #[inline(always)]
+    fn feed_forward(h: [Pair; 8], v: [Pair; 16]) -> [Pair; 8] {
+        std::array::from_fn(|i| h[i] ^ v[i] ^ v[i + 8])
+    }
+
+    // With one framed item, the suite and Merkle leaf domain occupy exactly eight words.
+    const LEAF_HEADER_BYTES: usize =
+        super::SUITE_PREFIX.len() + 2 * size_of::<u64>() + LEAF_CONTEXT.len();
+    const _: () = assert!(LEAF_HEADER_BYTES == BLOCK_BYTES / 2);
+
+    /// BLAKE2b-384 state shared by pairs of Merkle leaves of the same byte length.
+    pub(crate) struct LeafPairs {
+        byte_len: usize,
+        header: [Pair; 8],
+    }
+
+    impl LeafPairs {
+        pub(crate) fn new(byte_len: usize) -> Self {
+            let mut frame = FramedHash::new(LEAF_CONTEXT);
+            frame.begin_item(byte_len);
+            let (_, buffer) = frame.0.decompose();
+            let bytes: &[u8; LEAF_HEADER_BYTES] =
+                buffer.get_data().try_into().expect("leaf header");
+            let (words, _) = bytes.as_chunks::<8>();
+            let header = std::array::from_fn(|i| Pair::splat(u64::from_le_bytes(words[i])));
+            Self { byte_len, header }
+        }
+
+        /// Hash 64 consecutive physical rows in the logical column order. Each BLAKE2b
+        /// word is the canonical little-endian encoding of one Goldilocks element.
+        pub(crate) fn hash_tile(
+            &self,
+            lde: &[Vec<Fp>],
+            indices: &[usize],
+            base: usize,
+            output: &mut [Digest; 64],
+        ) {
+            assert_eq!(self.byte_len, indices.len() * size_of::<u64>());
+            let column = |index: usize| -> &[Fp; 64] {
+                lde[index][base..base + 64]
+                    .try_into()
+                    .expect("full row tile")
+            };
+            let mut states = [initial_hash(); 32];
+            let first = indices.len().min(8);
+            let mut columns = [&[Fp::ZERO; 64]; 16];
+            for (dest, &index) in columns.iter_mut().zip(&indices[..first]) {
+                *dest = column(index);
+            }
+            let mut block = [Pair::ZERO; 16];
+            block[..8].copy_from_slice(&self.header);
+            let mut bytes = LEAF_HEADER_BYTES + first * 8;
+            for (pair, state) in states.iter_mut().enumerate() {
+                for (word, col) in block[8..].iter_mut().zip(&columns[..first]) {
+                    *word = pair_word(col, pair);
+                }
+                *state = compress_pair(*state, &block, bytes as u64, first == indices.len());
+            }
+
+            // Load each group of column pointers once for all 32 independent row pairs.
+            let (full, tail) = indices[first..].as_chunks::<16>();
+            let total_bytes = LEAF_HEADER_BYTES + self.byte_len;
+            for indices in full {
+                let columns = indices.map(column);
+                bytes += BLOCK_BYTES;
+                for (pair, state) in states.iter_mut().enumerate() {
+                    let block = columns.map(|col| pair_word(col, pair));
+                    *state = compress_pair(*state, &block, bytes as u64, bytes == total_bytes);
+                }
+            }
+            if !tail.is_empty() {
+                for (dest, &index) in columns.iter_mut().zip(tail) {
+                    *dest = column(index);
+                }
+                let mut block = [Pair::ZERO; 16];
+                for (pair, state) in states.iter_mut().enumerate() {
+                    for (word, col) in block.iter_mut().zip(&columns[..tail.len()]) {
+                        *word = pair_word(col, pair);
+                    }
+                    *state = compress_pair(*state, &block, total_bytes as u64, true);
+                }
+            }
+            for (rows, state) in output.chunks_exact_mut(2).zip(states) {
+                for (i, word_pair) in state[..DIGEST_BYTES / 8].iter().enumerate() {
+                    for (row, word) in rows.iter_mut().zip(word_pair.to_array()) {
+                        row[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn pair_word(col: &[Fp; 64], pair: usize) -> Pair {
+        Pair::new([col[2 * pair].as_u64(), col[2 * pair + 1].as_u64()])
+    }
+
+    fn compress_pair(h: [Pair; 8], block: &[Pair; 16], bytes: u64, last: bool) -> [Pair; 8] {
+        let mut v = initialize(h, bytes, last);
+        round(&mut v, block, &SIGMA[0]);
+        remaining_rounds(&mut v, block);
+        feed_forward(h, v)
+    }
+
+    /// The two-block proof-of-work frame, with the first round evaluated up to the nonce.
+    pub(crate) struct GrindingPairs {
+        first_block: [Pair; 16],
+        first_round: [Pair; 16],
+    }
+
+    impl GrindingPairs {
+        pub(crate) fn new(state: &Digest) -> Self {
+            let mut frame = FramedHash::new(GRIND_CONTEXT);
+            frame.update(state);
+            frame.begin_item(size_of::<u64>());
+            // The 122 fixed bytes fit inside RustCrypto's first buffer. The eight-byte nonce
+            // occupies the last six bytes of block 1 and the first two bytes of block 2.
+            let (_, buffer) = frame.0.decompose();
+            let mut block = [0u8; BLOCK_BYTES];
+            block[..PREFIX_BYTES].copy_from_slice(buffer.get_data());
+            let first_block = std::array::from_fn(|i| {
+                let word = block[i * 8..(i + 1) * 8].try_into().expect("eight bytes");
+                Pair::splat(u64::from_le_bytes(word))
+            });
+            let mut first_round = initialize(initial_hash(), BLOCK_BYTES as u64, false);
+            // Round zero first reads m[15] in the second half of its eighth G.
+            first_seven(&mut first_round, &first_block, &SIGMA[0]);
+            half_g::<32, 24>(&mut first_round, LAST_G, first_block[14]);
+            Self {
+                first_block,
+                first_round,
+            }
+        }
+
+        #[inline(always)]
+        fn digest_words(&self, even_nonce: u64) -> [Pair; 8] {
+            debug_assert_eq!(even_nonce & 1, 0);
+            let nonces = Pair::new([even_nonce, even_nonce | 1]);
+            let mut first = self.first_block;
+            first[15] |= nonces << 16;
+            let mut v = self.first_round;
+            half_g::<16, 63>(&mut v, LAST_G, first[15]);
+            remaining_rounds(&mut v, &first);
+            let h = feed_forward(initial_hash(), v);
+
+            let mut last = [Pair::ZERO; 16];
+            last[0] = nonces >> 48;
+            let mut v = initialize(h, (PREFIX_BYTES + size_of::<u64>()) as u64, true);
+            round(&mut v, &last, &SIGMA[0]);
+            remaining_rounds(&mut v, &last);
+            feed_forward(h, v)
+        }
+
+        /// First little-endian digest word of the even nonce and its immediate successor.
+        pub(crate) fn first_words(&self, even_nonce: u64) -> [u64; 2] {
+            self.digest_words(even_nonce)[0].to_array()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::{DIGEST_BYTES, GrindingPairs, LeafPairs, hash};
+        use crate::merkle::hash_leaf;
+        use crate::transcript::GRIND_CONTEXT;
+
+        #[test]
+        fn column_tiles_match_canonical_leaf_bytes() {
+            use crate::field::{Fp, MODULUS};
+
+            let lde: Vec<Vec<Fp>> = (0..41_u64)
+                .map(|col| {
+                    (0..131_u64)
+                        .map(|row| Fp::new((MODULUS - 1 - col).wrapping_mul(row ^ (col << 27))))
+                        .collect()
+                })
+                .collect();
+            for width in [0, 1, 7, 8, 9, 23, 24, 25, 1_385] {
+                let indices: Vec<_> = (0..width).map(|i| (i * 17 + i / 3) % lde.len()).collect();
+                let plan = LeafPairs::new(width * 8);
+                for base in [0, 3, 67] {
+                    let mut output = [[0; DIGEST_BYTES]; 64];
+                    plan.hash_tile(&lde, &indices, base, &mut output);
+                    for (r, digest) in output.iter().enumerate() {
+                        let bytes: Vec<_> = indices
+                            .iter()
+                            .flat_map(|&i| lde[i][base + r].to_le_bytes())
+                            .collect();
+                        assert_eq!(
+                            *digest,
+                            hash_leaf(&bytes),
+                            "width {width}, row {}",
+                            base + r
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn both_lanes_match_all_48_digest_bytes() {
+            let mut seed = 0x9b42_36d1_371e_104au64;
+            let mut random = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            for state in [
+                [0; DIGEST_BYTES],
+                [0xff; DIGEST_BYTES],
+                std::array::from_fn(|i| i as u8),
+                std::array::from_fn(|_| random() as u8),
+            ] {
+                let plan = GrindingPairs::new(&state);
+                for even in [
+                    0,
+                    2,
+                    0xfffe,
+                    (1 << 32) - 2,
+                    (1 << 48) - 2,
+                    1 << 48,
+                    u64::MAX - 1,
+                ]
+                .into_iter()
+                .chain((0..32).map(|_| random() & !1))
+                {
+                    let full = plan.digest_words(even);
+                    let first = plan.first_words(even);
+                    for (lane, nonce) in [even, even + 1].into_iter().enumerate() {
+                        let reference = hash(GRIND_CONTEXT, &[&state, &nonce.to_le_bytes()]);
+                        for (pair, bytes) in full.iter().zip(reference.chunks_exact(8)) {
+                            assert_eq!(pair.to_array()[lane].to_le_bytes().as_slice(), bytes);
+                        }
+                        assert_eq!(first[lane].to_le_bytes().as_slice(), &reference[..8]);
+                    }
+                }
+            }
+        }
     }
 }

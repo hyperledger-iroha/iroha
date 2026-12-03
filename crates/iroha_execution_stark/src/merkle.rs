@@ -9,7 +9,7 @@ use rayon::prelude::*;
 pub use crate::hash::Digest;
 use crate::hash::hash;
 
-const LEAF_CONTEXT: &[u8] = b"merkle leaf";
+pub(crate) const LEAF_CONTEXT: &[u8] = b"merkle leaf";
 const NODE_CONTEXT: &[u8] = b"merkle node";
 
 /// Hashes one leaf's canonical bytes.

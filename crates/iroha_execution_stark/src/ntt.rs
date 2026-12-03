@@ -5,7 +5,7 @@
 //! extensions evaluate a polynomial on `blowup` cosets of `H` with one size-`n` transform each,
 //! which keeps every transform cache-resident.
 
-use crate::field::{Fp, Fp4, batch_inverse_ext};
+use crate::field::{Fp, Fp4, MontgomeryTwiddle};
 
 /// Twiddle tables for one power-of-two subgroup.
 #[derive(Clone, Debug)]
@@ -104,6 +104,173 @@ impl CosetPowers {
     }
 }
 
+/// A radix-2 extension plan for the prover's fixed multiplicative cosets.
+pub(crate) struct CosetTransforms {
+    n: usize,
+    /// For half-width h and g = n / (2h) blocks, each block's twist is at g + block.
+    factors: Vec<Vec<MontgomeryTwiddle>>,
+    swaps: Vec<(usize, usize)>,
+}
+
+impl CosetTransforms {
+    pub(crate) fn new(domain: &Domain, blowup: usize, shift: Fp) -> Self {
+        let n = domain.size();
+        let root = Fp::two_adic_generator(domain.log_n() + blowup.trailing_zeros());
+        let reversed: Vec<_> = (0..n)
+            .map(|i| i.reverse_bits() >> (usize::BITS - domain.log_n()))
+            .collect();
+        let swaps = reversed
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(i, j)| i < j)
+            .collect();
+        let mut coset = shift;
+        let mut factors = Vec::with_capacity(blowup);
+        for _ in 0..blowup {
+            let mut row = vec![MontgomeryTwiddle::default(); n];
+            let mut half = n / 2;
+            while half != 0 {
+                let block_len = 2 * half;
+                let groups = n / block_len;
+                let mut twist = coset.pow(half as u64);
+                let step = domain.element(half);
+                for &index in &reversed[..groups] {
+                    row[groups + index / block_len] = MontgomeryTwiddle::new(twist);
+                    twist *= step;
+                }
+                half /= 2;
+            }
+            factors.push(row);
+            coset *= root;
+        }
+        Self { n, factors, swaps }
+    }
+
+    pub(crate) fn blowup(&self) -> usize {
+        self.factors.len()
+    }
+
+    /// Writes all cosets in coset-major order and their points in natural order.
+    pub(crate) fn extend_into(&self, coefficients: &[Fp], out: &mut [Fp]) {
+        assert_eq!(coefficients.len(), self.n);
+        assert_eq!(out.len(), self.n * self.blowup());
+        if coefficients[1..].iter().all(|value| value.is_zero()) {
+            out.fill(coefficients[0]);
+            return;
+        }
+        for (coset, dst) in self.factors.iter().zip(out.chunks_exact_mut(self.n)) {
+            self.transform(coefficients, coset, dst);
+        }
+    }
+
+    /// Writes a single coset, used by the quotient evaluator for public columns.
+    pub(crate) fn evaluate_coset_into(&self, j: usize, coefficients: &[Fp], out: &mut [Fp]) {
+        assert_eq!(coefficients.len(), self.n);
+        assert_eq!(out.len(), self.n);
+        let factors = &self.factors[j];
+        if coefficients[1..].iter().all(|value| value.is_zero()) {
+            out.fill(coefficients[0]);
+            return;
+        }
+        self.transform(coefficients, factors, out);
+    }
+
+    fn transform(&self, coefficients: &[Fp], factors: &[MontgomeryTwiddle], out: &mut [Fp]) {
+        // At the even/odd powers of a root of order 2h, x^h takes the two
+        // values ±twist. Split f = f_lo + X^h f_hi into the two half domains.
+        let mut half = self.n / 2;
+        let (low, high) = coefficients.split_at(half);
+        let (even, odd) = out.split_at_mut(half);
+        for (((dst_even, dst_odd), &a), &b) in even.iter_mut().zip(odd).zip(low).zip(high) {
+            (*dst_even, *dst_odd) = factors[1].butterfly(a, b);
+        }
+        half /= 2;
+        while half != 0 {
+            let groups = self.n / (2 * half);
+            for (block, &twist) in out
+                .chunks_exact_mut(2 * half)
+                .zip(&factors[groups..2 * groups])
+            {
+                let (even, odd) = block.split_at_mut(half);
+                for (a, b) in even.iter_mut().zip(odd) {
+                    (*a, *b) = twist.butterfly(*a, *b);
+                }
+            }
+            half /= 2;
+        }
+        // The low frequency bits were selected first.
+        for &(i, j) in &self.swaps {
+            out.swap(i, j);
+        }
+    }
+}
+
+/// Extension of the trace whose value at ω^k is k. A cyclic shift of the trace
+/// rotates every LDE coset by the same number of positions.
+pub(crate) struct IntervalExtension<'a> {
+    domain: &'a Domain,
+    cosets: &'a CosetTransforms,
+    ramp: std::sync::OnceLock<Vec<Fp>>,
+}
+
+impl<'a> IntervalExtension<'a> {
+    pub(crate) fn new(domain: &'a Domain, cosets: &'a CosetTransforms) -> Self {
+        Self {
+            domain,
+            cosets,
+            ramp: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Extend a constant trace with a single interval at a second value.
+    pub(crate) fn try_extend(&self, trace: &[Fp], out: &mut [Fp]) -> bool {
+        let n = self.domain.size();
+        assert_eq!(trace.len(), n);
+        assert_eq!(out.len(), n * self.cosets.blowup());
+        let base = trace[0];
+        let Some(start) = trace.iter().position(|&value| value != base) else {
+            out.fill(base);
+            return true;
+        };
+        let high = trace[start];
+        let end = trace[start..]
+            .iter()
+            .position(|&v| v != high)
+            .map_or(n, |i| start + i);
+        if trace[end..].iter().any(|&value| value != base) {
+            return false;
+        }
+        let ramp = self.ramp.get_or_init(|| {
+            let mut coefficients: Vec<_> = (0..n).map(|i| Fp::new(i as u64)).collect();
+            self.domain.inverse(&mut coefficients);
+            let mut values = vec![Fp::ZERO; n * self.cosets.blowup()];
+            self.cosets.extend_into(&coefficients, &mut values);
+            values
+        });
+        let scale = (high - base) * self.domain.n_inverse;
+        let mean = base + Fp::new((end - start) as u64) * scale;
+        // On the subgroup R(ω^k) = k. R(ω^(k-end)) - R(ω^(k-start))
+        // equals start-end plus n times the indicator of [start,end).
+        // The degree-<n interpolants therefore agree on the full LDE as well.
+        for (source, dest) in ramp.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
+            for (lo, hi) in [(0, start), (start, end), (end, n)] {
+                let left = lo.wrapping_sub(end) & (n - 1);
+                let right = lo.wrapping_sub(start) & (n - 1);
+                let len = hi - lo;
+                for ((value, &a), &b) in dest[lo..hi]
+                    .iter_mut()
+                    .zip(&source[left..left + len])
+                    .zip(&source[right..right + len])
+                {
+                    *value = mean + scale * (a - b);
+                }
+            }
+        }
+        true
+    }
+}
+
 impl Domain {
     /// Builds the subgroup of size `2^log_n`.
     ///
@@ -176,6 +343,11 @@ impl Domain {
     /// Panics if the slice length differs from the domain size.
     pub fn inverse(&self, values: &mut [Fp]) {
         assert_eq!(values.len(), self.size());
+        // A constant trace column interpolates to its value in coefficient zero.
+        if values[1..].iter().all(|&value| value == values[0]) {
+            values[1..].fill(Fp::ZERO);
+            return;
+        }
         dit(values, &self.stage_inverse_twiddles);
         for v in values.iter_mut() {
             *v *= self.n_inverse;
@@ -214,6 +386,17 @@ impl Domain {
         let n = self.size();
         assert_eq!(coefficients.len(), n);
         assert_eq!(out.len(), n * powers.powers.len());
+        // The constant term has the same value at every point of every coset.
+        // CosetPowers is publicly constructible; retain the generic path for custom tables.
+        if coefficients[1..].iter().all(|value| value.is_zero())
+            && powers
+                .powers
+                .iter()
+                .all(|coset| coset.len() == n && coset[0] == Fp::ONE)
+        {
+            out.fill(coefficients[0]);
+            return;
+        }
         for (chunk, coset) in out.chunks_exact_mut(n).zip(&powers.powers) {
             for ((o, c), p) in chunk.iter_mut().zip(coefficients).zip(coset) {
                 *o = *c * *p;
@@ -249,32 +432,38 @@ impl Domain {
 /// Panics if `z` lies in the subgroup.
 pub fn barycentric_weights(domain: &Domain, z: Fp4) -> Vec<Fp4> {
     let n = domain.size();
-    let mut denominators: Vec<Fp4> = (0..n)
-        .map(|k| z - Fp4::from_base(domain.element(k)))
-        .collect();
+    let mut points = Vec::with_capacity(domain.log_n as usize);
+    let mut point = z;
+    for _ in 0..domain.log_n {
+        points.push(point);
+        point = point.square();
+    }
     assert!(
-        denominators.iter().all(|d| !d.is_zero()),
+        point != Fp4::ONE,
         "evaluation point lies in the trace domain"
     );
-    batch_inverse_ext(&mut denominators);
-    let scale = (z.pow(n as u64) - Fp4::ONE).mul_base(Fp::new(n as u64).inverse().expect("n != 0"));
-    denominators
-        .iter()
-        .enumerate()
-        .map(|(k, inv)| (*inv * scale).mul_base(domain.element(k)))
-        .collect()
+
+    // L_{±r,2h}(x) = L_{r²,h}(x²) · (1 ± x/r)/2. Apply all factors of 1/2
+    // up front, then expand each squared-domain weight into its two children.
+    let mut weights = vec![Fp4::ZERO; n];
+    weights[0] = Fp4::from_base(domain.n_inverse);
+    let mut half = 1;
+    for point in points.into_iter().rev() {
+        let inverse_roots = &domain.stage_inverse_twiddles[half - 1..2 * half - 1];
+        let (plus, minus) = weights[..2 * half].split_at_mut(half);
+        for ((parent, sibling), &inverse_root) in plus.iter_mut().zip(minus).zip(inverse_roots) {
+            let odd = (*parent * point).mul_base(inverse_root);
+            *sibling = *parent - odd;
+            *parent += odd;
+        }
+        half *= 2;
+    }
+    weights
 }
 
 /// `sum_k values[k] * weights[k]` for base-field values.
 pub fn evaluate_with_weights(values: &[Fp], weights: &[Fp4]) -> Fp4 {
-    let mut acc = [Fp::ZERO; 4];
-    for (v, w) in values.iter().zip(weights) {
-        acc[0] += w.0[0] * *v;
-        acc[1] += w.0[1] * *v;
-        acc[2] += w.0[2] * *v;
-        acc[3] += w.0[3] * *v;
-    }
-    Fp4(acc)
+    Fp4::weighted_sum(values.iter().copied().zip(weights.iter().copied()))
 }
 
 /// Evaluates a polynomial given by base-field coefficients at an extension point (Horner).
@@ -335,6 +524,154 @@ mod tests {
                 assert_eq!(*v, naive_eval(&coefficients, x));
             }
         }
+    }
+
+    #[test]
+    fn inverse_reconstructs_constant_and_nearly_constant_evaluations() {
+        let domain = Domain::new(4);
+        let n = domain.size();
+        for different in [None, Some(0), Some(n - 1)] {
+            let mut evaluations = vec![Fp::new(11); n];
+            if let Some(index) = different {
+                evaluations[index] += Fp::ONE;
+            }
+            let mut coefficients = evaluations.clone();
+            domain.inverse(&mut coefficients);
+            for (k, expected) in evaluations.into_iter().enumerate() {
+                assert_eq!(naive_eval(&coefficients, domain.element(k)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn precomputed_lde_matches_horner_for_constant_sparse_and_dense_polynomials() {
+        let domain = Domain::new(4);
+        let n = domain.size();
+        let blowup = 4;
+        let shift = Fp::new(7);
+        let powers = CosetPowers::new(&domain, blowup, shift);
+        let big = Fp::two_adic_generator(domain.log_n() + blowup.trailing_zeros());
+        let mut constant = vec![Fp::ZERO; n];
+        constant[0] = Fp::new(123);
+        let mut linear = constant.clone();
+        linear[1] = Fp::ONE;
+        let mut highest = constant.clone();
+        highest[n - 1] = Fp::ONE;
+        let dense = (0..n as u64).map(|i| Fp::new(i * i + 3)).collect();
+        for coefficients in [vec![Fp::ZERO; n], constant, linear, highest, dense] {
+            let mut out = vec![Fp::new(999); n * blowup];
+            domain.low_degree_extend_into(&coefficients, &powers, &mut out);
+            for (j, coset) in out.chunks_exact(n).enumerate() {
+                for (k, value) in coset.iter().enumerate() {
+                    let point = shift * big.pow((j + blowup * k) as u64);
+                    assert_eq!(*value, naive_eval(&coefficients, point));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interval_extensions_match_horner_for_every_small_interval() {
+        for log_n in [1, 2, 4] {
+            let domain = Domain::new(log_n);
+            let n = domain.size();
+            let shift = Fp::new(7);
+            let cosets = CosetTransforms::new(&domain, 4, shift);
+            let intervals = IntervalExtension::new(&domain, &cosets);
+            let root = Fp::two_adic_generator(log_n + 2);
+            let mut actual = vec![Fp::ZERO; 4 * n];
+            for start in 0..=n {
+                for end in start..=n {
+                    let mut trace = vec![-Fp::new(9); n];
+                    trace[start..end].fill(Fp::new(13));
+                    assert!(intervals.try_extend(&trace, &mut actual));
+                    domain.inverse(&mut trace);
+                    for (j, coset) in actual.chunks_exact(n).enumerate() {
+                        for (k, &value) in coset.iter().enumerate() {
+                            let point = shift * root.pow((j + 4 * k) as u64);
+                            assert_eq!(value, naive_eval(&trace, point));
+                        }
+                    }
+                }
+            }
+            if n >= 4 {
+                for values in [[1, 2, 3, 1], [1, 2, 1, 2]] {
+                    let mut trace = vec![Fp::ONE; n];
+                    trace[..4].copy_from_slice(&values.map(Fp::new));
+                    assert!(!intervals.try_extend(&trace, &mut actual));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn twisted_coset_transforms_match_natural_order_evaluation() {
+        let mut state = 17_u64;
+        for log_n in [1, 2, 3, 6, 13] {
+            let domain = Domain::new(log_n);
+            let n = domain.size();
+            let dense: Vec<_> = (0..n)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    Fp::new(state)
+                })
+                .collect();
+            let mut highest = vec![Fp::ZERO; n];
+            highest[n - 1] = -Fp::ONE;
+            let mut constant = vec![Fp::ZERO; n];
+            constant[0] = Fp::new(73);
+            let edges = [Fp::ZERO, -Fp::ONE, Fp::new(1 << 32), Fp::ONE];
+            let alternating: Vec<_> = edges.into_iter().cycle().take(n).collect();
+            for (blowup, shift) in [(1usize, Fp::ONE), (2, Fp::new(17)), (8, Fp::new(7))] {
+                let root = Fp::two_adic_generator(log_n + blowup.trailing_zeros());
+                let plan = CosetTransforms::new(&domain, blowup, shift);
+                for coeffs in [&dense, &highest, &constant, &alternating] {
+                    let mut full = vec![Fp::ZERO; n * blowup];
+                    plan.extend_into(coeffs, &mut full);
+                    for (j, values) in full.chunks_exact(n).enumerate() {
+                        let x0 = shift * root.pow(j as u64);
+                        let mut single = vec![Fp::ZERO; n];
+                        plan.evaluate_coset_into(j, coeffs, &mut single);
+                        assert_eq!(values, single.as_slice());
+                        let mut old = coeffs.to_vec();
+                        domain.forward_on_coset(&mut old, x0);
+                        assert_eq!(values, old.as_slice());
+                        for k in (0..n).step_by(if n > 64 { 997 } else { 1 }) {
+                            assert_eq!(values[k], naive_eval(coeffs, x0 * domain.element(k)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn barycentric_weights_match_the_pointwise_fraction() {
+        for log_n in [1, 3, 6] {
+            let domain = Domain::new(log_n);
+            let n = domain.size();
+            for z in [
+                Fp4::ZERO,
+                Fp4::from_base(Fp::new(7)),
+                Fp4([Fp::new(2), Fp::new(3), Fp::new(5), Fp::new(7)]),
+            ] {
+                let weights = barycentric_weights(&domain, z);
+                let scale =
+                    (z.pow(n as u64) - Fp4::ONE).mul_base(Fp::new(n as u64).inverse().unwrap());
+                for (k, weight) in weights.iter().enumerate() {
+                    let root = domain.generator().pow(k as u64);
+                    let inverse = (z - Fp4::from_base(root)).inverse().unwrap();
+                    assert_eq!(*weight, (inverse * scale).mul_base(root));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "evaluation point lies in the trace domain")]
+    fn barycentric_rejects_a_nontrivial_subgroup_point() {
+        let domain = Domain::new(4);
+        let _ = barycentric_weights(&domain, Fp4::from_base(domain.element(3)));
     }
 
     #[test]

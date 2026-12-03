@@ -9,9 +9,34 @@ use rayon::prelude::*;
 use crate::field::{Fp, Fp4, MODULUS};
 use crate::hash::{DIGEST_BYTES, Digest, hash};
 
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+use self::ScalarGrindingPairs as GrindingPairs;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+use crate::hash::GrindingPairs;
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+struct ScalarGrindingPairs(crate::hash::FramedHash);
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+impl ScalarGrindingPairs {
+    fn new(state: &Digest) -> Self {
+        let mut prefix = crate::hash::FramedHash::new(GRIND_CONTEXT);
+        prefix.update(state);
+        Self(prefix)
+    }
+
+    fn first_words(&self, even_nonce: u64) -> [u64; 2] {
+        [even_nonce, even_nonce + 1].map(|nonce| {
+            let mut hash = self.0.clone();
+            hash.update(&nonce.to_le_bytes());
+            u64::from_le_bytes(hash.finalize()[..8].try_into().expect("digest word"))
+        })
+    }
+}
+
 const STATE_CONTEXT: &[u8] = b"transcript state";
 const CHALLENGE_CONTEXT: &[u8] = b"transcript challenge block";
-const GRIND_CONTEXT: &[u8] = b"proof of work";
+pub(crate) const GRIND_CONTEXT: &[u8] = b"proof of work";
 
 struct ChallengeReader {
     state: Digest,
@@ -160,17 +185,32 @@ impl Transcript {
             self.absorb(b"pow-nonce", &0u64.to_le_bytes());
             return 0;
         }
-        let chunk: u64 = 1 << 14;
+        let pairs = GrindingPairs::new(&self.state);
+        const GROUP: u64 = 256;
+        const GROUPS: usize = 64;
+        const WINDOW: u64 = GROUP * GROUPS as u64;
         let mut start = 0u64;
         let nonce = loop {
-            let found = (start..start + chunk)
-                .into_par_iter()
-                .find_first(|nonce| Self::pow_ok(&self.pow_digest(*nonce), bits));
+            let found = (0..GROUPS).into_par_iter().find_map_first(|group| {
+                let first = start + group as u64 * GROUP;
+                // Both the group and lane order matter when several nonces satisfy the target.
+                (first..=first + (GROUP - 2)).step_by(2).find_map(|even| {
+                    let words = pairs.first_words(even);
+                    words
+                        .iter()
+                        .position(|word| word.trailing_zeros() >= bits)
+                        .map(|lane| even + lane as u64)
+                })
+            });
             if let Some(nonce) = found {
                 break nonce;
             }
-            start += chunk;
+            start = start.checked_add(WINDOW).expect("nonce space exhausted");
         };
+        assert!(
+            Self::pow_ok(&self.pow_digest(nonce), bits),
+            "nonce search disagrees with verifier hash"
+        );
         self.absorb(b"pow-nonce", &nonce.to_le_bytes());
         nonce
     }
@@ -245,6 +285,40 @@ mod tests {
         let mut f = Transcript::new(b"test");
         f.absorb(b"a", b"bc");
         assert_ne!(e.challenge_fp4(b"c"), f.challenge_fp4(b"c"));
+    }
+
+    #[test]
+    fn portable_nonce_pairs_match_the_verifier_at_word_boundaries() {
+        let t = Transcript::new(b"portable nonce pairs");
+        let pairs = ScalarGrindingPairs::new(&t.state);
+        for base in [0, 254, (1 << 48) - 2, 1 << 48, u64::MAX - 1] {
+            let expected = [base, base + 1]
+                .map(|n| u64::from_le_bytes(t.pow_digest(n)[..8].try_into().unwrap()));
+            assert_eq!(pairs.first_words(base), expected);
+        }
+    }
+
+    #[test]
+    fn ordered_grinding_matches_serial_minima_across_worker_counts() {
+        let initial = Transcript::new(b"ordered nonce");
+        // Python hashlib.blake2b(digest_size=48), scanning nonces in little-endian order.
+        // The 16-bit case first succeeds in the second search window.
+        for (bits, expected) in [(0, 0), (1, 0), (8, 125), (11, 5_036), (16, 16_592)] {
+            let serial =
+                (0..=expected).find(|nonce| Transcript::pow_ok(&initial.pow_digest(*nonce), bits));
+            assert_eq!(serial, Some(expected));
+            let mut verifier = initial.clone();
+            assert!(verifier.check_grind(bits, expected));
+            for workers in [1, 4] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .build()
+                    .unwrap();
+                let mut prover = initial.clone();
+                assert_eq!(pool.install(|| prover.grind(bits)), expected);
+                assert_eq!(prover.state, verifier.state);
+            }
+        }
     }
 
     #[test]

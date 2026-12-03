@@ -28,6 +28,41 @@ impl fmt::Debug for Fp {
     }
 }
 
+/// A fixed transform factor scaled by R = 2^64 modulo p.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MontgomeryTwiddle(u64);
+
+impl MontgomeryTwiddle {
+    pub(crate) fn new(factor: Fp) -> Self {
+        Self((factor * Fp(EPSILON)).0)
+    }
+
+    /// Computes (a + b·factor, a − b·factor), keeping both results canonical.
+    #[inline]
+    pub(crate) fn butterfly(self, a: Fp, b: Fp) -> (Fp, Fp) {
+        let product = u128::from(b.0) * u128::from(self.0);
+        let lo = product as u64;
+        let hi = (product >> 64) as u64;
+        // p^-1 = 1 + 2^32 modulo R, so m·p has the same low word as product.
+        let (m, carry) = lo.overflowing_add(lo << 32);
+        // Writing m = H·2^32 + L gives ceil(m·EPSILON/R) = H + [L > H].
+        // L is lo's low half and H is the sum of its halves modulo 2^32,
+        // so the carry in that sum is exactly [L > H].
+        let mp_hi = m - (m >> 32) - u64::from(carry);
+        // Both high words are < p. Their field difference is (product − m·p)/R.
+        let t = Fp(hi) - Fp(mp_hi);
+
+        // a + EPSILON fits in one word. The next addition carries iff a+t >= p.
+        let (sum, carry) = (a.0 + EPSILON).overflowing_add(t.0);
+        let plus = if carry {
+            sum
+        } else {
+            sum.wrapping_sub(EPSILON)
+        };
+        (Fp(plus), a - t)
+    }
+}
+
 #[inline]
 const fn reduce128(x: u128) -> u64 {
     let lo = x as u64;
@@ -75,9 +110,11 @@ impl Fp {
 
     /// Embeds a signed 128-bit integer reduced modulo `p`.
     pub fn from_i128(value: i128) -> Self {
-        let modulus = i128::from(MODULUS);
-        let reduced = value.rem_euclid(modulus);
-        Self(reduced as u64)
+        if let Ok(small) = i64::try_from(value) {
+            return Self::from_i64(small);
+        }
+        let magnitude = Self(reduce128(value.unsigned_abs()));
+        if value < 0 { -magnitude } else { magnitude }
     }
 
     /// The canonical representative in `[0, p)`.
@@ -277,7 +314,64 @@ fn mul_w(x: Fp) -> Fp {
     quadrupled + quadrupled - x
 }
 
+#[derive(Clone, Copy, Default)]
+struct WeightedSum {
+    low: [u128; 4],
+    carries: [u64; 4],
+}
+
+impl WeightedSum {
+    #[inline]
+    fn add(&mut self, scalar: Fp, weight: Fp4) {
+        for i in 0..4 {
+            let product = u128::from(scalar.0) * u128::from(weight.0[i].0);
+            let (sum, carry) = self.low[i].overflowing_add(product);
+            self.low[i] = sum;
+            self.carries[i] += u64::from(carry);
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> Fp4 {
+        // 2^128 is congruent to −2^32 modulo the Goldilocks prime.
+        Fp4(std::array::from_fn(|i| {
+            Fp(reduce128(self.low[i])) - Fp(reduce128(u128::from(self.carries[i]) << 32))
+        }))
+    }
+}
+
 impl Fp4 {
+    /// Dot product of base-field scalars and extension weights. Each coordinate accumulates the
+    /// integer products first. An iterator with a `usize` length adds at most `u64::MAX` carries.
+    #[inline]
+    pub(crate) fn weighted_sum(terms: impl ExactSizeIterator<Item = (Fp, Fp4)>) -> Self {
+        let mut sum = WeightedSum::default();
+        for (scalar, weight) in terms {
+            sum.add(scalar, weight);
+        }
+        sum.finish()
+    }
+
+    /// Combine neighboring polynomial coefficients with identical extension weights.
+    #[inline]
+    pub(crate) fn weighted_column_tile<const T: usize>(
+        terms: &[(&[Fp], Self)],
+        start: usize,
+        output: &mut [Self],
+    ) {
+        assert!(output.len() <= T);
+        let mut tile = [WeightedSum::default(); T];
+        for &(column, weight) in terms {
+            let coefficients = &column[start..start + output.len()];
+            for (sum, &scalar) in tile.iter_mut().zip(coefficients) {
+                sum.add(scalar, weight);
+            }
+        }
+        for (dest, sum) in output.iter_mut().zip(tile) {
+            *dest = sum.finish();
+        }
+    }
+
     /// Additive identity.
     pub const ZERO: Self = Self([Fp::ZERO; 4]);
     /// Multiplicative identity.
@@ -405,13 +499,17 @@ impl Mul for Fp4 {
     type Output = Self;
     #[inline]
     fn mul(self, rhs: Self) -> Self {
-        let [a0, a1, a2, a3] = self.0;
         let [b0, b1, b2, b3] = rhs.0;
-        let c0 = a0 * b0 + mul_w(a1 * b3 + a2 * b2 + a3 * b1);
-        let c1 = a0 * b1 + a1 * b0 + mul_w(a2 * b3 + a3 * b2);
-        let c2 = a0 * b2 + a1 * b1 + a2 * b0 + mul_w(a3 * b3);
-        let c3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0;
-        Self([c0, c1, c2, c3])
+        let [w1, w2, w3] = [b1, b2, b3].map(|coefficient| coefficient * Fp::new(EXTENSION_W));
+        // X^4 = 7: each multiplication of rhs by X rotates its coordinates and
+        // wraps the top coefficient to the bottom with a factor of seven.
+        let shifts = [
+            rhs,
+            Self([w3, b0, b1, b2]),
+            Self([w2, w3, b0, b1]),
+            Self([w1, w2, w3, b0]),
+        ];
+        Self::weighted_sum(self.0.into_iter().zip(shifts))
     }
 }
 
@@ -470,6 +568,67 @@ pub fn batch_inverse_ext(values: &mut [Fp4]) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn fixed_twiddle_butterflies_match_integer_remainders() {
+        let p = u128::from(MODULUS);
+        let check = |a: u64, b: u64, factor: u64| {
+            let t = u128::from(b) * u128::from(factor) % p;
+            let (plus, minus) = MontgomeryTwiddle::new(Fp(factor)).butterfly(Fp(a), Fp(b));
+            assert_eq!(u128::from(plus.as_u64()), (u128::from(a) + t) % p);
+            assert_eq!(u128::from(minus.as_u64()), (u128::from(a) + p - t) % p);
+        };
+        let edges = [
+            0,
+            1,
+            2,
+            EPSILON,
+            EPSILON + 1,
+            1 << 63,
+            MODULUS - 2,
+            MODULUS - 1,
+        ];
+        for a in edges {
+            for b in edges {
+                for factor in edges {
+                    check(a, b, factor);
+                }
+            }
+        }
+        let mut state = 0xc71a_5b23_34dc_79bd_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % MODULUS
+        };
+        for _ in 0..8192 {
+            check(next(), next(), next());
+        }
+    }
+
+    #[test]
+    fn delayed_dot_matches_termwise_reduction_with_carries() {
+        let mut seed = 0x121;
+        let terms: Vec<_> = (0..8192)
+            .map(|i| {
+                let weight = Fp4([Fp::ZERO, Fp::ONE, -Fp::ONE, Fp::new(lcg(&mut seed))]);
+                let scalar = if i % 2 == 0 {
+                    -Fp::ONE
+                } else {
+                    Fp::new(lcg(&mut seed))
+                };
+                (scalar, weight)
+            })
+            .collect();
+        for length in [0, 1, 2, 17, terms.len()] {
+            let terms = &terms[..length];
+            let expected = terms
+                .iter()
+                .fold(Fp4::ZERO, |sum, (v, w)| sum + w.mul_base(*v));
+            assert_eq!(Fp4::weighted_sum(terms.iter().copied()), expected);
+        }
+    }
+
     fn lcg(state: &mut u64) -> u64 {
         *state = state
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -517,6 +676,33 @@ mod tests {
     }
 
     #[test]
+    fn signed_reduction_matches_euclidean_remainder() {
+        let p = i128::from(MODULUS);
+        let check = |v: i128| assert_eq!(Fp::from_i128(v).as_u64(), v.rem_euclid(p) as u64);
+        for v in [
+            i128::MIN,
+            i128::MAX,
+            -(1i128 << 96),
+            -p,
+            i128::from(i64::MIN),
+            0,
+            i128::from(i64::MAX),
+            p,
+            1i128 << 96,
+        ] {
+            for offset in -1..=1 {
+                if let Some(x) = v.checked_add(offset) {
+                    check(x);
+                }
+            }
+        }
+        let mut state = 31;
+        for _ in 0..4096 {
+            check(((i128::from(lcg(&mut state))) << 64) | i128::from(lcg(&mut state)));
+        }
+    }
+
+    #[test]
     fn inverse_and_signed_embedding() {
         let mut state = 11;
         for _ in 0..200 {
@@ -546,6 +732,48 @@ mod tests {
         }
         // 7 is a non-residue, as required for X^4 - 7 to be irreducible.
         assert_eq!(Fp::new(EXTENSION_W).pow((MODULUS - 1) / 2), -Fp::ONE);
+    }
+
+    #[test]
+    fn extension_products_match_termwise_polynomial_multiplication() {
+        fn check(a: Fp4, b: Fp4) {
+            let mut coefficients = [Fp::ZERO; 7];
+            for (i, x) in a.0.into_iter().enumerate() {
+                for (j, y) in b.0.into_iter().enumerate() {
+                    coefficients[i + j] += x * y;
+                }
+            }
+            for k in 4..7 {
+                coefficients[k - 4] += Fp::new(EXTENSION_W) * coefficients[k];
+            }
+            assert_eq!(a * b, Fp4(std::array::from_fn(|i| coefficients[i])));
+        }
+
+        let mut edges = vec![Fp4::ZERO, Fp4::ONE];
+        for c in [
+            Fp::ONE,
+            -Fp::ONE,
+            -Fp::TWO,
+            Fp::new(1 << 32),
+            Fp::new(1 << 63),
+        ] {
+            edges.push(Fp4([c; 4]));
+            for i in 0..4 {
+                let mut monomial = Fp4::ZERO;
+                monomial.0[i] = c;
+                edges.push(monomial);
+            }
+        }
+        for &a in &edges {
+            for &b in &edges {
+                check(a, b);
+            }
+        }
+        let mut seed = 0x3366_aa55;
+        let mut random = || Fp4(std::array::from_fn(|_| Fp::new(lcg(&mut seed))));
+        for _ in 0..4096 {
+            check(random(), random());
+        }
     }
 
     #[test]
