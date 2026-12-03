@@ -321,7 +321,9 @@ fn public_key_structural_envelope_reason(
         }
         Algorithm::MlDsa => exact_len(ML_DSA_65_PUBLIC_KEY_BYTES),
         Algorithm::MlDsa87 => exact_len(ML_DSA_87_PUBLIC_KEY_BYTES),
-        Algorithm::AigisSig2Sm3 => iroha_aigis::valid_public_key(payload).then_some(()).ok_or("invalid Aigis-Sig2-SM3 public key"),
+        Algorithm::AigisSig2Sm3 => iroha_aigis::valid_public_key(payload)
+            .then_some(())
+            .ok_or("invalid Aigis-Sig2-SM3 public key"),
         Algorithm::BlsNormal => exact_len(48),
         Algorithm::BlsSmall => exact_len(96),
         Algorithm::Gost3410_2012_256ParamSetA
@@ -462,12 +464,12 @@ impl KeyPair {
                 Self::from_private_key(private_key)
             }
             #[cfg(not(feature = "pqc"))]
-            Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3 => Err(Error::UnsupportedImplementation(
-                UnsupportedImplementation {
+            Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3 => Err(
+                Error::UnsupportedImplementation(UnsupportedImplementation {
                     algorithm,
                     operation: CryptoOperation::GenerateKeyPair,
-                },
-            )),
+                }),
+            ),
             #[cfg(not(feature = "bls"))]
             Algorithm::BlsNormal | Algorithm::BlsSmall => Err(Error::UnsupportedImplementation(
                 UnsupportedImplementation {
@@ -759,7 +761,10 @@ impl KeyPair {
         let public_key = PublicKey::from_private_key(&private_key)?;
         #[cfg(feature = "pqc")]
         if private_key.algorithm() == Algorithm::AigisSig2Sm3 {
-            return Ok(Self { public_key, private_key });
+            return Ok(Self {
+                public_key,
+                private_key,
+            });
         }
         #[cfg(feature = "sm")]
         if private_key.algorithm() == Algorithm::Sm2 {
@@ -859,7 +864,9 @@ enum PublicKeyMaterial<'a> {
 impl PublicKeyMaterial<'_> {
     fn into_public_key(self) -> PublicKey {
         match self {
-            Self::AigisSig2Sm3(bytes) => PublicKey(PublicKeyCompact::new(Algorithm::AigisSig2Sm3, bytes)),
+            Self::AigisSig2Sm3(bytes) => {
+                PublicKey(PublicKeyCompact::new(Algorithm::AigisSig2Sm3, bytes))
+            }
             Self::MlDsa(parameters, bytes) => {
                 PublicKey(PublicKeyCompact::new(parameters.algorithm(), bytes))
             }
@@ -2155,9 +2162,7 @@ impl PublicKey {
                 .0,
             ),
             #[cfg(feature = "pqc")]
-            PrivateKeyInner::AigisSig2Sm3(seed) => {
-                return Ok(Self(PublicKeyCompact::new(Algorithm::AigisSig2Sm3, &iroha_aigis::public_key(seed))));
-            }
+            PrivateKeyInner::AigisSig2Sm3(key) => return Ok(key.public.clone()),
             #[cfg(feature = "pqc")]
             PrivateKeyInner::MlDsa(secret) => {
                 return secret.public_key();
@@ -2711,7 +2716,7 @@ enum PrivateKeyInner {
     #[cfg(feature = "pqc")]
     MlDsa(MlDsaSecretKey),
     #[cfg(feature = "pqc")]
-    AigisSig2Sm3(Zeroizing<[u8; iroha_aigis::SEED_BYTES]>),
+    AigisSig2Sm3(signature::aigis::SigningKey),
     #[cfg(feature = "gost")]
     Gost {
         algorithm: Algorithm,
@@ -2743,7 +2748,9 @@ impl PartialEq for PrivateKey {
             #[cfg(feature = "pqc")]
             (PrivateKeyInner::MlDsa(l), PrivateKeyInner::MlDsa(r)) => l == r,
             #[cfg(feature = "pqc")]
-            (PrivateKeyInner::AigisSig2Sm3(l), PrivateKeyInner::AigisSig2Sm3(r)) => bool::from(subtle::ConstantTimeEq::ct_eq(l.as_slice(), r.as_slice())),
+            (PrivateKeyInner::AigisSig2Sm3(l), PrivateKeyInner::AigisSig2Sm3(r)) => bool::from(
+                subtle::ConstantTimeEq::ct_eq(l.seed.as_slice(), r.seed.as_slice()),
+            ),
             #[cfg(feature = "gost")]
             (
                 PrivateKeyInner::Gost {
@@ -2791,7 +2798,9 @@ impl PrivateKey {
             Algorithm::Secp256k1 => secp256k1::EcdsaSecp256k1Sha256::parse_private_key(payload)
                 .map(PrivateKeyInner::Secp256k1),
             #[cfg(feature = "pqc")]
-            Algorithm::AigisSig2Sm3 => signature::aigis::parse_seed(payload).map(PrivateKeyInner::AigisSig2Sm3),
+            Algorithm::AigisSig2Sm3 => {
+                signature::aigis::SigningKey::from_seed(payload).map(PrivateKeyInner::AigisSig2Sm3)
+            }
             #[cfg(feature = "pqc")]
             Algorithm::MlDsa | Algorithm::MlDsa87 => MlDsaSecretKey::from_bytes(
                 MlDsaParameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm"),
@@ -2823,12 +2832,12 @@ impl PrivateKey {
                 bls::BlsSmall::parse_private_key(payload).map(PrivateKeyInner::BlsSmall)
             }
             #[cfg(not(feature = "pqc"))]
-            Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3 => Err(ParseError::UnsupportedImplementation(
-                UnsupportedImplementation {
+            Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3 => Err(
+                ParseError::UnsupportedImplementation(UnsupportedImplementation {
                     algorithm,
                     operation: CryptoOperation::ParsePrivateKey,
-                },
-            )),
+                }),
+            ),
             #[cfg(not(feature = "bls"))]
             Algorithm::BlsNormal | Algorithm::BlsSmall => Err(
                 ParseError::UnsupportedImplementation(UnsupportedImplementation {
@@ -2917,7 +2926,7 @@ impl PrivateKey {
             #[cfg(feature = "pqc")]
             PrivateKeyInner::MlDsa(key) => key.to_vec(),
             #[cfg(feature = "pqc")]
-            PrivateKeyInner::AigisSig2Sm3(key) => key.to_vec(),
+            PrivateKeyInner::AigisSig2Sm3(key) => key.seed.to_vec(),
             #[cfg(feature = "gost")]
             PrivateKeyInner::Gost { secret, .. } => secret.as_bytes().to_vec(),
             #[cfg(feature = "sm")]

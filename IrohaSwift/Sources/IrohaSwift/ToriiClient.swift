@@ -2860,6 +2860,8 @@ enum ToriiIdentifierReceiptVerifier {
                 prefixedAlgorithm = .mlDsa
             case "ml-dsa-87":
                 prefixedAlgorithm = .mlDsa87
+            case "aigis-sig2-sm3":
+                prefixedAlgorithm = .aigisSig2Sm3
             case "bls_normal", "bls-normal", "blsnormal":
                 prefixedAlgorithm = .blsNormal
             case "bls_small", "bls-small", "blssmall":
@@ -2917,6 +2919,11 @@ enum ToriiIdentifierReceiptVerifier {
             algorithm = .mlDsa
         case 0x1212:
             algorithm = .mlDsa87
+        case 0x300011:
+            guard AigisSig2Sm3.isValidPublicKey(payload) else {
+                throw ToriiClientError.invalidPayload("resolverPublicKey is not a valid Aigis-Sig2 public key.")
+            }
+            algorithm = .aigisSig2Sm3
         case 0x1200:
             algorithm = .gost2012_256A
         case 0x1201:
@@ -3012,6 +3019,8 @@ enum ToriiIdentifierReceiptVerifier {
                 return verified
             }
             throw ToriiClientError.invalidPayload("SM2 receipt verification is unavailable.")
+        case .aigisSig2Sm3:
+            return try AigisSig2Sm3.verify(publicKey: publicKey, message: message, signature: signature)
         case .mlDsa, .mlDsa87:
             let suite: MlDsaSuite = algorithm == .mlDsa87 ? .mlDsa87 : .mlDsa65
             let params = suite.parameters()

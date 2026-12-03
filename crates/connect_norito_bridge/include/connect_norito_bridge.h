@@ -2112,6 +2112,10 @@ int32_t connect_norito_kagemusha_spartan_install_blacklist_v1(uint64_t handle, c
 /* Issues a durable open receiver Request; status 96 returns the complete schema-3 wire. */
 /* Verify or read one retained account-signed Unload outcome. A zero-length proof reads custody. */
 int32_t connect_norito_kagemusha_spartan_unload_settlement_v1(uint64_t handle, const uint8_t* slot32, const uint8_t* operation32, const uint8_t* signed_original, size_t signed_length, const uint8_t* proof, size_t proof_length, connect_norito_kagemusha_wallet_result_v1* out);
+#define CONNECT_NORITO_KAGEMUSHA_SPARTAN_LEDGER_LOAD_PLAN_V1 1
+/* Status 109. Selector 1 reserves a positive amount before signing. Selector 0 with zero
+ * amount only observes the retained original and returns empty data for an absent request. */
+int32_t connect_norito_kagemusha_spartan_prepare_ledger_load_v1(uint64_t handle, const uint8_t* slot32, const uint8_t* request32, uint32_t selector, uint64_t amount_low, uint64_t amount_high, connect_norito_kagemusha_wallet_result_v1* out);
 /* Verify the signed activation transaction and its checkpoint-rooted outcome, or read
  * the retained result with an empty proof. Status 108 uses the status 102 layout with
  * the activated flag in place of paid. Each wallet incarnation has one activation. */

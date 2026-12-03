@@ -145,7 +145,7 @@ theorem no_other_kind_counterexample {c : Codec} {rc : RuntimeCodec} {w w' : Wor
     obtain ⟨_, rfl⟩ := (ProposeEndorsedRuntimeUpgradeProposal.ok_iff ..).1 h
     have := submitted_kind _ _ _ _ _ _ _ (by intro y; simp [runtimeKind]) hr hk
     rwa [(reviewed_keeps _ _).1] at this
-  | sccp h => exact absurd h (ProposeSccpRouteGovernance.never _ _ _ _)
+  | sccp h => rwa [(ProposeSccpRouteGovernance.keeps_register h).1] at hr
   | delegation h =>
     obtain ⟨_, rfl⟩ := (SetContractParliamentDelegation.ok_iff ..).1 h
     rwa [(after_keeps _ _ w.fam).1] at hr

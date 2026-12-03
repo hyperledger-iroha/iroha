@@ -5,9 +5,6 @@
 //! remain retained DATA and cannot grant a monetary or service capability.
 
 use super::*;
-use iroha_core_zk::kagemusha_wallet_artifacts_v1::producer_inventory::spartan::{
-    MAX_INVENTORY_BYTES, MAX_JSON_BYTES, MAX_PACK_BYTES,
-};
 use std::collections::BTreeSet;
 
 // The cutover removed `firstDeviceAuthentication` (Google sign-up key, OAuth client and Play
@@ -247,17 +244,6 @@ fn services(app: &Map) -> Result<()> {
     Ok(())
 }
 
-fn blob(value: &Value, maximum: usize) -> Result<BlobV1> {
-    let value = exact(value, &["bytes", "sha256"])?;
-    let bytes = field(value, "bytes")?
-        .as_u64()
-        .filter(|bytes| (1..=maximum as u64).contains(bytes))
-        .ok_or(invalid())?;
-    Ok(BlobV1 {
-        bytes,
-        sha256: sha(text(value, "sha256")?)?,
-    })
-}
 /// Retained wallet graph selection of the signed `financialOriginals` record.
 const FINANCIAL_SCHEMA: &str = "iroha.kagemusha.wallet-financial-originals.v1";
 /// Explicit Spartan profile of the same signed record. Only this exact schema selects the
@@ -316,40 +302,6 @@ fn retained_graph(value: &Value, input: &RuntimeOriginals<'_>) -> Result<Financi
         catalog_identity: catalog,
         producer_catalog_digest: sha(text(record, "producerCatalogDigest")?)?,
         transport_identity: transport,
-    })
-}
-/// The four carrier pins plus the registered asset and manifest pins, all signed. The two
-/// offered metadata frames must be byte-identical to their pins; the programs themselves are
-/// never offered and are read only from the installed carrier.
-fn spartan_profile(value: &Value, input: &RuntimeOriginals<'_>) -> Result<SpartanSelection> {
-    let record = exact(
-        value,
-        &[
-            "schema",
-            "verifierPack",
-            "producerInventory",
-            "transport",
-            "producerCatalogDigest",
-            "assetDigest",
-            "manifestDigest",
-        ],
-    )?;
-    let pack = blob(field(record, "verifierPack")?, MAX_PACK_BYTES)?;
-    let inventory = blob(field(record, "producerInventory")?, MAX_INVENTORY_BYTES)?;
-    let transport = blob(field(record, "transport")?, MAX_JSON_BYTES)?;
-    if pack != BlobV1::of(input.verifier_pack) || inventory != BlobV1::of(input.producer_inventory)
-    {
-        return Err(invalid());
-    }
-    Ok(SpartanSelection {
-        release: SpartanReleasePins {
-            pack,
-            inventory,
-            catalog_digest: sha(text(record, "producerCatalogDigest")?)?,
-            transport,
-        },
-        asset: sha(text(record, "assetDigest")?)?,
-        manifest_digest: sha(text(record, "manifestDigest")?)?,
     })
 }
 pub(super) fn require_runtime(

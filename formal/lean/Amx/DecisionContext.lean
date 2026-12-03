@@ -5,9 +5,10 @@ participant tracker's actual ISI model, including its priority lookup and the
 pruning pass after each observed height. -/
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn context(&self, epoch:
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn validate(&self)
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn covers_decision_intervals(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn needs_decision_context(
--- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn prune_decision_contexts(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn requires_context(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn prune_decision_contexts(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn decision_context_filter(
 -- Rust: crates/iroha_data_model/src/sumeragi_finality/certified_result.rs::pub fn into_parts(self)
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn unresolved_yes(

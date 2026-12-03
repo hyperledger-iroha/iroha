@@ -50,6 +50,13 @@ theorem upgrade_keeps_owned {e pre a raw} {w w' : World State} (h : (upgrade e p
     | some v => rw [kept_unowned hk] at o; cases o
     | none => simp [o]
 
+/-- Migration preserves both the absence of an operator and a genesis-selected account. -/
+theorem upgrade_keeps_sccp_operator {e pre a raw} {w w' : World State} (h : (upgrade e pre a raw).run w = .ok ((), w')) :
+    w'.fam.custom "sccp_test_network_operator" = w.fam.custom "sccp_test_network_operator" := by
+  apply upgrade_keeps_owned h
+  have member : fixedNames.contains "sccp_test_network_operator" = true := by decide
+  simp only [owned, member, Bool.true_or]
+
 /-- No live obligation is stranded by a replacement. -/
 theorem upgrade_idle {e pre a raw} {w w' : World State} (h : (upgrade e pre a raw).run w = .ok ((), w')) :
     live w.fam = false := by
@@ -126,7 +133,7 @@ isi "iroha.upgrade" where
   characterization := [upgrade_ok]
   effects := [upgrade_within]
   authority := [upgrade_authority]
-  invariant := [upgrade_no_escalation, upgrade_keeps_owned, upgrade_idle]
+  invariant := [upgrade_no_escalation, upgrade_keeps_owned, upgrade_keeps_sccp_operator, upgrade_idle]
   property := [upgrade_parameter_counterexample, upgrade_blocked_counterexample]
 
 end Iroha.Isi.Runtime.Upgrade

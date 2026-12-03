@@ -8,11 +8,9 @@
 //! config parameters, account states and the server time for the evidence
 //! builders. Answers come back as typed values whose proofs and blocks are raw
 //! bag-of-cells bytes, or as the raw TL answer ([`LiteClient::query_raw`]) for
-//! journaling. Nothing here verifies them:
-//! `iroha_sccp` does, so a lying liteserver can only cause rejected
-//! submissions. The typed calls only reject answers that do not echo the
-//! request (another block than the one asked for), because such an answer is
-//! useless whatever its proofs say.
+//! journaling. The client checks that responses match their requests and that
+//! `getMasterchainInfo` names the selected network's zerostate. The
+//! `iroha_sccp` verifier authenticates the proofs and blocks.
 //!
 //! The client keeps one ADNL session open to the liteserver that answered
 //! last. Each query starts there and walks the list round-robin; a server that
@@ -32,6 +30,7 @@
 //! first. The keeper's list starts at a seeded index
 //! ([`LiteClient::from_keeper_config`]).
 
+use iroha_data_model::bridge::SccpNetworkV1;
 use std::{
     fmt,
     sync::{Arc, Mutex, PoisonError},
@@ -314,6 +313,11 @@ impl fmt::Debug for LiteClient {
 }
 
 impl LiteClient {
+    /// TON network selected for this client.
+    pub const fn network(&self) -> SccpNetworkV1 {
+        self.servers.network()
+    }
+
     /// A client over `servers`, without a poll budget. Queries start at the
     /// list's preferred liteserver (the first one, unless the list was
     /// seeded).
@@ -335,11 +339,12 @@ impl LiteClient {
     /// # Errors
     /// If the configured list is invalid.
     pub fn from_keeper_config(
+        network: SccpNetworkV1,
         keeper: &SccpLightClientKeeper,
         seed: u64,
     ) -> Result<Self, LiteClientError> {
         Ok(Self::new(
-            LiteServerSet::from_keeper_config(keeper)?.with_seeded_start(seed),
+            LiteServerSet::from_keeper_config(network, keeper)?.with_seeded_start(seed),
             LiteClientConfig::from_keeper_config(keeper),
             FailoverPolicy::with_seed(seed),
         ))
@@ -461,6 +466,15 @@ impl LiteClient {
             &LiteQuery::GetMasterchainInfo,
             None,
             |info: &MasterchainInfo| {
+                let profile = iroha_sccp::light_client::profile::GENESIS_PROFILES
+                    .ton_for(self.network())
+                    .expect("TON peer list");
+                ensure(
+                    info.init.workchain == -1
+                        && info.init.root_hash == profile.zerostate_root_hash
+                        && info.init.file_hash == profile.zerostate_file_hash,
+                    "masterchain info names a foreign zerostate",
+                )?;
                 ensure(
                     info.last.is_masterchain(),
                     "the last block is not a masterchain block",
@@ -900,7 +914,8 @@ mod tests {
         assert_eq!(config.connect_timeout, keeper.request_timeout);
         assert_eq!(config, LiteClientConfig::default());
         assert_eq!(config.with_max_packet_bytes(1).max_packet_bytes, 1);
-        let client = LiteClient::from_keeper_config(&keeper, 7).expect("client");
+        let client =
+            LiteClient::from_keeper_config(SccpNetworkV1::TonMainnet, &keeper, 7).expect("client");
         assert_eq!(
             client.servers().len(),
             defaults::sccp::endpoints::TON_LITESERVERS.len()
@@ -999,7 +1014,9 @@ mod tests {
             rejected,
             invalid,
             exhausted,
-            LiteClientError::Peers(LiteServerSet::parse(&[]).expect_err("empty")),
+            LiteClientError::Peers(
+                LiteServerSet::parse(SccpNetworkV1::TonMainnet, &[]).expect_err("empty"),
+            ),
             LiteClientError::InvalidRequest("x".to_owned()),
             LiteClientError::Exhausted {
                 failures: Vec::new(),
@@ -1019,7 +1036,7 @@ mod tests {
             .map(|port| format!("127.0.0.1:{port}:{KEY}"))
             .collect();
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
-        let servers = LiteServerSet::parse(&entries).expect("servers");
+        let servers = LiteServerSet::parse(SccpNetworkV1::TonMainnet, &entries).expect("servers");
         let sleeper = Arc::new(CountingSleeper::default());
         let config = LiteClientConfig {
             connect_timeout: Duration::from_millis(500),
@@ -1052,7 +1069,7 @@ mod tests {
             .map(|port| format!("127.0.0.1:{port}:{KEY}"))
             .collect();
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
-        let servers = LiteServerSet::parse(&entries).expect("servers");
+        let servers = LiteServerSet::parse(SccpNetworkV1::TonMainnet, &entries).expect("servers");
         let budget = PollBudget::new();
         let client = LiteClient::new(servers, LiteClientConfig::default(), policy(3))
             .with_budget(budget.clone());
@@ -1068,7 +1085,7 @@ mod tests {
     #[test]
     fn invalid_requests_are_refused_before_connecting() {
         let entry = format!("127.0.0.1:{}:{KEY}", closed_ports(1)[0]);
-        let servers = LiteServerSet::parse(&[&entry]).expect("servers");
+        let servers = LiteServerSet::parse(SccpNetworkV1::TonMainnet, &[&entry]).expect("servers");
         let client = LiteClient::new(servers, LiteClientConfig::default(), policy(1));
         let shard = BlockIdExt {
             workchain: 0,

@@ -18,11 +18,12 @@ open Parameters
 
 def env : Env :=
   ⟨fun _ => true, fun _ => true, fun _ _ => true, fun _ _ => true, fun _ => none, fun _ => none,
-    fun _ => none, fun _ => none, fun _ => none, fun _ _ => true, fun _ _ => true, fun _ _ _ _ => true,
+    fun _ => none, fun _ => none, fun _ => none, fun p => if p = 5 then some ⟨8⟩ else none,
+    fun _ _ => true, fun _ _ => true, fun _ _ _ _ => true,
     fun _ p => p⟩
 
 def state : State :=
-  { height := 10, noHistory := false, sumeragi := ⟨0, 4000, 1000, 1, 1, 1048576, 100, 10, 1000⟩,
+  { height := 10, noHistory := false, authenticatedGlobalInput := false, sumeragi := ⟨0, 4000, 1000, 1, 1, 1048576, 100, 10, 1000⟩,
     block := ⟨1, 1, ⟨0, 1, 1⟩, 0⟩, transaction := fun _ => 1, contract := fun _ => 1, executor := fun _ => 1,
     custom := fun _ => none, sccp := false, layoutMax := 8388608, pipelineTriggers := 0, timeTriggers := 0,
     locksFit := fun _ => true, uploads := [], feeScope := none, childFounded := false, genesisChild := none,
@@ -50,6 +51,20 @@ witness "iroha.set_parameter" / "Executor" := executor_succeeds
 
 theorem custom_succeeds : (setCustom env ⟨1⟩ "demo_parameter" 5).succeeds world = true := by decide +kernel
 witness "iroha.set_parameter" / "Custom" := custom_succeeds
+
+def operatorGenesis : World State :=
+  { world with fam := { state with height := 1, noHistory := true, authenticatedGlobalInput := true } }
+
+/-- The original Global genesis input may install account 8 once. The same height without its
+signed source, a malformed account and repetition of the original assignment all fail. -/
+theorem operator_genesis_admission :
+    (setCustom env ⟨1⟩ operatorId 5).succeeds operatorGenesis = true ∧
+    (setCustom env ⟨1⟩ operatorId 5).succeeds
+      { operatorGenesis with fam := { operatorGenesis.fam with authenticatedGlobalInput := false } } = false ∧
+    (setCustom env ⟨1⟩ operatorId 6).succeeds operatorGenesis = false ∧
+    (setCustom env ⟨1⟩ operatorId 5).succeeds
+      { operatorGenesis with fam := withCustom env operatorId 5 operatorGenesis.fam } = false := by
+  decide +kernel
 
 end Native
 

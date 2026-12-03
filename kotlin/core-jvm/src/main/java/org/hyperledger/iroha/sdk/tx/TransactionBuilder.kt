@@ -49,6 +49,7 @@ class TransactionBuilder(
                 SigningAlgorithm.ED25519 -> SignatureAdmission.ED25519_SIGNATURE_LENGTH
                 SigningAlgorithm.ML_DSA -> SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH
                 SigningAlgorithm.ML_DSA_87 -> SignatureAdmission.ML_DSA_87_SIGNATURE_LENGTH
+                SigningAlgorithm.AIGIS_SIG2_SM3 -> SignatureAdmission.AIGIS_SIG2_SIGNATURE_LENGTH
                 else -> throw SigningException("${algorithm.providerName} signer returned no signature")
             }
             throw SigningException(

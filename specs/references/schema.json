@@ -983,6 +983,10 @@
       {
         "discriminant": 11,
         "tag": "MlDsa87"
+      },
+      {
+        "discriminant": 12,
+        "tag": "AigisSig2Sm3"
       }
     ]
   },
@@ -30923,6 +30927,10 @@
       {
         "discriminant": 68,
         "tag": "ton_mainnet"
+      },
+      {
+        "discriminant": 69,
+        "tag": "ton_testnet"
       }
     ]
   },

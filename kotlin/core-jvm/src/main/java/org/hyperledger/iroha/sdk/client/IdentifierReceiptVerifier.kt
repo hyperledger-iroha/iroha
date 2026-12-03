@@ -103,6 +103,7 @@ object IdentifierReceiptVerifier {
         0x0E -> SigningAlgorithm.GOST_2012_512_B
         0x0F -> SigningAlgorithm.SM2
         0x10 -> SigningAlgorithm.ML_DSA_87
+        0x11 -> SigningAlgorithm.AIGIS_SIG2_SM3
         else -> null
     }
 

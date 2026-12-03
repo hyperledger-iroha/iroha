@@ -261,11 +261,7 @@ private func nativeLaneByte32(_ value: String, _ decoder: Decoder, _ field: Stri
 /// Chain parameters pinned into one lane incarnation (Rust `SumeragiParameters`).
 public struct ToriiSumeragiParameters: Decodable, Sendable, Equatable {
     /// Algorithm names the Rust data model admits in `key_allowed_algorithms`.
-    public static let admittedKeyAlgorithms: Set<String> = [
-        "ed25519", "secp256k1", "ml-dsa", "bls_normal", "bls_small",
-        "gost3410-2012-256-paramset-a", "gost3410-2012-256-paramset-b", "gost3410-2012-256-paramset-c",
-        "gost3410-2012-512-paramset-a", "gost3410-2012-512-paramset-b", "sm2",
-    ]
+    public static let admittedKeyAlgorithms = Set(SigningAlgorithm.allCases.map(\.wireName))
     public let blockCadenceMs: UInt64
     public let maxClockDriftMs: UInt64
     /// Positive committed first-Prepare freshness allowance for due work.

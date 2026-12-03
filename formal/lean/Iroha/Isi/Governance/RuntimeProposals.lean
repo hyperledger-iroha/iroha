@@ -2,7 +2,7 @@ import Iroha.Isi.Governance.ContractProposals
 import Iroha.Isi.Governance.Closed
 
 /-!
-# Runtime-upgrade proposals and the closed SCCP route proposal
+# Runtime-upgrade proposals and SCCP route governance
 
 `RT` holds what `change_set::admit_proposal` and `containment::record_review` read and write. The
 successor projection (`change_set::successor` over selection, scheduled change sets and published
@@ -247,32 +247,222 @@ variable {R : Type}
 
 def permission : Perm := ⟨"CanProposeSccpRouteGovernance", []⟩
 
-/-- `valid` is `validate_static(network)`, a pure check. The gate behind it,
-`parliament_binding_ballot_available()`, is the constant `false`, so the preflight and the storage
-step after it are unreachable. -/
-def checks (a : AccountId) (valid : Nat → Bool) (w : World (State R)) : List (Bool × Err) :=
-  [(w.authz.holds a permission || bondedCitizen w.fam a, .unauthorized),
-   (valid w.fam.network, .malformed)]
+/-- Only a route registration reserves a destination word. Only releasing stranded funds may
+register a recipient or move escrow and its settlement charges. Payloads bind the action fields. -/
+inductive Action where
+  | registerRoute (word payload : Nat)
+  | releaseStranded (payload : Nat)
+  | updateTables (payload : Nat)
+  deriving DecidableEq
 
-def exec (a : AccountId) (valid : Nat → Bool) : Prog (State R) Unit := closedAfter (checks a valid)
+structure Input where
+  network : Nat
+  /-- Canonically ordered subjects and base revisions, as checked by `validate_static`. -/
+  bases : List (Nat × Nat)
+  actions : List Action
 
-theorem refused (a : AccountId) (valid : Nat → Bool) (w : World (State R)) :
-    (exec a valid).run w = .error ((verdict (checks a valid w)).getD .closed) :=
-  closedAfter_refuses _ _
+inductive ValueEffect where
+  | register (recipient : AccountId)
+  | move (src dst : AssetKey) (amount : Nat)
 
-theorem within (a : AccountId) (valid : Nat → Bool) :
-    (exec a valid : Prog (State R) Unit).Within Effects.none := closedAfter_within _
+def ValueEffect.event : ValueEffect → LedgerEvent
+  | .register a => .account a true
+  | .move s t q => .move s t q
 
-/-- While the binding ballot is unavailable no SCCP route change can even be proposed. -/
-theorem never (a : AccountId) (valid : Nat → Bool) (w w' : World (State R)) :
-    (exec a valid).run w ≠ .ok ((), w') := by rw [refused]; simp
+/-- Operator anchor and cause passed to each action. The position follows every ordinary
+position of this block. -/
+structure Binding where
+  proposal : Nat
+  certificate : Nat
+  height : Nat
+  timestampMs : Nat
+  position : Nat := u32Max
+
+/-- Pure wire checks, hashing, the individual native action kernels and the route value guard.
+The kernels consume the tables and ledger produced by preceding actions. A release returns its
+optional recipient registration and all escrow and maintenance movements in execution order. -/
+structure Env where
+  /-- Action-specific static field checks and canonical integer bounds within their payloads. -/
+  validPayload : Input → Bool
+  subject : Action → Nat
+  fingerprint : Input → Nat
+  operatorCertificate : AccountId → Nat → Nat → Nat
+  timestampMs : Nat
+  tableAction : Binding → Action → Nat → Ledger → Option Nat
+  release : Binding → Nat → Nat → Ledger → Option (Nat × List ValueEffect)
+  capture : Nat → Ledger → Option Nat
+  balanced : Nat → Nat → Ledger → Bool
+
+def selected (s : SccpGovernanceState) (a : AccountId) : Bool :=
+  s.initialized && s.operator == some (some a)
+
+def words (i : Input) : List Nat := i.actions.filterMap fun
+  | .registerRoute word _ => some word
+  | _ => none
+
+def staticValid (e : Env) (i : Input) (network : Nat) : Bool :=
+  let heads := i.bases.map Prod.fst
+  let subjects := i.actions.map e.subject
+  i.network == network && !i.actions.isEmpty && decide (i.actions.length ≤ 16) &&
+    decide (words i).Nodup && decide (heads.Pairwise (· < ·)) &&
+    heads.all subjects.contains && subjects.all heads.contains &&
+    i.bases.all (fun p => decide (p.2 ≤ jsonMax)) && e.validPayload i
+
+/-- A malformed operator parameter is read only on an initialized network. Otherwise the ordinary
+proposer/validity checks precede the unavailable Parliament binding ballot. -/
+def fallback (e : Env) (a : AccountId) (i : Input) (w : World (State R)) : Err :=
+  if w.fam.sccp.initialized && w.fam.sccp.operator == some none then .malformed
+  else (verdict [(w.authz.holds a permission || bondedCitizen w.fam a, .unauthorized),
+          (staticValid e i w.fam.network, .malformed)]).getD .closed
+
+/-- Each action sees the effects of the actions before it. Failure discards the overlay. -/
+def runActions (e : Env) (b : Binding) :
+    List Action → Nat → Ledger → Option (Nat × Ledger × List ValueEffect)
+  | [], t, l => some (t, l, [])
+  | action :: rest, t, l => do
+    let (next, ops) ← match action with
+      | .releaseStranded payload => e.release b payload t l
+      | _ => (e.tableAction b action t l).map fun n => (n, [])
+    let nextLedger ← (replay (ops.map ValueEffect.event) l).toOption
+    let (last, finalLedger, later) ← runActions e b rest next nextLedger
+    return (last, finalLedger, ops ++ later)
+
+/-- Preflight compares every base head and rejects any previously used destination word.
+Enactment checks the native cause and escrow balance, applies actions in order and increments
+each distinct subject exactly once. Static validation binds the canonical base keys to the
+action subjects before preflight reads the live revision of each key. -/
+def prepare (e : Env) (a : AccountId) (i : Input) (w : World (State R)) :
+    Except Err (SccpGovernanceState × List ValueEffect) := do
+  let s := w.fam.sccp
+  unless staticValid e i w.fam.network do throw .malformed
+  unless i.bases.all (fun p => s.revision p.1 == p.2) && !(words i).any s.wordUsed do throw .policy
+  let proposal := e.fingerprint i
+  let cert := e.operatorCertificate a w.fam.height proposal
+  if cert == 0 || proposal == 0 then throw .verification
+  let some prior := e.capture s.tables w.ledger | throw .policy
+  let b : Binding := { proposal, certificate := cert, height := w.fam.height, timestampMs := e.timestampMs }
+  let some (tables, l, ops) := runActions e b i.actions s.tables w.ledger | throw .policy
+  unless e.balanced prior tables l do throw .policy
+  unless i.bases.all (fun p => decide (s.revision p.1 < u64Max)) do throw .arithmetic
+  let next : SccpGovernanceState :=
+    { s with
+      tables := tables
+      revision := fun key =>
+        if i.bases.any (fun p => p.1 == key) then s.revision key + 1 else s.revision key
+      wordUsed := fun key => s.wordUsed key || (words i).contains key }
+  return (next, ops)
+
+/-- Commit the overlay's ledger operations and the SCCP tables together. -/
+def commit (next : State R) : List ValueEffect → Prog (State R) Unit
+  | [] => setFam next
+  | op :: ops => .ledger op.event (commit next ops)
+
+theorem commit_ok (next : State R) (ops : List ValueEffect) (w w' : World (State R)) :
+    (commit next ops).run w = .ok ((), w') ↔
+      ∃ l, replay (ops.map ValueEffect.event) w.ledger = .ok l ∧ w' = ⟨l, w.authz, next⟩ := by
+  induction ops generalizing w with
+  | nil =>
+    simp [commit, replay]
+    exact eq_comm
+  | cons op ops ih =>
+    simp only [commit, Prog.run, List.map_cons, replay]
+    cases he : op.event.apply w.ledger with
+    | error err => simp
+    | ok l => exact ih { w with ledger := l }
+
+def exec (e : Env) (a : AccountId) (i : Input) : Prog (State R) Unit := .view fun w =>
+  if selected w.fam.sccp a then
+    match prepare e a i w with
+    | .error err => .fail err
+    | .ok (next, ops) => commit { w.fam with sccp := next } ops
+  else .fail (fallback e a i w)
+
+theorem ok_iff (e : Env) (a : AccountId) (i : Input) (w w' : World (State R)) :
+    (exec e a i).run w = .ok ((), w') ↔
+      selected w.fam.sccp a = true ∧ ∃ next ops l, prepare e a i w = .ok (next, ops) ∧
+        replay (ops.map ValueEffect.event) w.ledger = .ok l ∧
+        w' = ⟨l, w.authz, { w.fam with sccp := next }⟩ := by
+  unfold exec
+  simp only [Prog.run]
+  cases hs : selected w.fam.sccp a with
+  | false => simp [Prog.run]
+  | true =>
+    simp only [if_true, true_and]
+    cases hp : prepare e a i w with
+    | error err => simp [Prog.run]
+    | ok pair =>
+      obtain ⟨next, ops⟩ := pair
+      constructor
+      · intro h
+        obtain ⟨l, hr, hw⟩ := (commit_ok { w.fam with sccp := next } ops w w').1 h
+        exact ⟨next, ops, l, rfl, hr, hw⟩
+      · rintro ⟨n, xs, l, he, hr, hw⟩
+        cases he
+        exact (commit_ok _ _ _ _).2 ⟨l, hr, hw⟩
+
+theorem authority {e a i} {w w' : World (State R)} (h : (exec e a i).run w = .ok ((), w')) :
+    w.fam.sccp.initialized = true ∧ w.fam.sccp.operator = some (some a) := by
+  simpa [selected] using ((ok_iff ..).1 h).1
+
+/-- On the ordinary Parliament route the first failure or the closed ballot always refuses. -/
+theorem parliament_refuses (e : Env) (a : AccountId) (i : Input) (w : World (State R))
+    (h : selected w.fam.sccp a = false) :
+    (exec e a i).run w = .error (fallback e a i w) := by simp [exec, Prog.run, h]
+
+def footprint : Effects := { fam := true, moves := true, registers := true }
+
+theorem commit_within (next : State R) (ops : List ValueEffect) :
+    (commit next ops).Within footprint := by
+  induction ops with
+  | nil => exact Prog.Within.setFam rfl _
+  | cons op ops ih =>
+    refine ⟨?_, ih⟩
+    cases op <;> rfl
+
+theorem within (e : Env) (a : AccountId) (i : Input) :
+    (exec e a i : Prog (State R) Unit).Within footprint := by
+  intro w
+  dsimp only [exec]
+  split
+  · cases hp : prepare e a i w with
+    | error err => trivial
+    | ok pair => exact commit_within _ pair.2
+  · trivial
+
+/-- A release can register a recipient and transfer escrow, preserving every asset's supply. -/
+theorem supply_kept {e a i} {w w' : World (State R)} (h : (exec e a i).run w = .ok ((), w')) :
+    w'.ledger.supply = w.ledger.supply := by
+  obtain ⟨_, _, ops, _, _, hr, rfl⟩ := (ok_iff ..).1 h
+  refine replay_conserves_supply hr (fun ev he => ?_)
+  obtain ⟨op, _, rfl⟩ := List.mem_map.1 he
+  cases op <;> rfl
+
+/-- Direct enactment may change escrow, accounts and SCCP, and leaves Parliament records alone. -/
+theorem keeps_register {e a i} {w w' : World (State R)} (h : (exec e a i).run w = .ok ((), w')) :
+    w'.fam.proposals = w.fam.proposals ∧ w'.fam.feeIndex = w.fam.feeIndex ∧
+    w'.fam.height = w.fam.height := by
+  obtain ⟨_, _, _, _, _, _, rfl⟩ := (ok_iff ..).1 h
+  exact ⟨rfl, rfl, rfl⟩
 
 isi "iroha.instruction.v1::governance::ProposeSccpRouteGovernance" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeSccpRouteGovernance", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_sccp_route_governance_proposer(", "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub const fn parliament_binding_ballot_available("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeSccpRouteGovernance",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_sccp_route_governance_proposer(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub const fn parliament_binding_ballot_available(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(crate) fn is_test_network_operator(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(in crate::smartcontracts::isi) fn enact_as_operator(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(super) fn preflight_rejection_in(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn enact_as(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn apply_action(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn register_route(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn release_stranded(",
+    "crates/iroha_data_model/src/sccp/governance.rs::pub fn validate_static(&self, live: &NetworkId)"]
   model := exec
-  refusal := [refused]
+  characterization := [ok_iff]
+  authority := [authority]
   effects := [within]
-  invariant := [never]
+  conservation := [supply_kept]
+  invariant := [keeps_register]
+  property := [parliament_refuses]
 
 end ProposeSccpRouteGovernance
 end Iroha.Isi.Governance.Proposal

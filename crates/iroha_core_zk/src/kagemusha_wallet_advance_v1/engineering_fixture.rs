@@ -102,6 +102,7 @@ pub fn fixture() -> Fixture {
             fi: b"approved FI".to_vec(),
             actor: b"authenticated account actor".to_vec(),
             release: b"approved release".to_vec(),
+            previous_enrollment_releases: Vec::new(),
             session_valid_from_ms: 0,
             session_expires_at_ms: 600_000,
             scheme,

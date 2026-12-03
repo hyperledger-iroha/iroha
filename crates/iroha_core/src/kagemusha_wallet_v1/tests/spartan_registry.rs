@@ -482,10 +482,11 @@ fn governed_spartan_installs_and_pays_the_genesis_scoped_signed_original() {
         install == published,
         "World must execute the independently published registration source"
     );
-    let params = AuthenticatedParameters::install(
+    let params = AuthenticatedParameters::install_governed(
         &install.programs,
         &install.manifest,
         install.signature,
+        &expected,
         &memory.registration.scheme,
         SumeragiCommitVerifierV1::new(&native).unwrap(),
     )

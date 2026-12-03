@@ -201,8 +201,8 @@ fun leafOfFields(
 ): int {
     return controlLeafFor(
         env.networkId,
-        SCCP_TAG_TON,
-        SCCP_TON_IDENTITY_WORD,
+        SCCP_TAG_TON_MAINNET,
+        VEC_TON_MAINNET_IDENTITY_WORD,
         env.minter.address.accountId(),
         revision,
         nonce,
@@ -301,32 +301,28 @@ fun foreignSignature(): slice {
     return vecHashToG2(0).q;
 }
 
-/// A deployed and initialized pinned minter of route revision `revision`
-/// with a committee of the first four test keys.
+/// A deployed and initialized pinned `ton-mainnet` minter of route revision
+/// `revision` with a committee of the first four test keys.
 fun setupEnvOfRevision(revision: int): Env {
-    testing.setNow(T0);
-    val deployer = testing.treasury("deployer");
-    val committee = testCommittee(4, 0);
-    val minter = deployPinned(
-        canonicalStorage(
-            VEC_NETWORK_ID,
-            VEC_CONSENSUS_INSTANCE,
-            revision,
-            TEST_MAX_SUPPLY,
-            defaultPin(committee),
-            committee.keys,
-        ),
-        deployer.address,
+    return setupEnvOn(
+        mainnetProfile(),
+        revision,
+        4,
+        TEST_MAX_SUPPLY,
         sccpMinterFloor() + grams("10"),
     );
-    return {
-        minter,
-        deployer: deployer.address,
-        networkId: VEC_NETWORK_ID,
-        instance: VEC_CONSENSUS_INSTANCE,
-        generation: TEST_GENERATION,
-        committee,
-    };
+}
+
+/// [setupEnvOfRevision] for a `ton-testnet` minter on a chain with
+/// `GLOBALID = −3`.
+fun setupTestnetEnvOfRevision(revision: int): Env {
+    return setupEnvOn(
+        testnetProfile(),
+        revision,
+        4,
+        TEST_MAX_SUPPLY,
+        sccpMinterFloor() + grams("10"),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -344,6 +340,7 @@ get fun `test every TON control leaf of the fixture is the leaf the contract com
         expect(keccak256Slices2(leaf.b1, leaf.b2)).toEqual(leaf.leaf);
         expect(
             sccpControlLeaf(
+                mainnetProfile(),
                 VEC_NETWORK_ID,
                 VEC_MINTER_ACCOUNT_ID,
                 leaf.routeRevision,
@@ -359,8 +356,8 @@ get fun `test every TON control leaf of the fixture is the leaf the contract com
         expect(
             controlLeafFor(
                 VEC_NETWORK_ID,
-                SCCP_TAG_TON,
-                SCCP_TON_IDENTITY_WORD,
+                SCCP_TAG_TON_MAINNET,
+                VEC_TON_MAINNET_IDENTITY_WORD,
                 VEC_MINTER_ACCOUNT_ID,
                 leaf.routeRevision,
                 leaf.controlNonce,
@@ -374,6 +371,7 @@ get fun `test every TON control leaf of the fixture is the leaf the contract com
         // every field enters the leaf
         expect(
             sccpControlLeaf(
+                mainnetProfile(),
                 VEC_NETWORK_ID,
                 VEC_MINTER_ACCOUNT_ID,
                 leaf.routeRevision,
@@ -394,7 +392,7 @@ get fun `test every TON control leaf of the fixture is the leaf the contract com
     expect(tracks).toEqual((1 << SCCP_TRACK_PARLIAMENT) | (1 << SCCP_TRACK_FAST_PAUSE));
     // int256(−239) as a word: 2^256 − 239
     expect(
-        SCCP_TON_IDENTITY_WORD,
+        VEC_TON_MAINNET_IDENTITY_WORD,
     ).toEqual(0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff - 238);
 }
 
@@ -454,6 +452,170 @@ get fun `test every TON control leaf of the fixture applies on the minter of its
     expect(row).toEqual(PINNED_CONTROL_LEAVES);
     // the rows are of revisions 1 and 7
     expect(revisions).toEqual((1 << 1) | (1 << 7));
+}
+
+// ---------------------------------------------------------------------------
+// The control leaf of the ton-testnet lane (`controls` of `control_v1.json`).
+
+get fun `test every ton-testnet control leaf of the fixture is the leaf the contract computes`() {
+    expect(VEC_TESTNET_CONTROL_LEAF_COUNT).toEqual(PINNED_CONTROL_LEAVES);
+    var row = 0;
+    var tracks = 0;
+    repeat (VEC_TESTNET_CONTROL_LEAF_COUNT) {
+        val leaf = vecTestnetControlLeaf(row);
+        expect(leaf.b1.remainingBitsCount()).toEqual(125 * 8);
+        expect(leaf.b2.remainingBitsCount()).toEqual(74 * 8);
+        expect(keccak256Slices2(leaf.b1, leaf.b2)).toEqual(leaf.leaf);
+        expect(
+            sccpControlLeaf(
+                testnetProfile(),
+                VEC_NETWORK_ID,
+                VEC_MINTER_ACCOUNT_ID,
+                leaf.routeRevision,
+                leaf.controlNonce,
+                leaf.track,
+                leaf.parliamentPaused,
+                leaf.fastPauseUntilMs,
+                leaf.certificateId,
+                leaf.effectHash,
+            ),
+        ).toEqual(leaf.leaf);
+        // the lane is (sora-taira, ton-testnet): tag 0x45, identity word int256(−3)
+        expect(
+            controlLeafFor(
+                VEC_NETWORK_ID,
+                SCCP_TAG_TON_TESTNET,
+                VEC_TON_TESTNET_IDENTITY_WORD,
+                VEC_MINTER_ACCOUNT_ID,
+                leaf.routeRevision,
+                leaf.controlNonce,
+                leaf.track,
+                leaf.parliamentPaused,
+                leaf.fastPauseUntilMs,
+                leaf.certificateId,
+                leaf.effectHash,
+            ),
+        ).toEqual(leaf.leaf);
+        // the same fields on the ton-mainnet lane are another leaf
+        expect(
+            sccpControlLeaf(
+                mainnetProfile(),
+                VEC_NETWORK_ID,
+                VEC_MINTER_ACCOUNT_ID,
+                leaf.routeRevision,
+                leaf.controlNonce,
+                leaf.track,
+                leaf.parliamentPaused,
+                leaf.fastPauseUntilMs,
+                leaf.certificateId,
+                leaf.effectHash,
+            ) ==
+                leaf.leaf,
+        ).toBeFalse();
+        tracks |= 1 << leaf.track;
+        row += 1;
+    }
+    expect(row).toEqual(PINNED_CONTROL_LEAVES);
+    expect(tracks).toEqual((1 << SCCP_TRACK_PARLIAMENT) | (1 << SCCP_TRACK_FAST_PAUSE));
+    // int256(−3) as a word: 2^256 − 3
+    expect(SCCP_TAG_TON_TESTNET).toEqual(0x45);
+    expect(
+        VEC_TON_TESTNET_IDENTITY_WORD,
+    ).toEqual(0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff - 2);
+}
+
+get fun `test every ton-testnet control leaf of the fixture applies on a ton-testnet minter of its revision`() {
+    var row = 0;
+    var revisions = 0;
+    repeat (VEC_TESTNET_CONTROL_LEAF_COUNT) {
+        val leaf = vecTestnetControlLeaf(row);
+        // a fresh ton-testnet minter of the row's revision at the account id the leaf commits to
+        val env = setupTestnetEnvOfRevision(leaf.routeRevision);
+        expect(env.minter.address.accountId()).toEqual(VEC_MINTER_ACCOUNT_ID);
+        expect(env.minter.getSccpState().routeRevision).toEqual(leaf.routeRevision);
+        val block = blockAt(env, TEST_START_HEIGHT + 10, [leaf.leaf, fillerLeaf(1)]);
+        val control: TestControl = {
+            nonce: leaf.controlNonce,
+            track: leaf.track,
+            parliamentPaused: leaf.parliamentPaused,
+            fastPauseUntilMs: leaf.fastPauseUntilMs,
+            certificateId: leaf.certificateId,
+            effectHash: leaf.effectHash,
+        };
+        val res = block.applyInline(env, control, 0);
+        if (outcomeOf(res) != 0) {
+            println("ton-testnet control leaf row {} observed {}", row, outcomeOf(res));
+        }
+        expectOutcome(res, 0);
+        expectEvents(
+            res,
+            [
+                eventCertificate(block.x.height, env.generation, block.cert),
+                eventCheckpointed(block.x.height, block.x.id()),
+                eventApplied(control, leaf.fastPauseUntilMs),
+            ],
+        );
+        expectPause(
+            env,
+            leaf.controlNonce,
+            leaf.parliamentPaused,
+            leaf.fastPauseUntilMs,
+            leaf.parliamentPaused | (NOW_MS < leaf.fastPauseUntilMs),
+        );
+        expectOps(env, 1);
+        revisions |= 1 << leaf.routeRevision;
+        row += 1;
+    }
+    expect(row).toEqual(PINNED_CONTROL_LEAVES);
+    expect(revisions).toEqual((1 << 1) | (1 << 7));
+}
+
+get fun `test a control leaf of the other TON profile proves nothing`() {
+    // row 0 of each lane: revision 1 at the pinned account id
+    val testnetLeaf = vecTestnetControlLeaf(0);
+    val mainnetLeaf = vecControlLeaf(0);
+    expect(testnetLeaf.routeRevision).toEqual(mainnetLeaf.routeRevision);
+    // a certified ton-mainnet leaf on a ton-testnet minter of the same revision and address
+    val testnet = setupTestnetEnvOfRevision(mainnetLeaf.routeRevision);
+    val mainnetControl: TestControl = {
+        nonce: mainnetLeaf.controlNonce,
+        track: mainnetLeaf.track,
+        parliamentPaused: mainnetLeaf.parliamentPaused,
+        fastPauseUntilMs: mainnetLeaf.fastPauseUntilMs,
+        certificateId: mainnetLeaf.certificateId,
+        effectHash: mainnetLeaf.effectHash,
+    };
+    expectRefused(
+        testnet,
+        blockAt(
+            testnet,
+            TEST_START_HEIGHT + 10,
+            [mainnetLeaf.leaf, fillerLeaf(1)],
+        ).applyInline(testnet, mainnetControl, 0),
+        SccpErrors.BadProof,
+    );
+    // and a certified ton-testnet leaf on a ton-mainnet minter
+    setChainGlobalId(SCCP_TON_MAINNET_GLOBAL_ID);
+    val mainnet = setupEnvOfRevision(testnetLeaf.routeRevision);
+    expect(mainnet.minter.address).toEqual(testnet.minter.address);
+    val testnetControl: TestControl = {
+        nonce: testnetLeaf.controlNonce,
+        track: testnetLeaf.track,
+        parliamentPaused: testnetLeaf.parliamentPaused,
+        fastPauseUntilMs: testnetLeaf.fastPauseUntilMs,
+        certificateId: testnetLeaf.certificateId,
+        effectHash: testnetLeaf.effectHash,
+    };
+    expectRefused(
+        mainnet,
+        blockAt(
+            mainnet,
+            TEST_START_HEIGHT + 10,
+            [testnetLeaf.leaf, fillerLeaf(1)],
+        ).applyInline(mainnet, testnetControl, 0),
+        SccpErrors.BadProof,
+    );
+    expectOps(mainnet, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -852,8 +1014,8 @@ get fun `test control scenario foreign_and_malformed_controls`() {
             // another Taira network
             controlLeafFor(
                 env.networkId ^ 1,
-                SCCP_TAG_TON,
-                SCCP_TON_IDENTITY_WORD,
+                SCCP_TAG_TON_MAINNET,
+                VEC_TON_MAINNET_IDENTITY_WORD,
                 own,
                 TEST_REVISION,
                 1,
@@ -877,8 +1039,8 @@ get fun `test control scenario foreign_and_malformed_controls`() {
             // another destination
             controlLeafFor(
                 env.networkId,
-                SCCP_TAG_TON,
-                SCCP_TON_IDENTITY_WORD,
+                SCCP_TAG_TON_MAINNET,
+                VEC_TON_MAINNET_IDENTITY_WORD,
                 own ^ 1,
                 TEST_REVISION,
                 1,
@@ -1642,7 +1804,7 @@ get fun `test apply control needs a genuine certificate and the mainnet global i
         controlStored(env, block.x.ref(), beginCell().endCell(), grams("1")),
         SccpErrors.WrongChain,
     );
-    setGlobalId(SCCP_TON_GLOBAL_ID);
+    setGlobalId(SCCP_TON_MAINNET_GLOBAL_ID);
     expectOutcome(controlInline(env, block.cert, proof, grams("1")), 0);
     expectPause(env, 1, true, 0, true);
     expectOps(env, 1);
@@ -1893,11 +2055,13 @@ get fun `test every shared fast pause control leaf expiry clamp and stale nonce`
             instance: VEC_CONSENSUS_INSTANCE,
             generation: TEST_GENERATION,
             committee,
+            profile: mainnetProfile(),
         };
         expect(minter.address.accountId()).toEqual(n.destinationWord);
         expect(keccak256Slices2(n.b1, n.b2)).toEqual(n.leaf);
         expect(
             sccpControlLeaf(
+                mainnetProfile(),
                 n.networkId,
                 n.destinationWord,
                 n.routeRevision,

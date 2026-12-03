@@ -119,7 +119,7 @@ fn external_account(network: SccpNetworkV1, seed: u8) -> Vec<u8> {
     let body = keccak256(&[b"SCCP/FIXTURE/EXTERNAL/V1", &[seed]]);
     match network {
         SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => body[12..].to_vec(),
-        SccpNetworkV1::TonMainnet => {
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
             let mut bytes = vec![0; 4];
             bytes.extend_from_slice(&body);
             bytes
@@ -131,7 +131,7 @@ fn external_account(network: SccpNetworkV1, seed: u8) -> Vec<u8> {
 /// The destination word of the fixed deployment on `network` (§3.4).
 fn destination_word(network: SccpNetworkV1) -> [u8; 32] {
     match network {
-        SccpNetworkV1::TonMainnet => [0x44; 32],
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => [0x44; 32],
         _ => word_address(&[0x22; 20]),
     }
 }
@@ -195,20 +195,32 @@ fn direction_payload(
     target: SccpNetworkV1,
     index: u64,
 ) -> SccpTransferPayloadV1 {
-    let ton = source == SccpNetworkV1::TonMainnet || target == SccpNetworkV1::TonMainnet;
+    let ton = source.is_ton() || target.is_ton();
     let amount = if ton {
         TON_AMOUNT_BOUND - 1
     } else {
         1_500_000_000 + u128::from(index)
     };
     if source == SccpNetworkV1::SoraTaira {
+        // Core records this exact testnet vector from an account that can hold XOR.
+        let sender = if target == SccpNetworkV1::TonTestnet {
+            let key =
+                iroha_crypto::KeyPair::try_from_seed(vec![1; 32], iroha_crypto::Algorithm::Ed25519)
+                    .expect("fixed sender key");
+            let account = iroha_data_model::account::AccountId::new(key.public_key().clone());
+            iroha_data_model::account::AccountAddress::from_account_id(&account)
+                .and_then(|address| address.canonical_bytes())
+                .expect("canonical fixture sender")
+        } else {
+            taira_account(u8::try_from(index).expect("small index"))
+        };
         SccpTransferPayloadV1::outbound(
             target,
             7 + index,
             1,
             DEADLINE,
             amount,
-            taira_account(u8::try_from(index).expect("small index")),
+            sender,
             external_account(target, u8::try_from(index).expect("small index")),
         )
     } else {

@@ -138,6 +138,9 @@ static NoritoBridgeExportReference volatile required_exports[] = {
     (NoritoBridgeExportReference)connect_norito_kagemusha_spartan_install_v1,
     (NoritoBridgeExportReference)connect_norito_kagemusha_spartan_issue_open_request_v1,
     (NoritoBridgeExportReference)connect_norito_kagemusha_spartan_output_v1,
+#ifdef CONNECT_NORITO_KAGEMUSHA_SPARTAN_LEDGER_LOAD_PLAN_V1
+    (NoritoBridgeExportReference)connect_norito_kagemusha_spartan_prepare_ledger_load_v1,
+#endif
     (NoritoBridgeExportReference)connect_norito_kagemusha_spartan_prepare_v1,
     (NoritoBridgeExportReference)connect_norito_kagemusha_spartan_time_v1,
     (NoritoBridgeExportReference)connect_norito_kagemusha_spartan_unload_settlement_v1,

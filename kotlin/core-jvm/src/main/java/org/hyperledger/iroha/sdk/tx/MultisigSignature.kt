@@ -34,6 +34,7 @@ class MultisigSignature private constructor(
                     "invalid ML-DSA-65 signature: expected ${SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH} nonzero bytes"
                 0x10 ->
                     "invalid ML-DSA-87 signature: expected ${SignatureAdmission.ML_DSA_87_SIGNATURE_LENGTH} nonzero bytes"
+                0x11 -> "invalid Aigis-Sig2-SM3 signature length or all-zero payload"
                 else -> "signature must not be empty"
             }
         }

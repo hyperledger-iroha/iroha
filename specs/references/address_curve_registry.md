@@ -34,9 +34,8 @@ private-use multicodecs are `0x300011` for public keys and `0x300012` for the
 32-byte private key-generation seed. Importing a private seed uses it directly.
 The generic seeded key generator first applies HKDF-SHA-512 with salt
 `iroha:aigis-sig2-sm3:keygen:v1` and info `iroha:aigis-sig2-sm3:keypair`.
-Generate an account with `kagami crypto --algorithm aigis-sig2-sm3 --out-dir ./aigis-account`. Add
+Generate an account key pair with `kagami keys --algorithm aigis-sig2-sm3 --out-dir ./aigis-account`. Add
 `--allowed-signing aigis-sig2-sm3` when authoring a genesis policy that permits it.
-
 
 The algorithm wire tag for `ml-dsa-87` is 11. Its public multicodec is
 `0x1212` and its expanded private-key multicodec is `0x1319`. Selecting

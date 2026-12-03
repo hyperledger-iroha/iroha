@@ -11,6 +11,7 @@
   "Amx.DecisionContext": {
     "crates/iroha_core/src/sumeragi/amx/native.rs::impl Execute for RelayGlobalAmxHandoffV1": "59f9ba06f36e4d06347c1772a349361fcbe4f2121b01b90fa1f4f4c3e0f0ea9b",
     "crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn copy(": "2ef2874103fb09bc342a0f7ee58a982442612205e7298c05ff02426b619eb28e",
+    "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn covers_decision_intervals(": "030206075b0ab2641f13778d9d293cdcf11ab6fcb28a09fe84c35ccbcabcd3dc",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn decision_context_filter(": "cad943211a04b83d7d7859f768e84683bfd356c3da5823b4f524a8b229d7e430",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn handoff(": "0ca82ff377ab6e426dfd47c454807ab87b8a37c50d7bd433b1d0e89929b7b57b",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn needs_decision_context(": "0707361aeb72eae364379eb7a310a0fe87565b7e6108072048620d734613d5b5",

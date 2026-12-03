@@ -73,10 +73,10 @@ fn missing_backends_preserve_constructor_and_verifier_error_categories() {
         // A raw private test fixture exercises dispatch only, never claims a valid key/proof.
         let payload = vec![
             1;
-            if algorithm == Algorithm::MlDsa87 {
-                crate::ML_DSA_87_PUBLIC_KEY_BYTES
-            } else {
-                crate::ML_DSA_65_PUBLIC_KEY_BYTES
+            match algorithm {
+                Algorithm::MlDsa87 => crate::ML_DSA_87_PUBLIC_KEY_BYTES,
+                Algorithm::AigisSig2Sm3 => crate::AIGIS_SIG2_PUBLIC_KEY_BYTES,
+                _ => crate::ML_DSA_65_PUBLIC_KEY_BYTES,
             }
         ];
         let key = PublicKey(PublicKeyCompact::new(algorithm, &payload));

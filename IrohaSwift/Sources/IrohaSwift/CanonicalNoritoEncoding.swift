@@ -1168,6 +1168,8 @@ public enum CanonicalNorito {
             return .mlDsa
         case 0x1212:
             return .mlDsa87
+        case 0x300011:
+            return .aigisSig2Sm3
         case 0x1200:
             return .gost2012_256A
         case 0x1201:
@@ -1199,6 +1201,8 @@ public enum CanonicalNorito {
             return 0xee
         case .mlDsa87:
             return 0x1212
+        case .aigisSig2Sm3:
+            return 0x300011
         case .gost2012_256A:
             return 0x1200
         case .gost2012_256B:

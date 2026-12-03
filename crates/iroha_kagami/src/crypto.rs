@@ -233,6 +233,7 @@ mod tests {
         expected.insert("ed25519");
         expected.insert("secp256k1");
         expected.insert("ml-dsa-87");
+        expected.insert("aigis-sig2-sm3");
         if "bls_normal".parse::<Algorithm>().is_ok() {
             expected.insert("bls_normal");
         }
