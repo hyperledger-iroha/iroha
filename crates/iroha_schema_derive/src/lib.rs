@@ -50,7 +50,12 @@ fn impl_type_id(input: &mut syn::DeriveInput) -> TokenStream {
     let name = &input.ident;
     // Unlike IntoSchema, `TypeId` bounds are required only on the generic type parameters, as in the standard "dumb" algorithm
     // The schema of the fields are irrelevant here, as we only need the names of the parameters
-    add_bounds_to_all_generic_parameters(&mut input.generics, &parse_quote!(iroha_schema::TypeId));
+    if input.generics.type_params().next().is_some() {
+        add_bounds_to_all_generic_parameters(
+            &mut input.generics,
+            &parse_quote!(iroha_schema::TypeId),
+        );
+    }
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let type_id_body = trait_body(name, &input.generics, true);
     quote! {
@@ -450,21 +455,21 @@ pub fn schema_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream 
         Err(error) => return error.write_errors().into(),
     };
     let mut errors = TokenStream::new();
-    // first of all, `IntoSchema` impls are required for all generic type parameters to be able to call `type_name` on them
-    add_bounds_to_all_generic_parameters(
-        &mut input.generics,
-        &parse_quote!(iroha_schema::IntoSchema),
-    );
-    // add trait bounds on field types using the same algorithm that the Norito codec uses
-    trait_bounds::add(
-        &input.ident,
-        &mut input.generics,
-        &input.data,
-        &syn::parse_quote!(iroha_schema::IntoSchema),
-        None,
-        false,
-        &syn::parse_quote!(iroha_schema),
-    );
+    if input.generics.type_params().next().is_some() {
+        let bound = parse_quote!(iroha_schema::IntoSchema);
+        // Type names need bounds on the parameters themselves. Field schemas may
+        // need additional bounds, for example on an associated type.
+        add_bounds_to_all_generic_parameters(&mut input.generics, &bound);
+        trait_bounds::add(
+            &input.ident,
+            &mut input.generics,
+            &input.data,
+            &bound,
+            None,
+            false,
+            &parse_quote!(iroha_schema),
+        );
+    }
     let impl_type_id = impl_type_id(&mut declaration);
     let impl_schema = match &input.schema_attrs.transparent {
         Transparent::NotTransparent => {
