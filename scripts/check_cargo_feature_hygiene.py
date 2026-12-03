@@ -78,8 +78,9 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
             "dep:w3f-bls",
             "dep:rand_chacha_03",
         ),
-        "consensus": ("rand", "bls", "ed25519-dalek/fast"),
+        "consensus": ("rand", "bls", "ed25519-native", "ed25519-dalek/fast"),
         "ecc-batch": ("ed25519-dalek/batch", "dep:strobe-rs"),
+        "ed25519-native": ("dep:graviola",),
         "gost": (
             "dep:num-bigint",
             "dep:num-traits",
@@ -88,7 +89,8 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "json": ("norito/json",),
         "node-crypto": ("application", "consensus", "gost", "sm", "rayon"),
-        "pqc": ("dep:soranet_pq",),
+        # The batch API uses wire suites in every build. Only PQC builds enable the backend.
+        "pqc": ("soranet_pq/pqc", "soranet_pq/simd"),
         "rand": (),
         "rayon": ("dep:rayon",),
         "sm": (
@@ -458,6 +460,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
     ),
     "iroha_torii": (
         "bench",
+        "iso-native-payment-verifier",
         "mutation-testing",
         "profiling",
         "test-fixtures",

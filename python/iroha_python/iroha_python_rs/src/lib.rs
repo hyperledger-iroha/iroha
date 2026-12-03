@@ -297,7 +297,7 @@ fn supported_crypto_algorithms() -> Vec<Algorithm> {
         Algorithm::Gost3410_2012_512ParamSetB,
     ]);
     algorithms.extend([Algorithm::BlsNormal, Algorithm::BlsSmall]);
-    algorithms.extend([Algorithm::Sm2, Algorithm::MlDsa87]);
+    algorithms.extend([Algorithm::Sm2, Algorithm::MlDsa87, Algorithm::AigisSig2Sm3]);
     algorithms
 }
 fn parse_algorithm_arg(algorithm: &str) -> PyResult<Algorithm> {

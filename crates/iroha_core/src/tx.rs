@@ -7732,11 +7732,12 @@ pub mod tests {
         }
     }
     #[test]
-    fn mldsa_policy_distinguishes_parameter_sets_at_transaction_admission() {
+    fn pq_signature_policy_distinguishes_schemes_at_transaction_admission() {
         use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
         for (selected, excluded) in [
             (Algorithm::MlDsa, Algorithm::MlDsa87),
             (Algorithm::MlDsa87, Algorithm::MlDsa),
+            (Algorithm::AigisSig2Sm3, Algorithm::Sm2),
         ] {
             let keypair = checked_random_tx_keypair_with_algorithm(selected);
             let tx = TransactionBuilder::new(
@@ -7744,7 +7745,7 @@ pub mod tests {
                 AccountId::new(keypair.public_key().clone()),
                 iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
             )
-            .with_instructions([Log::new(Level::INFO, "selected ML-DSA suite".into())])
+            .with_instructions([Log::new(Level::INFO, "selected PQ signature suite".into())])
             .sign(keypair.private_key());
             let (_clock, time) = TimeSource::new_mock(tx.creation_time());
             let admit = |algorithm| {

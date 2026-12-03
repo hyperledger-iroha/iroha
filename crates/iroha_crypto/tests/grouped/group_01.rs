@@ -27,6 +27,8 @@ mod merkle_norito_roundtrip;
 mod merkle_shielded_golden;
 #[path = "../merkle_shielded_vectors.rs"]
 mod merkle_shielded_vectors;
+#[path = "../aigis_sig2.rs"]
+mod aigis_sig2;
 #[path = "../mldsa_keypair.rs"]
 mod mldsa_keypair;
 #[path = "../mldsa_multihash.rs"]

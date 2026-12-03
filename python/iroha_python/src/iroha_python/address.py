@@ -203,6 +203,7 @@ class CurveId(IntEnum):
     ED25519 = 1
     MLDSA = 2
     MLDSA87 = 16
+    AIGIS_SIG2_SM3 = 17
     BLS_NORMAL = 3
     SECP256K1 = 4
     BLS_SMALL = 5
@@ -233,6 +234,7 @@ class CurveId(IntEnum):
             "mldsa": cls.MLDSA,
             "ml-dsa": cls.MLDSA,
             "ml-dsa-87": cls.MLDSA87,
+            "aigis-sig2-sm3": cls.AIGIS_SIG2_SM3,
             "ml_dsa": cls.MLDSA,
             "mldsa65": cls.MLDSA,
             "ml-dsa-65": cls.MLDSA,
@@ -295,6 +297,10 @@ class ControllerPayload:
 
     @classmethod
     def _validate_public_key(cls, curve: CurveId, public_key: bytes) -> None:
+        if curve == CurveId.AIGIS_SIG2_SM3:
+            coefficients = public_key[32:]
+            if len(public_key) != 1312 or not any(coefficients) or max(coefficients) > 236:
+                raise AccountAddressError("invalid Aigis-Sig2-SM3 public key")
         if curve in (CurveId.MLDSA, CurveId.MLDSA87):
             length, suite = ((cls.ML_DSA_65_PUBLIC_KEY_LENGTH, 65) if curve == CurveId.MLDSA
                              else (cls.ML_DSA_87_PUBLIC_KEY_LENGTH, 87))
@@ -492,6 +498,7 @@ class AccountAddress:
         names = {
             CurveId.ED25519: "ed25519", CurveId.MLDSA: "ml-dsa",
             CurveId.MLDSA87: "ml-dsa-87",
+            CurveId.AIGIS_SIG2_SM3: "aigis-sig2-sm3",
             CurveId.BLS_NORMAL: "bls_normal", CurveId.BLS_SMALL: "bls_small",
             CurveId.SECP256K1: "secp256k1", CurveId.SM2: "sm2",
             CurveId.GOST_256_A: "gost3410-2012-256-paramset-a",

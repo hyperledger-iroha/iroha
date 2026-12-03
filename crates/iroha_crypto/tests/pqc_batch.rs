@@ -1,7 +1,58 @@
-//! PQC (Dilithium3) deterministic batch verification tests.
-use iroha_crypto::{
-    Algorithm, KeyPair, Signature, pqc_verify_aggregate, pqc_verify_batch_deterministic,
-};
+//! Deterministic FIPS 204 batch verification tests.
+#[cfg(feature = "pqc")]
+use iroha_crypto::{Algorithm, KeyPair, Signature, pqc_verify_aggregate};
+use iroha_crypto::{MlDsaSuite, pqc_verify_batch_deterministic};
+
+#[cfg(feature = "pqc")]
+#[test]
+fn all_parameter_sets_verify_known_answers_and_independent_votes() {
+    let vectors: norito::json::Value = norito::json::from_slice(include_bytes!(
+        "../../soranet_pq/tests/fixtures/pq_vectors.json"
+    ))
+    .expect("parse tracked ML-DSA vectors");
+    let rows = vectors.get("mldsa").unwrap().as_array().unwrap();
+    for (name, suite, wrong_suite) in [
+        ("mldsa44", MlDsaSuite::MlDsa44, MlDsaSuite::MlDsa65),
+        ("mldsa65", MlDsaSuite::MlDsa65, MlDsaSuite::MlDsa87),
+        ("mldsa87", MlDsaSuite::MlDsa87, MlDsaSuite::MlDsa44),
+    ] {
+        let vector = rows
+            .iter()
+            .find(|row| row.get("suite").and_then(|value| value.as_str()) == Some(name))
+            .expect("known answer for every supported parameter set");
+        let bytes = |field| hex::decode(vector.get(field).unwrap().as_str().unwrap()).unwrap();
+        let message = bytes("message");
+        let key = bytes("public_key");
+        let signature = bytes("signature");
+        let other = soranet_pq::generate_mldsa_keypair_from_fips_seed(suite, &[0x72; 32]).unwrap();
+        let mut rng = soranet_pq::deterministic_chacha20_rng(
+            soranet_pq::HedgedRngSeed::from_entropy([0x73; 32]),
+            b"iroha-crypto-batch-test",
+        );
+        let other_signature =
+            soranet_pq::sign_mldsa(suite, other.secret_key(), &[], &message, &mut rng).unwrap();
+        let messages = [message.as_slice(); 2];
+        let keys = [key.as_slice(), other.public_key()];
+        let signatures = [signature.as_slice(), other_signature.as_bytes()];
+        let mut tampered = other_signature.as_bytes().to_vec();
+        tampered[0] ^= 1;
+        assert_ne!(keys[0], keys[1]);
+        for verify in [pqc_verify_batch_deterministic, pqc_verify_aggregate] {
+            verify(suite, &messages, &signatures, &keys).expect("independent votes verify");
+            for rejected in [
+                verify(wrong_suite, &messages, &signatures, &keys),
+                verify(suite, &messages, &signatures, &[keys[1], keys[0]]),
+                verify(suite, &messages, &[&signature, &tampered], &keys),
+                verify(suite, &[&message, b"changed vote"], &signatures, &keys),
+                verify(suite, &messages, &signatures[..1], &keys),
+            ] {
+                assert_eq!(rejected, Err(iroha_crypto::Error::BadSignature), "{name}");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pqc")]
 #[test]
 fn pqc_batch_verify_ok_and_fail() {
     // Prepare a few distinct messages and signatures
@@ -29,20 +80,24 @@ fn pqc_batch_verify_ok_and_fail() {
     let msg_refs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
     let sig_refs: Vec<&[u8]> = sigs.iter().map(Vec::as_slice).collect();
     let pk_refs: Vec<&[u8]> = pks.iter().map(Vec::as_slice).collect();
-    let seed = [9u8; 32];
     // All valid
-    pqc_verify_batch_deterministic(&msg_refs, &sig_refs, &pk_refs, seed).expect("pqc batch ok");
+    pqc_verify_batch_deterministic(MlDsaSuite::MlDsa65, &msg_refs, &sig_refs, &pk_refs)
+        .expect("pqc batch ok");
     // Now corrupt one signature and expect failure
     let mut broken = sigs.clone();
     broken[2][0] ^= 0x01;
     let broken_refs: Vec<&[u8]> = broken.iter().map(Vec::as_slice).collect();
-    assert!(pqc_verify_batch_deterministic(&msg_refs, &broken_refs, &pk_refs, seed).is_err());
+    assert!(
+        pqc_verify_batch_deterministic(MlDsaSuite::MlDsa65, &msg_refs, &broken_refs, &pk_refs)
+            .is_err()
+    );
 }
 #[test]
 fn pqc_batch_verify_rejects_empty_input() {
     let empty: Vec<&[u8]> = Vec::new();
-    assert!(pqc_verify_batch_deterministic(&empty, &empty, &empty, [0u8; 32]).is_err());
+    assert!(pqc_verify_batch_deterministic(MlDsaSuite::MlDsa65, &empty, &empty, &empty).is_err());
 }
+#[cfg(feature = "pqc")]
 #[test]
 fn pqc_batch_verify_rejects_all_zero_material_before_backend() {
     let kp = KeyPair::try_from_seed(
@@ -65,25 +120,26 @@ fn pqc_batch_verify_rejects_all_zero_material_before_backend() {
     let message_ref: &[u8] = message;
     assert!(
         pqc_verify_batch_deterministic(
+            MlDsaSuite::MlDsa65,
             &[message_ref],
             &[all_zero_signature.as_slice()],
             &[public_bytes],
-            [0u8; 32],
         )
         .is_err(),
         "all-zero ML-DSA signature must fail before backend verification"
     );
     assert!(
         pqc_verify_batch_deterministic(
+            MlDsaSuite::MlDsa65,
             &[message_ref],
             &[signature.as_slice()],
             &[all_zero_public_key.as_slice()],
-            [0u8; 32],
         )
         .is_err(),
         "all-zero ML-DSA public key must fail before backend verification"
     );
 }
+#[cfg(feature = "pqc")]
 #[test]
 fn pqc_aggregate_wrapper_accepts_valid_and_rejects_adversarial_material() {
     let kp = KeyPair::try_from_seed(
@@ -114,14 +170,25 @@ fn pqc_aggregate_wrapper_accepts_valid_and_rejects_adversarial_material() {
     let message_refs: Vec<&[u8]> = messages.iter().map(Vec::as_slice).collect();
     let signature_refs: Vec<&[u8]> = signatures.iter().map(Vec::as_slice).collect();
     let public_key_refs: Vec<&[u8]> = public_keys.iter().map(Vec::as_slice).collect();
-    pqc_verify_aggregate(&message_refs, &signature_refs, &public_key_refs)
-        .expect("valid ML-DSA aggregate wrapper inputs verify");
+    pqc_verify_aggregate(
+        MlDsaSuite::MlDsa65,
+        &message_refs,
+        &signature_refs,
+        &public_key_refs,
+    )
+    .expect("valid ML-DSA aggregate wrapper inputs verify");
     let mut tampered_signature = signatures.clone();
     tampered_signature[0][0] ^= 0x01;
     let tampered_signature_refs: Vec<&[u8]> =
         tampered_signature.iter().map(Vec::as_slice).collect();
     assert!(
-        pqc_verify_aggregate(&message_refs, &tampered_signature_refs, &public_key_refs).is_err(),
+        pqc_verify_aggregate(
+            MlDsaSuite::MlDsa65,
+            &message_refs,
+            &tampered_signature_refs,
+            &public_key_refs
+        )
+        .is_err(),
         "tampered ML-DSA signature must fail aggregate wrapper verification"
     );
     let mut all_zero_signature = signatures.clone();
@@ -129,7 +196,13 @@ fn pqc_aggregate_wrapper_accepts_valid_and_rejects_adversarial_material() {
     let all_zero_signature_refs: Vec<&[u8]> =
         all_zero_signature.iter().map(Vec::as_slice).collect();
     assert!(
-        pqc_verify_aggregate(&message_refs, &all_zero_signature_refs, &public_key_refs).is_err(),
+        pqc_verify_aggregate(
+            MlDsaSuite::MlDsa65,
+            &message_refs,
+            &all_zero_signature_refs,
+            &public_key_refs
+        )
+        .is_err(),
         "all-zero ML-DSA signature must fail before backend verification"
     );
     let mut all_zero_public_key = public_keys.clone();
@@ -137,11 +210,23 @@ fn pqc_aggregate_wrapper_accepts_valid_and_rejects_adversarial_material() {
     let all_zero_public_key_refs: Vec<&[u8]> =
         all_zero_public_key.iter().map(Vec::as_slice).collect();
     assert!(
-        pqc_verify_aggregate(&message_refs, &signature_refs, &all_zero_public_key_refs).is_err(),
+        pqc_verify_aggregate(
+            MlDsaSuite::MlDsa65,
+            &message_refs,
+            &signature_refs,
+            &all_zero_public_key_refs
+        )
+        .is_err(),
         "all-zero ML-DSA public key must fail before backend verification"
     );
     assert!(
-        pqc_verify_aggregate(&message_refs[..1], &signature_refs, &public_key_refs).is_err(),
+        pqc_verify_aggregate(
+            MlDsaSuite::MlDsa65,
+            &message_refs[..1],
+            &signature_refs,
+            &public_key_refs
+        )
+        .is_err(),
         "mismatched aggregate wrapper input lengths must fail closed"
     );
 }

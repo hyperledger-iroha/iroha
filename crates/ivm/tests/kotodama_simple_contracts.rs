@@ -514,6 +514,7 @@ fn nested_tuple_record_swaps_survive_continue_and_break() {
                     Note { value: 2, evidence: b"second", approved: false }
                 );
                 let original = pair;
+                let original_note = original.1;
                 var iterations = 0;
                 for i in range(4) {
                     let left = pair.0;
@@ -528,6 +529,8 @@ fn nested_tuple_record_swaps_survive_continue_and_break() {
                 return iterations == 3
                     && pair.0.value == 2 && pair.0.evidence == b"second" && !pair.0.approved
                     && pair.1.value == 1 && pair.1.evidence == b"first" && pair.1.approved
+                    && original_note.value == 2 && original_note.evidence == b"second"
+                    && !original_note.approved
                     && original.0.value == 1 && !original.0.approved
                     && original.1.value == 2 && !original.1.approved;
             }

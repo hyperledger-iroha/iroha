@@ -113,7 +113,7 @@ const LANE_PARAMS = "block_cadence_ms max_clock_drift_ms due_work_max_lag_ms key
 const LANE_NONZERO_PARAMS = new Set(["block_cadence_ms", "due_work_max_lag_ms", "payload_retry_interval_ms", "exec_budget_ms", "apply_budget_ms", "max_block_bytes", "epoch_length_blocks", "demotion_window"]);
 const LANE_FRONTIER = ["height", "block_hash", "result"];
 const LANE_MEMBER = ["peer", "pop"];
-const KEY_ALGORITHMS = new Set(["ed25519", "secp256k1", "ml-dsa", "ml-dsa-87", "bls_normal", "bls_small", "gost3410-2012-256-paramset-a", "gost3410-2012-256-paramset-b", "gost3410-2012-256-paramset-c", "gost3410-2012-512-paramset-a", "gost3410-2012-512-paramset-b", "sm2"]);
+const KEY_ALGORITHMS = new Set(["ed25519", "secp256k1", "ml-dsa", "ml-dsa-87", "aigis-sig2-sm3", "bls_normal", "bls_small", "gost3410-2012-256-paramset-a", "gost3410-2012-256-paramset-b", "gost3410-2012-256-paramset-c", "gost3410-2012-512-paramset-a", "gost3410-2012-512-paramset-b", "sm2"]);
 const BLS_NORMAL_POP_BYTES = 96;
 
 function byte32(value, label) {

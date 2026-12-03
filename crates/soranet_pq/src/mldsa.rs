@@ -22,7 +22,7 @@ pub use verifier::verify_mldsa65_detached;
 /// Maximum context length accepted by FIPS 204 ML-DSA signing and verification.
 pub const ML_DSA_CONTEXT_MAX_LEN: usize = 255;
 /// Supported ML-DSA parameter sets.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MlDsaSuite {
     /// ML-DSA-44.
     MlDsa44,

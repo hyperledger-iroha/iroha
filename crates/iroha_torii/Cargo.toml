@@ -54,7 +54,9 @@ schema = ["iroha_schema", "iroha_schema_gen"]
 app_api = ["dep:kotodama_lang"]
 # Fixture execution and publication helpers for tests and benchmarks only.
 # Shipping/default feature sets must not include this authority.
-test-fixtures = ["iroha_core/iroha-core-tests"]
+test-fixtures = ["iroha_core/iroha-core-tests", "iso-native-payment-verifier"]
+# Standalone decoder installed by operators and used by the notary writer tests.
+iso-native-payment-verifier = []
 # Feature-isolated, owner-only controller for authenticated private-settlement
 # route faults in real-process tests. Shipping/default builds never enable it.
 test-network-private-settlement-route-control = [
@@ -103,6 +105,11 @@ bench = []
 name = "attachment_sanitizer"
 path = "src/bin/attachment_sanitizer.rs"
 required-features = ["app_api"]
+
+[[bin]]
+name = "iroha-verify-iso-native-payment"
+path = "src/bin/iroha-verify-iso-native-payment.rs"
+required-features = ["iso-native-payment-verifier"]
 
 [dependencies]
 zeroize = { workspace = true }

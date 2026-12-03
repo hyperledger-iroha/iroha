@@ -1,6 +1,8 @@
 // pub(crate) for inner modules it is not redundant, the contents of `signature` module get re-exported at root
 #![allow(clippy::redundant_pub_crate)]
 pub(crate) mod admission;
+#[cfg(feature = "pqc")]
+pub(crate) mod aigis;
 mod allocation;
 mod borrowed_payload;
 mod encoding;
@@ -88,7 +90,7 @@ pub(crate) fn bls_full_key_cache_accesses_for_tests() -> usize {
 
 fn public_key_material_cached(public_key: &PublicKey) -> Result<PublicKeyMaterial<'_>, Error> {
     let (algorithm, payload) = public_key.try_to_bytes()?;
-    if matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
+    if matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3) {
         return crate::parse_public_key_material(algorithm, payload).map_err(Error::from);
     }
     #[cfg(feature = "sm")]
@@ -180,6 +182,11 @@ impl Signature {
             crate::PrivateKeyInner::Secp256k1(sk) => {
                 reject_unsupported_signing_context(context, Algorithm::Secp256k1)?;
                 secp256k1::EcdsaSecp256k1Sha256::try_sign(payload, sk)?
+            }
+            #[cfg(feature = "pqc")]
+            crate::PrivateKeyInner::AigisSig2Sm3(seed) => {
+                reject_unsupported_signing_context(context, Algorithm::AigisSig2Sm3)?;
+                iroha_aigis::sign(seed, payload).ok_or_else(|| Error::Signing("Aigis-Sig2-SM3 signing nonce exhausted".into()))?.to_vec()
             }
             #[cfg(feature = "pqc")]
             crate::PrivateKeyInner::MlDsa(sk) if context.is_empty() => sk.try_sign(payload)?,
@@ -310,8 +317,9 @@ impl Signature {
     /// # Errors
     /// If passed string is not a valid hex.
     pub fn from_hex(payload: impl AsRef<str>) -> Result<Self, ParseError> {
-        let payload: Vec<u8> = hex_decode(payload.as_ref())?;
-        Ok(Self::from_bytes(&payload))
+        Ok(Self {
+            payload: ConstVec::from(hex_decode(payload.as_ref())?),
+        })
     }
     /// Fallibly create a signature from hex received from an external boundary.
     ///
@@ -322,8 +330,9 @@ impl Signature {
     /// Returns [`ParseError`] when the string is not valid hex, or when the
     /// decoded payload is empty or all zero.
     pub fn try_from_hex(payload: impl AsRef<str>) -> Result<Self, ParseError> {
-        let payload: Vec<u8> = hex_decode(payload.as_ref())?;
-        Self::try_from_bytes(&payload)
+        let signature = Self::from_hex(payload)?;
+        validate_signature_payload_for_admission(signature.payload())?;
+        Ok(signature)
     }
     /// Verify a message with its FIPS 204 signing context.
     ///
@@ -366,6 +375,15 @@ impl Signature {
         }
         let material = public_key_material_cached(public_key)?;
         let public_key_full = match material {
+            PublicKeyMaterial::AigisSig2Sm3(bytes) => {
+                #[cfg(feature = "pqc")]
+                return iroha_aigis::verify(bytes, payload, &self.payload).then_some(()).ok_or(Error::BadSignature);
+                #[cfg(not(feature = "pqc"))]
+                {
+                    let _ = bytes;
+                    return Err(Error::UnsupportedImplementation(crate::UnsupportedImplementation { algorithm, operation: crate::CryptoOperation::VerifySignature }));
+                }
+            }
             PublicKeyMaterial::MlDsa(parameters, bytes) => {
                 return mldsa::verify(parameters, bytes, &self.payload, payload)
                     .map_err(mldsa::Rejection::into_error);

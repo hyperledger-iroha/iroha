@@ -1011,6 +1011,50 @@ test("createConnectAppSession observes a socket failure before waitForApproval i
   }
 });
 
+test("approved close ends local use immediately and waits for peer detach before session deletion", async () => {
+  const { session, socket, preview } = await createApprovedTestSession();
+  const pending = session.signTransaction(Uint8Array.of(1));
+  const rejected = assert.rejects(pending, /disconnecting/u);
+  const stopping = session.close("disconnecting");
+  assert.equal(session.close(), stopping);
+  await rejected;
+  await assert.rejects(session.signTransaction(Uint8Array.of(2)), ConnectSessionClosedError);
+  await assert.rejects(session.accountSigningKey(), ConnectSessionClosedError);
+  assert.equal(socket.closeCalls, 0);
+  const count = socket.sent.length;
+  socket.receive("ignore messages after local close");
+  let deletes = 0;
+  const deleting = deleteConnectSession("https://taira.sora.org/", preview.sidBase64Url, {
+    tokenManagement: "test-management-token",
+    fetchImpl: async () => {
+      deletes++;
+      return new Response(null, { status: 404 });
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(deletes, 0);
+  assert.equal(socket.sent.length, count);
+  assert.equal(socket.closeCalls, 0);
+  socket.close(); // The relay closes the app transport after the wallet detaches.
+  await Promise.all([stopping, deleting]);
+  assert.equal(socket.closeCalls, 1);
+  assert.equal(deletes, 1);
+});
+
+test("approved close bounds its wait for an unresponsive wallet and closes immediately on send failure", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { session, socket } = await createApprovedTestSession();
+  const stopping = session.close();
+  assert.equal(socket.closeCalls, 0);
+  t.mock.timers.tick(3000);
+  await stopping;
+  assert.equal(socket.closeCalls, 1);
+  const broken = await createApprovedTestSession();
+  broken.socket.send = () => { throw new Error("transport failed"); };
+  await broken.session.close();
+  assert.equal(broken.socket.closeCalls, 1);
+});
+
 test("createConnectAppSession closes the transport once after an invalid approved-session frame", async () => {
   const { session, socket } = await createApprovedTestSession({ nativeInspection: true });
   let closeEvents = 0;

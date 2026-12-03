@@ -11,6 +11,7 @@ import type { ToriiBlockMerkleCommitment, ToriiBlockMerkleProof, ToriiBlockProof
 import type { ToriiExplorerTransactionProof } from "./dist/explorerTransactionProofTypes.js";
 import type { BufferEncoding } from "./dist/nodeBufferTypes.js";
 import type {
+  ToriiBrowserExplorerAsset,
   ToriiBrowserExplorerAssetDefinition,
   ToriiBrowserExplorerBlock,
   ToriiBrowserExplorerInstruction,
@@ -18,6 +19,7 @@ import type {
   ToriiBrowserExplorerTransactionDetail,
 } from "./dist/toriiBrowserExplorerTypes.js";
 export type {
+  ToriiBrowserExplorerAsset,
   ToriiBrowserExplorerAssetDefinition,
   ToriiBrowserExplorerBlock,
   ToriiBrowserExplorerInstruction,
@@ -95,6 +97,7 @@ export const CRYPTO_ALGORITHMS: Readonly<{
   SECP256K1: "secp256k1";
   ML_DSA: "ml-dsa";
   ML_DSA_87: "ml-dsa-87";
+  AIGIS_SIG2_SM3: "aigis-sig2-sm3";
   BLS_NORMAL: "bls_normal";
   BLS_SMALL: "bls_small";
   GOST_2012_256_A: "gost3410-2012-256-paramset-a";
@@ -10373,7 +10376,7 @@ export declare class ToriiBrowserClient {
   readonly explorerAccounts: ToriiHistoryCollection<ToriiJsonObject, ToriiBrowserCollectionRequestOptions>;
   readonly explorerDomains: ToriiHistoryCollection<ToriiJsonObject, ToriiBrowserCollectionRequestOptions>;
   readonly explorerAssetDefinitions: ToriiHistoryCollection<ToriiJsonObject, ToriiBrowserCollectionRequestOptions>;
-  readonly explorerAssets: ToriiHistoryCollection<ToriiJsonObject, ToriiBrowserCollectionRequestOptions>;
+  readonly explorerAssets: ToriiHistoryCollection<ToriiBrowserExplorerAsset, ToriiBrowserCollectionRequestOptions>;
   readonly explorerNfts: ToriiHistoryCollection<ToriiJsonObject, ToriiBrowserCollectionRequestOptions>;
   readonly explorerRwas: ToriiHistoryCollection<ToriiJsonObject, ToriiBrowserCollectionRequestOptions>;
   readonly explorerBlocks: ToriiHistoryCollection<ToriiJsonObject, ToriiBrowserCollectionRequestOptions>;
@@ -10444,14 +10447,19 @@ export declare class ToriiBrowserClient {
     accountId: string,
     options?: Record<string, unknown>,
   ): Promise<unknown>;
+  /** Share-ready QR for the exact canonical I105 account ID. */
+  getExplorerAccountQr(
+    accountId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ToriiExplorerAccountQrSnapshot>;
   getExplorerDomain(
     domainId: string,
     options?: Record<string, unknown>,
   ): Promise<unknown>;
   getExplorerAsset(
     assetId: string,
-    options?: Record<string, unknown>,
-  ): Promise<unknown>;
+    options?: { signal?: AbortSignal },
+  ): Promise<ToriiBrowserExplorerAsset>;
   /** List effective direct and role-inherited permissions for an account. */
   streamContractEvents<T = ToriiContractEventItem>(
     options?: ToriiBrowserContractEventStreamOptions,

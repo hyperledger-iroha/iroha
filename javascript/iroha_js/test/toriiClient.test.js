@@ -20756,92 +20756,39 @@ test("getExplorerMetrics rejects unsupported option fields", async () => {
   );
 });
 
-test("getExplorerAccountQr normalizes payloads", async () => {
-  const accountId = FIXTURE_ALICE_ID;
-  let callCount = 0;
-  const fetchImpl = async (url, init = {}) => {
-    callCount += 1;
-    const requestUrl = new URL(url);
-    assert.equal(init.method, "GET");
-    assert.equal(init.headers.Accept, "application/json");
-    assert.equal(
-      requestUrl.pathname,
-      `/v1/explorer/accounts/${encodeURIComponent(accountId)}/qr`,
-    );
-    if (callCount === 1) {
-      assert.equal(requestUrl.search, "");
-      return createResponse({
-        status: 200,
-        jsonData: {
-          canonical_id: accountId,
-          literal: "i105testliteral",
-          network_prefix: 73,
-          error_correction: "M",
-          modules: 192,
-          qr_version: 5,
-          svg: "<svg />",
-        },
-        headers: { "content-type": "application/json" },
-      });
-    }
-    assert.equal(requestUrl.search, "");
-    return createResponse({
-      status: 200,
-      jsonData: {
-        canonical_id: accountId,
-        literal: "i105defaultliteral",
-        network_prefix: 73,
-        error_correction: "M",
-        modules: 192,
-        qr_version: 5,
-        svg: "<svg />",
-      },
-      headers: { "content-type": "application/json" },
-    });
+test("getExplorerAccountQr reads the QR for the requested canonical account", async () => {
+  const account = FIXTURE_ALICE_ID;
+  const signal = new AbortController().signal;
+  const record = {
+    canonical_id: account, literal: account, network_prefix: 753,
+    error_correction: "M", modules: 192, qr_version: 5, svg: "<svg />",
   };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const firstSnapshot = await client.getExplorerAccountQr(accountId);
-  assert.deepEqual(firstSnapshot, {
-    canonicalId: accountId,
-    literal: "i105testliteral",
-    networkPrefix: 73,
-    errorCorrection: "M",
-    modules: 192,
-    qrVersion: 5,
-    svg: "<svg />",
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl: async (url, init) => {
+      assert.equal(new URL(url).pathname, `/v1/explorer/accounts/${encodeURIComponent(account)}/qr`);
+      assert.equal(new URL(url).search, "");
+      assert.equal(init.method, "GET");
+      assert.equal(init.headers.Accept, "application/json");
+      return createResponse({
+        status: 200, jsonData: record, headers: { "content-type": "application/json" },
+      });
+    },
   });
-  const defaultSnapshot = await client.getExplorerAccountQr(accountId);
-  assert.equal(defaultSnapshot.literal, "i105defaultliteral");
-  assert.equal(callCount, 2);
+  const expected = {
+    canonicalId: account, literal: account, networkPrefix: 753,
+    errorCorrection: "M", modules: 192, qrVersion: 5, svg: "<svg />",
+  };
+  assert.deepEqual(await client.getExplorerAccountQr(account, { signal }), expected);
+  assert.deepEqual(await client.getExplorerAccountQr(account), expected);
+  record.literal = "other";
+  await assert.rejects(() => client.getExplorerAccountQr(account), /does not match the requested account/);
 });
 
-test("getExplorerAccountQr accepts account aliases on account-id paths", async () => {
-  const alias = "operator@banka.universal";
-  const fetchImpl = async (url, init = {}) => {
-    const requestUrl = new URL(url);
-    assert.equal(init.method, "GET");
-    assert.equal(
-      requestUrl.pathname,
-      `/v1/explorer/accounts/${encodeURIComponent(alias)}/qr`,
-    );
-    return createResponse({
-      status: 200,
-      jsonData: {
-        canonical_id: FIXTURE_ALICE_ID,
-        literal: "i105aliasresolved",
-        network_prefix: 73,
-        error_correction: "M",
-        modules: 192,
-        qr_version: 5,
-        svg: "<svg />",
-      },
-      headers: { "content-type": "application/json" },
-    });
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const snapshot = await client.getExplorerAccountQr(alias);
-  assert.equal(snapshot.canonicalId, FIXTURE_ALICE_ID);
-  assert.equal(snapshot.literal, "i105aliasresolved");
+test("getExplorerAccountQr rejects account aliases before transport", async () => {
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl: async () => assert.fail("alias should not be sent to the account ID route"),
+  });
+  await assert.rejects(() => client.getExplorerAccountQr("operator@banka.universal"), /accountId/);
 });
 
 test("getExplorerAccountQr rejects non-object options", async () => {

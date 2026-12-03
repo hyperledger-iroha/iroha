@@ -244,29 +244,108 @@ fn offset(text: &str, location: &SourceLocation) -> Option<usize> {
     )
 }
 
-/// The clause keyword that opens the parenthesis `offset` stands in, on the same line.
-fn enclosing_clause(text: &str, offset: usize) -> Option<usize> {
-    let line = text[..offset].rfind('\n').map_or(0, |index| index + 1);
-    let prefix = &text[line..offset];
-    CLAUSES
-        .iter()
-        .filter_map(|word| prefix.rfind(word))
-        .filter(|at| {
-            let before = prefix[..*at].chars().next_back();
-            let after = &prefix[*at..];
-            before.is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
-                && after.matches('(').count() > after.matches(')').count()
-        })
-        .max()
-        .map(|at| line + at)
+/// Length of a quoted or raw string, including its delimiters.
+fn string_len(text: &str) -> Option<usize> {
+    if let Some(body) = text.strip_prefix('"') {
+        let mut chars = body.char_indices();
+        while let Some((at, ch)) = chars.next() {
+            match ch {
+                '"' => return Some(at + 2),
+                '\\' => {
+                    let _ = chars.next();
+                }
+                _ => {}
+            }
+        }
+        return Some(text.len());
+    }
+    let prefix = text.strip_prefix("br").or_else(|| text.strip_prefix('r'))?;
+    let quote = prefix.trim_start_matches('#');
+    let hashes = &prefix[..prefix.len() - quote.len()];
+    let body = quote.strip_prefix('"')?;
+    let end = body
+        .match_indices('"')
+        .find(|(at, _)| body[*at + 1..].starts_with(hashes));
+    Some(end.map_or(text.len(), |(at, _)| {
+        text.len() - body.len() + at + 1 + hashes.len()
+    }))
 }
 
-/// Bytes of the clause or expression a location points at: `ensures( … )` including its balanced
-/// parentheses, whether the location names the keyword or the condition inside, `invariant
-/// name( … )`, or the rest of the statement.
+/// Read source words, literals and punctuation, skipping the trivia between them.
+fn clause_tokens(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        loop {
+            rest = rest.trim_start();
+            if rest.starts_with("//") {
+                rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
+            } else if let Some(body) = rest.strip_prefix("/*") {
+                rest = body.split_once("*/").map_or("", |(_, tail)| tail);
+            } else {
+                let ch = rest.chars().next()?;
+                let len = string_len(rest).unwrap_or_else(|| {
+                    if ch.is_alphanumeric() || ch == '_' {
+                        rest.find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .unwrap_or(rest.len())
+                    } else {
+                        ch.len_utf8()
+                    }
+                });
+                let start = text.len() - rest.len();
+                let (token, tail) = rest.split_at(len);
+                rest = tail;
+                return Some((start, token));
+            }
+        }
+    })
+}
+
+/// The balanced clause containing the anchor, including one on a continuation line.
+fn enclosing_clause(text: &str, anchor: usize) -> Option<Range<usize>> {
+    let limit = text.floor_char_boundary(anchor.saturating_add(MAX_CLAUSE).min(text.len()));
+    let mut tokens = clause_tokens(&text[..limit]).peekable();
+    while let Some((start, word)) = tokens.next() {
+        if start > anchor {
+            break;
+        }
+        if anchor - start >= MAX_CLAUSE || !CLAUSES.contains(&word) {
+            continue;
+        }
+        if word == "invariant" {
+            let _ = tokens
+                .next_if(|(_, token)| token.starts_with(|c: char| c.is_alphabetic() || c == '_'));
+        }
+        if tokens.next_if(|(_, token)| *token == "(").is_none() {
+            continue;
+        }
+        let mut depth = 1;
+        for (at, token) in tokens.by_ref() {
+            match token {
+                "(" => depth += 1,
+                ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if anchor <= at {
+                            return Some(
+                                start..text.floor_char_boundary((start + MAX_CLAUSE).min(at + 1)),
+                            );
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// The verifier may point to the keyword, a condition inside a clause, or an ordinary expression.
 pub(super) fn clause(text: &str, location: &SourceLocation) -> Option<Range<usize>> {
     let start = offset(text, location)?;
-    let start = enclosing_clause(text, start).unwrap_or(start);
+    if let Some(range) = enclosing_clause(text, start) {
+        return Some(range);
+    }
     let tail = &text[start..];
     let mut depth = 0_usize;
     let word = tail
@@ -310,8 +389,12 @@ pub(super) fn excerpt(text: &str, location: &SourceLocation) -> Vec<ExcerptLine>
     let Some(marked) = clause(text, location) else {
         return Vec::new();
     };
-    let last = location.line + text[marked.clone()].matches('\n').count();
-    let first = location.line.saturating_sub(CONTEXT).max(1);
+    let clause_line = 1 + text[..marked.start].matches('\n').count();
+    let last = clause_line + text[marked.clone()].matches('\n').count();
+    let first = clause_line
+        .saturating_sub(CONTEXT)
+        .max(location.line.saturating_sub(MAX_LINES - 1 - CONTEXT))
+        .max(1);
     let mut start = 0;
     let mut out = Vec::new();
     for (index, line) in text.split('\n').enumerate() {
@@ -321,14 +404,15 @@ pub(super) fn excerpt(text: &str, location: &SourceLocation) -> Vec<ExcerptLine>
             break;
         }
         if number >= first {
+            let displayed = line.trim_end_matches('\r');
             let from = marked.start.max(start);
-            let to = marked.end.min(end);
+            let to = marked.end.min(start + displayed.len());
             // Leading indentation inside a multi-line clause stays unmarked.
             let from =
                 from + text[from.min(to)..to].len() - text[from.min(to)..to].trim_start().len();
             out.push(ExcerptLine {
                 number,
-                text: line.trim_end_matches('\r').to_owned(),
+                text: displayed.to_owned(),
                 marked: (from < to).then(|| from - start..to - start),
             });
         }
@@ -382,10 +466,11 @@ mod tests {
         );
         assert_eq!(marked(AUCTION, "size * days * days"), "size * days * days");
         // The verifier points at the condition; the whole clause around it is marked.
-        for needle in ["ensures(ledger", "ledger::asset::balance("] {
+        for needle in ["ensures(\n", "ledger::asset::balance(", "+ old(highest)"] {
             let wide = marked(AUCTION, needle);
-            assert!(wide.starts_with("ensures(ledger") && wide.ends_with("old(highest))"));
-            assert_eq!(wide.matches('\n').count(), 1, "spans two lines");
+            assert!(wide.starts_with("ensures(\n"));
+            assert!(wide.ends_with("+ old(highest),\n        )"));
+            assert_eq!(wide.lines().count(), 5);
         }
         assert_eq!(
             marked(SAVINGS, "sum(balances) == total"),
@@ -395,6 +480,23 @@ mod tests {
             marked(SAVINGS, "SavingsError::Insufficient)"),
             "requires(balances.get(owner).unwrap_or(0) >= amount, SavingsError::Insufficient)"
         );
+    }
+
+    #[test]
+    fn nested_calls_comments_and_literals_do_not_end_or_open_clauses() {
+        let expected = r###"invariant covered(
+            // ) ensures(fake)
+            nested(old(value), r#"quoted ")" and ("#, "escaped \" )") /* ) */,
+        )"###;
+        let text = format!("/* ensures(fake) */\n{expected};\nordinary(x);");
+        for needle in ["invariant covered", "old(value)", "quoted", "/* ) */"] {
+            let range = clause(&text, &at(&text, needle)).unwrap();
+            assert_eq!(&text[range], expected);
+        }
+        for needle in ["fake)", ";", "ordinary(x)"] {
+            let range = clause(&text, &at(&text, needle)).unwrap();
+            assert_eq!(range.start, text.find(needle).unwrap());
+        }
     }
 
     #[test]
@@ -417,18 +519,25 @@ mod tests {
 
     #[test]
     fn excerpts_keep_context_and_mark_only_the_clause() {
-        let lines = excerpt(AUCTION, &at(AUCTION, "ensures(ledger"));
+        let anchor = at(AUCTION, "+ old(highest)");
+        let lines = excerpt(AUCTION, &anchor);
+        assert_eq!(lines, excerpt(&AUCTION.replace('\n', "\r\n"), &anchor));
         let marked = lines
             .iter()
-            .filter(|line| line.marked.is_some())
+            .filter_map(|line| line.marked.clone().map(|range| &line.text[range]))
             .collect::<Vec<_>>();
-        assert_eq!(marked.len(), 2);
-        assert!(marked[0].text.trim_start().starts_with("ensures(ledger"));
-        let second = marked[1].marked.clone().unwrap();
         assert_eq!(
-            &marked[1].text[second],
-            "old(ledger::asset::balance(account: seller, asset_definition: currency)) + old(highest))"
+            marked,
+            [
+                "ensures(",
+                "ledger::asset::balance(account: seller, asset_definition: currency)",
+                "== old(ledger::asset::balance(account: seller, asset_definition: currency))",
+                "+ old(highest),",
+                ")",
+            ]
         );
+        assert_eq!(lines.first().unwrap().number, 70 - CONTEXT);
+        assert_eq!(lines.last().unwrap().number, 74 + CONTEXT);
         assert!(lines.len() <= MAX_LINES && lines.len() > 6);
         assert!(
             lines

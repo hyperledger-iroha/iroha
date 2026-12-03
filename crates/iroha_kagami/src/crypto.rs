@@ -44,6 +44,7 @@ impl ValueEnum for AlgorithmArg {
             AlgorithmArg(Algorithm::Secp256k1),
             AlgorithmArg(Algorithm::MlDsa),
             AlgorithmArg(Algorithm::MlDsa87),
+            AlgorithmArg(Algorithm::AigisSig2Sm3),
             #[cfg(feature = "gost")]
             AlgorithmArg(Algorithm::Gost3410_2012_256ParamSetA),
             #[cfg(feature = "gost")]

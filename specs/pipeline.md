@@ -312,7 +312,7 @@ Iroha can group signatures by scheme during block validation and verify them in 
 - Configuration (pipeline section; prefer `iroha_config` over envs in production):
   - `signature_batch_max_ed25519` (usize, default 64)
   - `signature_batch_max_secp256k1` (usize, default 16)
-  - `signature_batch_max_pqc` (usize, default 8; ML‑DSA/Dilithium3)
+  - `signature_batch_max_pqc` (usize, default 8)
   - `signature_batch_max_bls` (usize, default 16)
   - Each scheme uses only its own cap; there is no aggregate or cross-scheme fallback.
 
@@ -326,12 +326,18 @@ Iroha can group signatures by scheme during block validation and verify them in 
 - Ordinary signatures and every account controller use the canonical `CryptoAdmissionPolicyV1` from the original committed parameter view. Changes made while executing block N take effect for admission in block N+1. Curves are derived from that one algorithm list; a node-local list cannot change acceptance. Consensus votes use the validator BLS key and authenticated committee PoP independently, and BLS account controllers still require membership in the ordinary policy. See [ordinary crypto admission](crypto_admission_policy.md) for genesis initialization and policy ownership.
 
 - Scheme specifics:
-  - Ed25519 and ML‑DSA: use deterministic batch verification (not cryptographic aggregation). Security and outputs remain identical to per‑signature checks.
+  - Ed25519 uses deterministic batch verification.
+  - For raw ML-DSA signatures, `iroha_crypto::pqc_verify_batch_deterministic` and
+    `pqc_verify_aggregate` take an explicit `MlDsaSuite` for the entire batch.
+    Both check each supplied signature against its key and message with an empty
+    FIPS 204 context. ML-DSA-44, ML-DSA-65 and ML-DSA-87 use 2,420, 3,309
+    and 4,627 bytes per signature, respectively. Sumeragi uses a 96-byte BLS
+    aggregate plus a signer bitmap for its quorum certificates.
   - BLS: same‑message aggregates plus multi‑message aggregates over distinct payloads; deterministic per‑signature bisection remains the fallback when an aggregate fails.
 
 - Determinism:
-  - Batches derive a per‑batch seed from a stable tuple ordering of `(pk, msg, sig)` and use fixed hashing (`SHA‑256`).
-  - On batch failure, a binary bisection over the same deterministic ordering identifies an offending transaction.
+  - The raw ML-DSA batch verifier checks tuples in caller-supplied order and returns on the first failure. It requires no random seed.
+  - Block admission can bisect a failed aggregate batch in deterministic order to identify an offending transaction.
 
 - Notes:
   - Setting any cap to `0` disables batching for that scheme.

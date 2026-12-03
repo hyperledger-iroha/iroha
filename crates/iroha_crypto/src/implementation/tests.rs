@@ -17,7 +17,7 @@ fn all_canonical_capabilities_report_exact_missing_operation_without_allocation(
         ] {
             let expected = match algorithm {
                 Algorithm::Ed25519 | Algorithm::Secp256k1 => true,
-                Algorithm::MlDsa | Algorithm::MlDsa87 => {
+                Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3 => {
                     operation == CryptoOperation::ParsePublicKey || cfg!(feature = "pqc")
                 }
                 Algorithm::BlsNormal | Algorithm::BlsSmall => cfg!(feature = "bls"),

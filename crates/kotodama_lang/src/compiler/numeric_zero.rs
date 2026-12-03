@@ -3,7 +3,7 @@
 //! Every typed syscall, canonical operand validation and failure mode remains present.
 //! Only this emitter's own unconditional numeric setup establishes public-zero facts.
 //! Facts belong to one emitted basic block and are invalidated by actual physical writes,
-//! literal relocations, calls, control flow and all unrecognized instructions/syscalls.
+//! calls, control flow and all unrecognized instructions/syscalls.
 use super::*;
 
 #[cfg(test)]
@@ -52,7 +52,7 @@ impl Block {
         let opcode = instruction::wide::opcode(word);
         match opcode {
             a::ADDI => {
-                // Nonliteral NOPs may be patched into calls/branches later. No
+                // Reserved NOPs may be patched into calls/branches later. No
                 // physical knowledge survives such an unresolved relocation.
                 if word == encode_nop() {
                     self.zero = 0;
@@ -118,37 +118,15 @@ impl Block {
             },
         }
     }
-    fn observe(&mut self, code: &[u8], fixups: &LiteralFixups) {
+    fn observe(&mut self, code: &[u8]) {
         assert!(self.cursor.is_multiple_of(4) && code.len().is_multiple_of(4));
-        let literals = fixups.borrow();
-        let cursor = self.cursor;
-        // emit_literal_load appends a fixup at the current code.len() only;
-        // the original emitter never truncates/reorders code or fixups before
-        // this block finishes. Locate this prefix's first pending relocation
-        // in logarithmic time, then visit only newly emitted fixups.
-        let first = literals.partition_point(|(at, _, _)| *at < cursor);
-        debug_assert!(literals.get(first).is_none_or(|(at, _, _)| *at >= cursor));
-        let mut pending = literals[first..].iter().peekable();
-        for at in (self.cursor..code.len()).step_by(4) {
-            if let Some((offset, destination, _)) = pending.peek().copied()
-                && *offset == at
-            {
-                // The current NOP will become LDLIT/LDI64 at its authenticated
-                // exact destination. It can clobber an allocatable r12–r14.
-                self.clear_written(usize::from(*destination));
-                pending.next();
-            } else {
-                self.observe_word(u32::from_le_bytes(code[at..at + 4].try_into().unwrap()));
-            }
+        for word in code[self.cursor..].as_chunks::<4>().0 {
+            self.observe_word(u32::from_le_bytes(*word));
         }
         self.cursor = code.len();
     }
-    pub(super) fn emit_trap_inputs(
-        &mut self,
-        code: &mut Vec<u8>,
-        fixups: &LiteralFixups,
-    ) -> Result<(), String> {
-        self.observe(code, fixups);
+    pub(super) fn emit_trap_inputs(&mut self, code: &mut Vec<u8>) -> Result<(), String> {
+        self.observe(code);
         // This point follows complete straight-line NumericBinary operand staging.
         // Earlier inline branch targets end within their original IR instruction;
         // incoming SSA block edges target the block start, which starts unknown.

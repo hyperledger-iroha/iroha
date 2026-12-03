@@ -16,6 +16,8 @@ pub const SECP_256_K1: &str = "secp256k1";
 pub const ML_DSA: &str = "ml-dsa";
 /// FIPS 204 ML-DSA-87 algorithm name.
 pub const ML_DSA_87: &str = "ml-dsa-87";
+/// PQMagic Aigis-Sig parameter set 2 with SM3 and the empty context.
+pub const AIGIS_SIG2_SM3: &str = "aigis-sig2-sm3";
 
 /// String algorithm representation
 pub const GOST_34_10_2012_256_A: &str = "gost3410-2012-256-paramset-a";
@@ -95,6 +97,8 @@ pub enum Algorithm {
     Sm2 = 10,
     /// FIPS 204 ML-DSA-87 signature scheme.
     MlDsa87 = 11,
+    /// Chinese Aigis-Sig parameter set 2 using SM3.
+    AigisSig2Sm3 = 12,
 }
 impl Algorithm {
     /// Every canonical first-release algorithm, ordered by its published wire tag.
@@ -113,6 +117,7 @@ impl Algorithm {
         Self::Gost3410_2012_512ParamSetB,
         Self::Sm2,
         Self::MlDsa87,
+        Self::AigisSig2Sm3,
     ];
 
     /// Maps the algorithm to its static string representation
@@ -122,6 +127,7 @@ impl Algorithm {
             Self::Secp256k1 => SECP_256_K1,
             Self::MlDsa => ML_DSA,
             Self::MlDsa87 => ML_DSA_87,
+            Self::AigisSig2Sm3 => AIGIS_SIG2_SM3,
             Self::Gost3410_2012_256ParamSetA => GOST_34_10_2012_256_A,
             Self::Gost3410_2012_256ParamSetB => GOST_34_10_2012_256_B,
             Self::Gost3410_2012_256ParamSetC => GOST_34_10_2012_256_C,
@@ -145,6 +151,7 @@ impl Algorithm {
             | Self::Sm2 => 64,
             Self::MlDsa => crate::ML_DSA_65_SIGNATURE_BYTES,
             Self::MlDsa87 => crate::ML_DSA_87_SIGNATURE_BYTES,
+            Self::AigisSig2Sm3 => crate::AIGIS_SIG2_SIGNATURE_BYTES,
             Self::Gost3410_2012_512ParamSetA | Self::Gost3410_2012_512ParamSetB => 128,
             Self::BlsNormal => 96,
             Self::BlsSmall => 48,
@@ -164,6 +171,7 @@ impl FromStr for Algorithm {
             SECP_256_K1 => Ok(Algorithm::Secp256k1),
             ML_DSA => Ok(Algorithm::MlDsa),
             ML_DSA_87 => Ok(Algorithm::MlDsa87),
+            AIGIS_SIG2_SM3 => Ok(Algorithm::AigisSig2Sm3),
 
             GOST_34_10_2012_256_A => Ok(Algorithm::Gost3410_2012_256ParamSetA),
 
@@ -208,6 +216,7 @@ impl TryFrom<u8> for Algorithm {
 
             10 => Ok(Algorithm::Sm2),
             11 => Ok(Algorithm::MlDsa87),
+            12 => Ok(Algorithm::AigisSig2Sm3),
             _ => Err(()),
         }
     }
@@ -262,6 +271,7 @@ impl IntoSchema for Algorithm {
 
         push_variant("Sm2", Algorithm::Sm2 as u32);
         push_variant("MlDsa87", Algorithm::MlDsa87 as u32);
+        push_variant("AigisSig2Sm3", Algorithm::AigisSig2Sm3 as u32);
         map.insert::<Self>(iroha_schema::Metadata::Enum(iroha_schema::EnumMeta {
             variants,
         }));
@@ -312,6 +322,7 @@ mod tests {
             "gost3410-2012-512-paramset-b",
             "sm2",
             "ml-dsa-87",
+            "aigis-sig2-sm3",
         ];
         assert_eq!(Algorithm::ALL.len(), published.len());
         for (tag, (&algorithm, name)) in Algorithm::ALL.iter().zip(published).enumerate() {
@@ -331,7 +342,7 @@ mod tests {
             assert_eq!(json, format!("\"{name}\""));
             assert_eq!(json::from_str::<Algorithm>(&json).unwrap(), algorithm);
         }
-        for tag in 12..=u8::MAX {
+        for tag in 13..=u8::MAX {
             assert_eq!(Algorithm::try_from(tag), Err(()));
         }
         let mut map = iroha_schema::MetaMap::new();
@@ -339,7 +350,7 @@ mod tests {
         let Some(iroha_schema::Metadata::Enum(schema)) = map.get::<Algorithm>() else {
             panic!("canonical enum schema")
         };
-        assert_eq!(schema.variants.len(), 12);
+        assert_eq!(schema.variants.len(), published.len());
         for (tag, variant) in schema.variants.iter().enumerate() {
             assert_eq!(variant.discriminant as usize, tag);
             assert_eq!(variant.tag, format!("{:?}", Algorithm::ALL[tag]));
@@ -399,6 +410,7 @@ mod tests {
         assert_eq!(Algorithm::Secp256k1.signature_payload_len(), 64);
         assert_eq!(Algorithm::MlDsa.signature_payload_len(), 3_309);
         assert_eq!(Algorithm::MlDsa87.signature_payload_len(), 4_627);
+        assert_eq!(Algorithm::AigisSig2Sm3.signature_payload_len(), 2_445);
 
         {
             assert_eq!(
