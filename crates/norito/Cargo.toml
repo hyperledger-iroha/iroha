@@ -23,7 +23,7 @@ chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["
 blake3 = "1.8.2"
 iroha_audio = { path = "../iroha_audio" }
 ryu = "1.0.20"
-zstd = { workspace = true, features = ["zdict_builder"] }
+zstd.workspace = true
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 gpuzstd_metal = { path = "../gpuzstd_metal", optional = true }
@@ -166,7 +166,8 @@ node-codec = [
     "parallel-stage1-rayon",
 ]
 simd-accel = []
-compression = []
+# Indexed signed-wire archives train dictionaries through zstd's ZDICT API.
+compression = ["zstd/zdict_builder"]
 gpu-compression = ["compression", "dep:gpuzstd_metal"]
 schema-structural = ["iroha_audio/schema-structural"]
 json = []

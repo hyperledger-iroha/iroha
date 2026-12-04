@@ -121,6 +121,8 @@ const ROW_BLOCK: usize = 64;
 
 /// A committed matrix: low-degree extensions (coset-major per column) and its row tree.
 struct Committed {
+    /// Execution backend reported by the optional phase timer.
+    backend: &'static str,
     /// Each coefficient polynomial is extended once. The map retains the circuit's column order.
     lde: Vec<Vec<Fp>>,
     column_indices: Vec<usize>,
@@ -248,14 +250,23 @@ fn commit_main(
     // Interpolation is bijective, so equal evaluation vectors share all coefficients and openings.
     let (unique, indices) = distinct_columns(trace);
     let rows: Vec<_> = unique.iter().map(|&i| trace[i].as_slice()).collect();
-    let coefficients: Vec<_> = rows
-        .par_iter()
-        .map(|values| {
-            let mut column = values.to_vec();
-            domain.inverse(&mut column);
-            column
-        })
-        .collect();
+    let interpolate = || -> Vec<_> {
+        rows.par_iter()
+            .map(|values| {
+                let mut column = values.to_vec();
+                domain.inverse(&mut column);
+                column
+            })
+            .collect()
+    };
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    let coefficients = if crate::metal::eligible(domain.size(), rows.len(), indices.len()) {
+        rayon::join(interpolate, crate::metal::prepare).0
+    } else {
+        interpolate()
+    };
+    #[cfg(not(all(feature = "metal", target_os = "macos", target_arch = "aarch64")))]
+    let coefficients = interpolate();
     let distinct: Vec<_> = coefficients.iter().map(Vec::as_slice).collect();
     (
         commit_distinct(&distinct, indices, domain, cosets, Some(&rows)),
@@ -272,6 +283,15 @@ fn commit_distinct(
 ) -> Committed {
     let n = domain.size();
     let blowup = cosets.blowup();
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    if let Some((lde, leaves)) = crate::metal::commit(coefficients, &column_indices, n, cosets) {
+        return Committed {
+            backend: "metal",
+            lde,
+            column_indices,
+            tree: MerkleTree::new(leaves),
+        };
+    }
     let intervals = IntervalExtension::new(domain, cosets);
     let lde: Vec<Vec<Fp>> = coefficients
         .par_iter()
@@ -333,6 +353,7 @@ fn commit_distinct(
             }
         });
     Committed {
+        backend: "cpu",
         lde,
         column_indices,
         tree: MerkleTree::new(digests),
@@ -802,6 +823,9 @@ fn prove_inner(
     // Main trace.
     // The lookup helpers still need the original evaluations after the main commitment.
     let (main, main_coefficients) = commit_main(&main_trace.columns, &domain, &cosets);
+    if phase_timings {
+        eprintln!("commitment backend main={}", main.backend);
+    }
     transcript.absorb_digest(b"main-root", &main.tree.root());
     phases.mark("main commit (LDE+Merkle)");
 
@@ -842,6 +866,9 @@ fn prove_inner(
     phases.mark("logup columns");
     let aux = has_lookups.then(|| commit_columns(&aux_coefficients, &domain, &cosets));
     if let Some(aux) = &aux {
+        if phase_timings {
+            eprintln!("commitment backend logup={}", aux.backend);
+        }
         transcript.absorb_digest(b"aux-root", &aux.tree.root());
     }
     phases.mark("logup commit (LDE+Merkle)");

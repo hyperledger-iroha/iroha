@@ -4818,6 +4818,9 @@ version = "2.0.0-rc.2.0"
 dependencies = [
  "blake2",
  "blake3",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
  "rayon",
  "rustix 1.1.6",
  "thiserror 2.0.21",

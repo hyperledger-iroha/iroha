@@ -458,7 +458,10 @@ fn profile_commits_every_engine_source() {
             let path = entry.expect("engine source").path();
             if path.is_dir() {
                 collect(root, &path, out);
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
+            } else if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("rs" | "metal")
+            ) {
                 let relative = path
                     .strip_prefix(root)
                     .expect("inside the engine")

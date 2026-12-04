@@ -20,6 +20,7 @@ pub const EXTENSION_W: u64 = 7;
 
 /// A canonical Goldilocks field element.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(transparent)]
 pub struct Fp(u64);
 
 impl fmt::Debug for Fp {
@@ -33,6 +34,11 @@ impl fmt::Debug for Fp {
 pub(crate) struct MontgomeryTwiddle(u64);
 
 impl MontgomeryTwiddle {
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn scaled_word(self) -> u64 {
+        self.0
+    }
+
     pub(crate) fn new(factor: Fp) -> Self {
         Self((factor * Fp(EPSILON)).0)
     }

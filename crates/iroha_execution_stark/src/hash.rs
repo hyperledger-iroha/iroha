@@ -65,6 +65,20 @@ impl LeafPrefix {
     }
 }
 
+#[cfg(any(
+    test,
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(feature = "metal", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn leaf_header(row_bytes: usize) -> [u64; 8] {
+    use blake2::digest::block_api::CoreProxy as _;
+    let mut frame = FramedHash::new(crate::merkle::LEAF_CONTEXT);
+    frame.begin_item(row_bytes);
+    let (_, buffer) = frame.0.decompose();
+    let bytes: &[u8; 64] = buffer.get_data().try_into().expect("leaf header");
+    std::array::from_fn(|i| u64::from_le_bytes(bytes.as_chunks::<8>().0[i]))
+}
+
 /// Hashes an ordered sequence of complete items in a separately framed domain.
 pub fn hash(domain: &[u8], items: &[&[u8]]) -> Digest {
     let mut hasher = FramedHash::new(domain);
@@ -299,13 +313,7 @@ mod pairs {
 
     impl LeafPairs {
         pub(crate) fn new(byte_len: usize) -> Self {
-            let mut frame = FramedHash::new(LEAF_CONTEXT);
-            frame.begin_item(byte_len);
-            let (_, buffer) = frame.0.decompose();
-            let bytes: &[u8; LEAF_HEADER_BYTES] =
-                buffer.get_data().try_into().expect("leaf header");
-            let (words, _) = bytes.as_chunks::<8>();
-            let header = std::array::from_fn(|i| Pair::splat(u64::from_le_bytes(words[i])));
+            let header = super::leaf_header(byte_len).map(Pair::splat);
             Self {
                 byte_len,
                 header,
