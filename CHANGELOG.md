@@ -59,6 +59,13 @@ for commits after the `1.6.0` tag, `1.6.1` for the tagged release).
   aggregate; transaction-history and get-transactions queries now
   batch-fetch referenced blocks (`BlockStorage::fetchBlocks`) instead
   of one storage round-trip per block
+- `iroha_wsv_diff` tool updated for the Iroha 1.6 WSV layout: it no
+  longer crashes (`assert(0)`) on sync peers (`n/l/` RocksDB keys /
+  `sync_peer` Postgres table) and Burrow/CallEngine state
+  (`w/E/` keys / `engine_calls` + `burrow_*` Postgres tables), and
+  the hardcoded `1#4#0` schema-version assert is replaced by a
+  warning for non-1.x versions (upstream issue
+  `hyperledger-iroha/iroha#1839`)
 - `GET /healthcheck` no longer crashes the node on `std::optional`
   dereference before the first status update (assertion failure in
   debug builds, UB in release)
