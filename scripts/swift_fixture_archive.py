@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import tarfile
 import zipfile
 from dataclasses import dataclass
@@ -66,9 +67,38 @@ def _extract_zip(path: Path, out_dir: Path) -> None:
         archive.extractall(out_dir)
 
 
+def _contained_tar_members(
+    members: Iterable[tarfile.TarInfo], out_dir: Path
+) -> list[tarfile.TarInfo]:
+    """Return ``members`` after refusing entries that would leave ``out_dir``.
+
+    ``tarfile`` honours absolute member names, ``..`` components, symlinks and
+    device nodes, so a tampered fixture archive can write anywhere the caller
+    can write. The member names are checked lexically against the extraction
+    root because ``tarfile``'s own ``filter`` argument only exists on newer
+    interpreters than the ``>=3.9`` floor the Python packages here target.
+    """
+    root = out_dir.resolve()
+    contained: list[tarfile.TarInfo] = []
+    for member in members:
+        if not (member.isfile() or member.isdir()):
+            raise ArchiveError(
+                f"archive member {member.name} is not a regular file or directory"
+            )
+        destination = Path(os.path.normpath(root / member.name))
+        if destination != root and root not in destination.parents:
+            raise ArchiveError(f"archive member {member.name} escapes {out_dir}")
+        contained.append(member)
+    return contained
+
+
 def _extract_tar(path: Path, out_dir: Path) -> None:
     with tarfile.open(path, mode="r:*") as archive:
-        archive.extractall(out_dir)
+        members = _contained_tar_members(archive.getmembers(), out_dir)
+        if hasattr(tarfile, "data_filter"):
+            archive.extractall(out_dir, members=members, filter="data")
+        else:
+            archive.extractall(out_dir, members=members)
 
 
 def _candidate_score(base: Path, candidate: Path) -> Tuple[int, int, str]:
