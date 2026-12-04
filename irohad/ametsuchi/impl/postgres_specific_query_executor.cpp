@@ -112,23 +112,20 @@ namespace {
         R"(
         target_domain AS (select split_part(target.t, '@', 2) as td from target),
         has_root_perm AS ({0}),
-        has_indiv_perm AS (
-          SELECT (COALESCE(bit_or(rp.permission), '0'::bit({1}))
-          & '{3}') = '{3}' FROM role_has_permissions AS rp
+        has_creator_perms AS (
+          SELECT COALESCE(bit_or(rp.permission), '0'::bit({1})) AS p
+          FROM role_has_permissions AS rp
               JOIN account_has_roles AS ar on ar.role_id = rp.role_id
               WHERE ar.account_id = '{2}'
+        ),
+        has_indiv_perm AS (
+          SELECT (p & '{3}'::bit({1})) = '{3}'::bit({1}) FROM has_creator_perms
         ),
         has_all_perm AS (
-          SELECT (COALESCE(bit_or(rp.permission), '0'::bit({1}))
-          & '{4}') = '{4}' FROM role_has_permissions AS rp
-              JOIN account_has_roles AS ar on ar.role_id = rp.role_id
-              WHERE ar.account_id = '{2}'
+          SELECT (p & '{4}'::bit({1})) = '{4}'::bit({1}) FROM has_creator_perms
         ),
         has_domain_perm AS (
-          SELECT (COALESCE(bit_or(rp.permission), '0'::bit({1}))
-          & '{5}') = '{5}' FROM role_has_permissions AS rp
-              JOIN account_has_roles AS ar on ar.role_id = rp.role_id
-              WHERE ar.account_id = '{2}'
+          SELECT (p & '{5}'::bit({1})) = '{5}'::bit({1}) FROM has_creator_perms
         ),
         has_perms as (
           SELECT (SELECT * from has_root_perm)
@@ -303,19 +300,13 @@ namespace iroha {
 
     template <typename RangeGen, typename Pred, typename OutputIterator>
     iroha::expected::Result<void, std::string>
-    PostgresSpecificQueryExecutor::getTransactionsFromBlock(
+    PostgresSpecificQueryExecutor::getTransactionsFromBlockObject(
+        const shared_model::interface::Block &block,
         uint64_t block_id,
         RangeGen &&range_gen,
         Pred &&pred,
         OutputIterator dest_it) {
-      auto opt_block = block_store_.fetch(block_id);
-      if (not opt_block) {
-        return iroha::expected::makeError(
-            std::format("Failed to retrieve block with id {}", block_id));
-      }
-      auto &block = opt_block.value();
-
-      const auto block_size = block->transactions().size();
+      const auto block_size = block.transactions().size();
       for (auto tx_id : range_gen(block_size)) {
         if (tx_id >= block_size) {
           return iroha::expected::makeError(
@@ -324,12 +315,41 @@ namespace iroha {
                           tx_id,
                           block_id));
         }
-        auto &tx = block->transactions()[tx_id];
+        auto &tx = block.transactions()[tx_id];
         if (pred(tx)) {
           *dest_it++ = tx.moveTo();
         }
       }
 
+      return {};
+    }
+
+    /**
+     * Batch-fetch all blocks referenced by `index` (map of block height to
+     * per-block data) with a single storage call, then run `extract` for
+     * each entry. `extract` receives the fetched block and the map entry.
+     */
+    template <typename IndexMap, typename Extract>
+    iroha::expected::Result<void, std::string>
+    PostgresSpecificQueryExecutor::forEachFetchedBlock(
+        const IndexMap &index, Extract &&extract) {
+      std::vector<shared_model::interface::types::HeightType> heights;
+      heights.reserve(index.size());
+      for (auto const &entry : index) {
+        heights.push_back(entry.first);
+      }
+      auto blocks = block_store_.fetchBlocks(heights);
+      for (auto const &entry : index) {
+        auto it = blocks.find(entry.first);
+        if (it == blocks.end()) {
+          return iroha::expected::makeError(
+              std::format("Failed to retrieve block with id {}", entry.first));
+        }
+        if (auto e = iroha::expected::resultToOptionalError(
+                extract(*it->second, entry))) {
+          return iroha::expected::makeError(e.value());
+        }
+      }
       return {};
     }
 
@@ -454,7 +474,7 @@ namespace iroha {
       char const *base = R"(WITH
                {0},
                my_txs AS (
-                 SELECT DISTINCT ROW_NUMBER() OVER({1}) AS row, hash, ts, height, index
+                 SELECT ROW_NUMBER() OVER({1}) AS row, hash, ts, height, index
                  FROM tx_positions
                  WHERE
                  {2} -- related_txs
@@ -525,17 +545,21 @@ namespace iroha {
 
             std::vector<std::unique_ptr<shared_model::interface::Transaction>>
                 response_txs;
-            // get transactions corresponding to indexes
-            for (auto &block : index) {
-              auto txs_result = this->getTransactionsFromBlock(
-                  block.first,
-                  [&block](auto) { return block.second; },
-                  [](auto &) { return true; },
-                  std::back_inserter(response_txs));
-              if (auto e = iroha::expected::resultToOptionalError(txs_result)) {
-                return this->logAndReturnErrorResponse(
-                    QueryErrorType::kStatefulFailed, e.value(), 1, query_hash);
-              }
+            // get transactions corresponding to indexes; fetch all needed
+            // blocks in a single storage call instead of one fetch per block
+            auto txs_result = this->forEachFetchedBlock(
+                index,
+                [this, &response_txs](auto &block, auto &entry) {
+                  return this->getTransactionsFromBlockObject(
+                      block,
+                      entry.first,
+                      [&entry](auto) { return entry.second; },
+                      [](auto &) { return true; },
+                      std::back_inserter(response_txs));
+                });
+            if (auto e = iroha::expected::resultToOptionalError(txs_result)) {
+              return this->logAndReturnErrorResponse(
+                  QueryErrorType::kStatefulFailed, e.value(), 1, query_hash);
             }
 
             if (response_txs.empty()) {
@@ -855,25 +879,29 @@ namespace iroha {
 
             std::vector<std::unique_ptr<shared_model::interface::Transaction>>
                 response_txs;
-            for (auto &blk : index) {
-              auto &block_idx = blk.first;
-              auto &txs_hashes = blk.second;
-              auto txs_result = this->getTransactionsFromBlock(
-                  block_idx,
-                  [](auto size) {
-                    return boost::irange(static_cast<decltype(size)>(0), size);
-                  },
-                  [&](auto &tx) {
-                    return txs_hashes.count(tx.hash().hex()) > 0
-                        and (all_perm
-                             or (my_perm
-                                 and tx.creatorAccountId() == creator_id));
-                  },
-                  std::back_inserter(response_txs));
-              if (auto e = iroha::expected::resultToOptionalError(txs_result)) {
-                return this->logAndReturnErrorResponse(
-                    QueryErrorType::kStatefulFailed, e.value(), 1, query_hash);
-              }
+            auto txs_result = this->forEachFetchedBlock(
+                index,
+                [this, &response_txs, &creator_id, all_perm, my_perm](
+                    auto &block, auto &blk) {
+                  auto &txs_hashes = blk.second;
+                  return this->getTransactionsFromBlockObject(
+                      block,
+                      blk.first,
+                      [](auto size) {
+                        return boost::irange(
+                            static_cast<decltype(size)>(0), size);
+                      },
+                      [&](auto &tx) {
+                        return txs_hashes.count(tx.hash().hex()) > 0
+                            and (all_perm
+                                 or (my_perm
+                                     and tx.creatorAccountId() == creator_id));
+                      },
+                      std::back_inserter(response_txs));
+                });
+            if (auto e = iroha::expected::resultToOptionalError(txs_result)) {
+              return this->logAndReturnErrorResponse(
+                  QueryErrorType::kStatefulFailed, e.value(), 1, query_hash);
             }
 
             return query_response_factory_->createTransactionsResponse(

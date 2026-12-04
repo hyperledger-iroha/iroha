@@ -6,6 +6,7 @@
 #include "ametsuchi/impl/storage_base.hpp"
 
 #include <utility>
+#include <vector>
 
 #include "ametsuchi/impl/block_index_impl.hpp"
 #include "ametsuchi/impl/peer_query_wsv.hpp"
@@ -110,12 +111,20 @@ namespace iroha::ametsuchi {
         result, std::move(*mutable_storage).commit(*blockStore()));
     ledgerState(result.ledger_state);
     auto new_height = blockStore()->size();
+    std::vector<shared_model::interface::types::HeightType> heights;
+    heights.reserve(new_height - old_height);
     for (auto height = old_height + 1; height <= new_height; ++height) {
-      auto maybe_block = blockStore()->fetch(height);
-      if (not maybe_block) {
+      heights.push_back(height);
+    }
+    // batch-fetch committed blocks: on Postgres this is a single query
+    // instead of one storage round-trip per block
+    auto blocks = blockStore()->fetchBlocks(heights);
+    for (auto height : heights) {
+      auto it = blocks.find(height);
+      if (it == blocks.end()) {
         return std::format("Failed to fetch block {}", height);
       }
-      callback_(*std::move(maybe_block));
+      callback_(std::move(it->second));
     }
     return expected::makeValue(std::move(result.ledger_state));
   }

@@ -51,6 +51,14 @@ for commits after the `1.6.0` tag, `1.6.1` for the tagged release).
 
 ### Fixed
 
+- Postgres query executor performance (upstream issue
+  `hyperledger-iroha/iroha#1882`): removed a redundant `DISTINCT`
+  that forced an extra full sort of the transaction-history result
+  set (~17% faster on accounts with 50k transactions);
+  consolidated three identical role-permission scans into a single
+  aggregate; transaction-history and get-transactions queries now
+  batch-fetch referenced blocks (`BlockStorage::fetchBlocks`) instead
+  of one storage round-trip per block
 - `GET /healthcheck` no longer crashes the node on `std::optional`
   dereference before the first status update (assertion failure in
   debug builds, UB in release)

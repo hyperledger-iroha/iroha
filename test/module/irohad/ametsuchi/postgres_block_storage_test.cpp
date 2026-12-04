@@ -143,6 +143,44 @@ TEST_F(PostgresBlockStorageTest, FetchExisting) {
 }
 
 /**
+ * @given initialized block storage, blocks with height_ and height_+1 inserted
+ * @when fetchBlocks is called with existing and nonexistent heights
+ * @then only existing blocks are returned, keyed by their heights
+ */
+TEST_F(PostgresBlockStorageTest, FetchBlocks) {
+  auto tx = TestTransactionBuilder().creatorAccountId(creator_).build();
+  std::vector<shared_model::proto::Transaction> txs;
+  txs.push_back(std::move(tx));
+  auto block = TestBlockBuilder().height(height_).transactions(txs).build();
+  auto another_block =
+      TestBlockBuilder().height(height_ + 1).transactions(txs).build();
+  auto third_block =
+      TestBlockBuilder().height(height_ + 2).transactions(txs).build();
+
+  ASSERT_TRUE(block_storage_->insert(clone(block)));
+  ASSERT_TRUE(block_storage_->insert(clone(another_block)));
+  ASSERT_TRUE(block_storage_->insert(clone(third_block)));
+
+  auto fetched = block_storage_->fetchBlocks(
+      {height_, height_ + 2, height_ + 100});
+
+  ASSERT_EQ(2, fetched.size());
+  ASSERT_TRUE(fetched.count(height_));
+  ASSERT_TRUE(fetched.count(height_ + 2));
+  ASSERT_EQ(block.blob(), fetched.at(height_)->blob());
+  ASSERT_EQ(third_block.blob(), fetched.at(height_ + 2)->blob());
+}
+
+/**
+ * @given initialized block storage without blocks
+ * @when fetchBlocks is called
+ * @then an empty map is returned
+ */
+TEST_F(PostgresBlockStorageTest, FetchBlocksEmpty) {
+  ASSERT_TRUE(block_storage_->fetchBlocks({height_, height_ + 1}).empty());
+}
+
+/**
  * @given initialized block storage without blocks
  * @when block with height_ is fetched
  * @then nothing is returned
