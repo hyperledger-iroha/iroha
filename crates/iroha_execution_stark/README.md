@@ -72,6 +72,13 @@ Where the speed comes from, in order of effect:
    Main and LogUp commitments reuse the hash state for leading constant columns. On AArch64 NEON,
    pairs of Merkle leaves, interior nodes and consecutive grinding nonces use independent BLAKE2b-384 lanes.
 
+On Apple silicon, the default `metal` feature accelerates wide commitments. The prover dispatches
+a Goldilocks coset transform followed by BLAKE2b-384 row hashing, then reads the evaluations and
+digests back for quotient evaluation and Merkle openings. Narrow or highly repetitive matrices
+use the CPU. A build with `--no-default-features` uses the CPU for all shapes. A missing device,
+unavailable pipeline, allocation failure or failed command also selects the CPU path. The
+per-call phase timing report identifies the backend used for each trace commitment.
+
 ## Fixed tables
 
 `Builder::fixed_table(label, values)` binds an integer table into the circuit identity, and

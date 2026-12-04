@@ -147,6 +147,20 @@ impl CosetTransforms {
         Self { n, factors, swaps }
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn column_size(&self) -> usize {
+        self.n
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn metal_twiddles(&self) -> Vec<u64> {
+        self.factors
+            .iter()
+            .flatten()
+            .map(|factor| factor.scaled_word())
+            .collect()
+    }
+
     pub(crate) fn blowup(&self) -> usize {
         self.factors.len()
     }

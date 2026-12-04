@@ -125,6 +125,14 @@ pub(super) const RACE_PROFILE_SOURCES_V1: &[(&str, &[u8])] = &[
         include_bytes!("../../../iroha_execution_stark/src/merkle.rs"),
     ),
     (
+        "crates/iroha_execution_stark/src/metal.rs",
+        include_bytes!("../../../iroha_execution_stark/src/metal.rs"),
+    ),
+    (
+        "crates/iroha_execution_stark/src/stock_commit.metal",
+        include_bytes!("../../../iroha_execution_stark/src/stock_commit.metal"),
+    ),
+    (
         "crates/iroha_execution_stark/src/ntt.rs",
         include_bytes!("../../../iroha_execution_stark/src/ntt.rs"),
     ),
