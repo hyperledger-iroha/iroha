@@ -198,6 +198,15 @@ jobs:
                                 else
                                   #echo  >/tmp/comment_body "/build debug; /build ubuntu release debug normal"
                                   echo  >/tmp/comment_body "/build ubuntu debug release gcc-14"
+                                  # Also build the Burrow release variant when the
+                                  # PR touches Burrow/EVM-related sources
+                                  # NOTE: use head.sha, not FETCH_HEAD — fetching
+                                  # the base sha below overwrites FETCH_HEAD.
+                                  git fetch origin "${{ github.event.pull_request.base.sha }}" --depth=1
+                                  if git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" \
+                                      | grep -qE '^(goSrc/|irohad/ametsuchi/|CMakeLists\.txt|cmake/)'; then
+                                    echo "/build ubuntu burrow release" >>/tmp/comment_body
+                                  fi
                                 fi ;;
             push)               commit_message_body_build_spec >/tmp/comment_body || {
                                   echo "/build ubuntu debug release gcc-14"

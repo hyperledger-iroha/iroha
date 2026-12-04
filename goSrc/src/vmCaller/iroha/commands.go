@@ -634,7 +634,7 @@ func handleErrors(result *C.Iroha_CommandError, err error, commandName string) (
 	}
 	if result.error_code != 0 {
 		error_extra := ""
-		error_extra_ptr := result.error_extra.toStringAndRelease()
+		error_extra_ptr := charBufferToStringAndRelease(&result.error_extra)
 		if error_extra_ptr != nil {
 			error_extra = ": " + *error_extra_ptr
 		}
