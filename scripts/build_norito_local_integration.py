@@ -19,11 +19,15 @@ import subprocess
 import sys
 import tomllib
 
-from norito_bridge_local_integration import LANE, directory
+from norito_bridge_local_integration import LANE, directory, validate_lane_tracking
 
 
 def prepare_lane(root: Path) -> dict[str, str]:
     """Prepare each fixed cache directory without following aliases."""
+    target = root / "target"
+    if target.is_symlink():
+        raise ValueError(f"local build directory must be owned and canonical: {target}")
+    validate_lane_tracking(root)
     lane = root / LANE
     roles = {
         "cargo": "cargo",
@@ -31,7 +35,7 @@ def prepare_lane(root: Path) -> dict[str, str]:
         "artifacts": "artifact",
         "projections": "projection",
     }
-    for path in (root / "target", lane, *(lane / name for name in roles)):
+    for path in (target, lane, *(lane / name for name in roles)):
         try:
             path.mkdir(mode=0o700)
         except FileExistsError:
@@ -40,7 +44,7 @@ def prepare_lane(root: Path) -> dict[str, str]:
         if (not stat.S_ISDIR(metadata.st_mode) or path.resolve(strict=True) != path
                 or metadata.st_uid != os.geteuid()):
             raise ValueError(f"local build directory must be owned and canonical: {path}")
-        if path != root / "target" and stat.S_IMODE(metadata.st_mode) != 0o700:
+        if path != target and stat.S_IMODE(metadata.st_mode) != 0o700:
             raise ValueError(f"local build directory must have mode 0700: {path}")
 
     for name, role in roles.items():
@@ -52,7 +56,9 @@ def prepare_lane(root: Path) -> dict[str, str]:
     }
 
 
-def build_invocation(root: Path, environment: dict[str, str], allow_dirty: bool):
+def build_invocation(
+    root: Path, environment: dict[str, str], allow_dirty: bool,
+) -> tuple[list[str], dict[str, str]]:
     """Select the pinned compiler and construct the existing local build command."""
     for name in ("MOBILE_SDK_WALLET_RUNTIME_AUTHORITY", "MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX"):
         if not environment.get(name):
@@ -88,6 +94,9 @@ def build_invocation(root: Path, environment: dict[str, str], allow_dirty: bool)
         ).strip()).resolve(strict=True))
 
     env = dict(environment, **lane_environment, **selected)
+    # The builder revalidates this interpreter in its isolated environment.
+    if "MOBILE_SDK_PYTHON_BINARY" not in env:
+        env["MOBILE_SDK_PYTHON_BINARY"] = str(Path(sys.executable).resolve(strict=True))
     env.update(MOBILE_SDK_RUSTUP_BINARY=str(rustup), CARGO_BUILD_JOBS="1",
                CARGO_INCREMENTAL="0", CARGO_NET_OFFLINE="true")
     command = [
@@ -99,13 +108,15 @@ def build_invocation(root: Path, environment: dict[str, str], allow_dirty: bool)
     return command, env
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--allow-dirty-source", action="store_true",
                         help="explicitly admit dirty source in the existing local-only builder")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
     try:
+        if sys.version_info[:2] != (3, 12):
+            raise ValueError("run this command with Python 3.12")
         command, environment = build_invocation(root, dict(os.environ), args.allow_dirty_source)
         return subprocess.run(command, cwd=root, env=environment, check=False).returncode
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

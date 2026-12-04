@@ -613,8 +613,8 @@ export MOBILE_SDK_APPLE_ARTIFACT_DIR="$PWD/target/norito-bridge-local/artifacts"
 ```
 
 The launcher prepares the fixed, ignored mode-0700 cache directories, selects
-the pinned Rust compilers, and delegates to the existing authenticated
-`--local-integration` builder. It builds all five Apple architectures, including
+the pinned Rust compilers, and passes its Python 3.12 executable to the
+authenticated `--local-integration` builder. It builds all five Apple slices, including
 the iOS simulator archives. Pass `--allow-dirty-source` explicitly if needed.
 Follow the pin projection and validation steps in
 [Checkout-local Swift integration](../docs/norito_bridge_release.md#checkout-local-swift-integration)

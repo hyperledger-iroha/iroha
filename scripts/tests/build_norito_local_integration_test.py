@@ -41,6 +41,16 @@ class LocalAppleBuildTests(unittest.TestCase):
         self.assertEqual(exit_code.exception.code, 0)
         self.assertIn("--allow-dirty-source", output.getvalue())
 
+    def test_wrong_python_version_does_not_prepare_build(self):
+        with (
+            mock.patch.object(launcher.sys, "version_info", (3, 13)),
+            mock.patch.object(launcher, "build_invocation") as build_invocation,
+            contextlib.redirect_stderr(io.StringIO()) as output,
+        ):
+            self.assertEqual(launcher.main([]), 1)
+        build_invocation.assert_not_called()
+        self.assertIn("Python 3.12", output.getvalue())
+
     def test_missing_trust_input_does_not_create_directories(self):
         del self.environment["MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX"]
         with self.assertRaisesRegex(ValueError, "MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX"):
@@ -67,6 +77,12 @@ class LocalAppleBuildTests(unittest.TestCase):
         self.assertEqual(retained.read_text(), "fixture")
         for path in paths.values():
             self.assertEqual(stat.S_IMODE(Path(path).stat().st_mode), 0o700)
+
+    def test_unignored_lane_is_refused_before_creating_directories(self):
+        (self.root / ".gitignore").unlink()
+        with self.assertRaisesRegex(ValueError, "lane must be ignored"):
+            launcher.prepare_lane(self.root)
+        self.assertFalse((self.root / "target").exists())
 
     def test_refuses_aliased_target_before_creating_lane(self):
         outside = self.root / "other"
@@ -99,6 +115,8 @@ class LocalAppleBuildTests(unittest.TestCase):
         ])
         self.assertEqual(environment["RUSTC"], str(self.rustc))
         self.assertEqual(environment["RUSTDOC"], str(self.rustdoc))
+        self.assertEqual(environment["MOBILE_SDK_PYTHON_BINARY"],
+                         str(Path(sys.executable).resolve(strict=True)))
         self.assertEqual(environment["CARGO_BUILD_JOBS"], "1")
         self.assertEqual(environment["CARGO_INCREMENTAL"], "0")
         self.assertEqual(environment["CARGO_NET_OFFLINE"], "true")
@@ -106,13 +124,20 @@ class LocalAppleBuildTests(unittest.TestCase):
             self.assertEqual(environment[key], value)
         with mock.patch.object(launcher.subprocess, "check_output",
                                side_effect=[str(self.rustc), str(self.rustdoc)]):
-            clean_command, _ = launcher.build_invocation(self.root, self.environment, False)
+            explicit_python = str(self.root / "python3.12")
+            clean_command, clean_environment = launcher.build_invocation(
+                self.root, dict(self.environment, MOBILE_SDK_PYTHON_BINARY=explicit_python), False,
+            )
         self.assertNotIn("--allow-dirty-source", clean_command)
+        self.assertEqual(clean_environment["MOBILE_SDK_PYTHON_BINARY"], explicit_python)
 
     def test_propagates_builder_failure_exit_status(self):
-        with mock.patch.object(launcher, "build_invocation", return_value=(["builder"], {})):
-            with mock.patch.object(launcher.subprocess, "run", return_value=subprocess.CompletedProcess([], 17)):
-                self.assertEqual(launcher.main([]), 17)
+        with (
+            mock.patch.object(launcher.sys, "version_info", (3, 12)),
+            mock.patch.object(launcher, "build_invocation", return_value=(["builder"], {})),
+            mock.patch.object(launcher.subprocess, "run", return_value=subprocess.CompletedProcess([], 17)),
+        ):
+            self.assertEqual(launcher.main([]), 17)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,11 @@ on:
     paths:
       - ".github/workflows/mobile_sdk_artifacts.yml"
       - "Makefile"
+      - "scripts/build_norito_local_integration.py"
       - "scripts/build_norito_xcframework.sh"
+      - "scripts/norito_bridge_local_integration.py"
+      - "scripts/tests/build_norito_local_integration_test.py"
+      - "scripts/tests/norito_bridge_local_integration_test.py"
       - "scripts/archive_norito_xcframework.py"
       - "scripts/tests/archive_norito_xcframework_test.py"
       - "scripts/validate_norito_bridge_archive.py"
@@ -180,6 +184,10 @@ jobs:
         run: python3 -I -S -B scripts/tests/check_swift_release_consumers_test.py
       - name: NoritoBridge source seal fixtures
         run: python3 -I -S -B scripts/tests/norito_bridge_source_seal_test.py
+      - name: NoritoBridge checkout-local integration fixtures
+        run: |
+          python3 -I -S -B scripts/tests/build_norito_local_integration_test.py
+          python3 -I -S -B scripts/tests/norito_bridge_local_integration_test.py
       - name: NoritoBridge Apple slice handoff fixtures
         run: python3 -I -S -B scripts/tests/norito_bridge_apple_slice_handoff_test.py
       - name: Atomic mobile SDK package publisher fixtures
