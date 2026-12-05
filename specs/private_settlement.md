@@ -810,7 +810,17 @@ manifest, which commits the leg's payload digest, and the receipt's leg delta
 and committee authority match), the finality worker writes the receipt's
 digest into the record as an accounting-only marker. The marker ends the
 charge; the record keeps its bytes and signed retention, and open rebuilds the
-release from it. Other provisional records, `Collecting` and `Audited`
+release from it. The release is monotonic: a late promotion copies the marker
+into the certified record, whichever valid availability certificate it
+presents, and restart keeps it. A certified record promoted under another
+valid certificate for the same availability body is released the same way by
+a verified receipt whose final manifest differs from the record's only in
+availability-certificate digests and whose leg delta and committee authority
+match; its lifecycle is unchanged, so it still expires after its manifest
+height. The match is by payload: the receipt does not carry the winning
+availability body, so the record's `retention_until_height` is not compared
+and the record keeps its own. The release is accounting-only, so it changes
+no custody duration. Other provisional records, `Collecting` and `Audited`
 records, `Prepared` records that hold only this node's own Prepare vote, and
 terminal records that never received a Prepare certificate are unbound. A local vote is not evidence: otherwise a
 sponsor could free its quota with votes that never form a certificate. A
@@ -917,7 +927,14 @@ the selected one. The production entry point `reconcile_committed_state_v1`
 first refuses a receipt and an abort for the same bundle together, whichever
 manifests they name, because committed state never holds both. It then sets
 aside a single row that names another manifest; that record follows its own
-expiry and retention. A row that names the record's manifest must match it
+expiry and retention. A provisional record that a verified receipt does not
+bind is set aside for good: one committed receipt resolves a bundle, so the
+index marks the record in memory, reconciliation pages skip it, and a repeated
+observation of that receipt reads nothing. The mark is not persisted: after
+a restart the first page that reaches the record verifies the receipt once
+more and marks it again. Only a receipt whose projected manifest equals the
+record's makes that pass read the record; any other receipt is set aside
+from the index alone. A row that names the record's manifest must match it
 exactly, and any other inconsistency fails closed. Torii's supervised
 finality worker runs each reconciliation page as one blocking job: the page
 read, the committed rows at one authoritative height, reconciliation, and
