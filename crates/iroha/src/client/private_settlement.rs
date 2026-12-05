@@ -1751,6 +1751,9 @@ impl Client {
         authority: &PrivateSettlementCommitteeAuthorityV1,
         recovery: PrivateSettlementPhaseRecoveryV1<'_>,
     ) -> Result<Option<PrivateSettlementPhaseCertificateV1>> {
+        // Both public recovery reads come through here: no member is asked unless
+        // all four configured bases are valid and distinct.
+        validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
         let (phase, prepared_bundle_digest, expected_prepare) = match recovery {
             PrivateSettlementPhaseRecoveryV1::Prepare => (
                 PrivateSettlementPhaseV1::Prepare,
@@ -1770,13 +1773,6 @@ impl Client {
             return Err(eyre!(
                 "private-settlement recovery endpoints must match the four-validator roster"
             ));
-        }
-        for (index, endpoint) in committee_endpoints.iter().enumerate() {
-            if committee_endpoints[..index].contains(endpoint) {
-                return Err(eyre!(
-                    "private-settlement recovery endpoints must be distinct"
-                ));
-            }
         }
         if manifest.sponsor != self.account {
             return Err(eyre!(
@@ -1859,8 +1855,10 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails with fewer than three valid endpoint responses or without a
-    /// cryptographically valid certificate when one is returned.
+    /// Fails before any request unless the endpoints are four distinct valid
+    /// committee bases aligned with the roster; then with fewer than three
+    /// valid endpoint responses or without a cryptographically valid
+    /// certificate when one is returned.
     pub fn recover_private_settlement_prepare_certificate_v1(
         &self,
         committee_endpoints: &[Url],
@@ -1881,8 +1879,10 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails with fewer than three valid endpoint responses, malformed
-    /// evidence, or a certified statement mismatch with the barrier.
+    /// Fails before any request on an invalid barrier or unless the endpoints
+    /// are four distinct valid committee bases aligned with the roster; then
+    /// with fewer than three valid endpoint responses, malformed evidence, or a
+    /// certified statement mismatch with the barrier.
     pub fn recover_private_settlement_commit_certificate_v1(
         &self,
         committee_endpoints: &[Url],
@@ -5043,12 +5043,21 @@ mod tests {
         client: &Client,
         call: impl FnOnce(&Client) -> Result<()>,
     ) -> (usize, String) {
-        let requests: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
         let empty = Response::builder()
             .status(StatusCode::OK)
             .body(Vec::new())
             .expect("empty response");
-        let outcome = with_mock_http(respond_with(&requests, empty), |transport| {
+        requests_answered_by_v1(client, empty, call)
+    }
+
+    // As `requests_sent_by_v1`, with every request answered by `response`.
+    fn requests_answered_by_v1(
+        client: &Client,
+        response: Response<Vec<u8>>,
+        call: impl FnOnce(&Client) -> Result<()>,
+    ) -> (usize, String) {
+        let requests: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        let outcome = with_mock_http(respond_with(&requests, response), |transport| {
             let client = client.clone().with_test_http_transport(transport);
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&client)))
         });
@@ -5134,6 +5143,82 @@ mod tests {
                         .map(drop)
                 }),
             ));
+        }
+        assert!(
+            outcomes.iter().all(|(_, _, (requests, outcome))| {
+                *requests == 0 && outcome.starts_with("private-settlement committee endpoint")
+            }),
+            "{outcomes:#?}"
+        );
+    }
+
+    #[test]
+    fn certificate_recovery_reads_refuse_an_invalid_endpoint_list_before_any_request() {
+        let client = client_with_base_url(base_url());
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let leg = &barrier.manifest.legs[0];
+        let (authority, _) = finalization_authority_v1(leg.route, 0);
+        // Every member asked answers validly and stores nothing yet, so three
+        // valid bases alone would complete an empty recovery.
+        let stores_nothing = Response::builder()
+            .status(StatusCode::OK)
+            .header(http::header::CONTENT_TYPE, APPLICATION_JSON)
+            .body(
+                norito::json::to_vec(&PrivateSettlementPhaseCertificatesResponseV1 {
+                    bundle_id: barrier.manifest.bundle_id,
+                    payload_digest: leg.payload_digest,
+                    leg_ordinal: 0,
+                    lifecycle: PrivateSettlementLifecycleDtoV1::Audited,
+                    prepare_certificate: None,
+                    commit_certificate: None,
+                })
+                .expect("encode recovery response"),
+            )
+            .expect("recovery response");
+        let read = |endpoints: &[Url], phase: PrivateSettlementPhaseV1| {
+            requests_answered_by_v1(&client, stores_nothing.clone(), |client| match phase {
+                PrivateSettlementPhaseV1::Prepare => client
+                    .recover_private_settlement_prepare_certificate_v1(
+                        endpoints,
+                        &barrier.manifest,
+                        leg.payload_digest,
+                        &authority,
+                    )
+                    .map(drop),
+                PrivateSettlementPhaseV1::Commit => client
+                    .recover_private_settlement_commit_certificate_v1(
+                        endpoints,
+                        leg.payload_digest,
+                        &barrier,
+                        &authority,
+                    )
+                    .map(drop),
+            })
+        };
+        let phases = [
+            PrivateSettlementPhaseV1::Prepare,
+            PrivateSettlementPhaseV1::Commit,
+        ];
+        // The configured list reaches all four members and recovers nothing.
+        for phase in phases {
+            assert_eq!(
+                read(committee_endpoint_fixture_v1().as_slice(), phase),
+                (4, "succeeded".to_owned()),
+                "{phase:?}"
+            );
+        }
+        // Three valid bases and an invalid fourth: no member is asked.
+        let mut unsupported = committee_endpoint_fixture_v1();
+        unsupported[3] =
+            Url::parse("ftp://127.0.0.1:24003/").expect("URL with an unsupported scheme");
+        let mut outcomes = Vec::new();
+        for (list, endpoints) in invalid_committee_endpoint_lists_v1()
+            .into_iter()
+            .chain([("unsupported", unsupported)])
+        {
+            for phase in phases {
+                outcomes.push((list, phase, read(endpoints.as_slice(), phase)));
+            }
         }
         assert!(
             outcomes.iter().all(|(_, _, (requests, outcome))| {
