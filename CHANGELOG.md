@@ -10,6 +10,8 @@ for commits after the `1.6.0` tag, `1.6.1` for the tagged release).
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-05
+
 ### Added
 
 - `iroha-lib`: standalone CMake build for the C++ client library
@@ -58,6 +60,7 @@ for commits after the `1.6.0` tag, `1.6.1` for the tagged release).
 
 ### Fixed
 
+- `SinglePointerCache` is now actually thread-safe: `insert`/`get`/`release` are guarded by a mutex. The unsynchronized `shared_ptr` access raced between consensus and block_loader threads (`ConsensusResultCache`) and crashed CI with "double free or corruption"
 - `USE_LIBURSA` build repaired for OpenSSL 3.x: the pinned Ursa
   commit pulled `openssl-sys 0.9.48`, which cannot parse OpenSSL 3's
   function-like `OPENSSL_VERSION_NUMBER` macro. Ursa is now pinned to
@@ -65,7 +68,9 @@ for commits after the `1.6.0` tag, `1.6.1` for the tagged release).
   build targets the `libursa/` subcrate explicitly (the repo was
   reorganized into a sharing-only root package); the two renamed FFI
   free functions (`ursa_bytebuffer_free`, `ursa_string_free`) are
-  updated in `crypto_provider.cpp` and `bm_ursa_ed25519.cpp`
+  updated in `crypto_provider.cpp` and `bm_ursa_ed25519.cpp`, and
+  `ursa_crypto_encryption.h` is now copied into the imported include
+  dir (the new `ursa_crypto.h` includes it unconditionally)
 - Postgres query executor performance (upstream issue
   `hyperledger-iroha/iroha#1882`): removed a redundant `DISTINCT`
   that forced an extra full sort of the transaction-history result
