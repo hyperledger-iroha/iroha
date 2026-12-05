@@ -304,6 +304,40 @@ mod tests {
     }
 
     #[test]
+    fn forward_units_for_degree_count_one_product_per_radix_two_butterfly() {
+        // Walk the stages of a length-n transform and count its butterflies.
+        let butterflies = |length: usize| {
+            let values = vec![0_u8; length];
+            let mut products = 0_u64;
+            let mut span = length;
+            while span > 1 {
+                span /= 2;
+                for chunk in values.chunks_exact(2 * span) {
+                    let (low, high) = chunk.split_at(span);
+                    products += word(low.iter().zip(high).count());
+                }
+            }
+            products
+        };
+        for bits in 0..=14 {
+            let length = 1_usize << bits;
+            assert_eq!(
+                CostModel::forward_units_for_degree(length),
+                butterflies(length),
+                "length {length}"
+            );
+        }
+        // The per-limb profile figure is the same count at N = 16 and N = 2^14.
+        let candidate = BgvProfile::candidate(BgvCandidate::AffineF257).expect("profile");
+        for profile in [toy(), candidate] {
+            assert_eq!(
+                CostModel::new(&profile).forward_transform_units(),
+                butterflies(profile.degree())
+            );
+        }
+    }
+
+    #[test]
     fn sizes_match_the_encoded_objects() {
         let profile = toy();
         let model = CostModel::new(&profile);

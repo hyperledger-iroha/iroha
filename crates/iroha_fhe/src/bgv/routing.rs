@@ -2855,6 +2855,185 @@ mod tests {
     }
 
     #[test]
+    fn fold_giants_from_the_root_is_each_bank_matrix_product_or_none_without_support() {
+        // N = S = 16 at t = 257 has four broadcast generators, so the forced
+        // splits below leave four down to zero giant steps above the leaves.
+        let profile =
+            BgvProfile::new(BgvParameters::derive(4, 257, 1, (40, 3), (41, 2), 2).unwrap())
+                .unwrap();
+        let dense = plan::<2, 4>(&profile);
+        let slots = dense.slots();
+        assert_eq!((slots, dense.galois_elements()), (16, &[5, 25, 17, 31][..]));
+        let encoding = SlotEncoding::new(&profile, profile.master_plaintext()).unwrap();
+        // Bank 0 has no support and bank 1 only its bias. Bank 2 has the identity
+        // diagonal of input 0, reached by every left branch, and diagonal
+        // 19 = 5 * 25 * 17 * 31 (mod 32) of input 1, reached by every right
+        // branch. Bank 3 has complete rows.
+        let far = |row: usize| (19 * (2 * row + 1) % 32 - 1) / 2;
+        let supported = |bank: usize, input: usize, row: usize, column: usize| match bank {
+            2 => column == if input == 0 { row } else { far(row) },
+            3 => true,
+            _ => false,
+        };
+        let biased = |bank: usize| bank == 1 || bank == 3;
+        let mut offsets = vec![0];
+        let mut segments = Vec::new();
+        for row in 0..4 * slots {
+            match row / slots {
+                0 => {}
+                1 => segments.push(SlotLinearSegment::new(2 * slots, 1, 1)),
+                2 => {
+                    segments.push(SlotLinearSegment::new(row % slots, 1, 1));
+                    segments.push(SlotLinearSegment::new(slots + far(row % slots), 1, 1));
+                }
+                _ => segments.push(SlotLinearSegment::new(0, 2 * slots + 1, 1)),
+            }
+            offsets.push(segments.len());
+        }
+        let layout = SlotLinearLayout::<2, 4>::new(slots, offsets, segments, 1 << 20).unwrap();
+        let mut limits = budget::<2, 4>(&profile);
+        limits.layout_metadata_bytes = layout.metadata_bytes();
+        let public = SlotLinearPlan::with_layout(&profile, &dense.inputs, layout, limits).unwrap();
+        let matrix = |bank: usize, input: usize, row: usize, column: usize| {
+            u32::try_from((bank * 41 + input * 67 + row * 13 + column * 29 + 200) % 257)
+                .expect("F257 coefficient")
+        };
+        let bias = |bank: usize, row: usize| {
+            u32::try_from((bank * 31 + row * 7 + 100) % 257).expect("F257 coefficient")
+        };
+        let map = SlotLinearMap::prepare_rows(&public, |row, values| {
+            let (bank, slot) = (row / slots, row % slots);
+            for (column, value) in values[..2 * slots].iter_mut().enumerate() {
+                if supported(bank, column / slots, slot, column % slots) {
+                    *value = matrix(bank, column / slots, slot, column % slots);
+                }
+            }
+            if biased(bank) {
+                values[2 * slots] = bias(bank, slot);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let keys = key_set(&profile, &public);
+        let messages: [Vec<u64>; 2] = std::array::from_fn(|input| {
+            (0..slots)
+                .map(|slot| u64::try_from((slot * 53 + input * 101 + 256) % 257).unwrap())
+                .collect()
+        });
+        let inputs: [Ciphertext; 2] = std::array::from_fn(|input| {
+            let seed = 61 + u8::try_from(input).expect("two input banks");
+            encrypt(&profile, &keys, &messages[input], seed)
+        });
+        // The matrix part of each output slot, without the bias, in the clear.
+        let product = |bank: usize| -> Vec<u64> {
+            (0..slots)
+                .map(|row| {
+                    let mut sum = 0;
+                    for (input, message) in messages.iter().enumerate() {
+                        for (column, &value) in message.iter().enumerate() {
+                            if supported(bank, input, row, column) {
+                                sum += u64::from(matrix(bank, input, row, column)) * value;
+                            }
+                        }
+                    }
+                    sum % 257
+                })
+                .collect()
+        };
+        let bias_embedding = |bank: usize| {
+            let weights: Vec<u64> = (0..slots)
+                .map(|row| {
+                    if biased(bank) {
+                        u64::from(bias(bank, row))
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let plaintext = encoding.encode(&profile, &weights).unwrap();
+            Ciphertext::trivial(&profile, &plaintext, profile.top_level()).unwrap()
+        };
+        for baby_bits in 0..=4 {
+            let plan = force_split(&profile, &public, baby_bits);
+            // Cache and transform the baby images as the public evaluation does.
+            let mut images = Vec::new();
+            for input in &inputs {
+                let start = images.len();
+                images.push(input.clone());
+                for step in 0..plan.baby_bits {
+                    let key = keys.evaluation.galois(plan.generators[step]).unwrap();
+                    for at in 0..1_usize << step {
+                        let image = profile.apply_galois(&images[start + at], key).unwrap();
+                        images.push(image);
+                    }
+                }
+            }
+            let transformed: Vec<_> = images
+                .iter()
+                .map(|image| NttCiphertext::from_ciphertext(&profile, image.clone()).unwrap())
+                .collect();
+            let mut scratch = vec![0_u64; 2 * slots];
+            let roots: Vec<_> = (0..4)
+                .map(|bank| {
+                    map.fold_giants(
+                        &profile,
+                        &plan,
+                        &keys.evaluation,
+                        &transformed,
+                        bank,
+                        0,
+                        1,
+                        &mut scratch,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            for (bank, folded) in roots.iter().enumerate() {
+                assert_eq!(folded.is_some(), bank >= 2, "bits {baby_bits}, bank {bank}");
+                let Some(folded) = folded else {
+                    continue;
+                };
+                let opened = keys.secret.decrypt(&profile, folded).unwrap();
+                assert_eq!(
+                    *encoding.decode(&opened).unwrap(),
+                    product(bank),
+                    "bits {baby_bits}, bank {bank}"
+                );
+                if bank == 3 {
+                    // Complete rows activate every leaf diagonal, so the
+                    // coefficient-domain oracle performs the same products.
+                    let mut weights = vec![0; slots];
+                    let oracle = map
+                        .fold_coefficient_oracle(
+                            &profile,
+                            &plan,
+                            &keys.evaluation,
+                            &images,
+                            bank,
+                            0,
+                            1,
+                            &mut weights,
+                        )
+                        .unwrap();
+                    assert_eq!(folded, &oracle, "bits {baby_bits}");
+                }
+            }
+            // The public evaluation adds each folded root to its bias embedding.
+            let evaluated = map
+                .evaluate(&profile, &plan, &inputs, &keys.evaluation)
+                .unwrap();
+            for (bank, (output, folded)) in evaluated.iter().zip(&roots).enumerate() {
+                let bias = bias_embedding(bank);
+                let expected = match folded {
+                    Some(folded) => profile.add(&bias, folded).unwrap(),
+                    None => bias,
+                };
+                assert_eq!(output, &expected, "bits {baby_bits}, bank {bank}");
+            }
+        }
+    }
+
+    #[test]
     fn prepared_map_and_ntt_owner_refuse_cross_precision_before_private_reads() {
         let profile =
             BgvProfile::new(BgvParameters::derive(3, 5, 3, (50, 4), (60, 2), 2).unwrap()).unwrap();

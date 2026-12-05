@@ -529,6 +529,77 @@ mod tests {
         }
     }
 
+    /// Output `k` is `g(w^(2 * bitrev_S(k) + 1))` for `w = psi^(N/S)`, by Horner.
+    fn subring_evaluations_by_definition(plan: &NegacyclicPlan, coefficients: &[u64]) -> Vec<u64> {
+        let modulus = plan.prime();
+        let size = coefficients.len();
+        let cofactor = u64::try_from(plan.degree() / size).expect("cofactor");
+        let root = crate::modular::mod_pow_u64(plan.psi(), cofactor, modulus);
+        let bits = size.ilog2();
+        (0..size)
+            .map(|index| {
+                let reversed = if bits == 0 {
+                    0
+                } else {
+                    index.reverse_bits() >> (usize::BITS - bits)
+                };
+                let exponent = u64::try_from(2 * reversed + 1).expect("exponent");
+                let point = crate::modular::mod_pow_u64(root, exponent, modulus);
+                coefficients.iter().rev().fold(0, |sum, &coefficient| {
+                    crate::modular::add_mod_u64(
+                        crate::modular::mul_mod_u64(sum, point, modulus),
+                        coefficient,
+                        modulus,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn forward_butterflies_evaluate_subring_polynomials_at_bit_reversed_odd_roots() {
+        for (degree, modulus, sizes) in [
+            (8, PRIME_50, &[1, 2, 4, 8][..]),
+            (128, 257, &[1, 2, 8, 64, 128]),
+            // 2^62 - 8703 exercises the full lazy word range.
+            (128, 4_611_686_018_427_379_201, &[2, 16, 128]),
+            (1024, PRIME_60, &[4, 256]),
+        ] {
+            let plan = plan(degree, modulus);
+            for &size in sizes {
+                let seed = 0x3b + u64::try_from(size).expect("size");
+                let mut values = sample(size, modulus, seed);
+                let expected = subring_evaluations_by_definition(&plan, &values);
+                plan.forward_butterflies(&mut values);
+                assert_eq!(values, expected, "degree {degree}, size {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn subring_stride_is_the_cofactor_of_each_power_of_two_length_up_to_the_degree() {
+        for (degree, modulus) in [(2, PRIME_50), (8, PRIME_50), (128, 257)] {
+            let plan = plan(degree, modulus);
+            // The power-of-two stride s with s * length = degree, if one exists.
+            let cofactor = |length: usize| {
+                (0..=degree.ilog2())
+                    .map(|bits| 1_usize << bits)
+                    .find(|&stride| stride.checked_mul(length) == Some(degree))
+            };
+            let mut accepted = 0_u32;
+            let lengths = (0..=2 * degree + 1).chain([3 * degree, usize::MAX / 2 + 1, usize::MAX]);
+            for length in lengths {
+                let expected = cofactor(length).ok_or(NttPlanError::LengthMismatch {
+                    expected: degree,
+                    found: length,
+                });
+                assert_eq!(plan.subring_stride(length), expected, "length {length}");
+                accepted += u32::from(expected.is_ok());
+            }
+            assert_eq!(accepted, degree.ilog2() + 1);
+        }
+    }
+
     #[test]
     fn subring_dimension_errors_precede_all_writes() {
         let plan = plan(8, PRIME_50);

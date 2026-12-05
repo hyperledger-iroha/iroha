@@ -970,6 +970,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn centered_subring_residues_place_each_centered_lift_at_its_stride_in_every_limb() {
+        let parameters = BgvParameters::derive(5, 5, 3, (50, 3), (60, 2), 2).unwrap();
+        let profile = BgvProfile::new(parameters).unwrap();
+        let degree = profile.degree();
+        for exponent in 1..=3 {
+            let precision = profile.plaintext_precision(exponent).unwrap();
+            let t = precision.modulus();
+            let half = (t - 1) / 2;
+            // Both sides of the midpoint come first; the rest are spread over [0, t).
+            let edges = [half + 1, 0, t - 1, half, 1];
+            for stride in [1, 2, 4, 16, degree] {
+                let coefficients: Vec<u64> = (0..degree / stride)
+                    .map(|i| {
+                        edges
+                            .get(i)
+                            .copied()
+                            .unwrap_or_else(|| (u64::try_from(i).unwrap() * 37 + 11) % t)
+                    })
+                    .collect();
+                let mut dense = vec![0; degree];
+                for (at, &value) in dense.iter_mut().step_by(stride).zip(&coefficients) {
+                    *at = value;
+                }
+                let dense = Plaintext::new(&profile, precision, dense).unwrap();
+                for limbs in 1..=profile.top_level() + 1 {
+                    let lifted = centered_subring_residues(
+                        &profile,
+                        precision,
+                        limbs,
+                        &coefficients,
+                        stride,
+                    );
+                    assert_eq!(lifted.limbs(), limbs);
+                    for limb in 0..limbs {
+                        let prime = i128::from(profile.main_plan(limb).prime());
+                        for (index, &residue) in lifted.limb(limb).iter().enumerate() {
+                            let expected = if index.is_multiple_of(stride) {
+                                let value = coefficients[index / stride];
+                                let centered = if value <= half {
+                                    i128::from(value)
+                                } else {
+                                    i128::from(value) - i128::from(t)
+                                };
+                                u64::try_from(centered.rem_euclid(prime)).unwrap()
+                            } else {
+                                0
+                            };
+                            assert_eq!(
+                                residue, expected,
+                                "t {t}, stride {stride}, limb {limb}, index {index}"
+                            );
+                        }
+                    }
+                    // The compact lift is the dense lift of g(X^stride).
+                    assert_eq!(lifted, dense.centered_residues(&profile, limbs));
+                }
+            }
+        }
+    }
+
     fn frame_reset() {
         FRAME_ALLOCS.set(0);
         FRAME_FAIL_ALLOC.set(usize::MAX);
