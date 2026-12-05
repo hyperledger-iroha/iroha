@@ -299,19 +299,31 @@ mod tests {
         // A full allocator must refuse before consulting or modifying storage.
         let limit = u32::try_from(PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1).unwrap();
         store.state.lock().unwrap().inventory.size = limit;
-        let (admission, events) = cut(1, || store.store_provisional(material.clone(), height));
+        let (admission, events) = cut(1, || {
+            store.store_provisional_unverified_for_tests(material.clone(), height)
+        });
         assert_eq!(admission, Err(Error::CapacityExceeded));
         assert!(events.is_empty());
-        let (signature, events) = cut(1, || {
-            signer.persist_and_sign(&store, material.clone(), height)
-        });
+        assert!(store.state.lock().unwrap().pending.is_empty());
+        // Signing consumes an admitted upload. Its write refuses the full
+        // inventory before publication and before the signature, and the
+        // refused upload releases its admission reservation.
+        let upload = store
+            .admit_provisional_unverified_for_tests(material.clone(), height)
+            .unwrap();
+        let (signature, events) = cut(1, || signer.persist_and_sign(upload, |_| Ok(())));
         assert!(matches!(
             signature,
-            Err(PrivateSettlementAvailabilityErrorV1::Storage)
+            Err(PrivateSettlementAvailabilityErrorV1::AdmissionRefused(
+                Error::CapacityExceeded
+            ))
         ));
         assert!(events.is_empty());
+        assert!(store.state.lock().unwrap().pending.is_empty());
         store.state.lock().unwrap().inventory.size = 0;
-        store.store_provisional(material.clone(), height).unwrap();
+        store
+            .store_provisional_unverified_for_tests(material.clone(), height)
+            .unwrap();
         store.state.lock().unwrap().inventory.size = limit;
         let (promoted, events) = cut(1, || store.promote(fixture.sidecar.clone()));
         assert_eq!(promoted, Err(Error::CapacityExceeded));
@@ -325,9 +337,10 @@ mod tests {
         drop(store);
         let reopened =
             PrivateSettlementFileSidecarStoreV1::open(&root, Default::default()).unwrap();
-        signer
-            .persist_and_sign(&reopened, material, height)
+        let upload = reopened
+            .admit_provisional_unverified_for_tests(material, height)
             .unwrap();
+        signer.persist_and_sign(upload, |_| Ok(())).unwrap();
         reopened.promote(fixture.sidecar).unwrap();
     }
 }

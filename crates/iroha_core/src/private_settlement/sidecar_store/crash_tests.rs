@@ -109,7 +109,7 @@ fn commit_then_prune(
 ) -> Result<(), Error> {
     let sidecar = &fixture.sidecar;
     let digest = sidecar.payload_digest();
-    store.store_provisional(
+    store.store_provisional_unverified_for_tests(
         provisional_material_fixture(fixture),
         sidecar.stored_at_height,
     )?;
@@ -277,7 +277,7 @@ fn interrupted_promotion_recovery_survives_a_second_cut_at_every_io() {
                 stage_fixture(&store, &other, other_digest);
                 let original = store.staged_lock_evidence_v1().unwrap();
                 store
-                    .store_provisional(
+                    .store_provisional_unverified_for_tests(
                         provisional_material_fixture(&fixture),
                         fixture.sidecar.stored_at_height,
                     )
@@ -476,7 +476,7 @@ fn provisional_prune_and_vacant_slot_reuse_survive_each_write_cut() {
                 .unwrap();
             assert_eq!(slot_zero(&store), Vacant);
             interrupt(completed, events, || {
-                store.store_provisional(
+                store.store_provisional_unverified_for_tests(
                     provisional_material_fixture(&next),
                     next.sidecar.stored_at_height,
                 )?;

@@ -467,7 +467,10 @@ fn promotion_recovery_with_provisional_bytes_requires_the_certified_held_record(
         let root = temporary.path().join(name);
         let store = open_inventory_test_store(&root);
         store
-            .store_provisional(material.clone(), fixture.sidecar.stored_at_height)
+            .store_provisional_unverified_for_tests(
+                material.clone(),
+                fixture.sidecar.stored_at_height,
+            )
             .unwrap();
         let provisional = root.join(provisional_file_name_v1(digest));
         let original = fs::read(&provisional).unwrap();
