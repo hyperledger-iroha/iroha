@@ -1094,6 +1094,19 @@ Deliverable: Complete the full settlement flow with in-relation authorization, b
 
 Acceptance: Distinguish the settlement hybrid audit wrap from note encryption. Test participant/amount/source substitutions, atomic failure, durability/replay and native four-peer recovery; measure actual proof-through-settlement latency and retain current targets without treating local elapsed time as consensus validity.
 
+The APZ1 profile binds four randomized quotient blocks with stride 18,295 and
+137 quartic-field mask coefficients per internal boundary. Its native proof
+wire remains 2,527,280 bytes. The fixed-position evaluation argument and the
+open adaptive Fiat–Shamir and Merkle hiding obligations are recorded in
+[the private-note proof profile](private_settlement.md#private-note-proof-profile).
+
+Open work for the other two note profiles is to rotate IPS1 and PQS1 to a
+masked decomposition and verify their quotient openings. Their adapters in
+`crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/stark.rs` and
+`crates/iroha_core_privacy/src/privacy_engines/pq_masp/stark.rs` still select
+the unmasked adjacent split in `privacy_engines/proof_managed_note_stark.rs`.
+The quotient-opening confidentiality finding remains open for both.
+
 ### F.5 Canonical crypto primitives and dependency replacement
 
 Deliverable: Implement the selected canonical native digest consistently across catalog commitments, Kaigi authorization, confidential spentness, MKHE proof hashes, schemas, SDKs and fixtures; complete BN254 Poseidon parameter correction and replace obsolete PQ-library dependencies.

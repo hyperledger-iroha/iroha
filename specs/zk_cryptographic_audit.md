@@ -1070,6 +1070,27 @@ at the out-of-domain point. The `stark/fri` backend in `iroha_core_zk` uses no
 out-of-domain point and was not assessed here. Independent review of the joint
 round-by-round and Fiat--Shamir argument remains required.
 
+### ZK-AUDIT-37. Atomic private settlement disclosed adjacent quotient blocks
+
+Severity is High for witness confidentiality. The former APZ1 profile disclosed
+separate evaluations of four consecutive coefficient blocks. Trace blinding and
+a mask on the batched FRI polynomial supplied no independent randomness for
+these individual answers. The new settlement profile commits to a stride of
+18,295 and adds three independent degree-<137 quartic-field boundary masks.
+The sampled-row and DEEP recompositions cancel those masks exactly. Fixed-point
+evaluation hiding and the outstanding obligations for adaptive challenges and
+unsalted Merkle frontiers are detailed in the [private-note proof profile](private_settlement.md#private-note-proof-profile).
+The prior profile's performance and qualification evidence does not qualify the
+new profile.
+
+The High finding remains open for the IVM private-note profile IPS1 and the
+PQ-MASP profile PQS1. Their adapters select IPS1 in
+`crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/stark.rs` and
+PQS1 in `crates/iroha_core_privacy/src/privacy_engines/pq_masp/stark.rs`.
+Both use the shared driver's unmasked adjacent split in
+`crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs`
+(`composition_lanes_v1`) and expose the individual block openings.
+
 ## Dependency Assumptions
 
 - SHA-256 and Blake2 are collision resistant and implemented correctly.

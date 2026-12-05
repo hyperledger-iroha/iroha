@@ -252,6 +252,88 @@ coefficient beyond the committed composition chunks makes proving fail. The
 chunks are still committed on the whole evaluation domain, so proof bytes do
 not depend on this choice.
 
+The sole settlement profile is `IvmPrivateNoteFixed2In3OutMaskedQuotient`.
+Its public marked SHA-256 descriptor digest is
+`f495126c608a472c52195366f9903d340a4f785f2874aa61b68f5c023280a21d`.
+APZ1 retains four extension-field quotient openings per position and its
+2,527,280-byte frame. The relation-specific transcript profile binds the
+following decomposition before the first challenge.
+
+For trace length N=16,384, the honest masked columns have degree at most
+N+975=17,359. The degree-four quotient has degree at most 4·17,359−N=53,052.
+Seven binary folds with inclusive terminal degree 143 give an exclusive
+chunk coefficient cap D=(143+1)·128=18,432. The 136 distinct FRI positions
+and one DEEP point require h=137 extension-field coefficients per boundary.
+With stride s=D−h=18,295, four coefficient blocks cover 73,180 coefficients,
+including all 53,053 possible quotient coefficients. Before committing the
+blocks, the prover samples three private independent boundary polynomials
+T₀,T₁,T₂ of degree <h from domain-separated prover randomness. It replaces
+block Bᵢ by Bᵢ+XˢTᵢ−Tᵢ₋₁ with T₋₁=T₃=0. Every block has degree <D.
+The boundary terms cancel identically in the sum with weights Xⁱˢ.
+The existing composition root commits the randomized blocks before DEEP,
+batching, folding and query challenges. Both sampled and DEEP identities
+use s. The honest blocks have degree at most D−1=18,431. FRI bounds the
+batched divided differences at degree 18,431, which permits an individual
+block of degree D=18,432 under the batching soundness assumption. Thus the
+recomposed degree bound is 3·18,295+18,432=73,317, and multiplying by Xᴺ−1
+gives 89,701 (formerly 90,112). The verifier authenticates the recomposed
+quotient against the AIR.
+Fresh sampling of the masks is an honest-prover requirement. The wire contains
+the four randomized block answers and their existing commitment.
+
+This repair applies to APZ1. In
+`crates/iroha_core_privacy/src/privacy_engines/`, the IVM private-note profile
+IPS1 (`ivm_private_note/stark.rs`) and PQ-MASP profile PQS1 (`pq_masp/stark.rs`)
+still use the unmasked adjacent split in `proof_managed_note_stark.rs`. Their
+individual quotient openings lack boundary randomness, and the confidentiality
+finding remains open for both profiles.
+
+In the ideal oracle calculation, fix the honest verifier’s coins independently
+of the secret masks. For each successful honest trace, each base and
+auxiliary column is masked by (Xᴺ−1)r with 976 independent base-field
+coefficients. Direct disclosures use at most 2·136+2·4=280 scalar coordinates
+per column, including translated trace openings at the quartic DEEP point.
+Interpolation over the base field counts each extension point with its
+Frobenius conjugates and counts overlaps once. All these points are outside
+the trace subgroup, where the vanishing factor is invertible. Given the
+fixed copy challenges, each auxiliary column has fresh masks
+even though its native values depend on the base trace. Fixed columns are
+public. At each of at most 137 quotient positions, the recomposed value is
+determined by the opened current and translated trace values, the fixed columns
+and the AIR weights. Interpolation of a degree-<137 polynomial at up to 137
+distinct points over the extension field is onto. Independently for each
+position the three boundary evaluations therefore make the four block answers
+uniform over the affine space with that recomposed value. On overlapping
+trace positions the simulator reuses the same value and respects Frobenius
+conjugacy. This gives an exact
+simulation for these evaluation answers with ideal uniform coefficients.
+
+The independent FRI offset has 18,431 extension coefficients, is committed
+before DEEP and the mixing challenges, and is directly opened at 136 positions.
+The honest batched divided differences have degree at most 18,430. In the ideal
+oracle calculation the masked batch can therefore be sampled as a uniform
+polynomial in the entire offset space. At queried positions the offset answer
+is the sampled batch minus the batch value computed from the simulated openings.
+The successive folded mask-space dimensions are 18,431, 9,216, 4,608, 2,304,
+1,152, 576, 288 and 144. Each nonterminal layer opens at most 272 ordinates.
+All 1,024 terminal ordinates encode the final polynomial's 144 or fewer
+independent coefficients. A simulator folds the same sampled polynomial
+through all layers and discloses that entire terminal. Counting the layers
+as independent masks would give an incorrect leakage argument.
+
+The base, auxiliary, quotient, offset and FRI Merkle leaves are unsalted.
+The evaluation argument above treats their roots as ideal oracle commitments.
+Extending it to an adaptive Fiat–Shamir verifier requires a programmable
+random-oracle argument for the roots and unopened frontier preimages, including
+correlations across layers and the fully reconstructible terminal. Mask sampling
+assumes a secure secret prover RNG. Each boundary candidate
+combines fresh source bytes by XOR with a domain-separated SHAKE256 stream
+from a separate secret 64-byte draw. Conditional on any stream, independent
+uniform source draws remain uniform under XOR and canonical rejection. A joint
+real-transcript simulation, a QROM bound and
+protection against host side channels remain unestablished. The equality for
+fixed opening distributions supplies no end-to-end zero-knowledge claim.
+
 The verifier evaluates the complete AIR at the transcript-derived out-of-domain
 point from the DEEP openings and requires the opened composition chunks to equal
 the combined residues divided by the trace vanishing polynomial. The quotient

@@ -211,6 +211,10 @@ pub struct AggregateStarkParametersV1 {
     pub(crate) maximum_proof_bytes: usize,
 }
 impl AggregateStarkParametersV1 {
+    /// Settlement uses overlapping, independently blinded quotient blocks.
+    pub(crate) fn masked_note_quotient_v1(self) -> bool {
+        self.proof_magic == *b"APZ1"
+    }
     /// Terminal vector length.
     pub(crate) fn terminal_size(self) -> Result<usize, AggregateStarkErrorV1> {
         1_usize
@@ -528,15 +532,31 @@ impl AggregateProofLayoutV1 {
             .checked_add(1)
             .ok_or(AggregateStarkErrorV1::InvalidLayout)
     }
-    /// Maximum unsplit composition degree represented by all coefficient chunks.
+    /// Largest degree the raw coefficient splitter can encode before blinding.
+    /// Independent cap-sized opened chunks could recompose to a higher degree
+    /// when stride is smaller than the cap. The AIR identities check their sum.
     pub(crate) fn maximum_composition_degree(
         &self,
         parameters: AggregateStarkParametersV1,
     ) -> Result<usize, AggregateStarkErrorV1> {
-        self.fri_degree_cap(parameters)?
+        self.composition_stride_v1(parameters)?
             .checked_mul(parameters.composition_degree_chunks)
             .and_then(|coefficients| coefficients.checked_sub(1))
             .ok_or(AggregateStarkErrorV1::InvalidLayout)
+    }
+    /// Distance between coefficient blocks when reconstructing the unsplit quotient.
+    pub(crate) fn composition_stride_v1(
+        &self,
+        parameters: AggregateStarkParametersV1,
+    ) -> Result<usize, AggregateStarkErrorV1> {
+        if parameters.masked_note_quotient_v1() {
+            Ok(
+                super::composition_masking::QuotientChunkGeometryV1::new_v1(self, parameters)?
+                    .stride_v1(),
+            )
+        } else {
+            self.fri_degree_cap(parameters)
+        }
     }
     /// Exact coefficient count of each independent Protocol-2 FRI mask.
     ///
@@ -3350,7 +3370,8 @@ pub fn split_composition_subgroup_evaluations_v1(
     layout: &AggregateProofLayoutV1,
 ) -> Result<Vec<Vec<E>>, AggregateStarkErrorV1> {
     layout.validate(parameters)?;
-    if evaluation_log2 > layout.common_lde_log2
+    if parameters.masked_note_quotient_v1()
+        || evaluation_log2 > layout.common_lde_log2
         || evaluations.len() != checked_domain_size_v1(evaluation_log2)?
     {
         return Err(AggregateStarkErrorV1::InvalidLayout);
@@ -3582,7 +3603,7 @@ pub fn recompose_composition_value_v1(
     if chunks.len() != parameters.composition_degree_chunks {
         return Err(AggregateStarkErrorV1::InvalidProofShape);
     }
-    let chunk_power = x.pow(layout.fri_degree_cap(parameters)? as u128);
+    let chunk_power = x.pow(layout.composition_stride_v1(parameters)? as u128);
     let mut power = F::ONE;
     let mut value = E::ZERO;
     for chunk in chunks {
@@ -3590,6 +3611,23 @@ pub fn recompose_composition_value_v1(
         power = power.mul(chunk_power);
     }
     Ok(value)
+}
+
+/// Reconstruct the same quotient identity at an extension-field DEEP point.
+pub(crate) fn recompose_deep_composition_value_v1(
+    chunks: &[E],
+    x: E,
+    parameters: AggregateStarkParametersV1,
+    layout: &AggregateProofLayoutV1,
+) -> Result<E, AggregateStarkErrorV1> {
+    if chunks.len() != parameters.composition_degree_chunks {
+        return Err(AggregateStarkErrorV1::InvalidProofShape);
+    }
+    let step = x.pow(layout.composition_stride_v1(parameters)? as u128);
+    Ok(chunks
+        .iter()
+        .rev()
+        .fold(E::ZERO, |sum, &value| sum.mul(step).add(value)))
 }
 #[cfg(test)]
 fn evaluate_base_coefficients_at_fp4_v1(coefficients: &[F], point: E) -> E {
@@ -7178,7 +7216,7 @@ mod tests {
 
         let context = TransparentStarkDigestContextV1::new(
             PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
-            b"atomic-private-settlement-stark-profile-v1",
+            b"atomic-private-settlement-masked-quotient-stark-profile-v1",
         );
         let catalog =
             crate::privacy_engines::transparent_stark::TransparentStarkDigestContextV1::catalog_v1(
@@ -7217,13 +7255,13 @@ mod tests {
         }
         assert_eq!(
             frame.len(),
-            4_714,
+            4_730,
             "APS frame with the 32-byte catalog commitment"
         );
         let digest: [u8; 48] = Sha3_384::digest(&frame).into();
         assert_eq!(
             hex::encode(digest),
-            "4f6c761d9d49dc31ab7502696ff7b9ed82950c3144b4d04073ee51291c6a66e1986465be56e112844de0744330549abf"
+            "71ff7d19a38c19dc4e2c4c2954e9e622b8cee453632c5f8efb2106897001254acfc87a3942d75063918cbaa459a76575"
         );
         assert_eq!(
             row_leaf_hash_v1(context, domain.role, 0, 17, &row)
@@ -7259,10 +7297,10 @@ mod tests {
 
     #[test]
     fn explicit_commitment_556_column_pairs_match_golden_and_scalar_leaves() {
-        // The APS base geometry: each 4,448-byte payload starts 58 bytes into a rate block.
+        // The APS base geometry: each 4,448-byte payload starts 74 bytes into a rate block.
         let context = TransparentStarkDigestContextV1::new(
             PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
-            b"atomic-private-settlement-stark-profile-v1",
+            b"atomic-private-settlement-masked-quotient-stark-profile-v1",
         );
         let role = b"atomic-private-settlement-stark-base-leaf-v1";
         let rows = 32;
@@ -7313,7 +7351,7 @@ mod tests {
             // Leaf 17 is the level-0 sibling on row 16's path.
             assert_eq!(
                 hex::encode(tree.path(16).unwrap()[0].to_bytes()),
-                "4f6c761d9d49dc31ab7502696ff7b9ed82950c3144b4d04073ee51291c6a66e1986465be56e112844de0744330549abf"
+                "71ff7d19a38c19dc4e2c4c2954e9e622b8cee453632c5f8efb2106897001254acfc87a3942d75063918cbaa459a76575"
             );
             assert_eq!(tree.root(), expected.root());
             for row in 0..rows {
@@ -7655,6 +7693,78 @@ mod tests {
             }],
         )
         .expect("layout")
+    }
+    #[test]
+    fn unmasked_historical_split_fails_settlement_sampled_and_deep_identities() {
+        let layout = layout();
+        let historical = AggregateStarkParametersV1 {
+            composition_degree_chunks: 4,
+            ..PARAMETERS
+        };
+        let current = AggregateStarkParametersV1 {
+            proof_magic: *b"APZ1",
+            ..historical
+        };
+        let old_stride = layout.fri_degree_cap(historical).unwrap();
+        assert_eq!(
+            layout.composition_stride_v1(current).unwrap(),
+            old_stride - 137
+        );
+        // X^D + 1 crosses the old boundary. An unmasked decomposition at the
+        // historical stride must reconstruct this exact polynomial in its own profile.
+        let mut coefficients = vec![E::ZERO; old_stride + 1];
+        coefficients[0] = E::ONE;
+        coefficients[old_stride] = E::ONE;
+        let log = layout.common_lde_log2();
+        let root = goldilocks_primitive_root_v1(log).unwrap();
+        let shift = F(GOLDILOCKS_GENERATOR_V1);
+        let evaluations =
+            goldilocks_fp4_evaluate_coset_v1(&coefficients, layout.common_lde_size(), root, shift)
+                .unwrap();
+        let old = split_composition_evaluations_v1(&evaluations, historical, &layout).unwrap();
+        assert_eq!(
+            split_composition_evaluations_v1(&evaluations, current, &layout),
+            Err(AggregateStarkErrorV1::InvalidLayout)
+        );
+        let masked = crate::privacy_engines::composition_masking::QuotientChunkGeometryV1::new_v1(
+            &layout, current,
+        )
+        .unwrap()
+        .split_evaluations_v1(evaluations, log, &mut ChaCha12Rng::from_seed([37; 32]))
+        .unwrap();
+        let row = 17;
+        let x = shift.mul(root.pow(row as u128));
+        let deep = E::canonical([1, 3, 7, 11]).unwrap();
+        let expected_sample = E::from_base(x.pow(old_stride as u128)).add(E::ONE);
+        let expected_deep = deep.pow(old_stride as u128).add(E::ONE);
+        for (chunks, profile) in [(&old, historical), (&masked, current)] {
+            let mut sampled = chunks.iter().map(|column| column[row]).collect::<Vec<_>>();
+            let mut ood = chunks
+                .iter()
+                .map(|column| evaluate_fp4_coset_polynomial_at_point_v1(column, log, deep).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                recompose_composition_value_v1(&sampled, x, profile, &layout).unwrap(),
+                expected_sample
+            );
+            assert_eq!(
+                recompose_deep_composition_value_v1(&ood, deep, profile, &layout).unwrap(),
+                expected_deep
+            );
+            if profile.masked_note_quotient_v1() {
+                // Alter only one side of a boundary in a genuine masked opening.
+                sampled[1] = sampled[1].add(E::ONE);
+                ood[1] = ood[1].add(E::ONE);
+            }
+            assert_ne!(
+                recompose_composition_value_v1(&sampled, x, current, &layout).unwrap(),
+                expected_sample
+            );
+            assert_ne!(
+                recompose_deep_composition_value_v1(&ood, deep, current, &layout).unwrap(),
+                expected_deep
+            );
+        }
     }
     fn release_fri_parameters_v1() -> AggregateStarkParametersV1 {
         AggregateStarkParametersV1 {

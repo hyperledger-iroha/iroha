@@ -145,8 +145,16 @@ capsule rewrapping.
 
 ## Privacy statement and residual leakage
 
-The protocol provides content confidentiality, not relationship anonymity or
-traffic-flow confidentiality. A public observer can correlate stable opaque pool
+Content confidentiality is a protocol objective. APZ1 randomizes adjacent
+quotient blocks under the committed profile. The private-note proof profile
+gives the fixed-position evaluation argument and the outstanding obligations
+for adaptive Fiat–Shamir challenges and unsalted Merkle frontiers. Production
+proof confidentiality remains unqualified. The related IVM private-note
+(IPS1) and PQ-MASP (PQS1) profiles still open adjacent quotient blocks without
+independent boundary masks. This confidentiality finding remains open for both
+(see [ZK-AUDIT-37](zk_cryptographic_audit.md#zk-audit-37-atomic-private-settlement-disclosed-adjacent-quotient-blocks)).
+Relationship anonymity and traffic-flow
+confidentiality are outside the protocol objective. A public observer can correlate stable opaque pool
 identifiers and successive roots, see which dataspaces participate, count legs,
 observe sponsor and fee data, and measure phase/finality timing. If a dataspace
 hosts only one CBDC, its opaque pool activity can support asset inference even

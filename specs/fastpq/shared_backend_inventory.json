@@ -724,6 +724,7 @@
         "field": "own Goldilocks base and quartic extension (transparent_stark.rs)",
         "air": "relation-supplied AggregateOpenedRowEvaluatorV1 (aggregate_stark.rs) and shared note chips (proof_managed_note_stark.rs)",
         "commitment": "SHA3-384 byte vector-row Merkle multiproofs (privacy_outer_hash.rs, aggregate_stark/)",
+        "composition": "Shared adjacent quotient masking and private coefficient owners for APZ1 and zk-X509.",
         "fri": "binary FRI with grinding (transparent_stark.rs, aggregate_stark.rs)",
         "transcript": "framed SHA3-384 Fiat-Shamir (privacy_outer_hash.rs)"
       },
@@ -743,6 +744,10 @@
         "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark_fixed_queries.rs",
         "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs",
         "crates/iroha_core_privacy/src/privacy_engines/outer_hash_experiment.rs"
+      ],
+      "shared_owner_paths": [
+        "crates/iroha_core_privacy/src/privacy_engines/zk_x509/composition_masking.rs",
+        "crates/iroha_core_privacy/src/privacy_engines/zk_x509/private_table.rs"
       ],
       "detect": [
         {
@@ -764,6 +769,10 @@
         },
         {
           "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/stark.rs",
+          "role": "source"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet.rs",
           "role": "source"
         },
         {
@@ -829,7 +838,6 @@
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_stages_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_stark.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/air.rs",
-            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/composition_masking.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_joint.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_joint_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_pre_aux.rs",
@@ -865,7 +873,6 @@
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_value_bus.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_window_air.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_writer_inactive_tests.rs",
-            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/private_table.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile/readiness_certificates.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/projection_air.rs",
@@ -1006,7 +1013,7 @@
       "components": {
         "field": "Goldilocks/Fp4 from the privacy substrate plus its own modulus constant (profile.rs)",
         "air": "DER, RFC 5280, SHA-256, P-256 and accumulator adapters (zk_x509/*_stark.rs, *_air.rs)",
-        "composition": "adjacent-chunk quotient masking (composition_masking.rs) and fixed algebraic openings (fixed_algebraic.rs)",
+        "composition": "adjacent quotient masking shared with APZ1 (composition_masking.rs), and X509 fixed algebraic openings (fixed_algebraic.rs)",
         "commitment": "privacy-substrate SHA3-384 aggregate commitments (stark.rs, stark/main_aggregate.rs)",
         "fri": "binary FRI with retention and terminal links (stark.rs, stark/main_fri_retention.rs)",
         "acceleration": "fastpq_prover::goldilocks_transform and ExecutionMode (stark/main_transform.rs and siblings)"

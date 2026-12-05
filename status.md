@@ -217,10 +217,11 @@ DEEP trace terms by coefficient before one coset FFT per point, transforms each 
 column on one worker with shared power tables (64 columns per dispatch), hashes adjacent
 commitment rows through the paired two-lane SHA3 sponge, gathers constraint rows in blocks
 and reduces extension dot products once. It builds the copy-chip columns straight from
-the eight base cells and evaluates fixed policy only on the quotient subgroup. Proof bytes
-are unchanged; serial, scalar, verifier-oracle and full-domain equivalence tests compare
-each step. On an optimized test
-build at host load about 20 (16 cores), one genuine leg proof is constructed in 1.3 s and
+the eight base cells and evaluates fixed policy only on the quotient subgroup. The
+masked APZ1 profile randomizes adjacent quotient blocks within the 2,527,280-byte
+frame. Serial, scalar, verifier-oracle and full-domain equivalence tests cover the
+underlying optimizations. The following timings were measured on the earlier
+profile. On an optimized test build at host load about 20 (16 cores), one genuine leg proof is constructed in 1.3 s and
 self-verified in 0.09 s with 7.7 CPU-seconds, against 6.4 s and 11.1 CPU-seconds when
 columns were transformed eight at a time; three legs proved concurrently on that host
 finish in 3.1–3.3 s. The base LDE, FRI layers, composition and base commitment (0.12–0.26 s

@@ -1,9 +1,21 @@
-//! Private adjacent-chunk masks for the canonical X509 quotient decomposition.
+//! Private adjacent-chunk masks shared by the X509 and settlement quotient decompositions.
 //!
 //! With stride s and independent `T_i` of degree below h, replace `Q_i` by
 //! `Q_i` + X^s `T_i` - T_{i-1}. The recomposed quotient is unchanged, while each
 //! chunk stays below the original FRI cap D by choosing s = D - h. Here h is
 //! the number of FRI queries plus the one extension-field DEEP query.
+//!
+//! For APZ1, fix the verifier's coins and at most 137 distinct opening points.
+//! Evaluation of each 137-coefficient Fp4 boundary polynomial is onto at these
+//! points. At each point the three independent shifts span the kernel of the
+//! four-block recomposition, so the replies are uniform conditional on its
+//! AIR-determined sum. Trace and auxiliary masks supply 976 base coefficients
+//! for at most 280 scalar disclosures per column. The independent 18,431-term
+//! FRI offset covers the entire divided-difference polynomial space. Sampling
+//! the masked polynomial once also simulates its folds and 144-coefficient
+//! terminal. The offset replies at queried points are implied by that joint view.
+//! See `specs/private_settlement.md`, “Private-note proof profile”, for the counts
+//! and the outstanding adaptive Fiat–Shamir and unsalted Merkle argument.
 //! TODO: complete the joint mixed-native-domain transcript hiding argument,
 //! including adaptive openings, full FRI terminals, and construction failures.
 
@@ -177,15 +189,35 @@ mod prover {
             log: u8,
             rng: &mut R,
         ) -> Result<Vec<Vec<E>>, Error> {
+            self.split_subgroup_evaluations_v1(evaluations, log, log, rng)
+        }
+
+        /// Interpolate on the quotient subgroup, then evaluate the blinded chunks
+        /// on the complete commitment coset. Both cosets have the same shift.
+        pub(crate) fn split_subgroup_evaluations_v1<R: TryRng>(
+            self,
+            evaluations: Vec<E>,
+            input_log: u8,
+            output_log: u8,
+            rng: &mut R,
+        ) -> Result<Vec<Vec<E>>, Error> {
             // Adopt the original private allocation before any fallible check.
             let mut coefficients = PrivateTableV1::new(evaluations, erase_fields);
             let rows = 1usize
-                .checked_shl(u32::from(log))
+                .checked_shl(u32::from(input_log))
                 .ok_or(Error::InvalidLayout)?;
-            if coefficients.len() != rows || coefficients.iter().any(|v| !v.is_canonical()) {
+            let output_rows = 1usize
+                .checked_shl(u32::from(output_log))
+                .ok_or(Error::InvalidLayout)?;
+            if input_log > output_log
+                || coefficients.len() != rows
+                || coefficients.iter().any(|v| !v.is_canonical())
+            {
                 return Err(Error::InvalidLayout);
             }
-            let root = goldilocks_primitive_root_v1(log).map_err(map_transparent_error_v1)?;
+            let root = goldilocks_primitive_root_v1(input_log).map_err(map_transparent_error_v1)?;
+            let output_root =
+                goldilocks_primitive_root_v1(output_log).map_err(map_transparent_error_v1)?;
             goldilocks_fp4_ifft_v1(&mut coefficients, root).map_err(map_transparent_error_v1)?;
             let shift = F(GOLDILOCKS_GENERATOR_V1)
                 .inv()
@@ -204,8 +236,13 @@ mod prover {
                 .map_err(|_| Error::AllocationFailure)?;
             for chunk in &*chunks {
                 output.push(
-                    goldilocks_fp4_evaluate_coset_v1(chunk, rows, root, F(GOLDILOCKS_GENERATOR_V1))
-                        .map_err(map_transparent_error_v1)?,
+                    goldilocks_fp4_evaluate_coset_v1(
+                        chunk,
+                        output_rows,
+                        output_root,
+                        F(GOLDILOCKS_GENERATOR_V1),
+                    )
+                    .map_err(map_transparent_error_v1)?,
                 );
             }
             Ok(output.into_vec())
@@ -215,7 +252,7 @@ mod prover {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::privacy_engines::zk_x509::private_table::inspection;
+        use crate::privacy_engines::private_table::inspection;
         use rand::SeedableRng;
         use rand_chacha::ChaCha12Rng;
 
@@ -244,9 +281,11 @@ mod prover {
 
         #[test]
         fn fixed_profile_strides_preserve_degree_caps_and_quotient_capacity() {
-            for (cap, chunks, stride, maximum) in
-                [(589_824, 6, 589_687, 3_158_433), (9_216, 4, 9_079, 34_851)]
-            {
+            for (cap, chunks, stride, maximum) in [
+                (589_824, 6, 589_687, 3_158_433),
+                (9_216, 4, 9_079, 34_851),
+                (18_432, 4, 18_295, 53_052),
+            ] {
                 let geometry =
                     QuotientChunkGeometryV1::from_dimensions_v1(cap, chunks, 136).unwrap();
                 assert_eq!(geometry.stride_v1(), stride);
