@@ -874,6 +874,102 @@ mod tests {
         }
     }
 
+    /// Every padding class goes through the same authenticated-frame decoder,
+    /// so a class exempted from the zero-tail rule fails here. The typed
+    /// fixture plaintext does not fit every class. Such a class carries opaque
+    /// bytes instead: the commitment step decodes the typed plaintext, so a
+    /// canonical opaque frame passes every frame check and fails only there
+    /// (`CanonicalEncoding`), while a nonzero tail fails earlier with
+    /// `InvalidPlaintextFrame`. Typed classes also show that the tail check
+    /// precedes a wrong commitment.
+    #[test]
+    fn frame_decoder_rejects_a_nonzero_inactive_byte_in_every_padding_class() {
+        let fixture = fixture();
+        let mut rng = iroha_crypto::rng_from_seed_slice(b"frame decoder classes");
+        let sealed = seal_private_settlement_audit_capsule_v1_with_rng(
+            &fixture.plaintext,
+            fixture.aad,
+            PrivateSettlementCapsulePaddingV1::KiB16,
+            &fixture.policy,
+            &mut rng,
+        )
+        .expect("capsule seals");
+        let opaque = vec![0xA5_u8; 64];
+        let mut typed_classes = 0_usize;
+        for padding in [
+            PrivateSettlementCapsulePaddingV1::KiB4,
+            PrivateSettlementCapsulePaddingV1::KiB16,
+            PrivateSettlementCapsulePaddingV1::KiB64,
+            PrivateSettlementCapsulePaddingV1::KiB256,
+        ] {
+            let typed = fixture.plaintext.len() <= maximum_plaintext_bytes(padding);
+            let plaintext = if typed {
+                typed_classes += 1;
+                fixture.plaintext.as_slice()
+            } else {
+                opaque.as_slice()
+            };
+            let mut capsule = sealed.clone();
+            capsule.padding = padding;
+            let mut frame = vec![0_u8; padding.plaintext_bytes()];
+            frame[..4].copy_from_slice(&AUDIT_PLAINTEXT_MAGIC_V1);
+            frame[4..AUDIT_PLAINTEXT_HEADER_BYTES_V1].copy_from_slice(
+                &u32::try_from(plaintext.len())
+                    .expect("plaintext length")
+                    .to_le_bytes(),
+            );
+            let active_end = AUDIT_PLAINTEXT_HEADER_BYTES_V1 + plaintext.len();
+            frame[AUDIT_PLAINTEXT_HEADER_BYTES_V1..active_end].copy_from_slice(plaintext);
+
+            let mut wrong_commitment = capsule.clone();
+            wrong_commitment.aad.plaintext_commitment = hash(0xEE);
+            if typed {
+                capsule.aad.plaintext_commitment =
+                    private_settlement_audit_plaintext_commitment_v1(plaintext)
+                        .expect("commitment");
+                assert_eq!(
+                    decode_padded_plaintext(&frame, &capsule)
+                        .expect("canonical class-sized frame decodes")
+                        .as_slice(),
+                    plaintext,
+                    "{padding:?} control"
+                );
+                assert_eq!(
+                    decode_padded_plaintext(&frame, &wrong_commitment)
+                        .expect_err("wrong commitment must fail"),
+                    PrivateSettlementAuditCryptoErrorV1::PlaintextCommitmentMismatch,
+                    "{padding:?} commitment control"
+                );
+            } else {
+                // The canonical opaque frame clears every frame check and
+                // fails only at the typed commitment step.
+                assert_eq!(
+                    decode_padded_plaintext(&frame, &wrong_commitment)
+                        .expect_err("opaque plaintext has no typed commitment"),
+                    PrivateSettlementAuditCryptoErrorV1::CanonicalEncoding,
+                    "{padding:?} opaque control"
+                );
+            }
+
+            let middle = active_end + (frame.len() - active_end) / 2;
+            for position in [active_end, middle, frame.len() - 1] {
+                let mut covert = frame.clone();
+                covert[position] = 1;
+                for candidate in [&capsule, &wrong_commitment] {
+                    // The tail is rejected before the commitment is computed
+                    // or compared.
+                    assert_eq!(
+                        decode_padded_plaintext(&covert, candidate)
+                            .expect_err("nonzero inactive byte must fail"),
+                        PrivateSettlementAuditCryptoErrorV1::InvalidPlaintextFrame,
+                        "{padding:?} byte {position}"
+                    );
+                }
+            }
+        }
+        assert!(typed_classes >= 3, "most classes carry the typed plaintext");
+    }
+
     #[derive(Debug)]
     struct InjectedRngError;
 

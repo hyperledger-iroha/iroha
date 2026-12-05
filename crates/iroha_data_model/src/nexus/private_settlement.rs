@@ -152,7 +152,11 @@ const AUDITOR_VIEW_ATTESTATION_SIGNATURE_DOMAIN_V1: &[u8] =
     b"iroha:nexus:private-settlement:auditor-view-attestation:v1\0";
 const AUDIT_APPROVAL_DIGEST_DOMAIN_V1: &[u8] =
     b"iroha:nexus:private-settlement:audit-approval:v1\0";
-const AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1: &[u8] =
+/// Purpose domain that begins every auditor-approval signing preimage.
+///
+/// Native verifier bridges report these exact bytes so a client can refuse a
+/// verifier built before approvals carried this domain.
+pub const PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1: &[u8] =
     b"iroha:nexus:private-settlement:audit-approval-signature:v1\0";
 const AUDIT_APPROVAL_ACKNOWLEDGEMENT_DIGEST_DOMAIN_V1: &[u8] =
     b"iroha:nexus:private-settlement:audit-approval-acknowledgement:v1\0";
@@ -2453,6 +2457,25 @@ impl PrivateSettlementAuditPolicyV1 {
         Ok(())
     }
 
+    /// Return whether no auditor signing key of this policy is also a
+    /// validator key of `authority`.
+    ///
+    /// Core sidecar admission and the shared committee-proof and
+    /// acknowledgement verifiers require this separation, so one key never
+    /// acts both as a committee validator and as an approving auditor.
+    #[must_use]
+    pub fn signing_keys_are_disjoint_from(
+        &self,
+        authority: &PrivateSettlementCommitteeAuthorityV1,
+    ) -> bool {
+        self.body.auditors.iter().all(|auditor| {
+            authority
+                .validators
+                .iter()
+                .all(|validator| validator.public_key() != &auditor.signing_key)
+        })
+    }
+
     /// Return whether the policy is active at a global block height.
     #[must_use]
     pub fn is_active_at(&self, height: u64) -> bool {
@@ -4076,7 +4099,7 @@ impl PrivateSettlementAuditApprovalBodyV1 {
     /// Returns a Norito error if the body cannot be canonically encoded.
     pub fn signature_preimage(&self) -> Result<Vec<u8>, norito::Error> {
         private_settlement_signature_preimage(
-            AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1,
+            PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1,
             self,
             "audit approval body is too large",
         )
@@ -4147,6 +4170,12 @@ impl PrivateSettlementAuditApprovalV1 {
 
     /// Verify membership, signature, policy/key epoch, and height validity.
     ///
+    /// `at_height` is the height at which the approval is evaluated (a
+    /// collection, acknowledgement or Prepare height). It must satisfy
+    /// `0 < authority_context_height <= at_height <= expiry_height`, so an
+    /// approval is never accepted at a height before the committee authority
+    /// snapshot it signs, and the policy must be active at `at_height`.
+    ///
     /// The signature must cover [`PrivateSettlementAuditApprovalBodyV1::signature_preimage`];
     /// a signature over any other message, including the bare body hash, is rejected.
     ///
@@ -4165,6 +4194,8 @@ impl PrivateSettlementAuditApprovalV1 {
             });
         }
         if !policy.is_active_at(at_height)
+            || self.body.authority_context_height == 0
+            || self.body.authority_context_height > at_height
             || self.body.expiry_height < at_height
             || self.body.route.dataspace_id != policy.body.dataspace_id
             || self.body.audit_policy_digest != policy.policy_digest
@@ -4206,54 +4237,134 @@ impl PrivateSettlementAuditApprovalV1 {
     }
 }
 
+/// The leg objects an auditor approval names, with the payload-internal
+/// bindings between them checked once per leg.
+struct PrivateSettlementApprovalLegBindingsV1<'payload> {
+    payload: &'payload PrivateSettlementLegPayloadV1,
+    statement_digest: Hash,
+    delta_digest: Hash,
+}
+
+impl<'payload> PrivateSettlementApprovalLegBindingsV1<'payload> {
+    /// Check that the statement, proof bytes, delta, capsule AAD and
+    /// availability authority carried by `payload` agree with one another, so
+    /// each approval field is compared with the object it names rather than
+    /// with a copy of its digest.
+    fn from_payload(
+        payload: &'payload PrivateSettlementLegPayloadV1,
+    ) -> Result<Self, PrivateSettlementValidationError> {
+        let statement = &payload.statement;
+        // Statement and delta shape, the delta's statement digest, roots,
+        // capsule digest, policy digest and key epoch against the statement.
+        payload.delta.validate_against(statement)?;
+        if payload.delta.proof_digest != payload.proof_digest() {
+            return Err(PrivateSettlementValidationError::ProofDigestMismatch);
+        }
+        let capsule_digest = payload
+            .audit_capsule
+            .digest()
+            .map_err(|_| PrivateSettlementValidationError::CanonicalEncoding)?;
+        if capsule_digest != statement.audit_capsule_digest {
+            return Err(PrivateSettlementValidationError::AuditCapsuleDigestMismatch);
+        }
+        let aad = &payload.audit_capsule.aad;
+        if aad.network_id != statement.network_id
+            || aad.bundle_id != statement.bundle_id
+            || aad.leg_ordinal != statement.leg_ordinal
+            || aad.route != statement.route
+            || aad.authority_context_height != statement.authority_context_height
+            || aad.audit_policy_digest != statement.audit_policy_digest
+            || aad.audit_key_epoch != statement.audit_key_epoch
+            || aad.authority_digest != payload.availability.body.authority_digest
+        {
+            return Err(PrivateSettlementValidationError::AuditCapsuleBindingMismatch);
+        }
+        Ok(Self {
+            payload,
+            statement_digest: statement
+                .digest()
+                .map_err(|_| PrivateSettlementValidationError::CanonicalEncoding)?,
+            delta_digest: payload
+                .delta
+                .digest()
+                .map_err(|_| PrivateSettlementValidationError::CanonicalEncoding)?,
+        })
+    }
+
+    fn validate(
+        &self,
+        approval: &PrivateSettlementAuditApprovalV1,
+        policy: &PrivateSettlementAuditPolicyV1,
+        at_height: u64,
+    ) -> Result<(), PrivateSettlementValidationError> {
+        approval.verify(policy, at_height)?;
+        let statement = &self.payload.statement;
+        let body = &approval.body;
+        if body.network_id != statement.network_id
+            || body.bundle_id != statement.bundle_id
+            || body.leg_ordinal != statement.leg_ordinal
+            || body.route != statement.route
+            || body.audit_policy_digest != statement.audit_policy_digest
+            || body.audit_key_epoch != statement.audit_key_epoch
+            || body.statement_digest != self.statement_digest
+            || body.proof_digest != self.payload.delta.proof_digest
+            || body.capsule_digest != statement.audit_capsule_digest
+            || body.delta_digest != self.delta_digest
+            || body.old_root != statement.old_root
+            || body.new_root != statement.new_root
+            || body.authority_digest != self.payload.audit_capsule.aad.authority_digest
+            || body.authority_context_height != statement.authority_context_height
+            || body.expiry_height != statement.expiry_height
+        {
+            return Err(PrivateSettlementValidationError::AuditApprovalBindingMismatch);
+        }
+        Ok(())
+    }
+}
+
 /// Validate one local-auditor approval against the exact encrypted leg.
 ///
-/// This checks every purpose-separated policy, statement, proof, capsule,
-/// delta, root, route and incarnation, authority, bundle, network, epoch, and
-/// expiry binding without imposing the policy threshold.  Durable collectors
-/// use it while gathering a multi-auditor threshold one approval at a time.
+/// This checks the governed signature and height window
+/// ([`PrivateSettlementAuditApprovalV1::verify`]) and that every signed field
+/// names this leg: network, bundle, ordinal, full route, the statement's audit
+/// policy digest and key epoch, the statement digest, the digest of the actual
+/// proof bytes, the actual capsule digest, the delta digest, both roots, the
+/// committee authority digest of the capsule AAD and availability
+/// certificate, the authority context height and the expiry height. It also
+/// checks the payload-internal bindings these comparisons rely on (delta
+/// against statement, proof bytes against the delta, capsule digest and AAD
+/// against the statement, AAD authority against the availability body). It
+/// does not impose the policy threshold. Durable collectors use it while
+/// gathering a multi-auditor threshold one approval at a time.
+///
+/// # Preconditions
+///
+/// This is not a complete leg validator. The caller must already have checked
+/// `payload` against its public manifest and `policy` with
+/// [`PrivateSettlementLegPayloadV1::validate_against`] (manifest leg, payload
+/// and certificate digests, capsule wire shape and recipients, availability
+/// certificate fields) and must verify the availability signatures and the
+/// proof separately. Prepare (`iroha_core`) and the sidecar store do so before
+/// calling this function.
 ///
 /// # Errors
 ///
-/// Returns a typed error if the signature, governed membership, lifecycle, or
-/// any immutable leg binding is invalid.
+/// Returns a typed error if the signature, governed membership, height window,
+/// a payload-internal binding, or any immutable leg binding is invalid.
 pub fn validate_private_settlement_audit_approval_v1(
     approval: &PrivateSettlementAuditApprovalV1,
     policy: &PrivateSettlementAuditPolicyV1,
     payload: &PrivateSettlementLegPayloadV1,
     at_height: u64,
 ) -> Result<(), PrivateSettlementValidationError> {
-    approval.verify(policy, at_height)?;
-    let statement_digest = payload
-        .statement
-        .digest()
-        .map_err(|_| PrivateSettlementValidationError::CanonicalEncoding)?;
-    let delta_digest = payload
-        .delta
-        .digest()
-        .map_err(|_| PrivateSettlementValidationError::CanonicalEncoding)?;
-    if approval.body.network_id != payload.statement.network_id
-        || approval.body.bundle_id != payload.statement.bundle_id
-        || approval.body.leg_ordinal != payload.statement.leg_ordinal
-        || approval.body.route != payload.statement.route
-        || approval.body.statement_digest != statement_digest
-        || approval.body.statement_digest != payload.delta.statement_digest
-        || approval.body.proof_digest != payload.delta.proof_digest
-        || approval.body.capsule_digest != payload.delta.capsule_digest
-        || approval.body.delta_digest != delta_digest
-        || approval.body.old_root != payload.delta.old_root
-        || approval.body.new_root != payload.delta.new_root
-        || approval.body.authority_digest != payload.audit_capsule.aad.authority_digest
-        || approval.body.authority_digest != payload.availability.body.authority_digest
-        || approval.body.authority_context_height != payload.statement.authority_context_height
-        || approval.body.expiry_height != payload.statement.expiry_height
-    {
-        return Err(PrivateSettlementValidationError::AuditApprovalBindingMismatch);
-    }
-    Ok(())
+    PrivateSettlementApprovalLegBindingsV1::from_payload(payload)?
+        .validate(approval, policy, at_height)
 }
 
 /// Validate a canonical set of distinct local-auditor approvals.
+///
+/// Each approval is checked as by [`validate_private_settlement_audit_approval_v1`],
+/// with the same preconditions on `payload`.
 ///
 /// # Errors
 ///
@@ -4274,9 +4385,10 @@ pub fn validate_private_settlement_audit_approvals_v1(
             },
         );
     }
+    let bindings = PrivateSettlementApprovalLegBindingsV1::from_payload(payload)?;
     let mut previous = None;
     for approval in approvals {
-        validate_private_settlement_audit_approval_v1(approval, policy, payload, at_height)?;
+        bindings.validate(approval, policy, at_height)?;
         if previous
             .as_ref()
             .is_some_and(|auditor| auditor >= &approval.body.auditor_id)

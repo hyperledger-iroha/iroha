@@ -379,12 +379,7 @@ impl PrivateSettlementRestrictedSidecarV1 {
                     validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
                         || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
                 })
-            || self.policy.body.auditors.iter().any(|auditor| {
-                self.authority
-                    .validators
-                    .iter()
-                    .any(|validator| validator.public_key() == &auditor.signing_key)
-            })
+            || !self.policy.signing_keys_are_disjoint_from(&self.authority)
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar);
         }

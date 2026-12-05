@@ -106,6 +106,16 @@ pub trait PrivateSettlementAuditorCredentialProviderV1: Send + Sync {
 
     /// Open one exact governed capsule into its canonical plaintext bytes.
     ///
+    /// The runtime receives only the extracted plaintext, so it cannot inspect
+    /// the padded frame. After AEAD authentication succeeds, an implementation
+    /// must apply every rule of `open_private_settlement_audit_capsule_v1` in
+    /// `iroha_core_privacy`: the frame is exactly the class plaintext length,
+    /// begins with the `APC1` magic, declares a nonzero length that fits the
+    /// class, carries only zero bytes after the declared plaintext, and matches
+    /// the AAD plaintext commitment. A frame with any nonzero inactive byte
+    /// must fail. The two software adapters in this module call that opener
+    /// directly.
+    ///
     /// # Errors
     ///
     /// Returns a redacted provider failure without leaking backend or plaintext
@@ -544,6 +554,12 @@ fn validate_auditor_view_v1(
         .authority
         .digest()
         .map_err(|_| PrivateSettlementAuditorApprovalErrorV1::InvalidView)?;
+    let availability_digest = view
+        .availability
+        .digest()
+        .map_err(|_| PrivateSettlementAuditorApprovalErrorV1::InvalidView)?;
+    let aad = &view.audit_capsule.aad;
+    let availability = &view.availability.body;
     if view.statement.network_id != view.manifest.network_id
         || view.statement.bundle_id != view.manifest.bundle_id
         || view.statement.route != leg.route
@@ -567,15 +583,25 @@ fn validate_auditor_view_v1(
             .retirement_height
             .is_some_and(|retirement| view.manifest.expiry_height >= retirement)
         || view.authority.route != view.statement.route
-        || view.audit_capsule.aad.authority_digest != authority_digest
-        || view.audit_capsule.aad.authority_context_height
-            != view.statement.authority_context_height
+        || aad.network_id != view.statement.network_id
+        || aad.bundle_id != view.statement.bundle_id
+        || aad.leg_ordinal != view.statement.leg_ordinal
+        || aad.route != view.statement.route
+        || aad.authority_digest != authority_digest
+        || aad.authority_context_height != view.statement.authority_context_height
         || capsule_digest != view.statement.audit_capsule_digest
         || delta_digest != leg.delta_digest
-        || view.availability.body.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
-        || view.availability.body.payload_digest != leg.payload_digest
-        || view.availability.body.payload_bytes == 0
-        || view.availability.body.retention_until_height < view.manifest.expiry_height
+        || availability_digest != leg.availability_certificate_digest
+        || availability.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
+        || availability.network_id != view.manifest.network_id
+        || availability.bundle_id != view.manifest.bundle_id
+        || availability.leg_ordinal != view.statement.leg_ordinal
+        || availability.route != view.statement.route
+        || availability.authority_digest != authority_digest
+        || availability.authority_context_height != view.manifest.authority_context_height
+        || availability.payload_digest != leg.payload_digest
+        || availability.payload_bytes == 0
+        || availability.retention_until_height < view.manifest.expiry_height
     {
         return Err(PrivateSettlementAuditorApprovalErrorV1::InvalidView);
     }
@@ -590,12 +616,7 @@ fn validate_auditor_view_v1(
             validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
                 || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
         })
-        || view.policy.body.auditors.iter().any(|auditor| {
-            view.authority
-                .validators
-                .iter()
-                .any(|validator| validator.public_key() == &auditor.signing_key)
-        })
+        || !view.policy.signing_keys_are_disjoint_from(&view.authority)
     {
         return Err(PrivateSettlementAuditorApprovalErrorV1::InvalidView);
     }
@@ -1100,6 +1121,63 @@ mod tests {
         assert_eq!(
             approve_private_settlement_leg_v1(
                 &key_epoch_substitution,
+                &fixture.pool_governance,
+                12,
+                &fixture.auditor,
+                fixture.hybrid.secret(),
+                &fixture.signing,
+                &must_not_evaluate,
+            ),
+            Err(PrivateSettlementAuditorApprovalErrorV1::InvalidView)
+        );
+    }
+
+    #[test]
+    fn valid_alternate_availability_certificate_is_rejected_before_policy() {
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("auditor-alternate-certificate"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("store");
+        store.store(fixture.sidecar.clone()).expect("upload");
+        let view = store
+            .fetch_for_auditor(digest, &fixture.auditor, 12)
+            .expect("auditor view");
+
+        // Re-certify the identical body with another genuine three-of-four
+        // signer set. The certificate verifies against the committee, but it
+        // is not the certificate the manifest leg commits to.
+        let mut alternate = view.clone();
+        let preimage = alternate
+            .availability
+            .signature_preimage()
+            .expect("availability preimage");
+        let signatures = fixture.validator_keys[1..]
+            .iter()
+            .map(|key| {
+                Signature::try_new(key.private_key(), &preimage)
+                    .expect("alternate availability signature")
+                    .payload()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        alternate.availability.signers_bitmap = 0b1110;
+        alternate.availability.aggregate_signature =
+            iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
+                .expect("alternate availability aggregate");
+        assert_ne!(alternate.availability, view.availability);
+        verify_private_settlement_availability_certificate_v1(
+            &alternate.availability,
+            &alternate.authority,
+        )
+        .expect("the alternate certificate is genuine");
+        assert_eq!(
+            approve_private_settlement_leg_v1(
+                &alternate,
                 &fixture.pool_governance,
                 12,
                 &fixture.auditor,
