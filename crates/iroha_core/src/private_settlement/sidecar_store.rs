@@ -1206,13 +1206,95 @@ pub struct PrivateSettlementProvisionalAdmissionV1<'store> {
 }
 
 impl PrivateSettlementProvisionalAdmissionV1<'_> {
-    /// Whether this exact upload is already durable here.
+    /// Whether this exact upload was already durable here at the precheck.
     ///
-    /// Its proof was verified before that write, so admission does not run
-    /// the verifier again and holds no reservation.
+    /// Such an upload holds no reservation. A durable record is evidence of
+    /// bytes only, never of a verified proof, so admission still runs the
+    /// native verifier on it.
     #[must_use]
     pub fn already_durable(&self) -> bool {
         self.reservation.is_none()
+    }
+}
+
+/// A provisional upload that passed admission, native proof verification included.
+///
+/// Only [`admit_private_settlement_provisional_upload_v1`] mints this value,
+/// after the native verifier accepted the upload's proof at
+/// [`Self::verified_at_height`]. An upload already durable here is verified
+/// again: the record proves its bytes, not its proof. The value owns the exact
+/// material and the admission's reservation and borrows the store that made
+/// it, so publication can write only this material, into that store, under
+/// that reservation. Dropping it releases the reservation without a write.
+#[must_use = "dropping the verified upload releases its reservation without a write"]
+pub struct PrivateSettlementVerifiedProvisionalUploadV1<'store> {
+    admission: PrivateSettlementProvisionalAdmissionV1<'store>,
+    material: PrivateSettlementProvisionalLegMaterialV1,
+    verified_at_height: u64,
+}
+
+impl<'store> PrivateSettlementVerifiedProvisionalUploadV1<'store> {
+    /// Exact material whose proof verified.
+    #[must_use]
+    pub fn material(&self) -> &PrivateSettlementProvisionalLegMaterialV1 {
+        &self.material
+    }
+
+    /// Committed height of the view the proof verified against; the write
+    /// stores it as the record's height.
+    #[must_use]
+    pub fn verified_at_height(&self) -> u64 {
+        self.verified_at_height
+    }
+
+    /// Store that admitted this upload and will hold it.
+    #[must_use]
+    pub fn store(&self) -> &'store PrivateSettlementFileSidecarStoreV1 {
+        self.admission.store
+    }
+
+    /// Durably write the verified material under this admission's reservation.
+    ///
+    /// # Errors
+    ///
+    /// As the store's `store_provisional_v1`: a redacted validation,
+    /// conflict, pending, capacity, corruption, or persistence error.
+    pub(super) fn publish(
+        self,
+    ) -> Result<PrivateSettlementSidecarStoreOutcomeV1, PrivateSettlementSidecarStoreErrorV1> {
+        let Self {
+            admission,
+            material,
+            verified_at_height,
+        } = self;
+        admission
+            .store
+            .store_provisional_v1(&admission, material, verified_at_height)
+    }
+
+    /// Treat a precheck's admission as verified, for store tests whose fixture
+    /// proofs are synthetic and cannot pass the native verifier.
+    #[cfg(test)]
+    pub(crate) fn assume_verified_for_store_tests(
+        admission: PrivateSettlementProvisionalAdmissionV1<'store>,
+        material: PrivateSettlementProvisionalLegMaterialV1,
+        verified_at_height: u64,
+    ) -> Self {
+        Self {
+            admission,
+            material,
+            verified_at_height,
+        }
+    }
+}
+
+impl fmt::Debug for PrivateSettlementVerifiedProvisionalUploadV1<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PrivateSettlementVerifiedProvisionalUploadV1")
+            .field("admission", &self.admission)
+            .field("verified_at_height", &self.verified_at_height)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1577,16 +1659,22 @@ impl PrivateSettlementFileSidecarStoreV1 {
 
     /// Durably persist exact pre-certification material before issuing a share.
     ///
-    /// Exact retries are idempotent. The durable record is fsynced and its
-    /// directory entry committed before this method returns success; callers
-    /// must not sign the availability body before that point.
+    /// Reached only through [`PrivateSettlementVerifiedProvisionalUploadV1::publish`],
+    /// so the material passed native proof verification. Exact retries are
+    /// idempotent. A new record must hold `admission`'s own reservation, by
+    /// digest and ticket, and the write takes that reservation over; a write
+    /// without one is refused while another admission holds the digest or leg.
+    /// The durable record is fsynced and its directory entry committed before
+    /// this method returns success; callers must not sign the availability
+    /// body before that point.
     ///
     /// # Errors
     ///
-    /// Returns a redacted validation, conflict, capacity, corruption, or
-    /// persistence error.
-    pub(super) fn store_provisional(
+    /// Returns a redacted validation, conflict, pending, capacity, corruption,
+    /// or persistence error.
+    fn store_provisional_v1(
         &self,
+        admission: &PrivateSettlementProvisionalAdmissionV1<'_>,
         material: PrivateSettlementProvisionalLegMaterialV1,
         stored_at_height: u64,
     ) -> Result<PrivateSettlementSidecarStoreOutcomeV1, PrivateSettlementSidecarStoreErrorV1> {
@@ -1642,10 +1730,34 @@ impl PrivateSettlementFileSidecarStoreV1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
         }
         state.inventory.ensure_slot_available()?;
-        // This write takes over the reservation its admission held, so the
-        // bounds below count the record once. The admission guard then finds
-        // no entry of its own to release.
-        state.pending.remove(&digest);
+        match admission.reservation {
+            // This write takes over the reservation its own admission holds,
+            // by digest and ticket, so the bounds below count the record once
+            // and the admission guard finds no entry of its own to release.
+            Some((reserved_digest, ticket)) => {
+                if reserved_digest != digest
+                    || !state
+                        .pending
+                        .get(&digest)
+                        .is_some_and(|pending| pending.ticket == ticket)
+                {
+                    return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
+                }
+                state.pending.remove(&digest);
+            }
+            // The upload was durable at the precheck and has since been
+            // removed; it never takes another admission's reservation.
+            None => {
+                if state.pending.contains_key(&digest)
+                    || state
+                        .pending
+                        .values()
+                        .any(|pending| pending.leg_key == leg_key)
+                {
+                    return Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending);
+                }
+            }
+        }
         admit_new_record_v1(
             &state,
             self.config,
@@ -1812,15 +1924,15 @@ impl PrivateSettlementFileSidecarStoreV1 {
 
     /// Refuse, before proof verification, an upload the write could not admit.
     ///
-    /// The record is measured exactly as `store_provisional` would encode it
-    /// at `stored_at_height`. An upload whose full material is already durable
-    /// here passes without a reservation, so idempotent share requests keep
-    /// working at quota and skip the verifier. A digest or bundle leg durable
-    /// with different material is refused as a conflict, and one already
-    /// being admitted as pending. A new upload then reserves its quota and
-    /// capacity until the returned admission is dropped or the write takes
-    /// it over. `store_provisional` repeats the binding checks under the same
-    /// lock as the write.
+    /// The record is measured exactly as `store_provisional_v1` would encode
+    /// it at `stored_at_height`. An upload whose full material is already
+    /// durable here passes without a reservation, so idempotent share
+    /// requests keep working at quota; admission still verifies its proof. A
+    /// digest or bundle leg durable with different material is refused as a
+    /// conflict, and one already being admitted as pending. A new upload then
+    /// reserves its quota and capacity until the returned admission is dropped
+    /// or the write takes it over. `store_provisional_v1` repeats the binding
+    /// checks under the same lock as the write.
     fn precheck_provisional_admission_v1(
         &self,
         material: &PrivateSettlementProvisionalLegMaterialV1,
@@ -1893,6 +2005,41 @@ impl PrivateSettlementFileSidecarStoreV1 {
             store: self,
             reservation: Some((digest, ticket)),
         })
+    }
+
+    /// Run the precheck with its reservation and treat the upload as
+    /// verified, for tests whose fixture proofs are synthetic. Production
+    /// uploads come only from admission after native verification.
+    #[cfg(test)]
+    pub(crate) fn admit_provisional_unverified_for_tests(
+        &self,
+        material: PrivateSettlementProvisionalLegMaterialV1,
+        stored_at_height: u64,
+    ) -> Result<
+        PrivateSettlementVerifiedProvisionalUploadV1<'_>,
+        PrivateSettlementSidecarStoreErrorV1,
+    > {
+        let admission = self.precheck_provisional_admission_v1(&material, stored_at_height)?;
+        Ok(
+            PrivateSettlementVerifiedProvisionalUploadV1::assume_verified_for_store_tests(
+                admission,
+                material,
+                stored_at_height,
+            ),
+        )
+    }
+
+    /// Write provisional material through the precheck and publication
+    /// without proof verification, for store tests whose fixture proofs are
+    /// synthetic. Production writes need a verified upload.
+    #[cfg(test)]
+    pub(crate) fn store_provisional_unverified_for_tests(
+        &self,
+        material: PrivateSettlementProvisionalLegMaterialV1,
+        stored_at_height: u64,
+    ) -> Result<PrivateSettlementSidecarStoreOutcomeV1, PrivateSettlementSidecarStoreErrorV1> {
+        self.admit_provisional_unverified_for_tests(material, stored_at_height)?
+            .publish()
     }
 
     #[cfg(test)]
@@ -4413,7 +4560,7 @@ pub(crate) mod tests {
         material
     }
 
-    /// Exact canonical length of the provisional record `store_provisional`
+    /// Exact canonical length of the provisional record a publication
     /// writes for `material` at `stored_at_height`.
     pub fn provisional_record_len(
         material: &PrivateSettlementProvisionalLegMaterialV1,

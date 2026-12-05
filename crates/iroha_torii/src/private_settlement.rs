@@ -2087,34 +2087,33 @@ pub async fn handler_availability_share(
     // Committed-state entitlement, then the store precheck with its quota
     // and capacity reservation, then proof verification, all before
     // `persist_and_sign` writes. Policy, World gates, verification and the
-    // stored height all use this job's single committed view.
+    // stored height all use this job's single committed view. Only a
+    // successful verification yields the upload `persist_and_sign` consumes,
+    // so an exact durable retry is verified again as well.
     let signed = runtime
         .run_blocking(
             PrivateSettlementPrincipalV1::Account(&authenticated.account),
             move || {
-                let (admission, current) = {
+                let upload = {
                     let view = worker_app.state.view();
                     let current = view_height_v1(&view)?;
                     if current != height {
                         validate_availability_share_policy(&worker_app, &view, &request, current)?;
                     }
-                    let admission = admit_private_settlement_provisional_upload_v1(
+                    admit_private_settlement_provisional_upload_v1(
                         &view,
                         &store,
-                        &request.material,
+                        request.material,
                         current,
                     )
-                    .map_err(map_store_error)?;
-                    (admission, current)
+                    .map_err(map_store_error)?
                 };
                 // The committed view is released before the write; the
-                // admission's reservation stays held until the write has
-                // taken it over or failed.
-                let signed = signer
-                    .persist_and_sign(&store, request.material, current)
-                    .map_err(map_availability_error);
-                drop(admission);
-                signed
+                // upload holds its reservation until the write takes it over
+                // or a refusal drops it.
+                signer
+                    .persist_and_sign(upload)
+                    .map_err(map_availability_error)
             },
         )
         .await;

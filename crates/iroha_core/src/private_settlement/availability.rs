@@ -1,17 +1,18 @@
 //! Authenticated provisional restricted-DA availability shares.
 //!
 //! A node retains its BLS private key behind
-//! [`PrivateSettlementAvailabilitySignerV1`]. The only signing operation first
-//! commits exact encrypted leg material through the owner-only sidecar store,
-//! then signs the one body derived from those immutable bytes.
+//! [`PrivateSettlementAvailabilitySignerV1`]. The only signing operation takes
+//! a verified upload that admission minted after native proof verification,
+//! first commits its exact encrypted leg material through the owner-only
+//! sidecar store, then signs the one body derived from those immutable bytes.
 
 #[cfg(test)]
 use super::sidecar_store::verify_private_settlement_availability_certificate_v1;
 use super::{
     protocol::validate_authority_cryptography_v1,
     sidecar_store::{
-        PrivateSettlementFileSidecarStoreV1, PrivateSettlementSidecarStoreErrorV1,
-        PrivateSettlementSidecarStoreOutcomeV1,
+        PrivateSettlementSidecarStoreErrorV1, PrivateSettlementSidecarStoreOutcomeV1,
+        PrivateSettlementVerifiedProvisionalUploadV1,
     },
 };
 use iroha_crypto::{Algorithm, KeyPair, Signature};
@@ -21,7 +22,7 @@ use iroha_data_model::nexus::{
     PrivateSettlementAuditApprovalAcknowledgementAttestationV1,
     PrivateSettlementAuditorViewAttestationBodyV1, PrivateSettlementAuditorViewAttestationV1,
     PrivateSettlementAvailabilityShareV1, PrivateSettlementCommitteeAuthorityV1,
-    PrivateSettlementProvisionalLegMaterialV1, PrivateSettlementSidecarAvailabilityBodyV1,
+    PrivateSettlementSidecarAvailabilityBodyV1,
 };
 #[cfg(test)]
 use iroha_data_model::nexus::{
@@ -106,20 +107,23 @@ impl PrivateSettlementAvailabilitySignerV1 {
         &self.peer_id
     }
 
-    /// Persist exact material and only then issue its exact availability share.
+    /// Persist one verified upload and only then issue its exact availability share.
     ///
-    /// The signer must be a member of the supplied four-validator authority.
-    /// The private key is never returned or accepted through a request object.
+    /// The upload is the value admission mints after the native verifier
+    /// accepted its proof; it carries the exact material, the store that
+    /// admitted it and the reservation the write consumes, so this method can
+    /// write and sign nothing else. The signer must be a member of the
+    /// material's four-validator authority. The private key is never returned
+    /// or accepted through a request object.
     ///
     /// # Errors
     ///
     /// Rejects invalid/substituted material, a signer outside the roster, or a
-    /// durable-store failure.
+    /// durable-store failure. A refused upload is dropped, which releases its
+    /// reservation.
     pub fn persist_and_sign(
         &self,
-        store: &PrivateSettlementFileSidecarStoreV1,
-        material: PrivateSettlementProvisionalLegMaterialV1,
-        authoritative_height: u64,
+        upload: PrivateSettlementVerifiedProvisionalUploadV1<'_>,
     ) -> Result<
         (
             PrivateSettlementSidecarStoreOutcomeV1,
@@ -127,6 +131,7 @@ impl PrivateSettlementAvailabilitySignerV1 {
         ),
         PrivateSettlementAvailabilityErrorV1,
     > {
+        let material = upload.material();
         material
             .validate()
             .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?;
@@ -143,7 +148,7 @@ impl PrivateSettlementAvailabilitySignerV1 {
 
         let body = material.availability_body;
         let authority = material.committee_authority.clone();
-        let outcome = store.store_provisional(material, authoritative_height)?;
+        let outcome = upload.publish()?;
         // This line is deliberately after the fsync-backed store boundary.
         let signature = Signature::try_new(
             self.key_pair.private_key(),
@@ -444,12 +449,35 @@ pub fn aggregate_private_settlement_availability_shares_v1(
 mod tests {
     use super::*;
     use crate::private_settlement::sidecar_store::{
-        PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_TOTAL_BYTES_V1,
+        PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_TOTAL_BYTES_V1, PrivateSettlementFileSidecarStoreV1,
         PrivateSettlementRestrictedSidecarV1, PrivateSettlementSidecarStoreConfigV1,
         tests::{provisional_material_fixture, provisional_record_len, sidecar_fixture},
     };
-    use iroha_data_model::nexus::PRIVATE_SETTLEMENT_LIFECYCLE_COLLECTING_V1;
+    use iroha_data_model::nexus::{
+        PRIVATE_SETTLEMENT_LIFECYCLE_COLLECTING_V1, PrivateSettlementProvisionalLegMaterialV1,
+    };
     use std::{fs, sync::Arc};
+
+    /// Admit through the store precheck and its reservation, then persist and
+    /// sign. The fixture proofs are synthetic and cannot pass the native
+    /// verifier, so the upload is assumed verified; production uploads come
+    /// only from `admit_private_settlement_provisional_upload_v1`.
+    fn persist_and_sign_unverified(
+        signer: &PrivateSettlementAvailabilitySignerV1,
+        store: &PrivateSettlementFileSidecarStoreV1,
+        material: PrivateSettlementProvisionalLegMaterialV1,
+        authoritative_height: u64,
+    ) -> Result<
+        (
+            PrivateSettlementSidecarStoreOutcomeV1,
+            PrivateSettlementAvailabilityShareV1,
+        ),
+        PrivateSettlementAvailabilityErrorV1,
+    > {
+        let upload =
+            store.admit_provisional_unverified_for_tests(material, authoritative_height)?;
+        signer.persist_and_sign(upload)
+    }
 
     fn stores(
         count: usize,
@@ -488,9 +516,9 @@ mod tests {
             .iter()
             .zip(&stores)
             .map(|(key, store)| {
-                PrivateSettlementAvailabilitySignerV1::new(key.clone())
-                    .expect("BLS signer")
-                    .persist_and_sign(store, material.clone(), 11)
+                let signer =
+                    PrivateSettlementAvailabilitySignerV1::new(key.clone()).expect("BLS signer");
+                persist_and_sign_unverified(&signer, store, material.clone(), 11)
                     .expect("durable share")
                     .1
             })
@@ -542,16 +570,15 @@ mod tests {
         let material = provisional_material_fixture(&fixture);
         let (temp, stores) = stores(1);
         let outsider = KeyPair::from_seed(vec![0xEE; 32], Algorithm::BlsNormal);
+        let outsider = PrivateSettlementAvailabilitySignerV1::new(outsider).expect("BLS signer");
         assert_eq!(
-            PrivateSettlementAvailabilitySignerV1::new(outsider)
-                .expect("BLS signer")
-                .persist_and_sign(&stores[0], material.clone(), 11),
+            persist_and_sign_unverified(&outsider, &stores[0], material.clone(), 11),
             Err(PrivateSettlementAvailabilityErrorV1::InvalidSigner)
         );
+        let member = PrivateSettlementAvailabilitySignerV1::new(fixture.validator_keys[0].clone())
+            .expect("roster signer");
         let (outcome, share) =
-            PrivateSettlementAvailabilitySignerV1::new(fixture.validator_keys[0].clone())
-                .expect("roster signer")
-                .persist_and_sign(&stores[0], material.clone(), 11)
+            persist_and_sign_unverified(&member, &stores[0], material.clone(), 11)
                 .expect("share after durable store");
         assert_eq!(outcome, PrivateSettlementSidecarStoreOutcomeV1::Stored);
         verify_private_settlement_availability_share_v1(
@@ -661,7 +688,7 @@ mod tests {
             )
             .expect("store");
             assert_eq!(
-                signer.persist_and_sign(&store, material.clone(), 11),
+                persist_and_sign_unverified(&signer, &store, material.clone(), 11),
                 Err(PrivateSettlementAvailabilityErrorV1::AdmissionRefused(
                     refusal
                 )),
@@ -793,11 +820,9 @@ mod tests {
         let signer = PrivateSettlementAvailabilitySignerV1::new(fixture.validator_keys[0].clone())
             .expect("signer");
         let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("store");
-        let first = signer
-            .persist_and_sign(&store, material.clone(), 11)
+        let first = persist_and_sign_unverified(&signer, &store, material.clone(), 11)
             .expect("first share");
-        let duplicate = signer
-            .persist_and_sign(&store, material.clone(), 12)
+        let duplicate = persist_and_sign_unverified(&signer, &store, material.clone(), 12)
             .expect("idempotent share");
         assert_eq!(
             duplicate.0,
@@ -816,7 +841,7 @@ mod tests {
         let mut substituted = material.clone();
         substituted.availability_body.retention_until_height += 1;
         assert_eq!(
-            signer.persist_and_sign(&store, substituted, 12),
+            persist_and_sign_unverified(&signer, &store, substituted, 12),
             Err(PrivateSettlementAvailabilityErrorV1::AdmissionRefused(
                 PrivateSettlementSidecarStoreErrorV1::Conflict
             ))
@@ -826,8 +851,7 @@ mod tests {
         let reopened = PrivateSettlementFileSidecarStoreV1::open(&root, config)
             .expect("restart reconciliation");
         assert_eq!(
-            signer
-                .persist_and_sign(&reopened, material.clone(), 13)
+            persist_and_sign_unverified(&signer, &reopened, material.clone(), 13)
                 .expect("restart idempotency")
                 .0,
             PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored
@@ -867,9 +891,9 @@ mod tests {
             .iter()
             .zip(&stores)
             .map(|(key, store)| {
-                PrivateSettlementAvailabilitySignerV1::new(key.clone())
-                    .expect("signer")
-                    .persist_and_sign(store, material.clone(), 11)
+                let signer =
+                    PrivateSettlementAvailabilitySignerV1::new(key.clone()).expect("signer");
+                persist_and_sign_unverified(&signer, store, material.clone(), 11)
                     .expect("share")
                     .1
             })

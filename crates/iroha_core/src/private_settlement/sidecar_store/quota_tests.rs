@@ -192,7 +192,7 @@ fn sidecar_sponsor_quota_refuses_unbound_uploads_and_survives_restart() {
     let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("store");
     let first_material = provisional_material_fixture(&first);
     assert_eq!(
-        store.store_provisional(first_material.clone(), 11),
+        store.store_provisional_unverified_for_tests(first_material.clone(), 11),
         Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
     );
     let charged = store.accounting_v1();
@@ -201,11 +201,11 @@ fn sidecar_sponsor_quota_refuses_unbound_uploads_and_survives_restart() {
     assert!(usage.bytes > 0);
     assert_eq!(charged.live_records, 1);
     assert_eq!(
-        store.store_provisional(provisional_material_fixture(&second), 11),
+        store.store_provisional_unverified_for_tests(provisional_material_fixture(&second), 11),
         Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded)
     );
     assert_eq!(
-        store.store_provisional(first_material.clone(), 12),
+        store.store_provisional_unverified_for_tests(first_material.clone(), 12),
         Ok(PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored),
         "an exact retry stays idempotent at the quota"
     );
@@ -215,7 +215,7 @@ fn sidecar_sponsor_quota_refuses_unbound_uploads_and_survives_restart() {
     let reopened = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen");
     assert_eq!(reopened.accounting_v1(), charged);
     assert_eq!(
-        reopened.store_provisional(provisional_material_fixture(&second), 12),
+        reopened.store_provisional_unverified_for_tests(provisional_material_fixture(&second), 12),
         Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded)
     );
 }
@@ -313,7 +313,7 @@ fn sidecar_signed_uploads_keep_their_retention_after_expiry_then_return_capacity
 
     // A provisional upload that was never promoted.
     store
-        .store_provisional(provisional_material_fixture(&first), 11)
+        .store_provisional_unverified_for_tests(provisional_material_fixture(&first), 11)
         .expect("provisional upload");
     // A certified upload that never bound a Prepare.
     let second_digest = second.sidecar.payload_digest();
@@ -444,7 +444,7 @@ fn sidecar_store_opens_above_reduced_bounds_serves_custody_and_admits_nothing_ne
     store.store(first.sidecar.clone()).expect("first record");
     let second_material = provisional_material_fixture(&second);
     assert_eq!(
-        store.store_provisional(second_material.clone(), 11),
+        store.store_provisional_unverified_for_tests(second_material.clone(), 11),
         Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
     );
     drop(store);
@@ -458,7 +458,7 @@ fn sidecar_store_opens_above_reduced_bounds_serves_custody_and_admits_nothing_ne
         .fetch_for_committee(first.sidecar.payload_digest(), &first.validator, 12)
         .expect("durable custody is still served");
     assert_eq!(
-        reopened.store_provisional(second_material, 12),
+        reopened.store_provisional_unverified_for_tests(second_material, 12),
         Ok(PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored),
         "an exact retry is recognised before any capacity check"
     );

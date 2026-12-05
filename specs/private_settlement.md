@@ -689,9 +689,14 @@ The share route runs these steps in order:
    policy runs again at the new height. Then
    `admit_private_settlement_provisional_upload_v1` runs at that height; it
    writes nothing.
-4. In the same job, `persist_and_sign` writes the provisional record and only
-   then signs the share. `store_provisional` repeats the identity and capacity
-   checks under the store lock and takes over the reservation from step 3.
+4. In the same job, `persist_and_sign` takes the verified upload that step 3
+   returned, writes its provisional record and only then signs the share. It
+   accepts no other input. The write repeats the identity and capacity checks
+   under the store lock and takes over exactly that upload's reservation, by
+   digest and ticket. An upload that holds no reservation, because its
+   material was durable at the precheck, is refused with 503
+   `private_settlement_admission_pending` if the record has since been
+   removed and another request now holds the digest or bundle leg.
 
 `admit_private_settlement_provisional_upload_v1` runs these checks in order:
 
@@ -700,6 +705,11 @@ The share route runs these steps in order:
    `private_settlement_upload_not_admissible`).
 2. The current committed World entitles the leg to custody. Otherwise Torii
    answers 403 `private_settlement_upload_not_admissible`. Entitlement means:
+   - the bundle has no committed receipt and no committed abort or expiry
+     marker. An abort need not move the pool head, so the head gates below
+     would still admit the legs of an aborted bundle. The refusal covers new
+     custody and new shares only. It removes nothing already retained:
+     pruning keeps a record until its signed retention passes;
    - the statement's pool has committed state and governance, and both validate;
    - the governance validates against the leg's audit policy at the
      authority-context height;
@@ -715,11 +725,12 @@ The share route runs these steps in order:
    These are the public gates of Prepare, evaluated at the current head.
    Auditor approvals and durable availability do not exist yet; Prepare
    checks them.
-3. The store precheck. It measures the record exactly as `store_provisional`
-   would encode it at this height, then decides by identity before capacity:
+3. The store precheck. It measures the record exactly as the write would
+   encode it at this height, then decides by identity before capacity:
    - the same full material already durable here, as a provisional record or
-     as the certified record promoted from it, passes with no reservation and
-     skips step 4;
+     as the certified record promoted from it, passes with no reservation.
+     Step 4 still runs: a durable record is evidence of its bytes, not of a
+     verified proof;
    - a digest or bundle leg durable here with other material is refused with
      409 `private_settlement_conflict`;
    - a digest or bundle leg that another request is admitting is refused with
@@ -729,13 +740,19 @@ The share route runs these steps in order:
      `private_settlement_capacity_exceeded`), and the new upload reserves its
      share of every bound. The reservation lasts until the write takes it over
      or the admission is dropped, whichever comes first.
-4. Native proof verification of the leg intent. Otherwise Torii answers 400
-   `private_settlement_invalid_request`, and dropping the admission releases
-   the reservation.
+4. Native proof verification of the leg intent, for every upload. Otherwise
+   Torii answers 400 `private_settlement_invalid_request`, and dropping the
+   admission releases the reservation. Only a successful verification mints
+   the `PrivateSettlementVerifiedProvisionalUploadV1` that step 4 of the share
+   route consumes. It owns the exact material, borrows the store that admitted
+   it, and holds that admission's reservation; dropping it releases the
+   reservation without a write.
 
 An uploader therefore cannot choose a longer custody period, and two
-concurrent requests for one digest or bundle leg cannot both reach the
-verifier.
+concurrent requests for one new digest or bundle leg cannot both reach the
+verifier. Exact retries of durable material reach it each time; the
+request-admission permits of the sponsor's account pool bound how many run at
+once.
 
 A record is **unbound** while it charges its sponsor's quota. Only certified
 evidence ends the charge: a verified Prepare certificate persisted for the

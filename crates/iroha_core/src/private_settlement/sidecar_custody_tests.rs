@@ -344,14 +344,17 @@ fn sidecar_inventory_write_failure_refuses_availability_until_reopen() {
         Err(PrivateSettlementSidecarStoreErrorV1::Backend)
     );
     assert_eq!(
-        store.store_provisional(material.clone(), fixture.sidecar.stored_at_height),
+        store.store_provisional_unverified_for_tests(
+            material.clone(),
+            fixture.sidecar.stored_at_height
+        ),
         Err(PrivateSettlementSidecarStoreErrorV1::Backend)
     );
     drop(store);
     let recovered = open_inventory_test_store(&root);
     assert_eq!(
         recovered
-            .store_provisional(material, fixture.sidecar.stored_at_height)
+            .store_provisional_unverified_for_tests(material, fixture.sidecar.stored_at_height)
             .unwrap(),
         PrivateSettlementSidecarStoreOutcomeV1::Stored
     );
@@ -644,7 +647,7 @@ fn sidecar_custody_recovers_a_real_promotion_prefix_at_the_configured_count_limi
     .unwrap();
     let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).unwrap();
     store
-        .store_provisional(material, fixture.sidecar.stored_at_height)
+        .store_provisional_unverified_for_tests(material, fixture.sidecar.stored_at_height)
         .unwrap();
     // Exact crash point: final bytes have committed, provisional deletion has not.
     let final_record = DurablePrivateSettlementSidecarV1::new(fixture.sidecar);
