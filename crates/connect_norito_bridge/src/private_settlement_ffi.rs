@@ -411,7 +411,7 @@ mod tests {
         let payload = hex::decode(text("requested_payload_digest_hex")).expect("payload hex");
         let key = text("auditor_signing_key");
         let response = text("response_json");
-        let verify = |request: &str| unsafe {
+        let verify_with = |request: &str, response: &str| unsafe {
             connect_norito_private_settlement_audit_approval_response_verify_v1(
                 response.as_ptr(),
                 response.len() as c_ulong,
@@ -425,12 +425,30 @@ mod tests {
                 key.len() as c_ulong,
             )
         };
+        let verify = |request: &str| verify_with(request, &response);
         assert_eq!(verify(&text("request_json")), 0);
         assert_eq!(verify(&text("altered_request_json")), EXPECTED_ERROR);
         assert_eq!(
             verify(&text("retired_bare_hash_request_json")),
             EXPECTED_ERROR
         );
+        // Each negative with its own acknowledgement, genuinely attested over
+        // its approval: only the approval signature is invalid, so a bridge
+        // that skipped the approval signature check would accept these. The
+        // typed reason is asserted on the same bytes in `iroha_torii_shared`.
+        for (request, own_response) in [
+            ("altered_request_json", "altered_response_json"),
+            (
+                "retired_bare_hash_request_json",
+                "retired_bare_hash_response_json",
+            ),
+        ] {
+            assert_eq!(
+                verify_with(&text(request), &text(own_response)),
+                EXPECTED_ERROR,
+                "{request}"
+            );
+        }
         assert_eq!(
             hex::decode(text("signature_domain_hex")).expect("domain hex"),
             PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1

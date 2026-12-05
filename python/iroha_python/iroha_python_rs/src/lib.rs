@@ -4707,7 +4707,7 @@ mod private_settlement_approval_known_answer_py_tests {
         let network = bytes("network_id_hex");
         let payload = bytes("requested_payload_digest_hex");
         let key = text("auditor_signing_key");
-        let verify = |request: &str| {
+        let verify_with = |request: &str, response: &str| {
             private_settlement_verify_audit_approval_response_v1_py(
                 response.as_bytes(),
                 request.as_bytes(),
@@ -4716,9 +4716,25 @@ mod private_settlement_approval_known_answer_py_tests {
                 &key,
             )
         };
+        let verify = |request: &str| verify_with(request, &response);
         assert!(verify(&text("request_json")).is_ok());
         assert!(verify(&text("altered_request_json")).is_err());
         assert!(verify(&text("retired_bare_hash_request_json")).is_err());
+        // Each negative with its own acknowledgement, genuinely attested over
+        // its approval: only the approval signature is invalid. The typed
+        // reason is asserted on the same bytes in `iroha_torii_shared`.
+        for (request, own_response) in [
+            ("altered_request_json", "altered_response_json"),
+            (
+                "retired_bare_hash_request_json",
+                "retired_bare_hash_response_json",
+            ),
+        ] {
+            assert!(
+                verify_with(&text(request), &text(own_response)).is_err(),
+                "{request}"
+            );
+        }
         assert_eq!(
             private_settlement_audit_approval_signature_domain_v1_py(),
             bytes("signature_domain_hex").as_slice()

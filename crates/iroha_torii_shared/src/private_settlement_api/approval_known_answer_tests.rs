@@ -4,9 +4,12 @@
 //! freezes one signed approval request with its public key, canonical body,
 //! complete signing preimage and raw signature, the committee responder's
 //! genuinely signed acknowledgement, a request with one altered signed field,
-//! and a request carrying the retired bare-body-hash signature. The C, N-API
-//! and Python native entry points that the SDK clients call check the same
-//! file in their own Rust tests.
+//! and a request carrying the retired bare-body-hash signature. Each negative
+//! request has its own acknowledgement, genuinely attested over that request's
+//! approval digest and otherwise identical to the valid one, so the approval
+//! signature is the only check that can refuse the pair. The C, N-API and
+//! Python native entry points that the SDK clients call check the same file
+//! in their own Rust tests.
 //!
 //! The vector was written by the ignored generator below from the shared
 //! response fixture and is never edited by hand. It is frozen rather than
@@ -16,11 +19,12 @@
 //! require the current source to re-encode, re-frame and verify them
 //! byte for byte.
 
-use super::tests::{ResponseValidationFixtureV1, response_validation_fixture_v1};
+use super::tests::{ResponseValidationFixtureV1, response_validation_fixture_v1, sign_bytes};
 use super::*;
-use iroha_crypto::HashOf;
+use iroha_crypto::{HashOf, KeyPair};
 use iroha_data_model::nexus::{
     PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1, PrivateSettlementAuditApprovalBodyV1,
+    PrivateSettlementValidationError,
 };
 use norito::derive::{JsonDeserialize, JsonSerialize};
 use std::path::PathBuf;
@@ -49,8 +53,10 @@ struct AuditApprovalKnownAnswerV1 {
     request_json: String,
     response_json: String,
     altered_request_json: String,
+    altered_response_json: String,
     retired_bare_hash_signature_hex: String,
     retired_bare_hash_request_json: String,
+    retired_bare_hash_response_json: String,
 }
 
 fn repository_path(relative: &str) -> PathBuf {
@@ -61,6 +67,45 @@ fn repository_path(relative: &str) -> PathBuf {
 
 fn request_json(request: &PrivateSettlementAuditApprovalRequestV1) -> String {
     norito::json::to_json(request).expect("approval request JSON")
+}
+
+fn response_json(response: &PrivateSettlementAuditApprovalResponseV1) -> String {
+    norito::json::to_json(response).expect("acknowledgement JSON")
+}
+
+/// The fixture validator key behind `response`'s responder attestation.
+fn responder_key<'fixture>(
+    fixture: &'fixture ResponseValidationFixtureV1,
+    response: &PrivateSettlementAuditApprovalResponseV1,
+) -> &'fixture KeyPair {
+    let responder = response.responder_attestation.body.responder.public_key();
+    fixture
+        .validator_keys
+        .iter()
+        .find(|key| key.public_key() == responder)
+        .expect("the responder is a fixture validator")
+}
+
+/// `response` with its responder attestation genuinely re-signed over
+/// `request`'s approval digest. Every other byte of the acknowledgement is
+/// unchanged, so the pair differs from a valid pair only where the approval
+/// itself differs.
+fn attested_for(
+    response: &PrivateSettlementAuditApprovalResponseV1,
+    request: &PrivateSettlementAuditApprovalRequestV1,
+    responder: &KeyPair,
+) -> PrivateSettlementAuditApprovalResponseV1 {
+    let mut attested = response.clone();
+    let attestation = &mut attested.responder_attestation;
+    attestation.body.approval_digest = request.approval.digest().expect("approval digest");
+    attestation.signature = sign_bytes(
+        responder,
+        &attestation
+            .body
+            .signature_preimage()
+            .expect("attestation preimage"),
+    );
+    attested
 }
 
 fn generate(fixture: &ResponseValidationFixtureV1) -> AuditApprovalKnownAnswerV1 {
@@ -77,6 +122,7 @@ fn generate(fixture: &ResponseValidationFixtureV1) -> AuditApprovalKnownAnswerV1
     .expect("retired bare-hash signature");
     let mut retired_request = request.clone();
     retired_request.approval.signature = retired.clone();
+    let responder = responder_key(fixture, &fixture.approval_response);
     AuditApprovalKnownAnswerV1 {
         fixture_kind: "atomic_private_settlement_audit_approval_known_answer".to_owned(),
         version: 1,
@@ -89,11 +135,20 @@ fn generate(fixture: &ResponseValidationFixtureV1) -> AuditApprovalKnownAnswerV1
         signature_preimage_hex: hex::encode(&preimage),
         signature_hex: hex::encode(request.approval.signature.payload()),
         request_json: request_json(request),
-        response_json: norito::json::to_json(&fixture.approval_response)
-            .expect("acknowledgement JSON"),
+        response_json: response_json(&fixture.approval_response),
         altered_request_json: request_json(&altered),
+        altered_response_json: response_json(&attested_for(
+            &fixture.approval_response,
+            &altered,
+            responder,
+        )),
         retired_bare_hash_signature_hex: hex::encode(retired.payload()),
         retired_bare_hash_request_json: request_json(&retired_request),
+        retired_bare_hash_response_json: response_json(&attested_for(
+            &fixture.approval_response,
+            &retired_request,
+            responder,
+        )),
     }
 }
 
@@ -107,15 +162,25 @@ fn decode_hex(text: &str) -> Vec<u8> {
     hex::decode(text).expect("fixture hex")
 }
 
+fn requested_payload_digest(vector: &AuditApprovalKnownAnswerV1) -> Hash {
+    let payload: [u8; 32] = decode_hex(&vector.requested_payload_digest_hex)
+        .try_into()
+        .expect("32-byte payload digest");
+    Hash::prehashed(payload)
+}
+
+/// The checks a native entry point applies: network, the request's approval
+/// signature under the advertised key, then the shared verifier.
 fn verify(
     vector: &AuditApprovalKnownAnswerV1,
     request_json: &str,
+    response_json: &str,
 ) -> Result<usize, PrivateSettlementResponseValidationErrorV1> {
     let invalid = PrivateSettlementResponseValidationErrorV1::AuditApprovalAcknowledgement;
     let request: PrivateSettlementAuditApprovalRequestV1 =
         norito::json::from_str(request_json).map_err(|_| invalid)?;
     let response: PrivateSettlementAuditApprovalResponseV1 =
-        norito::json::from_str(&vector.response_json).map_err(|_| invalid)?;
+        norito::json::from_str(response_json).map_err(|_| invalid)?;
     let key: PublicKey = vector.auditor_signing_key.parse().map_err(|_| invalid)?;
     let network = decode_hex(&vector.network_id_hex);
     if request.approval.body.network_id.as_bytes().as_slice() != network.as_slice()
@@ -210,6 +275,30 @@ fn frozen_audit_approval_known_answer_reencodes_byte_for_byte_with_the_current_s
     let mut expected_retired = request;
     expected_retired.approval.signature = retired.approval.signature.clone();
     assert_eq!(retired, expected_retired);
+
+    // Each negative's acknowledgement is the valid acknowledgement with only
+    // its responder attestation re-signed over that negative's approval.
+    for (label, negative, json) in [
+        ("altered", &altered, &vector.altered_response_json),
+        ("retired", &retired, &vector.retired_bare_hash_response_json),
+    ] {
+        let negative_response: PrivateSettlementAuditApprovalResponseV1 =
+            norito::json::from_str(json).expect("frozen negative response decodes");
+        assert_eq!(&response_json(&negative_response), json, "{drift}");
+        let attestation = &negative_response.responder_attestation;
+        assert_eq!(
+            attestation.body.approval_digest,
+            negative.approval.digest().expect("approval digest"),
+            "{label}"
+        );
+        let mut expected = response.clone();
+        expected.responder_attestation.body.approval_digest = attestation.body.approval_digest;
+        expected
+            .responder_attestation
+            .signature
+            .clone_from(&attestation.signature);
+        assert_eq!(negative_response, expected, "{label}");
+    }
 }
 
 #[test]
@@ -254,27 +343,125 @@ fn frozen_audit_approval_known_answer_is_internally_exact() {
 #[test]
 fn frozen_audit_approval_known_answer_verifies_and_rejects_altered_and_retired_requests() {
     let vector = frozen();
-    assert_eq!(verify(&vector, &vector.request_json), Ok(0));
-    for (label, request_json) in [
-        ("altered expiry height", &vector.altered_request_json),
+    assert_eq!(
+        verify(&vector, &vector.request_json, &vector.response_json),
+        Ok(0)
+    );
+    let key: PublicKey = vector.auditor_signing_key.parse().expect("key");
+    let payload_digest = requested_payload_digest(&vector);
+    for (label, request_json, own_response_json) in [
+        (
+            "altered expiry height",
+            &vector.altered_request_json,
+            &vector.altered_response_json,
+        ),
         (
             "retired bare-hash signature",
             &vector.retired_bare_hash_request_json,
+            &vector.retired_bare_hash_response_json,
         ),
     ] {
+        // Against the valid acknowledgement, which attests another approval.
         assert_eq!(
-            verify(&vector, request_json),
+            verify(&vector, request_json, &vector.response_json),
             Err(PrivateSettlementResponseValidationErrorV1::AuditApprovalAcknowledgement),
             "{label} must be rejected"
         );
+
+        // Against its own acknowledgement only the approval signature is
+        // wrong. `verify` checks the policy, version, heights, route, policy
+        // digest, key epoch and membership before the signature, so this
+        // typed result shows each of those passed.
+        let request: PrivateSettlementAuditApprovalRequestV1 =
+            norito::json::from_str(request_json).expect("negative request decodes");
+        let response: PrivateSettlementAuditApprovalResponseV1 =
+            norito::json::from_str(own_response_json).expect("negative response decodes");
+        assert_eq!(
+            request
+                .approval
+                .verify(&request.audit_policy, response.authoritative_height),
+            Err(PrivateSettlementValidationError::InvalidAuditSignature),
+            "{label}: the approval signature is the only governed check that fails"
+        );
+        assert_eq!(
+            request.approval.verify_signature(&key),
+            Err(PrivateSettlementValidationError::InvalidAuditSignature),
+            "{label}"
+        );
+        // The responder genuinely attests this exact approval, so no
+        // acknowledgement check can be what refuses the pair.
+        let attestation = &response.responder_attestation;
+        assert_eq!(
+            attestation.body.approval_digest,
+            request.approval.digest().expect("approval digest"),
+            "{label}"
+        );
+        Signature::try_from_bytes(&attestation.signature)
+            .expect("attestation signature decodes")
+            .verify(
+                attestation.body.responder.public_key(),
+                &attestation
+                    .body
+                    .signature_preimage()
+                    .expect("attestation preimage"),
+            )
+            .unwrap_or_else(|_| panic!("{label}: the responder attestation is genuine"));
+        // The shared verifier refuses it on its own, without the entry
+        // point's signature pre-check, and so does the entry-point sequence.
+        assert_eq!(
+            validate_private_settlement_audit_approval_response_v1(
+                payload_digest,
+                &request,
+                &response,
+            ),
+            Err(PrivateSettlementResponseValidationErrorV1::AuditApprovalAcknowledgement),
+            "{label} must be rejected by the shared verifier"
+        );
+        assert_eq!(
+            verify(&vector, request_json, own_response_json),
+            Err(PrivateSettlementResponseValidationErrorV1::AuditApprovalAcknowledgement),
+            "{label} must be rejected with its own acknowledgement"
+        );
     }
+
+    // Control: the altered body under a genuine signature, attested the same
+    // way, is accepted, so the altered field alone does not refuse it.
+    let fixture = response_validation_fixture_v1();
+    assert_eq!(
+        fixture.auditor_signing.public_key(),
+        &key,
+        "the frozen auditor key is the fixture's seeded key"
+    );
+    let altered: PrivateSettlementAuditApprovalRequestV1 =
+        norito::json::from_str(&vector.altered_request_json).expect("decodes");
+    let mut resigned = altered.clone();
+    resigned.approval = PrivateSettlementAuditApprovalV1::sign(
+        altered.approval.body,
+        fixture.auditor_signing.private_key(),
+    )
+    .expect("re-signed altered approval");
+    let valid_response: PrivateSettlementAuditApprovalResponseV1 =
+        norito::json::from_str(&vector.response_json).expect("decodes");
+    let resigned_response = attested_for(
+        &valid_response,
+        &resigned,
+        responder_key(&fixture, &valid_response),
+    );
+    assert_eq!(
+        validate_private_settlement_audit_approval_response_v1(
+            payload_digest,
+            &resigned,
+            &resigned_response,
+        ),
+        Ok(0)
+    );
+
     let retired: PrivateSettlementAuditApprovalRequestV1 =
         norito::json::from_str(&vector.retired_bare_hash_request_json).expect("decodes");
     assert_eq!(
         hex::encode(retired.approval.signature.payload()),
         vector.retired_bare_hash_signature_hex
     );
-    let key: PublicKey = vector.auditor_signing_key.parse().expect("key");
     assert!(
         retired
             .approval

@@ -684,16 +684,26 @@ fn approval_leg_payload(
     policy: &PrivateSettlementAuditPolicyV1,
     proof: Vec<u8>,
 ) -> PrivateSettlementLegPayloadV1 {
+    approval_leg_payload_naming(policy.policy_digest, policy.body.key_epoch, proof)
+}
+
+/// As [`approval_leg_payload`], with the statement, delta and capsule AAD all
+/// naming `audit_policy_digest` and `audit_key_epoch`.
+fn approval_leg_payload_naming(
+    audit_policy_digest: Hash,
+    audit_key_epoch: u64,
+    proof: Vec<u8>,
+) -> PrivateSettlementLegPayloadV1 {
     let mut payload = unbound_leg_payload(proof);
-    payload.statement.audit_policy_digest = policy.policy_digest;
-    payload.statement.audit_key_epoch = policy.body.key_epoch;
-    payload.audit_capsule.aad.audit_policy_digest = policy.policy_digest;
-    payload.audit_capsule.aad.audit_key_epoch = policy.body.key_epoch;
+    payload.statement.audit_policy_digest = audit_policy_digest;
+    payload.statement.audit_key_epoch = audit_key_epoch;
+    payload.audit_capsule.aad.audit_policy_digest = audit_policy_digest;
+    payload.audit_capsule.aad.audit_key_epoch = audit_key_epoch;
     payload.statement.audit_capsule_digest =
         payload.audit_capsule.digest().expect("capsule digest");
     payload.delta.capsule_digest = payload.statement.audit_capsule_digest;
-    payload.delta.audit_policy_digest = policy.policy_digest;
-    payload.delta.audit_key_epoch = policy.body.key_epoch;
+    payload.delta.audit_policy_digest = audit_policy_digest;
+    payload.delta.audit_key_epoch = audit_key_epoch;
     payload.delta.statement_digest = payload.statement.digest().expect("statement digest");
     payload
         .delta
@@ -1993,6 +2003,42 @@ fn auditor_approval_must_name_the_policy_and_key_epoch_of_the_statement() {
             "a statement demanding one policy is never approved under another"
         );
     }
+
+    // Only the key epoch differs. The other-epoch policy above also has
+    // another digest, so the digest comparison refuses it first. Here two legs
+    // are built the same way and differ in one input: the key epoch that the
+    // statement, delta and capsule AAD name. Both name this policy's digest,
+    // and each approval is genuine under this policy for its own leg.
+    let approve = |epoch: u64| {
+        let leg = approval_leg_payload_naming(policy.policy_digest, epoch, vec![0xA5; 64]);
+        PrivateSettlementApprovalLegBindingsV1::from_payload(&leg)
+            .expect("the leg's own objects agree with one another");
+        let approval = PrivateSettlementAuditApprovalV1::sign(
+            approval_body_for_payload(&leg, &policy, &auditor_id),
+            signing.private_key(),
+        )
+        .expect("signs");
+        approval
+            .verify(&policy, 20)
+            .expect("approval is genuine under the policy");
+        assert_eq!(
+            approval.body.audit_policy_digest,
+            leg.statement.audit_policy_digest
+        );
+        (
+            approval.body.audit_key_epoch == leg.statement.audit_key_epoch,
+            validate_private_settlement_audit_approval_v1(&approval, &policy, &leg, 20),
+        )
+    };
+    assert_eq!(approve(policy.body.key_epoch), (true, Ok(())));
+    assert_eq!(
+        approve(policy.body.key_epoch + 1),
+        (
+            false,
+            Err(PrivateSettlementValidationError::AuditApprovalBindingMismatch)
+        ),
+        "a statement demanding another key epoch is never approved under this one"
+    );
 }
 
 #[test]

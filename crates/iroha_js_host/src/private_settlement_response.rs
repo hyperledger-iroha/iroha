@@ -189,19 +189,34 @@ mod tests {
                 .to_owned()
         };
         let bytes = |key: &str| hex::decode(text(key)).expect("fixture hex");
-        let verify = |request: &str| {
+        let verify_with = |request: &str, response: &str| {
             verify_audit_approval_response_v1(
-                Uint8Array::from(text("response_json").into_bytes()),
+                Uint8Array::from(response.as_bytes().to_vec()),
                 Uint8Array::from(request.as_bytes().to_vec()),
                 Uint8Array::from(bytes("network_id_hex")),
                 Uint8Array::from(bytes("requested_payload_digest_hex")),
                 text("auditor_signing_key"),
             )
         };
+        let verify = |request: &str| verify_with(request, &text("response_json"));
         verify(&text("request_json")).expect("frozen approval verifies");
         for key in ["altered_request_json", "retired_bare_hash_request_json"] {
             let error = verify(&text(key)).expect_err("altered or retired request must fail");
             assert_eq!(error.status, napi::Status::InvalidArg, "{key}");
+        }
+        // Each negative with its own acknowledgement, genuinely attested over
+        // its approval: only the approval signature is invalid. The typed
+        // reason is asserted on the same bytes in `iroha_torii_shared`.
+        for (request, own_response) in [
+            ("altered_request_json", "altered_response_json"),
+            (
+                "retired_bare_hash_request_json",
+                "retired_bare_hash_response_json",
+            ),
+        ] {
+            let error = verify_with(&text(request), &text(own_response))
+                .expect_err("only the approval signature is invalid, and it must fail");
+            assert_eq!(error.status, napi::Status::InvalidArg, "{request}");
         }
         assert_eq!(
             bytes("signature_domain_hex"),
