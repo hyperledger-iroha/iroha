@@ -1162,7 +1162,12 @@ fn validate_upload_policy(
     request: &PrivateSettlementLegUploadRequestV1,
     stored_at_height: u64,
 ) -> Result<(), Response> {
-    validate_phase_manifest_policy(app, &request.manifest, stored_at_height)?;
+    validate_phase_manifest_policy(
+        app,
+        &request.manifest,
+        PhaseManifestStageV1::Final,
+        stored_at_height,
+    )?;
     let config = active_config(app, stored_at_height)?;
     if !committee_authority_is_authoritative(
         app,
@@ -1206,7 +1211,12 @@ fn validate_availability_share_policy(
     request: &PrivateSettlementAvailabilityShareRequestV1,
     stored_at_height: u64,
 ) -> Result<(), Response> {
-    validate_phase_manifest_policy(app, &request.material.manifest, stored_at_height)?;
+    validate_phase_manifest_policy(
+        app,
+        &request.material.manifest,
+        PhaseManifestStageV1::Provisional,
+        stored_at_height,
+    )?;
     let config = active_config(app, stored_at_height)?;
     let material = &request.material;
     if !committee_authority_is_authoritative(
@@ -1240,6 +1250,32 @@ fn validate_availability_share_policy(
     Ok(())
 }
 
+/// Manifest form that a sponsor request carries at its point in the protocol.
+///
+/// Availability shares are requested before any committee certificate exists, so
+/// their manifest reserves zero availability-certificate digests for every leg.
+/// Every later request (leg upload, Prepare/Commit votes and certificates, and the
+/// Register-Prepare carrier) binds the final digests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhaseManifestStageV1 {
+    /// Pre-certification manifest, checked with `validate_provisional`.
+    Provisional,
+    /// Certified manifest, checked with `validate`.
+    Final,
+}
+
+impl PhaseManifestStageV1 {
+    fn validate_structure(
+        self,
+        manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
+    ) -> Result<(), iroha_data_model::nexus::PrivateSettlementValidationError> {
+        match self {
+            Self::Provisional => manifest.validate_provisional(),
+            Self::Final => manifest.validate(),
+        }
+    }
+}
+
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
@@ -1247,6 +1283,7 @@ fn validate_availability_share_policy(
 fn validate_phase_manifest_policy(
     app: &SharedAppState,
     manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
+    stage: PhaseManifestStageV1,
     authoritative_height: u64,
 ) -> Result<(), Response> {
     let view = app.state.view();
@@ -1262,7 +1299,7 @@ fn validate_phase_manifest_policy(
     .map_err(|_| private_settlement_unavailable())?;
     let deadline =
         iroha_data_model::privacy::private_settlement_admission_deadline_v1(&policy, protocol);
-    if manifest.validate().is_err()
+    if stage.validate_structure(manifest).is_err()
         || manifest.network_id != app.state.network_id
         || config
             .validate_admission(
@@ -1394,7 +1431,9 @@ pub async fn handler_prepare_vote(
     if authenticated.account != request.manifest.sponsor {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) = validate_phase_manifest_policy(&app, &request.manifest, height) {
+    if let Err(response) =
+        validate_phase_manifest_policy(&app, &request.manifest, PhaseManifestStageV1::Final, height)
+    {
         return response;
     }
     if let Err(response) = validate_phase_deadline(
@@ -1460,7 +1499,12 @@ pub async fn handler_commit_vote(
     if request.barrier.validate_shape().is_err() {
         return map_phase_error(PrivateSettlementPhaseErrorV1);
     }
-    if let Err(response) = validate_phase_manifest_policy(&app, &request.barrier.manifest, height) {
+    if let Err(response) = validate_phase_manifest_policy(
+        &app,
+        &request.barrier.manifest,
+        PhaseManifestStageV1::Final,
+        height,
+    ) {
         return response;
     }
     if let Err(response) = validate_phase_deadline(
@@ -1523,7 +1567,9 @@ pub async fn handler_phase_certificate(
     if authenticated.account != request.manifest.sponsor {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) = validate_phase_manifest_policy(&app, &request.manifest, height) {
+    if let Err(response) =
+        validate_phase_manifest_policy(&app, &request.manifest, PhaseManifestStageV1::Final, height)
+    {
         return response;
     }
     let phase = request.certificate.body.phase;
@@ -2123,7 +2169,8 @@ pub async fn handler_bundle_submit(
     };
     let (max_carrier_bytes, max_participants) = match &carrier {
         ExactPrivateSettlementCarrierV1::RegisterPrepare(register) => {
-            validate_phase_manifest_policy(&app, manifest, height).map_err(|_| invalid())?;
+            validate_phase_manifest_policy(&app, manifest, PhaseManifestStageV1::Final, height)
+                .map_err(|_| invalid())?;
             let config = active_config(&app, height).map_err(|_| invalid())?;
             let reserved =
                 iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
@@ -2860,6 +2907,153 @@ mod tests {
         );
         let malformed = handler_bundle_receipt(State(app), Path("invalid-digest".to_owned())).await;
         assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[cfg(feature = "app_api")]
+    async fn phase_refusal_code(response: Response) -> String {
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("bounded refusal");
+        crate::decode_error_envelope(&body, crate::ResponseFormat::Json)
+            .expect("public refusal envelope")
+            .code()
+            .to_owned()
+    }
+
+    /// A committed chain at the shared provisional fixture's context height, with the
+    /// genuine provisional material and the same manifest after certification.
+    #[cfg(feature = "app_api")]
+    fn phase_manifest_stage_fixture() -> (
+        iroha_core::sumeragi::test_chain::CertifiedTestChain,
+        SharedAppState,
+        iroha_data_model::nexus::PrivateSettlementProvisionalLegMaterialV1,
+        AtomicPrivateSettlementV1,
+        u64,
+    ) {
+        let mut chain = configured_private_settlement_chain_for_test(None);
+        let sponsor = AccountId::new(
+            KeyPair::from_seed(vec![0xD5; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        let (material, _) =
+            iroha_test_samples::private_settlement::availability_material_fixture_v1(
+                chain.state().network_id_ref(),
+                &sponsor,
+            );
+        material
+            .manifest
+            .validate_provisional()
+            .expect("availability material carries the reserved-zero manifest");
+        let mut height = u64::try_from(chain.state().view().height()).expect("height fits u64");
+        while height < material.manifest.authority_context_height {
+            height += 1;
+            chain.commit_at(height, Vec::new());
+        }
+        assert_eq!(
+            u64::try_from(chain.state().view().height()).expect("height fits u64"),
+            height
+        );
+        let mut certified = material.manifest.clone();
+        for (ordinal, leg) in (0_u8..).zip(&mut certified.legs) {
+            leg.availability_certificate_digest = Hash::new([ordinal, 0x55]);
+        }
+        certified
+            .validate()
+            .expect("the same manifest with certificate digests is final");
+        let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+        let inner = Arc::get_mut(&mut app).expect("unique fixture app");
+        inner.state = chain.state().clone();
+        inner.kura = chain.kura().clone();
+        (chain, app, material, certified, height)
+    }
+
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn phase_manifest_policy_checks_the_stage_each_request_carries() {
+        let (_chain, app, material, certified, height) = phase_manifest_stage_fixture();
+        validate_phase_manifest_policy(
+            &app,
+            &material.manifest,
+            PhaseManifestStageV1::Provisional,
+            height,
+        )
+        .expect("availability shares admit the reserved-zero manifest");
+        validate_phase_manifest_policy(&app, &certified, PhaseManifestStageV1::Final, height)
+            .expect("later phases admit the certified manifest");
+        for (manifest, stage) in [
+            (&certified, PhaseManifestStageV1::Provisional),
+            (&material.manifest, PhaseManifestStageV1::Final),
+        ] {
+            let refusal = validate_phase_manifest_policy(&app, manifest, stage, height)
+                .expect_err("a manifest of the other stage is refused");
+            assert_eq!(
+                phase_refusal_code(refusal).await,
+                "private_settlement_phase_rejected",
+                "{stage:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn availability_share_policy_admits_only_the_provisional_manifest() {
+        let (_chain, app, material, certified, height) = phase_manifest_stage_fixture();
+        // The fixture committee holds no live committee keys on this chain, so a request that
+        // passes the phase gate is refused afterwards by the committee-authority check.
+        let request = PrivateSettlementAvailabilityShareRequestV1 {
+            material: material.clone(),
+        };
+        let refusal = validate_availability_share_policy(&app, &request, height)
+            .expect_err("unregistered fixture committee");
+        assert_eq!(
+            phase_refusal_code(refusal).await,
+            "private_settlement_invalid_request",
+            "a genuine provisional manifest passes the phase gate"
+        );
+        let mut certified_material = material;
+        certified_material.manifest = certified;
+        let request = PrivateSettlementAvailabilityShareRequestV1 {
+            material: certified_material,
+        };
+        let refusal = validate_availability_share_policy(&app, &request, height)
+            .expect_err("availability shares precede every certificate");
+        assert_eq!(
+            phase_refusal_code(refusal).await,
+            "private_settlement_phase_rejected"
+        );
+    }
+
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn leg_upload_policy_admits_only_the_certified_manifest() {
+        let (_chain, app, material, certified, height) = phase_manifest_stage_fixture();
+        let upload = |manifest: AtomicPrivateSettlementV1| PrivateSettlementLegUploadRequestV1 {
+            manifest,
+            audit_policy: material.audit_policy.clone(),
+            committee_authority: material.committee_authority.clone(),
+            payload: material.payload_with_certificate(
+                iroha_data_model::nexus::PrivateSettlementSidecarAvailabilityV1 {
+                    body: material.availability_body,
+                    signers_bitmap: 0,
+                    aggregate_signature: Vec::new(),
+                },
+            ),
+        };
+        let refusal = validate_upload_policy(&app, &upload(material.manifest.clone()), height)
+            .expect_err("uploads follow certification");
+        assert_eq!(
+            phase_refusal_code(refusal).await,
+            "private_settlement_phase_rejected"
+        );
+        // As above, the unregistered fixture committee is refused after the phase gate.
+        let refusal = validate_upload_policy(&app, &upload(certified), height)
+            .expect_err("unregistered fixture committee");
+        assert_eq!(
+            phase_refusal_code(refusal).await,
+            "private_settlement_invalid_request",
+            "a certified manifest passes the phase gate"
+        );
     }
 
     #[test]
