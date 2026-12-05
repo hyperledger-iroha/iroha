@@ -2560,6 +2560,10 @@
             "role": "source"
           },
           {
+            "path": "crates/iroha_core/src/private_settlement/global_state/tests/commit_vote.rs",
+            "role": "test"
+          },
+          {
             "path": "crates/iroha_core/src/private_settlement/sidecar_store.rs",
             "role": "source"
           },
