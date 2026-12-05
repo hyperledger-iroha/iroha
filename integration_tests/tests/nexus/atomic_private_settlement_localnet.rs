@@ -4236,11 +4236,14 @@ fn atomic_private_settlement_n3_cold_one_call() -> Result<()> {
 /// Output prefix of the three-proof component arm (one line per process).
 const COMPONENT_ARM_SCHEMA_V1: &str = "APS_COMPONENT_ARM_V1";
 /// Output prefix of the component fixture writer (one line per process).
+#[cfg(unix)]
 const COMPONENT_FIXTURE_SCHEMA_V1: &str = "APS_COMPONENT_FIXTURE_V1";
 /// Version of the staged component fixture file layout.
+#[cfg(unix)]
 const COMPONENT_FIXTURE_VERSION_V1: u8 = 1;
 /// Read bound of one staged component fixture file (three owner bundles,
 /// statements, 16 KiB capsules and policies stay far below it).
+#[cfg(unix)]
 const COMPONENT_FIXTURE_MAX_BYTES_V1: u64 = 16 * 1024 * 1024;
 /// Output prefix of the pre-proof manifest size table (one line per N).
 const MANIFEST_SIZE_SCHEMA_V1: &str = "APS_MANIFEST_SIZE_V1";
@@ -4330,6 +4333,7 @@ fn measurement_routes_v1(participants: usize) -> Result<Vec<PrivateSettlementRou
 /// digests, and with them the bundle id, therefore differ on every call. A
 /// pair is staged once by [`ComponentFixtureV1::stage`] and both arms prove
 /// the fixture file it writes.
+#[cfg(unix)]
 fn component_fixture_v1(pair: u32) -> Result<(AtomicPrivateSettlementV1, Vec<GovernedLeg>)> {
     let network_id = iroha::data_model::NetworkId::from_genesis_hash(
         HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
@@ -4358,6 +4362,7 @@ fn component_fixture_v1(pair: u32) -> Result<(AtomicPrivateSettlementV1, Vec<Gov
 /// Sealing the audit capsule encapsulates to the auditor key through the
 /// hedged hybrid KEM, so the capsule (and the statement that binds its digest)
 /// is also fresh on every call.
+#[cfg(unix)]
 fn stage_component_legs_v1(
     pair: u32,
     manifest: &AtomicPrivateSettlementV1,
@@ -4387,6 +4392,7 @@ fn stage_component_legs_v1(
 /// `owner_material` is the leg's owner-only wallet bundle. Its secrets derive
 /// from the public fixture seeds, so the file holding it is a test fixture,
 /// not a wallet; it is still written owner-only.
+#[cfg(unix)]
 #[derive(norito::Encode, norito::Decode)]
 struct ComponentFixtureLegV1 {
     ordinal: u8,
@@ -4400,7 +4406,9 @@ struct ComponentFixtureLegV1 {
 /// The staged input of one E2 pair. The pair's fixture process stages it
 /// once and writes it to a file; each arm is a fresh process that reads that
 /// file, so both arms prove byte-identical statements, capsules and witnesses.
-#[derive(norito::Encode, norito::Decode)]
+#[cfg(unix)]
+#[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "integration_tests::private_component::ComponentFixtureV1")]
 struct ComponentFixtureV1 {
     version: u8,
     pair: u32,
@@ -4408,6 +4416,7 @@ struct ComponentFixtureV1 {
     legs: Vec<ComponentFixtureLegV1>,
 }
 
+#[cfg(unix)]
 impl ComponentFixtureV1 {
     /// Stage the pair's three legs: the untimed work of the fixture process.
     fn stage(pair: u32) -> Result<Self> {
@@ -4536,6 +4545,7 @@ fn component_fixture_path_v1(configured: Option<std::ffi::OsString>) -> Result<s
 
 /// Write a staged fixture to a new owner-only file; an existing file is
 /// never replaced.
+#[cfg(unix)]
 fn write_component_fixture_v1(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
 
@@ -4553,6 +4563,7 @@ fn write_component_fixture_v1(path: &std::path::Path, bytes: &[u8]) -> Result<()
 /// Read one pair's fixture file, require the SHA-256 the runner declared for
 /// the pair, and decode it. Untimed; any mismatch refuses the process before
 /// anything is proved, so an arm that exits 0 proved exactly that file.
+#[cfg(unix)]
 fn read_component_fixture_v1(
     path: &std::path::Path,
     declared_sha256: Option<&str>,
@@ -4590,6 +4601,7 @@ fn read_component_fixture_v1(
 }
 
 /// The `APS_COMPONENT_FIXTURE_V1` line of one written fixture.
+#[cfg(unix)]
 fn component_fixture_line_v1(fixture: &ComponentFixtureV1, bytes: &[u8]) -> Result<String> {
     use sha2::Digest as _;
 
@@ -4616,6 +4628,7 @@ fn component_fixture_line_v1(fixture: &ComponentFixtureV1, bytes: &[u8]) -> Resu
 
 /// Stage one pair's three legs once (untimed) and write them to the new file
 /// `APS_COMPONENT_FIXTURE`; both arms of the pair prove exactly these bytes.
+#[cfg(unix)]
 fn write_three_proof_component_fixture_v1() -> Result<()> {
     use std::io::Write as _;
 
@@ -4905,6 +4918,7 @@ fn atomic_private_settlement_three_proof_component_arm() -> Result<()> {
     }
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "measurement: stages one pair's three legs into the fixture file both arms prove"]
 fn atomic_private_settlement_three_proof_component_fixture() -> Result<()> {
@@ -5025,6 +5039,7 @@ fn component_measurement_inputs_fail_closed() {
 /// process stages once and writes a file, and each arm only reads that file
 /// under the runner's declared SHA-256. Two independent reads therefore stand
 /// for the two arms; they must decode to the staged statements byte for byte.
+#[cfg(unix)]
 #[test]
 fn component_fixture_file_gives_both_arms_one_statement_and_pairs_stay_distinct() {
     use sha2::Digest as _;
