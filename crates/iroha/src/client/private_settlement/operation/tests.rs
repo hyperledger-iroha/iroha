@@ -1236,3 +1236,46 @@ fn prepared_material_data_export_counts_exact_frame_before_allocation() {
     assert_eq!(decoded, request.materials());
     assert_eq!(request.encode_materials(expected.len()).unwrap(), expected);
 }
+
+// Run one call against a recording transport: the requests it sent, and its
+// error, its success or its panic.
+fn requests_sent_by(client: &Client, call: impl FnOnce(&Client) -> Result<()>) -> (usize, String) {
+    use crate::client::evidence_http_tests::{SnapshotStore, respond_with, with_mock_http};
+    let requests: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+    let empty = Response::builder().status(200).body(Vec::new()).unwrap();
+    let outcome = with_mock_http(respond_with(&requests, empty), |transport| {
+        let client = client.clone().with_test_http_transport(transport);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&client)))
+    });
+    let outcome = match outcome {
+        Err(_) => "panicked".to_owned(),
+        Ok(Ok(())) => "succeeded".to_owned(),
+        Ok(Err(error)) => format!("{error:#}"),
+    };
+    (requests.lock().unwrap().len(), outcome)
+}
+
+#[test]
+fn availability_checks_every_leg_endpoint_list_before_any_request() {
+    let client = client_with_base_url(base_url());
+    let (request, _) = prepared(&client);
+    // The first leg's list is valid; only the later leg's list is not.
+    let mut repeated = request.0.endpoints.clone();
+    repeated[1][3] = repeated[1][2].clone();
+    let mut malformed = request.0.endpoints.clone();
+    malformed[1][3] = Url::parse("http://availability-3.mock/committee").unwrap();
+    let outcomes = [("repeated", repeated), ("malformed", malformed)].map(|(list, endpoints)| {
+        let outcome = requests_sent_by(&client, |client| {
+            client
+                .certify_and_upload_private_settlement_legs_v1(&request.0.materials, &endpoints)
+                .map(drop)
+        });
+        (list, outcome)
+    });
+    assert!(
+        outcomes.iter().all(|(_, (requests, outcome))| {
+            *requests == 0 && outcome.starts_with("private-settlement committee endpoint")
+        }),
+        "{outcomes:#?}"
+    );
+}

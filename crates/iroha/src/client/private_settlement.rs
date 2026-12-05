@@ -505,6 +505,15 @@ pub fn validate_private_settlement_committee_endpoints_v1(endpoints: &[Url]) -> 
     Ok(())
 }
 
+// Every leg's committee list, checked before the first request of a multi-leg call,
+// so an invalid later leg never leaves earlier committees holding material.
+fn validate_committee_endpoint_matrix_v1(committee_endpoints: &[Vec<Url>]) -> Result<()> {
+    for endpoints in committee_endpoints {
+        validate_private_settlement_committee_endpoints_v1(endpoints)?;
+    }
+    Ok(())
+}
+
 fn admit_private_settlement_auditor_responder_v1(
     authority: &PrivateSettlementCommitteeAuthorityV1,
     endpoint_index: usize,
@@ -1564,8 +1573,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails if endpoint ordering is invalid or fewer than three exact shares
-    /// can be verified. When admission prevents quorum, the typed refusal is returned.
+    /// Fails before any request unless the endpoints are four distinct valid base
+    /// URLs, and fails if fewer than three exact shares can be verified. When
+    /// admission prevents quorum, the typed refusal is returned.
     /// Other quorum failures include the valid-share count, required quorum and a
     /// bounded failure category for each failed zero-based roster index.
     /// HTTP failures include status and a recognized public rejection code when
@@ -1575,6 +1585,7 @@ impl Client {
         committee_endpoints: &[Url],
         material: &PrivateSettlementProvisionalLegMaterialV1,
     ) -> Result<PrivateSettlementSidecarAvailabilityV1> {
+        validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
         let body = self.encode_private_settlement_availability_request_v1(material)?;
         if committee_endpoints.len() != material.committee_authority.validators.len() {
             return Err(eyre!(
@@ -1897,9 +1908,11 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails for a non-four-node roster, fewer than three valid roster-aligned
-    /// votes ([`PrivateSettlementPhaseQuorumError`] unless an admission refusal
-    /// prevented quorum), or fewer than three exact durable certificate handoffs.
+    /// Fails before any request for a non-four-node roster or endpoints that are
+    /// not four distinct valid base URLs. Fails for fewer than three valid
+    /// roster-aligned votes ([`PrivateSettlementPhaseQuorumError`] unless an
+    /// admission refusal prevented quorum), or fewer than three exact durable
+    /// certificate handoffs.
     pub fn certify_private_settlement_prepare_v1(
         &self,
         committee_endpoints: &[Url],
@@ -1936,6 +1949,7 @@ impl Client {
         payload_digest: Hash,
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseCertificateV1> {
+        validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
         let recovered = self.recover_private_settlement_prepare_certificate_v1(
             committee_endpoints,
             manifest,
@@ -1961,6 +1975,7 @@ impl Client {
         recovered: Option<PrivateSettlementPhaseCertificateV1>,
         verify_durable_handoff: bool,
     ) -> Result<PrivateSettlementPhaseCertificateV1> {
+        validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
         if committee_endpoints.len() != authority.validators.len() {
             return Err(eyre!(
                 "private-settlement Prepare endpoints must match the four-validator roster"
@@ -2082,8 +2097,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on incomplete endpoint/authority/delta matrices or any per-leg
-    /// verification, quorum, or certificate-persistence failure.
+    /// Fails before any request on incomplete endpoint/authority/delta matrices
+    /// or any leg's invalid endpoint list, and on any per-leg verification,
+    /// quorum, or certificate-persistence failure.
     pub fn prepare_private_settlement_bundle_v1(
         &self,
         committee_endpoints: &[Vec<Url>],
@@ -2098,6 +2114,7 @@ impl Client {
             return Err(eyre!("private-settlement Prepare matrix is incomplete"));
         }
         // The whole matrix is checked before any committee is asked to stage or vote.
+        validate_committee_endpoint_matrix_v1(committee_endpoints)?;
         for (index, delta) in deltas.iter().enumerate() {
             if usize::from(delta.leg_ordinal) != index
                 || delta
@@ -2134,8 +2151,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on an incomplete or substituted matrix, any unavailable recovery
-    /// quorum, invalid certified statements, or a certification/handoff failure.
+    /// Fails before any request on an incomplete or substituted matrix or any
+    /// leg's invalid endpoint list, and on any unavailable recovery quorum,
+    /// invalid certified statements, or a certification/handoff failure.
     pub fn recover_or_prepare_private_settlement_bundle_v1(
         &self,
         committee_endpoints: &[Vec<Url>],
@@ -2150,6 +2168,7 @@ impl Client {
             return Err(eyre!("private-settlement Prepare matrix is incomplete"));
         }
         // The whole matrix is checked before any committee is asked to stage or vote.
+        validate_committee_endpoint_matrix_v1(committee_endpoints)?;
         for (index, delta) in deltas.iter().enumerate() {
             if usize::from(delta.leg_ordinal) != index
                 || delta
@@ -2238,8 +2257,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails for incomplete local Prepare persistence, fewer than three exact
-    /// roster-aligned votes ([`PrivateSettlementPhaseQuorumError`] unless an
+    /// Fails before any request for endpoints that are not four distinct valid
+    /// base URLs. Fails for incomplete local Prepare persistence, fewer than three
+    /// exact roster-aligned votes ([`PrivateSettlementPhaseQuorumError`] unless an
     /// admission refusal prevented quorum), or fewer than three exact durable
     /// Commit-QC handoffs.
     pub fn certify_private_settlement_commit_v1(
@@ -2272,6 +2292,7 @@ impl Client {
         barrier: &PrivateSettlementPrepareBarrierV1,
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseCertificateV1> {
+        validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
         let recovered = self.recover_private_settlement_commit_certificate_v1(
             committee_endpoints,
             payload_digest,
@@ -2297,6 +2318,7 @@ impl Client {
         recovered: Option<PrivateSettlementPhaseCertificateV1>,
         verify_durable_handoff: bool,
     ) -> Result<PrivateSettlementPhaseCertificateV1> {
+        validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
         if committee_endpoints.len() != authority.validators.len() {
             return Err(eyre!(
                 "private-settlement Commit endpoints must match the four-validator roster"
@@ -2383,7 +2405,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on an incomplete endpoint matrix or any per-leg Commit quorum or persistence error.
+    /// Fails before any request on an incomplete endpoint matrix or any leg's
+    /// invalid endpoint list, and on any per-leg Commit quorum or persistence error.
     pub fn commit_private_settlement_bundle_v1(
         &self,
         committee_endpoints: &[Vec<Url>],
@@ -2393,7 +2416,9 @@ impl Client {
         if committee_endpoints.len() != barrier.manifest.legs.len() {
             return Err(eyre!("private-settlement Commit matrix is incomplete"));
         }
-        // Every leg's authority resolves before any committee is asked for a Commit vote.
+        // Every leg's endpoints and authority are checked before any committee is
+        // asked for a Commit vote.
+        validate_committee_endpoint_matrix_v1(committee_endpoints)?;
         let authorities = (0..committee_endpoints.len())
             .map(|index| {
                 barrier
@@ -2420,8 +2445,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on an incomplete endpoint matrix or any per-leg recovery,
-    /// certification, substitution, or persistence error.
+    /// Fails before any request on an incomplete endpoint matrix or any leg's
+    /// invalid endpoint list, and on any per-leg recovery, certification,
+    /// substitution, or persistence error.
     pub fn recover_or_commit_private_settlement_bundle_v1(
         &self,
         committee_endpoints: &[Vec<Url>],
@@ -2431,7 +2457,9 @@ impl Client {
         if committee_endpoints.len() != barrier.manifest.legs.len() {
             return Err(eyre!("private-settlement Commit matrix is incomplete"));
         }
-        // Every leg's authority resolves before any committee is asked for a Commit vote.
+        // Every leg's endpoints and authority are checked before any committee is
+        // asked for a Commit vote.
+        validate_committee_endpoint_matrix_v1(committee_endpoints)?;
         let authorities = (0..committee_endpoints.len())
             .map(|index| {
                 barrier
@@ -2815,8 +2843,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on inconsistent provisional manifests, endpoint matrices,
-    /// insufficient shares, final manifest validation, or fewer than `q = n - f`
+    /// Fails on inconsistent provisional manifests or endpoint matrices (any
+    /// leg's invalid endpoint list fails before any request), insufficient
+    /// shares, final manifest validation, or fewer than `q = n - f`
     /// exact upload acknowledgements for any leg. These acknowledgements are a
     /// transport preflight; the independent Prepare QC remains protocol authority.
     pub fn certify_and_upload_private_settlement_legs_v1(
@@ -2838,7 +2867,9 @@ impl Client {
             .manifest
             .validate_provisional()
             .map_err(|_| eyre!("private-settlement provisional manifest is invalid"))?;
-        // The whole leg set is consistent before any committee receives provisional material.
+        // The whole leg set and every leg's endpoints are checked before any
+        // committee receives provisional material.
+        validate_committee_endpoint_matrix_v1(committee_endpoints)?;
         for (index, material) in materials.iter().enumerate() {
             if material.manifest != first.manifest
                 || usize::from(material.statement.leg_ordinal) != index
@@ -4805,6 +4836,193 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(attempts, 0, "invalid endpoint rosters fail before I/O");
+    }
+
+    // Committee lists every fresh request must refuse before sending anything: one
+    // URL repeated in two slots, and a base that request paths cannot extend.
+    fn invalid_committee_endpoint_lists_v1() -> [(&'static str, Vec<Url>); 2] {
+        let mut repeated = committee_endpoint_fixture_v1();
+        repeated[3] = repeated[2].clone();
+        let mut malformed = committee_endpoint_fixture_v1();
+        malformed[3] =
+            Url::parse("http://127.0.0.1:24003/committee").expect("URL without a trailing slash");
+        [("repeated", repeated), ("malformed", malformed)]
+    }
+
+    // Run one call against a recording transport: the requests it sent, and its
+    // error, its success or its panic.
+    fn requests_sent_by_v1(
+        client: &Client,
+        call: impl FnOnce(&Client) -> Result<()>,
+    ) -> (usize, String) {
+        let requests: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        let empty = Response::builder()
+            .status(StatusCode::OK)
+            .body(Vec::new())
+            .expect("empty response");
+        let outcome = with_mock_http(respond_with(&requests, empty), |transport| {
+            let client = client.clone().with_test_http_transport(transport);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&client)))
+        });
+        let outcome = match outcome {
+            Err(_) => "panicked".to_owned(),
+            Ok(Ok(())) => "succeeded".to_owned(),
+            Ok(Err(error)) => format!("{error:#}"),
+        };
+        (requests.lock().expect("request log").len(), outcome)
+    }
+
+    #[test]
+    fn fresh_collectors_refuse_an_invalid_endpoint_list_before_any_request() {
+        let client = client_with_base_url(base_url());
+        let (material, _) = availability_material_fixture_v1(&client.network_id, &client.account);
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let leg = &barrier.manifest.legs[0];
+        let (authority, _) = finalization_authority_v1(leg.route, 0);
+        let mut outcomes = Vec::new();
+        for (list, endpoints) in invalid_committee_endpoint_lists_v1() {
+            outcomes.push((
+                list,
+                "availability",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .certify_private_settlement_leg_availability_v1(&endpoints, &material)
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                list,
+                "Prepare",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .certify_private_settlement_prepare_v1(
+                            &endpoints,
+                            &barrier.manifest,
+                            leg.payload_digest,
+                            &authority,
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                list,
+                "recover or Prepare",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .recover_or_certify_private_settlement_prepare_v1(
+                            &endpoints,
+                            &barrier.manifest,
+                            leg.payload_digest,
+                            &authority,
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                list,
+                "Commit",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .certify_private_settlement_commit_v1(
+                            &endpoints,
+                            leg.payload_digest,
+                            &barrier,
+                            &authority,
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                list,
+                "recover or Commit",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .recover_or_certify_private_settlement_commit_v1(
+                            &endpoints,
+                            leg.payload_digest,
+                            &barrier,
+                            &authority,
+                        )
+                        .map(drop)
+                }),
+            ));
+        }
+        assert!(
+            outcomes.iter().all(|(_, _, (requests, outcome))| {
+                *requests == 0 && outcome.starts_with("private-settlement committee endpoint")
+            }),
+            "{outcomes:#?}"
+        );
+    }
+
+    #[test]
+    fn bundle_entry_points_check_every_leg_endpoint_list_before_any_request() {
+        let client = client_with_base_url(base_url());
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let authorities = barrier
+            .manifest
+            .legs
+            .iter()
+            .map(|leg| finalization_authority_v1(leg.route, leg.ordinal).0)
+            .collect::<Vec<_>>();
+        let mut outcomes = Vec::new();
+        for (list, invalid) in invalid_committee_endpoint_lists_v1() {
+            // The first leg's list is valid; only the later leg's list is not.
+            let matrix = vec![committee_endpoint_fixture_v1(), invalid];
+            assert_eq!(matrix.len(), barrier.manifest.legs.len());
+            outcomes.push((
+                list,
+                "Prepare bundle",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .prepare_private_settlement_bundle_v1(
+                            &matrix,
+                            &barrier.manifest,
+                            &authorities,
+                            &barrier.deltas,
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                list,
+                "recover or Prepare bundle",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .recover_or_prepare_private_settlement_bundle_v1(
+                            &matrix,
+                            &barrier.manifest,
+                            &authorities,
+                            &barrier.deltas,
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                list,
+                "Commit bundle",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .commit_private_settlement_bundle_v1(&matrix, &barrier)
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                list,
+                "recover or Commit bundle",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .recover_or_commit_private_settlement_bundle_v1(&matrix, &barrier)
+                        .map(drop)
+                }),
+            ));
+        }
+        assert!(
+            outcomes.iter().all(|(_, _, (requests, outcome))| {
+                *requests == 0 && outcome.starts_with("private-settlement committee endpoint")
+            }),
+            "{outcomes:#?}"
+        );
     }
 
     #[test]
