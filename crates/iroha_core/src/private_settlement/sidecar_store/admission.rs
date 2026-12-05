@@ -113,6 +113,37 @@ pub fn admit_private_settlement_provisional_upload_v1<'store>(
     })
 }
 
+/// Re-read committed state for an admitted upload right before its write.
+///
+/// Admission reads one committed view and releases it before the durable
+/// write, and a block that commits meanwhile can finalize or abort the
+/// bundle or move the head the leg extends. Called with a fresh view as the
+/// last step before the write, this repeats admission's network check and
+/// committed-state entitlement, so a block committed by then refuses the
+/// write and the share. It writes nothing and verifies no proof.
+///
+/// A block that commits after this view and before the signature is not
+/// seen: committed state is read without being ordered against block
+/// commit. Such a share is unusable, since registration and finalization
+/// refuse a bundle with a committed receipt or abort, and its record stays
+/// charged to its own sponsor until the record's signed retention passes.
+///
+/// # Errors
+///
+/// [`PrivateSettlementSidecarStoreErrorV1::NotAdmissible`] when committed
+/// state no longer entitles the upload to custody.
+pub fn recheck_private_settlement_provisional_upload_v1(
+    state: &StateView<'_>,
+    material: &PrivateSettlementProvisionalLegMaterialV1,
+) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+    if material.manifest.network_id != state.network_id
+        || !committed_state_entitles_upload_v1(state.world(), material)
+    {
+        return Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible);
+    }
+    Ok(())
+}
+
 /// The admission order, with the store precheck and verifier injected.
 ///
 /// The verification step runs for every admission the precheck grants, an
@@ -1105,6 +1136,64 @@ mod tests {
                 "an abort naming {label}"
             );
         }
+    }
+
+    #[test]
+    fn the_write_recheck_refuses_a_bundle_aborted_after_admission() {
+        use crate::{kura::Kura, query::store::LiveQueryStore, state::State};
+        use iroha_model_base::chain::ChainId;
+        let upload = aligned_upload();
+        let material = &upload.material;
+        let state_at = |world, network_id| {
+            State::new_with_chain_and_network_id_for_testing(
+                world,
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+                ChainId::from("private-settlement-upload-recheck"),
+                network_id,
+            )
+        };
+        let (open_world, _) = world_with_pool(&upload, upload.pool.clone());
+        let open = state_at(open_world, material.manifest.network_id);
+        assert_eq!(
+            recheck_private_settlement_provisional_upload_v1(&open.view(), material),
+            Ok(())
+        );
+
+        // The abort commits after admission released its view: the fresh
+        // view at the write refuses the upload.
+        let (mut aborted_world, _) = world_with_pool(&upload, upload.pool.clone());
+        aborted_world.private_settlement_aborts.insert(
+            material.manifest.bundle_id,
+            PrivateSettlementAbortReceiptV1 {
+                version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+                network_id: material.manifest.network_id,
+                bundle_id: material.manifest.bundle_id,
+                manifest_digest: material
+                    .manifest
+                    .manifest_digest()
+                    .expect("provisional manifest digest"),
+                finalized_height: 12,
+                reason: PrivateSettlementAbortReasonV1::ParticipantRejected,
+            },
+        );
+        let aborted = state_at(aborted_world, material.manifest.network_id);
+        assert_eq!(
+            recheck_private_settlement_provisional_upload_v1(&aborted.view(), material),
+            Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible)
+        );
+
+        // A view of another network refuses as admission does.
+        let other_network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed([0x5A; 32])),
+        );
+        assert_ne!(other_network, material.manifest.network_id);
+        let (world, _) = world_with_pool(&upload, upload.pool.clone());
+        let foreign = state_at(world, other_network);
+        assert_eq!(
+            recheck_private_settlement_provisional_upload_v1(&foreign.view(), material),
+            Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible)
+        );
     }
 
     #[test]

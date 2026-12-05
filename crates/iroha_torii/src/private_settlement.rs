@@ -19,7 +19,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use iroha_core::private_settlement::sidecar_store::admit_private_settlement_provisional_upload_v1;
+use iroha_core::private_settlement::sidecar_store::{
+    admit_private_settlement_provisional_upload_v1,
+    recheck_private_settlement_provisional_upload_v1,
+};
 use iroha_core::private_settlement::{
     PrivateSettlementAvailabilityErrorV1, PrivateSettlementAvailabilitySignerV1,
     PrivateSettlementFileSidecarStoreV1, PrivateSettlementPhaseErrorV1,
@@ -2148,7 +2151,8 @@ pub async fn handler_availability_share(
     // `persist_and_sign` writes. Policy, World gates, verification and the
     // stored height all use this job's single committed view. Only a
     // successful verification yields the upload `persist_and_sign` consumes,
-    // so an exact durable retry is verified again as well.
+    // so an exact durable retry is verified again as well, or shares the
+    // store's in-memory verdict for the same verifier input.
     let signed = runtime
         .run_blocking(
             PrivateSettlementPrincipalV1::Account(&authenticated.account),
@@ -2169,9 +2173,15 @@ pub async fn handler_availability_share(
                 };
                 // The committed view is released before the write; the
                 // upload holds its reservation until the write takes it over
-                // or a refusal drops it.
+                // or a refusal drops it. Right before the write, a fresh
+                // committed view repeats the entitlement, so a receipt or
+                // abort committed since admission refuses the write and the
+                // share with 403.
                 signer
-                    .persist_and_sign(upload)
+                    .persist_and_sign(upload, |material| {
+                        let view = worker_app.state.view();
+                        recheck_private_settlement_provisional_upload_v1(&view, material)
+                    })
                     .map_err(map_availability_error)
             },
         )

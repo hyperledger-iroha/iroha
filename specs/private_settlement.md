@@ -691,12 +691,27 @@ The share route runs these steps in order:
    writes nothing.
 4. In the same job, `persist_and_sign` takes the verified upload that step 3
    returned, writes its provisional record and only then signs the share. It
-   accepts no other input. The write repeats the identity and capacity checks
-   under the store lock and takes over exactly that upload's reservation, by
-   digest and ticket. An upload that holds no reservation, because its
-   material was durable at the precheck, is refused with 503
-   `private_settlement_admission_pending` if the record has since been
-   removed and another request now holds the digest or bundle leg.
+   accepts no other input. Its last step before the write takes a fresh
+   committed view and repeats the network check and committed-state
+   entitlement of step 2 below
+   (`recheck_private_settlement_provisional_upload_v1`), so a receipt or
+   abort committed since step 3 released its view refuses the write and the
+   share with 403 `private_settlement_upload_not_admissible`. The write
+   repeats the identity and capacity checks under the store lock and takes
+   over exactly that upload's reservation, by digest and ticket. An upload
+   that holds no reservation, because its material was durable at the
+   precheck, is refused with 503 `private_settlement_admission_pending` if
+   the record has since been removed and another request now holds the
+   digest or bundle leg.
+
+   A block that commits after that fresh view and before the signature is
+   not seen: Torii reads committed state without ordering against block
+   commit, and the store lock does not order against it either, so no local
+   guard closes this window. A share signed in it is unusable, because
+   registration and finalization refuse a bundle with a committed receipt or
+   abort. Its cost is the record: it stays charged to its own sponsor, the
+   only account that may upload for that manifest, until its signed
+   retention passes.
 
 `admit_private_settlement_provisional_upload_v1` runs these checks in order:
 

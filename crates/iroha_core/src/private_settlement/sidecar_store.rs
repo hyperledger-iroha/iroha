@@ -9,7 +9,10 @@
 mod admission;
 mod inventory;
 
-pub use admission::admit_private_settlement_provisional_upload_v1;
+pub use admission::{
+    admit_private_settlement_provisional_upload_v1,
+    recheck_private_settlement_provisional_upload_v1,
+};
 
 #[cfg(test)]
 mod fault_tests;

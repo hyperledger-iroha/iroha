@@ -22,7 +22,7 @@ use iroha_data_model::nexus::{
     PrivateSettlementAuditApprovalAcknowledgementAttestationV1,
     PrivateSettlementAuditorViewAttestationBodyV1, PrivateSettlementAuditorViewAttestationV1,
     PrivateSettlementAvailabilityShareV1, PrivateSettlementCommitteeAuthorityV1,
-    PrivateSettlementSidecarAvailabilityBodyV1,
+    PrivateSettlementProvisionalLegMaterialV1, PrivateSettlementSidecarAvailabilityBodyV1,
 };
 #[cfg(test)]
 use iroha_data_model::nexus::{
@@ -51,8 +51,9 @@ pub enum PrivateSettlementAvailabilityErrorV1 {
     Storage,
     /// The store refused new material before writing it: the sponsor quota
     /// or local capacity is exhausted, the same digest or leg is durable with
-    /// different material, or the same upload is still being admitted.
-    /// Nothing was written and no share was signed.
+    /// different material, the same upload is still being admitted, or
+    /// committed state re-read right before the write no longer entitles the
+    /// upload. Nothing was written and no share was signed.
     #[error("private-settlement availability admission was refused")]
     AdmissionRefused(PrivateSettlementSidecarStoreErrorV1),
 }
@@ -116,14 +117,24 @@ impl PrivateSettlementAvailabilitySignerV1 {
     /// material's four-validator authority. The private key is never returned
     /// or accepted through a request object.
     ///
+    /// `recheck` runs last before the write, with the upload's material. The
+    /// node passes `recheck_private_settlement_provisional_upload_v1` over a
+    /// fresh committed view, so a receipt or abort committed since admission
+    /// refuses the write and the share; a block committed after that view is
+    /// the residual window that function describes.
+    ///
     /// # Errors
     ///
-    /// Rejects invalid/substituted material, a signer outside the roster, or a
-    /// durable-store failure. A refused upload is dropped, which releases its
-    /// reservation.
+    /// Rejects invalid/substituted material, a signer outside the roster, a
+    /// refusal by `recheck` (as [`PrivateSettlementAvailabilityErrorV1::AdmissionRefused`]),
+    /// or a durable-store failure. A refused upload is dropped, which releases
+    /// its reservation.
     pub fn persist_and_sign(
         &self,
         upload: PrivateSettlementVerifiedProvisionalUploadV1<'_>,
+        recheck: impl FnOnce(
+            &PrivateSettlementProvisionalLegMaterialV1,
+        ) -> Result<(), PrivateSettlementSidecarStoreErrorV1>,
     ) -> Result<
         (
             PrivateSettlementSidecarStoreOutcomeV1,
@@ -148,6 +159,7 @@ impl PrivateSettlementAvailabilitySignerV1 {
 
         let body = material.availability_body;
         let authority = material.committee_authority.clone();
+        recheck(material).map_err(PrivateSettlementAvailabilityErrorV1::AdmissionRefused)?;
         let outcome = upload.publish()?;
         // This line is deliberately after the fsync-backed store boundary.
         let signature = Signature::try_new(
@@ -453,9 +465,7 @@ mod tests {
         PrivateSettlementRestrictedSidecarV1, PrivateSettlementSidecarStoreConfigV1,
         tests::{provisional_material_fixture, provisional_record_len, sidecar_fixture},
     };
-    use iroha_data_model::nexus::{
-        PRIVATE_SETTLEMENT_LIFECYCLE_COLLECTING_V1, PrivateSettlementProvisionalLegMaterialV1,
-    };
+    use iroha_data_model::nexus::PRIVATE_SETTLEMENT_LIFECYCLE_COLLECTING_V1;
     use std::{fs, sync::Arc};
 
     /// Admit through the store precheck and its reservation, then persist and
@@ -476,7 +486,7 @@ mod tests {
     > {
         let upload =
             store.admit_provisional_unverified_for_tests(material, authoritative_height)?;
-        signer.persist_and_sign(upload)
+        signer.persist_and_sign(upload, |_| Ok(()))
     }
 
     fn stores(
@@ -702,6 +712,42 @@ mod tests {
                 "a refused upload leaves no provisional record"
             );
         }
+    }
+
+    #[test]
+    fn a_committed_state_refusal_before_the_write_writes_and_signs_nothing() {
+        let fixture = sidecar_fixture();
+        let material = provisional_material_fixture(&fixture);
+        let (temp, stores) = stores(1);
+        let signer = PrivateSettlementAvailabilitySignerV1::new(fixture.validator_keys[0].clone())
+            .expect("roster signer");
+        let upload = stores[0]
+            .admit_provisional_unverified_for_tests(material.clone(), 11)
+            .expect("admitted upload");
+        // A receipt or abort committed after admission: the fresh committed
+        // view refuses the upload as admission would have.
+        let mut rechecked = None;
+        assert_eq!(
+            signer.persist_and_sign(upload, |candidate| {
+                rechecked = Some(candidate.availability_body.payload_digest);
+                Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible)
+            }),
+            Err(PrivateSettlementAvailabilityErrorV1::AdmissionRefused(
+                PrivateSettlementSidecarStoreErrorV1::NotAdmissible
+            ))
+        );
+        assert_eq!(rechecked, Some(material.availability_body.payload_digest));
+        assert!(
+            fs::read_dir(temp.path().join("validator-0"))
+                .expect("store directory")
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().ends_with(".apv1")),
+            "a refused upload leaves no provisional record"
+        );
+        // The refusal dropped the upload and released its reservation.
+        let (outcome, _share) = persist_and_sign_unverified(&signer, &stores[0], material, 11)
+            .expect("a later entitled upload is stored and signed");
+        assert_eq!(outcome, PrivateSettlementSidecarStoreOutcomeV1::Stored);
     }
 
     #[test]
