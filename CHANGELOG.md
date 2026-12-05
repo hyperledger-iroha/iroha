@@ -51,6 +51,14 @@ for commits after the `1.6.0` tag, `1.6.1` for the tagged release).
 
 ### Fixed
 
+- `USE_LIBURSA` build repaired for OpenSSL 3.x: the pinned Ursa
+  commit pulled `openssl-sys 0.9.48`, which cannot parse OpenSSL 3's
+  function-like `OPENSSL_VERSION_NUMBER` macro. Ursa is now pinned to
+  the final archived commit (`c29fdaa`, `openssl-sys 0.9.80`) and the
+  build targets the `libursa/` subcrate explicitly (the repo was
+  reorganized into a sharing-only root package); the two renamed FFI
+  free functions (`ursa_bytebuffer_free`, `ursa_string_free`) are
+  updated in `crypto_provider.cpp` and `bm_ursa_ed25519.cpp`
 - Postgres query executor performance (upstream issue
   `hyperledger-iroha/iroha#1882`): removed a redundant `DISTINCT`
   that forced an extra full sort of the transaction-history result

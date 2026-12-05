@@ -43,14 +43,14 @@ namespace shared_model {
 
       if (!ursa_ed25519_sign(&kMessage, &kPrivateKey, &signature, &err)) {
         // handle error
-        ursa_ed25519_string_free(err.message);
+        ursa_string_free(err.message);
         return {};
       }
 
       std::string hex_signature;
       iroha::bytestringToHexstringAppend(ursaToIrohaBuffer(signature),
                                          hex_signature);
-      ursa_ed25519_bytebuffer_free(signature);
+      ursa_bytebuffer_free(signature);
       return hex_signature;
     }
 
@@ -65,7 +65,7 @@ namespace shared_model {
 
       if (!ursa_ed25519_verify(&kMessage, &kSignature, &kPublicKey, &err)) {
         // handle error
-        ursa_ed25519_string_free(err.message);
+        ursa_string_free(err.message);
         return false;
       } else {
         return true;
@@ -79,7 +79,7 @@ namespace shared_model {
 
       if (!ursa_ed25519_keypair_new(&public_key, &private_key, &err)) {
         // handle error
-        ursa_ed25519_string_free(err.message);
+        ursa_string_free(err.message);
         return Keypair{PublicKeyHexStringView{""sv}, PrivateKey{""}};
       }
 
@@ -91,8 +91,8 @@ namespace shared_model {
       Keypair result(PublicKeyHexStringView{multihash_public_key},
                      PrivateKey{ursaToIrohaBuffer(private_key)});
 
-      ursa_ed25519_bytebuffer_free(public_key);
-      ursa_ed25519_bytebuffer_free(private_key);
+      ursa_bytebuffer_free(public_key);
+      ursa_bytebuffer_free(private_key);
       return result;
     }
 
@@ -108,7 +108,7 @@ namespace shared_model {
       if (!ursa_ed25519_keypair_from_seed(
               &kSeed, &public_key, &private_key, &err)) {
         // handle error
-        ursa_ed25519_string_free(err.message);
+        ursa_string_free(err.message);
         return Keypair{PublicKeyHexStringView{""sv}, PrivateKey{""}};
       }
 
@@ -120,8 +120,8 @@ namespace shared_model {
       Keypair result(PublicKeyHexStringView{multihash_public_key},
                      PrivateKey{ursaToIrohaBuffer(private_key)});
 
-      ursa_ed25519_bytebuffer_free(public_key);
-      ursa_ed25519_bytebuffer_free(private_key);
+      ursa_bytebuffer_free(public_key);
+      ursa_bytebuffer_free(private_key);
       return result;
     }
 
@@ -136,7 +136,7 @@ namespace shared_model {
 
       if (!ursa_ed25519_get_public_key(&ursa_private_key, &public_key, &err)) {
         // handle error
-        ursa_ed25519_string_free(err.message);
+        ursa_string_free(err.message);
         return Keypair{PublicKeyHexStringView{""sv}, PrivateKey{""}};
       }
 
@@ -147,7 +147,7 @@ namespace shared_model {
 
       Keypair result(PublicKeyHexStringView{multihash_public_key}, private_key);
 
-      ursa_ed25519_bytebuffer_free(public_key);
+      ursa_bytebuffer_free(public_key);
       return result;
     }
   }  // namespace crypto
