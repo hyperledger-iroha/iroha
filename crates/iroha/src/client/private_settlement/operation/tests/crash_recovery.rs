@@ -92,6 +92,10 @@ impl Sidecars {
         self.records.lock().unwrap().clone()
     }
 
+    fn seed(&self, leg: usize, member: usize, record: Record) {
+        self.records.lock().unwrap().insert((leg, member), record);
+    }
+
     fn stages_from(&self, first: usize) -> Vec<&'static str> {
         self.requests.lock().unwrap()[first..]
             .iter()
@@ -580,6 +584,44 @@ async fn private_settlement_prepare_resumes_a_crash_between_round_intent_and_pro
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_resume_redistributes_a_prepare_certificate_held_below_quorum() {
+    // Every member staged and voted; the coordinator stopped after one QC handoff per leg.
+    for read_only_first in [false, true] {
+        let (open, transport, sidecars, _) = sidecar_fixture();
+        sidecars.cut("prepare-handoff", 1..4);
+        assert!(open().run(&interrupted_options()).await.is_err());
+        let records = sidecars.records();
+        let mut originals = Vec::new();
+        for leg in 0..2 {
+            originals.push(
+                records[&(leg, 0)]
+                    .prepare
+                    .clone()
+                    .expect("one handoff arrived"),
+            );
+            for member in 0..4 {
+                assert!(records[&(leg, member)].prepared);
+                assert_eq!(records[&(leg, member)].prepare.is_some(), member == 0);
+            }
+        }
+        sidecars.restore();
+        if read_only_first {
+            assert_read_only_recovery_keeps_prepare_pending(&open, &transport, &sidecars).await;
+        }
+        // Register is signed only after three distinct members hold the Prepare QC; Commit
+        // then finds a quorum of members able to sign, so the bundle settles.
+        let records = assert_resume_settles(&open, &transport, &sidecars).await;
+        for (leg, original) in originals.iter().enumerate() {
+            assert_eq!(
+                records[&(leg, 3)].prepare.as_ref(),
+                Some(original),
+                "resume redistributes the original certificate bytes"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_prepare_resume_fails_closed_on_conflicting_leg_custody() {
     let (open, transport, sidecars, _) = sidecar_fixture();
     sidecars.cut("promotion", 0..4);
@@ -603,4 +645,51 @@ async fn private_settlement_prepare_resume_fails_closed_on_conflicting_leg_custo
     );
     assert!(!open().load().unwrap().unwrap().steps[PREPARE].is_done());
     assert_eq!(transport.0.lock().unwrap().submissions, 0);
+}
+
+#[test]
+fn private_settlement_prepare_recovery_reports_a_certificate_only_with_quorum_custody() {
+    let (_, _, sidecars, client) = sidecar_fixture();
+    let request = sidecars.request.clone();
+    let certificates = request
+        .materials()
+        .iter()
+        .map(|material| availability(material, &[0, 1, 2]))
+        .collect::<Vec<_>>();
+    let manifest = request.manifest_with(&certificates).unwrap();
+    let certificate = phase_certificates(
+        &request,
+        &manifest,
+        PrivateSettlementPhaseV1::Prepare,
+        private_settlement_reserved_prepared_digest_v1(),
+    )
+    .remove(0);
+    let material = &request.0.materials[0];
+    for holders in 0..=4 {
+        for member in 0..4 {
+            sidecars.seed(
+                0,
+                member,
+                Record {
+                    manifest: Some(manifest.clone()),
+                    prepared: true,
+                    prepare: (member < holders).then(|| certificate.clone()),
+                    ..Record::default()
+                },
+            );
+        }
+        let recovered = client
+            .recover_private_settlement_prepare_certificate_v1(
+                &request.0.endpoints[0],
+                &manifest,
+                material.payload_digest().unwrap(),
+                &material.committee_authority,
+            )
+            .expect("four bound replies");
+        assert_eq!(
+            recovered.is_some(),
+            holders >= 3,
+            "{holders} holders: a genuine QC alone is not quorum custody"
+        );
+    }
 }

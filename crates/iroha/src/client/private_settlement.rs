@@ -1015,10 +1015,16 @@ enum PrivateSettlementPhaseRecoveryV1<'a> {
 }
 
 /// What one recovery read of a leg's four-member committee established.
+///
+/// A genuine certificate proves only that its body was certified. Durable custody is the
+/// number of distinct roster members whose bound reply carries an equivalent certificate:
+/// a member signs Commit only over its own durable Prepare QC.
 #[derive(Debug)]
 struct PrivateSettlementPhaseCustodyV1 {
     /// Canonical genuine certificate among the bound replies, if any member returned one.
     certificate: Option<PrivateSettlementPhaseCertificateV1>,
+    /// Distinct roster members whose bound reply carries a genuine certificate.
+    holders: usize,
     /// Distinct roster members that returned a valid bound reply, with or without one.
     answered: usize,
     /// Preferred typed admission refusal among the failed reads.
@@ -1039,16 +1045,26 @@ impl PrivateSettlementPhaseCustodyV1 {
         Ok(self)
     }
 
+    /// The recovered certificate only when three distinct members hold it durably.
+    fn quorum_certificate(self) -> Option<PrivateSettlementPhaseCertificateV1> {
+        if self.holders < usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
+            return None;
+        }
+        self.certificate
+    }
+
     /// The read-only resume probe of one Prepare leg; it never changes a member.
     ///
     /// Fewer than three bound replies leave Prepare pending: a member holding only its
     /// provisional upload answers 404 until the journal-bound promotion is repeated, and
     /// only active continuation repeats it. A typed admission refusal is still returned.
+    /// A certificate held by fewer than three members is pending as well: active
+    /// continuation redistributes it before Prepare completes.
     fn into_prepare_probe(self) -> Result<Option<PrivateSettlementPhaseCertificateV1>> {
         if self.answered < usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
             return self.admission.map_or(Ok(None), |cause| Err(cause.into()));
         }
-        Ok(self.certificate)
+        Ok(self.quorum_certificate())
     }
 }
 
@@ -1834,6 +1850,7 @@ impl Client {
         )?;
         let mut recovered: Option<PrivateSettlementPhaseCertificateV1> = None;
         let mut valid_responses = 0_usize;
+        let mut holders = 0_usize;
         let responses = collect_private_settlement_committee_responses_v1(|index| {
             self.private_settlement_phase_certificates_from_v1(
                 &committee_endpoints[index],
@@ -1875,22 +1892,30 @@ impl Client {
                 {
                     continue;
                 }
+                // Every valid certificate certifies this exact body and catalog index, so
+                // all of them are quorum-equivalent: each reply is one distinct holder.
                 retain_canonical_phase_certificate_v1(&mut recovered, candidate);
+                holders += 1;
             }
             valid_responses += 1;
         }
         Ok(PrivateSettlementPhaseCustodyV1 {
             certificate: recovered,
+            holders,
             answered: valid_responses,
             admission,
         })
     }
 
-    /// Recover one exact durable Prepare QC after a coordinator restart.
+    /// Recover one exact Prepare QC whose durable custody holds on a committee quorum.
     ///
     /// At least three endpoints must answer. Quorum-equivalent certificates
     /// over the same body are ordered canonically; their signer-set encodings
-    /// do not alter the normalized complete-bundle digest.
+    /// do not alter the normalized complete-bundle digest. A genuine certificate
+    /// returned by fewer than three distinct roster members yields `None`: those
+    /// members alone cannot sign Commit, which requires each signer's own durable
+    /// Prepare QC. [`Self::recover_or_certify_private_settlement_prepare_v1`]
+    /// redistributes such a certificate.
     ///
     /// # Errors
     ///
@@ -1914,7 +1939,7 @@ impl Client {
                 PrivateSettlementPhaseRecoveryV1::Prepare,
             )?
             .require_answer_quorum()?
-            .certificate)
+            .quorum_certificate())
     }
 
     /// Recover one exact durable Commit QC against an already recovered barrier.
@@ -1996,8 +2021,10 @@ impl Client {
     /// This is the restart-safe counterpart to
     /// [`Self::certify_private_settlement_prepare_v1`]. All four recovery reads
     /// must reach quorum before fresh votes are allowed. A certificate orphaned
-    /// by an interrupted prior handoff can be reused, while another valid
-    /// signer subset over the same body remains logically equivalent.
+    /// by an interrupted prior handoff, even on a single member, is reused and
+    /// redistributed, while another valid signer subset over the same body
+    /// remains logically equivalent. The result is returned only after three
+    /// distinct members report the certificate durably held.
     ///
     /// # Errors
     ///
@@ -2011,12 +2038,16 @@ impl Client {
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseCertificateV1> {
         validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
-        let recovered = self.recover_private_settlement_prepare_certificate_v1(
-            committee_endpoints,
-            manifest,
-            payload_digest,
-            authority,
-        )?;
+        let recovered = self
+            .recover_private_settlement_phase_certificate_v1(
+                committee_endpoints,
+                manifest,
+                payload_digest,
+                authority,
+                PrivateSettlementPhaseRecoveryV1::Prepare,
+            )?
+            .require_answer_quorum()?
+            .certificate;
         self.certify_private_settlement_prepare_with_recovered_v1(
             committee_endpoints,
             manifest,
@@ -4788,22 +4819,40 @@ mod tests {
         assert!(repaired.held.iter().flatten().all(|held| held == &stored));
         // An acknowledgement is not proof of storage: a member that acknowledges
         // without persisting still counts, so three acknowledgements can leave two
-        // stored copies. The reread finds the QC on those two.
-        let round = scripted_phase_round_v1(
-            phase,
-            [
-                Aligned,
-                AcknowledgesWithoutPersisting,
-                Aligned,
-                HandoffFails,
-            ],
-            true,
-        );
-        round
-            .result
-            .as_ref()
-            .unwrap_or_else(|error| panic!("{phase:?}: {error:#}"));
-        assert_eq!(holders(&round), BTreeSet::from([0, 2]));
+        // stored copies. The fresh collector returns the QC. The restart-safe
+        // reread finds it on those two, which completes Commit but not Prepare: a
+        // Commit vote needs the voter's own Prepare QC, so restart-safe Prepare
+        // completes only when three distinct members report holding it.
+        for recover in [false, true] {
+            let round = scripted_phase_round_v1(
+                phase,
+                [
+                    Aligned,
+                    AcknowledgesWithoutPersisting,
+                    Aligned,
+                    HandoffFails,
+                ],
+                recover,
+            );
+            if recover && phase == PrivateSettlementPhaseV1::Prepare {
+                let error = round
+                    .result
+                    .as_ref()
+                    .expect_err("two Prepare holders do not complete Prepare");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("recovered Prepare QC was not durable"),
+                    "{error:#}"
+                );
+            } else {
+                round
+                    .result
+                    .as_ref()
+                    .unwrap_or_else(|error| panic!("{phase:?}: {error:#}"));
+            }
+            assert_eq!(holders(&round), BTreeSet::from([0, 2]));
+        }
         // Torii refusing one handoff with typed admission cannot veto three exact
         // acknowledgements; below three the typed refusal is returned.
         let round = scripted_phase_round_v1(

@@ -139,6 +139,8 @@ pub(super) fn run(
                 // A stop between the durable round intent and promotion leaves members that
                 // answer 404 for provisional-only material. That is pending, not a failure:
                 // active continuation repeats the journal-bound promotion before voting.
+                // A QC held by fewer than three members is pending too; Commit needs three
+                // signers that each hold it, so active continuation redistributes it first.
                 client
                     .recover_private_settlement_phase_certificate_v1(
                         endpoints,
