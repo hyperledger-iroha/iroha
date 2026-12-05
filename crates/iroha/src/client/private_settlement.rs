@@ -143,6 +143,55 @@ impl std::fmt::Display for PrivateSettlementAvailabilityQuorumFailureV1 {
 
 impl std::error::Error for PrivateSettlementAvailabilityQuorumFailureV1 {}
 
+/// Fewer than three distinct, roster-aligned, verified committee votes for one
+/// leg's Prepare or Commit phase.
+///
+/// Its display is exactly `private-settlement phase quorum is unavailable`;
+/// match this type rather than that text. The error source states the
+/// verified-vote count. A typed [`PrivateSettlementAdmissionError`] that
+/// prevented quorum is returned instead of this error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateSettlementPhaseQuorumError {
+    detail: PrivateSettlementPhaseQuorumDetailV1,
+}
+
+impl PrivateSettlementPhaseQuorumError {
+    /// Distinct roster-aligned verified votes that were collected (fewer than three).
+    #[must_use]
+    pub fn verified_votes(&self) -> usize {
+        self.detail.verified_votes
+    }
+}
+
+impl std::fmt::Display for PrivateSettlementPhaseQuorumError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("private-settlement phase quorum is unavailable")
+    }
+}
+
+impl std::error::Error for PrivateSettlementPhaseQuorumError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.detail)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrivateSettlementPhaseQuorumDetailV1 {
+    verified_votes: usize,
+}
+
+impl std::fmt::Display for PrivateSettlementPhaseQuorumDetailV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "verified_votes={}, required_quorum={}",
+            self.verified_votes, PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1
+        )
+    }
+}
+
+impl std::error::Error for PrivateSettlementPhaseQuorumDetailV1 {}
+
 // Responses are in roster (or leg) order. Keep the first equally ranked cause.
 fn preferred_admission<'a>(
     errors: impl Iterator<Item = &'a eyre::Report>,
@@ -993,7 +1042,13 @@ fn canonical_phase_vote_quorum_v1(
 ) -> Result<&[PrivateSettlementPhaseVoteV1]> {
     votes
         .get(..usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1))
-        .ok_or_else(|| eyre!("private-settlement phase quorum is unavailable"))
+        .ok_or_else(|| {
+            eyre::Report::new(PrivateSettlementPhaseQuorumError {
+                detail: PrivateSettlementPhaseQuorumDetailV1 {
+                    verified_votes: votes.len(),
+                },
+            })
+        })
 }
 
 fn validate_prepare_barrier_v1(barrier: &PrivateSettlementPrepareBarrierV1) -> Result<()> {
@@ -1791,8 +1846,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails for a non-four-node roster, fewer than three valid votes, or any
-    /// failed durable certificate handoff.
+    /// Fails for a non-four-node roster, fewer than three valid votes
+    /// ([`PrivateSettlementPhaseQuorumError`] unless an admission refusal
+    /// prevented quorum), or any failed durable certificate handoff.
     pub fn certify_private_settlement_prepare_v1(
         &self,
         committee_endpoints: &[Url],
@@ -2134,7 +2190,8 @@ impl Client {
     /// # Errors
     ///
     /// Fails for incomplete local Prepare persistence, fewer than three exact
-    /// votes, identity substitution, or any failed Commit-QC handoff.
+    /// votes ([`PrivateSettlementPhaseQuorumError`] unless an admission refusal
+    /// prevented quorum), identity substitution, or any failed Commit-QC handoff.
     pub fn certify_private_settlement_commit_v1(
         &self,
         committee_endpoints: &[Url],
@@ -4921,6 +4978,36 @@ mod tests {
             canonical_phase_vote_quorum_v1(&phase_votes_v1(&authority, &keys, &body, &[0, 1],))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn phase_quorum_unavailable_is_a_typed_error_with_a_stable_display() {
+        let (authority, keys, body) = phase_fixture_v1();
+        let error =
+            canonical_phase_vote_quorum_v1(&phase_votes_v1(&authority, &keys, &body, &[0, 1]))
+                .expect_err("two votes are not a quorum");
+        assert_eq!(
+            error.to_string(),
+            "private-settlement phase quorum is unavailable"
+        );
+        assert!(
+            error.downcast_ref::<&'static str>().is_none()
+                && error.downcast_ref::<String>().is_none(),
+            "callers must not have to match the display text"
+        );
+        let typed = error
+            .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+            .expect("typed phase quorum error");
+        assert_eq!(typed.verified_votes(), 2);
+        assert!(format!("{error:#}").contains("verified_votes=2, required_quorum=3"));
+        // The match an integration harness can use on the prepared operation's cause.
+        let wrapped: std::result::Result<(), _> = Err(PrivateSettlementError::Protocol(error));
+        assert!(matches!(
+            &wrapped,
+            Err(PrivateSettlementError::Protocol(cause))
+                if cause.downcast_ref::<PrivateSettlementPhaseQuorumError>().is_some()
+                    && cause.to_string() == "private-settlement phase quorum is unavailable"
+        ));
     }
 
     #[test]
