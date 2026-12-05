@@ -736,24 +736,43 @@ mod request_admission_tests {
                 "private_settlement_upload_not_admissible".to_owned()
             )
         );
-        for (inner, status, code) in [
+        for (inner, status, retry_after, code) in [
             (
                 PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded,
                 StatusCode::TOO_MANY_REQUESTS,
+                None,
                 "private_settlement_sponsor_quota_exceeded",
             ),
             (
                 PrivateSettlementSidecarStoreErrorV1::CapacityExceeded,
                 StatusCode::INSUFFICIENT_STORAGE,
+                None,
                 "private_settlement_capacity_exceeded",
             ),
+            (
+                PrivateSettlementSidecarStoreErrorV1::Conflict,
+                StatusCode::CONFLICT,
+                None,
+                "private_settlement_conflict",
+            ),
+            (
+                PrivateSettlementSidecarStoreErrorV1::AdmissionPending,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1".to_owned()),
+                "private_settlement_admission_pending",
+            ),
         ] {
+            assert_eq!(
+                refusal(map_store_error(inner)).await,
+                (status, retry_after.clone(), code.to_owned()),
+                "the store refusal keeps its typed code"
+            );
             assert_eq!(
                 refusal(map_availability_error(
                     PrivateSettlementAvailabilityErrorV1::AdmissionRefused(inner)
                 ))
                 .await,
-                (status, None, code.to_owned()),
+                (status, retry_after, code.to_owned()),
                 "a refusal from persist_and_sign keeps the store's typed code"
             );
         }
@@ -1448,6 +1467,21 @@ fn map_store_error(error: PrivateSettlementSidecarStoreErrorV1) -> Response {
             StatusCode::FORBIDDEN,
             "private_settlement_upload_not_admissible",
         ),
+        // Another request for the same digest or leg is being admitted; the
+        // retry returns its outcome once it is durable or refused.
+        PrivateSettlementSidecarStoreErrorV1::AdmissionPending => {
+            let mut response = error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "private_settlement_admission_pending",
+            );
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static(
+                    PRIVATE_SETTLEMENT_SHED_RETRY_AFTER_SECONDS_V1,
+                ),
+            );
+            response
+        }
         PrivateSettlementSidecarStoreErrorV1::StoreAlreadyOpen
         | PrivateSettlementSidecarStoreErrorV1::Corrupt
         | PrivateSettlementSidecarStoreErrorV1::Backend => error_response(
@@ -1639,37 +1673,89 @@ fn retention_is_governed_v1(
     expiry_height.checked_add(sidecar_retention_blocks) == Some(retention_until_height)
 }
 
+/// Validate a caller-supplied committee authority, roster proofs of
+/// possession included, against `view`. This is cryptographic work, so it
+/// runs only on the blocking pool under a permit.
 fn committee_authority_is_authoritative(
-    app: &SharedAppState,
+    view: &iroha_core::state::StateView<'_>,
     authority_context_height: u64,
     authority: &iroha_data_model::nexus::PrivateSettlementCommitteeAuthorityV1,
 ) -> bool {
-    let view = app.state.view();
-    validate_private_settlement_committee_authority_v1(&view, authority_context_height, authority)
+    validate_private_settlement_committee_authority_v1(view, authority_context_height, authority)
         .is_ok()
 }
 
+/// Which manifest form a private-settlement route carries.
+///
+/// An availability-share request carries the provisional manifest: every
+/// leg's availability-certificate digest is the reserved zero, because the
+/// committees sign that exact material before any certificate exists. Every
+/// later route (promotion, Prepare, Commit, phase certificates, carrier
+/// submission) carries the final manifest with every certificate digest set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrivateSettlementManifestStageV1 {
+    Provisional,
+    Certified,
+}
+
+/// Structural manifest check for the form `stage` requires.
+fn manifest_shape_admissible_v1(
+    manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
+    stage: PrivateSettlementManifestStageV1,
+) -> bool {
+    match stage {
+        PrivateSettlementManifestStageV1::Provisional => manifest.validate_provisional().is_ok(),
+        PrivateSettlementManifestStageV1::Certified => manifest.validate().is_ok(),
+    }
+}
+
+/// Structural check of share-request material, run before any committed
+/// state or cryptography: every material binding. Provisional material
+/// validates its manifest in the provisional form, so a final manifest fails
+/// here; the share route names its manifest stage only at the phase gate.
+fn share_material_shape_admissible_v1(
+    material: &iroha_data_model::nexus::PrivateSettlementProvisionalLegMaterialV1,
+) -> bool {
+    material.validate().is_ok()
+}
+
+/// Committed height of `view`.
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
+fn view_height_v1(view: &iroha_core::state::StateView<'_>) -> Result<u64, Response> {
+    u64::try_from(view.height()).map_err(|_| {
+        error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "private_settlement_height_unavailable",
+        )
+    })
+}
+
+/// Policy for a promotion upload, evaluated against one committed `view`.
+///
+/// Cheap structural and governed-limit checks run first; the committee
+/// authority, whose roster proofs of possession are cryptographic, last.
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
 )]
 fn validate_upload_policy(
     app: &SharedAppState,
+    view: &iroha_core::state::StateView<'_>,
     request: &PrivateSettlementLegUploadRequestV1,
     stored_at_height: u64,
 ) -> Result<(), Response> {
-    validate_phase_manifest_policy(
+    validate_phase_manifest_policy_at_view(
         app,
+        view,
         &request.manifest,
-        PhaseManifestStageV1::Final,
         stored_at_height,
+        PrivateSettlementManifestStageV1::Certified,
     )?;
-    let config = active_config(app, stored_at_height)?;
-    if !committee_authority_is_authoritative(
-        app,
-        request.manifest.authority_context_height,
-        &request.committee_authority,
-    ) || request.manifest.network_id != app.state.network_id
+    let config = active_config_at_view(stored_at_height, view)?;
+    if request.manifest.network_id != app.state.network_id
         || request.manifest.legs.len() > usize::from(config.max_participants)
         || request
             .manifest
@@ -1689,6 +1775,11 @@ fn validate_upload_policy(
         || !config.permits_padding(request.payload.audit_capsule.padding)
         || request.payload.availability.body.retention_until_height
             < stored_at_height.saturating_add(config.sidecar_retention_blocks)
+        || !committee_authority_is_authoritative(
+            view,
+            request.manifest.authority_context_height,
+            &request.committee_authority,
+        )
     {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -1698,28 +1789,39 @@ fn validate_upload_policy(
     Ok(())
 }
 
+/// Policy for an availability-share request, evaluated against one
+/// committed `view`.
+///
+/// The request carries provisional material, so the manifest is checked in
+/// its provisional form, together with every material binding, before any
+/// committed state is read. The committee authority's cryptographic checks
+/// run last.
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
 )]
 fn validate_availability_share_policy(
     app: &SharedAppState,
+    view: &iroha_core::state::StateView<'_>,
     request: &PrivateSettlementAvailabilityShareRequestV1,
     stored_at_height: u64,
 ) -> Result<(), Response> {
-    validate_phase_manifest_policy(
-        app,
-        &request.material.manifest,
-        PhaseManifestStageV1::Provisional,
-        stored_at_height,
-    )?;
-    let config = active_config(app, stored_at_height)?;
     let material = &request.material;
-    if !committee_authority_is_authoritative(
+    if !share_material_shape_admissible_v1(material) {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "private_settlement_invalid_request",
+        ));
+    }
+    validate_phase_manifest_policy_at_view(
         app,
-        material.manifest.authority_context_height,
-        &material.committee_authority,
-    ) || material.manifest.network_id != app.state.network_id
+        view,
+        &material.manifest,
+        stored_at_height,
+        PrivateSettlementManifestStageV1::Provisional,
+    )?;
+    let config = active_config_at_view(stored_at_height, view)?;
+    if material.manifest.network_id != app.state.network_id
         || material.manifest.legs.len() > usize::from(config.max_participants)
         || material
             .manifest
@@ -1741,7 +1843,11 @@ fn validate_availability_share_policy(
             material.manifest.expiry_height,
             config.sidecar_retention_blocks,
         )
-        || material.validate().is_err()
+        || !committee_authority_is_authoritative(
+            view,
+            material.manifest.authority_context_height,
+            &material.committee_authority,
+        )
     {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -1751,32 +1857,7 @@ fn validate_availability_share_policy(
     Ok(())
 }
 
-/// Manifest form that a sponsor request carries at its point in the protocol.
-///
-/// Availability shares are requested before any committee certificate exists, so
-/// their manifest reserves zero availability-certificate digests for every leg.
-/// Every later request (leg upload, Prepare/Commit votes and certificates, and the
-/// Register-Prepare carrier) binds the final digests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PhaseManifestStageV1 {
-    /// Pre-certification manifest, checked with `validate_provisional`.
-    Provisional,
-    /// Certified manifest, checked with `validate`.
-    Final,
-}
-
-impl PhaseManifestStageV1 {
-    fn validate_structure(
-        self,
-        manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
-    ) -> Result<(), iroha_data_model::nexus::PrivateSettlementValidationError> {
-        match self {
-            Self::Provisional => manifest.validate_provisional(),
-            Self::Final => manifest.validate(),
-        }
-    }
-}
-
+/// Common manifest policy of the phase routes, at a fresh committed view.
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
@@ -1784,11 +1865,32 @@ impl PhaseManifestStageV1 {
 fn validate_phase_manifest_policy(
     app: &SharedAppState,
     manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
-    stage: PhaseManifestStageV1,
     authoritative_height: u64,
+    stage: PrivateSettlementManifestStageV1,
 ) -> Result<(), Response> {
-    let view = app.state.view();
-    let config = active_config_at_view(authoritative_height, &view)?;
+    validate_phase_manifest_policy_at_view(
+        app,
+        &app.state.view(),
+        manifest,
+        authoritative_height,
+        stage,
+    )
+}
+
+/// Common manifest policy: the structural form `stage` requires, the
+/// network, the governed admission window and the sponsor account.
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
+fn validate_phase_manifest_policy_at_view(
+    app: &SharedAppState,
+    view: &iroha_core::state::StateView<'_>,
+    manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
+    authoritative_height: u64,
+    stage: PrivateSettlementManifestStageV1,
+) -> Result<(), Response> {
+    let config = active_config_at_view(authoritative_height, view)?;
     let protocol = view.world().privacy_protocol_policies().get(
         &iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new(
             iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
@@ -1800,7 +1902,7 @@ fn validate_phase_manifest_policy(
     .map_err(|_| private_settlement_unavailable())?;
     let deadline =
         iroha_data_model::privacy::private_settlement_admission_deadline_v1(&policy, protocol);
-    if stage.validate_structure(manifest).is_err()
+    if !manifest_shape_admissible_v1(manifest, stage)
         || manifest.network_id != app.state.network_id
         || config
             .validate_admission(
@@ -1877,6 +1979,13 @@ async fn validate_phase_deadline_blocking_v1(
 }
 
 /// Persist sponsor-authenticated provisional bytes and issue this node's share.
+///
+/// After the sponsor check and the local committee-membership check, every
+/// step that reads committed state, runs cryptography or touches the store
+/// runs on the blocking pool under the sponsor's account permits: first the
+/// request policy, then (after any test-network route control) the
+/// admission, which re-checks the policy if a block landed in between, then
+/// the durable write and the signature.
 pub async fn handler_availability_share(
     State(app): State<SharedAppState>,
     Extension(runtime): Extension<PrivateSettlementToriiRuntimeV1>,
@@ -1889,16 +1998,36 @@ pub async fn handler_availability_share(
     let Ok(signer) = runtime.availability_signer() else {
         return private_settlement_unavailable();
     };
-    let height = match authoritative_height(&app) {
-        Ok(height) => height,
-        Err(response) => return response,
-    };
     if authenticated.account != request.material.manifest.sponsor {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) = validate_availability_share_policy(&app, &request, height) {
-        return response;
+    // A node outside the named committee can never sign; refuse it before
+    // any cryptography, as `persist_and_sign` would after it.
+    if !request
+        .material
+        .committee_authority
+        .validators
+        .iter()
+        .any(|validator| validator == signer.peer_id())
+    {
+        return map_availability_error(PrivateSettlementAvailabilityErrorV1::InvalidSigner);
     }
+    let policy_app = Arc::clone(&app);
+    let (request, height) = match runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                let view = policy_app.state.view();
+                let height = view_height_v1(&view)?;
+                validate_availability_share_policy(&policy_app, &view, &request, height)?;
+                Ok((request, height))
+            },
+        )
+        .await
+    {
+        Ok(checked) => checked,
+        Err(response) => return response,
+    };
     let bundle_id = request.material.manifest.bundle_id;
     #[cfg(feature = "test-network-private-settlement-route-control")]
     if let Err(response) = apply_private_settlement_route_control_v1(
@@ -1913,24 +2042,38 @@ pub async fn handler_availability_share(
     }
     let payload_digest = request.material.availability_body.payload_digest;
     let leg_ordinal = request.material.statement.leg_ordinal;
-    let material = request.material;
     let worker_app = Arc::clone(&app);
-    // Committed-state entitlement, then the exact-size quota and capacity
-    // precheck, then proof verification, all before `persist_and_sign` writes.
+    // Committed-state entitlement, then the store precheck with its quota
+    // and capacity reservation, then proof verification, all before
+    // `persist_and_sign` writes. Policy, World gates, verification and the
+    // stored height all use this job's single committed view.
     let signed = runtime
         .run_blocking(
             PrivateSettlementPrincipalV1::Account(&authenticated.account),
             move || {
-                admit_private_settlement_provisional_upload_v1(
-                    &worker_app.state.view(),
-                    &store,
-                    &material,
-                    height,
-                )
-                .map_err(map_store_error)?;
-                signer
-                    .persist_and_sign(&store, material, height)
-                    .map_err(map_availability_error)
+                let (admission, current) = {
+                    let view = worker_app.state.view();
+                    let current = view_height_v1(&view)?;
+                    if current != height {
+                        validate_availability_share_policy(&worker_app, &view, &request, current)?;
+                    }
+                    let admission = admit_private_settlement_provisional_upload_v1(
+                        &view,
+                        &store,
+                        &request.material,
+                        current,
+                    )
+                    .map_err(map_store_error)?;
+                    (admission, current)
+                };
+                // The committed view is released before the write; the
+                // admission's reservation stays held until the write has
+                // taken it over or failed.
+                let signed = signer
+                    .persist_and_sign(&store, request.material, current)
+                    .map_err(map_availability_error);
+                drop(admission);
+                signed
             },
         )
         .await;
@@ -1976,9 +2119,12 @@ pub async fn handler_prepare_vote(
     if authenticated.account != request.manifest.sponsor {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) =
-        validate_phase_manifest_policy(&app, &request.manifest, PhaseManifestStageV1::Final, height)
-    {
+    if let Err(response) = validate_phase_manifest_policy(
+        &app,
+        &request.manifest,
+        height,
+        PrivateSettlementManifestStageV1::Certified,
+    ) {
         return response;
     }
     if let Err(response) = validate_phase_deadline_blocking_v1(
@@ -2064,8 +2210,8 @@ pub async fn handler_commit_vote(
     if let Err(response) = validate_phase_manifest_policy(
         &app,
         &request.barrier.manifest,
-        PhaseManifestStageV1::Final,
         height,
+        PrivateSettlementManifestStageV1::Certified,
     ) {
         return response;
     }
@@ -2146,9 +2292,12 @@ pub async fn handler_phase_certificate(
     if authenticated.account != request.manifest.sponsor {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) =
-        validate_phase_manifest_policy(&app, &request.manifest, PhaseManifestStageV1::Final, height)
-    {
+    if let Err(response) = validate_phase_manifest_policy(
+        &app,
+        &request.manifest,
+        height,
+        PrivateSettlementManifestStageV1::Certified,
+    ) {
         return response;
     }
     let phase = request.certificate.body.phase;
@@ -2268,6 +2417,11 @@ pub async fn handler_phase_certificates_get(
 }
 
 /// Persist one sponsor-authenticated encrypted leg through restricted DA.
+///
+/// After the sponsor check and the local committee-membership check, the
+/// request policy, whose committee-authority check is cryptographic, runs on
+/// the blocking pool under the sponsor's account permits; the promotion runs
+/// in a second admitted job after any test-network route control.
 pub async fn handler_leg_upload(
     State(app): State<SharedAppState>,
     Extension(runtime): Extension<PrivateSettlementToriiRuntimeV1>,
@@ -2277,16 +2431,39 @@ pub async fn handler_leg_upload(
     let Ok(store) = runtime.store() else {
         return private_settlement_unavailable();
     };
-    let height = match authoritative_height(&app) {
-        Ok(height) => height,
-        Err(response) => return response,
+    // The runtime holds the availability signer whenever it holds a store.
+    let Ok(signer) = runtime.availability_signer() else {
+        return private_settlement_unavailable();
     };
     if authenticated.account != request.manifest.sponsor {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) = validate_upload_policy(&app, &request, height) {
-        return response;
+    // Promotion needs this node's own provisional copy, which exists only if
+    // this node is in the named committee; answer as promotion would.
+    if !request
+        .committee_authority
+        .validators
+        .iter()
+        .any(|validator| validator == signer.peer_id())
+    {
+        return private_settlement_unavailable();
     }
+    let policy_app = Arc::clone(&app);
+    let (request, height) = match runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                let view = policy_app.state.view();
+                let height = view_height_v1(&view)?;
+                validate_upload_policy(&policy_app, &view, &request, height)?;
+                Ok((request, height))
+            },
+        )
+        .await
+    {
+        Ok(checked) => checked,
+        Err(response) => return response,
+    };
     let bundle_id = request.manifest.bundle_id;
     #[cfg(feature = "test-network-private-settlement-route-control")]
     if let Err(response) = apply_private_settlement_route_control_v1(
@@ -2854,8 +3031,13 @@ pub async fn handler_bundle_submit(
     };
     let (max_carrier_bytes, max_participants) = match &carrier {
         ExactPrivateSettlementCarrierV1::RegisterPrepare(register) => {
-            validate_phase_manifest_policy(&app, manifest, PhaseManifestStageV1::Final, height)
-                .map_err(|_| invalid())?;
+            validate_phase_manifest_policy(
+                &app,
+                manifest,
+                height,
+                PrivateSettlementManifestStageV1::Certified,
+            )
+            .map_err(|_| invalid())?;
             let config = active_config(&app, height).map_err(|_| invalid())?;
             let reserved =
                 iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
@@ -3096,6 +3278,80 @@ mod tests {
                 assert!(envelope.details.is_none());
             }
         }
+    }
+
+    /// The share route takes the provisional manifest the SDK and wallet
+    /// emit before any certificate exists; every later route takes the final
+    /// manifest. A mixed manifest passes neither.
+    #[test]
+    fn share_requests_carry_the_provisional_manifest_and_later_routes_the_final_one() {
+        use iroha_core_privacy::privacy_engines::atomic_private_settlement::test_fixtures::{
+            aps_provisional_material_fixture_v1, aps_sidecar_material_fixture_v1,
+        };
+
+        let fixture = aps_sidecar_material_fixture_v1();
+        let parts = &fixture.sidecar;
+        // Before any certificate: the request body exactly as the SDK builds
+        // it (`norito::json::to_vec` of the share request), decoded as Torii's
+        // JSON extractor does.
+        let material = aps_provisional_material_fixture_v1(
+            &parts.manifest,
+            &parts.policy,
+            &parts.authority,
+            &parts.payload,
+        );
+        let sent = PrivateSettlementAvailabilityShareRequestV1 {
+            material: material.clone(),
+        };
+        let body = norito::json::to_vec(&sent).expect("SDK share request encoding");
+        let request: PrivateSettlementAvailabilityShareRequestV1 =
+            norito::json::from_slice(&body).expect("Torii share request decoding");
+        assert_eq!(request, sent);
+        assert!(
+            share_material_shape_admissible_v1(&request.material),
+            "the SDK's first share request passes the share route's shape checks"
+        );
+        assert!(manifest_shape_admissible_v1(
+            &request.material.manifest,
+            PrivateSettlementManifestStageV1::Provisional
+        ));
+        assert!(
+            !manifest_shape_admissible_v1(
+                &request.material.manifest,
+                PrivateSettlementManifestStageV1::Certified
+            ),
+            "a provisional manifest is refused where the final one is due"
+        );
+
+        // After the certificates exist: the final manifest that promotion,
+        // the phase routes and carrier submission carry.
+        assert!(manifest_shape_admissible_v1(
+            &parts.manifest,
+            PrivateSettlementManifestStageV1::Certified
+        ));
+        assert!(!manifest_shape_admissible_v1(
+            &parts.manifest,
+            PrivateSettlementManifestStageV1::Provisional
+        ));
+        let mut final_on_share = material.clone();
+        final_on_share.manifest = parts.manifest.clone();
+        assert!(
+            !share_material_shape_admissible_v1(&final_on_share),
+            "a final manifest is refused on the share route"
+        );
+
+        // One leg certified, the other still reserved.
+        let mut mixed = material.manifest.clone();
+        mixed.legs[0].availability_certificate_digest =
+            parts.manifest.legs[0].availability_certificate_digest;
+        assert!(!manifest_shape_admissible_v1(
+            &mixed,
+            PrivateSettlementManifestStageV1::Provisional
+        ));
+        assert!(!manifest_shape_admissible_v1(
+            &mixed,
+            PrivateSettlementManifestStageV1::Certified
+        ));
     }
 
     fn abort_carrier_manifest_fixture() -> AtomicPrivateSettlementV1 {
@@ -3745,17 +4001,25 @@ mod tests {
         validate_phase_manifest_policy(
             &app,
             &material.manifest,
-            PhaseManifestStageV1::Provisional,
             height,
+            PrivateSettlementManifestStageV1::Provisional,
         )
         .expect("availability shares admit the reserved-zero manifest");
-        validate_phase_manifest_policy(&app, &certified, PhaseManifestStageV1::Final, height)
-            .expect("later phases admit the certified manifest");
+        validate_phase_manifest_policy(
+            &app,
+            &certified,
+            height,
+            PrivateSettlementManifestStageV1::Certified,
+        )
+        .expect("later phases admit the certified manifest");
         for (manifest, stage) in [
-            (&certified, PhaseManifestStageV1::Provisional),
-            (&material.manifest, PhaseManifestStageV1::Final),
+            (&certified, PrivateSettlementManifestStageV1::Provisional),
+            (
+                &material.manifest,
+                PrivateSettlementManifestStageV1::Certified,
+            ),
         ] {
-            let refusal = validate_phase_manifest_policy(&app, manifest, stage, height)
+            let refusal = validate_phase_manifest_policy(&app, manifest, height, stage)
                 .expect_err("a manifest of the other stage is refused");
             assert_eq!(
                 phase_refusal_code(refusal).await,
@@ -3774,7 +4038,8 @@ mod tests {
         let request = PrivateSettlementAvailabilityShareRequestV1 {
             material: material.clone(),
         };
-        let refusal = validate_availability_share_policy(&app, &request, height)
+        assert!(share_material_shape_admissible_v1(&request.material));
+        let refusal = validate_availability_share_policy(&app, &app.state.view(), &request, height)
             .expect_err("unregistered fixture committee");
         assert_eq!(
             phase_refusal_code(refusal).await,
@@ -3783,14 +4048,17 @@ mod tests {
         );
         let mut certified_material = material;
         certified_material.manifest = certified;
+        // The share route checks the material's shape before reading any state, so the
+        // final manifest is refused there, ahead of the phase gate and the committee check.
+        assert!(!share_material_shape_admissible_v1(&certified_material));
         let request = PrivateSettlementAvailabilityShareRequestV1 {
             material: certified_material,
         };
-        let refusal = validate_availability_share_policy(&app, &request, height)
+        let refusal = validate_availability_share_policy(&app, &app.state.view(), &request, height)
             .expect_err("availability shares precede every certificate");
         assert_eq!(
             phase_refusal_code(refusal).await,
-            "private_settlement_phase_rejected"
+            "private_settlement_invalid_request"
         );
     }
 
@@ -3810,14 +4078,19 @@ mod tests {
                 },
             ),
         };
-        let refusal = validate_upload_policy(&app, &upload(material.manifest.clone()), height)
-            .expect_err("uploads follow certification");
+        let refusal = validate_upload_policy(
+            &app,
+            &app.state.view(),
+            &upload(material.manifest.clone()),
+            height,
+        )
+        .expect_err("uploads follow certification");
         assert_eq!(
             phase_refusal_code(refusal).await,
             "private_settlement_phase_rejected"
         );
         // As above, the unregistered fixture committee is refused after the phase gate.
-        let refusal = validate_upload_policy(&app, &upload(certified), height)
+        let refusal = validate_upload_policy(&app, &app.state.view(), &upload(certified), height)
             .expect_err("unregistered fixture committee");
         assert_eq!(
             phase_refusal_code(refusal).await,

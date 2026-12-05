@@ -19,6 +19,8 @@ fn empty_quota_test_state_v1() -> SidecarStoreStateV1 {
         pool_reservations: BTreeMap::new(),
         nullifier_reservations: BTreeMap::new(),
         output_reservations: BTreeMap::new(),
+        pending: BTreeMap::new(),
+        next_pending_ticket: 0,
         canonical_bytes: 0,
         accounting: SidecarAccountingV1::default(),
         poisoned: false,
@@ -219,7 +221,7 @@ fn sidecar_sponsor_quota_refuses_unbound_uploads_and_survives_restart() {
 }
 
 #[test]
-fn sidecar_prepare_binding_returns_the_sponsor_quota_across_restart() {
+fn sidecar_quota_is_returned_by_a_prepare_certificate_not_a_local_vote_across_restart() {
     let first = sidecar_fixture_with_threshold_and_ordinal(1, 0);
     let second = sidecar_fixture_with_threshold_and_ordinal(1, 1);
     let sponsor = first.sidecar.manifest.sponsor.clone();
@@ -241,7 +243,32 @@ fn sidecar_prepare_binding_returns_the_sponsor_quota_across_restart() {
         store.store(second.sidecar.clone()),
         Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded)
     );
+    // Staging the verified leg is what this node does before returning its
+    // own Prepare vote. One vote is not a certificate: the charge stays.
     stage_fixture(&store, &first, first_digest);
+    let voted = store.accounting_v1();
+    assert_eq!(voted.unbound(&sponsor).records, 1);
+    assert_eq!(
+        store.store(second.sidecar.clone()),
+        Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded),
+        "a local Prepare vote does not return the sponsor quota"
+    );
+    drop(store);
+    let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen voted");
+    assert_eq!(store.accounting_v1(), voted);
+
+    // The persisted, verified Prepare certificate ends the charge.
+    store
+        .record_prepare_certificate(
+            first_digest,
+            phase_certificate(
+                &first,
+                PrivateSettlementPhaseV1::Prepare,
+                private_settlement_reserved_prepared_bundle_digest_v1(),
+            ),
+            13,
+        )
+        .expect("durable Prepare QC");
     let prepared = store.accounting_v1();
     assert_eq!(prepared.unbound(&sponsor), SidecarUsageV1::default());
     assert_eq!(
@@ -262,7 +289,7 @@ fn sidecar_prepare_binding_returns_the_sponsor_quota_across_restart() {
 }
 
 #[test]
-fn sidecar_unreferenced_uploads_expire_and_return_their_capacity() {
+fn sidecar_signed_uploads_keep_their_retention_after_expiry_then_return_capacity() {
     let first = sidecar_fixture_with_threshold_and_ordinal(1, 0);
     let second = sidecar_fixture_with_threshold_and_ordinal(1, 1);
     let sponsor = first.sidecar.manifest.sponsor.clone();
@@ -308,14 +335,29 @@ fn sidecar_unreferenced_uploads_expire_and_return_their_capacity() {
         expired.live_records, 1,
         "only the provisional record is live"
     );
+    // Both copies are covered by a share this validator signed, so neither
+    // the manifest expiry nor a terminal lifecycle releases them.
+    assert_eq!(
+        store
+            .prune(expiry + 1)
+            .expect("signed custody outlives expiry"),
+        0
+    );
+    assert_eq!(store.accounting_v1(), expired);
     drop(store);
 
     let reopened = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen");
     assert_eq!(reopened.accounting_v1(), expired);
     assert_eq!(
         reopened
-            .prune(expiry + 1)
-            .expect("reclaim before retention"),
+            .prune(retention)
+            .expect("retain through signed retention"),
+        0
+    );
+    assert_eq!(
+        reopened
+            .prune(retention + 1)
+            .expect("reclaim after signed retention"),
         2
     );
     assert_eq!(reopened.accounting_v1(), SidecarAccountingV1::default());
@@ -327,7 +369,7 @@ fn sidecar_unreferenced_uploads_expire_and_return_their_capacity() {
 }
 
 #[test]
-fn sidecar_bound_material_is_never_reclaimed_before_retention() {
+fn sidecar_staged_material_is_never_reclaimed_before_retention() {
     let fixture = sidecar_fixture();
     let digest = fixture.sidecar.payload_digest();
     let expiry = fixture.sidecar.manifest.expiry_height;

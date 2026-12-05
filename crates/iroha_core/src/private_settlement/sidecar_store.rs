@@ -113,9 +113,13 @@ pub const PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_TOTAL_BYTES_V1: u64 =
 ///
 /// Promotion adds the aggregate availability certificate; the certified
 /// lifecycle adds at most one approval per governed auditor (at most 32), one
-/// verified leg, two phase certificates and two evidence digests. Each of
-/// these is bounded far below this reserve, so a transition never needs
-/// capacity that admission did not already set aside.
+/// verified leg, two phase certificates and two evidence digests. The reserve
+/// is sized for ordinary auditor identities; an approval set with very large
+/// auditor identities (for example multisig controllers) is not proven to fit
+/// it. Growth beyond the reserve is still accepted against the configured
+/// byte total, but never past the hard per-record bound.
+// TODO: bound the worst-case legal growth of a specific record at admission
+// (auditor roster encoding included) and test it with a maximal fixture.
 pub const PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1: u64 = 1024 * 1024;
 /// Maximum canonical bytes of one newly admitted record.
 ///
@@ -281,10 +285,13 @@ mod staged_lock_evidence_tests {
 /// Capacity policy for one durable restricted-sidecar store.
 ///
 /// The totals bound every retained record. The sponsor quotas bound only
-/// material not yet bound to a Prepare: provisional records, collecting and
-/// audited records, and aborted or expired records without a verified leg.
-/// Both are checked when a new upload is admitted and never afterwards, so a
-/// certificate-dependent transition is never refused for capacity.
+/// material whose sponsor charge has not ended: provisional records and
+/// certified records with neither a persisted Prepare certificate nor a
+/// committed finalization, including aborted or expired ones until their
+/// signed retention passes. Both are checked when a new upload is admitted
+/// and never afterwards, so a certificate-dependent transition is never
+/// refused against a configured limit; it remains subject to the hard
+/// per-record bound [`PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrivateSettlementSidecarStoreConfigV1 {
     max_records: usize,
@@ -790,6 +797,10 @@ pub enum PrivateSettlementSidecarStoreErrorV1 {
     /// Same content address or bundle leg was presented with different material.
     #[error("private-settlement restricted sidecar conflicts with durable content")]
     Conflict,
+    /// An upload of the same digest or bundle leg is already being admitted;
+    /// retry once it is durable or refused.
+    #[error("private-settlement upload for this leg is already being admitted")]
+    AdmissionPending,
     /// Missing and unauthorized fetches intentionally share this response.
     #[error("private-settlement restricted sidecar is unavailable")]
     Unavailable,
@@ -1122,14 +1133,18 @@ struct IndexedPrivateSettlementSidecarV1 {
     stored_at_height: u64,
     lifecycle: PrivateSettlementSidecarLifecycleV1,
     lifecycle_height: u64,
-    verified: bool,
+    prepare_certified: bool,
     reservations: Option<PrivateSettlementReservationKeysV1>,
 }
 
 impl IndexedPrivateSettlementSidecarV1 {
-    /// Material never bound to a Prepare: no verified leg and no global receipt.
+    /// Material whose sponsor charge has not ended.
+    ///
+    /// The charge ends only on certified evidence: a verified Prepare
+    /// certificate persisted here, or the committed global receipt that
+    /// finalized the bundle. A local Prepare vote is not such evidence.
     fn unbound(&self) -> bool {
-        !self.verified && self.lifecycle != PrivateSettlementSidecarLifecycleV1::Finalized
+        !self.prepare_certified && self.lifecycle != PrivateSettlementSidecarLifecycleV1::Finalized
     }
 
     /// A record that can still grow by a lifecycle transition.
@@ -1139,13 +1154,11 @@ impl IndexedPrivateSettlementSidecarV1 {
 
     /// Whether `prune` at `authoritative_height` reclaims this record.
     ///
-    /// Terminal records stay until their signed retention height passes.
-    /// Terminal records that never bound a Prepare are reclaimed once the
-    /// manifest expiry passes: no Prepare, Commit or receipt can use them.
+    /// Every certified record here was promoted from provisional material
+    /// this validator signed, so it keeps the retention height of that
+    /// signature: only a terminal record past it is reclaimed.
     fn reclaimable_at(&self, authoritative_height: u64) -> bool {
-        self.lifecycle.is_terminal()
-            && (authoritative_height > self.retention_until_height
-                || (self.unbound() && authoritative_height > self.expiry_height))
+        self.lifecycle.is_terminal() && authoritative_height > self.retention_until_height
     }
 }
 
@@ -1155,7 +1168,73 @@ struct IndexedPrivateSettlementProvisionalSidecarV1 {
     bundle_id: Hash,
     leg_ordinal: u8,
     sponsor: AccountId,
-    expiry_height: u64,
+    retention_until_height: u64,
+}
+
+/// One new upload holding quota and capacity while its proof verifies.
+#[derive(Clone, Debug)]
+struct PendingProvisionalAdmissionV1 {
+    leg_key: (Hash, u8),
+    sponsor: AccountId,
+    canonical_bytes: u64,
+    /// Identifies the admission that holds this entry, so a guard releases
+    /// only its own reservation.
+    ticket: u64,
+}
+
+/// Admission of one provisional upload, from the store precheck to the write.
+///
+/// A new upload holds its sponsor quota, record count, bytes and growth
+/// reserve here while its proof verifies, so concurrent uploads cannot all
+/// pass the last free slot. While it is held, another request for the same
+/// digest or bundle leg is refused with
+/// [`PrivateSettlementSidecarStoreErrorV1::AdmissionPending`]. The provisional
+/// write takes the reservation over; dropping this value releases a
+/// reservation the write did not take, exactly once.
+#[must_use = "dropping the admission releases its reservation before the write"]
+pub struct PrivateSettlementProvisionalAdmissionV1<'store> {
+    store: &'store PrivateSettlementFileSidecarStoreV1,
+    reservation: Option<(Hash, u64)>,
+}
+
+impl PrivateSettlementProvisionalAdmissionV1<'_> {
+    /// Whether this exact upload is already durable here.
+    ///
+    /// Its proof was verified before that write, so admission does not run
+    /// the verifier again and holds no reservation.
+    #[must_use]
+    pub fn already_durable(&self) -> bool {
+        self.reservation.is_none()
+    }
+}
+
+impl fmt::Debug for PrivateSettlementProvisionalAdmissionV1<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PrivateSettlementProvisionalAdmissionV1")
+            .field("reservation", &self.reservation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PrivateSettlementProvisionalAdmissionV1<'_> {
+    fn drop(&mut self) {
+        let Some((digest, ticket)) = self.reservation.take() else {
+            return;
+        };
+        let mut state = self
+            .store
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .pending
+            .get(&digest)
+            .is_some_and(|pending| pending.ticket == ticket)
+        {
+            state.pending.remove(&digest);
+        }
+    }
 }
 
 /// Records and canonical bytes charged to one sponsor.
@@ -1163,6 +1242,15 @@ struct IndexedPrivateSettlementProvisionalSidecarV1 {
 struct SidecarUsageV1 {
     records: usize,
     bytes: u64,
+}
+
+impl SidecarUsageV1 {
+    fn plus(self, other: Self) -> Option<Self> {
+        Some(Self {
+            records: self.records.checked_add(other.records)?,
+            bytes: self.bytes.checked_add(other.bytes)?,
+        })
+    }
 }
 
 /// Admission accounting rebuilt exactly from the index on every open.
@@ -1337,6 +1425,9 @@ struct SidecarStoreStateV1 {
         ),
         Hash,
     >,
+    /// New uploads admitted for proof verification but not yet written.
+    pending: BTreeMap<Hash, PendingProvisionalAdmissionV1>,
+    next_pending_ticket: u64,
     canonical_bytes: u64,
     accounting: SidecarAccountingV1,
     poisoned: bool,
@@ -1511,8 +1602,10 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
         let encoded_len = u64::try_from(encoded.len())
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
-        if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1
-        {
+        // Only the readable bound applies before the identity checks, so an
+        // exact retry of durable custody stays idempotent; the admitted bound
+        // applies to new records below.
+        if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
         }
 
@@ -1541,6 +1634,10 @@ impl PrivateSettlementFileSidecarStoreV1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
         }
         state.inventory.ensure_slot_available()?;
+        // This write takes over the reservation its admission held, so the
+        // bounds below count the record once. The admission guard then finds
+        // no entry of its own to release.
+        state.pending.remove(&digest);
         admit_new_record_v1(
             &state,
             self.config,
@@ -1708,34 +1805,86 @@ impl PrivateSettlementFileSidecarStoreV1 {
     /// Refuse, before proof verification, an upload the write could not admit.
     ///
     /// The record is measured exactly as `store_provisional` would encode it
-    /// at `stored_at_height`, so size, quota and capacity refusals all happen
-    /// before the verifier runs. An exact retry of durable content passes so
-    /// idempotent share requests keep working at quota. `store_provisional`
-    /// repeats the binding check under the same lock as the write, because
-    /// another upload may be admitted between the two.
+    /// at `stored_at_height`. An upload whose full material is already durable
+    /// here passes without a reservation, so idempotent share requests keep
+    /// working at quota and skip the verifier. A digest or bundle leg durable
+    /// with different material is refused as a conflict, and one already
+    /// being admitted as pending. A new upload then reserves its quota and
+    /// capacity until the returned admission is dropped or the write takes
+    /// it over. `store_provisional` repeats the binding checks under the same
+    /// lock as the write.
     fn precheck_provisional_admission_v1(
         &self,
         material: &PrivateSettlementProvisionalLegMaterialV1,
         stored_at_height: u64,
-    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
-        let digest = material.availability_body.payload_digest;
+    ) -> Result<PrivateSettlementProvisionalAdmissionV1<'_>, PrivateSettlementSidecarStoreErrorV1>
+    {
         let candidate =
             DurablePrivateSettlementProvisionalSidecarV1::new(material.clone(), stored_at_height);
+        let digest = candidate.payload_digest();
+        let leg_key = candidate.leg_key();
         let encoded_len = norito::canonical_frame_len(&candidate)
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
             .and_then(|len| {
                 u64::try_from(len)
                     .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)
             })?;
-        let state = self
+        let mut state = self
             .state
             .lock()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         ensure_healthy_v1(&state)?;
-        if state.provisional_index.contains_key(&digest) || state.index.contains_key(&digest) {
-            return Ok(());
+        if state.provisional_index.contains_key(&digest) {
+            let durable = self.read_provisional_record_v1(digest)?;
+            return if durable.material == candidate.material {
+                Ok(PrivateSettlementProvisionalAdmissionV1 {
+                    store: self,
+                    reservation: None,
+                })
+            } else {
+                Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+            };
         }
-        admit_new_record_v1(&state, self.config, &material.manifest.sponsor, encoded_len)
+        if state.index.contains_key(&digest) {
+            let durable = self.read_record_v1(digest)?;
+            return if final_matches_provisional_v1(&durable.sidecar, &candidate) {
+                Ok(PrivateSettlementProvisionalAdmissionV1 {
+                    store: self,
+                    reservation: None,
+                })
+            } else {
+                Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+            };
+        }
+        if state.provisional_by_leg.contains_key(&leg_key) || state.by_leg.contains_key(&leg_key) {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
+        }
+        if state.pending.contains_key(&digest)
+            || state
+                .pending
+                .values()
+                .any(|pending| pending.leg_key == leg_key)
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending);
+        }
+        admit_new_record_v1(&state, self.config, &material.manifest.sponsor, encoded_len)?;
+        let ticket = state.next_pending_ticket;
+        state.next_pending_ticket = ticket
+            .checked_add(1)
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Backend)?;
+        state.pending.insert(
+            digest,
+            PendingProvisionalAdmissionV1 {
+                leg_key,
+                sponsor: material.manifest.sponsor.clone(),
+                canonical_bytes: encoded_len,
+                ticket,
+            },
+        );
+        Ok(PrivateSettlementProvisionalAdmissionV1 {
+            store: self,
+            reservation: Some((digest, ticket)),
+        })
     }
 
     #[cfg(test)]
@@ -2952,14 +3101,16 @@ impl PrivateSettlementFileSidecarStoreV1 {
         Ok(())
     }
 
-    /// Reclaim records that no Prepare, Commit or receipt can still use.
+    /// Reclaim records whose signed retention height has passed.
     ///
-    /// Certified collecting, audited, prepared, and commit-certified records
-    /// are never pruned. Terminal records are removed once their signed
-    /// retention height passes; terminal records without a verified leg that
-    /// did not finalize are removed once the manifest expiry passes.
-    /// Unpromoted provisional records are removed once the manifest expiry
-    /// passes, because neither promotion nor Prepare can use them afterwards.
+    /// This validator signs an availability share only after the material is
+    /// durable here, and the store does not record whether a share left the
+    /// node, so every record is treated as covered by a retention commitment
+    /// this validator signed. Certified collecting, audited, prepared, and
+    /// commit-certified records are never pruned. Terminal certified records
+    /// and unpromoted provisional records are removed only once the
+    /// `retention_until_height` of their signed availability body passes,
+    /// whatever their lifecycle or the manifest expiry.
     ///
     /// # Errors
     ///
@@ -3008,7 +3159,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .provisional_index
             .iter()
             .filter_map(|(digest, metadata)| {
-                (authoritative_height > metadata.expiry_height).then_some(*digest)
+                (authoritative_height > metadata.retention_until_height).then_some(*digest)
             })
             .collect::<Vec<_>>();
         for digest in provisional_candidates {
@@ -3292,15 +3443,37 @@ fn admit_new_record_v1(
     if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1 {
         return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
     }
-    let usage = state.accounting.unbound(sponsor);
-    let within_quota = usage
-        .records
-        .checked_add(1)
-        .is_some_and(|records| records <= config.max_unbound_records_per_sponsor)
-        && usage
-            .bytes
-            .checked_add(encoded_len)
-            .is_some_and(|bytes| bytes <= config.max_unbound_bytes_per_sponsor);
+    let this = SidecarUsageV1 {
+        records: 1,
+        bytes: encoded_len,
+    };
+    // Uploads admitted for proof verification but not yet written hold their
+    // share of every bound, as if already stored.
+    let mut pending_sponsor = SidecarUsageV1::default();
+    let mut pending_total = SidecarUsageV1::default();
+    for pending in state.pending.values() {
+        let usage = SidecarUsageV1 {
+            records: 1,
+            bytes: pending.canonical_bytes,
+        };
+        pending_total = pending_total
+            .plus(usage)
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        if pending.sponsor == *sponsor {
+            pending_sponsor = pending_sponsor
+                .plus(usage)
+                .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        }
+    }
+    let within_quota = state
+        .accounting
+        .unbound(sponsor)
+        .plus(pending_sponsor)
+        .and_then(|usage| usage.plus(this))
+        .is_some_and(|usage| {
+            usage.records <= config.max_unbound_records_per_sponsor
+                && usage.bytes <= config.max_unbound_bytes_per_sponsor
+        });
     if !within_quota {
         return Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded);
     }
@@ -3308,19 +3481,22 @@ fn admit_new_record_v1(
         .index
         .len()
         .checked_add(state.provisional_index.len())
+        .and_then(|count| count.checked_add(pending_total.records))
         .and_then(|count| count.checked_add(1))
         .filter(|count| *count <= config.max_records)
         .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
     let reserve = state
         .accounting
         .live_records
-        .checked_add(1)
+        .checked_add(pending_total.records)
+        .and_then(|live| live.checked_add(1))
         .and_then(|live| u64::try_from(live).ok())
         .and_then(|live| live.checked_mul(PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1))
         .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
     state
         .canonical_bytes
-        .checked_add(encoded_len)
+        .checked_add(pending_total.bytes)
+        .and_then(|bytes| bytes.checked_add(encoded_len))
         .and_then(|bytes| bytes.checked_add(reserve))
         .filter(|bytes| *bytes <= config.max_total_bytes)
         .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
@@ -3392,7 +3568,7 @@ fn insert_provisional_index_v1(
             bundle_id: leg_key.0,
             leg_ordinal: leg_key.1,
             sponsor: sponsor.clone(),
-            expiry_height: record.material.manifest.expiry_height,
+            retention_until_height: record.material.availability_body.retention_until_height,
         },
     );
     state.provisional_by_leg.insert(leg_key, digest);
@@ -3628,7 +3804,7 @@ fn indexed_metadata_v1(
         stored_at_height: record.sidecar.stored_at_height,
         lifecycle: record.lifecycle,
         lifecycle_height: record.lifecycle_height,
-        verified: record.verified_leg.is_some(),
+        prepare_certified: record.prepare_certificate.is_some(),
         reservations,
     }
 }
@@ -3840,6 +4016,8 @@ fn load_file_store_v1(
         pool_reservations: BTreeMap::new(),
         nullifier_reservations: BTreeMap::new(),
         output_reservations: BTreeMap::new(),
+        pending: BTreeMap::new(),
+        next_pending_ticket: 0,
         canonical_bytes: 0,
         accounting: SidecarAccountingV1::default(),
         poisoned: false,
@@ -3931,12 +4109,12 @@ fn load_file_store_v1(
         .len()
         .checked_add(state.provisional_index.len())
         .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
-    // Only admission adds records, and it holds the count bound. Bytes grow
-    // after admission through certified transitions, which are never refused
-    // for capacity, so a byte refusal here would strand certificate-dependent
-    // material. A store above its byte total admits nothing new until prune
-    // reclaims space.
-    if record_count > config.max_records {
+    // Only admission adds records, and it enforces the configured bounds.
+    // Open checks only the hard count: an operator who lowers the configured
+    // count or bytes below what the store holds must still be able to read,
+    // reconcile and drain signed custody. Such a store admits nothing new
+    // until prune brings it back under the configured bounds.
+    if record_count > PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 {
         return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
     }
     state.inventory =
@@ -4169,11 +4347,28 @@ pub(crate) mod tests {
         material
     }
 
+    /// Exact canonical length of the provisional record `store_provisional`
+    /// writes for `material` at `stored_at_height`.
+    pub fn provisional_record_len(
+        material: &PrivateSettlementProvisionalLegMaterialV1,
+        stored_at_height: u64,
+    ) -> u64 {
+        u64::try_from(
+            norito::encode_canonical(&DurablePrivateSettlementProvisionalSidecarV1::new(
+                material.clone(),
+                stored_at_height,
+            ))
+            .expect("canonical provisional record")
+            .len(),
+        )
+        .expect("record length fits u64")
+    }
+
     pub fn sidecar_fixture_with_threshold(min_approvals: u8) -> SidecarFixtureV1 {
         sidecar_fixture_with_threshold_and_ordinal(min_approvals, 0)
     }
 
-    fn sidecar_fixture_with_threshold_and_ordinal(
+    pub fn sidecar_fixture_with_threshold_and_ordinal(
         min_approvals: u8,
         ordinal: u8,
     ) -> SidecarFixtureV1 {
@@ -4607,6 +4802,8 @@ pub(crate) mod tests {
             pool_reservations: BTreeMap::new(),
             nullifier_reservations: BTreeMap::new(),
             output_reservations: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            next_pending_ticket: 0,
             canonical_bytes: 0,
             accounting: SidecarAccountingV1::default(),
             poisoned: false,

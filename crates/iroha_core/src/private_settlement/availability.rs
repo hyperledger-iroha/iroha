@@ -48,8 +48,10 @@ pub enum PrivateSettlementAvailabilityErrorV1 {
     /// Exact provisional material could not be made durable.
     #[error("private-settlement availability storage failed")]
     Storage,
-    /// The store refused new material: the sponsor quota or local capacity
-    /// is exhausted. Nothing was written and no share was signed.
+    /// The store refused new material before writing it: the sponsor quota
+    /// or local capacity is exhausted, the same digest or leg is durable with
+    /// different material, or the same upload is still being admitted.
+    /// Nothing was written and no share was signed.
     #[error("private-settlement availability admission was refused")]
     AdmissionRefused(PrivateSettlementSidecarStoreErrorV1),
 }
@@ -58,7 +60,9 @@ impl From<PrivateSettlementSidecarStoreErrorV1> for PrivateSettlementAvailabilit
     fn from(error: PrivateSettlementSidecarStoreErrorV1) -> Self {
         match error {
             PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded
-            | PrivateSettlementSidecarStoreErrorV1::CapacityExceeded => {
+            | PrivateSettlementSidecarStoreErrorV1::CapacityExceeded
+            | PrivateSettlementSidecarStoreErrorV1::Conflict
+            | PrivateSettlementSidecarStoreErrorV1::AdmissionPending => {
                 Self::AdmissionRefused(error)
             }
             _ => Self::Storage,
@@ -442,7 +446,7 @@ mod tests {
     use crate::private_settlement::sidecar_store::{
         PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_TOTAL_BYTES_V1,
         PrivateSettlementRestrictedSidecarV1, PrivateSettlementSidecarStoreConfigV1,
-        tests::{provisional_material_fixture, sidecar_fixture},
+        tests::{provisional_material_fixture, provisional_record_len, sidecar_fixture},
     };
     use iroha_data_model::nexus::PRIVATE_SETTLEMENT_LIFECYCLE_COLLECTING_V1;
     use std::{fs, sync::Arc};
@@ -575,12 +579,27 @@ mod tests {
                 0o600
             );
         }
-        // An unpromoted upload is reclaimed once its manifest expiry passes;
-        // neither promotion nor Prepare can use it afterwards.
+        // The share above promised custody through the signed retention
+        // height, so the upload outlives the manifest expiry.
         let expiry = material.manifest.expiry_height;
-        assert_eq!(stores[0].prune(expiry).expect("retain through expiry"), 0);
+        let retention = material.availability_body.retention_until_height;
+        assert!(expiry < retention);
         assert_eq!(
-            stores[0].prune(expiry + 1).expect("reclaim after expiry"),
+            stores[0]
+                .prune(expiry + 1)
+                .expect("signed custody outlives expiry"),
+            0
+        );
+        assert_eq!(
+            stores[0]
+                .prune(retention)
+                .expect("retain through signed retention"),
+            0
+        );
+        assert_eq!(
+            stores[0]
+                .prune(retention + 1)
+                .expect("prune after retention"),
             1
         );
     }
@@ -590,6 +609,8 @@ mod tests {
         for error in [
             PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded,
             PrivateSettlementSidecarStoreErrorV1::CapacityExceeded,
+            PrivateSettlementSidecarStoreErrorV1::Conflict,
+            PrivateSettlementSidecarStoreErrorV1::AdmissionPending,
         ] {
             assert_eq!(
                 PrivateSettlementAvailabilityErrorV1::from(error),
@@ -599,7 +620,6 @@ mod tests {
         for error in [
             PrivateSettlementSidecarStoreErrorV1::InvalidSidecar,
             PrivateSettlementSidecarStoreErrorV1::NotAdmissible,
-            PrivateSettlementSidecarStoreErrorV1::Conflict,
             PrivateSettlementSidecarStoreErrorV1::Corrupt,
             PrivateSettlementSidecarStoreErrorV1::Backend,
         ] {
@@ -609,32 +629,52 @@ mod tests {
             );
         }
 
-        // A store too small for one record plus its growth reserve refuses
-        // the upload before any file is written or any share is signed.
+        // `new` sets the sponsor quota equal to the totals, and admission
+        // checks the sponsor quota before the global totals. A total equal to
+        // the exact record length fits the sponsor quota but not the record
+        // plus its growth reserve; a 1,024-byte total is below the record
+        // itself (its ML-KEM key alone is 1,184 bytes), so the sponsor quota
+        // refuses it first. Neither writes a file or signs a share.
         let fixture = sidecar_fixture();
         let material = provisional_material_fixture(&fixture);
+        let record_len = provisional_record_len(&material, 11);
+        assert!(record_len > 1024);
         let temp = tempfile::tempdir().expect("temporary parent");
-        let root = temp.path().join("full-store");
-        let store = PrivateSettlementFileSidecarStoreV1::open(
-            &root,
-            PrivateSettlementSidecarStoreConfigV1::new(4, 1024).expect("tiny store"),
-        )
-        .expect("store");
         let signer = PrivateSettlementAvailabilitySignerV1::new(fixture.validator_keys[0].clone())
             .expect("signer");
-        assert_eq!(
-            signer.persist_and_sign(&store, material, 11),
-            Err(PrivateSettlementAvailabilityErrorV1::AdmissionRefused(
-                PrivateSettlementSidecarStoreErrorV1::CapacityExceeded
-            ))
-        );
-        assert!(
-            fs::read_dir(&root)
-                .expect("store directory")
-                .filter_map(Result::ok)
-                .all(|entry| !entry.file_name().to_string_lossy().ends_with(".apv1")),
-            "a refused upload leaves no provisional record"
-        );
+        for (label, total, refusal) in [
+            (
+                "exact-record",
+                record_len,
+                PrivateSettlementSidecarStoreErrorV1::CapacityExceeded,
+            ),
+            (
+                "tiny",
+                1024,
+                PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded,
+            ),
+        ] {
+            let root = temp.path().join(label);
+            let store = PrivateSettlementFileSidecarStoreV1::open(
+                &root,
+                PrivateSettlementSidecarStoreConfigV1::new(4, total).expect("bounded store"),
+            )
+            .expect("store");
+            assert_eq!(
+                signer.persist_and_sign(&store, material.clone(), 11),
+                Err(PrivateSettlementAvailabilityErrorV1::AdmissionRefused(
+                    refusal
+                )),
+                "{label} store"
+            );
+            assert!(
+                fs::read_dir(&root)
+                    .expect("store directory")
+                    .filter_map(Result::ok)
+                    .all(|entry| !entry.file_name().to_string_lossy().ends_with(".apv1")),
+                "a refused upload leaves no provisional record"
+            );
+        }
     }
 
     #[test]

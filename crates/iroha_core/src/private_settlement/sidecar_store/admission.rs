@@ -7,11 +7,15 @@
 //! must extend the current committed head of a governed pool with a fresh,
 //! non-finalized spend whose successor frontier is the one committed state
 //! derives. Every gate reads only committed state and the upload's own bytes;
-//! the sponsor quota precheck follows, and the native proof verifier runs
-//! last. Nothing is written here; `store_provisional` repeats the binding
-//! quota and capacity checks under the store lock.
+//! the store precheck follows (identity, conflict, quota and capacity, with a
+//! reservation held while the proof verifies), and the native proof verifier
+//! runs last. Nothing is written here; `store_provisional` repeats the binding
+//! checks under the store lock and takes the reservation over.
 
-use super::{PrivateSettlementFileSidecarStoreV1, PrivateSettlementSidecarStoreErrorV1};
+use super::{
+    PrivateSettlementFileSidecarStoreV1, PrivateSettlementProvisionalAdmissionV1,
+    PrivateSettlementSidecarStoreErrorV1,
+};
 use crate::{
     privacy_engines::atomic_private_settlement::verify_atomic_private_settlement_intent_v1,
     private_settlement::{
@@ -29,10 +33,14 @@ use iroha_data_model::nexus::{
 /// Decide whether committed state entitles one provisional upload to custody.
 ///
 /// Runs, in order: the material's shape check, the committed-state gates of
-/// the Prepare check against the current head, the sponsor quota and store
-/// capacity precheck, and finally native proof verification at
-/// `authoritative_height`. The caller persists the upload only after this
-/// returns `Ok`.
+/// the Prepare check against the current head, the store precheck, and
+/// finally native proof verification at `authoritative_height`. The caller
+/// passes a `state` view at `authoritative_height`, so the World gates, the
+/// verifier and the stored height describe the same committed block. An
+/// exact upload already durable here skips the verifier: it was verified
+/// before it was written. The caller persists the upload only after this
+/// returns `Ok`, and keeps the returned admission alive until that write
+/// returns, so its reservation covers the whole verification.
 ///
 /// # Errors
 ///
@@ -40,16 +48,20 @@ use iroha_data_model::nexus::{
 ///   material or a proof that does not verify;
 /// - [`PrivateSettlementSidecarStoreErrorV1::NotAdmissible`] when committed
 ///   state does not entitle the upload;
+/// - [`PrivateSettlementSidecarStoreErrorV1::Conflict`] when the digest or
+///   bundle leg is durable here with different material;
+/// - [`PrivateSettlementSidecarStoreErrorV1::AdmissionPending`] while the same
+///   digest or bundle leg is being admitted by another request;
 /// - [`PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded`] or
 ///   [`PrivateSettlementSidecarStoreErrorV1::CapacityExceeded`] when the
 ///   store could not admit it;
 /// - [`PrivateSettlementSidecarStoreErrorV1::Backend`] for a poisoned store.
-pub fn admit_private_settlement_provisional_upload_v1(
+pub fn admit_private_settlement_provisional_upload_v1<'store>(
     state: &StateView<'_>,
-    store: &PrivateSettlementFileSidecarStoreV1,
+    store: &'store PrivateSettlementFileSidecarStoreV1,
     material: &PrivateSettlementProvisionalLegMaterialV1,
     authoritative_height: u64,
-) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+) -> Result<PrivateSettlementProvisionalAdmissionV1<'store>, PrivateSettlementSidecarStoreErrorV1> {
     if material.manifest.network_id != state.network_id {
         return Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible);
     }
@@ -57,7 +69,14 @@ pub fn admit_private_settlement_provisional_upload_v1(
     admit_provisional_upload_with_v1(
         state.world(),
         material,
-        || store.precheck_provisional_admission_v1(material, authoritative_height),
+        || {
+            store
+                .precheck_provisional_admission_v1(material, authoritative_height)
+                .map(|admission| {
+                    let durable = admission.already_durable();
+                    (admission, durable)
+                })
+        },
         || {
             verify_atomic_private_settlement_intent_v1(
                 &material.manifest.proof_intent(),
@@ -71,14 +90,19 @@ pub fn admit_private_settlement_provisional_upload_v1(
     )
 }
 
-fn admit_provisional_upload_with_v1<P, V>(
+/// The admission order, with the store precheck and verifier injected.
+///
+/// `precheck` returns the admission and whether the exact upload is already
+/// durable. A failed verification drops the admission, which releases its
+/// reservation.
+fn admit_provisional_upload_with_v1<A, P, V>(
     world: &WorldView<'_>,
     material: &PrivateSettlementProvisionalLegMaterialV1,
     precheck: P,
     verify_proof: V,
-) -> Result<(), PrivateSettlementSidecarStoreErrorV1>
+) -> Result<A, PrivateSettlementSidecarStoreErrorV1>
 where
-    P: FnOnce() -> Result<(), PrivateSettlementSidecarStoreErrorV1>,
+    P: FnOnce() -> Result<(A, bool), PrivateSettlementSidecarStoreErrorV1>,
     V: FnOnce() -> bool,
 {
     material
@@ -87,11 +111,11 @@ where
     if !committed_state_entitles_upload_v1(world, material) {
         return Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible);
     }
-    precheck()?;
-    if !verify_proof() {
+    let (admission, already_durable) = precheck()?;
+    if !already_durable && !verify_proof() {
         return Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar);
     }
-    Ok(())
+    Ok(admission)
 }
 
 /// The committed-state gates of the Prepare check, evaluated at the current head.
@@ -179,15 +203,21 @@ mod tests {
     use super::*;
     use crate::{
         private_settlement::{
-            global_state::PrivateSettlementFinalizationReferenceV1,
+            global_state::{
+                PrivateSettlementFinalizationReferenceV1, PrivateSettlementOutputRecordV1,
+            },
             sidecar_store::{
                 PrivateSettlementSidecarStoreConfigV1, PrivateSettlementSidecarStoreOutcomeV1,
-                tests::{provisional_material_fixture, sidecar_fixture},
+                tests::{
+                    provisional_material_fixture, sidecar_fixture,
+                    sidecar_fixture_with_threshold_and_ordinal,
+                },
             },
         },
         state::World,
     };
-    use iroha_crypto::Signature;
+    use iroha_crypto::{Algorithm, KeyPair, Signature};
+    use iroha_data_model::account::AccountId;
     use iroha_data_model::nexus::{
         PrivateSettlementPoolGovernanceProjectionV1, PrivateSettlementPoolStateV1,
     };
@@ -206,6 +236,14 @@ mod tests {
     /// Same construction as the committee Prepare tests, so an aligned upload
     /// here is one the committee would accept at Prepare.
     fn aligned_upload() -> AlignedUploadV1 {
+        aligned_upload_with_successor(false)
+    }
+
+    /// As [`aligned_upload`], but with `caller_selected_root` the statement
+    /// and delta name a successor root committed state does not derive. Every
+    /// digest, byte count and certificate is rebound to it, so the material
+    /// stays structurally valid and only the successor comparison refuses it.
+    fn aligned_upload_with_successor(caller_selected_root: bool) -> AlignedUploadV1 {
         let mut restricted = sidecar_fixture();
         let initial_commitments = restricted
             .plaintext
@@ -235,15 +273,20 @@ mod tests {
         let successor = pool
             .successor(&restricted.sidecar.payload.statement.output_commitments)
             .expect("fixture successor frontier");
+        let new_root = if caller_selected_root {
+            other_head.root()
+        } else {
+            successor.root
+        };
         let payload = &mut restricted.sidecar.payload;
         payload.statement.old_epoch = pool.epoch();
         payload.statement.old_root = pool.root();
         payload.statement.new_epoch = successor.epoch;
-        payload.statement.new_root = successor.root;
+        payload.statement.new_root = new_root;
         payload.delta.old_epoch = pool.epoch();
         payload.delta.old_root = pool.root();
         payload.delta.new_epoch = successor.epoch;
-        payload.delta.new_root = successor.root;
+        payload.delta.new_root = new_root;
         payload.delta.statement_digest = payload.statement.digest().expect("statement digest");
         payload.delta.proof_digest = payload.proof_digest();
         restricted.sidecar.manifest.legs[0].delta_digest =
@@ -318,10 +361,12 @@ mod tests {
     }
 
     /// Run admission with counting stand-ins for the precheck and the verifier.
+    ///
+    /// `precheck` is `Ok(already_durable)` or the precheck's refusal.
     fn admit_counting(
         world: &World,
         material: &PrivateSettlementProvisionalLegMaterialV1,
-        precheck: Result<(), PrivateSettlementSidecarStoreErrorV1>,
+        precheck: Result<bool, PrivateSettlementSidecarStoreErrorV1>,
         proof_verifies: bool,
     ) -> (
         Result<(), PrivateSettlementSidecarStoreErrorV1>,
@@ -335,7 +380,7 @@ mod tests {
             material,
             || {
                 prechecks.set(prechecks.get() + 1);
-                precheck
+                precheck.map(|already_durable| ((), already_durable))
             },
             || {
                 verifications.set(verifications.get() + 1);
@@ -350,7 +395,7 @@ mod tests {
         let upload = aligned_upload();
         let (world, _) = world_with_pool(&upload, upload.pool.clone());
         assert_eq!(
-            admit_counting(&world, &upload.material, Ok(()), true),
+            admit_counting(&world, &upload.material, Ok(false), true),
             (Ok(()), 1, 1)
         );
     }
@@ -359,7 +404,7 @@ mod tests {
     fn upload_without_a_governed_pool_is_refused_before_proof_verification() {
         let upload = aligned_upload();
         assert_eq!(
-            admit_counting(&World::default(), &upload.material, Ok(()), true),
+            admit_counting(&World::default(), &upload.material, Ok(false), true),
             (
                 Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible),
                 0,
@@ -373,7 +418,7 @@ mod tests {
         let upload = aligned_upload();
         let (stale_world, _) = world_with_pool(&upload, upload.other_head.clone());
         assert_eq!(
-            admit_counting(&stale_world, &upload.material, Ok(()), true),
+            admit_counting(&stale_world, &upload.material, Ok(false), true),
             (
                 Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible),
                 0,
@@ -391,7 +436,7 @@ mod tests {
             prior_reference(b"prior nullifier bundle"),
         );
         assert_eq!(
-            admit_counting(&nullifier_world, &upload.material, Ok(()), true),
+            admit_counting(&nullifier_world, &upload.material, Ok(false), true),
             (
                 Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible),
                 0,
@@ -406,7 +451,7 @@ mod tests {
             prior_reference(b"prior recipient bundle"),
         );
         assert_eq!(
-            admit_counting(&recipient_world, &upload.material, Ok(()), true),
+            admit_counting(&recipient_world, &upload.material, Ok(false), true),
             (
                 Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible),
                 0,
@@ -419,9 +464,62 @@ mod tests {
         caller_selected.statement.new_epoch = caller_selected.statement.new_epoch.wrapping_add(1);
         let (world, _) = world_with_pool(&upload, upload.pool.clone());
         let (result, prechecks, verifications) =
-            admit_counting(&world, &caller_selected, Ok(()), true);
+            admit_counting(&world, &caller_selected, Ok(false), true);
         assert!(result.is_err(), "a caller-selected successor is refused");
         assert_eq!((prechecks, verifications), (0, 0));
+
+        // The same refusal with every digest rebound to the caller's root:
+        // shape validation passes, so only the successor comparison refuses.
+        let bound = aligned_upload_with_successor(true);
+        bound
+            .material
+            .validate()
+            .expect("a rebound caller-selected successor is well formed");
+        assert_ne!(
+            bound.material.statement.new_root,
+            upload.material.statement.new_root
+        );
+        let (bound_world, _) = world_with_pool(&bound, bound.pool.clone());
+        assert_eq!(
+            admit_counting(&bound_world, &bound.material, Ok(false), true),
+            (
+                Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible),
+                0,
+                0
+            ),
+            "committed state, not the caller, chooses the successor"
+        );
+
+        let (mut output_world, key) = world_with_pool(&upload, upload.pool.clone());
+        output_world.private_settlement_outputs.insert(
+            PrivateSettlementOutputKeyV1 {
+                pool: key,
+                commitment: upload.material.statement.output_commitments[0],
+            },
+            PrivateSettlementOutputRecordV1 {
+                reference: prior_reference(b"prior output bundle"),
+                encrypted_output: upload.material.delta.encrypted_outputs[0].clone(),
+            },
+        );
+        assert_eq!(
+            admit_counting(&output_world, &upload.material, Ok(false), true),
+            (
+                Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible),
+                0,
+                0
+            ),
+            "a finalized output commitment cannot be created again"
+        );
+    }
+
+    #[test]
+    fn exact_durable_retry_is_admitted_without_verifying_again() {
+        let upload = aligned_upload();
+        let (world, _) = world_with_pool(&upload, upload.pool.clone());
+        assert_eq!(
+            admit_counting(&world, &upload.material, Ok(true), false),
+            (Ok(()), 1, 0)
+        );
     }
 
     #[test]
@@ -442,7 +540,7 @@ mod tests {
             )
         );
         assert_eq!(
-            admit_counting(&world, &upload.material, Ok(()), false),
+            admit_counting(&world, &upload.material, Ok(false), false),
             (
                 Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar),
                 1,
@@ -451,8 +549,12 @@ mod tests {
         );
     }
 
+    fn other_leg_material() -> PrivateSettlementProvisionalLegMaterialV1 {
+        provisional_material_fixture(&sidecar_fixture_with_threshold_and_ordinal(1, 1))
+    }
+
     #[test]
-    fn store_precheck_refuses_over_quota_uploads_but_passes_exact_retries() {
+    fn store_precheck_passes_only_exact_durable_retries_and_refuses_conflicts() {
         let upload = aligned_upload();
         let config = PrivateSettlementSidecarStoreConfigV1::default()
             .with_sponsor_quota(1, 1 << 30)
@@ -460,25 +562,130 @@ mod tests {
         let temp = tempfile::tempdir().expect("temporary parent");
         let store = PrivateSettlementFileSidecarStoreV1::open(temp.path().join("precheck"), config)
             .expect("store");
-        store
+        let admission = store
             .precheck_provisional_admission_v1(&upload.material, 11)
             .expect("empty store admits");
+        assert!(!admission.already_durable());
+        // The write takes over the reservation its own admission holds.
         assert_eq!(
             store.store_provisional(upload.material.clone(), 11),
             Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
         );
-        store
-            .precheck_provisional_admission_v1(&upload.material, 11)
-            .expect("an exact retry passes the precheck");
-        // The unaligned fixture is a different upload by the same sponsor.
-        let other = provisional_material_fixture(&sidecar_fixture());
-        assert_ne!(
-            other.availability_body.payload_digest,
+        drop(admission);
+        for height in [11, 12] {
+            assert!(
+                store
+                    .precheck_provisional_admission_v1(&upload.material, height)
+                    .expect("an exact retry passes the precheck")
+                    .already_durable(),
+                "an exact retry at height {height} needs no verification"
+            );
+        }
+        // Same digest, different material outside the digest.
+        let mut substituted = upload.material.clone();
+        substituted.manifest.expiry_height += 1;
+        assert_eq!(
+            substituted.availability_body.payload_digest,
             upload.material.availability_body.payload_digest
         );
         assert_eq!(
-            store.precheck_provisional_admission_v1(&other, 11),
-            Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded)
+            store
+                .precheck_provisional_admission_v1(&substituted, 11)
+                .err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::Conflict)
+        );
+        // A different upload for the same bundle leg.
+        let same_leg = provisional_material_fixture(&sidecar_fixture());
+        assert_ne!(
+            same_leg.availability_body.payload_digest,
+            upload.material.availability_body.payload_digest
+        );
+        assert_eq!(
+            store.precheck_provisional_admission_v1(&same_leg, 11).err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::Conflict)
+        );
+        // Another leg by the same sponsor meets its one-record quota.
+        let other_leg = other_leg_material();
+        assert_eq!(other_leg.manifest.sponsor, upload.material.manifest.sponsor);
+        assert_eq!(
+            store
+                .precheck_provisional_admission_v1(&other_leg, 11)
+                .err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded)
+        );
+    }
+
+    #[test]
+    fn store_precheck_reserves_quota_and_the_last_slot_while_a_proof_verifies() {
+        let upload = aligned_upload();
+        let other_leg = other_leg_material();
+        let mut other_sponsor = other_leg.clone();
+        other_sponsor.manifest.sponsor = AccountId::new(
+            KeyPair::from_seed(vec![0xEE; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        assert_ne!(
+            other_sponsor.manifest.sponsor,
+            upload.material.manifest.sponsor
+        );
+        let temp = tempfile::tempdir().expect("temporary parent");
+
+        let config = PrivateSettlementSidecarStoreConfigV1::default()
+            .with_sponsor_quota(1, 1 << 30)
+            .expect("one-record sponsor quota");
+        let store = PrivateSettlementFileSidecarStoreV1::open(temp.path().join("sponsor"), config)
+            .expect("store");
+        let held = store
+            .precheck_provisional_admission_v1(&upload.material, 11)
+            .expect("first admission reserves");
+        // A concurrent identical request is not verified a second time.
+        assert_eq!(
+            store
+                .precheck_provisional_admission_v1(&upload.material, 11)
+                .err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::AdmissionPending)
+        );
+        // The reservation counts against the sponsor's one-record quota.
+        assert_eq!(
+            store
+                .precheck_provisional_admission_v1(&other_leg, 11)
+                .err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded)
+        );
+        // A refused verification drops the admission and frees the slot.
+        drop(held);
+        let released = store
+            .precheck_provisional_admission_v1(&other_leg, 11)
+            .expect("released reservation");
+        assert!(!released.already_durable());
+        drop(released);
+
+        // Two sponsors racing for the last global slot: only one reserves it.
+        let config =
+            PrivateSettlementSidecarStoreConfigV1::new(1, 1 << 30).expect("one-record store");
+        let store = PrivateSettlementFileSidecarStoreV1::open(temp.path().join("global"), config)
+            .expect("store");
+        let held = store
+            .precheck_provisional_admission_v1(&upload.material, 11)
+            .expect("first admission reserves the last slot");
+        assert_eq!(
+            store
+                .precheck_provisional_admission_v1(&other_sponsor, 11)
+                .err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)
+        );
+        assert_eq!(
+            store.store_provisional(upload.material.clone(), 11),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        drop(held);
+        assert_eq!(
+            store
+                .precheck_provisional_admission_v1(&other_sponsor, 11)
+                .err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded),
+            "the slot is now held by the durable record, counted once"
         );
     }
 
@@ -510,12 +717,14 @@ mod tests {
                 PrivateSettlementSidecarStoreConfigV1::new(4, total).expect("bounded store config");
             let store = PrivateSettlementFileSidecarStoreV1::open(temp.path().join(label), config)
                 .expect("store");
+            let admission = store.precheck_provisional_admission_v1(&upload.material, 11);
             assert_eq!(
-                store.precheck_provisional_admission_v1(&upload.material, 11),
+                admission.as_ref().map(|_| ()).map_err(|error| *error),
                 expected,
                 "{label} byte budget"
             );
-            // The write applies the identical bound, so the two never disagree.
+            // The write applies the identical bound while the admission is
+            // held, counting the record once, so the two never disagree.
             assert_eq!(
                 store
                     .store_provisional(upload.material.clone(), 11)
@@ -523,6 +732,7 @@ mod tests {
                 expected,
                 "{label} byte budget at write"
             );
+            drop(admission);
         }
     }
 }
