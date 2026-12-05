@@ -1483,8 +1483,8 @@ fn map_store_error(error: PrivateSettlementSidecarStoreErrorV1) -> Response {
             StatusCode::INSUFFICIENT_STORAGE,
             "private_settlement_capacity_exceeded",
         ),
-        // Retryable once the sponsor's earlier uploads are bound by a Prepare
-        // or reclaimed after their expiry.
+        // Retryable once the sponsor's earlier uploads receive a Prepare
+        // certificate, finalize, or reach their signed retention height.
         PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded => error_response(
             StatusCode::TOO_MANY_REQUESTS,
             "private_settlement_sponsor_quota_exceeded",

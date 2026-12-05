@@ -128,9 +128,11 @@ pub const PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1: u64 = 1024 * 1024;
 pub const PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1: u64 =
     PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1
         - PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1;
-/// Default number of records one sponsor may hold unbound by a Prepare.
+/// Default number of records one sponsor may hold before a Prepare
+/// certificate or committed finalization ends their charge.
 pub const PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_RECORDS_PER_SPONSOR_V1: usize = 32;
-/// Default canonical bytes one sponsor may hold unbound by a Prepare.
+/// Default canonical bytes one sponsor may hold before a Prepare
+/// certificate or committed finalization ends their charge.
 pub const PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_BYTES_PER_SPONSOR_V1: u64 =
     PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1
         * PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_RECORDS_PER_SPONSOR_V1 as u64;
@@ -328,7 +330,8 @@ impl PrivateSettlementSidecarStoreConfigV1 {
         })
     }
 
-    /// Bound the material one sponsor may hold unbound by a Prepare.
+    /// Bound the material one sponsor may hold before a Prepare certificate
+    /// or committed finalization ends its charge.
     ///
     /// A quota above the matching total never binds before the total does.
     ///
@@ -362,13 +365,15 @@ impl PrivateSettlementSidecarStoreConfigV1 {
         self.max_total_bytes
     }
 
-    /// Maximum records one sponsor may hold unbound by a Prepare.
+    /// Maximum records one sponsor may hold before a Prepare certificate or
+    /// committed finalization ends their charge.
     #[must_use]
     pub const fn max_unbound_records_per_sponsor(self) -> usize {
         self.max_unbound_records_per_sponsor
     }
 
-    /// Maximum canonical bytes one sponsor may hold unbound by a Prepare.
+    /// Maximum canonical bytes one sponsor may hold before a Prepare
+    /// certificate or committed finalization ends their charge.
     #[must_use]
     pub const fn max_unbound_bytes_per_sponsor(self) -> u64 {
         self.max_unbound_bytes_per_sponsor

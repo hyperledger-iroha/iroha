@@ -10360,9 +10360,9 @@ pub struct NexusAtomicPrivateSettlement {
     pub sidecar_max_unbound_bytes_per_sponsor: Option<u64>,
     /// Maximum private-settlement requests of one class doing blocking work at once.
     ///
-    /// Sponsor-account, operator-key and unauthenticated status requests each
-    /// get this many permits. Requests above the bound are shed with a
-    /// retryable response.
+    /// Sponsor-account, operator-key and unauthenticated status and receipt
+    /// requests each get this many permits. Requests above the bound are shed
+    /// with a retryable response.
     #[config(default = "defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS")]
     pub max_inflight_requests: u32,
     /// Maximum private-settlement requests one account may have in flight at once.

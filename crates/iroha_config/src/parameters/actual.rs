@@ -3142,14 +3142,16 @@ pub struct NexusAtomicPrivateSettlement {
     pub sidecar_max_records: NonZeroU32,
     /// Maximum canonical bytes retained by one local sidecar store.
     pub sidecar_max_total_bytes: NonZeroU64,
-    /// Maximum sidecar records one sponsor may hold unbound by a Prepare.
+    /// Maximum sidecar records one sponsor may hold before a Prepare
+    /// certificate or committed finalization ends their charge.
     pub sidecar_max_unbound_records_per_sponsor: NonZeroU32,
-    /// Maximum canonical sidecar bytes one sponsor may hold unbound by a Prepare.
+    /// Maximum canonical sidecar bytes one sponsor may hold before a Prepare
+    /// certificate or committed finalization ends their charge.
     pub sidecar_max_unbound_bytes_per_sponsor: NonZeroU64,
     /// Maximum private-settlement requests of one class doing blocking work at once.
     ///
-    /// Sponsor-account, operator-key and unauthenticated status requests each
-    /// get this many permits.
+    /// Sponsor-account, operator-key and unauthenticated status and receipt
+    /// requests each get this many permits.
     pub max_inflight_requests: NonZeroU32,
     /// Maximum private-settlement requests one account may have in flight at once.
     pub max_inflight_requests_per_account: NonZeroU32,
