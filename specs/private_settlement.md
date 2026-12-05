@@ -779,11 +779,16 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    hands the resulting Prepare QC to every successfully staged responder;
    three exact acknowledgements from distinct configured members complete the
    handoff. An acknowledgement is unsigned public status with no responder
-   signature and no digest of the stored QC. Over authenticated channels to the
-   configured members, and with at most one Byzantine member, three of them
-   mean that at least two honest members persisted the QC; otherwise they are
-   only the coordinator's observation. The QC is valid because of its three
-   member signatures, not because of the acknowledgements.
+   signature and no digest of the stored QC. A member that already retains a
+   quorum-equivalent QC (same phase body and authority-catalog index) keeps it
+   and acknowledges, so its signer bitmap and aggregate signature may differ
+   from the submitted QC. Given authenticated distinct roster peers, at most one
+   Byzantine member and functioning honest storage, three acknowledgements imply
+   that at least two honest responders retained a valid certificate for the
+   same phase body and authority-catalog index at handoff; without
+   authenticated channels they are only the coordinator's observation. The QC
+   is valid because of its three member signatures, not because of the
+   acknowledgements.
    Once every leg has a Prepare QC, the complete Prepare barrier is immutable.
 5. The sponsor submits that complete barrier in one exact
    `RegisterAtomicPrivateSettlementPrepareV1` control carrier through the
@@ -814,7 +819,10 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    complete replicated WSV lock set are live before voting Commit. The canonical
    Commit QC binds the exact complete-bundle digest and is handed to every
    successful responder; three exact acknowledgements complete the handoff,
-   with the limits stated in step 4. Commit certification does not mutate WSV.
+   with the limits stated in step 4: under its assumptions they show that at
+   least two honest responders retained an equivalent Commit QC, not
+   necessarily the submitted encoding. Commit certification does not mutate
+   WSV.
 7. The sponsor signs and submits one carrier containing exactly one
    `FinalizeAtomicPrivateSettlementV1` instruction. The carrier binds the
    sponsor and exact public fee intent and carries the complete certified

@@ -1038,13 +1038,16 @@ fn phase_certificate_acknowledgement_is_valid_v1(
 //
 // An acknowledgement is unsigned and carries only public fields (bundle,
 // payload, leg, phase, lifecycle): no responder signature and no digest of the
-// stored QC. The client therefore learns only that three distinct configured
-// endpoints answered as a member answers after persisting the QC. If each
-// endpoint is authentically its member (an authenticated channel) and at most
-// one member is Byzantine, at least two honest members persisted it; an active
-// network adversary can forge acknowledgements, and no acknowledgement makes a
-// faulty disk keep bytes. The QC's validity rests on its three member
-// signatures, never on this count.
+// stored QC. A member that already stores a quorum-equivalent QC (same phase
+// body and authority-catalog index) keeps it and acknowledges, so the signer
+// bitmap and aggregate signature it retains may differ from the posted QC.
+// Given authenticated distinct roster peers, at most one Byzantine member and
+// functioning honest storage, three acknowledgements imply that at least two
+// honest responders retained a valid certificate for the same phase body and
+// authority-catalog index at handoff. Without authenticated channels they are
+// only the coordinator's observation: an active network adversary can forge
+// them. The QC's validity rests on its three member signatures, never on this
+// count.
 fn require_phase_certificate_handoff_quorum_v1(handoffs: Vec<Result<bool>>) -> Result<()> {
     let acknowledged = handoffs
         .iter()
