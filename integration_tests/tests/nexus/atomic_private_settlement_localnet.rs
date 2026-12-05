@@ -2407,21 +2407,45 @@ fn prove_staged_leg(
         ordinal,
         governed,
         wallet_id,
-        mut owner_material,
+        owner_material,
         statement,
         capsule,
     } = staged;
+    let prepared = prove_staged_leg_material(
+        ordinal,
+        &wallet_id,
+        owner_material,
+        &statement,
+        &capsule,
+        &governed.policy,
+        manifest,
+    )?;
+    Ok(PreparedLeg { governed, prepared })
+}
+
+/// The proving section of [`prove_staged_leg`], shared with the component
+/// measurement, which proves staged legs read from a fixture file and so has
+/// no governed key material. The owner bundle is consumed and must be wiped.
+fn prove_staged_leg_material(
+    ordinal: usize,
+    wallet_id: &str,
+    mut owner_material: Vec<u8>,
+    statement: &PrivateSettlementProofStatementV1,
+    capsule: &iroha_data_model::nexus::PrivateSettlementAuditCapsuleV1,
+    policy: &PrivateSettlementAuditPolicyV1,
+    manifest: &AtomicPrivateSettlementV1,
+) -> Result<AtomicPrivateSettlementPreparedLegV1> {
     let proof_timing = SmokeDiagnosticSpanV1::start(
         SmokeDiagnosticPhaseV1::ProofConstructionWithSelfVerification,
         Some(ordinal),
     );
     let prepared = consume_atomic_private_settlement_wallet_bundle_v1(
         &mut owner_material,
-        &wallet_id,
+        wallet_id,
         manifest,
-        &statement,
-        &capsule,
-        &governed.policy,
+        statement,
+        capsule,
+        policy,
         *manifest.network_id.as_genesis_hash().as_ref(),
         manifest.authority_context_height,
     )?;
@@ -2434,7 +2458,7 @@ fn prove_staged_leg(
         SmokeDiagnosticSpanV1::start(SmokeDiagnosticPhaseV1::PreparedLegCompletion, Some(ordinal));
     let prepared = complete_atomic_private_settlement_prepared_leg_v1(prepared)?;
     completion_timing.complete();
-    Ok(PreparedLeg { governed, prepared })
+    Ok(prepared)
 }
 
 fn provisional_materials(
@@ -4211,6 +4235,13 @@ fn atomic_private_settlement_n3_cold_one_call() -> Result<()> {
 
 /// Output prefix of the three-proof component arm (one line per process).
 const COMPONENT_ARM_SCHEMA_V1: &str = "APS_COMPONENT_ARM_V1";
+/// Output prefix of the component fixture writer (one line per process).
+const COMPONENT_FIXTURE_SCHEMA_V1: &str = "APS_COMPONENT_FIXTURE_V1";
+/// Version of the staged component fixture file layout.
+const COMPONENT_FIXTURE_VERSION_V1: u8 = 1;
+/// Read bound of one staged component fixture file (three owner bundles,
+/// statements, 16 KiB capsules and policies stay far below it).
+const COMPONENT_FIXTURE_MAX_BYTES_V1: u64 = 16 * 1024 * 1024;
 /// Output prefix of the pre-proof manifest size table (one line per N).
 const MANIFEST_SIZE_SCHEMA_V1: &str = "APS_MANIFEST_SIZE_V1";
 /// Fixture heights shared by the component and manifest-size measurements.
@@ -4291,7 +4322,14 @@ fn measurement_routes_v1(participants: usize) -> Result<Vec<PrivateSettlementRou
         .collect()
 }
 
-/// Deterministic N=3 pre-proof manifest and governed legs for one fixture pair.
+/// N=3 pre-proof manifest and governed legs for one fixture pair.
+///
+/// The network id, the routes and every seeded input are fixed by `pair`, but
+/// `governed_legs` draws each auditor encryption key from the hedged
+/// `HybridKeyPair::generate`, which mixes live OS entropy. The audit policy
+/// digests, and with them the bundle id, therefore differ on every call. A
+/// pair is staged once by [`ComponentFixtureV1::stage`] and both arms prove
+/// the fixture file it writes.
 fn component_fixture_v1(pair: u32) -> Result<(AtomicPrivateSettlementV1, Vec<GovernedLeg>)> {
     let network_id = iroha::data_model::NetworkId::from_genesis_hash(
         HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
@@ -4317,7 +4355,9 @@ fn component_fixture_v1(pair: u32) -> Result<(AtomicPrivateSettlementV1, Vec<Gov
 ///
 /// The committee authority digest only enters the capsule AAD, so each leg
 /// binds a distinct deterministic non-zero digest instead of a live roster.
-#[cfg(target_os = "macos")]
+/// Sealing the audit capsule encapsulates to the auditor key through the
+/// hedged hybrid KEM, so the capsule (and the statement that binds its digest)
+/// is also fresh on every call.
 fn stage_component_legs_v1(
     pair: u32,
     manifest: &AtomicPrivateSettlementV1,
@@ -4342,27 +4382,298 @@ fn stage_component_legs_v1(
         .collect()
 }
 
-/// Prove the staged legs in one arm; each result carries its own wall time.
+/// One staged leg exactly as the prover consumes it.
+///
+/// `owner_material` is the leg's owner-only wallet bundle. Its secrets derive
+/// from the public fixture seeds, so the file holding it is a test fixture,
+/// not a wallet; it is still written owner-only.
+#[derive(norito::Encode, norito::Decode)]
+struct ComponentFixtureLegV1 {
+    ordinal: u8,
+    wallet_id: String,
+    owner_material: Vec<u8>,
+    statement: PrivateSettlementProofStatementV1,
+    capsule: iroha_data_model::nexus::PrivateSettlementAuditCapsuleV1,
+    policy: PrivateSettlementAuditPolicyV1,
+}
+
+/// The staged input of one E2 pair. The pair's fixture process stages it
+/// once and writes it to a file; each arm is a fresh process that reads that
+/// file, so both arms prove byte-identical statements, capsules and witnesses.
+#[derive(norito::Encode, norito::Decode)]
+struct ComponentFixtureV1 {
+    version: u8,
+    pair: u32,
+    manifest: AtomicPrivateSettlementV1,
+    legs: Vec<ComponentFixtureLegV1>,
+}
+
+impl ComponentFixtureV1 {
+    /// Stage the pair's three legs: the untimed work of the fixture process.
+    fn stage(pair: u32) -> Result<Self> {
+        let (manifest, governed) = component_fixture_v1(pair)?;
+        let legs = stage_component_legs_v1(pair, &manifest, governed)?
+            .into_iter()
+            .map(|staged| -> Result<ComponentFixtureLegV1> {
+                let StagedLeg {
+                    ordinal,
+                    governed,
+                    wallet_id,
+                    owner_material,
+                    statement,
+                    capsule,
+                } = staged;
+                Ok(ComponentFixtureLegV1 {
+                    ordinal: u8::try_from(ordinal)?,
+                    wallet_id,
+                    owner_material,
+                    statement,
+                    capsule,
+                    policy: governed.policy,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fixture = Self {
+            version: COMPONENT_FIXTURE_VERSION_V1,
+            pair,
+            manifest,
+            legs,
+        };
+        fixture.check(pair)?;
+        Ok(fixture)
+    }
+
+    /// Fail-closed shape and binding checks, applied by the writer and by
+    /// every reader before anything is proved.
+    fn check(&self, pair: u32) -> Result<()> {
+        ensure!(
+            self.version == COMPONENT_FIXTURE_VERSION_V1,
+            "component fixture version {} is not {COMPONENT_FIXTURE_VERSION_V1}",
+            self.version
+        );
+        ensure!(
+            self.pair == pair,
+            "component fixture is for pair {}, not pair {pair}",
+            self.pair
+        );
+        self.manifest.validate()?;
+        ensure!(
+            self.manifest.authority_context_height == MEASUREMENT_AUTHORITY_HEIGHT
+                && self.manifest.expiry_height == MEASUREMENT_EXPIRY_HEIGHT,
+            "component fixture heights differ from the measurement heights"
+        );
+        ensure!(
+            self.legs.len() == PARTICIPANT_COUNT && self.manifest.legs.len() == PARTICIPANT_COUNT,
+            "component fixture must carry exactly {PARTICIPANT_COUNT} legs"
+        );
+        for (ordinal, (leg, commitment)) in self.legs.iter().zip(&self.manifest.legs).enumerate() {
+            leg.statement.validate()?;
+            leg.policy.validate()?;
+            ensure!(
+                usize::from(leg.ordinal) == ordinal
+                    && usize::from(leg.statement.leg_ordinal) == ordinal
+                    && usize::from(commitment.ordinal) == ordinal,
+                "component fixture leg {ordinal} is out of order"
+            );
+            ensure!(
+                leg.statement.network_id == self.manifest.network_id
+                    && leg.statement.bundle_id == self.manifest.bundle_id
+                    && leg.statement.route == commitment.route
+                    && leg.statement.audit_policy_digest == commitment.audit_policy_digest
+                    && leg.policy.policy_digest == commitment.audit_policy_digest,
+                "component fixture leg {ordinal} does not belong to its manifest"
+            );
+        }
+        Ok(())
+    }
+
+    /// The canonical bytes written to, and read back from, the fixture file.
+    fn encode(&self) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        Ok(zeroize::Zeroizing::new(norito::encode_canonical(self)?))
+    }
+
+    /// Decode one fixture for `pair`; only its exact canonical encoding is accepted.
+    fn decode(bytes: &[u8], pair: u32) -> Result<Self> {
+        let fixture: Self = norito::decode_canonical(bytes)?;
+        fixture.check(pair)?;
+        Ok(fixture)
+    }
+
+    /// Each leg's public statement digest, in leg order.
+    fn statement_digests(&self) -> Result<Vec<Hash>> {
+        self.legs
+            .iter()
+            .map(|leg| {
+                leg.statement
+                    .digest()
+                    .wrap_err("digest a component fixture statement")
+            })
+            .collect()
+    }
+}
+
+/// The fixture pair named by `APS_COMPONENT_PAIR` (0 is the declared warm-up).
+fn component_pair_v1(configured: Option<&str>) -> Result<u32> {
+    configured
+        .ok_or_else(|| eyre!("APS_COMPONENT_PAIR must be set"))?
+        .parse()
+        .wrap_err("APS_COMPONENT_PAIR must be a fixture index")
+}
+
+/// The fixture file named by `APS_COMPONENT_FIXTURE`, which must be absolute.
+fn component_fixture_path_v1(configured: Option<std::ffi::OsString>) -> Result<std::path::PathBuf> {
+    let path = std::path::PathBuf::from(
+        configured
+            .ok_or_else(|| eyre!("APS_COMPONENT_FIXTURE must name the pair's fixture file"))?,
+    );
+    ensure!(
+        path.is_absolute(),
+        "APS_COMPONENT_FIXTURE must be an absolute path, got {}",
+        path.display()
+    );
+    Ok(path)
+}
+
+/// Write a staged fixture to a new owner-only file; an existing file is
+/// never replaced.
+fn write_component_fixture_v1(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    let mut file = std::os::unix::fs::OpenOptionsExt::mode(
+        std::fs::OpenOptions::new().write(true).create_new(true),
+        0o600,
+    )
+    .open(path)
+    .wrap_err_with(|| format!("create the component fixture {}", path.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Read one pair's fixture file, require the SHA-256 the runner declared for
+/// the pair, and decode it. Untimed; any mismatch refuses the process before
+/// anything is proved, so an arm that exits 0 proved exactly that file.
+fn read_component_fixture_v1(
+    path: &std::path::Path,
+    declared_sha256: Option<&str>,
+    pair: u32,
+) -> Result<ComponentFixtureV1> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+
+    let declared =
+        declared_sha256.ok_or_else(|| eyre!("APS_COMPONENT_FIXTURE_SHA256 must be set"))?;
+    ensure!(
+        declared.len() == 64
+            && declared
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        "APS_COMPONENT_FIXTURE_SHA256 must be 64 lower-case hex digits"
+    );
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    std::fs::File::open(path)
+        .wrap_err_with(|| format!("open the component fixture {}", path.display()))?
+        .take(COMPONENT_FIXTURE_MAX_BYTES_V1 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        u64::try_from(bytes.len())? <= COMPONENT_FIXTURE_MAX_BYTES_V1,
+        "component fixture {} exceeds {COMPONENT_FIXTURE_MAX_BYTES_V1} bytes",
+        path.display()
+    );
+    let actual = hex::encode(sha2::Sha256::digest(bytes.as_slice()));
+    ensure!(
+        actual == declared,
+        "component fixture {} has SHA-256 {actual}, not the declared {declared}",
+        path.display()
+    );
+    ComponentFixtureV1::decode(&bytes, pair)
+}
+
+/// The `APS_COMPONENT_FIXTURE_V1` line of one written fixture.
+fn component_fixture_line_v1(fixture: &ComponentFixtureV1, bytes: &[u8]) -> Result<String> {
+    use sha2::Digest as _;
+
+    let network_genesis_hash: [u8; 32] = *fixture.manifest.network_id.as_genesis_hash().as_ref();
+    let record = norito::json!({
+        "schema": COMPONENT_FIXTURE_SCHEMA_V1,
+        "pair": (u64::from(fixture.pair)),
+        "process_id": (u64::from(std::process::id())),
+        "fixture_bytes": (u64::try_from(bytes.len())?),
+        "fixture_sha256": (hex::encode(sha2::Sha256::digest(bytes))),
+        "bundle_id": (measurement_hash_hex_v1(&fixture.manifest.bundle_id)),
+        "network_genesis_hash": (hex::encode(network_genesis_hash)),
+        "leg_statement_digest": (fixture
+            .statement_digests()?
+            .iter()
+            .map(measurement_hash_hex_v1)
+            .collect::<Vec<_>>()),
+    });
+    Ok(format!(
+        "{COMPONENT_FIXTURE_SCHEMA_V1} {}",
+        norito::json::to_string(&record)?
+    ))
+}
+
+/// Stage one pair's three legs once (untimed) and write them to the new file
+/// `APS_COMPONENT_FIXTURE`; both arms of the pair prove exactly these bytes.
+fn write_three_proof_component_fixture_v1() -> Result<()> {
+    use std::io::Write as _;
+
+    let pair = component_pair_v1(std::env::var("APS_COMPONENT_PAIR").ok().as_deref())?;
+    let path = component_fixture_path_v1(std::env::var_os("APS_COMPONENT_FIXTURE"))?;
+    let fixture = ComponentFixtureV1::stage(pair)?;
+    let bytes = fixture.encode()?;
+    // What an arm decodes must be what was staged, byte for byte.
+    let decoded = ComponentFixtureV1::decode(&bytes, pair)?;
+    ensure!(
+        decoded.encode()?.as_slice() == bytes.as_slice()
+            && decoded.statement_digests()? == fixture.statement_digests()?,
+        "the component fixture does not survive its own canonical encoding"
+    );
+    write_component_fixture_v1(&path, &bytes)?;
+    let line = component_fixture_line_v1(&fixture, &bytes)?;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+/// Prove the fixture's legs in one arm; each result carries its own wall time.
 #[cfg(target_os = "macos")]
 fn prove_component_legs_v1(
     arm: ComponentArmV1,
-    staged: Vec<StagedLeg>,
+    legs: Vec<ComponentFixtureLegV1>,
     manifest: &AtomicPrivateSettlementV1,
-) -> Result<Vec<(PreparedLeg, u64)>> {
-    let timed = |staged: StagedLeg| -> Result<(PreparedLeg, u64)> {
-        let started = Instant::now();
-        let prepared = prove_staged_leg(staged, manifest)?;
-        Ok((prepared, u64::try_from(started.elapsed().as_nanos())?))
-    };
+) -> Result<Vec<(AtomicPrivateSettlementPreparedLegV1, u64)>> {
+    let timed =
+        |leg: ComponentFixtureLegV1| -> Result<(AtomicPrivateSettlementPreparedLegV1, u64)> {
+            let ComponentFixtureLegV1 {
+                ordinal,
+                wallet_id,
+                owner_material,
+                statement,
+                capsule,
+                policy,
+            } = leg;
+            let started = Instant::now();
+            let prepared = prove_staged_leg_material(
+                usize::from(ordinal),
+                &wallet_id,
+                owner_material,
+                &statement,
+                &capsule,
+                &policy,
+                manifest,
+            )?;
+            Ok((prepared, u64::try_from(started.elapsed().as_nanos())?))
+        };
     match arm {
-        ComponentArmV1::Serial => staged.into_iter().map(&timed).collect(),
+        ComponentArmV1::Serial => legs.into_iter().map(&timed).collect(),
         ComponentArmV1::Concurrent => {
-            let jobs: [StagedLeg; 3] = staged
+            let jobs: [ComponentFixtureLegV1; 3] = legs
                 .try_into()
                 .map_err(|_| eyre!("exactly three staged legs required"))?;
-            collect_three_smoke_phase_jobs_v1(SmokeLegJobPhaseV1::Proof, jobs, |_, staged| {
-                timed(staged)
-            })
+            collect_three_smoke_phase_jobs_v1(SmokeLegJobPhaseV1::Proof, jobs, |_, leg| timed(leg))
         }
     }
 }
@@ -4492,8 +4803,9 @@ impl ComponentArmReportV1 {
     }
 }
 
-/// Stage three N=3 legs untimed, time only their proofs, then verify each proof
-/// with the committee verifier and print one `APS_COMPONENT_ARM_V1` line.
+/// Read the pair's staged fixture untimed, time only the three proofs, then
+/// verify each proof with the committee verifier and print one
+/// `APS_COMPONENT_ARM_V1` line.
 #[cfg(target_os = "macos")]
 fn run_three_proof_component_arm_v1() -> Result<()> {
     use sha2::Digest as _;
@@ -4502,14 +4814,22 @@ fn run_three_proof_component_arm_v1() -> Result<()> {
     let arm = ComponentArmV1::parse(
         &std::env::var("APS_COMPONENT_ARM").wrap_err("APS_COMPONENT_ARM must be set")?,
     )?;
-    let pair: u32 = std::env::var("APS_COMPONENT_PAIR")
-        .wrap_err("APS_COMPONENT_PAIR must be set")?
-        .parse()
-        .wrap_err("APS_COMPONENT_PAIR must be a fixture index")?;
+    let pair = component_pair_v1(std::env::var("APS_COMPONENT_PAIR").ok().as_deref())?;
     let rayon_env_width =
         component_rayon_env_width_v1(std::env::var("RAYON_NUM_THREADS").ok().as_deref())?;
-    let (manifest, governed) = component_fixture_v1(pair)?;
-    let staged = stage_component_legs_v1(pair, &manifest, governed)?;
+    // Staging ran once in the pair's fixture process; this arm and its partner
+    // read the same file, checked against the runner's declared SHA-256.
+    let ComponentFixtureV1 {
+        manifest,
+        legs: staged,
+        ..
+    } = read_component_fixture_v1(
+        &component_fixture_path_v1(std::env::var_os("APS_COMPONENT_FIXTURE"))?,
+        std::env::var("APS_COMPONENT_FIXTURE_SHA256")
+            .ok()
+            .as_deref(),
+        pair,
+    )?;
     let after_staging = component_process_usage_v1()?;
 
     let before_proving = component_process_usage_v1()?;
@@ -4520,22 +4840,22 @@ fn run_three_proof_component_arm_v1() -> Result<()> {
 
     let network_genesis_hash: [u8; 32] = *manifest.network_id.as_genesis_hash().as_ref();
     let mut legs = Vec::with_capacity(proved.len());
-    for (leg, proving_ns) in &proved {
+    for (prepared, proving_ns) in &proved {
         let started = Instant::now();
         let verified =
             iroha_core_privacy::privacy_engines::atomic_private_settlement::verify_atomic_private_settlement_v1(
                 &manifest,
-                &leg.prepared.statement,
+                &prepared.statement,
                 network_genesis_hash,
                 manifest.authority_context_height,
-                &leg.prepared.proof,
+                &prepared.proof,
             );
         let verify_ns = u64::try_from(started.elapsed().as_nanos())?;
         legs.push(ComponentLegReportV1 {
             proving_ns: *proving_ns,
-            proof_bytes: u64::try_from(leg.prepared.proof.len())?,
-            proof_sha256: hex::encode(sha2::Sha256::digest(&leg.prepared.proof)),
-            statement_digest: leg.prepared.delta.statement_digest,
+            proof_bytes: u64::try_from(prepared.proof.len())?,
+            proof_sha256: hex::encode(sha2::Sha256::digest(&prepared.proof)),
+            statement_digest: prepared.delta.statement_digest,
             verify_ns,
             verify_ok: verified.is_ok(),
         });
@@ -4579,6 +4899,19 @@ fn atomic_private_settlement_three_proof_component_arm() -> Result<()> {
         .name("aps-three-proof-component-arm".to_owned())
         .stack_size(TEST_STACK_BYTES)
         .spawn(run_three_proof_component_arm_v1)?;
+    match handle.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[test]
+#[ignore = "measurement: stages one pair's three legs into the fixture file both arms prove"]
+fn atomic_private_settlement_three_proof_component_fixture() -> Result<()> {
+    let handle = thread::Builder::new()
+        .name("aps-three-proof-component-fixture".to_owned())
+        .stack_size(TEST_STACK_BYTES)
+        .spawn(write_three_proof_component_fixture_v1)?;
     match handle.join() {
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
@@ -4669,26 +5002,145 @@ fn component_measurement_inputs_fail_closed() {
             "{rejected:?} must be refused"
         );
     }
-}
-
-#[test]
-fn component_fixture_is_reproducible_per_pair_and_distinct_across_pairs() {
-    let (first, first_legs) = component_fixture_v1(1).expect("pair 1 fixture");
-    let (repeat, repeat_legs) = component_fixture_v1(1).expect("pair 1 repeat");
-    let (other, _) = component_fixture_v1(2).expect("pair 2 fixture");
-    assert_eq!(first, repeat);
-    assert_eq!(first.legs.len(), PARTICIPANT_COUNT);
-    assert_eq!(first_legs.len(), PARTICIPANT_COUNT);
-    for (left, right) in first_legs.iter().zip(&repeat_legs) {
-        assert_eq!(left.route, right.route);
-        assert!(left.policy == right.policy, "policy is reproducible");
+    assert_eq!(component_pair_v1(Some("0")).unwrap(), 0);
+    assert_eq!(component_pair_v1(Some("10")).unwrap(), 10);
+    for rejected in [None, Some(""), Some("-1"), Some("one"), Some(" 1")] {
         assert!(
-            left.governance == right.governance,
-            "governance is reproducible"
+            component_pair_v1(rejected).is_err(),
+            "{rejected:?} must be refused"
         );
     }
-    assert_ne!(first.bundle_id, other.bundle_id);
-    assert_ne!(first.network_id, other.network_id);
+    assert!(component_fixture_path_v1(None).is_err());
+    assert!(component_fixture_path_v1(Some("pair-001.aps-fixture".into())).is_err());
+    assert_eq!(
+        component_fixture_path_v1(Some("/fixtures/pair-001.aps-fixture".into())).unwrap(),
+        std::path::PathBuf::from("/fixtures/pair-001.aps-fixture")
+    );
+}
+
+/// What E2 relies on, across what two fresh arm processes compute.
+///
+/// Staging is not reproducible (the auditor key and the capsule KEM are
+/// hedged with OS entropy), so the arms never stage: the pair's fixture
+/// process stages once and writes a file, and each arm only reads that file
+/// under the runner's declared SHA-256. Two independent reads therefore stand
+/// for the two arms; they must decode to the staged statements byte for byte.
+#[test]
+fn component_fixture_file_gives_both_arms_one_statement_and_pairs_stay_distinct() {
+    use sha2::Digest as _;
+
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let staged = ComponentFixtureV1::stage(1).expect("stage pair 1");
+    let staged_digests = staged
+        .statement_digests()
+        .expect("staged statement digests");
+    assert_eq!(staged_digests.len(), PARTICIPANT_COUNT);
+    let bytes = staged.encode().expect("encode pair 1");
+    let path = directory.path().join("pair-001.aps-fixture");
+    write_component_fixture_v1(&path, &bytes).expect("write pair 1");
+    assert!(
+        write_component_fixture_v1(&path, &bytes).is_err(),
+        "a fixture file is never replaced"
+    );
+    let declared = hex::encode(sha2::Sha256::digest(bytes.as_slice()));
+
+    let serial = read_component_fixture_v1(&path, Some(declared.as_str()), 1)
+        .expect("the serial arm reads the fixture");
+    let concurrent = read_component_fixture_v1(&path, Some(declared.as_str()), 1)
+        .expect("the concurrent arm reads the fixture");
+    for arm in [&serial, &concurrent] {
+        assert_eq!(
+            arm.encode().expect("re-encode").as_slice(),
+            bytes.as_slice()
+        );
+        assert_eq!(arm.manifest, staged.manifest);
+        assert_eq!(
+            arm.statement_digests().expect("arm statement digests"),
+            staged_digests
+        );
+        for leg in &arm.legs {
+            // The owner bundle binds exactly the statement and capsule proved.
+            let inspection = iroha_core_privacy::privacy_engines::atomic_private_settlement::inspect_atomic_private_settlement_wallet_bundle_v1(
+                &leg.owner_material,
+            )
+            .expect("owner bundle");
+            assert_eq!(inspection.wallet_id, leg.wallet_id);
+            assert_eq!(
+                inspection.statement_digest,
+                leg.statement.digest().expect("statement digest")
+            );
+            assert_eq!(
+                inspection.capsule_digest,
+                leg.capsule.digest().expect("capsule digest")
+            );
+        }
+    }
+
+    for rejected in [
+        None,
+        Some("0".repeat(64)),
+        Some(declared.to_uppercase()),
+        Some(declared[..63].to_owned()),
+    ] {
+        assert!(
+            read_component_fixture_v1(&path, rejected.as_deref(), 1).is_err(),
+            "{rejected:?} must be refused"
+        );
+    }
+    assert!(
+        read_component_fixture_v1(&path, Some(declared.as_str()), 2).is_err(),
+        "another pair's index is refused"
+    );
+    let mut changed = bytes.to_vec();
+    let last = changed.len() - 1;
+    changed[last] ^= 1;
+    let changed_path = directory.path().join("changed.aps-fixture");
+    write_component_fixture_v1(&changed_path, &changed).expect("write changed bytes");
+    assert!(
+        read_component_fixture_v1(&changed_path, Some(declared.as_str()), 1).is_err(),
+        "changed bytes are refused"
+    );
+
+    let other = ComponentFixtureV1::stage(2).expect("stage pair 2");
+    assert_ne!(other.manifest.network_id, staged.manifest.network_id);
+    assert_ne!(other.manifest.bundle_id, staged.manifest.bundle_id);
+    let other_digests = other.statement_digests().expect("pair 2 statement digests");
+    assert!(
+        other_digests
+            .iter()
+            .all(|digest| !staged_digests.contains(digest))
+    );
+    assert!(
+        ComponentFixtureV1::decode(&other.encode().expect("encode pair 2"), 1).is_err(),
+        "a pair 2 fixture is not pair 1's"
+    );
+    let line = component_fixture_line_v1(&staged, &bytes).expect("fixture line");
+    let json = line
+        .strip_prefix("APS_COMPONENT_FIXTURE_V1 ")
+        .expect("fixture schema prefix");
+    let norito::json::Value::Object(record) =
+        norito::json::parse_value(json).expect("fixture line is JSON")
+    else {
+        panic!("fixture line is not a JSON object");
+    };
+    assert_eq!(
+        record.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "bundle_id",
+            "fixture_bytes",
+            "fixture_sha256",
+            "leg_statement_digest",
+            "network_genesis_hash",
+            "pair",
+            "process_id",
+            "schema",
+        ]
+    );
+    assert_eq!(
+        record["fixture_sha256"],
+        norito::json::to_value(&declared).unwrap()
+    );
+
     let routes = measurement_routes_v1(16).expect("sixteen measurement routes");
     assert_eq!(routes.len(), 16);
     assert_eq!(
