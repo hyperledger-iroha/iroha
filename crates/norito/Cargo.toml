@@ -166,7 +166,8 @@ node-codec = [
     "parallel-stage1-rayon",
 ]
 simd-accel = []
-compression = []
+# Indexed signed-wire archives train dictionaries through zstd's ZDICT API.
+compression = ["zstd/zdict_builder"]
 gpu-compression = ["compression", "dep:gpuzstd_metal"]
 schema-structural = ["iroha_audio/schema-structural"]
 json = []
