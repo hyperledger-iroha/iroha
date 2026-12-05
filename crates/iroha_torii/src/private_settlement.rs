@@ -3,7 +3,10 @@
 //! The HTTP layer persists only encrypted sidecars, authenticates the bundle
 //! sponsor for uploads, binds auditor access to the exact request-signing key,
 //! and returns explicitly allowlisted projections.  It never accepts or emits
-//! auditor plaintext or private note openings.
+//! auditor plaintext or private note openings.  On every shipping route,
+//! proof verification, signing and sidecar reads and writes run on the
+//! blocking pool under node-local in-flight bounds; excess requests are shed
+//! with typed retryable errors.
 
 #[path = "private_settlement_context.rs"]
 mod context;
@@ -16,6 +19,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use iroha_core::private_settlement::sidecar_store::admit_private_settlement_provisional_upload_v1;
 use iroha_core::private_settlement::{
     PrivateSettlementAvailabilityErrorV1, PrivateSettlementAvailabilitySignerV1,
     PrivateSettlementFileSidecarStoreV1, PrivateSettlementPhaseErrorV1,
@@ -28,6 +32,7 @@ use iroha_core::private_settlement::{
 use iroha_core::state::{StateReadOnly as _, StorageReadOnly as _, WorldReadOnly as _};
 use iroha_crypto::{Hash, PublicKey};
 use iroha_data_model::{
+    account::AccountId,
     isi::private_settlement::{
         AbortAtomicPrivateSettlementV1, FinalizeAtomicPrivateSettlementV1,
         RegisterAtomicPrivateSettlementPrepareV1,
@@ -55,7 +60,13 @@ use iroha_torii_shared::private_settlement_api::{
     PrivateSettlementPhaseCertificateResponseV1, PrivateSettlementPhaseCertificatesResponseV1,
     PrivateSettlementPhaseVoteResponseV1, PrivateSettlementPrepareVoteRequestV1,
 };
-use std::{str::FromStr as _, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    str::FromStr as _,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Kura-relative owner-only directory for encrypted private-settlement sidecars.
 pub const PRIVATE_SETTLEMENT_SIDECAR_DIRECTORY_V1: &str = "private-settlement-sidecars-v1";
@@ -124,7 +135,192 @@ fn governed_sidecar_store_config_v1(
 ) -> Result<PrivateSettlementSidecarStoreConfigV1, PrivateSettlementSidecarStoreErrorV1> {
     let max_records = usize::try_from(config.sidecar_max_records.get())
         .map_err(|_| PrivateSettlementSidecarStoreErrorV1::ConfigurationInvalid)?;
-    PrivateSettlementSidecarStoreConfigV1::new(max_records, config.sidecar_max_total_bytes.get())
+    let max_unbound_records_per_sponsor =
+        usize::try_from(config.sidecar_max_unbound_records_per_sponsor.get())
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::ConfigurationInvalid)?;
+    PrivateSettlementSidecarStoreConfigV1::new(max_records, config.sidecar_max_total_bytes.get())?
+        .with_sponsor_quota(
+            max_unbound_records_per_sponsor,
+            config.sidecar_max_unbound_bytes_per_sponsor.get(),
+        )
+}
+
+/// `Retry-After` seconds for a request shed by [`PrivateSettlementRequestAdmissionV1`].
+const PRIVATE_SETTLEMENT_SHED_RETRY_AFTER_SECONDS_V1: &str = "1";
+
+/// Why a private-settlement request was shed before any blocking work started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrivateSettlementSheddingV1 {
+    /// Every permit of the request's class is in use on this node.
+    Overloaded,
+    /// The authenticated account already has its whole in-flight share here.
+    AccountBusy,
+}
+
+impl PrivateSettlementSheddingV1 {
+    fn response(self) -> Response {
+        let (status, code) = match self {
+            Self::Overloaded => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "private_settlement_overloaded",
+            ),
+            Self::AccountBusy => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "private_settlement_account_busy",
+            ),
+        };
+        let mut response = error_response(status, code);
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static(PRIVATE_SETTLEMENT_SHED_RETRY_AFTER_SECONDS_V1),
+        );
+        response
+    }
+}
+
+/// Who a private-settlement request is charged to.
+#[derive(Clone, Copy)]
+enum PrivateSettlementPrincipalV1<'a> {
+    /// A canonical-request account: the sponsor routes.
+    Account(&'a AccountId),
+    /// An operator key: the committee-proof and auditor routes.
+    Operator,
+    /// No authentication: the bundle-status route.
+    Public,
+}
+
+/// Node-local in-flight bounds for private-settlement HTTP work.
+///
+/// Every handler that verifies a proof, signs, reads or writes a sidecar
+/// takes one permit before its blocking job starts and holds it until the job
+/// ends, even when the client disconnects. Account, operator and public
+/// requests draw on separate pools of `max_inflight_requests` permits each, so
+/// unauthenticated status polling cannot starve sponsors, committee members or
+/// auditors. One account may hold at most `max_inflight_requests_per_account`
+/// of the account pool. A request that finds no permit is shed at once with a
+/// typed retryable error; nothing queues.
+#[derive(Clone)]
+struct PrivateSettlementRequestAdmissionV1 {
+    accounts: Arc<Semaphore>,
+    operators: Arc<Semaphore>,
+    public: Arc<Semaphore>,
+    max_per_account: usize,
+    inflight_by_account: Arc<Mutex<BTreeMap<AccountId, usize>>>,
+}
+
+impl PrivateSettlementRequestAdmissionV1 {
+    fn new(config: &iroha_config::parameters::actual::NexusAtomicPrivateSettlement) -> Self {
+        let permits = |value: std::num::NonZeroU32| {
+            usize::try_from(value.get())
+                .unwrap_or(usize::MAX)
+                .min(Semaphore::MAX_PERMITS)
+        };
+        let max_inflight = permits(config.max_inflight_requests);
+        Self {
+            accounts: Arc::new(Semaphore::new(max_inflight)),
+            operators: Arc::new(Semaphore::new(max_inflight)),
+            public: Arc::new(Semaphore::new(max_inflight)),
+            max_per_account: permits(config.max_inflight_requests_per_account),
+            inflight_by_account: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    fn admit(
+        &self,
+        principal: PrivateSettlementPrincipalV1<'_>,
+    ) -> Result<PrivateSettlementAdmittedV1, PrivateSettlementSheddingV1> {
+        let pool = match principal {
+            PrivateSettlementPrincipalV1::Account(_) => &self.accounts,
+            PrivateSettlementPrincipalV1::Operator => &self.operators,
+            PrivateSettlementPrincipalV1::Public => &self.public,
+        };
+        let permit = Arc::clone(pool)
+            .try_acquire_owned()
+            .map_err(|_| PrivateSettlementSheddingV1::Overloaded)?;
+        let PrivateSettlementPrincipalV1::Account(account) = principal else {
+            return Ok(PrivateSettlementAdmittedV1 {
+                _account: None,
+                _permit: permit,
+            });
+        };
+        let mut inflight = self
+            .inflight_by_account
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let held = inflight.get(account).copied().unwrap_or(0);
+        if held >= self.max_per_account {
+            return Err(PrivateSettlementSheddingV1::AccountBusy);
+        }
+        inflight.insert(account.clone(), held.saturating_add(1));
+        drop(inflight);
+        Ok(PrivateSettlementAdmittedV1 {
+            _account: Some(PrivateSettlementAccountLeaseV1 {
+                account: account.clone(),
+                inflight_by_account: Arc::clone(&self.inflight_by_account),
+            }),
+            _permit: permit,
+        })
+    }
+}
+
+/// One admitted request: its pool permit and, for accounts, its account lease.
+///
+/// The account lease is declared first so it is released before the permit.
+struct PrivateSettlementAdmittedV1 {
+    _account: Option<PrivateSettlementAccountLeaseV1>,
+    _permit: OwnedSemaphorePermit,
+}
+
+/// One unit of an account's in-flight share; dropping it returns the unit.
+struct PrivateSettlementAccountLeaseV1 {
+    account: AccountId,
+    inflight_by_account: Arc<Mutex<BTreeMap<AccountId, usize>>>,
+}
+
+impl Drop for PrivateSettlementAccountLeaseV1 {
+    fn drop(&mut self) {
+        let mut inflight = self
+            .inflight_by_account
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = inflight.get_mut(&self.account) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                inflight.remove(&self.account);
+            }
+        }
+    }
+}
+
+/// Run admitted work on the blocking pool, off the async executor.
+///
+/// This follows `execute_admitted_blocking_v1` in `privacy_issuance_api.rs`:
+/// the admission guard moves into the worker, so the permit stays held until
+/// the work ends even if the client disconnects and this future is dropped.
+/// A worker that panics or is cancelled answers 503
+/// `private_settlement_service_unavailable`.
+async fn run_admitted_blocking_v1<T, F>(
+    admitted: PrivateSettlementAdmittedV1,
+    work: F,
+) -> Result<T, Response>
+where
+    F: FnOnce() -> Result<T, Response> + Send + 'static,
+    T: Send + 'static,
+{
+    crate::panic_recovery::join_recoverable(crate::panic_recovery::spawn_blocking_recoverable(
+        move || {
+            let output = work();
+            drop(admitted);
+            output
+        },
+    ))
+    .await
+    .unwrap_or_else(|_| {
+        Err(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "private_settlement_service_unavailable",
+        ))
+    })
 }
 
 /// Route-local durable runtime installed as an Axum extension.
@@ -133,6 +329,7 @@ pub struct PrivateSettlementToriiRuntimeV1 {
     store: Option<Arc<PrivateSettlementFileSidecarStoreV1>>,
     availability_signer: Option<Arc<PrivateSettlementAvailabilitySignerV1>>,
     phase_signer: Option<Arc<PrivateSettlementPhaseSignerV1>>,
+    admission: PrivateSettlementRequestAdmissionV1,
 }
 
 impl PrivateSettlementToriiRuntimeV1 {
@@ -152,11 +349,13 @@ impl PrivateSettlementToriiRuntimeV1 {
     ) -> Result<Self, PrivateSettlementSidecarStoreErrorV1> {
         let nexus = state.nexus_snapshot();
         let config = nexus.atomic_private_settlement;
+        let admission = PrivateSettlementRequestAdmissionV1::new(&config);
         if emergency_fast {
             return Ok(Self {
                 store: None,
                 availability_signer: None,
                 phase_signer: None,
+                admission,
             });
         }
         if availability_signer.is_none() || phase_signer.is_none() {
@@ -171,6 +370,7 @@ impl PrivateSettlementToriiRuntimeV1 {
             store: Some(Arc::new(store)),
             availability_signer,
             phase_signer,
+            admission,
         })
     }
 
@@ -178,9 +378,9 @@ impl PrivateSettlementToriiRuntimeV1 {
         clippy::result_large_err,
         reason = "HTTP rejections retain the complete Axum response at this transport boundary."
     )]
-    fn store(&self) -> Result<&PrivateSettlementFileSidecarStoreV1, Response> {
+    fn store(&self) -> Result<Arc<PrivateSettlementFileSidecarStoreV1>, Response> {
         self.store
-            .as_deref()
+            .clone()
             .ok_or_else(private_settlement_unavailable)
     }
 
@@ -188,9 +388,9 @@ impl PrivateSettlementToriiRuntimeV1 {
         clippy::result_large_err,
         reason = "HTTP rejections retain the complete Axum response at this transport boundary."
     )]
-    fn availability_signer(&self) -> Result<&PrivateSettlementAvailabilitySignerV1, Response> {
+    fn availability_signer(&self) -> Result<Arc<PrivateSettlementAvailabilitySignerV1>, Response> {
         self.availability_signer
-            .as_deref()
+            .clone()
             .ok_or_else(private_settlement_unavailable)
     }
 
@@ -198,10 +398,31 @@ impl PrivateSettlementToriiRuntimeV1 {
         clippy::result_large_err,
         reason = "HTTP rejections retain the complete Axum response at this transport boundary."
     )]
-    fn phase_signer(&self) -> Result<&PrivateSettlementPhaseSignerV1, Response> {
+    fn phase_signer(&self) -> Result<Arc<PrivateSettlementPhaseSignerV1>, Response> {
         self.phase_signer
-            .as_deref()
+            .clone()
             .ok_or_else(private_settlement_unavailable)
+    }
+
+    /// Admit `work` for `principal` and run it on the blocking pool.
+    ///
+    /// A shed request answers 503 `private_settlement_overloaded` or 429
+    /// `private_settlement_account_busy`, both with `Retry-After`, before any
+    /// work starts.
+    async fn run_blocking<T, F>(
+        &self,
+        principal: PrivateSettlementPrincipalV1<'_>,
+        work: F,
+    ) -> Result<T, Response>
+    where
+        F: FnOnce() -> Result<T, Response> + Send + 'static,
+        T: Send + 'static,
+    {
+        let admitted = self
+            .admission
+            .admit(principal)
+            .map_err(PrivateSettlementSheddingV1::response)?;
+        run_admitted_blocking_v1(admitted, work).await
     }
 
     fn reconciliation_store(&self) -> Option<Arc<PrivateSettlementFileSidecarStoreV1>> {
@@ -363,6 +584,236 @@ mod runtime_startup_tests {
 }
 
 #[cfg(test)]
+mod request_admission_tests {
+    use std::num::NonZeroU32;
+
+    use iroha_crypto::{Algorithm, KeyPair};
+
+    use super::*;
+
+    fn admission(max_inflight: u32, per_account: u32) -> PrivateSettlementRequestAdmissionV1 {
+        PrivateSettlementRequestAdmissionV1::new(
+            &iroha_config::parameters::actual::NexusAtomicPrivateSettlement {
+                max_inflight_requests: NonZeroU32::new(max_inflight).expect("non-zero bound"),
+                max_inflight_requests_per_account: NonZeroU32::new(per_account)
+                    .expect("non-zero bound"),
+                ..iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default()
+            },
+        )
+    }
+
+    fn account(seed: u8) -> AccountId {
+        AccountId::new(
+            KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        )
+    }
+
+    async fn refusal(response: Response) -> (StatusCode, Option<String>, String) {
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .map(|value| value.to_str().expect("ASCII Retry-After").to_owned());
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("bounded refusal body");
+        let envelope = crate::decode_error_envelope(&body, crate::ResponseFormat::Json)
+            .expect("typed refusal envelope");
+        (status, retry_after, envelope.code().to_owned())
+    }
+
+    #[test]
+    fn one_account_is_capped_while_other_accounts_and_classes_proceed() {
+        let admission = admission(3, 2);
+        let (busy, other) = (account(1), account(2));
+        let first = admission
+            .admit(PrivateSettlementPrincipalV1::Account(&busy))
+            .expect("first request of the busy account");
+        let _second = admission
+            .admit(PrivateSettlementPrincipalV1::Account(&busy))
+            .expect("second request of the busy account");
+        assert_eq!(
+            admission
+                .admit(PrivateSettlementPrincipalV1::Account(&busy))
+                .err(),
+            Some(PrivateSettlementSheddingV1::AccountBusy),
+            "the account's own share is exhausted"
+        );
+        let _other = admission
+            .admit(PrivateSettlementPrincipalV1::Account(&other))
+            .expect("another account proceeds while the first is capped");
+        assert_eq!(
+            admission
+                .admit(PrivateSettlementPrincipalV1::Account(&account(3)))
+                .err(),
+            Some(PrivateSettlementSheddingV1::Overloaded),
+            "the account pool is exhausted"
+        );
+        let _operator = admission
+            .admit(PrivateSettlementPrincipalV1::Operator)
+            .expect("operator requests draw on their own pool");
+        let _public = admission
+            .admit(PrivateSettlementPrincipalV1::Public)
+            .expect("public requests draw on their own pool");
+        drop(first);
+        let _again = admission
+            .admit(PrivateSettlementPrincipalV1::Account(&busy))
+            .expect("a finished request returns its permit and account unit");
+    }
+
+    #[test]
+    fn released_account_units_leave_no_entries_behind() {
+        let admission = admission(4, 2);
+        let sponsor = account(4);
+        let guards = [
+            admission.admit(PrivateSettlementPrincipalV1::Account(&sponsor)),
+            admission.admit(PrivateSettlementPrincipalV1::Account(&sponsor)),
+        ];
+        assert!(guards.iter().all(Result::is_ok));
+        assert_eq!(
+            admission
+                .inflight_by_account
+                .lock()
+                .expect("account map")
+                .get(&sponsor),
+            Some(&2)
+        );
+        drop(guards);
+        assert!(
+            admission
+                .inflight_by_account
+                .lock()
+                .expect("account map")
+                .is_empty(),
+            "the per-account map is bounded by the requests in flight"
+        );
+        assert_eq!(admission.accounts.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn shed_requests_answer_typed_retryable_refusals() {
+        assert_eq!(
+            refusal(PrivateSettlementSheddingV1::Overloaded.response()).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1".to_owned()),
+                "private_settlement_overloaded".to_owned()
+            )
+        );
+        assert_eq!(
+            refusal(PrivateSettlementSheddingV1::AccountBusy.response()).await,
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Some("1".to_owned()),
+                "private_settlement_account_busy".to_owned()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_refusals_keep_their_typed_codes() {
+        assert_eq!(
+            refusal(map_store_error(
+                PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded
+            ))
+            .await,
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                None,
+                "private_settlement_sponsor_quota_exceeded".to_owned()
+            )
+        );
+        assert_eq!(
+            refusal(map_store_error(
+                PrivateSettlementSidecarStoreErrorV1::NotAdmissible
+            ))
+            .await,
+            (
+                StatusCode::FORBIDDEN,
+                None,
+                "private_settlement_upload_not_admissible".to_owned()
+            )
+        );
+        for (inner, status, code) in [
+            (
+                PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded,
+                StatusCode::TOO_MANY_REQUESTS,
+                "private_settlement_sponsor_quota_exceeded",
+            ),
+            (
+                PrivateSettlementSidecarStoreErrorV1::CapacityExceeded,
+                StatusCode::INSUFFICIENT_STORAGE,
+                "private_settlement_capacity_exceeded",
+            ),
+        ] {
+            assert_eq!(
+                refusal(map_availability_error(
+                    PrivateSettlementAvailabilityErrorV1::AdmissionRefused(inner)
+                ))
+                .await,
+                (status, None, code.to_owned()),
+                "a refusal from persist_and_sign keeps the store's typed code"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_work_holds_its_permit_until_it_ends() {
+        let admission = admission(1, 1);
+        let guard = admission
+            .admit(PrivateSettlementPrincipalV1::Public)
+            .expect("the only public permit");
+        let probe = admission.clone();
+        let during = run_admitted_blocking_v1(guard, move || {
+            Ok(probe.admit(PrivateSettlementPrincipalV1::Public).err())
+        })
+        .await
+        .expect("blocking job completes");
+        assert_eq!(
+            during,
+            Some(PrivateSettlementSheddingV1::Overloaded),
+            "the running job still holds its permit"
+        );
+        assert!(
+            admission
+                .admit(PrivateSettlementPrincipalV1::Public)
+                .is_ok(),
+            "the permit returns when the job ends"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panicking_job_answers_503_and_returns_its_permit() {
+        let admission = admission(1, 1);
+        let sponsor = account(5);
+        let guard = admission
+            .admit(PrivateSettlementPrincipalV1::Account(&sponsor))
+            .expect("the only account permit");
+        let failed = run_admitted_blocking_v1(guard, || -> Result<(), Response> {
+            panic!("injected private-settlement worker panic")
+        })
+        .await
+        .expect_err("a panicking job fails closed");
+        assert_eq!(
+            refusal(failed).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                "private_settlement_service_unavailable".to_owned()
+            )
+        );
+        assert!(
+            admission
+                .admit(PrivateSettlementPrincipalV1::Account(&sponsor))
+                .is_ok(),
+            "the permit and account unit return after a panic"
+        );
+    }
+}
+
+#[cfg(test)]
 mod governed_sidecar_store_config_tests {
     use std::num::{NonZeroU32, NonZeroU64};
 
@@ -389,12 +840,32 @@ mod governed_sidecar_store_config_tests {
             sidecar_max_records: NonZeroU32::new(17).expect("non-zero record bound"),
             sidecar_max_total_bytes: NonZeroU64::new(23 * 1024 * 1024)
                 .expect("non-zero byte bound"),
+            sidecar_max_unbound_records_per_sponsor: NonZeroU32::new(5)
+                .expect("non-zero sponsor record bound"),
+            sidecar_max_unbound_bytes_per_sponsor: NonZeroU64::new(7 * 1024 * 1024)
+                .expect("non-zero sponsor byte bound"),
             ..iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default()
         };
 
         let store = governed_sidecar_store_config_v1(&config).expect("bounded store config");
         assert_eq!(store.max_records(), 17);
         assert_eq!(store.max_total_bytes(), 23 * 1024 * 1024);
+        assert_eq!(store.max_unbound_records_per_sponsor(), 5);
+        assert_eq!(store.max_unbound_bytes_per_sponsor(), 7 * 1024 * 1024);
+    }
+
+    #[test]
+    fn share_retention_must_equal_expiry_plus_the_governed_window() {
+        assert!(retention_is_governed_v1(4_116, 20, 4_096));
+        assert!(!retention_is_governed_v1(4_115, 20, 4_096));
+        assert!(
+            !retention_is_governed_v1(4_117, 20, 4_096),
+            "a longer uploader-chosen custody period is refused"
+        );
+        assert!(
+            !retention_is_governed_v1(u64::MAX, u64::MAX, 1),
+            "an overflowing governed retention admits nothing"
+        );
     }
 
     #[test]
@@ -965,6 +1436,18 @@ fn map_store_error(error: PrivateSettlementSidecarStoreErrorV1) -> Response {
             StatusCode::INSUFFICIENT_STORAGE,
             "private_settlement_capacity_exceeded",
         ),
+        // Retryable once the sponsor's earlier uploads are bound by a Prepare
+        // or reclaimed after their expiry.
+        PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded => error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "private_settlement_sponsor_quota_exceeded",
+        ),
+        // Committed state does not entitle this exact leg to custody; the same
+        // bytes stay refused, so this is not retryable.
+        PrivateSettlementSidecarStoreErrorV1::NotAdmissible => error_response(
+            StatusCode::FORBIDDEN,
+            "private_settlement_upload_not_admissible",
+        ),
         PrivateSettlementSidecarStoreErrorV1::StoreAlreadyOpen
         | PrivateSettlementSidecarStoreErrorV1::Corrupt
         | PrivateSettlementSidecarStoreErrorV1::Backend => error_response(
@@ -986,6 +1469,7 @@ fn map_availability_error(error: PrivateSettlementAvailabilityErrorV1) -> Respon
             StatusCode::BAD_REQUEST,
             "private_settlement_invalid_request",
         ),
+        PrivateSettlementAvailabilityErrorV1::AdmissionRefused(error) => map_store_error(error),
     }
 }
 
@@ -1144,6 +1628,17 @@ fn audit_threshold_meets_governed_floor(policy_min_approvals: u8, governed_floor
     u16::from(policy_min_approvals) >= governed_floor
 }
 
+/// A new upload must sign exactly the governed retention: its expiry plus
+/// the committed `sidecar_retention_blocks`. The uploader cannot choose a
+/// longer custody period for this validator's disk.
+fn retention_is_governed_v1(
+    retention_until_height: u64,
+    expiry_height: u64,
+    sidecar_retention_blocks: u64,
+) -> bool {
+    expiry_height.checked_add(sidecar_retention_blocks) == Some(retention_until_height)
+}
+
 fn committee_authority_is_authoritative(
     app: &SharedAppState,
     authority_context_height: u64,
@@ -1241,6 +1736,11 @@ fn validate_availability_share_policy(
         || !config.permits_padding(material.audit_capsule.padding)
         || material.availability_body.retention_until_height
             < stored_at_height.saturating_add(config.sidecar_retention_blocks)
+        || !retention_is_governed_v1(
+            material.availability_body.retention_until_height,
+            material.manifest.expiry_height,
+            config.sidecar_retention_blocks,
+        )
         || material.validate().is_err()
     {
         return Err(error_response(
@@ -1353,6 +1853,29 @@ fn validate_phase_deadline(
     Ok(())
 }
 
+/// Run [`validate_phase_deadline`], which reads the durable record, on the
+/// blocking pool under the sponsor's in-flight share.
+///
+/// It keeps its place before test-network route control, and holds no permit
+/// while a controlled request is held; the signing job admits separately.
+async fn validate_phase_deadline_blocking_v1(
+    app: &SharedAppState,
+    runtime: &PrivateSettlementToriiRuntimeV1,
+    store: &Arc<PrivateSettlementFileSidecarStoreV1>,
+    sponsor: &AccountId,
+    payload_digest: Hash,
+    phase: PrivateSettlementPhaseV1,
+    authoritative_height: u64,
+) -> Result<(), Response> {
+    let app = Arc::clone(app);
+    let store = Arc::clone(store);
+    runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Account(sponsor), move || {
+            validate_phase_deadline(&app, &store, payload_digest, phase, authoritative_height)
+        })
+        .await
+}
+
 /// Persist sponsor-authenticated provisional bytes and issue this node's share.
 pub async fn handler_availability_share(
     State(app): State<SharedAppState>,
@@ -1390,9 +1913,30 @@ pub async fn handler_availability_share(
     }
     let payload_digest = request.material.availability_body.payload_digest;
     let leg_ordinal = request.material.statement.leg_ordinal;
-    let (outcome, share) = match signer.persist_and_sign(store, request.material, height) {
+    let material = request.material;
+    let worker_app = Arc::clone(&app);
+    // Committed-state entitlement, then the exact-size quota and capacity
+    // precheck, then proof verification, all before `persist_and_sign` writes.
+    let signed = runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                admit_private_settlement_provisional_upload_v1(
+                    &worker_app.state.view(),
+                    &store,
+                    &material,
+                    height,
+                )
+                .map_err(map_store_error)?;
+                signer
+                    .persist_and_sign(&store, material, height)
+                    .map_err(map_availability_error)
+            },
+        )
+        .await;
+    let (outcome, share) = match signed {
         Ok(result) => result,
-        Err(error) => return map_availability_error(error),
+        Err(response) => return response,
     };
     let disposition = match outcome {
         PrivateSettlementSidecarStoreOutcomeV1::Stored => {
@@ -1437,13 +1981,17 @@ pub async fn handler_prepare_vote(
     {
         return response;
     }
-    if let Err(response) = validate_phase_deadline(
+    if let Err(response) = validate_phase_deadline_blocking_v1(
         &app,
-        store,
+        &runtime,
+        &store,
+        &authenticated.account,
         request.payload_digest,
         PrivateSettlementPhaseV1::Prepare,
         height,
-    ) {
+    )
+    .await
+    {
         return response;
     }
     #[cfg(feature = "test-network-private-settlement-route-control")]
@@ -1457,20 +2005,33 @@ pub async fn handler_prepare_vote(
     {
         return response;
     }
-    let state = app.state.view();
-    let vote = match signer.prepare_vote(
-        &state,
-        store,
-        &request.manifest,
-        request.payload_digest,
-        height,
-    ) {
+    let payload_digest = request.payload_digest;
+    let manifest = request.manifest;
+    let worker_app = Arc::clone(&app);
+    // Native proof verification and the fsynced staging write run here.
+    let vote = match runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                signer
+                    .prepare_vote(
+                        &worker_app.state.view(),
+                        &store,
+                        &manifest,
+                        payload_digest,
+                        height,
+                    )
+                    .map_err(map_phase_error)
+            },
+        )
+        .await
+    {
         Ok(vote) => vote,
-        Err(error) => return map_phase_error(error),
+        Err(response) => return response,
     };
     JsonBody(PrivateSettlementPhaseVoteResponseV1 {
         bundle_id: vote.body.bundle_id,
-        payload_digest: request.payload_digest,
+        payload_digest,
         leg_ordinal: vote.body.leg_ordinal,
         vote,
     })
@@ -1508,13 +2069,17 @@ pub async fn handler_commit_vote(
     ) {
         return response;
     }
-    if let Err(response) = validate_phase_deadline(
+    if let Err(response) = validate_phase_deadline_blocking_v1(
         &app,
-        store,
+        &runtime,
+        &store,
+        &authenticated.account,
         request.payload_digest,
         PrivateSettlementPhaseV1::Commit,
         height,
-    ) {
+    )
+    .await
+    {
         return response;
     }
     #[cfg(feature = "test-network-private-settlement-route-control")]
@@ -1528,20 +2093,33 @@ pub async fn handler_commit_vote(
     {
         return response;
     }
-    let state = app.state.view();
-    let vote = match signer.commit_vote(
-        &state,
-        store,
-        request.payload_digest,
-        &request.barrier,
-        height,
-    ) {
+    let payload_digest = request.payload_digest;
+    let barrier = request.barrier;
+    let worker_app = Arc::clone(&app);
+    // Barrier certificate verification and the durable-record read run here.
+    let vote = match runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                signer
+                    .commit_vote(
+                        &worker_app.state.view(),
+                        &store,
+                        payload_digest,
+                        &barrier,
+                        height,
+                    )
+                    .map_err(map_phase_error)
+            },
+        )
+        .await
+    {
         Ok(vote) => vote,
-        Err(error) => return map_phase_error(error),
+        Err(response) => return response,
     };
     JsonBody(PrivateSettlementPhaseVoteResponseV1 {
         bundle_id: vote.body.bundle_id,
-        payload_digest: request.payload_digest,
+        payload_digest,
         leg_ordinal: vote.body.leg_ordinal,
         vote,
     })
@@ -1574,8 +2152,16 @@ pub async fn handler_phase_certificate(
         return response;
     }
     let phase = request.certificate.body.phase;
-    if let Err(response) =
-        validate_phase_deadline(&app, store, request.payload_digest, phase, height)
+    if let Err(response) = validate_phase_deadline_blocking_v1(
+        &app,
+        &runtime,
+        &store,
+        &authenticated.account,
+        request.payload_digest,
+        phase,
+        height,
+    )
+    .await
     {
         return response;
     }
@@ -1598,35 +2184,39 @@ pub async fn handler_phase_certificate(
         return response;
     }
     let leg_ordinal = request.certificate.body.leg_ordinal;
-    if signer
-        .persist_certificate(
-            store,
-            &request.manifest,
-            request.payload_digest,
-            request.certificate,
-            height,
+    let payload_digest = request.payload_digest;
+    let manifest = request.manifest;
+    let certificate = request.certificate;
+    // Certificate verification, the fsynced write and the record read run here.
+    let acknowledged = runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                signer
+                    .persist_certificate(&store, &manifest, payload_digest, certificate, height)
+                    .map_err(map_phase_error)?;
+                let status = store
+                    .public_status(payload_digest, height)
+                    .map_err(|_| map_phase_error(PrivateSettlementPhaseErrorV1))?;
+                if status.leg_ordinal != leg_ordinal
+                    || !phase_certificate_acknowledges_lifecycle_v1(phase, status.lifecycle)
+                {
+                    return Err(map_phase_error(PrivateSettlementPhaseErrorV1));
+                }
+                Ok(JsonBody(PrivateSettlementPhaseCertificateResponseV1 {
+                    bundle_id: status.bundle_id,
+                    payload_digest: status.payload_digest,
+                    leg_ordinal,
+                    phase,
+                    lifecycle: lifecycle_dto(status.lifecycle),
+                })
+                .into_response())
+            },
         )
-        .is_err()
-    {
-        return map_phase_error(PrivateSettlementPhaseErrorV1);
+        .await;
+    match acknowledged {
+        Ok(response) | Err(response) => response,
     }
-    let status = match store.public_status(request.payload_digest, height) {
-        Ok(status) => status,
-        Err(_) => return map_phase_error(PrivateSettlementPhaseErrorV1),
-    };
-    if status.leg_ordinal != leg_ordinal
-        || !phase_certificate_acknowledges_lifecycle_v1(phase, status.lifecycle)
-    {
-        return map_phase_error(PrivateSettlementPhaseErrorV1);
-    }
-    JsonBody(PrivateSettlementPhaseCertificateResponseV1 {
-        bundle_id: status.bundle_id,
-        payload_digest: status.payload_digest,
-        leg_ordinal,
-        phase,
-        lifecycle: lifecycle_dto(status.lifecycle),
-    })
-    .into_response()
 }
 
 /// Recover exact durable Prepare and Commit QCs as the immutable bundle sponsor.
@@ -1647,11 +2237,22 @@ pub async fn handler_phase_certificates_get(
     if active_config(&app, height).is_err() {
         return private_settlement_unavailable();
     }
-    let recovered = match runtime.store().and_then(|store| {
-        store
-            .sponsor_phase_certificates(payload_digest, &authenticated.account, height)
-            .map_err(map_store_error)
-    }) {
+    let store = match runtime.store() {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    let sponsor = authenticated.account.clone();
+    let recovered = runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                store
+                    .sponsor_phase_certificates(payload_digest, &sponsor, height)
+                    .map_err(map_store_error)
+            },
+        )
+        .await;
+    let recovered = match recovered {
         Ok(recovered) => recovered,
         Err(response) => return response,
     };
@@ -1707,18 +2308,29 @@ pub async fn handler_leg_upload(
         payload: request.payload,
         stored_at_height: height,
     };
-    let disposition = match store.promote(sidecar) {
-        Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored) => {
-            PrivateSettlementLegUploadDispositionV1::Stored
-        }
-        Ok(PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored) => {
-            PrivateSettlementLegUploadDispositionV1::AlreadyStored
-        }
-        Err(error) => return map_store_error(error),
-    };
-    let lifecycle = match store.public_status(payload_digest, height) {
-        Ok(status) => lifecycle_dto(status.lifecycle),
-        Err(error) => return map_store_error(error),
+    // The provisional read, the fsynced promotion and the status read run here.
+    let uploaded = runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                let disposition = match store.promote(sidecar).map_err(map_store_error)? {
+                    PrivateSettlementSidecarStoreOutcomeV1::Stored => {
+                        PrivateSettlementLegUploadDispositionV1::Stored
+                    }
+                    PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored => {
+                        PrivateSettlementLegUploadDispositionV1::AlreadyStored
+                    }
+                };
+                let status = store
+                    .public_status(payload_digest, height)
+                    .map_err(map_store_error)?;
+                Ok((disposition, lifecycle_dto(status.lifecycle)))
+            },
+        )
+        .await;
+    let (disposition, lifecycle) = match uploaded {
+        Ok(uploaded) => uploaded,
+        Err(response) => return response,
     };
     JsonBody(PrivateSettlementLegUploadResponseV1 {
         bundle_id,
@@ -1734,6 +2346,7 @@ pub async fn handler_leg_upload(
 pub async fn handler_leg_status(
     State(app): State<SharedAppState>,
     Extension(runtime): Extension<PrivateSettlementToriiRuntimeV1>,
+    Extension(authenticated): Extension<VerifiedCanonicalRequest>,
     Path(payload_digest): Path<String>,
 ) -> Response {
     let Ok(store) = runtime.store() else {
@@ -1750,9 +2363,15 @@ pub async fn handler_leg_status(
         Ok(digest) => digest,
         Err(response) => return response,
     };
-    let status = match store.public_status(digest, height) {
+    let status = runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || store.public_status(digest, height).map_err(map_store_error),
+        )
+        .await;
+    let status = match status {
         Ok(status) => status,
-        Err(error) => return map_store_error(error),
+        Err(response) => return response,
     };
     JsonBody(PrivateSettlementLegStatusResponseV1 {
         bundle_id: status.bundle_id,
@@ -1789,9 +2408,16 @@ pub async fn handler_committee_proof(
         Err(response) => return response,
     };
     let validator = iroha_model_base::peer::PeerId::from(authenticated.0);
-    let view = match store.fetch_for_committee(digest, &validator, height) {
+    let view = runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Operator, move || {
+            store
+                .fetch_for_committee(digest, &validator, height)
+                .map_err(map_store_error)
+        })
+        .await;
+    let view = match view {
         Ok(view) => view,
-        Err(error) => return map_store_error(error),
+        Err(response) => return response,
     };
     JsonBody(PrivateSettlementCommitteeProofResponseV1 {
         manifest: view.manifest,
@@ -1836,9 +2462,14 @@ fn governed_auditor_view(
     })?;
     active_config(app, height)?;
     let digest = parse_digest(payload_digest)?;
-    let authenticated =
-        fetch_private_settlement_auditor_view_v1(&state, store, digest, access_policy, signing_key)
-            .map_err(map_store_error)?;
+    let authenticated = fetch_private_settlement_auditor_view_v1(
+        &state,
+        &store,
+        digest,
+        access_policy,
+        signing_key,
+    )
+    .map_err(map_store_error)?;
     Ok((digest, height, authenticated))
 }
 
@@ -1850,15 +2481,41 @@ pub async fn handler_auditor_capsule(
     Path(payload_digest): Path<String>,
     NoritoJson(request): NoritoJson<PrivateSettlementAuditorCapsuleRequestV1>,
 ) -> Response {
+    let worker_runtime = runtime.clone();
+    // The durable-record read and the responder signature run here.
+    let served = runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Operator, move || {
+            Ok(auditor_capsule_v1(
+                &app,
+                &worker_runtime,
+                &payload_digest,
+                &request,
+                &authenticated.0,
+            ))
+        })
+        .await;
+    match served {
+        Ok(response) | Err(response) => response,
+    }
+}
+
+/// Blocking body of [`handler_auditor_capsule`].
+fn auditor_capsule_v1(
+    app: &SharedAppState,
+    runtime: &PrivateSettlementToriiRuntimeV1,
+    payload_digest: &str,
+    request: &PrivateSettlementAuditorCapsuleRequestV1,
+    signing_key: &PublicKey,
+) -> Response {
     let Ok(signer) = runtime.availability_signer() else {
         return private_settlement_unavailable();
     };
     let (payload_digest, authoritative_height, authenticated_view) = match governed_auditor_view(
-        &app,
-        &runtime,
-        &payload_digest,
+        app,
+        runtime,
+        payload_digest,
         &request.audit_policy,
-        &authenticated.0,
+        signing_key,
     ) {
         Ok(value) => value,
         Err(response) => return response,
@@ -1938,15 +2595,42 @@ pub async fn handler_auditor_approval(
     Path(payload_digest): Path<String>,
     NoritoJson(request): NoritoJson<PrivateSettlementAuditApprovalRequestV1>,
 ) -> Response {
+    let worker_runtime = runtime.clone();
+    // The durable-record read, the fsynced approval write and the responder
+    // signature run here.
+    let recorded = runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Operator, move || {
+            Ok(auditor_approval_v1(
+                &app,
+                &worker_runtime,
+                &payload_digest,
+                request,
+                &authenticated.0,
+            ))
+        })
+        .await;
+    match recorded {
+        Ok(response) | Err(response) => response,
+    }
+}
+
+/// Blocking body of [`handler_auditor_approval`].
+fn auditor_approval_v1(
+    app: &SharedAppState,
+    runtime: &PrivateSettlementToriiRuntimeV1,
+    payload_digest: &str,
+    request: PrivateSettlementAuditApprovalRequestV1,
+    signing_key: &PublicKey,
+) -> Response {
     let Ok(signer) = runtime.availability_signer() else {
         return private_settlement_unavailable();
     };
     let (digest, height, authenticated_view) = match governed_auditor_view(
-        &app,
-        &runtime,
-        &payload_digest,
+        app,
+        runtime,
+        payload_digest,
         &request.audit_policy,
-        &authenticated.0,
+        signing_key,
     ) {
         Ok(value) => value,
         Err(response) => return response,
@@ -1970,7 +2654,7 @@ pub async fn handler_auditor_approval(
         Ok(digest) => digest,
         Err(_) => return private_settlement_unavailable(),
     };
-    let config = match active_config(&app, height) {
+    let config = match active_config(app, height) {
         Ok(config) => config,
         Err(response) => return response,
     };
@@ -2234,6 +2918,24 @@ pub async fn handler_bundle_status(
         Ok(bundle_id) => bundle_id,
         Err(response) => return response,
     };
+    let worker_runtime = runtime.clone();
+    // Unauthenticated polling draws on its own pool; the sidecar read runs here.
+    let served = runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Public, move || {
+            Ok(bundle_status_v1(&app, &worker_runtime, bundle_id))
+        })
+        .await;
+    match served {
+        Ok(response) | Err(response) => response,
+    }
+}
+
+/// Blocking body of [`handler_bundle_status`].
+fn bundle_status_v1(
+    app: &SharedAppState,
+    runtime: &PrivateSettlementToriiRuntimeV1,
+    bundle_id: Hash,
+) -> Response {
     let view = app.state.view();
     let height = match u64::try_from(view.height()) {
         Ok(height) => height,
@@ -2669,6 +3371,9 @@ mod tests {
                 store: None,
                 availability_signer: None,
                 phase_signer: None,
+                admission: PrivateSettlementRequestAdmissionV1::new(
+                    &iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default(),
+                ),
             }))
             .with_state(app);
         let expected = [
@@ -2718,6 +3423,70 @@ mod tests {
             statuses,
             [StatusCode::OK; 2],
             "terminal status does not require current admission or local sidecars"
+        );
+    }
+
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn unauthenticated_status_polling_is_shed_with_a_typed_retryable_error() {
+        use std::num::NonZeroU32;
+        use tower::ServiceExt as _;
+
+        let (app, receipt, _) = terminal_read_fixture_after_admission_closure();
+        let runtime = PrivateSettlementToriiRuntimeV1 {
+            store: None,
+            availability_signer: None,
+            phase_signer: None,
+            admission: PrivateSettlementRequestAdmissionV1::new(
+                &iroha_config::parameters::actual::NexusAtomicPrivateSettlement {
+                    max_inflight_requests: NonZeroU32::MIN,
+                    max_inflight_requests_per_account: NonZeroU32::MIN,
+                    ..iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default()
+                },
+            ),
+        };
+        let router = axum::Router::new()
+            .route(
+                "/status/{bundle_id}",
+                axum::routing::get(handler_bundle_status),
+            )
+            .layer(Extension(runtime.clone()))
+            .with_state(app);
+        let request = || {
+            axum::http::Request::builder()
+                .uri(format!("/status/{}", receipt.manifest.bundle_id))
+                .body(axum::body::Body::empty())
+                .expect("request")
+        };
+        let held = runtime
+            .admission
+            .admit(PrivateSettlementPrincipalV1::Public)
+            .expect("hold the only public permit");
+        let shed = router
+            .clone()
+            .oneshot(request())
+            .await
+            .expect("actual handler");
+        assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            shed.headers().get(axum::http::header::RETRY_AFTER),
+            Some(&axum::http::HeaderValue::from_static("1"))
+        );
+        let body = axum::body::to_bytes(shed.into_body(), 4096)
+            .await
+            .expect("bounded refusal");
+        assert_eq!(
+            crate::decode_error_envelope(&body, crate::ResponseFormat::Json)
+                .expect("typed refusal")
+                .code(),
+            "private_settlement_overloaded"
+        );
+        drop(held);
+        let served = router.oneshot(request()).await.expect("actual handler");
+        assert_eq!(
+            served.status(),
+            StatusCode::OK,
+            "the same poll succeeds once a permit is free"
         );
     }
 
