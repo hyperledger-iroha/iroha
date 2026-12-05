@@ -120,8 +120,9 @@ pub fn seal_private_settlement_audit_capsule_v1_with_rng<R: TryCryptoRng>(
     }
 
     let capsule_aad = capsule_aad_bytes(&aad)?;
+    // The inactive tail after the declared plaintext stays zero: the frame is
+    // canonical, and opening rejects any nonzero inactive byte.
     let mut padded_plaintext = Zeroizing::new(vec![0_u8; padding.plaintext_bytes()]);
-    fill_nonzero_random(rng, padded_plaintext.as_mut_slice())?;
     padded_plaintext[..AUDIT_PLAINTEXT_MAGIC_V1.len()].copy_from_slice(&AUDIT_PLAINTEXT_MAGIC_V1);
     let plaintext_length = u32::try_from(canonical_plaintext.len())
         .map_err(|_| PrivateSettlementAuditCryptoErrorV1::CanonicalEncoding)?;
@@ -178,7 +179,7 @@ pub fn seal_private_settlement_audit_capsule_v1_with_rng<R: TryCryptoRng>(
 ///
 /// The returned buffer zeroizes its allocation on drop. It contains exactly the
 /// canonical bytes supplied to the sealing function, without the private frame
-/// header or random padding.
+/// header or zero padding.
 ///
 /// # Errors
 ///
@@ -190,6 +191,24 @@ pub fn open_private_settlement_audit_capsule_v1(
     auditor_id: &AccountId,
     recipient_secret: &HybridSecretKey,
 ) -> Result<Zeroizing<Vec<u8>>, PrivateSettlementAuditCryptoErrorV1> {
+    let dek = unwrap_capsule_dek(capsule, policy, auditor_id, recipient_secret)?;
+    let capsule_aad = capsule_aad_bytes(&capsule.aad)?;
+    let padded_plaintext = Zeroizing::new(aead_decrypt(
+        &dek,
+        &capsule.nonce,
+        capsule.ciphertext.as_slice(),
+        &capsule_aad,
+    )?);
+    decode_padded_plaintext(&padded_plaintext, capsule)
+}
+
+/// Authenticate and unwrap the governed auditor's copy of the capsule DEK.
+fn unwrap_capsule_dek(
+    capsule: &PrivateSettlementAuditCapsuleV1,
+    policy: &PrivateSettlementAuditPolicyV1,
+    auditor_id: &AccountId,
+    recipient_secret: &HybridSecretKey,
+) -> Result<Zeroizing<[u8; AUDIT_DEK_BYTES_V1]>, PrivateSettlementAuditCryptoErrorV1> {
     policy.validate()?;
     capsule.validate_against(policy)?;
     let auditor_index = policy
@@ -235,15 +254,7 @@ pub fn open_private_settlement_audit_capsule_v1(
     }
     let mut dek = Zeroizing::new([0_u8; AUDIT_DEK_BYTES_V1]);
     dek.copy_from_slice(opened_dek.as_slice());
-
-    let capsule_aad = capsule_aad_bytes(&capsule.aad)?;
-    let padded_plaintext = Zeroizing::new(aead_decrypt(
-        &dek,
-        &capsule.nonce,
-        capsule.ciphertext.as_slice(),
-        &capsule_aad,
-    )?);
-    decode_padded_plaintext(&padded_plaintext, capsule)
+    Ok(dek)
 }
 
 fn maximum_plaintext_bytes(padding: PrivateSettlementCapsulePaddingV1) -> usize {
@@ -418,6 +429,14 @@ fn decode_padded_plaintext(
     let plaintext = padded_plaintext
         .get(AUDIT_PLAINTEXT_HEADER_BYTES_V1..plaintext_end)
         .ok_or(PrivateSettlementAuditCryptoErrorV1::InvalidPlaintextFrame)?;
+    // Only the all-zero inactive tail is canonical, so no frame byte outside
+    // the declared plaintext can carry data.
+    if padded_plaintext
+        .get(plaintext_end..)
+        .is_none_or(|inactive| inactive.iter().any(|byte| *byte != 0))
+    {
+        return Err(PrivateSettlementAuditCryptoErrorV1::InvalidPlaintextFrame);
+    }
     if private_settlement_audit_plaintext_commitment_v1(plaintext)?
         != capsule.aad.plaintext_commitment
     {
@@ -724,6 +743,135 @@ mod tests {
             error.to_string(),
             "private-settlement audit plaintext does not fit the selected padding class"
         );
+    }
+
+    /// Decrypt the authenticated padded frame as one governed auditor.
+    fn decrypt_padded_frame(
+        capsule: &PrivateSettlementAuditCapsuleV1,
+        fixture: &Fixture,
+    ) -> (Zeroizing<[u8; AUDIT_DEK_BYTES_V1]>, Vec<u8>) {
+        let (auditor_id, recipient) = &fixture.recipients[0];
+        let dek = unwrap_capsule_dek(capsule, &fixture.policy, auditor_id, recipient.secret())
+            .expect("governed auditor unwraps the DEK");
+        let aad = capsule_aad_bytes(&capsule.aad).expect("capsule AAD");
+        let frame = aead_decrypt(&dek, &capsule.nonce, &capsule.ciphertext, &aad)
+            .expect("authenticated padded frame");
+        (dek, frame)
+    }
+
+    /// Test-only sealer: re-encrypt an edited frame under the capsule's own
+    /// valid DEK, nonce and AAD, so every wrapped DEK still authenticates.
+    fn reseal_padded_frame(
+        capsule: &PrivateSettlementAuditCapsuleV1,
+        dek: &[u8; AUDIT_DEK_BYTES_V1],
+        frame: &[u8],
+    ) -> PrivateSettlementAuditCapsuleV1 {
+        let aad = capsule_aad_bytes(&capsule.aad).expect("capsule AAD");
+        let mut resealed = capsule.clone();
+        resealed.ciphertext =
+            aead_encrypt(dek, &capsule.nonce, frame, &aad).expect("test-only reseal");
+        resealed
+    }
+
+    #[test]
+    fn sealed_frame_has_canonical_zero_inactive_tail_and_fixed_class_length() {
+        let fixture = fixture();
+        assert_eq!(
+            [
+                PrivateSettlementCapsulePaddingV1::KiB4.ciphertext_bytes(),
+                PrivateSettlementCapsulePaddingV1::KiB16.ciphertext_bytes(),
+                PrivateSettlementCapsulePaddingV1::KiB64.ciphertext_bytes(),
+                PrivateSettlementCapsulePaddingV1::KiB256.ciphertext_bytes(),
+            ],
+            [4_112, 16_400, 65_552, 262_160]
+        );
+        let mut sealed_classes = 0_usize;
+        for padding in [
+            PrivateSettlementCapsulePaddingV1::KiB4,
+            PrivateSettlementCapsulePaddingV1::KiB16,
+            PrivateSettlementCapsulePaddingV1::KiB64,
+            PrivateSettlementCapsulePaddingV1::KiB256,
+        ] {
+            if fixture.plaintext.len() > maximum_plaintext_bytes(padding) {
+                continue;
+            }
+            let mut rng = iroha_crypto::rng_from_seed_slice(b"canonical capsule padding");
+            let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
+                &fixture.plaintext,
+                fixture.aad,
+                padding,
+                &fixture.policy,
+                &mut rng,
+            )
+            .expect("capsule seals");
+            assert_eq!(capsule.ciphertext.len(), padding.ciphertext_bytes());
+            let (_dek, frame) = decrypt_padded_frame(&capsule, &fixture);
+            assert_eq!(frame.len(), padding.plaintext_bytes());
+            assert_eq!(&frame[..4], AUDIT_PLAINTEXT_MAGIC_V1.as_slice());
+            let active_end = AUDIT_PLAINTEXT_HEADER_BYTES_V1 + fixture.plaintext.len();
+            assert_eq!(
+                &frame[AUDIT_PLAINTEXT_HEADER_BYTES_V1..active_end],
+                fixture.plaintext.as_slice()
+            );
+            assert!(
+                frame[active_end..].iter().all(|byte| *byte == 0),
+                "every inactive frame byte must be canonical zero"
+            );
+            sealed_classes += 1;
+        }
+        assert!(sealed_classes >= 3, "fixture must exercise several classes");
+    }
+
+    #[test]
+    fn nonzero_inactive_padding_byte_is_rejected_under_a_valid_key() {
+        let fixture = fixture();
+        let mut rng = iroha_crypto::rng_from_seed_slice(b"covert capsule padding");
+        let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
+            &fixture.plaintext,
+            fixture.aad,
+            PrivateSettlementCapsulePaddingV1::KiB16,
+            &fixture.policy,
+            &mut rng,
+        )
+        .expect("capsule seals");
+        let (dek, frame) = decrypt_padded_frame(&capsule, &fixture);
+        let (auditor_id, recipient) = &fixture.recipients[0];
+
+        // Control: the test-only sealer itself produces an openable capsule.
+        let mut canonical = frame.clone();
+        let active_end = AUDIT_PLAINTEXT_HEADER_BYTES_V1 + fixture.plaintext.len();
+        canonical[active_end..].fill(0);
+        let control = reseal_padded_frame(&capsule, &dek, &canonical);
+        let opened = open_private_settlement_audit_capsule_v1(
+            &control,
+            &fixture.policy,
+            auditor_id,
+            recipient.secret(),
+        )
+        .expect("canonical frame opens");
+        assert_eq!(opened.as_slice(), fixture.plaintext.as_slice());
+
+        for position in [active_end, active_end + 1_000, canonical.len() - 1] {
+            let mut covert = canonical.clone();
+            covert[position] = 1;
+            let tampered = reseal_padded_frame(&capsule, &dek, &covert);
+            assert_eq!(
+                tampered.ciphertext.len(),
+                PrivateSettlementCapsulePaddingV1::KiB16.ciphertext_bytes()
+            );
+            for (auditor_id, recipient) in &fixture.recipients {
+                assert_eq!(
+                    open_private_settlement_audit_capsule_v1(
+                        &tampered,
+                        &fixture.policy,
+                        auditor_id,
+                        recipient.secret(),
+                    )
+                    .expect_err("nonzero inactive byte must be rejected"),
+                    PrivateSettlementAuditCryptoErrorV1::InvalidPlaintextFrame
+                );
+            }
+        }
     }
 
     #[derive(Debug)]
