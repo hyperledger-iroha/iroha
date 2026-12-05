@@ -730,7 +730,8 @@ The share route runs these steps in order:
    - the same full material already durable here, as a provisional record or
      as the certified record promoted from it, passes with no reservation.
      Step 4 still runs: a durable record is evidence of its bytes, not of a
-     verified proof;
+     verified proof, and only an in-memory verdict for the exact verifier
+     input stands in for a run of the verifier;
    - a digest or bundle leg durable here with other material is refused with
      409 `private_settlement_conflict`;
    - a digest or bundle leg that another request is admitting is refused with
@@ -748,11 +749,25 @@ The share route runs these steps in order:
    it, and holds that admission's reservation; dropping it releases the
    reservation without a write.
 
+   The store bounds this work per exact verifier input: one digest over the
+   canonical proof intent, statement and proof bytes, the genesis hash and
+   the authoritative height, which are everything the verifier reads. At most
+   one verification of an input runs at a time; an identical request that
+   arrives meanwhile is refused with 503 `private_settlement_admission_pending`
+   and `Retry-After: 1` and waits for nothing. A definitive verdict (verified,
+   or refused by the relation or the proof) is remembered for later identical
+   requests; a local resource or invariant fault refuses the request and is
+   not remembered. The memory holds at most `sidecar_max_records` verdicts,
+   forgetting the oldest first, and at most as many running verifications. It
+   is kept only in memory and keyed only by the verifier input: it is never
+   derived from a record's existence and never persisted, so a restart, and
+   each new height, verifies again.
+
 An uploader therefore cannot choose a longer custody period, and two
 concurrent requests for one new digest or bundle leg cannot both reach the
-verifier. Exact retries of durable material reach it each time; the
-request-admission permits of the sponsor's account pool bound how many run at
-once.
+verifier. Exact retries of durable material reach it at most once per
+verifier input, and the request-admission permits of the sponsor's account
+pool bound how many distinct inputs run at once.
 
 **What the proof check establishes.** The native verifier accepts the leg's
 proof for its exact statement (the committed head it spends, its nullifiers,

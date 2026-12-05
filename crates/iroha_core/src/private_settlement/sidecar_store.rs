@@ -1639,6 +1639,9 @@ pub struct PrivateSettlementFileSidecarStoreV1 {
     inventory_directory: PrivateDirectory,
     config: PrivateSettlementSidecarStoreConfigV1,
     state: Mutex<SidecarStoreStateV1>,
+    /// Native proof verifications of provisional uploads, in memory only and
+    /// under their own lock so verification never holds the store lock.
+    proof_verifications: Mutex<admission::ProvisionalProofVerificationsV1>,
     _lease: SidecarStoreDirectoryLeaseV1,
     writer_lock: File,
 }
@@ -1690,6 +1693,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
             inventory_directory,
             config,
             state: Mutex::new(state),
+            proof_verifications: Mutex::default(),
             _lease: lease,
             writer_lock,
         })

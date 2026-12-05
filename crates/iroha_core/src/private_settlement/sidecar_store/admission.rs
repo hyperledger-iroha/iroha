@@ -10,17 +10,22 @@
 //! only committed state and the upload's own bytes; the store precheck follows
 //! (identity, conflict, quota and capacity, with a reservation held while the
 //! proof verifies), and the native proof verifier runs last, also for material
-//! already durable here. Only a successful verification mints the
-//! [`PrivateSettlementVerifiedProvisionalUploadV1`] that the write consumes;
-//! the write repeats the binding checks under the store lock and takes over
-//! exactly that admission's reservation.
+//! already durable here. The store bounds that verification work per exact
+//! verifier input: one verification of an input runs at a time, and its
+//! definitive verdict is remembered in memory only
+//! ([`ProvisionalProofVerificationsV1`]). Only a successful verification
+//! mints the [`PrivateSettlementVerifiedProvisionalUploadV1`] that the write
+//! consumes; the write repeats the binding checks under the store lock and
+//! takes over exactly that admission's reservation.
 
 use super::{
     PrivateSettlementFileSidecarStoreV1, PrivateSettlementSidecarStoreErrorV1,
     PrivateSettlementVerifiedProvisionalUploadV1,
 };
 use crate::{
-    privacy_engines::atomic_private_settlement::verify_atomic_private_settlement_intent_v1,
+    privacy_engines::atomic_private_settlement::{
+        AtomicPrivateSettlementProofErrorV1, verify_atomic_private_settlement_intent_v1,
+    },
     private_settlement::{
         global_state::PrivateSettlementPoolKeyExtV1 as _,
         state::{PrivateSettlementPoolGovernanceExtV1 as _, PrivateSettlementPoolStateExtV1 as _},
@@ -32,6 +37,10 @@ use iroha_data_model::nexus::{
     PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1, PrivateSettlementPoolKeyV1,
     PrivateSettlementProvisionalLegMaterialV1,
 };
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Mutex,
+};
 
 /// Decide whether committed state entitles one provisional upload to custody.
 ///
@@ -41,9 +50,11 @@ use iroha_data_model::nexus::{
 /// passes a `state` view at `authoritative_height`, so the World gates, the
 /// verifier and the stored height describe the same committed block. An
 /// exact upload already durable here is verified again: a record on disk is
-/// evidence of its bytes, not of a verified proof. The returned upload is the
-/// only way to write the material, and it holds the precheck's reservation
-/// until the write takes it over or the upload is dropped.
+/// evidence of its bytes, not of a verified proof. Only the store's in-memory
+/// verdict for the exact verifier input, which includes the height, stands in
+/// for a run of the verifier. The returned upload is the only way to write the
+/// material, and it holds the precheck's reservation until the write takes it
+/// over or the upload is dropped.
 ///
 /// # Errors
 ///
@@ -55,7 +66,8 @@ use iroha_data_model::nexus::{
 /// - [`PrivateSettlementSidecarStoreErrorV1::Conflict`] when the digest or
 ///   bundle leg is durable here with different material;
 /// - [`PrivateSettlementSidecarStoreErrorV1::AdmissionPending`] while the same
-///   digest or bundle leg is being admitted by another request;
+///   digest or bundle leg is being admitted by another request, or the same
+///   verifier input is being verified for another request;
 /// - [`PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded`] or
 ///   [`PrivateSettlementSidecarStoreErrorV1::CapacityExceeded`] when the
 ///   store could not admit it;
@@ -78,14 +90,20 @@ pub fn admit_private_settlement_provisional_upload_v1<'store>(
         &material,
         || store.precheck_provisional_admission_v1(&material, authoritative_height),
         || {
-            verify_atomic_private_settlement_intent_v1(
-                &material.manifest.proof_intent(),
-                &material.statement,
+            let input = provisional_proof_verifier_input_v1(
+                &material,
                 canonical_genesis_hash,
                 authoritative_height,
-                &material.proof,
-            )
-            .is_ok()
+            )?;
+            store.verify_provisional_proof_once_v1(input, || {
+                provisional_proof_verdict_v1(verify_atomic_private_settlement_intent_v1(
+                    &material.manifest.proof_intent(),
+                    &material.statement,
+                    canonical_genesis_hash,
+                    authoritative_height,
+                    &material.proof,
+                ))
+            })
         },
     )?;
     Ok(PrivateSettlementVerifiedProvisionalUploadV1 {
@@ -97,8 +115,8 @@ pub fn admit_private_settlement_provisional_upload_v1<'store>(
 
 /// The admission order, with the store precheck and verifier injected.
 ///
-/// The verifier runs for every admission the precheck grants, an exact
-/// durable retry included. A failed verification drops the admission, which
+/// The verification step runs for every admission the precheck grants, an
+/// exact durable retry included. A refusal there drops the admission, which
 /// releases its reservation.
 fn admit_provisional_upload_with_v1<A, P, V>(
     world: &WorldView<'_>,
@@ -108,7 +126,7 @@ fn admit_provisional_upload_with_v1<A, P, V>(
 ) -> Result<A, PrivateSettlementSidecarStoreErrorV1>
 where
     P: FnOnce() -> Result<A, PrivateSettlementSidecarStoreErrorV1>,
-    V: FnOnce() -> bool,
+    V: FnOnce() -> Result<(), PrivateSettlementSidecarStoreErrorV1>,
 {
     material
         .validate()
@@ -117,10 +135,187 @@ where
         return Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible);
     }
     let admission = precheck()?;
-    if !verify_proof() {
-        return Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar);
-    }
+    verify_proof()?;
     Ok(admission)
+}
+
+/// The outcome of one native verification of a provisional upload's proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProvisionalProofVerdictV1 {
+    /// The proof verifies for exactly this verifier input.
+    Verified,
+    /// The input fails the public binding or the proof; it always will.
+    Refused,
+    /// The verifier stopped on a local resource or invariant fault. The
+    /// upload is refused this time and nothing is remembered.
+    Faulted,
+}
+
+/// Classify a native verifier result for the verification memory.
+///
+/// Relation and proof failures are functions of the verifier input alone;
+/// every other failure is a local fault that a retry may not repeat.
+fn provisional_proof_verdict_v1(
+    result: Result<(), AtomicPrivateSettlementProofErrorV1>,
+) -> ProvisionalProofVerdictV1 {
+    match result {
+        Ok(()) => ProvisionalProofVerdictV1::Verified,
+        Err(
+            AtomicPrivateSettlementProofErrorV1::Relation(_)
+            | AtomicPrivateSettlementProofErrorV1::InvalidProof,
+        ) => ProvisionalProofVerdictV1::Refused,
+        Err(_) => ProvisionalProofVerdictV1::Faulted,
+    }
+}
+
+/// The exact input of one native verification, as one digest.
+///
+/// It covers everything the verifier reads: the canonical proof intent,
+/// statement and proof bytes, the genesis hash and the authoritative height.
+/// The height is part of it because the verifier checks the manifest's
+/// liveness window against it.
+fn provisional_proof_verifier_input_v1(
+    material: &PrivateSettlementProvisionalLegMaterialV1,
+    canonical_genesis_hash: [u8; 32],
+    authoritative_height: u64,
+) -> Result<Hash, PrivateSettlementSidecarStoreErrorV1> {
+    let intent = norito::encode_canonical(&material.manifest.proof_intent())
+        .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
+    let statement = norito::encode_canonical(&material.statement)
+        .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
+    let mut lengths = [[0_u8; 8]; 3];
+    for (length, field) in
+        lengths
+            .iter_mut()
+            .zip([intent.len(), statement.len(), material.proof.len()])
+    {
+        *length = u64::try_from(field)
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?
+            .to_le_bytes();
+    }
+    let height = authoritative_height.to_le_bytes();
+    Ok(Hash::new_from_chunks(&[
+        b"iroha:private-settlement:provisional-proof-verification:v1".as_slice(),
+        canonical_genesis_hash.as_slice(),
+        height.as_slice(),
+        lengths[0].as_slice(),
+        intent.as_slice(),
+        lengths[1].as_slice(),
+        statement.as_slice(),
+        lengths[2].as_slice(),
+        material.proof.as_slice(),
+    ]))
+}
+
+/// Bounded in-memory record of native verifications of provisional proofs.
+///
+/// Admission verifies the proof of every upload, an exact durable retry
+/// included, because a record on disk is evidence of its bytes, not of a
+/// verified proof. This record bounds that work per exact verifier input
+/// ([`provisional_proof_verifier_input_v1`]): at most one verification of an
+/// input runs at a time, and a definitive verdict is remembered for later
+/// identical requests. It is keyed only by the verifier input, never derived
+/// from a record's existence and never persisted: a restart forgets it, and
+/// a new height is a new input. It holds at most the store's configured
+/// record count of verdicts, forgetting the oldest first, and of running
+/// verifications.
+#[derive(Debug, Default)]
+pub(super) struct ProvisionalProofVerificationsV1 {
+    /// Inputs being verified now.
+    running: BTreeSet<Hash>,
+    /// Definitive verdicts: `true` verified, `false` refused.
+    verdicts: BTreeMap<Hash, bool>,
+    /// The remembered inputs, oldest first.
+    order: VecDeque<Hash>,
+}
+
+impl ProvisionalProofVerificationsV1 {
+    fn remember(&mut self, input: Hash, verified: bool, bound: usize) {
+        if self.verdicts.insert(input, verified).is_none() {
+            self.order.push_back(input);
+        }
+        while self.order.len() > bound {
+            if let Some(oldest) = self.order.pop_front() {
+                self.verdicts.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// One running verification. Dropping it, also on unwind, ends the run and
+/// records its verdict if one was reached.
+struct ProvisionalProofVerificationRunV1<'store> {
+    memory: &'store Mutex<ProvisionalProofVerificationsV1>,
+    input: Hash,
+    bound: usize,
+    verdict: Option<bool>,
+}
+
+impl Drop for ProvisionalProofVerificationRunV1<'_> {
+    fn drop(&mut self) {
+        // A poisoned memory refuses every later request with `Backend`, so
+        // nothing waits on this entry.
+        if let Ok(mut memory) = self.memory.lock() {
+            if let Some(verified) = self.verdict {
+                memory.remember(self.input, verified, self.bound);
+            }
+            memory.running.remove(&self.input);
+        }
+    }
+}
+
+impl PrivateSettlementFileSidecarStoreV1 {
+    /// Verify one exact verifier input at most once at a time.
+    ///
+    /// A remembered verdict answers without running `verify`. While another
+    /// request verifies the same input, or while as many verifications run as
+    /// the store holds records, this request is refused with
+    /// [`PrivateSettlementSidecarStoreErrorV1::AdmissionPending`], as for a
+    /// digest whose admission is pending; its retry shares the verdict. No
+    /// request blocks here waiting for another.
+    fn verify_provisional_proof_once_v1(
+        &self,
+        input: Hash,
+        verify: impl FnOnce() -> ProvisionalProofVerdictV1,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        let bound = self.config.max_records;
+        {
+            let mut memory = self
+                .proof_verifications
+                .lock()
+                .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+            if let Some(&verified) = memory.verdicts.get(&input) {
+                return if verified {
+                    Ok(())
+                } else {
+                    Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+                };
+            }
+            if memory.running.contains(&input) || memory.running.len() >= bound {
+                return Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending);
+            }
+            memory.running.insert(input);
+        }
+        let mut run = ProvisionalProofVerificationRunV1 {
+            memory: &self.proof_verifications,
+            input,
+            bound,
+            verdict: None,
+        };
+        let verdict = verify();
+        run.verdict = match verdict {
+            ProvisionalProofVerdictV1::Verified => Some(true),
+            ProvisionalProofVerdictV1::Refused => Some(false),
+            ProvisionalProofVerdictV1::Faulted => None,
+        };
+        drop(run);
+        match verdict {
+            ProvisionalProofVerdictV1::Verified => Ok(()),
+            ProvisionalProofVerdictV1::Refused | ProvisionalProofVerdictV1::Faulted => {
+                Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+            }
+        }
+    }
 }
 
 /// The committed-state gates of the Prepare check, evaluated at the current head.
@@ -395,6 +590,15 @@ mod tests {
         }
     }
 
+    /// The verification step's answer for a stand-in verifier.
+    fn verdict(proof_verifies: bool) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        if proof_verifies {
+            Ok(())
+        } else {
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+        }
+    }
+
     /// Run admission with counting stand-ins for the precheck and the verifier.
     ///
     /// `precheck` is `Ok(())` or the precheck's refusal.
@@ -419,7 +623,7 @@ mod tests {
             },
             || {
                 verifications.set(verifications.get() + 1);
-                proof_verifies
+                verdict(proof_verifies)
             },
         );
         (result, prechecks.get(), verifications.get())
@@ -571,7 +775,7 @@ mod tests {
                 || store.precheck_provisional_admission_v1(&upload.material, 11),
                 || {
                     verifications.set(verifications.get() + 1);
-                    proof_verifies
+                    verdict(proof_verifies)
                 },
             );
             assert_eq!(
@@ -593,6 +797,232 @@ mod tests {
                     assert_eq!(error, PrivateSettlementSidecarStoreErrorV1::InvalidSidecar);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn exact_durable_retries_share_one_verification_per_verifier_input() {
+        let upload = aligned_upload();
+        let (world, _) = world_with_pool(&upload, upload.pool.clone());
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("shared-verification"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("store");
+        assert_eq!(
+            store.store_provisional_unverified_for_tests(upload.material.clone(), 11),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        let runs = Cell::new(0_usize);
+        for height in [11, 11, 11, 12, 12] {
+            let admission = admit_provisional_upload_with_v1(
+                &world.view(),
+                &upload.material,
+                || store.precheck_provisional_admission_v1(&upload.material, height),
+                || {
+                    let input =
+                        provisional_proof_verifier_input_v1(&upload.material, [7; 32], height)?;
+                    store.verify_provisional_proof_once_v1(input, || {
+                        runs.set(runs.get() + 1);
+                        ProvisionalProofVerdictV1::Verified
+                    })
+                },
+            )
+            .expect("an exact durable retry is admitted");
+            assert!(admission.already_durable());
+        }
+        // The record on disk never stands in for a verification: each new
+        // height is a new verifier input and runs the verifier once.
+        assert_eq!(runs.get(), 2);
+    }
+
+    #[test]
+    fn concurrent_identical_verifications_run_the_verifier_once_and_share_its_verdict() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+        let upload = aligned_upload();
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("concurrent-verification"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("store");
+        let input = provisional_proof_verifier_input_v1(&upload.material, [7; 32], 11)
+            .expect("verifier input");
+        let runs = AtomicUsize::new(0);
+        let (store, runs) = (&store, &runs);
+        let (started, started_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(move || {
+                store.verify_provisional_proof_once_v1(input, || {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    started.send(()).expect("report the running verification");
+                    release_rx.recv().expect("release the verification");
+                    ProvisionalProofVerdictV1::Verified
+                })
+            });
+            started_rx.recv().expect("the first verification runs");
+            // Seven identical requests arrive while it runs; none reaches
+            // the verifier and none waits for it.
+            let retries = (0..7)
+                .map(|_| {
+                    scope.spawn(move || {
+                        store.verify_provisional_proof_once_v1(input, || {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            ProvisionalProofVerdictV1::Verified
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            for retry in retries {
+                assert_eq!(
+                    retry.join().expect("identical request"),
+                    Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending)
+                );
+            }
+            release.send(()).expect("finish the verification");
+            assert_eq!(first.join().expect("first verification"), Ok(()));
+        });
+        // Their retries share the remembered verdict without running the
+        // stand-in, which would refuse.
+        for _ in 0..7 {
+            assert_eq!(
+                store.verify_provisional_proof_once_v1(input, || {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    ProvisionalProofVerdictV1::Refused
+                }),
+                Ok(())
+            );
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn verification_memory_keeps_definitive_verdicts_within_its_bound_and_forgets_faults() {
+        let upload = aligned_upload();
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let config = PrivateSettlementSidecarStoreConfigV1::new(1, 1 << 30)
+            .expect("one-record store configuration");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("verification-bound"),
+            config,
+        )
+        .expect("store");
+        let input = |height: u64| {
+            provisional_proof_verifier_input_v1(&upload.material, [7; 32], height)
+                .expect("verifier input")
+        };
+        let runs = Cell::new(0_usize);
+        let verify = |height: u64, verdict: ProvisionalProofVerdictV1| {
+            store.verify_provisional_proof_once_v1(input(height), || {
+                runs.set(runs.get() + 1);
+                verdict
+            })
+        };
+        let refused = Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar);
+
+        // A refusal is remembered as a refusal.
+        assert_eq!(verify(11, ProvisionalProofVerdictV1::Refused), refused);
+        assert_eq!(verify(11, ProvisionalProofVerdictV1::Verified), refused);
+        assert_eq!(runs.get(), 1);
+        // A local fault refuses once and is not remembered.
+        assert_eq!(verify(12, ProvisionalProofVerdictV1::Faulted), refused);
+        assert_eq!(verify(12, ProvisionalProofVerdictV1::Verified), Ok(()));
+        assert_eq!(runs.get(), 3);
+        // One record's worth of verdicts: height 12 displaced height 11.
+        assert_eq!(verify(11, ProvisionalProofVerdictV1::Verified), Ok(()));
+        assert_eq!(runs.get(), 4);
+        // At most one record's worth of verifications run at once.
+        assert_eq!(
+            store.verify_provisional_proof_once_v1(input(13), || {
+                assert_eq!(
+                    verify(14, ProvisionalProofVerdictV1::Verified),
+                    Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending)
+                );
+                ProvisionalProofVerdictV1::Verified
+            }),
+            Ok(())
+        );
+        assert_eq!(runs.get(), 4);
+        // A verifier that unwinds leaves no running entry behind.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.verify_provisional_proof_once_v1(input(15), || panic!("verifier fault"))
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(verify(15, ProvisionalProofVerdictV1::Verified), Ok(()));
+        assert_eq!(runs.get(), 5);
+    }
+
+    #[test]
+    fn verifier_input_covers_every_verifier_argument() {
+        let material = aligned_upload().material;
+        let base = provisional_proof_verifier_input_v1(&material, [7; 32], 11).expect("input");
+        assert_eq!(
+            provisional_proof_verifier_input_v1(&material, [7; 32], 11),
+            Ok(base)
+        );
+        let mut other_proof = material.clone();
+        other_proof.proof[0] ^= 1;
+        let mut other_statement = material.clone();
+        other_statement.statement.new_epoch = other_statement.statement.new_epoch.wrapping_add(1);
+        let mut other_intent = material.clone();
+        other_intent.manifest.bundle_id = Hash::new(b"another bundle");
+        for (label, other) in [
+            (
+                "height",
+                provisional_proof_verifier_input_v1(&material, [7; 32], 12),
+            ),
+            (
+                "genesis",
+                provisional_proof_verifier_input_v1(&material, [8; 32], 11),
+            ),
+            (
+                "proof",
+                provisional_proof_verifier_input_v1(&other_proof, [7; 32], 11),
+            ),
+            (
+                "statement",
+                provisional_proof_verifier_input_v1(&other_statement, [7; 32], 11),
+            ),
+            (
+                "intent",
+                provisional_proof_verifier_input_v1(&other_intent, [7; 32], 11),
+            ),
+        ] {
+            assert_ne!(other.expect("input"), base, "{label}");
+        }
+    }
+
+    #[test]
+    fn only_relation_and_proof_failures_are_definitive_refusals() {
+        use crate::privacy_engines::atomic_private_settlement::AtomicPrivateSettlementRelationErrorV1;
+        assert_eq!(
+            provisional_proof_verdict_v1(Ok(())),
+            ProvisionalProofVerdictV1::Verified
+        );
+        for error in [
+            AtomicPrivateSettlementProofErrorV1::Relation(
+                AtomicPrivateSettlementRelationErrorV1::NotLive,
+            ),
+            AtomicPrivateSettlementProofErrorV1::InvalidProof,
+        ] {
+            assert_eq!(
+                provisional_proof_verdict_v1(Err(error)),
+                ProvisionalProofVerdictV1::Refused
+            );
+        }
+        for error in [
+            AtomicPrivateSettlementProofErrorV1::ResourceLimit,
+            AtomicPrivateSettlementProofErrorV1::ProverInvariant,
+        ] {
+            assert_eq!(
+                provisional_proof_verdict_v1(Err(error)),
+                ProvisionalProofVerdictV1::Faulted
+            );
         }
     }
 
