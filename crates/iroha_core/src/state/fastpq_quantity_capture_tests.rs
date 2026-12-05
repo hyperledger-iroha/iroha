@@ -2682,6 +2682,68 @@ fn original_quantity_census_retains_ordered_success_empty_and_rejected_sources_w
 }
 
 #[test]
+fn original_quantity_census_reuses_only_unmetered_frozen_tapes_and_checks_the_live_journal() {
+    use super::source_census::{QuantitySourceCensusState, TAPE_MEASUREMENTS};
+    with_sealed_quantity_source_census(|block, _, _, _| {
+        let QuantitySourceCensusState::Sealed(census) =
+            &block.fastpq_quantity_candidate.source_census
+        else {
+            panic!("original census retained");
+        };
+        let initial = TAPE_MEASUREMENTS.get();
+        let archive = census.retained_archive_for_work(block).unwrap();
+        assert!(
+            block
+                .fastpq_quantity_candidate
+                .entries
+                .retains_frozen(&archive)
+        );
+        assert_eq!(TAPE_MEASUREMENTS.get(), initial);
+
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            census.retained_archive_for_work(block).unwrap();
+        });
+        assert_eq!(TAPE_MEASUREMENTS.get() - initial, census.entries().len());
+
+        let before_encode_meter = TAPE_MEASUREMENTS.get();
+        let limits = norito::core::EncodeWorkLimits {
+            max_frame_bytes: 1 << 20,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        };
+        norito::core::with_bounded_encode_work(limits, || {
+            census.retained_archive_for_work(block).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            TAPE_MEASUREMENTS.get() - before_encode_meter,
+            census.entries().len()
+        );
+
+        // Model a damaged independent journal below the public State seal. The
+        // exact same retained tape must still fail even on the unmetered path.
+        block
+            .fields
+            .as_mut()
+            .unwrap()
+            .fastpq_quantity_candidate
+            .commitments
+            .invalidate();
+        let QuantitySourceCensusState::Sealed(census) =
+            &block.fastpq_quantity_candidate.source_census
+        else {
+            panic!("original census retained");
+        };
+        assert!(matches!(
+            census.retained_archive_for_work(block),
+            Err(QuantityCaptureIssue::InvalidFacts)
+        ));
+    });
+}
+
+#[test]
 fn original_quantity_census_reserves_exact_fixed_backing_and_returns_credit_on_refusal_and_unwind()
 {
     use super::source_census::{QuantitySourceCensus, QuantitySourceEntrySeal};

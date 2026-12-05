@@ -499,9 +499,9 @@ def rustRules : List (String × String) := [
                 )
             })
     }"),
-  ("executorStage", "pub fn stage(&self, block: StagedBlock) {
-        *self.slot.lock() = Some(block);
-    }"),
+  ("executorStage", r#"pub fn stage(&self, block: StagedBlock) {
+        self.replace(block, None);
+    }"#),
   ("executorPrepareDispatch", "Request::Prepare(block, qc, origin, reply) => {
                 let _ = reply.send(self.prepare_with_origin(&block, &qc, origin));
             }"),

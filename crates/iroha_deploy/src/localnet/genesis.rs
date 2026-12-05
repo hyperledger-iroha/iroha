@@ -141,6 +141,7 @@ fn build(inputs: &Inputs<'_>) -> Result<RawGenesisTransaction> {
         opts.peers,
         Some(request.block_cadence_ms),
         opts.consensus_mode,
+        opts.npos_epoch_blocks,
         opts.perf_profile,
     )?;
     genesis = genesis
@@ -600,6 +601,7 @@ fn apply_parameter_overrides(
     peers: NonZeroU16,
     block_cadence_ms: Option<u64>,
     consensus_mode: SumeragiConsensusMode,
+    epoch_blocks: Option<NonZeroU64>,
     perf_profile: Option<LocalnetPerfProfile>,
 ) -> Result<RawGenesisTransaction> {
     let npos = consensus_mode == SumeragiConsensusMode::Npos;
@@ -628,6 +630,17 @@ fn apply_parameter_overrides(
             .transpose()?
             .flatten()
             .unwrap_or_default();
+        if let Some(length) = epoch_blocks {
+            parameters.sumeragi.epoch_length_blocks = length;
+            npos_parameters.epoch_length_blocks = length;
+            // Keep evidence and delayed slashing within the three retained committee rosters.
+            npos_parameters.evidence_horizon_blocks = npos_parameters
+                .evidence_horizon_blocks
+                .min(length.get().saturating_mul(2));
+            npos_parameters.slashing_delay_blocks =
+                npos_parameters.slashing_delay_blocks.min(length.get());
+            npos_parameters.validate().map_err(|reason| eyre!(reason))?;
+        }
         // The signed election ceiling matches the generated roster.
         npos_parameters.max_validators = u32::from(peers.get());
         npos_parameters.min_self_bond = 1_u64.into();

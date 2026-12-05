@@ -10,6 +10,9 @@ CORE = "crates/iroha_sumeragi/src"
 STORE = f"{NODE}/block_store.rs"
 READ = f"{NODE}/block_store/committed_read.rs"
 WRITE = f"{NODE}/block_store/publication.rs"
+EXECUTION = f"{NODE}/block_store/execution.rs"
+WITNESSED = f"{NODE}/executor/witnessed_block.rs"
+SEAL = "crates/iroha_core/src/state/output_seal.rs"
 RESULT = "crates/iroha_data_model/src/sumeragi_finality/certified_result.rs"
 BLOCK = "crates/iroha_data_model/src/block/mod.rs"
 PROJECTION = "crates/iroha_data_model/src/block/proposal.rs"
@@ -20,16 +23,30 @@ RULES = {
     "kuraAppendDelegate": (STORE, IMPL, "fn append(&self, body:"),
     "kuraWrite": (WRITE, "KuraBlockStore", "pub(super) fn write("),
     "kuraStagingGet": (STORE, "Staging", "pub fn get(&self, block_hash:"),
+    "kuraStagePrepared": (STORE, "Staging", "pub(super) fn stage_prepared("),
+    "kuraReplaceStaged": (STORE, "Staging", "fn replace("),
+    "kuraSnapshotAppend": (STORE, "Staging", "fn get_for_append("),
+    "kuraWireEligible": (STORE, None, "pub(crate) fn can_reuse_publication_wire("),
+    "kuraWitnessedFrame": (WITNESSED, "WitnessedBlock", "pub(super) fn verify("),
+    "kuraCertifyFrame": (WITNESSED, "WitnessedBlock", "pub(super) fn certify("),
+    "kuraPreparedMeasurement": (WITNESSED, "PreparedWireIdentity", "pub(in crate::sumeragi) fn for_block("),
+    "kuraRecordAppend": (STORE, "Staging", "fn record_append("),
+    "kuraAppendedIdentity": (STORE, "Staging", "pub(super) fn appended_identity<'block>("),
     "kuraCertifiedSource": (READ, None, "pub(super) fn certified_source("),
     "kuraMatchesPayload": (WRITE, None, "pub(super) fn matches_payload("),
     "kuraOriginalProposal": (BLOCK, "SignedBlock", "pub fn matches_original_proposal_wire("),
     "kuraCompareProposal": (BLOCK, "SignedBlock", "fn matches_preflighted_proposal("),
     "kuraFinalityMerkle": ("crates/iroha_data_model/src/block/payload.rs", "SignedBlock", "pub fn validate_finality_merkle_commitments("),
     "kuraAttachedOutputMerkle": ("crates/iroha_data_model/src/block/payload.rs", "SignedBlock", "fn validate_attached_output_merkle("),
-    "kuraValidateExecuted": (f"{NODE}/block_store/execution.rs", None, "pub(super) fn validate("),
+    "kuraValidateExecuted": (EXECUTION, None, "pub(super) fn validate("),
+    "kuraValidateAppend": (EXECUTION, None, "pub(super) fn validate_for_append("),
+    "kuraValidateIdentity": (EXECUTION, None, "fn validate_with("),
 }
 
 WIRING = {
+    "kuraMeasureWitness": (SEAL, "StateBlock<'_>", "pub(crate) fn verify_sumeragi_execution_witness("),
+    "kuraCheckWitnessMeasurement": (SEAL, "StateBlock<'_>", "fn verify_publication_witness<'block>("),
+    "kuraMeasureAttachment": (SEAL, "impl <'block> MeasuredOutputAttachment<'block>", "fn measure(block: &'block SignedBlock)"),
     "kuraProjection": (PROJECTION, "impl <'a> Proposal<'a>", "pub(super) fn new(block: &'a SignedBlock)"),
     "kuraProjectionLength": (PROJECTION, "impl <'a> Proposal<'a>", "pub(super) fn checked_payload_len("),
     "kuraProjectionPayload": (PROJECTION, "impl <'a> Payload<'a>", "fn new(source: &'a BlockPayload)"),
@@ -51,6 +68,7 @@ WIRING = {
 ATTRIBUTES = {key: "#[must_use]" for key in ("kuraStagingGet", "kuraConstruct", "kuraResultDigest")}
 
 BINDING_TOKENS = {
+    "kuraWitnessedBlockModule": (f"{NODE}/executor.rs", "pub(super) mod witnessed_block;"),
     "kuraBlockModule": (LIB, "pub mod block;"),
     "kuraPayloadModule": (BLOCK, '#[doc = "Payload container types shared between block variants."] pub mod payload;'),
     "kuraProjectionModule": (BLOCK, "mod proposal;"),

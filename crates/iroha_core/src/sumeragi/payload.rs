@@ -837,6 +837,18 @@ pub fn select(
     merges: &MergeProposal,
     wall_time: Duration,
 ) -> Result<Vec<AcceptedTransaction<'static>>, PayloadError> {
+    select_with_input_limit(view, queue, max_bytes, usize::MAX, merges, wall_time)
+}
+
+/// Pack fresh optional inputs within the measured execution hint after reserving mandatory merges.
+pub(super) fn select_with_input_limit(
+    view: &crate::state::StateView<'_>,
+    queue: &std::sync::Arc<Queue>,
+    max_bytes: usize,
+    input_limit: usize,
+    merges: &MergeProposal,
+    wall_time: Duration,
+) -> Result<Vec<AcceptedTransaction<'static>>, PayloadError> {
     use crate::smartcontracts::isi::sccp::admission::{
         SccpExemptBlockBudgetV1, SccpExemptClassV1, exempt_class_of_entrypoint,
     };
@@ -851,6 +863,7 @@ pub fn select(
     let max_transactions = usize::try_from(block_parameters.max_transactions().get())
         .unwrap_or(usize::MAX)
         .min(fastpq_inputs)
+        .min(input_limit)
         .saturating_sub(merges.transactions);
     let Some(pending) = queue.bounded_pending_inputs(view, MAX_QUEUE_SCAN) else {
         return Ok(Vec::new());

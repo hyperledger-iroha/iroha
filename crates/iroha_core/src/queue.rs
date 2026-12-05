@@ -807,6 +807,9 @@ fn relay_lease_reservation_maps(
 #[cfg(test)]
 #[path = "queue/fee_total_tests.rs"]
 mod fee_total_tests;
+#[cfg(test)]
+#[path = "queue/fee_hold_storage_tests.rs"]
+mod fee_hold_storage_tests;
 
 /// Per-resource sum of live positive charges. An unusually wide sum keeps the original
 /// hash-ordered checked fold, including any intermediate decimal range error.
@@ -861,8 +864,11 @@ impl<K: Ord + Clone> LiveFeeTotals<K> {
         }
     }
 
-    fn release(&mut self, charges: &BTreeMap<K, Quantity>) {
-        for (key, amount) in charges.iter().filter(|(_, amount)| !amount.is_zero()) {
+    fn release<'a>(&mut self, charges: impl IntoIterator<Item = (&'a K, &'a Quantity)>)
+    where
+        K: 'a,
+    {
+        for (key, amount) in charges.into_iter().filter(|(_, amount)| !amount.is_zero()) {
             let (count, cached) = self.0.get_mut(key).expect("indexed original fee hold");
             *count -= 1;
             if *count == 0 {
@@ -886,10 +892,22 @@ struct FeeAdmissionReservationStore {
 /// available balances, window capacities and lease capacities on each attempt.
 #[derive(Clone)]
 struct LiveFeeHold {
-    asset_charges: BTreeMap<FeeReservationAssetSource, Quantity>,
+    // Most holds have one asset. Keep entries in their original key order without
+    // retaining the spare key/value slots of a B-tree leaf for every payment.
+    asset_charges: Box<[(FeeReservationAssetSource, Quantity)]>,
     window_charges: BTreeMap<FeeSponsorBudgetCounterKey, Quantity>,
     relay_lease_charges: BTreeMap<Hash, Quantity>,
 }
+impl LiveFeeHold {
+    fn asset_charge(&self, source: &FeeReservationAssetSource) -> Option<&Quantity> {
+        let index = self
+            .asset_charges
+            .binary_search_by(|(key, _)| key.cmp(source))
+            .ok()?;
+        Some(&self.asset_charges[index].1)
+    }
+}
+
 impl FeeAdmissionReservationStore {
     fn checked_add(
         lhs: &Quantity,
@@ -909,7 +927,7 @@ impl FeeAdmissionReservationStore {
                 amount,
                 self.live_by_entrypoint
                     .values()
-                    .filter_map(|r| r.asset_charges.get(source)),
+                    .filter_map(|r| r.asset_charge(source)),
                 "payer balance capacity",
             )?;
             let available = reservation
@@ -1029,7 +1047,7 @@ impl FeeAdmissionReservationStore {
         self.live_by_entrypoint.insert(
             hash,
             LiveFeeHold {
-                asset_charges: reservation.asset_charges,
+                asset_charges: reservation.asset_charges.into_iter().collect(),
                 window_charges: reservation.window_charges,
                 relay_lease_charges: reservation.relay_lease_charges,
             },
@@ -1038,7 +1056,8 @@ impl FeeAdmissionReservationStore {
     }
     fn release(&mut self, hash: &EntrypointHash) {
         if let Some(reservation) = self.live_by_entrypoint.remove(hash) {
-            self.assets.release(&reservation.asset_charges);
+            self.assets
+                .release(reservation.asset_charges.iter().map(|(key, amount)| (key, amount)));
             self.windows.release(&reservation.window_charges);
             self.leases.release(&reservation.relay_lease_charges);
         }
@@ -3410,7 +3429,8 @@ impl Queue {
         };
         let observation_time_ms = self.nexus_fee_admission_observation_time_ms(tx);
         // Every policy step of one quote reads the same immutable root metadata of `world`.
-        let quote = crate::sumeragi::lanes::routing::with_reused_root_scope_reads(|| {
+        use crate::sumeragi::lanes::routing::{RootScopeReadScope, with_reused_root_scope_reads};
+        let quote = with_reused_root_scope_reads(RootScopeReadScope::FeeQuote, || {
             quote_external_nexus_fee_admission(
                 world,
                 nexus,

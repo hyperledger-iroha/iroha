@@ -229,6 +229,7 @@ fn context(
 
 fn worker(context: &ExecutorContext, archives: FinalizedArchives) -> Worker<'_> {
     Worker {
+        proposal_sizing: Default::default(),
         proposal_reads: None,
         incoming_lane_reads: None,
         payload_build: None,

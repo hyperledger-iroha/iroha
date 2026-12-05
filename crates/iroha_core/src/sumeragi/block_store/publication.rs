@@ -26,9 +26,9 @@ impl KuraBlockStore {
         if tip.checked_add(1) != Some(height) {
             return Err(invalid("publication would leave a committed height gap").into());
         }
-        let staged = self
+        let (staged, prepared) = self
             .staging
-            .get(&qc.block_hash)
+            .get_for_append(&qc.block_hash)
             .ok_or_else(|| invalid("no original executed frame staged for commit"))?;
         let executed = &staged.executed;
         if !executed.belongs_to(&self.execution_budget) {
@@ -51,13 +51,16 @@ impl KuraBlockStore {
         if result_of_preimage(certificate.result_preimage()) != Some(qc.result) {
             return Err(invalid("staged result preimage differs from the certified result").into());
         }
-        super::execution::validate(executed, self.root_scope)?;
+        let identity =
+            super::execution::validate_for_append(executed, self.root_scope, prepared.as_ref())?;
         if !matches_payload(executed, body.payload().as_slice())? {
             return Err(invalid("staged proposal differs from the original signed payload").into());
         }
         self.kura
             .store_block(executed.clone())
-            .map_err(|error| io::Error::other(error).into())
+            .map_err(io::Error::other)?;
+        self.staging.record_append(&staged, identity);
+        Ok(())
     }
 }
 fn codec(error: norito::Error) -> io::Error {

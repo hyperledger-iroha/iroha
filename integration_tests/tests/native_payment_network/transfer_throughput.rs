@@ -20,9 +20,11 @@ use super::*;
 mod accounting;
 #[path = "transfer_throughput/connectivity.rs"]
 mod connectivity;
+#[path = "transfer_throughput/dispatch.rs"]
+mod dispatch;
 #[path = "transfer_throughput/ordered.rs"]
 mod ordered;
-use accounting::{Outcome, Schedule, SubmissionCounts};
+use accounting::{Outcome, Schedule};
 
 type TxHash = HashOf<SignedTransaction>;
 
@@ -172,10 +174,7 @@ fn funded_network(pairs: usize, total: usize) -> Result<(NetworkBuilder, Vec<Pai
     }
     let cadence_ms = BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS;
     let (gossip_period_ms, resend_ticks) =
-        iroha_config::parameters::defaults::network::benchmark_transaction_gossip(
-            cadence_ms,
-            BlockParameters::TRANSFER_BENCHMARK_INPUTS,
-        );
+        iroha_config::parameters::defaults::network::benchmark_paid_transfer_gossip(cadence_ms);
     let gossip_period_ms = i64::try_from(gossip_period_ms)?;
     let reshuffle_ms = i64::try_from(cadence_ms)?;
     let storage_budget = transfer_storage_budget(total)?;
@@ -184,6 +183,10 @@ fn funded_network(pairs: usize, total: usize) -> Result<(NetworkBuilder, Vec<Pai
         .with_config_layer(|layer| {
             layer
                 .write(["nexus", "storage", "local_budget_bytes"], storage_budget)
+                .write(
+                    ["queue", "max_retained_bytes"],
+                    i64::from(iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_RETAINED_BYTES),
+                )
                 .write(
                     ["network", "transaction_gossip_period_ms"],
                     gossip_period_ms,
@@ -302,71 +305,6 @@ fn offers(
             );
         }
         Ok(payments)
-    })
-}
-
-/// Responses from submission are diagnostic. A timeout or partial batch could already have
-/// committed, so the verifier reconciles every original signed hash even after a transport error.
-fn dispatch(
-    clients: &[iroha::blocking::Client],
-    payments: &[PreparedTransactionPayload],
-    schedule: Schedule,
-    start: Instant,
-    deadline: Instant,
-) -> (SubmissionCounts, SubmissionCounts) {
-    let batch_size = (schedule.offer_tps / 400).clamp(1, 64);
-    let workers = clients.len() * 4;
-    thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for worker in 0..workers {
-            let client = &clients[worker % clients.len()];
-            handles.push(scope.spawn(move || {
-                let mut dispatched = SubmissionCounts::new(schedule);
-                let mut acknowledged = SubmissionCounts::new(schedule);
-                let mut first_error = None;
-                for batch in (worker..payments.len().div_ceil(batch_size)).step_by(workers) {
-                    let first = batch * batch_size;
-                    let end = (first + batch_size).min(payments.len());
-                    thread::sleep(
-                        (start + schedule.arrival(end - 1))
-                            .saturating_duration_since(Instant::now()),
-                    );
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    dispatched.record(schedule, start.elapsed(), end - first);
-                    match client.submit_prepared_transaction_payload_batch(&payments[first..end]) {
-                        Ok(_) => acknowledged.record(schedule, start.elapsed(), end - first),
-                        Err(error) if first_error.is_none() => {
-                            if let Some(outcome) = error
-                                .downcast_ref::<iroha::client::TransactionBatchAdmissionError>()
-                                .and_then(|batch| batch.outcomes())
-                                .and_then(|rows| rows.iter().find(|row| row.status != 202))
-                            {
-                                eprintln!(
-                                    "submit_worker={worker} first_unacknowledged_hash={} status={} reject_code={:?}",
-                                    outcome.signed_transaction_hash, outcome.status, outcome.reject_code
-                                );
-                            }
-                            first_error = Some(error.to_string())
-                        }
-                        Err(_) => {}
-                    }
-                }
-                if let Some(error) = first_error {
-                    eprintln!("submit_worker={worker} first_batch_error={error}");
-                }
-                (dispatched, acknowledged)
-            }));
-        }
-        let mut dispatched = SubmissionCounts::new(schedule);
-        let mut acknowledged = SubmissionCounts::new(schedule);
-        for handle in handles {
-            let (sent, acked) = handle.join().expect("transfer dispatcher panicked");
-            dispatched.merge(sent);
-            acknowledged.merge(acked);
-        }
-        (dispatched, acknowledged)
     })
 }
 
@@ -539,7 +477,7 @@ fn observe(
                     remaining -= 1;
                 }
                 eprintln!(
-                    "authenticated_height={height} observed_applied_height={known_height} signed_creation_ms={} observed_since_start_us={} block_inputs={} offered_matches={} executed_wire_bytes={} proof_fetch_us={} proof_verify_us={} match_signed_outcomes_us={} proof_prepare_us={} proof_wait_us={} proof_admit_us={}",
+                    "authenticated_height={height} observed_applied_height={known_height} signed_creation_ms={} observed_since_start_us={} block_inputs={} offered_matches={} executed_wire_bytes={} proof_fetch_us={} proof_verify_us={} match_signed_outcomes_us={} proof_prepare_us={} proof_wait_us={} proof_admit_us={} core_hash={}",
                     block.header().creation_time().as_millis(),
                     start.elapsed().as_micros(),
                     block.network_entrypoint_count(),
@@ -551,6 +489,7 @@ fn observe(
                     preparation.as_micros(),
                     (admit_start - ready).as_micros(),
                     (match_start - admit_start).as_micros(),
+                    verified.core_hash(),
                 );
                 height = height
                     .checked_add(1)
@@ -567,8 +506,16 @@ fn observe(
     Ok(completions)
 }
 
-fn run(schedule: Schedule, pairs: usize, recipients: Recipients) -> Result<()> {
-    let (network_builder, accounts) = funded_network(pairs, schedule.offers())?;
+fn run(schedule: Schedule, pairs: usize, recipients: Recipients, phase_audit: bool) -> Result<()> {
+    let (mut network_builder, accounts) = funded_network(pairs, schedule.offers())?;
+    if phase_audit {
+        network_builder = network_builder.with_config_layer(|layer| {
+            layer.write(["logger", "format"], "json").write(
+                ["logger", "filter"],
+                "info,iroha_core::sumeragi::driver::audit=debug",
+            );
+        });
+    }
     let (network, runtime) = sandbox::start_network_blocking_or_skip(
         network_builder,
         "authenticated_paid_transfer_throughput",
@@ -688,24 +635,42 @@ fn run(schedule: Schedule, pairs: usize, recipients: Recipients) -> Result<()> {
             .iter()
             .map(|client| client.with_request_deadline(deadline))
             .collect::<Result<Vec<_>>>()?;
-        let (completions, (dispatched, acknowledged)) = thread::scope(|scope| -> Result<_> {
-            let sender = scope.spawn(|| dispatch(&senders, &payments, schedule, start, deadline));
-            let completions = observe(
-                &clients,
-                &mut verifier,
-                &expected,
-                &payments,
-                start,
-                deadline,
-            );
-            let acknowledged = sender
-                .join()
-                .map_err(|_| eyre!("submit workers panicked"))?;
-            Ok((completions?, acknowledged))
-        })?;
+        let (completions, (dispatched, acknowledged, partial_acks)) =
+            thread::scope(|scope| -> Result<_> {
+                let sender = scope.spawn(|| {
+                    dispatch::Dispatch {
+                        schedule,
+                        peers: senders.len(),
+                        payments: payments.len(),
+                        start,
+                        deadline,
+                    }
+                    .run(&runtime, |peer, range| {
+                        senders[peer]
+                            .account_client()
+                            .submit_prepared_transaction_payload_batch(&payments[range])
+                    })
+                });
+                let completions = observe(
+                    &clients,
+                    &mut verifier,
+                    &expected,
+                    &payments,
+                    start,
+                    deadline,
+                );
+                let acknowledged = sender
+                    .join()
+                    .map_err(|_| eyre!("submit workers panicked"))?;
+                Ok((completions?, acknowledged))
+            })?;
         let report = schedule.report(&completions).map_err(|e| eyre!(e))?;
         let steady_tps = report.buckets.iter().sum::<usize>() as f64
             / (schedule.window_secs * schedule.windows) as f64;
+        eprintln!(
+            "partial_batch_ingress_acknowledged={} partial_batch_acknowledged_per_window={:?}",
+            partial_acks.total, partial_acks.per_window
+        );
         eprintln!(
             "dispatched={} full_batch_ingress_acknowledged={} dispatched_per_window={:?} full_batch_acknowledged_per_window={:?} authenticated_success={} authenticated_rejected={} missing={} steady_committed_tps={steady_tps:.2} committed_per_window={:?} scheduled_to_authenticated_p95={:?} steady_arrivals_applied={} missing_per_arrival_window={:?}",
             dispatched.total,
@@ -769,6 +734,33 @@ fn run(schedule: Schedule, pairs: usize, recipients: Recipients) -> Result<()> {
         // Preserve the original gate result. Collect the peers' own round, lock,
         // signer and halt observations before their temporary processes disappear.
         for peer in network.validators() {
+            let queue = (|| -> Result<_> {
+                let client = peer
+                    .client()
+                    .with_request_deadline(Instant::now() + Duration::from_secs(2))?;
+                let key = client
+                    .client()
+                    .operator_key_pair()
+                    .cloned()
+                    .ok_or_else(|| eyre!("test peer has no diagnostics operator"))?;
+                Ok(client.operator_client(key)?.consensus().diagnostics()?)
+            })();
+            match queue {
+                Ok(q) => eprintln!(
+                    "validator={} terminal_queue_depth={} capacity={} retained_bytes={} max_retained_bytes={} saturated_by_count={} saturated_by_bytes={} saturated_by_age={}",
+                    peer.mnemonic(),
+                    q.tx_queue_depth,
+                    q.tx_queue_capacity,
+                    q.tx_queue_retained_bytes,
+                    q.tx_queue_max_retained_bytes,
+                    q.tx_queue_saturated_by_count,
+                    q.tx_queue_saturated_by_bytes,
+                    q.tx_queue_saturated_by_age,
+                ),
+                Err(error) => {
+                    eprintln!("validator={} terminal_queue_error={error}", peer.mnemonic())
+                }
+            }
             let read = peer
                 .client()
                 .with_request_deadline(Instant::now() + Duration::from_secs(2))
@@ -822,6 +814,11 @@ fn qualified_funding_genesis_applies_every_payer_and_payee_mint() -> Result<()> 
             })
             .last();
         assert_eq!(configured, Some(transfer_storage_budget(offers)?));
+        let queue_bytes = network
+            .config_layers_for_peer(peer)
+            .filter_map(|layer| layer.get("queue")?.get("max_retained_bytes")?.as_integer())
+            .last();
+        assert_eq!(queue_bytes, Some(256 * 1024 * 1024));
     }
     let genesis = network.genesis().0;
     let (wire, selected) = pins(&network)?;
@@ -873,31 +870,38 @@ fn four_validator_transfer_throughput_smoke() -> Result<()> {
         },
         4,
         Recipients::DisjointPairs,
+        false,
     )
 }
 
 #[test]
 #[ignore = "four validators at one percent of qualification load"]
 fn disjoint_pairs_diagnostic() -> Result<()> {
-    run(DIAGNOSTIC, 128, Recipients::DisjointPairs)
+    run(DIAGNOSTIC, 128, Recipients::DisjointPairs, true)
 }
 
 #[test]
 #[ignore = "four validators at one percent of qualification load with a shared recipient"]
 fn shared_recipient_diagnostic() -> Result<()> {
-    run(DIAGNOSTIC, 128, Recipients::Shared)
+    run(DIAGNOSTIC, 128, Recipients::Shared, true)
 }
 
 #[test]
 #[ignore = "sustained release qualification: 20,000 independently signed paid transfers per second"]
 fn disjoint_pairs_20000_committed_tps() -> Result<()> {
-    run(QUALIFICATION, 128, Recipients::DisjointPairs)
+    run(QUALIFICATION, 128, Recipients::DisjointPairs, false)
 }
 
 #[test]
 #[ignore = "sustained release qualification with a shared destination balance"]
 fn shared_recipient_20000_committed_tps() -> Result<()> {
-    run(QUALIFICATION, 128, Recipients::Shared)
+    run(QUALIFICATION, 128, Recipients::Shared, false)
+}
+
+#[test]
+#[ignore = "full-load shared-recipient phase diagnostic on four release validators"]
+fn shared_recipient_full_load_phase_diagnostic() -> Result<()> {
+    run(QUALIFICATION, 128, Recipients::Shared, true)
 }
 
 #[test]

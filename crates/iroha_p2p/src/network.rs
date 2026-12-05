@@ -803,6 +803,27 @@ pub fn materialized_signed_data_frame_len_for_test<T: Pload>(
     crate::peer::materialized_data_message_wire_len(relay).map_err(Error::NoritoCodec)
 }
 
+/// Encode a one-hop unsigned record with the same encoder as the TCP credit stream.
+///
+/// # Errors
+/// Returns the receive-credit encoder's error if serialization fails.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn link_record_for_test<T: Pload>(
+    origin: PeerId,
+    target: Option<PeerId>,
+    payload: T,
+) -> Result<Vec<u8>, Error> {
+    let relay = RelayMessage::new_link(
+        origin,
+        target.map_or(RelayTarget::Broadcast, RelayTarget::Direct),
+        1,
+        payload,
+    );
+    let mut plaintext = Vec::new();
+    crate::peer::receive_credit_encode(&relay, &mut plaintext)?;
+    Ok(plaintext)
+}
+
 /// Decode a genuinely signed relay under its production inbound payload limits.
 ///
 /// This exercises the owned relay and payload graph without starting a peer.

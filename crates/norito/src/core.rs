@@ -2379,6 +2379,9 @@ fn write_framed_payload(
         LengthPrefix::Layout(flags) => write_len_with_flags(writer, length, flags)?,
         LengthPrefix::Fixed => writer.write_all(&length.to_le_bytes())?,
     }
+    if writer.write_measured_immutable_child(value, measured_len)? {
+        return Ok(());
+    }
     write_counted_payload(value, writer, measured_len)
 }
 /// Write a value's length prefix and payload.

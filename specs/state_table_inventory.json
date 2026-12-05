@@ -19,9 +19,9 @@
     "table_catalog_readers": 239,
     "commitments": 40,
     "application_accumulators": 6,
-    "classified_domain_literals": 1314,
+    "classified_domain_literals": 1319,
     "construction_users": 56,
-    "state_hash_functions": 258,
+    "state_hash_functions": 259,
     "protocol_carriers": 12,
     "witness_families": 11,
     "open_defects": 11
@@ -134,7 +134,7 @@
       {"path":"crates/iroha_data_model/src/block/header.rs","uses":{"MerkleTree":13},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
       {"path":"crates/iroha_data_model/src/block/mod.rs","uses":{"MerkleTree":3},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
       {"path":"crates/iroha_data_model/src/block/native_results.rs","uses":{"MerkleTree":2},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
-      {"path":"crates/iroha_data_model/src/block/payload.rs","uses":{"MerkleTree":7},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
+      {"path":"crates/iroha_data_model/src/block/payload.rs","uses":{"MerkleTree":9},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
       {"path":"crates/iroha_data_model/src/block/proofs.rs","uses":{"MerkleTree":36},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
       {"path":"crates/iroha_data_model/src/block/proposal.rs","uses":{"MerkleTree":1},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
       {"path":"crates/iroha_data_model/src/bridge.rs","uses":{"MerkleTree":3},"use":"test","reason":"Fixtures of the inline bridge-proof tests"},
@@ -187,6 +187,7 @@
       {"path":"crates/iroha_core/src/runtime/taira_activation.rs","function":"validate_boundary","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
       {"path":"crates/iroha_core/src/runtime/taira_activation.rs","function":"validate_context","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
       {"path":"crates/iroha_core/src/runtime/taira_read_scope.rs","function":"validate_context","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
+      {"path":"crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs","function":"validate_context","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
       {"path":"crates/iroha_core/src/smartcontracts/code.rs","function":"fetch_bound_contract_program","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
       {"path":"crates/iroha_core/src/smartcontracts/code.rs","function":"fetch_instance_binding","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
       {"path":"crates/iroha_core/src/smartcontracts/code.rs","function":"register_code_bytes","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
@@ -656,14 +657,14 @@
       {"literal":"iroha.governance.attempt.id.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.certificate.id.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.effect_preimage.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
-      {"literal":"iroha.governance.parliament.anonymous.attempt.create.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/governance/anonymous_ballot/instruction.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
+      {"literal":"iroha.governance.parliament.anonymous.attempt.create.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/governance/anonymous_ballot/instruction.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.governance.parliament.anonymous.attempt.id.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.parliament.anonymous.body_instance.id.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.parliament.anonymous.certificate.id.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.parliament.anonymous.execution_failure.root.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
-      {"literal":"iroha.governance.parliament.anonymous.runtime_upgrade.create.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/governance/anonymous_ballot/runtime_upgrade.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
+      {"literal":"iroha.governance.parliament.anonymous.runtime_upgrade.create.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/governance/anonymous_ballot/runtime_upgrade.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.governance.parliament.anonymous.transition.digest.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
-      {"literal":"iroha.governance.parliament.anonymous.transition.submit.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/governance/anonymous_ballot/instruction.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
+      {"literal":"iroha.governance.parliament.anonymous.transition.submit.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/governance/anonymous_ballot/instruction.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.governance.parliament.anonymous.v1","owner":"use:record","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1}},
       {"literal":"iroha.governance.parliament.anonymous.v1:","owner":"use:test","sources":{"crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs":1}},
       {"literal":"iroha.governance.parliament.anonymous.v1:RuntimeEnactmentReceiptV1:RuntimeEnactmentResultsV1:per-block-16:receipt-max-1024:admit-before-apply-v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs":1}},
@@ -678,7 +679,7 @@
       {"literal":"iroha.governance.parliament.body_election_attempt.id.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.parliament.body_instance.id.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.parliament.candidate.root.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
-      {"literal":"iroha.governance.parliament.credential.register.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/governance/anonymous_ballot/registration_input.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
+      {"literal":"iroha.governance.parliament.credential.register.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/governance/anonymous_ballot/registration_input.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.governance.parliament.execution_failure.root.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.parliament.expected_head.root.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.parliament.lifecycle_transition.digest.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/isi/governance/parliament.rs":1}},
@@ -918,6 +919,7 @@
       {"literal":"iroha.runtime.retirement.finalize.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1,"crates/iroha_data_model/src/isi/runtime_retirement.rs":1}},
       {"literal":"iroha.runtime.retirement.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1}},
       {"literal":"iroha.runtime.support.attest.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1,"crates/iroha_data_model/src/isi/runtime_upgrade.rs":1}},
+      {"literal":"iroha.runtime.taira_parliament_bootstrap.schedule.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/registry.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1,"crates/iroha_data_model/src/isi/taira_parliament_bootstrap.rs":1}},
       {"literal":"iroha.runtime.taira_read_scope.schedule.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/registry.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1,"crates/iroha_data_model/src/isi/taira_read_scope.rs":1}},
       {"literal":"iroha.runtime.taira_time_ironwood.schedule.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/registry.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1,"crates/iroha_data_model/src/isi/taira_activation.rs":1}},
       {"literal":"iroha.runtime_provider_broker.v1.consensus_threshold.global_beacon_public_inventory","owner":"use:seed","sources":{"crates/iroha_core/src/beacon/credential.rs":1}},
@@ -1073,6 +1075,7 @@
       {"literal":"iroha/game-unit-export/v1","owner":"use:record","sources":{"crates/iroha_data_model/src/game_partition.rs":1}},
       {"literal":"iroha/game-unit/v1","owner":"use:record","sources":{"crates/iroha_data_model/src/game_partition.rs":1}},
       {"literal":"iroha/native-lane-authority-selection/v1","owner":"use:seed","sources":{"crates/iroha_core/src/sumeragi/runtime_availability/selection.rs":1}},
+      {"literal":"iroha/sccp/operator-enactment/v1","owner":"use:record","sources":{"crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs":1}},
       {"literal":"iroha/sumeragi/amx/transaction/v1","owner":"use:record","sources":{"crates/iroha_data_model/src/sumeragi_amx.rs":1}},
       {"literal":"iroha/sumeragi/certified-block/v1","owner":"use:result_binding","sources":{"crates/iroha_core/src/sumeragi/certified_chain.rs":1,"crates/iroha_data_model/src/sumeragi_finality/page.rs":1}},
       {"literal":"iroha/sumeragi/lane/committee-rank/v1","owner":"use:seed","sources":{"crates/iroha_core/src/sumeragi/lanes/step.rs":1}},
@@ -1365,6 +1368,8 @@
       {"literal":"iroha:runtime:startup-floor:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/checkpoint.rs":1}},
       {"literal":"iroha:runtime:structural-storage-evidence:v1\\0","owner":"use:local_artifact","sources":{"crates/iroha_core/src/state/authority_registry/storage_layout/structure.rs":1}},
       {"literal":"iroha:runtime:support-attestation:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/lifecycle.rs":1}},
+      {"literal":"iroha:runtime:taira-parliament-bootstrap:plan:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs":1}},
+      {"literal":"iroha:runtime:taira-parliament-bootstrap:signature:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs":1}},
       {"literal":"iroha:runtime:taira-read-scope:plan:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/taira_read_scope.rs":1}},
       {"literal":"iroha:runtime:taira-read-scope:signature:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/taira_read_scope.rs":1}},
       {"literal":"iroha:runtime:taira-time-ironwood:plan:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/taira_activation.rs":1}},
@@ -1538,6 +1543,7 @@
       {"literal":"orchard-halo2-actions-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/privacy.rs":3,"crates/iroha_data_model/src/privacy/exact12_wire.rs":2,"crates/iroha_data_model/src/privacy/protocol.rs":1}},
       {"literal":"other-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/proof/ivm_execution_statement.rs":1}},
       {"literal":"owner-linked-fi-transfer-v1","owner":"use:record","sources":{"crates/iroha_core/src/smartcontracts/isi/asset/linked_fi.rs":1}},
+      {"literal":"parliament-ranked-rosters-v1","owner":"use:test","sources":{"crates/iroha_core/src/governance/draw.rs":1}},
       {"literal":"pepper-social-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/oracle.rs":1,"crates/iroha_data_model/src/isi/social.rs":1,"crates/iroha_data_model/src/query/json/envelope.rs":1}},
       {"literal":"pipa-r/ipa/pasta/kaigi-authorization-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/zk.rs":1}},
       {"literal":"pipa-r/ipa/pasta/kaigi-usage-v1","owner":"use:name","sources":{"crates/iroha_core/src/smartcontracts/ivm/host.rs":1}},
@@ -1869,6 +1875,13 @@
         "iroha:runtime:taira-read-scope:plan:v1\\0",
         "iroha:runtime:taira-read-scope:signature:v1\\0"
       ]},
+      {"use":"name","reason":"Wire identity of Taira's one certified anonymous Parliament activation; no selection binds it.","literals":[
+        "iroha.runtime.taira_parliament_bootstrap.schedule.v1"
+      ]},
+      {"use":"record","reason":"Identity and signature domains of the four-seat anonymous Parliament activation plan.","literals":[
+        "iroha:runtime:taira-parliament-bootstrap:plan:v1\\0",
+        "iroha:runtime:taira-parliament-bootstrap:signature:v1\\0"
+      ]},
       {"use":"name","reason":"Wire identity of the one certified Taira activation; no selection binds it and it hashes no State content.","literals":[
         "iroha.runtime.taira_time_ironwood.schedule.v1"
       ]},
@@ -2037,6 +2050,9 @@
       {"use":"record","reason":"SCCP fast-pause effect binds its network identity, external network and head; certificate identity binds the exact certificate content. These are record identities, not a commitment over the complete State","literals":[
         "iroha.sccp.fast_pause.certificate.id.v1",
         "iroha.sccp.fast_pause.effect.v1"
+      ]},
+      {"use":"record","reason":"SCCP operator enactment identifies one control action by its authority, block height and proposal fingerprint","literals":[
+        "iroha/sccp/operator-enactment/v1"
       ]},
       {"use":"record","reason":"SCCP fast-pause certificate roots bind its selected ordered endorsements and incident digests; they describe one certificate's content, not the round table or complete State","literals":[
         "sccp/pause-endorsements/v1",
@@ -3169,6 +3185,7 @@
         "kaigi-authorization-v1-tests",
         "lineage-v5",
         "native-commitment-blake3-256-v1",
+        "parliament-ranked-rosters-v1",
         "test:cell:v1",
         "test:old-layout:v1",
         "test:other-cell:v1",

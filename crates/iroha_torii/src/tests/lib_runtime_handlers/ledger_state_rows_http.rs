@@ -290,3 +290,11 @@ async fn ledger_state_rows_http_authenticates_once_and_rejects_replayed_nonce() 
     }
     fixture.shutdown().await;
 }
+
+mod makoto_keyed_cut {
+    use super::*;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/interop/makoto/keyed_cut.rs"
+    ));
+}

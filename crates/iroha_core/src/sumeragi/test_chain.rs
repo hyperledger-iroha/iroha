@@ -1309,6 +1309,20 @@ impl CertifiedTestChain {
         &self.kura
     }
 
+    /// Original block store used to reconstruct the native kernel's startup history.
+    #[must_use]
+    pub fn replay_block_store(&self) -> &KuraBlockStore {
+        &self.blocks
+    }
+
+    /// Service a node scheduler operation against this chain's original executor and store.
+    pub fn replay_worker(
+        &mut self,
+        op: super::driver::exec::ExecOp,
+    ) -> super::driver::exec::ExecDone {
+        super::driver::replay_worker(&mut self.executor, &self.blocks, op)
+    }
+
     /// The signed genesis block.
     #[must_use]
     pub fn genesis(&self) -> &SignedBlock {

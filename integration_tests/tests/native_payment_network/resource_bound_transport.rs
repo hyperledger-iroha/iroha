@@ -96,7 +96,8 @@ pub(super) fn verify_rows(
         peers: network
             .all_peers()
             .map(|p| key(&p.id()))
-            .collect::<Result<_>>()?,
+            .collect::<Result<std::collections::BTreeSet<_>>>()?
+            .into(),
         k: usize::from(layout.data_shards),
         width: usize::from(layout.data_shards) + usize::from(layout.parity_shards),
         stripes: shape.stripe_count(),

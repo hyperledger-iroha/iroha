@@ -26,6 +26,27 @@ MANIFEST = ROOT / "formal" / "lean" / "sumeragi_anchors.json"
 # and rules. The same handler can discharge obligations for several models.
 MODELS = {
     DRIVER_MODEL: wiring_anchors(),
+    "Sumeragi.KuraAppend": {
+        "crates/iroha_core/src/block.rs": (
+            "impl AsRef<SignedBlock> for ValidBlock {", "impl From<ValidBlock> for SignedBlock {",
+            "pub(crate) fn with_commit_certificate(", "pub fn commit_unchecked(",
+            "pub(super) fn from_execution(block: ValidBlock,",
+        ),
+        "crates/iroha_data_model/src/block/mod.rs": (
+            "pub fn set_commit_certificate(", "pub fn executed_block_wire_identity(",
+        ),
+        "crates/iroha_data_model/src/block/shared.rs": (
+            "pub fn initialize(self, block: SignedBlock)", "pub fn ptr_eq(left: &Self, right: &Self)",
+        ),
+    },
+    "Sumeragi.AvailabilityCompletionQueue": {
+        "availability/artifact/custody": ("pub struct AvailabilitySource {", "impl AvailabilitySource {"),
+        "machine/sync": ("fn wanted_body_hash(", "fn on_body("),
+        "types": ("fn contains(&self, height:",),
+        "crates/iroha_core/src/sumeragi/driver/mod.rs": ("fn effect(", "fn complete(", "fn next_input("),
+        "crates/iroha_core/src/sumeragi/driver/serve.rs": ("fn next(", "fn done("),
+        "crates/iroha_core/src/sumeragi/driver/payload_worker.rs": ("fn accept(", "fn receive("),
+    },
     "Sumeragi.AvailabilitySafety": {
         "availability": ("fn validate(", "fn shape(", "fn codec_shape("),
         "availability/artifact": (
@@ -161,6 +182,135 @@ MODELS = {
             "const fn xtime(", "fn products<const N:", "impl NibbleTables {", "impl ByteTables {",
         ),
     },
+    "Sumeragi.AvailabilityFieldRules": {
+        "crates/iroha_primitives/src/erasure/rs16.rs": (
+            "const FIELD_ORDER:", "const FIELD_MASK:", "const FIELD_POLY:", "const ORDER_MINUS_ONE:",
+            "struct FieldTables", "fn tables(", "fn gf_mul(", "fn gf_inv(", "fn gf_pow(",
+            "fn interpolation_row(",
+        ),
+    },
+    "Sumeragi.AvailabilityFieldPowers": {
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("const fn xtime(", "fn basis("),
+        "crates/iroha_primitives/src/erasure/rs16/reference.rs": ("fn mul(a:",),
+    },
+    "Sumeragi.AvailabilityFieldCycle": {
+        "crates/iroha_primitives/src/erasure/rs16.rs": (
+            "const FIELD_POLY:", "const ORDER_MINUS_ONE:", "fn tables(", "fn gf_pow(",
+        ),
+    },
+    "Sumeragi.AvailabilityFieldTableBuild": {
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("struct FieldTables", "fn tables("),
+    },
+    "Sumeragi.AvailabilityFieldArithmetic": {
+        "crates/iroha_primitives/src/erasure/rs16.rs": (
+            "fn tables(", "fn gf_mul(", "fn gf_inv(", "fn gf_pow(",
+        ),
+    },
+    "Sumeragi.AvailabilityNativeField": {
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn gf_mul(", "fn gf_inv(", "fn gf_pow("),
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("const fn xtime(",),
+    },
+    "Sumeragi.AvailabilityFieldCoefficients": {
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn interpolation_row(", "fn prepare("),
+    },
+    "Sumeragi.AvailabilityFieldWeights": {
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn systematic_weights(", "fn interpolation_row("),
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": ("fn selected_weights(",),
+        "crates/iroha_primitives/src/erasure/rs16/compact/line.rs": ("fn select_basis(",),
+    },
+    "Sumeragi.AvailabilityWorkRules": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn new(payload:", "fn new(shape:", "fn encode_with_backend(", "fn reconstruct_with_backend(",
+        ),
+        "crates/iroha_primitives/src/erasure/rs16/compact/line.rs": ("fn select_basis(",),
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn prepare(",),
+    },
+    "Sumeragi.AvailabilityWorkPartition": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn new(payload:", "fn new(shape:", "fn encode_with_backend(", "fn reconstruct_with_backend(",
+        ),
+        "crates/iroha_primitives/src/erasure/rs16/compact/line.rs": ("fn select_basis(",),
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn prepare(",),
+    },
+    "Sumeragi.AvailabilityRowSlices": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn new(payload:", "fn chunk_range(", "fn row_bytes(", "fn stripe_range(", "fn reconstruct_with_backend(",
+        ),
+    },
+    "Sumeragi.AvailabilityNeonRules": {
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("mod neon {", "fn combine<'a>(", "fn tail("),
+    },
+    "Sumeragi.AvailabilityNeon": {
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("mod neon {", "fn combine<'a>(", "fn tail("),
+    },
+    "Sumeragi.AvailabilityAvx2Rules": {
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("mod avx2 {", "fn combine<'a>(", "fn tail("),
+    },
+    "Sumeragi.AvailabilityAvx2": {
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("mod avx2 {", "fn combine<'a>(", "fn tail("),
+    },
+    "Sumeragi.AvailabilityEncoderRules": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn new(payload:", "fn row_bytes(", "fn stripe_range(", "fn encode_with_backend(", "fn encode_parity_rows(",
+        ),
+    },
+    "Sumeragi.AvailabilityEncoder": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn new(payload:", "fn encode_into(", "fn encode_with_backend(", "fn encode_parity_rows(",
+        ),
+        "crates/iroha_primitives/src/erasure/rs16/compact/funded.rs": ("fn encode_funded(",),
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn prepare(", "fn interpolation_row("),
+        "crates/iroha_core/src/sumeragi/driver/payload_jobs.rs": ("fn next_row_index(", "fn chunk("),
+    },
+    "Sumeragi.AvailabilityBackend": {
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn choose_backend(",),
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": ("fn reconstruct_with_backend(",),
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("fn apply(", "mod neon {", "mod avx2 {"),
+    },
+    "Sumeragi.AvailabilitySimdLane": {
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": (
+            "impl NibbleTables {", "fn combine<'a>(", "fn tail(", "mod neon {", "mod avx2 {",
+        ),
+    },
+    "Sumeragi.AvailabilityScalarRules": {
+        "availability": ("const MAX_DA_DATA_SHARDS:",),
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": (
+            "const GROUP:", "const SMALL_ROW_BYTES:", "fn combine<'a>(", "fn apply(", "fn scalar(", "fn tail(",
+        ),
+    },
+    "Sumeragi.AvailabilityScalarDecoder": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn reconstruct_with_backend(", "fn selected_weights(",
+        ),
+        "crates/iroha_primitives/src/erasure/rs16/compact/line.rs": ("fn select_basis(",),
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn interpolation_row(", "fn prepare("),
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("fn combine<'a>(", "fn scalar("),
+    },
+    "Sumeragi.AvailabilityScalarWrites": {
+        "availability": ("const MAX_DA_DATA_SHARDS:",),
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": (
+            "const GROUP:", "const SMALL_ROW_BYTES:", "fn combine<'a>(", "fn apply(", "fn scalar(", "fn tail(",
+        ),
+    },
+    "Sumeragi.AvailabilityReturnRules": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn chunk_range(", "fn row_bytes(", "fn stripe_range(", "fn reconstruct_with_backend(",
+        ),
+    },
+    "Sumeragi.AvailabilityReturn": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn chunk_range(", "fn row_bytes(", "fn stripe_range(", "fn reconstruct_with_backend(",
+        ),
+        "crates/iroha_sumeragi/src/availability/artifact/custody.rs": ("fn reconstruct(",),
+        "crates/iroha_sumeragi/src/availability/artifact.rs": ("fn check_payload(",),
+    },
+    "Sumeragi.AvailabilityFieldDecoder": {
+        "crates/iroha_primitives/src/erasure/rs16.rs": ("fn interpolation_row(",),
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
+            "fn selected_weights(", "fn encode_parity_rows(", "fn reconstruct_with_backend(",
+        ),
+        "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("fn combine<'a>(",),
+    },
     "Sumeragi.AvailabilityWordProduct": {
         "crates/iroha_primitives/src/erasure/rs16/kernel.rs": ("const fn xtime(", "fn basis("),
         "crates/iroha_primitives/src/erasure/rs16/reference.rs": ("const POLY:", "fn mul(a:"),
@@ -223,7 +373,7 @@ MODELS = {
         "machine/proposal": ("fn put_body(", "fn try_prepare("),
         "machine/votes": ("fn record_vote(", "fn try_commit("),
         "machine/propose": ("fn on_payload_authored(",),
-        "machine/sync": ("fn on_body(",),
+        "machine/sync": ("fn wanted_body_hash(", "fn on_body("),
         "crates/iroha_core/src/sumeragi/driver/mod.rs": ("fn route(",),
         "crates/iroha_core/src/sumeragi/driver/barrier.rs": ("fn gated(", "fn admit(", "fn release("),
         "crates/iroha_core/src/sumeragi/driver/persist.rs": ("fn done(",),
@@ -271,7 +421,7 @@ MODELS = {
             "fn check_parent(", "fn check_header(", "fn on_proposal(", "fn on_executed(",
             "fn try_prepare(",
         ),
-        "machine/sync": ("fn on_body(",),
+        "machine/sync": ("fn wanted_body_hash(", "fn on_body("),
         "machine/votes": ("fn record_vote(",),
         "availability/artifact": ("fn verify_manifest<", "fn verify_availability<", "fn check_payload("),
         "availability/artifact/custody": ("fn reconstruct(", "fn check_header("),

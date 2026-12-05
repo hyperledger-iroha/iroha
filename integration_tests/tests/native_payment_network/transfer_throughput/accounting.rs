@@ -115,6 +115,20 @@ impl SubmissionCounts {
         }
     }
 
+    /// Record the accepted entries in an SDK-validated partial batch at reply time.
+    pub fn record_partial(
+        &mut self,
+        schedule: Schedule,
+        elapsed: Duration,
+        statuses: impl Iterator<Item = u16>,
+    ) {
+        self.record(
+            schedule,
+            elapsed,
+            statuses.filter(|&status| status == 202).count(),
+        );
+    }
+
     pub fn merge(&mut self, other: Self) {
         self.total += other.total;
         for (window, count) in self.per_window.iter_mut().zip(other.per_window) {
@@ -157,6 +171,21 @@ mod tests {
         windows: 2,
         latency_limit: Duration::from_millis(40),
     };
+
+    #[test]
+    fn partial_acknowledgements_count_only_matched_202_responses_in_their_reply_window() {
+        let mut partial = SubmissionCounts::new(S);
+        for (ms, rows) in [
+            (999, vec![202, 429]),
+            (1000, vec![202, 503, 202]),
+            (2000, vec![429, 422]),
+            (3000, vec![429, 202]),
+        ] {
+            partial.record_partial(S, Duration::from_millis(ms), rows.into_iter());
+        }
+        assert_eq!(partial.total, 4);
+        assert_eq!(partial.per_window, [2, 0]);
+    }
 
     #[test]
     fn submissions_count_actual_start_and_reply_windows_across_workers() {

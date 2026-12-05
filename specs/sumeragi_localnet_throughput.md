@@ -21,6 +21,21 @@ At a 100 ms commit interval each block must average 2,000 successful payments,
 or 97.66% of the 2,048 available slots. An explicit `--block-cadence-ms`
 changes the nominal rate.
 
+For a fresh proposal the native proposer estimates how many optional queue inputs
+fit the execution-time hint in Sumeragi §9.1. It times complete speculative
+executions of queue-only blocks and uses the longest observation since its last
+fresh selection. When a block takes longer than the hint, the next estimate is
+its input count multiplied by the ratio of the hint to its elapsed time. A
+block that fills the estimate within budget allows the proposer to probe upward.
+Mandatory merged inputs take priority. The estimate affects local packing only.
+Every validator still executes and validates each received block under the
+committed limits. Benchmark results should report actual signed block sizes
+alongside elapsed service time and the number of superseded proposals.
+If even one input takes longer than the hint, the fresh optional input count
+can stay at one. Per-block preparation and publication then recur for every
+payment. Report steady-window completions together with the number of payments
+scheduled in those windows that reached authenticated finality by the drain.
+
 The `10k-permissioned` and `10k-npos` presets use the same reservation formula
 with 1,024 signed inputs per 100 ms, for a nominal 10,240 inputs per second.
 Both benchmark envelopes fit within the proposer's 4,096-candidate queue scan.
@@ -265,9 +280,13 @@ matches each original signed carrier to its network output and verifies its paid
 fee. It counts each offer once. The drain allows 30 seconds to reconcile outstanding
 offers and contributes zero completions to the six windows. Missing offers, duplicate
 execution, rejected receipts, and invalid proofs fail the gate. The report gives the
-per-window counts of transfers dispatched, acknowledged in full HTTP batches, and
-authenticated successfully. Each stage uses its own observed clock. The report
+per-window counts of transfers dispatched, acknowledged in full HTTP batches,
+acknowledged individually in partial batches, and authenticated successfully.
+The partial count includes each HTTP 202 matched to its signed hash by the client.
+Each stage uses its own observed clock. The report
 also includes steady TPS, p95 and unresolved offers by scheduled arrival window.
+After a failed run, each validator reports its final queue depth, retained bytes,
+configured limits and saturation flags when operator diagnostics are available.
 The p95 rank uses every steady arrival. It is unavailable if fewer than 95% of
 those offers have authenticated successes by the deadline. Unresolved warmup
 offers also fail the run. Per-block observations include
@@ -302,10 +321,28 @@ budgets retain their original traversals and refusal order.
 
 When building the native execution commitment, State checks the complete
 output seal and returns its original finality header with an immutable borrow
-of the measured block. Once the commitment builder rejects certificates and
-checks the output tree, that measurement is also the complete wire identity.
-The borrow ends before the block can change. Standalone commitments and
-calls under codec limits still stream the full frame.
+of the measured block. The seal check validates the proposal and every output
+Merkle leaf and cached node. The commitment builder rejects certificates and
+reuses both checks on that same borrow. Standalone commitments and calls under
+codec limits validate the tree and stream the full frame.
+
+Before certificate attachment, the executor measures the certificate-free frame
+against the State output seal and witness. It moves that same execution through
+certificate attachment into an immutable shared block. Kura can reuse the
+measurement for that allocation when it checks the certified result preimage.
+An independently staged block takes the ordinary wire validation path. A
+successful fresh store records the checked identity on the staging slot while
+it still holds the exact immutable block. Publication can use it when verifying
+the State output seal and witness. Authorization keeps the shared block handle
+through metadata finalization. A replacement graph, a missing measurement, an
+active codec budget or an archive limit close to the measured length takes the
+ordinary validation path. State still checks the durable header, certificate,
+proposal, output tree and World delta before publication.
+
+When reserving, opening or sealing the ordinary output plan, State validates the
+proposal header against its actual entrypoints and auxiliary payloads. It can
+use that checked header root on the same borrow at the input-root comparison.
+Active codec scopes still charge the separate input traversal.
 
 Run `cargo bench -p iroha_data_model --bench chain_wire -- chain_wire/block_identity`
 to compare the original and revised hash traversals. The benchmark checks both
@@ -331,6 +368,10 @@ charges from all three indexes. Publishing a new state generation releases
 the exact certified fee holds under the admission fence. This prevents charging
 a newly visible debited balance for those same pending fees during archival.
 
+After genesis, ordered block execution can reuse decoded routing scope while the handshake
+metadata bytes match. The first read of new bytes and reads under an active
+codec budget run the original metadata decoder and validation.
+
 Run the small functional trial with a matching local daemon and test binary.
 For an intermediate comparison use `disjoint_pairs_diagnostic` and
 `shared_recipient_diagnostic`. Both use 128 payers, the same six windows
@@ -338,19 +379,37 @@ and the one-second p95 limit. Each offers 204/s and requires 200/s, one
 percent of the qualification rates. Passing these diagnostics leaves the
 20,000 TPS target unverified.
 
-The
-release qualification cases use the same commands with `--release` on both builds
+These diagnostic runs enable JSON logging for the driver audit. The
+`shared_recipient_full_load_phase_diagnostic` test enables the same audit
+at the shared-recipient qualification load. For each validator, join locally
+verified custody, durable votes, the queued commit certificate and the applied
+block by instance, height and the full proposal hash. Each completed worker
+call records its outcome and elapsed microseconds for execution, preparation,
+Kura append or State publication. Include retries when attributing the elapsed
+time. The gaps between calls can include scheduling, peer messages and durable
+votes. A height can have multiple candidates across views.
+
+To replay the timings, pass the directory containing each peer's
+`run-*-stdout.log` to `python3 scripts/sumeragi_transfer_phases.py <network-dir>`.
+The output retains peer identity, retries and incomplete candidates. The
+authenticated-height line in the client log includes the candidate's
+`core_hash` for joining validator timings to the paid-transfer count.
+
+The release qualification cases use the same commands with `--release` on both builds
 and `disjoint_pairs_20000_committed_tps` or `shared_recipient_20000_committed_tps`
 in place of `four_validator_transfer_throughput_smoke`.
 
 ```bash
-cargo iroha-fast -- build -p irohad --bin iroha3d
-TEST_NETWORK_BIN_IROHAD="$PWD/target/debug/iroha3d" IROHA_TEST_SKIP_BUILD=1 \
+cargo iroha-fast -- build -p irohad --bin iroha3d --bin iroha_test_runtime_provider_broker \
+  --features test-network-disposable-broker
+TEST_NETWORK_BIN_IROHAD="$PWD/target/debug/iroha3d" \
+  TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER="$PWD/target/debug/iroha_test_runtime_provider_broker" \
+  IROHA_TEST_SKIP_BUILD=1 \
   cargo iroha-fast -- test -p integration_tests --test core_api \
   native_payment_network::transfer_throughput::four_validator_transfer_throughput_smoke \
   -- --exact --ignored --nocapture
 ```
 
-Use the corresponding `target/release/iroha3d` for a release run. Both submitters
+Use both executables from `target/release` for a release run. Both submitters
 and verifier need enough CPU on the shared host to keep up. A missed target here
 measures observed client-to-authenticated-result performance of that entire setup.

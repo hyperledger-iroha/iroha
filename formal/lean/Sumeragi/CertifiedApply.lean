@@ -157,7 +157,7 @@ def enqueue (objects : Actions) (recovery halted : Bool) (queue : List CommitApp
   effects.foldl (fun q a => if recovery then q else
     match objects.readHead a with | some h => CommitApply.commit halted q h | none => q) queue
 
-private theorem enqueue_eq (objects : Actions) (queue : List CommitApply.Head) (effects : List Action) :
+theorem enqueue_eq (objects : Actions) (queue : List CommitApply.Head) (effects : List Action) :
     enqueue objects false false queue effects = queue ++ effects.filterMap objects.readHead := by
   induction effects generalizing queue with
   | nil => simp [enqueue]
@@ -167,7 +167,7 @@ private theorem enqueue_eq (objects : Actions) (queue : List CommitApply.Head) (
     | none => simpa [found] using ih queue
     | some x => simpa [found,CommitApply.commit,List.append_assoc] using ih (queue ++ [x])
 
-private theorem filterHeads (objects : Actions) (effects : List Action) :
+theorem filterHeads (objects : Actions) (effects : List Action) :
     (effects.filter DriverBarrier.protectedEffect).filterMap objects.readHead = effects.filterMap objects.readHead := by
   induction effects with
   | nil => rfl

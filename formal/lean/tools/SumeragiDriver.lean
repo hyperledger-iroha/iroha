@@ -7,7 +7,15 @@ import Sumeragi.ExecutorPublication
 import Sumeragi.KuraAppend
 import Sumeragi.KuraDurability
 import Sumeragi.KuraReopen
+import Sumeragi.CrashApplication
+import Sumeragi.CertificateBitmap
+import Sumeragi.RouteInstall
 import Sumeragi.CertifiedApply
+import Sumeragi.DelayedApply
+import Sumeragi.AvailabilityCompletionQueue
+import Sumeragi.DriverFeedback
+import Sumeragi.TipWindow
+import Sumeragi.HeightResume
 import Sumeragi.DriverPipeline
 import Sumeragi.DriverTimeoutReservation
 import Sumeragi.DriverPrepareSigning
@@ -27,6 +35,7 @@ open Sumeragi
 
 def main : IO Unit := do
   let routing := [
+    ("delayedMaxWants", "const MAX_WANTS: usize = " ++ toString DelayedApply.maxWants ++ ";"),
     ("commitWitnessLimit", "pub const MAX_CONTROL_WITNESS_BYTES: usize = " ++ toString CertifiedApply.witnessLimit ++ ";"),
     ("receiveSigTag", "pub const TAG_SIG: &[u8] = b\"" ++ VotePreimage.signTag ++ "\";"),
     ("receivePrepareKind", "pub const KIND_PREPARE: u8 = 0x0" ++ toString (VotePreimage.kindByte .prepare) ++ ";"),
@@ -45,6 +54,14 @@ def main : IO Unit := do
     ("outputLimit", DriverOutbox.limitRust), ("clearOutputs", DriverOutbox.clearRust),
     ("recoveryGuard", DriverOutbox.recoveryGuardRust), ("forwardBroadcast", DriverOutbox.broadcastRust),
     ("fileOrder", DriverPipeline.fileOrderRust)]
-  IO.println (Lean.Json.mkObj ((ExecutorPrepare.rustRules ++ ExecutorPublication.rustRules ++ KuraAppend.rustRules ++ KuraDurability.rustRules ++ KuraReopen.rustRules ++ CommitWorker.rustRules ++ CommitInstall.rustRules ++ CommitApply.rustRules ++ AppliedNotice.rustRules ++ VotePreimage.rustRules ++ VoteIngress.rustRules ++ ReceiveVote.rustRules ++ VotePool.rustRules ++ DriverVoteFrame.rustRules ++ DriverTransport.rustRules ++ DriverVoteRoute.rustRules ++ DriverBarrier.rustRules ++ DriverPersistence.rustRules ++ DriverTick.rustRules ++
+  IO.println (Lean.Json.mkObj ((ExecutorPrepare.rustRules ++ ExecutorPublication.rustRules ++
+    KuraAppend.rustRules ++ KuraDurability.rustRules ++ KuraReopen.rustRules ++
+    CrashApplication.rustRules ++ CertificateBitmap.rustRules ++ RouteCertificate.rustRules ++ RouteInstall.rustRules ++
+    CommitWorker.rustRules ++ CommitInstall.rustRules ++ CommitApply.rustRules ++
+    Availability.CompletionQueue.rustRules ++ DelayedApply.rustRules ++ DriverFeedback.rustRules ++ AppliedNotice.rustRules ++
+    TipWindow.rustRules ++ HeightResume.rustRules ++ VotePreimage.rustRules ++
+    VoteIngress.rustRules ++ ReceiveVote.rustRules ++ VotePool.rustRules ++
+    DriverVoteFrame.rustRules ++ DriverTransport.rustRules ++ DriverVoteRoute.rustRules ++
+    DriverBarrier.rustRules ++ DriverPersistence.rustRules ++ DriverTick.rustRules ++
     DriverPrepare.prepareRules ++ DriverTimeoutReservation.restoreRules ++ routing).map
     (fun (key, text) => (key, Lean.Json.str text)))).compress

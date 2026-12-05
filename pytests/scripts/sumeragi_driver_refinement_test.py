@@ -50,7 +50,8 @@ def test_live_driver_correspondence(gate, live, lean):
     ("executorFinish", "view.latest_block_hash() != Some(pending.state_hash)", "false"),
     ("kuraWrite", "original_qc != *qc", "false"),
     ("kuraCompareProposal", "compare.position == compare.expected.len()", "true"),
-    ("kuraValidateExecuted", "result.execution.transaction_input_commitment != checked_inputs()", "false"),
+    ("kuraValidateExecuted", "block.executed_block_wire_identity()", "wrong_identity()"),
+    ("kuraValidateIdentity", "result.execution.transaction_input_commitment != checked_inputs()", "false"),
     ("kuraCleanRestart", "self.confirm_commit_marker(&marker)?;", ""),
     ("kuraAuditRestart", "self.confirm_commit_marker(marker)?;", ""),
     ("kuraStageRestart", "self.confirm_commit_marker(&marker)?;", ""),
@@ -76,12 +77,67 @@ def test_live_driver_correspondence(gate, live, lean):
     ("applyRetryReady", ".is_pending()", ".is_ready()"),
     ("applyRecoveryRefusal", "Self::Committed(Err(PublicationError::RecoveryRefusal(original)))",
      "Self::Committed(Err(PublicationError::Retryable(original)))"),
+    ("bitmapGet", "index % 8", "7 - index % 8"),
+    ("bitmapCount", "byte.count_ones()", "byte.count_zeros()"),
+    ("bitmapWidth", "last >> (n % 8) == 0", "true"),
+    ("bitmapIndices", "0..8u32", "1..8u32"),
+    ("bitmapIndexOf", "ValidatorIndex::MAX", "0"),
     ("commitInstallBody", "parent_result: old.result", "parent_result: c.result"),
     ("commitFlushPending", "header.parent_result != front.parent_result", "false"),
     ("commitInstallGuard", "c.height != self.height", "c.height < self.height"),
     ("commitInstallVerify", "!via.trusted()", "via.trusted()"),
     ("commitInstallTrusted", "Self::Formed | Self::Sync", "Self::Status | Self::Sync"),
     ("commitInstallKeys", "!bitmap.is_well_formed(self.n())", "false"),
+    ("delayedDispatch", "self.on_body(block)", "drop(block)"),
+    ("delayedMaxWants", "= 5", "= 6"),
+    ("delayedWant", "self.wants.len() >= MAX_WANTS", "self.wants.len() > MAX_WANTS"),
+    ("wantedBodyHash", "!block.admitted_to(&self.body_budget)", "false"),
+    ("wantedBodyHash", "block.source().config() != config", "false"),
+    ("wantedBodyHash", "self.wants.get(&bh)?", "self.wants.values().next()?"),
+    ("wantedBodyHash", "block.header().height != want.height", "false"),
+    ("wantedBodyHash", "Some(bh)", "None"),
+    ("bodyReceived", "self.wanted_body_hash(&block)", "Some(block.hash(&*self.crypto))"),
+    ("bodyReceived", "self.after_body(bh);", ""),
+    ("acquisitionDispatch", "if self.in_flight", "if !self.in_flight"),
+    ("acquisitionDispatch", "self.work.pop_front()", "self.work.front().cloned()"),
+    ("acquisitionDispatch", "self.in_flight = true", "self.in_flight = false"),
+    ("servedToLocal", "self.local.extend", "drop"),
+    ("completedAcquisitions", "source == block.source()", "source.block_hash() == block.source().block_hash()"),
+    ("completedAcquisitions", "!matches!", "matches!"),
+    ("pendingAcquisition", "block.source() == source", "true"),
+    ("pendingAcquisition", "self.core.wanted_body_hash(block).is_some()", "true"),
+    ("pendingAcquisition", "self.local.iter().any", "self.local.iter().all"),
+    ("putBody", "self.wants.remove(&bh);", ""),
+    ("delayedNeeded", "self.pending_apply.iter()", "self.pending_apply.iter().skip(1)"),
+    ("delayedPrune", "wanted.contains(bh)", "!wanted.contains(bh)"),
+    ("feedbackTake", "std::mem::take(&mut self.events)", "self.events.clone()"),
+    ("feedbackCollect", "self.local.push_back(event)", "self.local.push_front(event)"),
+    ("feedbackCollect", "self.core.handle(self.now, event)", "self.core.handle(self.now, Event::Tick)"),
+    ("feedbackHandle", "self.core.handle(now, event)", "self.core.handle(now, Event::Tick)"),
+    ("feedbackLoop", "kernel.handle(now, event)", "drop(event)"),
+    ("feedbackHalted", "self.halted.is_some()", "self.halted.is_none()"),
+    ("feedbackServeOnly", "msg.instance() == &self.instance", "true"),
+    ("feedbackRecovery", "!cfg!", "cfg!"),
+    ("feedbackDiverged", "self.halt(HaltReason::ApplyDiverged { height })", "drop(height)"),
+    ("feedbackHalt", "self.halted = Some(reason)", "self.halted = None"),
+    ("crashReplayRange", "saturating_add(1)", "saturating_add(2)"),
+    ("crashReplayResult", "result == qc.result", "result != qc.result"),
+    ("routeVerifyQC", "pks.len() < needed", "false"),
+    ("routeCachedQC", "qc.epoch != active.epoch.id", "false"),
+    ("routeSyncCheck", "header.parent_result == self.tip.result", "true"),
+    ("routeRecommitCandidate", "tip_height.checked_add(2)", "tip_height.checked_add(1)"),
+    ("routeRestoreCandidate", "self.install_commit(qc);", "drop(qc);"),
+    ("routeRecommit", "Some(qc.height) == tip_height.checked_add(1)", "true"),
+    ("initialRange", "tip.height.saturating_add(2)", "tip.height.saturating_add(3)"),
+    ("initialRange", "tip.height.checked_add(2)", "tip.height.checked_add(1)"),
+    ("heightSlot", ".get(&height)", ".get(&self.height)"),
+    ("slotReady", "Self::Ready(config) => Some(config)", "Self::Ready(config) => None"),
+    ("noticeResume", "self.check_anchoring();", ""),
+    ("noticeResume", "self.enter_height(next, true)", "self.enter_height(next, false)"),
+    ("noticeResume", "a.saturating_add(1) == self.height", "true"),
+    ("enterHeight", "self.applied < cfg.epoch.first_height.saturating_sub(1)", "false"),
+    ("checkAnchoring", "self.config(t.saturating_add(2))", "self.config(t.saturating_add(1))"),
+    ("maybeExecute", "if !parent_ready", "if parent_ready"),
     ("noticeAccept", "self.applied.checked_add(1)", "self.applied.checked_add(2)"),
     ("noticeAccept", "bh == self.tip.block_hash", "true"),
     ("noticeUpdates", "height.checked_add(2)", "height.checked_add(1)"),
@@ -286,7 +342,20 @@ def test_vote_call_order_checked(gate, live, lean, item, first, second):
     ("headerPreimage", "header.parent_result.as_bytes()", "header.parent_hash.as_bytes()"),
     ("headerHashMarker", "Self::LENGTH - 1", "0"),
     ("appliedParentContext", "self.tip.height == self.applied", "self.tip.height >= self.applied"),
-    ("bodyReceived", "block.source().instance() != self.instance", "false"),
+    ("wantedBodyHash", "block.source().instance() != self.instance", "false"),
+    ("restartReplayRange", ".verify_replayed_state_commitment()", ".ignore_replayed_state_commitment()"),
+    ("restartReplayState", ".authenticate_restored_keyed_state()", ".ignore_restored_keyed_state()"),
+    ("restartReplayRetire", "if original != qc", "if false"),
+    ("routeCacheReset", "self.set.clear();", "self.set.reserve(1);"),
+    ("routeCachedTC", "self.cert_cache.insert(qc_digest);", "drop(qc_digest);"),
+    ("routeNextProposal", "Via::ParentQc", "Via::Formed"),
+    ("routeStatus", "self.commit_height(qc.clone(), Via::Status)", "self.commit_height(qc.clone(), Via::Formed)"),
+    ("onTick", "self.sign_timeout(self.view);", "self.sign_timeout(0);"),
+    ("qcDigest", "crypto.hash(&qc_digest_preimage(qc))", "Hash32::ZERO"),
+    ("qcDigestPreimage", "out.extend_from_slice(qc.result.as_bytes());", ""),
+    ("restartNew", "check_init(&init, &*crypto, &configs)?;", ""),
+    ("restartBlank", "applied: tip.height", "applied: 0"),
+    ("restartCheckInit", "if !later_valid", "if false"),
     ("installHeight", "self.install_commit(c);", "drop(c);"),
     ("handleCore", "self.on_tick()", "self.finish_call()"),
     ("handle", "self.route(actions);", "self.route(actions.into_iter().rev().collect());"),
@@ -329,6 +398,7 @@ def test_changed_enclosing_method_invalidates_its_anchor(gate, live, key, origin
 
 
 @pytest.mark.parametrize(("key", "old", "new"), [
+    ("qcDigestEntry", "impl Qc {", "#[cfg(test)] impl Qc {"),
     ("wireLimits", "impl WireMessage {", "#[cfg(test)] impl WireMessage {"),
     ("lanePop", "impl Lane {", "#[cfg(any())] impl Lane {"),
     ("route", "impl Kernel {", "#[cfg(test)] impl Kernel {"),
@@ -338,6 +408,8 @@ def test_changed_enclosing_method_invalidates_its_anchor(gate, live, key, origin
     ("writeRecord", "impl RecordStore for FileRecordStore", "impl RecordStore for ShadowRecordStore"),
     ("perform", "pub fn perform<R, B>(", "#[cfg(any())] pub fn perform<R, B>("),
     ("release", "pub fn release(", "#[cfg(test)] pub fn release("),
+    ("restartBlank", "fn blank(", "#[cfg(test)] fn blank("),
+    ("enterHeight", "pub(super) fn enter_height(", "#[cfg(test)] pub(super) fn enter_height("),
     ("queueDone", "pub fn done(&mut self, seq:", "#[cfg(test)] pub fn done(&mut self, seq:"),
     ("defaultPrepare", "pub trait Signer: Send + Sync {", "pub trait AlternativeSigner: Send + Sync {"),
 ])
@@ -366,6 +438,8 @@ def test_conditional_module_edges_rejected(gate):
     ("crates/iroha_sumeragi/src/message.rs", "availability_frames_mut, iter_mut, [mut];",
      "availability_frames_mut, iter_mut, [];"),
     ("crates/iroha_fs/src/unix.rs", '#[path = "apple_sync.rs"]', '#[path = "alternative.rs"]'),
+    ("crates/iroha_sumeragi/src/preimage.rs", 'pub const TAG_QC: &[u8] = b"sumeragi/qc";',
+     'pub const TAG_QC: &[u8] = b"sumeragi/tc";'),
     ("crates/iroha_fs/src/lib.rs", '#[path = "unix.rs"]', '#[path = "alternative.rs"]'),
     ("crates/iroha_fs/src/apple_sync.rs", "const F_BARRIERFSYNC: i32 = 85;", "const F_BARRIERFSYNC: i32 = 1;"),
     ("crates/iroha_core/src/sumeragi/records.rs", 'const TEMP_SUFFIX: &str = "tmp";', 'const TEMP_SUFFIX: &str = "record";'),
@@ -377,3 +451,53 @@ def test_changed_platform_and_worker_links_rejected(gate, path, before, after):
     texts[path] = replace_one(texts[path], before, after)
     with pytest.raises(ValueError):
         gate._check_links(texts, {p: gate._source_code(text) for p, text in texts.items()})
+
+
+def test_joined_replay_observers_use_native_wire_and_independent_disk(gate):
+    fixture = ROOT / "crates/iroha_core/tests/sumeragi_driver_replay"
+    joined = (fixture / "joined.rs").read_text()
+    store = (fixture / "store.rs").read_text()
+    form = gate.read_body(joined, gate._source_code(joined), "pub(super) fn form(", None, "joined.rs")
+    observation = gate.read_body(store, gate._source_code(store), "fn observation(", None, "store.rs")
+    rules = {
+        "voteFrame": gate._statements(form, "let frame = serve::frame(", 4),
+        "formedFrame": gate._statements(form, "let qc = formed.expect(", 6),
+        "journalRead": gate._arm(observation, "if disk >= height {"),
+        "frameIdentity": gate.read_body(store, gate._source_code(store), "fn frame_identity(", None, "store.rs"),
+    }
+    # These test-only observations must still cross the live wire encoder and the
+    # reopened journal. A copied expected digest can otherwise make both sides agree.
+    expected = {
+        "voteFrame": """
+            let frame = serve::frame(&WireMessage::Vote(vote)).unwrap();
+            trace.push(format!("vote {idx} {}", hex::encode(&frame.bytes[..])));
+            let msg = WireMessage::decode(&frame.bytes, frame.bytes.len()).unwrap();
+            kernel.receive(peer.clone(), msg.clone(), frame.class);""",
+        "formedFrame": """
+            let qc = formed.expect("locally formed certificate");
+            assert_eq!(kernel.core().committed_qc(), Some(&qc));
+            assert_eq!(kernel.core().status().applied_height, genesis);
+            assert_eq!(kernel.core().status().footprint.pending_apply, 1);
+            trace.push(format!("qc {}", hex::encode(&serve::frame(&WireMessage::Qc(qc.clone())).unwrap().bytes[..])));
+            trace.push(format!("body {}", hex::encode(iroha_sumeragi::preimage::block_hash_preimage(h))));""",
+        "journalRead": """
+            if disk >= height {
+                let block = block.expect("original committed carrier");
+                let path = Kura::canonical_storage_path(&kura.store_root());
+                let mut reader = BlockStore::open_read_only(path).unwrap();
+                let mut index = [BlockIndex::default()];
+                reader.read_block_indices(u64::try_from(height - 1).unwrap(), &mut index).unwrap();
+                let wire = reader.block_bytes(index[0].start, index[0].length).unwrap();
+                assert_eq!(Some(wire), prepared_wire, "journal retains the original prepared bytes");
+                assert_eq!(wire, block.encode_wire().unwrap());
+                frame_identity(&block, wire)
+            }""",
+        "frameIdentity": """
+            fn frame_identity(block: &SignedBlock, wire: &[u8]) -> String {
+                let certificate = block.commit_certificate().expect("original certificate");
+                let qc: Qc = norito::decode_canonical(certificate.commit_qc()).unwrap();
+                format!("{} {} {} {}", hex::encode(qc.block_hash.0), hex::encode(qc.result.0),
+                        hex::encode(qc.digest(&BlsCrypto::new()).0), hex::encode(Hash::new(wire).as_ref()))
+            }""",
+    }
+    gate.match_rust_tokens(rules, expected, ROOT)

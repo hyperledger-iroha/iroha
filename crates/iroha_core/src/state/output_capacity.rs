@@ -23,6 +23,25 @@ use iroha_data_model::{
 };
 use mv::storage::StorageReadOnly;
 
+/// Validate the whole proposal now. Read its network root at the caller's
+/// original comparison point so a short-circuited check charges no extra work.
+fn checked_proposal_input_root(
+    block: &SignedBlock,
+) -> Result<impl FnOnce() -> Option<Hash> + '_, String> {
+    block.validate_proposal_commitments()?;
+    Ok(move || {
+        if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
+            return MerkleTree::root_from_typed_leaves(
+                block.network_entrypoints().map(TransactionEntrypoint::hash),
+            )
+            .map(Hash::from);
+        }
+        // Proposal validation checked this root against the same immutable
+        // external entrypoint slice that supplies every network input.
+        block.header().merkle_root().map(Hash::from)
+    })
+}
+
 fn registered_count(
     baseline: usize,
     c10: &impl StorageReadOnly<TriggerId, TriggeringEventType>,
@@ -256,14 +275,10 @@ impl StateBlock<'_> {
         if block.header() != self._curr_block {
             return Err("ordinary output plan differs from its applying source".into());
         }
-        block.validate_proposal_commitments()?;
+        let checked_root = checked_proposal_input_root(block)?;
         let count = u32::try_from(block.network_entrypoint_count())
             .map_err(|_| "Network input count exceeds u32")?;
-        let root = MerkleTree::root_from_typed_leaves(
-            block.network_entrypoints().map(TransactionEntrypoint::hash),
-        )
-        .map(Hash::from);
-        self.reserve_execution_outputs(count, root)
+        self.reserve_execution_outputs(count, checked_root())
     }
 
     #[cfg(test)]

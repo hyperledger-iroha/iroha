@@ -224,6 +224,83 @@ fn source(state: &State, count: u32) -> SignedBlock {
     builder.build_with_signature(0, ALICE_KEYPAIR.private_key())
 }
 
+#[test]
+fn checked_proposal_input_root_matches_every_shape_and_charges_the_original_metered_read() {
+    use iroha_data_model::transaction::signed::{
+        SealedTransactionCommitmentPayload, SignedSealedTransactionCommitment,
+    };
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+
+    let state = state(16_384);
+    for count in [0_u32, 1, 3, 4] {
+        // A sealed entrypoint hashes its full frame on each visit, making a
+        // skipped traversal observable in Norito's cumulative work counters.
+        let mut builder = BlockBuilder::new(BlockHeader::new(NonZeroU64::MIN, None, None, 1, 0));
+        for index in 0..count {
+            let payload = SealedTransactionCommitmentPayload::new(
+                state.network_id,
+                ALICE_ID.clone(),
+                Hash::new(index.to_le_bytes()),
+                4,
+                10,
+                None,
+            );
+            builder.push_sealed_transaction_commitment(SignedSealedTransactionCommitment::sign(
+                payload,
+                ALICE_KEYPAIR.private_key(),
+            ));
+        }
+        let block = builder.build_with_signature(0, ALICE_KEYPAIR.private_key());
+        let independent = || {
+            MerkleTree::root_from_typed_leaves(
+                block.network_entrypoints().map(TransactionEntrypoint::hash),
+            )
+            .map(Hash::from)
+        };
+        let expected = independent();
+        assert_eq!(checked_proposal_input_root(&block).unwrap()(), expected);
+        norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            assert_eq!(checked_proposal_input_root(&block).unwrap()(), expected);
+        });
+
+        // The caller may enter a meter after validating the proposal. The
+        // conditional read must charge exactly the same work as a fresh root.
+        let read_and_charge = |original: bool| {
+            let checked_root = checked_proposal_input_root(&block).unwrap();
+            let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+            let limits = EncodeWorkLimits {
+                max_frame_bytes: 1 << 20,
+                max_byte_visits: usize::MAX,
+                max_operations: usize::MAX,
+                max_depth: 128,
+            };
+            let root = with_cumulative_encode_work(&mut budget, || {
+                with_bounded_encode_work(limits, || {
+                    Ok(if original {
+                        independent()
+                    } else {
+                        checked_root()
+                    })
+                })
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(root, expected);
+            (
+                budget.remaining_byte_visits(),
+                budget.remaining_operations(),
+            )
+        };
+        let spent = read_and_charge(true);
+        if count > 0 {
+            assert!(spent.1 < usize::MAX);
+        }
+        assert_eq!(read_and_charge(false), spent);
+    }
+}
+
 fn row(index: u32, trace_bytes: usize) -> NetworkExecutionOutputV1 {
     let steps = if trace_bytes == 0 {
         vec![]

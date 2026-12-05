@@ -48,6 +48,7 @@ use std::{
 use tokio::sync::mpsc;
 
 mod restricted;
+mod signature_batches;
 mod worker;
 type EntrypointHash = HashOf<TransactionEntrypoint>;
 const DROP_REASON_NO_RESTRICTED_TARGETS: &str = "no_restricted_targets";
@@ -1830,24 +1831,7 @@ impl TransactionGossiper {
                 }
             }
         }
-        if ed25519_batch_cap > 0 {
-            #[derive(Clone, Copy)]
-            struct Ed25519BatchItem {
-                idx: usize,
-            }
-            fn verify_ed25519_batch_slices<'a>(
-                messages: &[&'a [u8]],
-                signatures: &[&'a [u8]],
-                public_keys: &[iroha_crypto::Ed25519ParsedPublicKey],
-                scratch: &mut iroha_crypto::Ed25519BatchScratch<'a>,
-            ) -> Result<(), iroha_crypto::Error> {
-                iroha_crypto::ed25519_verify_batch_preparsed_deterministic_with_scratch(
-                    messages,
-                    signatures,
-                    public_keys,
-                    scratch,
-                )
-            }
+        if let Some(batch_cap) = NonZeroUsize::new(ed25519_batch_cap) {
             fn signature_error(tx: &SignedTransaction, detail: String) -> AcceptTransactionFail {
                 AcceptTransactionFail::SignatureVerification(SignatureVerificationFail::new(
                     tx.signature().clone(),
@@ -1877,58 +1861,33 @@ impl TransactionGossiper {
                     continue;
                 };
                 let message: &[u8] = prepared.payload_hash.as_ref();
-                batch_items.push(Ed25519BatchItem { idx });
+                batch_items.push(idx);
                 messages.push(message);
                 signatures.push(signature);
                 public_keys.push(public_key);
             }
-            let mut scratch = iroha_crypto::Ed25519BatchScratch::default();
-            let mut prechecked_indices = Vec::new();
-            let mut precheck_rejections = Vec::new();
-            for range_start in (0..batch_items.len()).step_by(ed25519_batch_cap) {
-                let range_end = range_start
-                    .saturating_add(ed25519_batch_cap)
-                    .min(batch_items.len());
-                let batch = &batch_items[range_start..range_end];
-                let batch_messages = &messages[range_start..range_end];
-                let batch_signatures = &signatures[range_start..range_end];
-                let batch_public_keys = &public_keys[range_start..range_end];
-                let batch_result = verify_ed25519_batch_slices(
-                    batch_messages,
-                    batch_signatures,
-                    batch_public_keys,
-                    &mut scratch,
-                )
-                .map_err(|err| {
-                    iroha_crypto::ed25519_first_bad_preparsed_deterministic_with_scratch(
-                        batch_messages,
-                        batch_signatures,
-                        batch_public_keys,
-                        &mut scratch,
-                    )
-                    .unwrap_or_else(|| (0, err.to_string()))
-                });
-                match batch_result {
-                    Ok(()) => prechecked_indices.extend(batch.iter().map(|item| item.idx)),
+            let pool = self.state.pipeline_parallelism().pool();
+            let results = signature_batches::verify(
+                &messages,
+                &signatures,
+                &public_keys,
+                batch_cap,
+                pool.as_deref(),
+            );
+            for (indices, result) in batch_items.chunks(batch_cap.get()).zip(results) {
+                match result {
+                    Ok(()) => {
+                        for &idx in indices {
+                            materialized[idx].ed25519_prechecked = true;
+                        }
+                    }
                     Err((relative_idx, detail)) => {
-                        if let Some(item) = batch.get(relative_idx)
-                            && let TransactionEntrypoint::External(signed) =
-                                &materialized[item.idx].entrypoint
-                        {
-                            precheck_rejections.push((item.idx, signature_error(signed, detail)));
+                        let candidate = &mut materialized[indices[relative_idx]];
+                        if let TransactionEntrypoint::External(signed) = &candidate.entrypoint {
+                            candidate.precheck_rejection = Some(signature_error(signed, detail));
                         }
                     }
                 }
-            }
-            drop(batch_items);
-            drop(messages);
-            drop(signatures);
-            drop(public_keys);
-            for idx in prechecked_indices {
-                materialized[idx].ed25519_prechecked = true;
-            }
-            for (idx, err) in precheck_rejections {
-                materialized[idx].precheck_rejection = Some(err);
             }
         }
         for mut candidate in materialized {

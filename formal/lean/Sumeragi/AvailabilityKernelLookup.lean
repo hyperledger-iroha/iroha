@@ -171,6 +171,36 @@ private theorem high_result (c w : UInt16) :
   rw [nibble_indices]
   simp [lookupByte, rows, KernelRules.highRows, List.foldlM, projected_read]
 
+/-- Every constructed coefficient has eight complete 16-byte register tables. -/
+theorem nibble_shape (c : UInt16) :
+    ∃ t, buildNibbles c = some t ∧ t.length = 8 ∧ ∀ row ∈ t, row.length = 16 := by
+  refine ⟨rows c, build_rows c, rfl, ?_⟩
+  simp [rows, projected, cells]
+
+/-- Concrete row/column reads enabling comparison with vector lookup instructions. -/
+theorem nibble_coordinates (t : NibbleTables) (lo hi : UInt8) :
+    nibbleMul t (Codec.packLE lo hi) =
+      (do
+        let w := Codec.packLE lo hi
+        let l := w.toUInt8
+        let h := (w >>> 8).toUInt8
+        let a := (l &&& 15).toNat
+        let b := (l >>> 4).toNat
+        let d := (h &&& 15).toNat
+        let e := (h >>> 4).toNat
+        let cell (r i : Nat) := t[r]?.bind fun line => line[i]?
+        let l₀ ← cell 0 a
+        let l₁ ← cell 1 b
+        let l₂ ← cell 2 d
+        let l₃ ← cell 3 e
+        let h₀ ← cell 4 a
+        let h₁ ← cell 5 b
+        let h₂ ← cell 6 d
+        let h₃ ← cell 7 e
+        return Codec.packLE (((l₀ ^^^ l₁) ^^^ l₂) ^^^ l₃) (((h₀ ^^^ h₁) ^^^ h₂) ^^^ h₃)) := by
+  simp [nibbleMul, lookupByte, KernelRules.nibbles, KernelRules.lowRows, KernelRules.highRows,
+    List.foldlM, Option.bind_assoc]
+
 /-- Checked construction of the eight rows, selection of the four input
 nibbles, and little-endian reassembly give the same reduced word product. -/
 theorem nibbleMul_correct (c w : UInt16) :

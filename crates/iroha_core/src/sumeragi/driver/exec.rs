@@ -733,6 +733,7 @@ impl ExecSched {
         if self.halted.is_some() {
             return;
         }
+        super::audit::commit_queued(&qc);
         self.commits.push_back(Arc::new(Commit { block, qc }));
     }
 

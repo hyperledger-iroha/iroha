@@ -105,6 +105,49 @@ structure Frame where
   fastComparison : Bool
   deriving DecidableEq, Repr
 
+/-- A measurement obtained during successful witness verification. The executor
+retains the allocation that received the certificate. Its certificate-free
+projection is the one measured before attachment. -/
+structure PreparedIdentity where
+  owner : Frame
+  measured : Nat × Nat
+  exact : owner.wireIdentity = some measured
+
+/-- Attaching only the certificate transfers the witness measurement to the
+certified owner under the certificate-free projection equality. -/
+def PreparedIdentity.afterCertificate (before certified : Frame) (value : Nat × Nat)
+    (measured : before.wireIdentity = some value)
+    (preserved : certified.wireIdentity = before.wireIdentity) : PreparedIdentity :=
+  ⟨certified, value, preserved.trans measured⟩
+
+/-- Frame equality here includes the shared allocation identity. The native
+pointer comparison identifies the same immutable value without traversing it.
+Eligibility also requires inactive codec meters and sufficient archive space. -/
+def appendIdentity (f : Frame) (prepared : Option PreparedIdentity) (eligible : Bool) :=
+  match prepared with
+  | some p => if eligible && p.owner == f then some p.measured else f.wireIdentity
+  | none => f.wireIdentity
+
+/-- Fresh append can use the actual measurement of the original execution
+when its only transformation was certificate attachment. -/
+theorem appendIdentity_afterCertificate (before certified : Frame) (value : Nat × Nat)
+    (measured : before.wireIdentity = some value)
+    (preserved : certified.wireIdentity = before.wireIdentity) :
+    appendIdentity certified
+      (some (PreparedIdentity.afterCertificate before certified value measured preserved)) true =
+        some value := by
+  simp [appendIdentity, PreparedIdentity.afterCertificate]
+
+@[simp] theorem appendIdentity_exact (f : Frame) (prepared : Option PreparedIdentity)
+    (eligible : Bool) : appendIdentity f prepared eligible = f.wireIdentity := by
+  cases prepared with
+  | none => rfl
+  | some p =>
+    by_cases h : p.owner = f
+    · subst f
+      cases eligible <;> simp [appendIdentity,p.exact]
+    · simp [appendIdentity,h]
+
 structure Env where
   pool : Nat
   instanceId : Nat
@@ -121,6 +164,8 @@ structure Env where
   resultOf : Bytes → Option Nat
   decodeResult : Nat → Bytes → Attempt ResultCommitment
   store : Frame → Bool
+  preparedIdentity : Option PreparedIdentity := none
+  reuseEligible : Bool := false
 
 private def require (p : Prop) [Decidable p] : Attempt Unit :=
   if p then .ok () else .error invalid
@@ -214,7 +259,7 @@ def validate (env : Env) (f : Frame) : Attempt Unit := do
   let r ← env.decodeResult env.rootScope cert.resultPreimage
   require (f.timestampMs < 2^64)
   require (r.headerHeight = f.height ∧ r.timestamp.toNat = f.timestampMs)
-  let (len,hash) ← get f.wireIdentity
+  let (len,hash) ← get (appendIdentity f env.preparedIdentity env.reuseEligible)
   require (r.height = f.height ∧ r.identity = ⟨len,hash,f.inputRoot,f.outputRoot⟩)
 
 def checkFrame (env : Env) (b : Body) (qc : QC) (f : Frame) : Attempt Unit := do
@@ -326,6 +371,26 @@ theorem stored_iff (r : Attempt Evidence) : result r = .stored ↔ ∃ e, r = .o
   cases r with
   | ok evidence => simp [result]
   | error err => cases err <;> simp [result]
+
+/-- Only a fresh, successful store yields the original frame's checked length and
+hash. Slot replacement or committed readback cannot grant that measurement. -/
+def appendedIdentity (slot : Option Frame) : Evidence → Option (Nat × Nat)
+  | .alreadyStored => none
+  | .appended f => if slot = some f then f.wireIdentity else none
+
+theorem appendedIdentity_sound (env : Env) (b : Body) (qc : QC) (e : Evidence)
+    (slot : Option Frame) (wire : Nat × Nat) (success : write env b qc = .ok e)
+    (observed : appendedIdentity slot e = some wire) :
+    ∃ f, e = .appended f ∧ slot = some f ∧ env.store f = true ∧
+      checkFrame env b qc f = .ok () ∧ f.wireIdentity = some wire := by
+  cases e with
+  | alreadyStored => simp [appendedIdentity] at observed
+  | appended f =>
+    by_cases same : slot = some f
+    · have checked := (appended_iff ..).mp success
+      exact ⟨f,rfl,same,checked.2.2.2.2.2,checked.2.2.2.2.1,
+        by simpa [appendedIdentity,same] using observed⟩
+    · simp [appendedIdentity,same] at observed
 
 /-- Equality of the restored value and full QC is sufficient on every later
 retry even if staging has since been cleared and fresh Kura I/O would fail. -/
@@ -439,9 +504,9 @@ private def writeRust := "pub(super) fn write(&self, body: &AvailableBody, qc: &
         if tip.checked_add(1) != Some(height) {
             return Err(invalid(\"publication would leave a committed height gap\").into());
         }
-        let staged = self
+        let (staged, prepared) = self
             .staging
-            .get(&qc.block_hash)
+            .get_for_append(&qc.block_hash)
             .ok_or_else(|| invalid(\"no original executed frame staged for commit\"))?;
         let executed = &staged.executed;
         if !executed.belongs_to(&self.execution_budget) {
@@ -460,13 +525,16 @@ private def writeRust := "pub(super) fn write(&self, body: &AvailableBody, qc: &
   "if result_of_preimage(certificate.result_preimage()) != Some(qc.result) {
             return Err(invalid(\"staged result preimage differs from the certified result\").into());
         }
-        super::execution::validate(executed, self.root_scope)?;
+        let identity =
+            super::execution::validate_for_append(executed, self.root_scope, prepared.as_ref())?;
         if !matches_payload(executed, body.payload().as_slice())? {
             return Err(invalid(\"staged proposal differs from the original signed payload\").into());
         }
         self.kura
             .store_block(executed.clone())
-            .map_err(|error| io::Error::other(error).into())
+            .map_err(io::Error::other)?;
+        self.staging.record_append(&staged, identity);
+        Ok(())
     }"
 
 /-- Token-checked complete methods from the global Kura publication path. -/
@@ -479,8 +547,36 @@ def rustRules : List (String × String) := [
         self.slot
             .lock()
             .as_ref()
+            .map(|slot| &slot.staged)
             .filter(|staged| staged.block_hash == *block_hash)
             .cloned()
+    }"),
+  ("kuraRecordAppend", "fn record_append(&self, staged: &StagedBlock, identity: (u64, iroha_crypto::Hash)) {
+        let Some(mut slot) = self.slot.try_lock() else {
+            return;
+        };
+        if let Some(slot) = slot.as_mut()
+            && slot.staged.block_hash == staged.block_hash
+            && SharedSignedBlock::ptr_eq(&slot.staged.executed, &staged.executed)
+        {
+            slot.appended = Some(identity);
+        }
+    }"),
+  ("kuraAppendedIdentity", "pub(super) fn appended_identity<'block>(
+        &self,
+        staged: &'block StagedBlock,
+    ) -> Option<AppendedWireIdentity<'block>> {
+        let slot = self.slot.try_lock()?;
+        let slot = slot.as_ref()?;
+        if slot.staged.block_hash != staged.block_hash
+            || !SharedSignedBlock::ptr_eq(&slot.staged.executed, &staged.executed)
+        {
+            return None;
+        }
+        Some(AppendedWireIdentity {
+            block: &staged.executed,
+            identity: slot.appended?,
+        })
     }"),
   ("kuraCertifiedSource", "pub(super) fn certified_source(
     schedule: &dyn AvailabilitySchedule,
@@ -596,16 +692,110 @@ def rustRules : List (String × String) := [
             .output_merkle
             .validate_leaves(result.outputs.iter().map(HashOf::new))
     }"),
-  ("kuraValidateExecuted", "pub(super) fn validate(
+  ("kuraWitnessedFrame", r#"pub(super) fn verify(
+        phase: &mut PublicationPhase,
+        overlay: &StateBlock<'_>,
+        witness: &ExecWitness,
+    ) -> Result<(Self, ChargedBuffer<u8>), String> {
+        let PublicationPhase::Executed { valid, .. } = phase else {
+            unreachable!("original executed phase")
+        };
+        let identity = overlay.verify_sumeragi_execution_witness(valid.as_ref(), witness)?;
+        let PublicationPhase::Executed { valid, preimage } =
+            std::mem::replace(phase, PublicationPhase::Consuming)
+        else {
+            unreachable!("same exclusively borrowed execution")
+        };
+        Ok((Self { valid, identity }, preimage))
+    }"#),
+  ("kuraCertifyFrame", r#"pub(super) fn certify(
+        self,
+        certificate: CommitCertificate,
+        shell: ReservedSharedSignedBlock,
+        events: &mut Vec<EventBox>,
+    ) -> (CommittedBlock, PreparedWireIdentity) {
+        let committed = self
+            .valid
+            .with_commit_certificate(certificate)
+            .commit_unchecked(shell)
+            .unpack(|event| events.push(event.into()));
+        let prepared = PreparedWireIdentity {
+            block: committed.shared().clone(),
+            identity: self.identity,
+        };
+        (committed, prepared)
+    }"#),
+  ("kuraWireEligible", r#"pub(crate) fn can_reuse_publication_wire(
+    measured: &SharedSignedBlock,
+    block: &SharedSignedBlock,
+    wire_bytes: u64,
+    archive_limit: u64,
+) -> bool {
+    // The limit covers the payload. Close to the boundary, let the codec check its
+    // exact prefix, header and padding and return the original acceptance or refusal.
+    wire_bytes <= archive_limit
+        && SharedSignedBlock::ptr_eq(measured, block)
+        && !norito::core::decode_limits_active()
+        && !norito::core::encode_work_accounting_active()
+}"#),
+  ("kuraPreparedMeasurement", r#"pub(in crate::sumeragi) fn for_block(&self, block: &SharedSignedBlock) -> Option<(u64, Hash)> {
+        can_reuse_publication_wire(
+            &self.block,
+            block,
+            self.identity.0,
+            norito::core::max_archive_len(),
+        )
+        .then_some(self.identity)
+    }"#),
+  ("kuraStagePrepared", r#"pub(super) fn stage_prepared(&self, block: StagedBlock, prepared: &PreparedWireIdentity) {
+        self.replace(block, Some(prepared.clone()));
+    }"#),
+  ("kuraReplaceStaged", r#"fn replace(&self, block: StagedBlock, prepared: Option<PreparedWireIdentity>) {
+        *self.slot.lock() = Some(StagingSlot {
+            staged: block,
+            prepared,
+            appended: None,
+        });
+    }"#),
+  ("kuraSnapshotAppend", r#"fn get_for_append(
+        &self,
+        block_hash: &Hash32,
+    ) -> Option<(StagedBlock, Option<PreparedWireIdentity>)> {
+        let slot = self.slot.lock();
+        let slot = slot
+            .as_ref()
+            .filter(|slot| slot.staged.block_hash == *block_hash)?;
+        Some((slot.staged.clone(), slot.prepared.clone()))
+    }"#),
+  ("kuraValidateExecuted", r#"pub(super) fn validate(
     block: &SignedBlock,
     root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
-) -> Result<(), Attempt<io::Error>> {
+) -> Result<(u64, iroha_crypto::Hash), Attempt<io::Error>> {
+    validate_with(block, root_scope, || block.executed_block_wire_identity())
+}"#),
+  ("kuraValidateAppend", r#"pub(super) fn validate_for_append(
+    block: &iroha_data_model::block::SharedSignedBlock,
+    root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
+    prepared: Option<&super::PreparedWireIdentity>,
+) -> Result<(u64, iroha_crypto::Hash), Attempt<io::Error>> {
+    validate_with(block, root_scope, || {
+        match prepared.and_then(|p| p.for_block(block)) {
+            Some(identity) => Ok(identity),
+            None => block.executed_block_wire_identity(),
+        }
+    })
+}"#),
+  ("kuraValidateIdentity", r#"fn validate_with(
+    block: &SignedBlock,
+    root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
+    wire_identity: impl FnOnce() -> Result<(u64, iroha_crypto::Hash), norito::Error>,
+) -> Result<(u64, iroha_crypto::Hash), Attempt<io::Error>> {
     let invalid = |message: &'static str| io::Error::new(io::ErrorKind::InvalidData, message);
     let certificate = block
         .commit_certificate()
-        .ok_or_else(|| invalid(\"executed block has no result certificate\"))?;
+        .ok_or_else(|| invalid("executed block has no result certificate"))?;
     if !block.has_results() {
-        return Err(invalid(\"certified block has no execution results\").into());
+        return Err(invalid("certified block has no execution results").into());
     }
     let checked_inputs = block
         .validate_finality_merkle_commitments()
@@ -615,14 +805,14 @@ def rustRules : List (String × String) := [
     let result = CertifiedResultV1::decode(certificate.result_preimage(), root_scope.into())
         .map_err(|error| {
             if let CertifiedResultError::Body(CommitmentError::Resource(resource)) = error {
-                if !cfg!(all(test, sumeragi_core_mutation = \"HC20\")) {
-                    #[cfg(all(test, sumeragi_core_mutation = \"HC24\"))]
+                if !cfg!(all(test, sumeragi_core_mutation = "HC20")) {
+                    #[cfg(all(test, sumeragi_core_mutation = "HC24"))]
                     return io::Error::new(
                         io::ErrorKind::WouldBlock,
                         CommitmentError::Resource(resource),
                     )
                     .into();
-                    #[cfg(not(all(test, sumeragi_core_mutation = \"HC24\")))]
+                    #[cfg(not(all(test, sumeragi_core_mutation = "HC24")))]
                     return crate::execution_attempt::canonical_decode_attempt_error(
                         resource,
                         |resource| {
@@ -642,24 +832,23 @@ def rustRules : List (String × String) := [
             io::Error::new(io::ErrorKind::InvalidData, error).into()
         })?;
     let timestamp_ms = u64::try_from(block.header().creation_time().as_millis())
-        .map_err(|_| invalid(\"block time exceeds u64 milliseconds\"))?;
+        .map_err(|_| invalid("block time exceeds u64 milliseconds"))?;
     result
         .check_block(block.header().height().get(), timestamp_ms)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let result = result.commitment();
-    let (len, hash) = block
-        .executed_block_wire_identity()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let (len, hash) =
+        wire_identity().map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if result.height != block.header().height().get()
         || result.execution.executed_block_wire_len != len
         || result.execution.executed_block_wire_hash != hash
         || result.execution.transaction_input_commitment != checked_inputs()
         || result.execution.transaction_output_commitment != block.output_merkle_commitment()
     {
-        return Err(invalid(\"executed block differs from its certified result commitment\").into());
+        return Err(invalid("executed block differs from its certified result commitment").into());
     }
-    Ok(())
-}")
+    Ok((len, hash))
+}"#)
 ]
 
 end Sumeragi.KuraAppend

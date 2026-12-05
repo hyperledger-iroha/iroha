@@ -194,6 +194,29 @@ impl norito::NoritoSchema for SignedBlockOutputCandidate<'_> {
         <SignedBlock as norito::NoritoSchema>::frame_name()
     }
 }
+/// Immutable projection with the canonical signed block frame identity and bounded field scratch.
+struct ImmutableBlockPayload<'a>(&'a dyn norito::core::SerializePayload);
+impl norito::NoritoSchema for ImmutableBlockPayload<'_> {
+    fn nominal_name() -> String {
+        SignedBlock::nominal_name()
+    }
+    fn frame_name() -> String {
+        SignedBlock::frame_name()
+    }
+    fn static_frame_name() -> Option<&'static str> {
+        // The projection writes the SignedBlock frame, including on a cold thread.
+        SignedBlock::static_frame_name()
+    }
+}
+impl norito::core::SerializePayload for ImmutableBlockPayload<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), NoritoFrameError> {
+        writer.write_immutable_payload(self.0)
+    }
+}
+const _: () = assert!(
+    norito::core::Header::SIZE.is_multiple_of(align_of::<ImmutableBlockPayload<'static>>())
+);
+
 /// Original proposal and merge inputs retained unchanged after a rejected lane merge.
 pub type MergeEntrypointsRejection = (
     SignedBlock,
@@ -658,6 +681,32 @@ impl SignedBlock {
         writer: &mut W,
     ) -> Result<(), NoritoFrameError> {
         let proposal = proposal::Proposal::new(self)?;
+        if !norito::core::decode_limits_active() && !norito::core::encode_work_accounting_active() {
+            use std::io::Write as _;
+            // The checksum pass already measures the complete immutable frame. Emit the
+            // version only after its payload fits, then stream into the caller's own backing.
+            let mut started = false;
+            let result = {
+                let _flags = norito::core::DecodeFlagsGuard::enter(default_encode_flags());
+                let mut destination = &mut *writer;
+                let mut encoder = norito::core::Encoder::new(&mut destination);
+                norito::core::write_frame_with_prefix(
+                    &ImmutableBlockPayload(&proposal),
+                    &mut encoder,
+                    |out, frame_len| {
+                        enforce_payload_len_limit(frame_len - norito::core::Header::SIZE)?;
+                        started = true;
+                        out.write_all(&[Self::WIRE_VERSION])?;
+                        Ok(())
+                    },
+                )
+            };
+            // A failed measurement has written nothing. Preserve the original preflight
+            // and serializer error order. A destination refusal can never replay a prefix.
+            if started || result.is_ok() {
+                return result;
+            }
+        }
         proposal.checked_payload_len()?;
         writer.write_all(&[Self::WIRE_VERSION])?;
         norito::core::write_canonical_to_writer(&proposal, writer)
@@ -854,32 +903,11 @@ impl SignedBlock {
             result => result,
         }
     }
-    // Only the two immutable typed SignedBlock images can use measured child lengths.
-    // Both use the original frame name and have no padding after the header.
     fn hash_immutable_block(
         block: &dyn norito::core::SerializePayload,
         max_payload_len: u64,
     ) -> Result<(u64, Hash), NoritoFrameError> {
-        struct Immutable<'a>(&'a dyn norito::core::SerializePayload);
-        impl norito::NoritoSchema for Immutable<'_> {
-            fn nominal_name() -> String {
-                SignedBlock::nominal_name()
-            }
-            fn frame_name() -> String {
-                SignedBlock::frame_name()
-            }
-        }
-        impl norito::core::SerializePayload for Immutable<'_> {
-            fn serialize(
-                &self,
-                writer: &mut norito::core::Encoder<'_>,
-            ) -> Result<(), NoritoFrameError> {
-                writer.write_immutable_payload(self.0)
-            }
-        }
-        const _: () =
-            assert!(norito::core::Header::SIZE.is_multiple_of(align_of::<Immutable<'static>>()));
-        Self::hash_block_projection(&Immutable(block), max_payload_len)
+        Self::hash_block_projection(&ImmutableBlockPayload(block), max_payload_len)
     }
     pub(crate) fn hash_executed_projection(
         candidate: &impl norito::NoritoSerialize,

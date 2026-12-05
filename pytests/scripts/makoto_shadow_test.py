@@ -9,7 +9,10 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SPEC = importlib.util.spec_from_file_location("shadow_follow", ROOT / "makoto/iroha3_shadow/follow.py")
+FOLLOW = ROOT.parent / "iroha-makoto/bins/iroha3_shadow/follow.py"
+if not FOLLOW.is_file():
+    pytest.skip("needs a sibling iroha-makoto checkout", allow_module_level=True)
+SPEC = importlib.util.spec_from_file_location("shadow_follow", FOLLOW)
 follow = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(follow)
 
@@ -90,3 +93,27 @@ def test_follow_polls_only_changed_markers(tmp_path, monkeypatch, capsys):
         follow.follow([], tmp_path, bytes([1]) * 32, True)
     assert calls == [(b"first", 0), (b"second", 1)]
     assert capsys.readouterr().out.count("observed_header") == 2
+
+
+def test_live_comparison_requires_progress_pinned_genesis_and_matching_tips():
+    spec = importlib.util.spec_from_file_location(
+        "check_validators", ROOT / "tests/interop/makoto/check_validators.py"
+    )
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    tips = [(i, bytes([i]) * 32) for i in (1, 2, 3)]
+    manifest = {
+        "validators": 4,
+        "blocks": [{"height": height, "block_hash": digest.hex()} for height, digest in tips],
+    }
+    pin = tips[0][1]
+    runner.compare(manifest, pin, tips)
+    # One marker may publish several blocks at once.
+    runner.compare(manifest, pin, tips[::2])
+    for invalid in ([], tips[-1:], tips[:-1], tips + tips[-1:], [(1, bytes(32)), tips[2]]):
+        with pytest.raises(ValueError):
+            runner.compare(manifest, pin, invalid)
+    with pytest.raises(ValueError):
+        runner.compare(manifest, bytes(32), tips)
+    with pytest.raises(ValueError):
+        runner.compare({**manifest, "validators": 3}, pin, tips)

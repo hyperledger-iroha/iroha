@@ -152,6 +152,76 @@ fn rank_one_admission_retains_all_six_actual_rows_and_reconstructs() {
 }
 
 #[test]
+fn completed_custody_retires_only_already_queued_acquires_for_its_full_source() {
+    use iroha_sumeragi::{availability::AvailabilitySource, message::PayloadManifest};
+
+    let f = Fixture::new();
+    let manifest = PayloadManifest {
+        header: f.body.header().clone(),
+        availability: f.body.availability().clone(),
+    };
+    let acquire = |source| {
+        ServeRequest::Payload(Box::new(PayloadWork::Acquire {
+            source,
+            manifest: manifest.clone(),
+        }))
+    };
+    let original = acquire(f.source.clone());
+    let mut alternate_config = f.source.config().clone();
+    alternate_config.params.payload_retry_interval += 1;
+    let alternate = acquire(
+        AvailabilitySource::new(
+            f.source.instance(),
+            f.source.height(),
+            f.source.block_hash(),
+            alternate_config,
+        )
+        .unwrap(),
+    );
+    let mut scheduler = ServeSched::new(ServeLimits::default());
+    assert!(scheduler.push(original.clone(), 0));
+    assert_eq!(scheduler.next(0), Some(original.clone()));
+    assert!(scheduler.push(original.clone(), 1));
+    assert!(scheduler.done(1, Served::default()).is_empty());
+    assert_eq!(
+        scheduler.next(1),
+        Some(original.clone()),
+        "without custody the retry remains live"
+    );
+
+    assert!(scheduler.push(original.clone(), 2));
+    assert!(scheduler.push(alternate.clone(), 2));
+    let completion = Event::BodyAvailable { block: f.body };
+    let events = scheduler.done(
+        2,
+        Served {
+            payload: true,
+            events: vec![completion.clone()],
+            ..Served::default()
+        },
+    );
+    assert_eq!(
+        events,
+        vec![completion],
+        "Core receives the original custody event once"
+    );
+    assert_eq!(
+        scheduler.next(2),
+        Some(alternate),
+        "verified custody must retire the already queued acquire for its exact source"
+    );
+    assert!(scheduler.push(original.clone(), 3));
+    assert!(scheduler.done(3, Served::default()).is_empty());
+    assert_eq!(
+        scheduler.next(3),
+        Some(original),
+        "new wants can acquire the same source"
+    );
+    assert!(scheduler.done(3, Served::default()).is_empty());
+    assert_eq!(scheduler.next(3), None);
+}
+
+#[test]
 fn blocked_peer_preserves_exact_frame_and_does_not_block_other_recipient() {
     let f = Fixture::new();
     let a = f.signers[1].public_key().clone();

@@ -1,8 +1,8 @@
 //! Native sockets, real BLS and State under selective original signed-row deprivation.
 //!
-//! Only the test-owned authenticated receive loop drops rows. This is in-process
-//! whole-node evidence, not daemon-process or deployment qualification.
-//! TODO: qualify selective withholding and exact process exits in a daemon-process harness.
+//! The test-owned authenticated receive loop selects which rows reach the in-process node.
+//! The companion process test, `rs16_last_row::observer_recovers_on_the_last_required_signed_row`,
+//! observes the same threshold on an observer daemon and verifies each process exit.
 
 use super::*;
 use crate::{

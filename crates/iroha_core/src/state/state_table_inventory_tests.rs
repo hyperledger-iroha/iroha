@@ -2114,7 +2114,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/block/payload.rs",
-        uses: &[("MerkleTree", 7)],
+        uses: &[("MerkleTree", 9)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",

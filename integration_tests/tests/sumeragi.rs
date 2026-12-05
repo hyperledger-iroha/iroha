@@ -240,6 +240,22 @@ mod rs16_validator_loss;
 #[path = "support/rs16_local_state.rs"]
 mod rs16_local_state;
 
+#[cfg(unix)]
+#[path = "support/rs16_row_source.rs"]
+mod rs16_row_source;
+
+#[cfg(unix)]
+#[path = "support/rs16_threshold_evidence.rs"]
+mod rs16_threshold_evidence;
+
+#[cfg(unix)]
+#[path = "support/rs16_last_row.rs"]
+mod rs16_last_row;
+
+#[cfg(target_os = "macos")]
+#[path = "support/rs16_repair_profile.rs"]
+mod rs16_repair_profile;
+
 /// Opaque inbound transport hold, not selective RS16 row withholding or a
 /// Byzantine-node switch. Finality is verified independently from original
 /// genesis; the actual observer process must subsequently acquire signed rows.
@@ -519,10 +535,14 @@ fn observer_transport_hold_preserves_signed_rs16_custody_and_paid_finality() -> 
         );
         // Different honest exact-quorum certificate bytes are permissible; the
         // independently authenticated header, result and original body agree.
+        let roster =
+            rs16_hold::TransportRoster::from_peers(network.all_peers().map(NetworkPeer::id))?;
         let evidence = rs16_hold::verify_peer_rows(
             &network,
+            &rt,
+            &roster,
             observer,
-            original[4].0,
+            original[4],
             &observer_certified,
             deadline,
         )?;
@@ -571,36 +591,9 @@ mod rs16_hold {
     use tokio::sync::broadcast;
 
     pub fn exact_processes(network: &Network, rt: &Runtime) -> Result<Vec<(u32, usize)>> {
-        let snapshots = network.startup_snapshot();
         network
             .all_peers()
-            .zip(snapshots)
-            .map(|(peer, snapshot)| {
-                let pid = rt
-                    .block_on(peer.process_id())
-                    .ok_or_else(|| eyre!("original process missing"))?;
-                ensure!(
-                    peer.is_running() && snapshot.is_running,
-                    "peer exited during transport control"
-                );
-                let stdout = snapshot
-                    .logs
-                    .stdout_log
-                    .as_ref()
-                    .ok_or_else(|| eyre!("stdout missing"))?;
-                let stderr = snapshot
-                    .logs
-                    .stderr_log
-                    .as_ref()
-                    .ok_or_else(|| eyre!("stderr missing"))?;
-                let run = transport_evidence::current_run_log(
-                    &network.env_dir().join(peer.mnemonic()),
-                    snapshot.logs.stderr_run_id,
-                    stdout,
-                    stderr,
-                )?;
-                Ok((pid, run))
-            })
+            .map(|peer| rs16_threshold_evidence::process_run(network, peer, rt))
             .collect()
     }
 
@@ -729,21 +722,49 @@ mod rs16_hold {
         original.ok_or_else(|| eyre!("validator fee supply observations absent"))
     }
 
+    /// Independently configured signed genesis, shared by reads from different peers.
+    /// Each endpoint still supplies its own complete height-one and successor proofs.
+    pub(super) struct FinalityAnchor {
+        genesis_wire: Vec<u8>,
+        network_id: NetworkId,
+        root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
+    }
+
+    impl FinalityAnchor {
+        pub(super) fn new(genesis: &iroha_data_model::block::SignedBlock) -> Result<Self> {
+            Ok(Self {
+                root_scope: iroha_genesis::signed_genesis_consensus_metadata(genesis)?
+                    .sumeragi_context
+                    .root_scope,
+                genesis_wire: genesis.canonical_resultless_proposal()?.encode_wire()?,
+                network_id: NetworkId::from_genesis_hash(genesis.hash()),
+            })
+        }
+    }
+
     pub fn certified_at(
         network: &Network,
         peer: &NetworkPeer,
         height: u64,
         deadline: Instant,
     ) -> Result<CertifiedBlock> {
+        let anchor = FinalityAnchor::new(&network.genesis().0)?;
+        certified_at_with_anchor(network, peer, height, deadline, &anchor)
+    }
+
+    pub(super) fn certified_at_with_anchor(
+        network: &Network,
+        peer: &NetworkPeer,
+        height: u64,
+        deadline: Instant,
+        anchor: &FinalityAnchor,
+    ) -> Result<CertifiedBlock> {
         ensure!(
             (2..=4_096).contains(&height),
             "non-genesis bounded prefix required"
         );
         let client = peer.client().with_request_deadline(deadline)?;
-        let genesis = network.genesis().0;
-        let root_scope = iroha_genesis::signed_genesis_consensus_metadata(&genesis)?
-            .sumeragi_context
-            .root_scope;
+        let root_scope = anchor.root_scope;
         let budget = iroha_core::state::AllocationBudget::new(32 * 1024 * 1024);
         let mut prefix = None;
         let mut target = None;
@@ -759,19 +780,19 @@ mod rs16_hold {
                 proof.height() == at,
                 "finality source substituted requested height"
             );
-            proof.decode_checked(root_scope.into())?;
+            // The SDK read already called decode_checked for this exact height and scope.
+            // Native prefix admission below independently authenticates the complete chain.
             let block = iroha_data_model::block::decode_framed_signed_block(&proof.block_wire)?;
             let block = iroha_data_model::block::SharedSignedBlock::try_new(block, &budget)
                 .map_err(|(_, error)| error)?;
             if at == 1 {
                 ensure!(
-                    block.canonical_resultless_proposal()?.encode_wire()?
-                        == genesis.canonical_resultless_proposal()?.encode_wire()?,
+                    block.canonical_resultless_proposal()?.encode_wire()? == anchor.genesis_wire,
                     "finality source replaced independently signed genesis"
                 );
                 prefix = Some(CertifiedPrefix::new(
                     &network.chain_id(),
-                    network.network_id(),
+                    anchor.network_id,
                     block,
                 )?);
             } else {
@@ -801,6 +822,10 @@ mod rs16_hold {
                     |qc| qc.signers.count_ones() == committee.len() - (committee.len() - 1) / 3
                 ),
             "finality must use the original signed committee and exact quorum"
+        );
+        ensure!(
+            Instant::now() < deadline,
+            "certified committee observation exceeded its original deadline"
         );
         Ok(target)
     }
@@ -841,13 +866,31 @@ mod rs16_hold {
         Ok(bytes)
     }
 
-    pub fn verify_peer_rows(
-        network: &Network,
-        peer: &NetworkPeer,
+    pub(super) struct TransportRoster {
+        keys: BTreeMap<PeerId, String>,
+        allowed: std::sync::Arc<BTreeSet<String>>,
+    }
+
+    impl TransportRoster {
+        pub(super) fn from_peers(peers: impl Iterator<Item = PeerId>) -> Result<Self> {
+            let keys = peers
+                .map(|id| -> Result<_> {
+                    let key =
+                        hex::encode(iroha_core::sumeragi::schedule::consensus_key(&id)?.as_bytes());
+                    Ok((id, key))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let allowed = std::sync::Arc::new(keys.values().cloned().collect());
+            Ok(Self { keys, allowed })
+        }
+    }
+
+    pub(super) fn expected_transport(
+        roster: &TransportRoster,
+        id: &PeerId,
         pid: u32,
         certified: &CertifiedBlock,
-        deadline: Instant,
-    ) -> Result<transport_evidence::Verified> {
+    ) -> Result<transport_evidence::Expected> {
         let committed = certified.committed();
         let header = committed
             .header()
@@ -859,12 +902,11 @@ mod rs16_hold {
             .ok_or_else(|| eyre!("certified proposer missing"))?;
         let layout = current.da_layout;
         let shape = layout.shape(u64::from(header.payload_len))?;
-        let key = |peer: &PeerId| -> Result<String> {
-            Ok(hex::encode(
-                iroha_core::sumeragi::schedule::consensus_key(peer)?.as_bytes(),
-            ))
-        };
-        let expected = transport_evidence::Expected {
+        let local = roster
+            .keys
+            .get(id)
+            .ok_or_else(|| eyre!("receiver missing from fixture roster"))?;
+        Ok(transport_evidence::Expected {
             process_id: pid,
             instance: header.instance.to_string(),
             height: header.height,
@@ -876,43 +918,76 @@ mod rs16_hold {
             epoch: header.epoch.epoch,
             context: header.epoch.context.to_string(),
             proposer: u64::from(header.proposer),
-            local_is_author: author.validator == peer.id(),
-            local: key(&peer.id())?,
-            peers: network
-                .all_peers()
-                .map(|peer| key(&peer.id()))
-                .collect::<Result<_>>()?,
+            local_is_author: &author.validator == id,
+            local: local.clone(),
+            peers: std::sync::Arc::clone(&roster.allowed),
             k: usize::from(layout.data_shards),
             width: usize::from(layout.data_shards) + usize::from(layout.parity_shards),
             stripes: shape.stripe_count(),
-        };
-        let snapshot = network
-            .startup_snapshot()
-            .into_iter()
-            .find(|snapshot| snapshot.mnemonic == peer.mnemonic())
-            .ok_or_else(|| eyre!("peer source snapshot absent"))?;
-        ensure!(snapshot.is_running, "peer source exited");
-        let path = snapshot
-            .logs
-            .stdout_log
-            .as_ref()
-            .ok_or_else(|| eyre!("observer stdout source absent"))?;
-        let stderr = snapshot
-            .logs
-            .stderr_log
-            .as_ref()
-            .ok_or_else(|| eyre!("observer stderr source absent"))?;
-        transport_evidence::current_run_log(
+        })
+    }
+
+    /// Bind the current run to the peer's two actual log paths without inspecting
+    /// another daemon's diagnostics or reading this log just to obtain its run.
+    pub(super) fn current_log_source(
+        network: &Network,
+        peer: &NetworkPeer,
+    ) -> Result<(usize, std::path::PathBuf)> {
+        let live = peer
+            .live_log_run()
+            .ok_or_else(|| eyre!("peer {} lacks its live log run", peer.mnemonic()))?;
+        let path = peer
+            .latest_stdout_log_path()
+            .ok_or_else(|| eyre!("peer stdout source absent"))?;
+        let stderr = peer
+            .latest_stderr_log_path()
+            .ok_or_else(|| eyre!("peer stderr source absent"))?;
+        let run = transport_evidence::current_run_log(
             &network.env_dir().join(peer.mnemonic()),
-            snapshot.logs.stderr_run_id,
-            path,
-            stderr,
+            Some(live),
+            &path,
+            &stderr,
         )?;
+        ensure!(
+            peer.live_log_run() == Some(run),
+            "peer log run changed during selection"
+        );
+        Ok((run, path))
+    }
+
+    pub(super) fn current_transport_log(
+        network: &Network,
+        peer: &NetworkPeer,
+    ) -> Result<(usize, Vec<u8>)> {
+        let (run, path) = current_log_source(network, peer)?;
+        let bytes = transport_log_prefix(&path)?;
+        ensure!(
+            peer.live_log_run() == Some(run),
+            "peer log run changed during read"
+        );
+        Ok((run, bytes))
+    }
+
+    pub fn verify_peer_rows(
+        network: &Network,
+        rt: &Runtime,
+        roster: &TransportRoster,
+        peer: &NetworkPeer,
+        process: (u32, usize),
+        certified: &CertifiedBlock,
+        deadline: Instant,
+    ) -> Result<transport_evidence::Verified> {
         ensure!(
             Instant::now() < deadline,
             "transport evidence deadline elapsed"
         );
-        let log = transport_log_prefix(path)?;
+        ensure!(
+            rt.block_on(peer.process_id()) == Some(process.0),
+            "receiver PID changed before audit"
+        );
+        let expected = expected_transport(roster, &peer.id(), process.0, certified)?;
+        let (run, log) = current_transport_log(network, peer)?;
+        ensure!(run == process.1, "receiver run changed before audit");
         let verified = transport_evidence::verify(&log, &expected)?;
         ensure!(
             expected.local_is_author
@@ -927,7 +1002,76 @@ mod rs16_hold {
             Instant::now() < deadline,
             "transport evidence deadline elapsed"
         );
+        ensure!(
+            rt.block_on(peer.process_id()) == Some(process.0)
+                && peer.live_log_run() == Some(process.1),
+            "receiver process changed during audit"
+        );
+        ensure!(
+            Instant::now() < deadline,
+            "transport evidence deadline elapsed for {}",
+            peer.mnemonic()
+        );
         Ok(verified)
+    }
+
+    #[test]
+    fn shared_genesis_and_roster_bind_each_peer_to_its_own_signed_evidence() -> Result<()> {
+        use iroha_data_model::block::{SharedSignedBlock, decode_framed_signed_block};
+        use iroha_model_base::chain::ChainId;
+        iroha_genesis::init_instruction_registry();
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/core/first_release_history");
+        let budget = iroha_core::state::AllocationBudget::new(32 * 1024 * 1024);
+        let block = |height| -> Result<SharedSignedBlock> {
+            let block =
+                decode_framed_signed_block(&fs::read(root.join(format!("block-{height}.wire")))?)?;
+            SharedSignedBlock::try_new(block, &budget).map_err(|(_, error)| eyre!(error))
+        };
+        let genesis = block(1)?;
+        let anchor = FinalityAnchor::new(&genesis)?;
+        assert_eq!(
+            anchor.network_id,
+            NetworkId::from_genesis_hash(genesis.hash())
+        );
+        assert_eq!(
+            anchor.genesis_wire,
+            genesis.canonical_resultless_proposal()?.encode_wire()?
+        );
+        let next = block(2)?;
+        assert_ne!(
+            anchor.genesis_wire,
+            next.canonical_resultless_proposal()?.encode_wire()?
+        );
+        let mut prefix = CertifiedPrefix::new(
+            &ChainId::from("sumeragi-node-test"),
+            anchor.network_id,
+            genesis,
+        )?;
+        let certified = prefix.push(next)?.into_parts().0;
+        let committee = &certified
+            .committed()
+            .commitment()
+            .schedule
+            .current
+            .committee;
+        let roster =
+            TransportRoster::from_peers(committee.iter().map(|seat| seat.validator.clone()))?;
+        let author = usize::try_from(certified.committed().header().unwrap().proposer)?;
+        let first = expected_transport(&roster, &committee[author].validator, 17, &certified)?;
+        let second = expected_transport(
+            &roster,
+            &committee[(author + 1) % committee.len()].validator,
+            23,
+            &certified,
+        )?;
+        assert!(std::sync::Arc::ptr_eq(&first.peers, &second.peers));
+        assert!(first.local_is_author && !second.local_is_author);
+        assert_ne!(first.local, second.local);
+        assert_eq!((first.process_id, second.process_id), (17, 23));
+        let foreign = PeerId::new(iroha_test_samples::ALICE_KEYPAIR.public_key().clone());
+        assert!(expected_transport(&roster, &foreign, 17, &certified).is_err());
+        Ok(())
     }
 
     pub fn clean_exits(

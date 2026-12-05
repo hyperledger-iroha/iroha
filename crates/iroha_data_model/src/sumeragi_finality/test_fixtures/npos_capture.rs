@@ -11,8 +11,8 @@ use crate::{
         GlobalThresholdBeaconChainAnchorV1, GlobalThresholdBeaconPulseContextV1,
     },
     sumeragi::epoch::{
-        BeaconEpochBindingV1, InstalledBeaconEpochBindingV1, ValidatorEpochBoundaryV1,
-        ValidatorEpochDecisionV1,
+        BeaconEpochBindingV1, InstalledBeaconEpochBindingV1, ValidatorCommitteeMemberV1,
+        ValidatorEpochBoundaryV1, ValidatorEpochDecisionV1,
     },
 };
 
@@ -35,6 +35,33 @@ impl NativeFinalityFixture {
         Self::short_npos_boundary_chain_parameters(seats, true)
     }
 
+    /// Certify H3 under the genesis validators and H4 under disjoint successor keys.
+    /// The exact quorum signatures, availability tables and schedule are genuine. The
+    /// activation decision is synthetic execution output for portable verifier tests.
+    #[must_use]
+    pub fn short_npos_activation_chain(
+        incumbent_seats: usize,
+        successor_seats: usize,
+    ) -> (Self, Vec<SumeragiFinalityProof>) {
+        Self::short_npos_boundary_chain_built(
+            incumbent_seats,
+            true,
+            Some(successor_seats),
+            |fixture, header| fixture.block_with_submitted_work(header),
+        )
+    }
+
+    /// Certify two consecutive activations from one signed genesis, including both
+    /// preboundary pulses and the first decision by the final four-seat committee.
+    #[must_use]
+    pub fn short_npos_four_seven_four_chain() -> (Self, Vec<SumeragiFinalityProof>) {
+        let (mut fixture, mut chain) = Self::short_npos_activation_chain(4, 7);
+        Self::append_short_epoch(&mut fixture, &mut chain, Some(4), |fixture, header| {
+            fixture.block_with_submitted_work(header)
+        });
+        (fixture, chain)
+    }
+
     /// The explicit-parameter boundary chain with a caller-built H4, the first block of the
     /// successor epoch, for tests that need their own transactions there. `build` receives the
     /// fixture and the H4 header; its synthetic results are the caller's.
@@ -43,21 +70,25 @@ impl NativeFinalityFixture {
         seats: usize,
         build: impl FnOnce(&Self, BlockHeader) -> SignedBlock,
     ) -> (Self, Vec<SumeragiFinalityProof>) {
-        Self::short_npos_boundary_chain_built(seats, true, build)
+        Self::short_npos_boundary_chain_built(seats, true, None, build)
     }
 
     fn short_npos_boundary_chain_parameters(
         seats: usize,
         explicit_parameters: bool,
     ) -> (Self, Vec<SumeragiFinalityProof>) {
-        Self::short_npos_boundary_chain_built(seats, explicit_parameters, |fixture, header| {
-            fixture.block_with_submitted_work(header)
-        })
+        Self::short_npos_boundary_chain_built(
+            seats,
+            explicit_parameters,
+            None,
+            |fixture, header| fixture.block_with_submitted_work(header),
+        )
     }
 
     fn short_npos_boundary_chain_built(
         seats: usize,
         explicit_parameters: bool,
+        successor_seats: Option<usize>,
         build: impl FnOnce(&Self, BlockHeader) -> SignedBlock,
     ) -> (Self, Vec<SumeragiFinalityProof>) {
         let parameters = crate::parameter::system::SumeragiNposParameters {
@@ -78,11 +109,24 @@ impl NativeFinalityFixture {
             seats,
         );
         let mut chain = vec![fixture.genesis_proof().clone()];
+        Self::append_short_epoch(&mut fixture, &mut chain, successor_seats, build);
+        (fixture, chain)
+    }
+
+    fn append_short_epoch(
+        fixture: &mut Self,
+        chain: &mut Vec<SumeragiFinalityProof>,
+        successor_seats: Option<usize>,
+        build: impl FnOnce(&Self, BlockHeader) -> SignedBlock,
+    ) {
         let parent = fixture
             .verifier
             .verify_retained_decision(&fixture.tip)
             .unwrap();
         let current = fixture.epoch.clone();
+        let boundary_height = current.authorization.last_height;
+        let epoch = current.authorization.epoch + 1;
+        assert_eq!(boundary_height, parent.height() + 2);
         let params = *parent.commitment().schedule.next.params();
         let ready = |height, epoch: &ValidatorEpochContextV1| {
             ScheduledSlot::Ready(ScheduledConfig {
@@ -105,10 +149,10 @@ impl NativeFinalityFixture {
                 parent_consensus_hash: parent.core_hash().0,
                 parent_result: parent.result().0,
             },
-            height: 2,
+            height: boundary_height - 1,
             round: 0,
             finalized_chain_anchor: GlobalThresholdBeaconChainAnchorV1 {
-                height: 1,
+                height: parent.height(),
                 block_hash: parent.block().hash(),
             },
             signature: point.try_into().unwrap(),
@@ -120,13 +164,13 @@ impl NativeFinalityFixture {
         let result = result_with_schedule(
             &block,
             ScheduleOutcome {
-                height: 2,
+                height: boundary_height - 1,
                 current: current.clone(),
                 boundary: None,
-                next: ready(3, &current),
+                next: ready(boundary_height, &current),
                 after_next: ScheduledSlot::PendingBoundary {
-                    height: 4,
-                    boundary_height: 3,
+                    height: boundary_height + 1,
+                    boundary_height,
                     predecessor_context_id: current.context_id().unwrap(),
                     params,
                 },
@@ -136,9 +180,9 @@ impl NativeFinalityFixture {
         chain.push(fixture.certify_result(block, &result));
 
         let mut successor = current.clone();
-        successor.authorization.epoch = 1;
-        successor.authorization.first_height = 4;
-        successor.authorization.last_height = 6;
+        successor.authorization.epoch = epoch;
+        successor.authorization.first_height = boundary_height + 1;
+        successor.authorization.last_height = boundary_height + 3;
         successor.authorization.previous_authorization_id =
             current.authorization.authorization_id().unwrap();
         successor.authorization.decision = ValidatorEpochDecisionV1::Retain;
@@ -147,31 +191,73 @@ impl NativeFinalityFixture {
                 session_id: pulse.session_id,
                 transcript_hash: pulse.transcript_hash,
             });
-        successor.leader_seed = global_threshold_beacon_npos_successor_seed_v1(&pulse, 3, 1);
+        // The incumbent signs the boundary before switching to the successor's keys.
+        let replacement = successor_seats.map(|size| {
+            let mut keys = (0..size)
+                .map(|seat| {
+                    KeyPair::from_seed(
+                        vec![40 * u8::try_from(epoch).unwrap() + u8::try_from(seat).unwrap(); 32],
+                        Algorithm::BlsNormal,
+                    )
+                })
+                .collect::<Vec<_>>();
+            keys.sort_by_key(|k| k.public_key().try_to_bytes().unwrap().1.to_vec());
+            let validators: Vec<_> = keys
+                .iter()
+                .map(|k| FinalityValidator {
+                    public_key: k.public_key().clone(),
+                    proof_of_possession: bls_normal_pop_prove(k.private_key()).unwrap(),
+                })
+                .collect();
+            successor.committee = validators
+                .iter()
+                .map(|v| ValidatorCommitteeMemberV1 {
+                    validator: PeerId::new(v.public_key.clone()),
+                    proof_of_possession: v.proof_of_possession.clone(),
+                })
+                .collect();
+            successor.authorization.decision = ValidatorEpochDecisionV1::Activate;
+            successor.authorization.transition_id = Hash::new(
+                [
+                    b"fixture frozen activation".as_slice(),
+                    &epoch.to_be_bytes(),
+                ]
+                .concat(),
+            )
+            .into();
+            successor.authorization.authority_generation += 1;
+            successor.authorization.authority_id = successor.generation().generation_id().unwrap();
+            (keys, validators)
+        });
+        successor.leader_seed =
+            global_threshold_beacon_npos_successor_seed_v1(&pulse, boundary_height, epoch);
         let block = fixture.block_with_submitted_work(fixture.next_header());
         let result = result_with_schedule(
             &block,
             ScheduleOutcome {
-                height: 3,
+                height: boundary_height,
                 current: current.clone(),
                 boundary: Some(ValidatorEpochBoundaryV1 {
                     version: 1,
-                    height: 3,
+                    height: boundary_height,
                     predecessor_context_id: current.context_id().unwrap(),
                     selection_anchor: fixture.tip.block_header.hash(),
                     next: successor.clone(),
                     preparation: None,
                 }),
-                next: ready(4, &successor),
-                after_next: ready(5, &successor),
+                next: ready(boundary_height + 1, &successor),
+                after_next: ready(boundary_height + 2, &successor),
             },
             None,
         );
         chain.push(fixture.certify_result(block, &result));
+        if let Some((keys, validators)) = replacement {
+            fixture.keys = keys;
+            fixture.validators = validators;
+        }
         fixture.epoch = successor;
-        let block = build(&fixture, fixture.next_header());
+        let block = build(fixture, fixture.next_header());
         chain.push(fixture.certify(block));
-        (fixture, chain)
     }
 }
 
@@ -203,4 +289,61 @@ fn result_with_schedule(
         native_lanes,
     )
     .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disjoint_active_committee_signs_first_successor() {
+        for sizes in [(4, 4), (4, 7), (7, 4)] {
+            verify_disjoint_activation(sizes);
+        }
+    }
+
+    #[test]
+    fn two_activations_follow_the_original_genesis() {
+        let (fixture, chain) = NativeFinalityFixture::short_npos_four_seven_four_chain();
+        let mut verifier = SumeragiFinalityVerifier::new(
+            fixture.genesis(),
+            fixture.chain_id(),
+            chain[0].committee.clone(),
+        )
+        .unwrap();
+        assert_eq!(chain.len(), 7);
+        for (proof, seats) in chain.iter().zip([4, 4, 4, 7, 7, 7, 4]) {
+            assert_eq!(proof.committee.len(), seats);
+            assert_eq!(verifier.verify(proof).unwrap().height(), proof.height());
+        }
+    }
+
+    fn verify_disjoint_activation((incumbent, next): (usize, usize)) {
+        let (fixture, chain) = NativeFinalityFixture::short_npos_activation_chain(incumbent, next);
+        let [genesis, preboundary, boundary, successor] = chain.as_slice() else {
+            panic!("four fixture heights");
+        };
+        assert_eq!(boundary.committee, genesis.committee);
+        assert_eq!(boundary.committee.len(), incumbent);
+        assert_eq!(successor.committee.len(), next);
+        assert!(successor.committee.iter().all(|key| {
+            boundary
+                .committee
+                .iter()
+                .all(|incumbent| incumbent.public_key != key.public_key)
+        }));
+        let mut verifier = SumeragiFinalityVerifier::new(
+            fixture.genesis(),
+            fixture.chain_id(),
+            genesis.committee.clone(),
+        )
+        .unwrap();
+        for proof in [genesis, preboundary, boundary] {
+            verifier.verify(proof).unwrap();
+        }
+        let mut substituted = successor.clone();
+        substituted.committee.clone_from(&boundary.committee);
+        assert!(verifier.verify(&substituted).is_err());
+        assert_eq!(verifier.verify(successor).unwrap().height(), 4);
+    }
 }

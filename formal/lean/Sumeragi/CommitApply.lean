@@ -358,6 +358,7 @@ def rustRules : List (String × String) := [
     if self.halted.is_some() {
     return;
     }
+    super::audit::commit_queued(&qc);
     self.commits.push_back(Arc::new(Commit { block, qc }));
     }"),
   ("applyNext", "if self.halted.is_some() || self.running.is_some() {

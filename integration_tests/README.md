@@ -579,7 +579,9 @@ SoraFS manifest and recovers the original bytes using native `da-recover`. A sec
 gateway that withholds one data shard and serves each remaining request from a
 cold provider. This run requires an observed parity read and exact output bytes.
 
-For consensus payloads, the Unix `sumeragi` target's
+### Signed RS16 data availability
+
+The Unix `sumeragi` target's
 `rs16_validator_loss::four_voters_recover_signed_rows_after_exact_quorum_finality`
 stops one voter before paid work, checks the surviving signers and each process's
 signed row custody, then verifies fresh row acquisition after the voter restarts.
@@ -590,11 +592,58 @@ or 31 on a host provisioned for that many daemons. Each size stops all
 `f = (n - 1) / 3` voters before submission. The separate
 `observer_transport_hold_preserves_signed_rs16_custody_and_paid_finality`
 test holds the observer's encrypted inbound link during paid consensus work.
-Per-row withholding and measured whole-daemon resource limits remain open
-qualification cases in `specs/sumeragi_goals.md`.
+The Unix `rs16_last_row::observer_recovers_on_the_last_required_signed_row`
+test runs a real observer on a previously applied prefix. Four validators certify
+the target transaction before the observer starts its acquisition. With the
+validators offline, one authenticated test peer supplies the original signed
+metadata and rows. It opens the stopped validator's ticket replay ledger in
+that validator's working directory. The observer's admission log must show exactly one stripe
+at `k − 1`, every other stripe at `k`, and the same acquisition pending through
+duplicate deliveries. The source releases only the first parity coordinate of that
+stripe, so the observer must reconstruct the missing systematic row. Recovery must produce signed body custody,
+application of the original certified result, and the target account in local
+State. Production workload and committee-size qualification are tracked in
+`specs/sumeragi_goals.md`.
 
-For qualifying runs, point `TEST_NETWORK_BIN_IROHAD`, `TEST_NETWORK_BIN_IROHA`
-and `TEST_NETWORK_BIN_SORAFS_CLI` at the absolute prebuilt candidate executables.
+The separately selected macOS
+`rs16_repair_profile::eight_paid_blocks_meet_observer_repair_limits` measures
+receiver repair on an Apple M4 Max with 128 GiB. Four validators and one
+observer first apply a warm block. With the observer offline, the validators
+then certify eight successive account registrations. Each pays one fee unit
+and carries a distinct 16 KiB metadata string generated from its height by
+a BLAKE3 stream over a 64-character alphabet. After every
+validator stops, one authenticated source retains all eight original blocks
+and serves them serially to the restarted observer. Each repair uses the
+signed 4+2 layout, holds the terminal stripe at three admitted rows and releases
+one parity row. The test requires one acquisition per block, the original
+certified result, and local account absence before release and presence after
+application.
+
+The receipt prints each original payload length, metadata digest, block hash, acquisition,
+observer PID/run and monotonic time from parity send to observed application.
+The nearest-rank p95 must be at most 10 seconds across all eight blocks. The
+test samples each daemon on both phase boundaries and a fixed 250 ms monotonic
+schedule during warmup, certification and each repair, including after
+application. Darwin `proc_pidinfo(PROC_PIDTASKALLINFO)` supplies the PID,
+process start time and current resident bytes together. The sampler retains the
+KiB granularity of Darwin `ps -o rss=` and writes receipts after the phase.
+Every requested PID and lifetime must match. A sample gap over one second
+invalidates the run. The error includes the measured gap, collection duration
+and PIDs. The sampled RSS peak per daemon must be at most 8 GiB. Allocation
+peaks between OS samples lie outside this measurement.
+
+Two earlier diagnostics using `ps` failed the one-second sampling criterion
+during certification. The first certified all eight blocks, with its last
+accepted RSS sample at 9.662 seconds. Its failed interval's exact duration
+was unavailable. The native sampler retains that one-second criterion along
+with the original 250 ms schedule, RSS limit and release latency limit.
+
+Select `--success-output immediate` in nextest, or `--show-output` in libtest,
+to retain the receipts from a passing run.
+
+For the Sumeragi tests, point `TEST_NETWORK_BIN_IROHAD` and
+`TEST_NETWORK_BIN_IROHA` at the absolute prebuilt candidate executables.
+The separate SoraFS publication test also uses `TEST_NETWORK_BIN_SORAFS_CLI`.
 Set `IROHA_TEST_REQUIRE_NETWORK=1` and `IROHA_TEST_SKIP_BUILD=1`. Run each
 required selection with an anchored filter and an empty-selection failure.
 For example:
@@ -605,7 +654,12 @@ cargo nextest run --locked -p integration_tests --test core_api --no-tests=fail 
 cargo nextest run --locked -p integration_tests --test sumeragi --no-tests=fail --test-threads=1 \
   -E 'test(/^observer_transport_hold_preserves_signed_rs16_custody_and_paid_finality$/)'
 cargo nextest run --locked -p integration_tests --test sumeragi --no-tests=fail --test-threads=1 \
+  -E 'test(/^rs16_last_row::observer_recovers_on_the_last_required_signed_row$/)'
+cargo nextest run --locked -p integration_tests --test sumeragi --no-tests=fail --test-threads=1 \
   -E 'test(/^rs16_validator_loss::four_voters_recover_signed_rows_after_exact_quorum_finality$/)'
+cargo nextest run --locked -p integration_tests --test sumeragi --run-ignored only \
+  --no-tests=fail --test-threads=1 --success-output immediate \
+  -E 'test(/^rs16_repair_profile::eight_paid_blocks_meet_observer_repair_limits$/)'
 IROHA_RS16_QUALIFICATION_COMMITTEE=7 cargo nextest run --locked -p integration_tests \
   --test sumeragi --run-ignored only --no-tests=fail --test-threads=1 \
   -E 'test(/^rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality$/)'
@@ -614,9 +668,9 @@ IROHA_RS16_QUALIFICATION_COMMITTEE=7 cargo nextest run --locked -p integration_t
 Repeat the last command independently for each larger committee.
 
 The standard Cargo harness is also supported. Its exact filter can succeed with
-zero matches. The following shell function checks discovery, the child exit and
-the exact one-test terminal and summary. It keeps Cargo diagnostics on stderr
-and prints the test transcript, including on failure.
+zero matches. The following shell function checks discovery, the child exit,
+the completed list of passing tests and the one-test summary. Worker logs can
+interrupt the live status line. Successful test receipts appear in the transcript.
 
 ```sh
 da_test() (
@@ -634,23 +688,26 @@ da_test() (
     exit 1
   fi
   if ! cargo test --locked -p integration_tests --test "$target" "$name" -- \
-    --exact --format pretty --color never --test-threads=1 "$@" > "$output/run"; then
+    --exact --format pretty --color never --test-threads=1 --show-output "$@" > "$output/run"; then
     cat "$output/run" >&2
     exit 1
   fi
   cat "$output/run"
-  awk -v name="$name" 'NF {
-      n++
-      if (n == 1 && $0 != "running 1 test") bad=1
-      if (n == 2 && $0 != "test " name " ... ok") bad=1
-      if (n == 3 && $0 !~ /^test result: ok[.] 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9.]+s$/) bad=1
-    } END { exit !(n == 3 && !bad) }' "$output/run"
+  awk -v name="$name" '
+    $0 == "    " name { passed++ }
+    /^test result:/ {
+      summaries++
+      if ($0 !~ /^test result: ok[.] 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9.]+s$/) bad=1
+    }
+    END { exit !(passed == 1 && summaries == 1 && !bad) }' "$output/run"
 )
 
 set -e
 da_test core_api sorafs_publication::da_lifecycle::four_peer_multipart_da_publication_and_cold_parity_recovery
 da_test sumeragi observer_transport_hold_preserves_signed_rs16_custody_and_paid_finality
+da_test sumeragi rs16_last_row::observer_recovers_on_the_last_required_signed_row
 da_test sumeragi rs16_validator_loss::four_voters_recover_signed_rows_after_exact_quorum_finality
+da_test sumeragi rs16_repair_profile::eight_paid_blocks_meet_observer_repair_limits --ignored
 IROHA_RS16_QUALIFICATION_COMMITTEE=7 da_test sumeragi rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality --ignored
 ```
 

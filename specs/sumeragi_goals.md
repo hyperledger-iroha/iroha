@@ -333,10 +333,21 @@ the owner decides otherwise.
    source-bound payload custody. Whole-node loss/withholding, committee geometry
    and resource qualification remain required. The Unix `sumeragi` integration target
    covers an encrypted observer link hold and contains a real-validator loss/restart
-   test for each supported committee size. Qualification requires successful runs on
-   the candidate. Selective below-threshold row withholding and recovery upon the
-   final necessary row still require whole-daemon evidence, along with measured
-   resource use under the agreed production workload.
+   test for each supported committee size. Its [last-row test](../integration_tests/tests/support/rs16_last_row.rs)
+   holds one stripe at `k − 1` in a running observer, releases a single parity row
+   and checks the same acquisition, certified result and observer-local State.
+   Qualification requires successful candidate runs. The M4 Max reference profile
+   has 16 cores and 128 GiB RAM. It measures eight sequential paid 16 KiB
+   registrations through the held-row daemon path, requiring all eight to apply,
+   p95 release-to-apply latency at most 10 s and sampled RSS at most 8 GiB per
+   daemon. The corrected release-profile daemon passed both the workload and
+   cold voter loss at all ten supported committee sizes on that host.
+   The [daemon measurements](../docs/validation/sumeragi_rs16_daemon/README.md)
+   identify the binaries, signer and recovery receipts, latency and RSS. The
+   [codec profile](../docs/validation/sumeragi_rs16_codec/README.md)
+   measures 1 MiB and 16 MiB funded reconstruction with two missing data rows
+   per stripe, at least 16 MiB/s and at most 512 MiB peak process RSS. Record
+   the build profile, host conditions, raw measurements and actual payload sizes.
 9. **AMX epoch length.** What epoch length should AMX-participating instances use (handoff
    cadence for light clients, spec §11)? Default: `epoch_length` is 3 600 heights, one hour at
    1 s blocks.

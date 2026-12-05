@@ -1,7 +1,7 @@
 import Sumeragi.ApplyHeader
-import Sumeragi.CommitInstall
-import Sumeragi.CommitApply
-import Sumeragi.AppliedNotice
+import Sumeragi.DelayedApply
+import Sumeragi.DriverFeedback
+import Sumeragi.AppliedWindow
 import Sumeragi.VoteAuthentication
 import Sumeragi.VoteReplayWire
 import Sumeragi.DriverReplay
@@ -112,15 +112,21 @@ private def applied (head : CommitApply.Head) (tip : CommitInstall.Tip) (rows : 
   let (c3,c) := CommitApply.start head appended.phase appended.cursor 0 (fun _ => false) false
   guard (c == some (.publish,head) && qualified ch cb)
   let published := CommitApply.complete backoff 0 head appended.phase c3 0 (.published config.params)
-  let some (.blockApplied height hash header cfg) := published.event | none
+  -- The fixture observes next_input(0), but does not export the deadlines.
+  -- Check the collected FIFO head against that observation.
+  let feedback := DriverFeedback.collect ⟨false,[]⟩ (published.event.toList.map DriverFeedback.Item.worker)
+  let [.worker (raw@(.blockApplied height hash header cfg))] := feedback.pending | none
   guard (height.toNat == eh && hash == identityOf eb && header == head.header && identityOf hd == hash && cfg == config.params &&
     ep == config.epoch.id.number.toNat && ctx == epochContext)
   let slots : AppliedNotice.Window := fun k => if k == 1 || k == 2 then some (.ready config) else none
   let state : AppliedNotice.State := ⟨0,⟨tip.height,tip.value.blockHash,tip.prev.map Value.blockHash⟩,slots⟩
   let headers : AppliedNotice.Headers := ⟨fun _ => head.height,fun _ => identityOf hd,fun _ => config.epoch.id⟩
-  let event : AppliedNotice.Event := ⟨height,hash,header,.continuation (.ready config)⟩
+  let update := AppliedNotice.Update.continuation (.ready config)
+  let event ← CertifiedApply.notice (fun id => if id == config.params then some update else none) raw
   let writeSet ← AppliedNotice.consume headers (· == config) state event
+  guard (writeSet == AppliedWindow.writes height update)
   let after := AppliedNotice.publish state event (some writeSet)
+  guard (AppliedNotice.consume headers (· == config) after event).isNone
   let next ← AppliedNotice.ahead after.applied 1
   let some (.ready nextConfig) := after.slots next | none
   guard (nextHeight == next.toNat && identityOf parentHash == tip.value.blockHash &&
@@ -148,7 +154,14 @@ private def runCase (expected : Bool) (rows : List Row) : Option (Bytes × List 
     installed.want == some ⟨identityOf hash,1,qc.signers⟩)
   let key := identityOf hash
   let body : CommitInstall.Body := ⟨key,identityOf preimage,key,UInt64.ofNat bh,⟨identityOf parent,identityOf parentResult⟩⟩
-  let flushed := CommitInstall.flush (fun i => if i == key then some body else none) installed.result.pending
+  -- The fresh kernel has no earlier wants. Native admission checks the
+  -- signed body and allocation owners, which the capture does not serialize.
+  let want ← installed.want
+  let wants := DelayedApply.request (fun _ => none) (fun _ => none) 0 want
+  guard (wants key == some body.height)
+  let arrival := DelayedApply.admitBody ⟨installed.result.blocks,wants⟩ installed.result.pending body
+  guard (arrival.stored == some body && (arrival.wants key).isNone)
+  let flushed := arrival.result
   if good then
     let [action] := flushed.emitted | none
     let .emit h b f :: after := rest | none

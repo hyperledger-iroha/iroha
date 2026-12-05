@@ -534,6 +534,9 @@ pub mod queue {
     pub const CAPACITY_PER_USER: NonZeroUsize = nonzero!(2_usize.pow(14));
     /// Estimated maximum retained queue memory budget in bytes.
     pub const MAX_RETAINED_BYTES: NonZeroU64 = nonzero!(128_u64 * 1024 * 1024);
+    /// Retained-byte ceiling for the 20k transfer benchmark. A 32,768-entry window
+    /// of its fee-paying transfers fits at the measured 7,768-byte admission charge.
+    pub const TRANSFER_BENCHMARK_RETAINED_BYTES: u32 = 256 * 1024 * 1024;
     /// Time-to-live for queued transactions before automatic eviction.
     pub const TRANSACTION_TIME_TO_LIVE: Duration = Duration::from_hours(24);
     /// Minimum interval between expired-transaction sweeps.
@@ -1086,6 +1089,24 @@ pub mod network {
             period_ms,
             u32::try_from(resend_ticks).expect("at most 100 localnet polls"),
         )
+    }
+
+    /// Poll twice per batch of fresh paid transfers so repair traffic has equal headroom.
+    /// The 20k profile keeps its 500-entry wire batch and 100 ms resend horizon.
+    #[must_use]
+    pub fn benchmark_paid_transfer_gossip(cadence_ms: u64) -> (u64, u32) {
+        benchmark_transaction_gossip(
+            cadence_ms / 2,
+            iroha_data_model::parameter::system::BlockParameters::TRANSFER_BENCHMARK_INPUTS,
+        )
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn paid_transfer_gossip_budgets_fresh_and_repair_polls() {
+        assert_eq!(benchmark_paid_transfer_gossip(100), (10, 10));
+        assert_eq!(benchmark_paid_transfer_gossip(0), (1, 100));
+        assert_eq!(benchmark_paid_transfer_gossip(u64::MAX), (100, 1));
     }
 
     #[cfg(test)]

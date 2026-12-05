@@ -854,6 +854,7 @@ fn storage_layer_requires_the_managed_loopback_committee_before_output() {
     let out = temporary.path().join("not-created");
     let options = |peers: u16, consensus_mode, public_host: &str| LocalnetOptions {
         perf_profile: None,
+        npos_epoch_blocks: None,
         peers: NonZeroU16::new(peers).unwrap(),
         seed: None,
         bind_host: "127.0.0.1".into(),

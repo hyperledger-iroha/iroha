@@ -128,3 +128,17 @@ def test_storage_capture_requires_feature_and_producer_output(runner, tmp_path, 
         ["lake", "build", "Sumeragi.StoreReplay"],
         ["lake", "env", "lean", "tools/SumeragiStoreReplay.lean"],
     ]
+
+
+def test_joined_capture_is_required_and_checked(runner, tmp_path, monkeypatch):
+    joined = tmp_path / "joined"
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: calls.append(argv))
+    with pytest.raises(SystemExit, match="Missing Sumeragi joined quorum"):
+        runner.replay(None, True, joined=joined)
+    joined.write_text("observations\n")
+    runner.replay(None, False, joined=joined)
+    assert calls[1:] == [
+        ["lake", "build", "Sumeragi.JoinedReplay"],
+        ["lake", "env", "lean", "tools/SumeragiJoinedReplay.lean"],
+    ]

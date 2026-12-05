@@ -573,6 +573,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
+        reason: "SCCP operator enactment identifies one control action by its authority, block height and proposal fingerprint",
+        literals: &[r"iroha/sccp/operator-enactment/v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
         reason: "SCCP fast-pause certificate roots bind its selected ordered endorsements and incident digests; they describe one certificate's content, not the round table or complete State",
         literals: &[r"sccp/pause-endorsements/v1", r"sccp/pause-incidents/v1"],
     },
@@ -1901,6 +1906,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"kaigi-authorization-v1-tests",
             r"lineage-v5",
             r"native-commitment-blake3-256-v1",
+            r"parliament-ranked-rosters-v1",
             r"test:cell:v1",
             r"test:old-layout:v1",
             r"test:other-cell:v1",

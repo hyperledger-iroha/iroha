@@ -338,6 +338,24 @@ private theorem PendingHistory.retained {x h b previous tail cursor count}
     rw [← List.append_nil (marks h (_+1))]
     exact step
 
+/-- The final enabled retry rechecks the pending owner. This prefix exposes
+the actual worker reply independently of the consumer of BlockApplied. -/
+theorem PendingHistory.readyToPublish {x h b previous tail cursor count later released}
+    (history : PendingHistory x h b tail cursor count) (ok : Ready x h)
+    (stored : Trace b previous h .appended {tail} [.checked h,.durable h])
+    (due : ready cursor later released = true) :
+    Trace b previous h .appended {tail,failures := cursor.failures}
+      ([.checked h,.durable h] ++ List.replicate (count+1) (.checked h)) ∧
+    CommitWorker.run (retryCalls x h) h .publish = .published x.config := by
+  obtain ⟨t,suffix,active,idle,clean,owner,prepared,published⟩ := history.retained ok stored
+  have shape (k : Nat) :
+      marks h k = [.checked h,.durable h] ++ List.replicate k (.checked h) := by
+    induction k with
+    | zero => rfl
+    | succ k ih => rw [marks,ih,List.replicate_succ',List.append_assoc]
+  rw [← shape]
+  exact ⟨recheck t suffix active idle clean owner prepared due,published⟩
+
 /-- Arbitrarily many append refusals and then one or more failed archive
 captures. The exact trace has one durable append, one check per capture retry,
 one final notice and the original successor queue. -/
@@ -362,21 +380,13 @@ theorem appliedAfterCaptures {f : VoteAuthentication.Formation history d} {s : S
   have auth := StoreAuthority.authenticated f historical ok.execution.bound
     (by rw [← pool]; exact ok.execution.admitted)
   obtain ⟨_,_,stored⟩ := durable ok auth journal waiting appendDue
-  obtain ⟨t,suffix,active,idle,clean,owner,prepared,published⟩ := captures.retained ok stored
-  have checked := recheck t suffix active idle clean owner prepared due
+  obtain ⟨checked,published⟩ := captures.readyToPublish ok stored due
   have done := (polled checked later released).step
     (.done later (CommitWorker.run (retryCalls x (head a.item)) (head a.item) .publish))
   rw [published] at done
-  have shape (h : Head) (k : Nat) :
-      marks h k = [.checked h,.durable h] ++ List.replicate k (.checked h) := by
-    induction k with
-    | zero => rfl
-    | succ k ih => rw [marks,ih,List.replicate_succ',List.append_assoc]
-  refine ⟨?_,?_⟩
-  · rw [← shape]
-    exact done
-  · rw [original,config]
-    exact n.consumed
+  refine ⟨done,?_⟩
+  rw [original,config]
+  exact n.consumed
 
 private def retryControls : Prop :=
   let clock := paused ⟨2,8⟩ [] 3 none

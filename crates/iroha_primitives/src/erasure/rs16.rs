@@ -471,6 +471,26 @@ mod tests {
             );
         }
     }
+    /// Check both exponent slices and every log address against the independent multiplier.
+    #[test]
+    fn field_tables_cover_the_full_reference_cycle() {
+        let tables = tables();
+        assert_eq!(tables.exp.len(), ORDER_MINUS_ONE * 2);
+        assert_eq!(tables.log.len(), FIELD_ORDER);
+        assert_eq!(tables.log[0], 0);
+        let mut word = 1;
+        for i in 0..ORDER_MINUS_ONE {
+            assert_ne!(word, 0);
+            assert_eq!(tables.exp[i], word);
+            assert_eq!(tables.exp[ORDER_MINUS_ONE + i], word);
+            assert_eq!(usize::from(tables.log[usize::from(word)]), i);
+            let inverse = gf_inv(word).expect("nonzero orbit word");
+            assert_eq!(reference::mul(word, inverse), 1);
+            word = reference::mul(word, 2);
+        }
+        assert_eq!(word, 1);
+    }
+
     /// The single generator construction matches the reference Vandermonde construction.
     #[test]
     fn generator_matches_reference_parity_matrix() {

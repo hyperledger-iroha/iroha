@@ -13,6 +13,8 @@
 
 use super::*;
 use crate::queue::RoutingDecision;
+use crate::sumeragi::block_store::{AppendedWireIdentity, can_reuse_publication_wire};
+use iroha_data_model::block::SharedSignedBlock;
 
 /// Block validation supplies the actual fragment count before attachment.
 /// Rows, sources, receipts, transcripts and applying policy remain State-owned.
@@ -105,6 +107,28 @@ impl<'block> MeasuredOutputAttachment<'block> {
             wire_bytes,
             wire_hash,
         })
+    }
+
+    fn after_append(
+        block: &'block SharedSignedBlock,
+        appended: Option<AppendedWireIdentity<'_>>,
+    ) -> Result<Self, String> {
+        if let Some(appended) = appended {
+            let (measured, (wire_bytes, wire_hash)) = appended.measurement();
+            if can_reuse_publication_wire(
+                measured,
+                block,
+                wire_bytes,
+                norito::core::max_archive_len(),
+            ) {
+                return Ok(Self {
+                    block,
+                    wire_bytes,
+                    wire_hash,
+                });
+            }
+        }
+        Self::measure(block)
     }
 
     fn verify_binding(&self, sealed: &SealedExecutionOutputs) -> Result<(), String> {
@@ -202,21 +226,29 @@ impl StateBlock<'_> {
     }
 
     /// Check a borrowed witness against the exact original sealed execution.
+    /// Return the certificate-free identity actually measured during the check.
     /// This grants no finality and performs no durable write or ownership transfer.
     pub(crate) fn verify_sumeragi_execution_witness(
         &self,
         block: &SignedBlock,
         witness: &iroha_data_model::block::consensus::ExecWitness,
-    ) -> Result<(), String> {
-        self.verify_execution_output_seal(block)?;
-        let Some(ExecutionOutputPlanState::Sealed(sealed)) = self.execution_output_plan.as_ref()
-        else {
-            return Err("publication requires the original sealed output owner".into());
-        };
+    ) -> Result<(u64, Hash), String> {
+        self.verify_publication_witness(block, witness, || MeasuredOutputAttachment::measure(block))
+    }
+
+    fn verify_publication_witness<'block>(
+        &self,
+        block: &'block SignedBlock,
+        witness: &iroha_data_model::block::consensus::ExecWitness,
+        measure: impl FnOnce() -> Result<MeasuredOutputAttachment<'block>, String>,
+    ) -> Result<(u64, Hash), String> {
+        let sealed = self.validated_output_seal(block)?;
+        let measured = measure()?;
+        self.verify_measured_output_seal(sealed, &measured)?;
         if sealed.witness_hash != Some(HashOf::new(witness)) {
             return Err("publication witness differs from the actual captured witness".into());
         }
-        Ok(())
+        Ok((measured.wire_bytes, measured.wire_hash))
     }
 
     /// Authorize this exact execution of a block the Sumeragi core committed: its witness
@@ -228,8 +260,11 @@ impl StateBlock<'_> {
         witness: &iroha_data_model::block::consensus::ExecWitness,
         certificate: &iroha_data_model::block::CommitCertificate,
         native_execution: crate::sumeragi::executor::NativeExecutionAuthorization,
+        appended: Option<AppendedWireIdentity<'_>>,
     ) -> Result<(), ExecutionAttemptError<String>> {
-        self.verify_sumeragi_execution_witness(block.as_ref(), witness)?;
+        self.verify_publication_witness(block.as_ref(), witness, || {
+            MeasuredOutputAttachment::after_append(block.shared(), appended)
+        })?;
         self.validate_native_execution_authorization(&native_execution, block, certificate)?;
         let height = usize::try_from(block.as_ref().header().height().get())
             .ok()
@@ -263,6 +298,7 @@ impl StateBlock<'_> {
             .execution_output_plan = Some(ExecutionOutputPlanState::Authorized(
             AuthorizedExecutionOutputs {
                 sealed,
+                measured_block: block.shared().clone(),
                 finality_hash: HashOf::new(certificate).into(),
                 native_execution,
             },
@@ -318,15 +354,20 @@ impl StateBlock<'_> {
             finished: false,
         };
         let state = &mut *owner.state;
-        let (wire_bytes, wire_hash) = block
+        let wire_matches = can_reuse_publication_wire(
+            &authorized.measured_block,
+            block.shared(),
+            authorized.sealed.wire_bytes,
+            norito::core::max_archive_len(),
+        ) || block
             .as_ref()
             .executed_block_wire_identity()
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| invalid(error.to_string()))?
+            == (authorized.sealed.wire_bytes, authorized.sealed.wire_hash);
         if authorized.finality_hash != finality_hash
             || authorized.sealed.proposal != block.as_ref().hash()
             || state._curr_block != block.as_ref().header()
-            || wire_bytes != authorized.sealed.wire_bytes
-            || wire_hash != authorized.sealed.wire_hash
+            || !wire_matches
             || state.world.net_state_delta().map_err(invalid)? != authorized.sealed.world_delta
         {
             return Err(invalid(
@@ -506,11 +547,7 @@ impl StateBlock<'_> {
         let result = (|block: &'block mut SignedBlock| {
             // Reauthenticate auxiliary proposal bodies before any finalizer work;
             // equal headers and Network roots alone do not bind those bytes.
-            block.validate_proposal_commitments()?;
-            let input_root = MerkleTree::root_from_typed_leaves(
-                block.network_entrypoints().map(TransactionEntrypoint::hash),
-            )
-            .map(Hash::from);
+            let input_root = checked_proposal_input_root(block)?();
             if retained.proposal != block.hash()
                 || block.header() != state._curr_block
                 || retained.input_root != input_root
@@ -800,4 +837,44 @@ impl StateBlock<'_> {
             }
         }
     }
+}
+
+#[test]
+fn publication_wire_reuse_requires_original_shared_graph_and_unmetered_codec() {
+    use crate::block::{ValidBlock, reserve_block_for_tests};
+    use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+
+    let source: SignedBlock =
+        ValidBlock::new_dummy(iroha_test_samples::ALICE_KEYPAIR.private_key()).into();
+    let measured = reserve_block_for_tests().initialize(source.clone());
+    let retained = measured.clone();
+    let independent = reserve_block_for_tests().initialize(source);
+    let (wire_len, _) = measured.executed_block_wire_identity().unwrap();
+    let reusable_at =
+        |candidate, limit| can_reuse_publication_wire(&measured, candidate, wire_len, limit);
+    assert!(reusable_at(&retained, wire_len));
+    assert_eq!(measured, independent);
+    assert!(!reusable_at(&independent, wire_len));
+    let payload_len = wire_len - 1 - norito::core::Header::SIZE as u64;
+    assert!(!reusable_at(&retained, payload_len));
+    assert!(!reusable_at(&retained, payload_len - 1));
+
+    norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        || assert!(!reusable_at(&retained, u64::MAX)),
+    );
+    with_bounded_encode_work(
+        EncodeWorkLimits {
+            max_frame_bytes: 4096,
+            max_byte_visits: 4096,
+            max_operations: 4096,
+            max_depth: 64,
+        },
+        || {
+            assert!(!reusable_at(&retained, u64::MAX));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(reusable_at(&retained, wire_len));
 }

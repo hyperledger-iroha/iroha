@@ -291,6 +291,27 @@ fn sealed_commitment_reuses_only_the_exact_uncertified_unmetered_attachment() {
 }
 
 #[test]
+fn a_stale_proposal_commitment_cannot_supply_a_verified_output() {
+    use norito::codec::{DecodeAll, Encode};
+
+    let (state, mut source) = seal_fixture();
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    block
+        .execute_and_seal_ordinary_outputs(&mut source, None, metadata)
+        .unwrap();
+    let mut fields = AlteredProposal::decode_all(&mut source.encode().as_slice()).unwrap();
+    fields.payload.execution_context = Some(
+        iroha_data_model::block::BlockExecutionContextBundle::new(Vec::new()),
+    );
+    let stale = SignedBlock::decode_all(&mut fields.encode().as_slice()).unwrap();
+    assert!(stale.has_results());
+    assert_eq!(stale.header(), source.header());
+    assert!(stale.validate_output_merkle_cache().is_err());
+    assert!(block.verified_execution_output(&stale).is_err());
+    assert!(block.verified_execution_output(&source).is_ok());
+}
+
+#[test]
 fn actual_three_phase_seal_keeps_proposal_and_exact_wire_and_blocks_publication() {
     let (state, mut source) = seal_fixture();
     let header = source.header();

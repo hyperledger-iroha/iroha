@@ -51,3 +51,12 @@ def test_every_published_case_runs_in_both_paths():
         assert f"let result_{i} = case_{i}();" in source
     with pytest.raises(ValueError):
         runner.fixture_program([])
+
+
+def test_native_checks_each_signature_and_network():
+    rows = entries()
+    native = runner.fixture_program(rows, authenticate=True)
+    assert native.count("transaction::verify_single(&signed, pin)") == 2 * len(rows)
+    assert "verify_single" not in runner.fixture_program(rows)
+    with pytest.raises(ValueError, match="deployment hash"):
+        runner.fixture_case({**rows[0], "network_id": "hash:00#0000"}, 0, authenticate=True)

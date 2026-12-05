@@ -50,16 +50,19 @@ private def compress (h : Array UInt64) (bytes : Bytes) (count : Nat) (last : Bo
   let final := (List.range 12).foldl (fun state i => round m i state) v
   ((List.range 8).map (fun i => h[i]! ^^^ final[i]! ^^^ final[i+8]!)).toArray
 
--- Both fixture preimages fit at most two BLAKE2b 128-byte blocks. Empty
--- and exactly full final blocks follow the same byte-count/final-flag rule.
+-- Bound replay inputs and process the final block even for an empty or exactly
+-- block-aligned preimage. The counter is the cumulative number of input bytes.
 def digest (bytes : Bytes) : Option Bytes := do
-  guard (bytes.length ≤ 256)
+  guard (bytes.length ≤ 4096)
   let h := iv.set! 0 (iv[0]! ^^^ 0x01010020)
-  let h := if bytes.length ≤ 128 then compress h bytes bytes.length true else
-    compress (compress h (bytes.take 128) 128 false) (bytes.drop 128) bytes.length true
+  let blocks := (bytes.length - 1) / 128 + 1
+  let h := (List.range blocks).foldl (fun state i =>
+    compress state ((bytes.drop (128*i)).take 128) (min (128*(i+1)) bytes.length) (i+1 == blocks)) h
   return (List.range 32).map fun i =>
     let b := (h[i/8]! >>> (8*(i%8)).toUInt64).toUInt8
     if i == 31 then b ||| 1 else b
+
+#guard digest (List.replicate 265 0) == some [189, 35, 147, 61, 63, 84, 37, 133, 45, 160, 74, 235, 42, 102, 41, 132, 210, 162, 250, 215, 165, 137, 160, 217, 169, 183, 219, 8, 142, 128, 132, 21]
 
 private def big (width n : Nat) : Bytes :=
   (List.range width).reverse.map fun i => (n >>> (8*i)).toUInt8

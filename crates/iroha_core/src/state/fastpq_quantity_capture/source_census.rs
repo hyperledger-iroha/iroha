@@ -40,6 +40,29 @@ pub(super) struct QuantitySourceEntrySeal {
     pub(super) effects_digest: Hash,
 }
 
+impl QuantitySourceEntrySeal {
+    fn verify_journal(
+        &self,
+        archive: &QuantityCandidateArchive,
+    ) -> Result<(), QuantityCaptureIssue> {
+        let original = archive.commitments.original(self.context)?;
+        if original.count() != self.effect_count
+            || original
+                .digest()
+                .map_err(|_| QuantityCaptureIssue::InvalidFacts)?
+                != self.effects_digest
+        {
+            return Err(QuantityCaptureIssue::InvalidFacts);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TAPE_MEASUREMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Move-only retention of the exact original inventory and its quantity projection.
 ///
 /// The new fixed backing is charged before allocation. The inventory and frozen
@@ -75,6 +98,8 @@ fn entry_seal(
     };
     let captured = archive.entries.get(&entry.entry_hash);
     let wire = captured.map_or(&empty, |captured| &**captured);
+    #[cfg(test)]
+    TAPE_MEASUREMENTS.set(TAPE_MEASUREMENTS.get() + 1);
     let effect_count =
         u32::try_from(wire.effects.len()).map_err(|_| QuantityCaptureIssue::Capacity)?;
     let frame_bytes = u64::try_from(
@@ -105,24 +130,14 @@ fn entry_seal(
     // Context, effect ordinals and every original quantity/authority fact are bound.
     let effects_digest = iroha_data_model::fastpq::execution_effects_digest_v1(wire)
         .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
-    let original = archive.commitments.original(context)?;
-    if original.count() != effect_count
-        || original
-            .digest()
-            .map_err(|_| QuantityCaptureIssue::InvalidFacts)?
-            != effects_digest
-    {
-        return Err(QuantityCaptureIssue::InvalidFacts);
-    }
-    Ok((
-        QuantitySourceEntrySeal {
-            context,
-            effect_count,
-            frame_bytes,
-            effects_digest,
-        },
-        usage,
-    ))
+    let seal = QuantitySourceEntrySeal {
+        context,
+        effect_count,
+        frame_bytes,
+        effects_digest,
+    };
+    seal.verify_journal(archive)?;
+    Ok((seal, usage))
 }
 
 impl QuantitySourceCensus {
@@ -280,25 +295,30 @@ impl QuantitySourceCensus {
         {
             return Err(QuantityCaptureIssue::InvalidFacts);
         }
-        let mut usage = QuantityCandidateUsage::default();
+        // Preparation measured every original tape (including synthetic empty rows)
+        // and summed its usage before the same exclusive finalizer froze the map.
+        // The map, inventory, source context and aggregate usage were checked above.
+        // The independent commitment journal still has to match on every read.
+        let metered =
+            norito::core::decode_limits_active() || norito::core::encode_work_accounting_active();
         for (retained, original) in self.entries.as_slice().iter().zip(self.inventory.entries()) {
-            let (current, contribution) = entry_seal(archive, self.inventory.source(), *original)?;
-            if retained != &current {
-                return Err(QuantityCaptureIssue::InvalidFacts);
+            if metered || retained.frame_bytes > norito::core::max_archive_len() {
+                let (current, _) = entry_seal(archive, self.inventory.source(), *original)?;
+                if retained != &current {
+                    return Err(QuantityCaptureIssue::InvalidFacts);
+                }
+            } else {
+                retained.verify_journal(archive)?;
             }
-            usage = usage
-                .checked_add(contribution)
-                .ok_or(QuantityCaptureIssue::Capacity)?;
         }
-        if usage != self.usage
-            || self
-                .inventory
-                .entries()
-                .iter()
-                .filter(|entry| archive.commitments.get(&entry.entry_hash).is_some())
-                .count()
-                != archive.commitments.entry_count()
-            || usize::try_from(usage.entries).ok() != Some(archive.entries.len())
+        if self
+            .inventory
+            .entries()
+            .iter()
+            .filter(|entry| archive.commitments.get(&entry.entry_hash).is_some())
+            .count()
+            != archive.commitments.entry_count()
+            || usize::try_from(self.usage.entries).ok() != Some(archive.entries.len())
         {
             return Err(QuantityCaptureIssue::InvalidFacts);
         }

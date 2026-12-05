@@ -17,6 +17,10 @@ private def controls (rows : List Row) : List (String × List Row) := [
     | .append h b => .publish h b | .publish h b => .append h b | _ => r),
   ("local prepared result", rows.map fun r => match r with
     | .prepare h b _ => .prepare h b (List.replicate 32 2) | _ => r),
+  ("feedback height", rows.map fun r => match r with
+    | .applied h b hd e c => .applied (h+1) b hd e c | _ => r),
+  ("feedback epoch context", rows.map fun r => match r with
+    | .applied h b hd e _ => .applied h b hd e (List.replicate 32 0) | _ => r),
   ("header hash", rows.map fun r => match r with
     | .applied h b _ e c => .applied h b (List.replicate 32 0) e c | _ => r),
   ("next proposal height", rows.map fun r => match r with

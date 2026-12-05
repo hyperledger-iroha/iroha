@@ -6062,7 +6062,8 @@ fn verify_signed_rs16_transport(
         peers: network
             .all_peers()
             .map(|p| key(&p.id()))
-            .collect::<Result<_>>()?,
+            .collect::<Result<BTreeSet<_>>>()?
+            .into(),
         k: usize::from(layout.data_shards),
         width: usize::from(layout.data_shards) + usize::from(layout.parity_shards),
         stripes: shape.stripe_count(),

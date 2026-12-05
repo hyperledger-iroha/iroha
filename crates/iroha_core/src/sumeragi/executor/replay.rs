@@ -194,6 +194,7 @@ impl Worker<'_> {
         let PublicationPhase::Published {
             staged,
             qc: original,
+            ..
         } = &live.phase
         else {
             return Err(invalid("replay execution is not published"));

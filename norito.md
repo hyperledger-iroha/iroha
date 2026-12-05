@@ -416,11 +416,14 @@ destination:
   to 128 nested lengths on the stack during a counting pass. Counting reserves
   each position before visiting its children and fills it with the actual byte
   count on return.
-  The writer consumes those lengths in the same order and enforces each
-  exact bound. An overflowing subtree discards its entire list and measures
-  smaller children as it reaches them. Each checksum and hash pass owns its
-  measurements. Nothing survives the call. Enclosing decode, count and work
-  limits retain the ordinary traversals.
+  When a subtree exceeds the table, its recorded ancestors still include
+  every descendant. The stream resumes measuring at the first unrecorded
+  child. A measured field of up to 2 KiB can fill an exact slice in one
+  stack buffer shared by the traversal. The field replays its measured
+  child lengths and reaches the digest writer in one write. Larger fields stream
+  through their measured bounds. Each checksum and hash pass owns its
+  measurements and scratch. Enclosing decode, count and work limits retain
+  the ordinary traversals.
 - Other streaming destinations (a writer or a checksum) must emit the length
   first. It measures the child with a counting pass, then constrains the write
   to that length and fails with a length mismatch if a stateful serializer
@@ -553,6 +556,13 @@ typed `NestingDepthExceeded` error through fallible encoding APIs before native
 stack exhaustion. The guard changes no accepted wire bytes or field ordering.
 
 ### Decode-scoped resource limits
+
+The Torii resource-names reader applies its protocol's 128 MiB wire ceiling to the
+outer archive with `canonical_frame_payload_with_archive_limit`. It bounds the
+decoded graph with `native_resource_names_state_decode_limits`, preserves stricter
+enclosing budgets, and requires the decoded value to re-encode to the exact frame.
+The default archive ceiling for other readers remains 64 MiB.
+
 
 Archive byte limits do not bound collection reservations: an eight-byte
 sequence header can advertise an element count far larger than the containing
@@ -1525,6 +1535,16 @@ body/UTF-8 validation and the `InvalidUtf8` cause. A short destination is a loca
 storage error. These payload operations do not admit physical storage or verify a
 complete frame: the enclosing field retains its flags/depth checks, and its owner
 still requires exact consumption and canonical full-frame comparison.
+
+### Checksummed text literals
+
+`norito::literal` formats UTF-8 text as `tag:body#HHHH`. The checksum is
+CRC-16/IBM-3740 of the UTF-8 bytes of `tag:body` (polynomial `0x1021`,
+initial value `0xFFFF`, most significant bit first, final XOR zero).
+Both Rust parse entry points require a nonempty body and exactly four ASCII
+checksum digits from `0–9` and `A–F`. The final `#` delimits the checksum,
+so the body may contain `#`. For example, the canonical literal for tag `x`
+and body `6` is `x:6#01FE`. A sign in place of the leading zero is invalid.
 
 ## Numeric and BigInt
 

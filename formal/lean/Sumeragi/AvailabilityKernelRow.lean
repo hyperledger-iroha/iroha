@@ -35,6 +35,57 @@ def accumulate {I : Type v} (tables : Tables) (indices : List I) (coefficient : 
     (sample : I → Option UInt16) (acc : UInt16) : Option UInt16 :=
   indices.foldlM (fun dst i => term tables (coefficient i) (sample i) dst) acc
 
+/-- One nonzero term with a complete input symbol, through either native table. -/
+theorem accumulate_cons_nonzero {I : Type v} (tables : Tables) (i : I) (rest : List I)
+    (coefficient : I → UInt16) (sample : I → Option UInt16) (acc w : UInt16)
+    (nonzero : coefficient i ≠ 0) (read : sample i = some w) :
+    accumulate tables (i :: rest) coefficient sample acc =
+      accumulate tables rest coefficient sample (acc ^^^ WordProduct.mul (coefficient i) w) := by
+  simp [accumulate, List.foldlM_cons, term, nonzero, read, lookup_eq]
+
+/-- A row fold reads coordinates only from its selected input list. -/
+theorem accumulate_congr {I : Type v} (tables : Tables) (ix : List I) (c : I → UInt16)
+    (left right : I → Option UInt16) (acc : UInt16) (agree : ∀ i ∈ ix, left i = right i) :
+    accumulate tables ix c left acc = accumulate tables ix c right acc := by
+  induction ix generalizing acc with
+  | nil => rfl
+  | cons i rest ih =>
+    simp only [accumulate, List.foldlM_cons, agree i (.head _)]
+    cases term tables (c i) (right i) acc with
+    | none => rfl
+    | some next => exact ih next (fun j m => agree j (.tail _ m))
+
+/-- The two kernel table layouts yield identical accumulators, including a
+failed read at the same nonzero coefficient. -/
+theorem accumulate_tables {I : Type v} (a b : Tables) (ix : List I) (c : I → UInt16)
+    (src : I → Option UInt16) (acc : UInt16) :
+    accumulate a ix c src acc = accumulate b ix c src acc := by
+  induction ix generalizing acc with
+  | nil => rfl
+  | cons i rest ih =>
+    have eq : term a (c i) (src i) acc = term b (c i) (src i) acc := by
+      cases seen : src i <;> simp [term, lookup_eq]
+    simp only [accumulate, List.foldlM_cons, eq]
+    cases term b (c i) (src i) acc with
+    | none => rfl
+    | some w => exact ih w
+
+/-- Removing the zero coefficients preserves the complete fold, including failure
+at a missing nonzero input. -/
+theorem accumulate_filter {I : Type v} (tables : Tables) (ix : List I)
+    (c : I → UInt16) (sample : I → Option UInt16) (acc : UInt16) :
+    accumulate tables (ix.filter (fun i => c i != 0)) c sample acc =
+      accumulate tables ix c sample acc := by
+  induction ix generalizing acc with
+  | nil => rfl
+  | cons i rest ih =>
+    by_cases z : c i = 0
+    · simpa [List.filter_cons, z, accumulate, List.foldlM_cons, term] using ih acc
+    · simp only [List.filter_cons, bne_iff_ne.mpr z, if_true, accumulate, List.foldlM_cons]
+      cases step : term tables (c i) (sample i) acc with
+      | none => rfl
+      | some w => exact ih w
+
 /-- Adjacent groups can accumulate into a common destination in separate passes. -/
 theorem accumulate_append {I : Type v} (tables : Tables) (left right : List I)
     (coefficient : I → UInt16) (sample : I → Option UInt16) (acc : UInt16) :

@@ -25,22 +25,20 @@ private def field (bs : Bytes) : Bytes :=
   let len := if n < 128 then [n.toUInt8] else [(n%128+128).toUInt8, (n/128).toUInt8]
   len ++ bs
 
-private def hash (b : UInt8) : Bytes := field (List.replicate 32 b)
-
-private def subjectFields : Subject → Bytes
+private def subjectFields (bitmapBytes : Nat) : Subject → Bytes
   | .vote i => field (little 4 i)
   | .qc ss =>
     let mask := ss.foldl (fun bits i => bits ||| (1 <<< i)) (0 : Nat)
-    -- Bitmap(Vec<u8>) wraps an eight-byte sequence count and one LSB-first byte.
-    field (field (little 8 1 ++ [mask.toUInt8]))
+    -- Bitmap(Vec<u8>) wraps an eight-byte sequence count and LSB-first mask bytes.
+    field (field (little 8 bitmapBytes ++ little bitmapBytes mask))
 
-private def payload (s : Subject) (k : Kind) (h v : Nat) (block result sig : Bytes) : Bytes :=
+private def payloadIn (instanceId : Bytes) (number : Nat) (context : Bytes) (bitmapBytes : Nat) (s : Subject) (k : Kind) (h v : Nat) (block result sig : Bytes) : Bytes :=
   let tag := match s with | .vote _ => 1 | .qc _ => 2
   let kind := match k with | .prepare => 0 | .commit => 1
-  let epoch := field (little 8 0) ++ field (hash 0xe0)
-  let body := field (little 4 kind) ++ field (hash 5) ++ field epoch ++
+  let epoch := field (little 8 number) ++ field (field context)
+  let body := field (little 4 kind) ++ field (field instanceId) ++ field epoch ++
     field (little 8 h) ++ field (little 8 v) ++ field (field block) ++ field (field result) ++
-    subjectFields s ++ field (field sig)
+    subjectFields bitmapBytes s ++ field (field sig)
   little 4 tag ++ field body
 
 -- frame_hash::<WireMessage> from the native schema identity. These 16 bytes
@@ -48,10 +46,13 @@ private def payload (s : Subject) (k : Kind) (h v : Nat) (block result sig : Byt
 private def schema : Bytes :=
   [0xfe,0x7b,0x9c,0x43,0x90,0xac,0x67,0xf4,0xaa,0x50,0x2b,0xf0,0x70,0xfb,0x06,0xff]
 
-def encodeValue (s : Subject) (k : Kind) (h v : Nat) (block result sig : Bytes) : Bytes :=
-  let data := payload s k h v block result sig
+def encodeIn (instanceId : Bytes) (number : Nat) (context : Bytes) (bitmapBytes : Nat) (s : Subject) (k : Kind) (h v : Nat) (block result sig : Bytes) : Bytes :=
+  let data := payloadIn instanceId number context bitmapBytes s k h v block result sig
   [0x4e,0x52,0x54,0x30,0,0] ++ schema ++ [0] ++ little 8 data.length ++
     little 8 (NoritoChecksum.crc64 data).toNat ++ [0x02] ++ data
+
+private def payload := payloadIn (List.replicate 32 5) 0 (List.replicate 32 0xe0) 1
+def encodeValue := encodeIn (List.replicate 32 5) 0 (List.replicate 32 0xe0) 1
 
 /-- Read the signature only when the entire advertised frame re-encodes
 exactly with the claimed fields. Lengths are fixed by the two Rust types. -/

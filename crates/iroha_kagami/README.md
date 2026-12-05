@@ -195,6 +195,10 @@ Direct NPoS localnet:
 kagami localnet generate --consensus-mode npos --peers 4 --out-dir ./localnet-npos
 ```
 
+To exercise committee transitions on a disposable chain, add `--npos-epoch-blocks 8`.
+Kagami commits the epoch length in genesis and bounds the evidence and slashing
+windows to the retained committee history. The minimum epoch length is three blocks.
+
 Sora network bundles (Nexus, the public Taira chain and the private dataspace
 presets) are generated separately; localnets never take a Sora profile or a
 public chain identity:

@@ -3608,6 +3608,7 @@ mod tests {
         let bundle = root.join("prepared-bundle");
         let options = LocalnetOptions {
             perf_profile: None,
+            npos_epoch_blocks: None,
             peers: NonZeroU16::new(4).expect("non-zero"),
             seed: Some("kagami-compose-prepared-bundle".to_owned()),
             bind_host: "127.0.0.1".to_owned(),

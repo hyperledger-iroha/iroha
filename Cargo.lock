@@ -4145,6 +4145,7 @@ dependencies = [
  "ivm",
  "ivm_abi",
  "kotodama_lang",
+ "libc",
  "mint_rose_trigger_data_model",
  "norito",
  "p256",

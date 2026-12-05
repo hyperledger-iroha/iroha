@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / "makoto/iroha3_shadow"))
+sys.path.insert(0, str(ROOT.parent / "iroha-makoto/bins/iroha3_shadow"))
 import follow
 
 
@@ -121,18 +121,25 @@ def bundle_end(data, block_start, index):
 
 
 def first_transaction(data):
-    """Locate the first count, variant and payload in the pinned compact genesis."""
+    """Locate independent mutation sites in the first compact genesis entry."""
     _, after_signatures = field_span(data, 41)
     proposal, _ = field_span(data, after_signatures)
     _, after_header = field_span(data, proposal)
     count, _ = field_span(data, after_header)
     variant, _ = field_span(data, count + 8)
     envelope, _ = field_span(data, variant + 4)
-    _, after_signature = field_span(data, envelope)
+    signature, after_signature = field_span(data, envelope)
     payload, end = field_span(data, after_signature)
     if end <= payload or data[variant:variant + 4] != bytes(4):
         raise ValueError("expected a nonempty external transaction")
-    return {"count": count, "variant": variant, "payload": end - 1}
+    extra, _ = field_span(data, end)
+    return {
+        "count": count, "variant": variant, "payload": end - 1,
+        # Change only a scalar byte, leaving every compact length and the
+        # external entrypoint projection intact. The other cases break framing.
+        "signature": after_signature - 1, "signature_length": signature,
+        "multisig": extra,
+    }
 
 
 def corruptions(command, store, entries):
@@ -147,6 +154,10 @@ def corruptions(command, store, entries):
         ("blocks.data", "count", follow.ERRORS[6]),
         ("blocks.data", "variant", follow.ERRORS[6]),
         ("blocks.data", "payload", follow.ERRORS[6]),
+        ("blocks.data", "order", follow.ERRORS[6]),
+        ("blocks.data", "signature", follow.ERRORS[6]),
+        ("blocks.data", "signature_length", follow.ERRORS[6]),
+        ("blocks.data", "multisig", follow.ERRORS[6]),
         ("blocks.data", "proof_policy", follow.ERRORS[6]),
         ("blocks.data", "npos_effects", follow.ERRORS[6]),
         ("blocks.data", "execution_context", follow.ERRORS[6]),
@@ -166,9 +177,17 @@ def corruptions(command, store, entries):
             parent = data.index(genesis, offset, offset + 512)
             data[parent] ^= 1
             reseal(data, offset + 1)
-        elif field in ("count", "variant", "payload"):
+        elif field == "order":
+            # Preserve every signed byte and its deployment. Only the ordered
+            # entrypoint commitment can distinguish these two valid envelopes.
+            first = first_transaction(data)["count"] + 8
+            _, second = field_span(data, first)
+            _, end = field_span(data, second)
+            data[first:end] = data[second:end] + data[first:second]
+            reseal(data, 1)
+        elif field in ("count", "variant", "payload", "signature", "signature_length", "multisig"):
             # The header, journal and publication marker stay byte-identical.
-            # Repair the frame checksum so the entrypoint check must refuse it.
+            # Repair the checksum to exercise transaction validation.
             data[first_transaction(data)[field]] ^= 3 if field == "variant" else 1
             reseal(data, 1)
         elif field in ("proof_policy", "npos_effects", "execution_context"):
@@ -225,7 +244,7 @@ def main():
             tip = follow.observe(child, copy, markers[0], (0, bytes(32)))
             if tip != (1, genesis):
                 raise AssertionError("followed an unpublished journal tail")
-        print("Rejected sixteen invalid histories and ignored an unpublished tail.")
+        print("Rejected twenty invalid histories and ignored an unpublished tail.")
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ CORE = "crates/iroha_sumeragi/src"
 NODE = "crates/iroha_core/src/sumeragi"
 MACHINE = f"{CORE}/machine/mod.rs"
 ROUND = f"{CORE}/machine/round.rs"
+PROPOSAL = f"{CORE}/machine/proposal.rs"
 SYNC = f"{CORE}/machine/sync.rs"
 TYPES = f"{CORE}/types.rs"
 HASH = "crates/iroha_crypto/src/hash.rs"
@@ -42,6 +43,7 @@ EXEC = f"{NODE}/driver/exec.rs"
 EXECUTOR = f"{NODE}/executor.rs"
 PUBLICATION = f"{NODE}/executor/publication.rs"
 PREPARATION = f"{NODE}/executor/preparation.rs"
+REPLAY = f"{NODE}/executor/replay.rs"
 EXECUTOR_WORKER = "impl <'s> Worker<'s>"
 BARRIER = f"{NODE}/driver/barrier.rs"
 NODE_GATE = f"{NODE}/driver/node_gate.rs"
@@ -56,16 +58,30 @@ _BINDINGS = {
                        "pub mod topology;", "pub mod types;", "pub mod message;", "pub mod preimage;"),
     MESSAGE: ("vote_content! { Vote, Qc }",),
     MACHINE: ("mod intake;", "mod timeout;", "mod timers;", "mod restart;", "mod votes;", "mod proposal;", "mod round;", "mod sync;", "mod control;"),
+    SYNC: ("use super::{Core, MAX_WANTS, Via, Want};",),
     f"{CORE}/types.rs": ("pub type ValidatorIndex = u32;", "mod control_witness;",
                          "pub use control_witness::{ControlWitness, MAX_CONTROL_WITNESS_BYTES};"),
     "crates/iroha_core/src/lib.rs": ("#[cfg_attr(test, deny(clippy::large_stack_arrays))] pub mod sumeragi;",),
     f"{NODE}/mod.rs": ("pub mod driver;", "pub mod records;", "pub mod node;", "pub mod crypto;", "pub mod executor;"),
-    EXECUTOR: ("pub(crate) mod publication;", "mod preparation;"),
+    EXECUTOR: ("pub(crate) mod publication;", "mod preparation;", "mod replay;"),
     DRIVER: ("pub mod ingress;", "pub mod barrier;", "pub mod persist;", "pub mod exec;", "mod startup;", "pub mod serve;", "mod node_gate;"),
 }
 
 # Every model renderer in this group supplies the complete method definition.
 _RULES = {
+    "bitmapGet": (TYPES, "Bitmap", "pub fn get(&self, index: ValidatorIndex) -> bool"),
+    "bitmapCount": (TYPES, "Bitmap", "pub fn count_ones(&self)"),
+    "bitmapIndexOf": (TYPES, None, "pub(crate) fn index_of(position: usize)"),
+    "routeVerifyQC": (CRYPTO, "impl <'a> Verifier<'a>", "pub fn verify_qc("),
+    "routeRecommitCandidate": (f"{CORE}/safety.rs", None, "pub fn recommit_candidate("),
+    "delayedWant": (SYNC, "Core", "pub(super) fn want("),
+    "delayedNeeded": (MACHINE, "Core", "fn needed_bodies("),
+    "delayedPrune": (MACHINE, "Core", "fn prune_bodies("),
+    "feedbackTake": (EXEC, "ExecSched", "pub fn take_events("),
+    "feedbackHalt": (MACHINE, "Core", "fn halt("),
+    "enterHeight": (ROUND, "Core", "pub(super) fn enter_height("),
+    "checkAnchoring": (INTAKE, "Core", "pub(super) fn check_anchoring("),
+    "maybeExecute": (PROPOSAL, "Core", "pub(super) fn maybe_execute("),
     "executorPrepareEntry": (EXECUTOR, "impl Executor for StateExecutor", "fn prepare( &mut self, block: &AvailableBody, commit_qc:"),
     "executorPrepareCall": (EXECUTOR, "StateExecutor", "fn prepare_with_origin( &mut self, block: &AvailableBody, commit_qc:"),
     "executorParentApplied": (EXECUTOR, EXECUTOR_WORKER, "fn parent_applied("),
@@ -171,6 +187,8 @@ _BACKEND_IMPL = """impl <N, R, B, K, C, E> {owner}<N, R, B, K, C, E> where
 # The Apple helper branch is selected only for its explicit vendor cfg and file
 # path. Match the unmasked original literals with rustc as well as their ownership.
 _BINDING_TOKENS = {
+    "bitmapMaxCommittee": (TYPES, "pub const MAX_COMMITTEE_SIZE: usize = 1024;"),
+    "qcHashDomain": (PREIMAGE, 'pub const TAG_QC: &[u8] = b"sumeragi/qc";'),
     "blockHashDomain": (PREIMAGE, 'pub const TAG_BLOCK: &[u8] = b"sumeragi/block";'),
     "platformUnix": (f"{FS}/lib.rs", '#[cfg(unix)] #[path = "unix.rs"] mod platform;'),
     "platformApple": (f"{FS}/unix.rs", '#[cfg(target_vendor = "apple")] #[path = "apple_sync.rs"] pub(super) mod apple_sync;'),
@@ -187,6 +205,27 @@ _WORKER_NEW = """fn new(driver: Driver<N, R, B, K, C, E>, config: DriverConfig, 
 # These complete items are reviewed source anchors. Their opaque helper calls,
 # filesystem and worker scheduling are interfaces to the proofs.
 _WIRING = {
+    "restartReplayRange": (f"{NODE}/node.rs", None, "fn prepare_with_checkpoint_writer_inner("),
+    "restartReplayState": (f"{NODE}/node.rs", None, "fn prepare_restored("),
+    "restartReplayWorker": (REPLAY, "impl Worker<'_>", "fn replay_with_encoder("),
+    "restartReplayRetire": (REPLAY, "impl Worker<'_>", "fn retire_completed_replay("),
+    "routeSyncBuffer": (SYNC, "Core", "pub(super) fn process_sync_buffer("),
+    "routeNextProposal": (INTAKE, "Core", "fn on_next_proposal("),
+    "routeStatus": (INTAKE, "Core", "pub(super) fn on_status("),
+    "routeCachedTC": (MACHINE, "Core", "fn verify_tc_cached("),
+    "routeCheckTC": (CRYPTO, "impl <'a> Verifier<'a>", "pub fn verify_tc("),
+    "routeCheckKnownTC": (CRYPTO, "impl <'a> Verifier<'a>", "pub fn verify_tc_with_verified_high_qc("),
+    "routeCheckTCInner": (CRYPTO, "impl <'a> Verifier<'a>", "fn verify_tc_inner("),
+    "routeCacheQC": (MACHINE, "Core", "fn cache_cert_qc("),
+    "routeCacheHit": (MACHINE, "CertCache", "fn hit(&mut self, digest:"),
+    "routeCacheContains": (MACHINE, "CertCache", "fn contains(&self, digest:"),
+    "routeCacheInsert": (MACHINE, "CertCache", "fn insert(&mut self, digest:"),
+    "routeCacheReset": (MACHINE, "CertCache", "fn reset(&mut self, cap:"),
+    "routeFormTC": (TIMEOUT, "Core", "pub(super) fn try_form_tc("),
+    "onTick": (TIMERS, "Core", "pub(super) fn on_tick("),
+    "qcDigestEntry": (MESSAGE, "Qc", "pub fn digest(&self, crypto:"),
+    "qcDigest": (PREIMAGE, None, "pub fn qc_digest("),
+    "qcDigestPreimage": (PREIMAGE, None, "pub fn qc_digest_preimage("),
     "executorVerifyPrepared": (EXECUTOR, EXECUTOR_WORKER, "fn verify_prepared_certificate("),
     "executorWorkerOrigin": (EXECUTOR, EXECUTOR_WORKER, "fn prepare_with_origin( &mut self, block: &AvailableBody, qc:"),
     "executorEncoder": (EXECUTOR, EXECUTOR_WORKER, "fn prepare_with_encoder("),
@@ -221,9 +260,15 @@ _WIRING = {
     "applyHaltOriginal": (EXEC, "ExecSched", "fn require_recovery_refusal("),
     "installHeight": (ROUND, "Core", "pub(super) fn commit_height("),
     "applyNotice": (ROUND, "Core", "pub(super) fn on_block_applied("),
+    "wantedBodyHash": (SYNC, "Core", "pub fn wanted_body_hash("),
+    "serveNext": (f"{NODE}/driver/serve.rs", "ServeSched", "pub fn next(&mut self, now: Millis)"),
+    "serveDone": (f"{NODE}/driver/serve.rs", "ServeSched", "pub fn done(&mut self, now: Millis, served: Served)"),
     "bodyReceived": (SYNC, "Core", "pub(super) fn on_body("),
     "bodyResumed": (SYNC, "Core", "pub(super) fn after_body("),
-    "putBody": (f"{CORE}/machine/proposal.rs", "Core", "pub(super) fn put_body("),
+    "putBody": (PROPOSAL, "Core", "pub(super) fn put_body("),
+    "restartNew": (RESTART, "Core", "pub fn new("),
+    "restartBlank": (RESTART, "Core", "fn blank("),
+    "restartCheckInit": (RESTART, None, "fn check_init("),
     "installRestart": (RESTART, "Core", "fn restore(&mut self, states:"),
     "checkRecommit": (f"{CORE}/safety.rs", None, "pub fn check_recommit<'a>("),
     "cachedQC": (MACHINE, "Core", "fn verify_qc_cached("),
@@ -302,6 +347,8 @@ _WIRING = {
 # These are the reviewed lint/derive attributes directly on the selected item.
 # A cfg on the item, its impl, or the file module path changes its ownership check.
 _ATTRIBUTES = {
+    "restartReplayRange": '#[expect(clippy::result_large_err, reason = "Retain the original typed local refusal.")]',
+    "restartBlank": "#[allow(clippy::too_many_lines)]",
     "headerHashChunks": "#[must_use]",
     "applyDoneMethod": "#[allow(clippy::too_many_lines)]",
     "applyRecoveryRefusal": '''#[expect(clippy::result_large_err,
@@ -324,6 +371,11 @@ _ATTRIBUTES = {
 # Each match arm is a complete brace-delimited token group. The surrounding
 # pinned item fixes its outer match, evaluation order and reachability.
 _ARMS = {
+    "crashReplayResult": ("restartReplayWorker", "match self.prepare_with_origin(block, qc, CommitTelemetryOrigin::HistoricalReplay)? {"),
+    "routeRestoreCandidate": ("installRestart", "if let Some(record) = recommit_candidate(&records, t) && (self.config(record.height).is_some() || !Self::record_has_round_certificates(record)) {"),
+    "feedbackLoop": ("runLoop", "if let Some(event) = kernel.next_input(now) {"),
+    "feedbackHalted": ("handleCore", "if self.halted.is_some() {"),
+    "feedbackRecovery": ("handleCore", "Event::PublicationRecoveryRequired { height } => {"),
     "executorPrepareDispatch": ("executorServe", "Request::Prepare(block, qc, origin, reply) => {"),
     "executorResultMismatch": ("executorPrepareInner", "if live.result != qc.result {"),
     "executorEncodeParts": ("executorPrepareInner", """for (slot, part) in [
@@ -347,7 +399,7 @@ _ARMS = {
     "completeFailure": ("complete", "Err(write) => {"),
 }
 
-for key in ("executorPrepareCall", "executorVerifyPrepared", "executorWorkerOrigin", "executorEncoder",
+for key in ("restartReplayWorker", "restartReplayRetire", "executorPrepareCall", "executorVerifyPrepared", "executorWorkerOrigin", "executorEncoder",
             "executorOperations", "executorAdmission", "executorWorkerCommit", "executorCommitWith", "executorCommitInner",
             "executorFinish", "executorPrepareInner"):
     _ATTRIBUTES[key] = _ATTRIBUTES["applyRecoveryRefusal"]
@@ -372,7 +424,7 @@ def _item(text, code, key, path, owner, declaration):
     attr = _ATTRIBUTES.get(key, "")
     # read_body expects the first body brace after the supplied *prefix*.
     prefix = declaration.removesuffix("{").rstrip()
-    if key in {"lanePop", "wireLimits", "wireEncode", "noticeEpochFollows", "noticeConfigFollows", "blockHeaderHash"}:
+    if key in {"lanePop", "wireLimits", "wireEncode", "noticeEpochFollows", "noticeConfigFollows", "blockHeaderHash", "qcDigestEntry"}:
         # The file has another method of the same name and signature. Require the
         # single unconditional owner first, then the single method inside that impl.
         impl = read_body(text, code, f"impl {owner}", None, path)
@@ -474,6 +526,16 @@ def sources(root: Path = ROOT):
         if key in _WIRING:
             pins[f"{path}::{declaration}"] = hashlib.sha256(original.encode()).hexdigest()
     rules = {key: items[key] for key in _RULES}
+    # These complete methods are also enclosing wiring with reviewed hashes.
+    for key in ("wantedBodyHash", "bodyReceived", "putBody", "heightSlot", "slotReady",
+                "bitmapWidth", "bitmapIndices"):
+        rules[key] = items[key]
+    rules["routeCachedQC"] = items["cachedQC"]
+    rules["routeRecommit"] = items["checkRecommit"]
+    rules["servedToLocal"] = _statements(items["complete"], "self.local.extend(self.serve.done(")
+    rules["feedbackCollect"] = items["collect"]
+    rules["feedbackHandle"] = items["handle"]
+    rules["feedbackServeOnly"] = items["haltedIntake"]
     for key, (method, prefix, count) in kura_disk.STATEMENTS.items():
         rules[key] = _statements(items[method], prefix, count)
     # Retain all executable tokens before the next scheduler family. The
@@ -499,12 +561,18 @@ def sources(root: Path = ROOT):
     limit = _declaration(masked[witness_path], "pub const MAX_CONTROL_WITNESS_BYTES:", None, witness_path)
     end = masked[witness_path].index(";", limit.end()) + 1
     rules["commitWitnessLimit"] = texts[witness_path][limit.start():end]
+    limit = _declaration(masked[MACHINE], "const MAX_WANTS:", None, MACHINE)
+    end = masked[MACHINE].index(";", limit.end()) + 1
+    rules["delayedMaxWants"] = texts[MACHINE][limit.start():end]
     loop = items["runLoop"]
     wait = list(re.finditer(_token_pattern("let wait = kernel") + r"[^;]*;", _source_code(loop)))
     if len(wait) != 1:
         raise ValueError("expected one idle wait calculation in run_loop")
     rules["idleWait"] = loop[wait[0].start():wait[0].end()]
     for name, method, pattern in (
+        ("crashReplayRange", "restartReplayRange", "let stored = blocks.height(); for height in restored.max(GENESIS_HEIGHT).saturating_add(1)..=stored"),
+        ("delayedDispatch", "handleCore", "Event::BodyAvailable { block } => self.on_body(block),"),
+        ("feedbackDiverged", "handleCore", "Event::ApplyDiverged { height, .. } => self.halt(HaltReason::ApplyDiverged { height }),"),
         ("commitWorkerSend", "dispatch", "Op::Exec(op) => self.exec.send(op).map_err(|_| Worker::Exec)?,"),
         ("noticeDispatch", "handleCore", "Event::BlockApplied { height, block_hash, header, config, } => self.on_block_applied(height, block_hash, *header, config),"),
         ("commitDeliverHead", "effect", "Action::CommitBlock { block, commit_qc } => self.exec.commit(block, commit_qc),"),
@@ -558,6 +626,9 @@ def sources(root: Path = ROOT):
     rules["commitWorkerCollect"] = _statements(items["complete"], "self.collect()")
     rules["commitCollectEvent"] = _statements(items["collect"], "self.local.push_back(event)")
     rules["noticePrune"] = _statements(items["applyNotice"], "let floor =", 2)
+    notice = items["applyNotice"]
+    resume = notice.index(rules["noticePrune"]) + len(rules["noticePrune"])
+    rules["noticeResume"] = notice[resume:notice.rindex("}")]
     rules["enqueueSend"] = items["send"]
     rules["drainOutputs"] = _statements(items["poll"], "let batch =", 2)
     rules["clearOutputs"] = _statements(items["collect"], "self.out.retain(")
@@ -571,12 +642,17 @@ def sources(root: Path = ROOT):
     limit_end = masked[DRIVER].index(";", limit.end()) + 1
     rules["outputLimit"] = texts[DRIVER][limit.start():limit_end]
     for name, item, begin, end in (
+        ("routeSyncCheck", "routeSyncBuffer", 'let linked = cfg!(', "let bh = entry.commit_qc.block_hash;"),
+        ("initialRange", "restartCheckInit", "if configs.len() != init.configs.len()", "let first = configs"),
         ("commitWorkerPrepare", "runExec", "ExecOp::Prepare(commit) =>", "ExecOp::Append(commit) =>"),
         ("noticeAccept", "applyNotice", "let committed = if", "self.remember_header(header);"),
         ("receiveOuterGuard", "deliverDecoded", "if shared.node_gate.is_closed() || !shared.alive.load(Ordering::Acquire) ||", "let deliver ="),
         ("receiveLockedGuard", "deliverDecoded", "let Some(mut pending)", "if pending.message.is_some()"),
         ("intakeGuard", "messageIntake", "if msg.instance()", "match msg {"),
         ("roundHeight", "roundIntake", "let Some(height)", "match msg {"),
+        ("acquisitionDispatch", "serveNext", "if self.in_flight", "if self.failed.as_ref().is_some_and"),
+        ("completedAcquisitions", "serveDone", "self.in_flight = false;", "for (key, bytes) in &served.charges"),
+        ("pendingAcquisition", "effect", "#[cfg(not(all(test, sumeragi_core_mutation =", "if matches!("),
         ("recoveryGuard", "effect", "if matches!(", "match action {"),
         ("transportOpGate", "dispatch", "let Some(_operation)", "match op {"),
         ("transportOp", "dispatch", "Op::Send {", "Op::Serve(request)"),
@@ -609,7 +685,9 @@ def lean_rules() -> dict[str, str]:
     subprocess.run(["lake", "build", MODEL, "Sumeragi.VoteIngress", "Sumeragi.ReceiveVote",
                     "Sumeragi.VotePreimage", "Sumeragi.CommitInstall", "Sumeragi.CommitApply", "Sumeragi.CertifiedApply", "Sumeragi.CommitWorker",
                     "Sumeragi.KuraAppend", "Sumeragi.KuraReopen", "Sumeragi.ExecutorPublication",
-                    "Sumeragi.ExecutorPrepare"], cwd=lean, check=True)
+                    "Sumeragi.ExecutorPrepare", "Sumeragi.DelayedApply", "Sumeragi.DriverFeedback",
+                    "Sumeragi.TipWindow", "Sumeragi.HeightResume", "Sumeragi.CrashApplication", "Sumeragi.RouteInstall",
+                    "Sumeragi.AvailabilityCompletionQueue", "Sumeragi.CertificateBitmap"], cwd=lean, check=True)
     output = subprocess.check_output(["lake", "env", "lean", "--run", "tools/SumeragiDriver.lean"], cwd=lean, text=True)
     return json.loads(output)
 

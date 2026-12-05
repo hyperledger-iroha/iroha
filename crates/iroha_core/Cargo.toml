@@ -407,6 +407,11 @@ path = "tests/isi_conformance.rs"
 required-features = ["iroha-core-tests"]
 
 [[test]]
+name = "makoto_peer_relay"
+path = "tests/makoto_peer_relay.rs"
+required-features = ["node"]
+
+[[test]]
 name = "sumeragi_driver_replay"
 path = "tests/sumeragi_driver_replay.rs"
 required-features = ["node"]

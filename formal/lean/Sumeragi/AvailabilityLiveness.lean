@@ -144,7 +144,7 @@ structure WorkerService (schedule : Nat → Turn) : Prop where
   reconstruct : ∀ t, ∃ u, t ≤ u ∧ schedule u = .reconstruct true
   share : ∀ t, ∃ u, t ≤ u ∧ schedule u = .share true
 
-private theorem checkedSound {p f h g slots body}
+theorem checkedSound {p f h g slots body}
     (ok : checkedDecode p f h g slots = some body) :
     Ready g.stripes g.width g.k slots ∧ ValidOutput p f h g slots body := by
   classical
@@ -384,6 +384,19 @@ def Issued (p : Primitives) (src : Source) (f : Frame) (h : Header) (g : Shape)
     (schedule : Nat → Turn) (t : Nat) (body : Bytes) : Prop :=
   (run p src f h g schedule t).phase ≠ .delivered body ∧
   (run p src f h g schedule (t+1)).phase = .delivered body
+
+/-- A delivered prefix contains the transition issuing those bytes. The
+initial state is collecting, including when the common delivery cut is zero. -/
+theorem issuedBefore {p src f h g schedule cut body}
+    (done : (run p src f h g schedule cut).phase = .delivered body) :
+    ∃ t < cut, Issued p src f h g schedule t body := by
+  induction cut with
+  | zero => cases done
+  | succ t ih =>
+    by_cases prior : (run p src f h g schedule t).phase = .delivered body
+    · obtain ⟨u, before, issued⟩ := ih prior
+      exact ⟨u, Nat.lt_succ_of_lt before, issued⟩
+    · exact ⟨t, Nat.lt_succ_self _, prior, done⟩
 
 /-- Any issuance by a prepared job has the signed-frame and full codeword evidence. -/
 theorem issuedIntegrity {p src f h g schedule t body}

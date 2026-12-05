@@ -3499,6 +3499,15 @@ committee and parent available after installation.
 The conformance gate instantiates certificate agreement and checks timely installation
 on two fresh Core traces, one with an intact restart after timeout and one with a
 continuously silent first leader.
+Production Rust MIR connects Core event dispatch and CommitQC admission to tip
+installation, ordered delivery of ready or delayed bodies, and acknowledgement
+of the applied height, the candidate configuration updates and their ordered
+installation. The production node's commit
+route connects a covering persistence completion to FIFO execution of the
+original body and QC. Driver input selection and forwarding use compiled
+methods with symbolic queue and clock interfaces. The proofs assume normal
+returns, the stated custody and epoch predicate semantics, and the worker
+and persistence service conditions.
 The [Rust rule correspondence checks](../formal/lean/README.md#rust-rule-correspondence)
 cover durable Prepare reservations, current-view Commit selection, the restored
 timeout fence, and the compiled quorum and pacemaker level arithmetic. The timer
@@ -3521,10 +3530,15 @@ given sufficient queue capacity and successful aggregation of those shares. A na
 seven-validator replay checks both phases, equivocation reporting and the resulting signer sets.
 The [certified block application proofs](../formal/lean/README.md#from-a-formed-commitqc-to-blockapplied)
 follow the formed CommitQC into the committed tip and the parent-checked FIFO of
-pending bodies. They cover the node scheduler's prepare, durable append and publication
-order and the Core's checked applied-height and epoch-window updates. A native replay
-exercises both delayed application and a parent-result mismatch. Progress assumes
-body availability, scheduler service and successful correlated worker replies.
+pending bodies. Lean derives the pending and emitted certificate order for local,
+peer, sync and restart installations. Under the scheduled committee and
+honest signing assumptions, accepted notices at the same height agree on
+the block and execution digests across views. Node feedback installs the
+configuration for height entry. In a quiet eligible receiver a serviced quorum
+of valid shares from that committee forms and installs the next CommitQC.
+The application time bound assumes bounded body, file and worker service and
+eventual clearing of due timers. The joined native replay follows the same QC
+through delayed body delivery, Kura refusal and retry, State and Core.
 The [global worker proof](../formal/lean/README.md#global-kura-append-retry-and-recovery)
 derives those replies from execution, historical authority, frame identity,
 Kura journals, State visibility and archive observations. Under the honest signing
@@ -3535,6 +3549,8 @@ append refusals and retry after an archive refusal on the visible execution.
 After a marker publication error, accepting a visible
 new marker requires successful file and directory sync and matching reread.
 Strict writable recovery confirms an existing marker before adopting the tip.
+Across process crashes, strict replay from a consistent authenticated State
+image reconstructs the logical prefix selected by that marker.
 The linked theorem inventory records the synchronization, storage, cryptographic and
 Rust refinement obligations.
 
@@ -3718,7 +3734,11 @@ with caller-owned scratch; those borrowed checks cannot manufacture native custo
    row admission counts as received custody. Rejected rows leave the acquisition outstanding;
    a proven manifest semantic error is distinct from resource refusal.
 3. `BodyAvailable` and `PayloadAuthored` are custody completions, not durability receipts. Core
-   emits `StoreBody`. The existing ordered body/safety barrier makes all required body writes
+   emits `StoreBody`. A worker completion retires queued acquisition requests for its
+   full `AvailabilitySource`. While that completion waits for Core, a matching request
+   coalesces only if Core can accept the pending body with its current want, authority
+   and allocation pool. A later genuine want can request the source again. The
+   existing ordered body/safety barrier makes all required body writes
    durable before later signatures, external dissemination and commit effects (O2).
 4. `BodyReader::begin_read(source)` and its retained `BodyReadJob` distinguish absence, pending
    allocation/I/O, corruption and complete `BodyRestoration`. Storage supplies untrusted bytes,
@@ -3780,11 +3800,21 @@ and parity replacement formula on distinct geometric evaluation points in
 characteristic two. The proof covers the first `k` occupied coordinates of each
 ready stripe. It models the in-place weight writes from arbitrary previous buffer
 contents and proves that no retained row loses its seed before it is read. The
-resulting buffer recovers each missing systematic symbol under the field and
-sample assumptions. For every pair of 16-bit words the source-derived byte table
-and nibble tables compute the widened reference multiplier's result. The native
-exponent and logarithm tables used to compute coefficients, row traversal and
-SIMD instructions remain implementation obligations.
+resulting buffer supplies the interpolation coefficients for the concrete
+16-bit word field. Its generator visits all 65,535 nonzero words exactly once
+per period. The native table constructor, matrix multiplication, inversion and
+generator-power lookups refine that field. For every pair of 16-bit words the
+byte and nibble product tables agree with the widened reference multiplier.
+Source-derived workspace splits isolate the three scratch vectors and parity matrix.
+The flat slice proof locates every row, including the compact terminal stripe.
+The two-pass decoder model checks the received rows, every original commitment,
+zero padding and the payload hash. Scalar, NEON and AVX2 reconstruction yield the
+same bytes under the modeled intrinsic semantics and valid buffer mappings.
+If exactly one stripe is one row short, its next funded decode succeeds after
+admission of one fresh original row in that stripe, given a valid original codeword
+and hash binding. Pointer ownership, target instruction semantics and compiler
+correspondence remain assumptions.
+
 
 ---
 ## 13. Verification plan (deterministic simulator, scripted tests, driver conformance)
@@ -4653,6 +4683,8 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC448 | Change capture replaces a retained partial key on retry | `state::authority_registry::complete::original_stream::tests::change_capture_refusal_retains_original_partial_frame_through_retry_and_refund` | Genuine original-pool capacity refusal retains the exact unfinished key frame; retry uses the same source and allocation, preserves absence and successor bytes, and refunds the complete owner. |
 | HC432 | Erase the original lane-startup decode refusal | `sumeragi::lanes::executor::native_decode_tests::startup_refusal_observation_borrows_the_original_native_recovery_carrier` | A real native lane read reaches decode and refuses its original allocation. Startup retains and borrows the exact typed carrier, retries the original available body, and releases every owner before the causal verdict. |
 | HC449 | Native socket qualification passes every selected row during its armed deprivation window | `sumeragi::node::tests::dataspace_roots::selective_rs16_tests::native_socket_selective_signed_rows_preserve_partial_delivery_and_original_paid_recovery` | Harness causality control: four real BLS validators finalize paid work while a nonvoting native socket node receives metadata and only d−1 data rows per stripe from all sources. Disabling actual row withholding must fail the exact no-Apply assertion; ordinary repair restores the same paid input and signed table after release. This in-process control does not qualify daemon-process closure. |
+| HC987 | Dispatch a queued acquisition after the worker completes custody for its source | `completed_custody_retires_only_already_queued_acquires_for_its_full_source` | The original completion reaches Core once. A queued retry for its full source retires, another height configuration for the same hash survives, and a subsequent want can acquire again. |
+| HC988 | Dispatch another acquisition while Core awaits acceptable local custody | `pending_custody_coalesces_acquire_only_for_a_wanted_body_in_the_original_pool` | Pending custody suppresses duplicate work only for the exact wanted source and allocation pool. A different full configuration or pool keeps the acquisition live. |
 | HC427 | Destroy a secondary worker panic payload before all physical joins | `sumeragi::driver::retirement::tests::original_worker_panics_keep_secondary_payloads_until_every_physical_join_finishes` | Every original Persist/Exec/Serve/Loop handle joins before any secondary panic payload is destroyed. The unchanged first panic remains authoritative; finite destructor-panic replacements release their funded resources without escaping existing-unwind cleanup, and failed workers never authorize publication or retirement completion. |
 | HC418 | Read-only lane source discards post-open NotFound | `read_only_post_open_not_found_retains_original_source` | A genuine signed frame is opened and decoded before its original authority returns actual native NotFound. Retry must retain its original funded source and schedule rather than reopen identical bytes from a replacement inode. Original disk identity is restored and all temporary custody refunded before the assertion. |
 | HC416 | Lane startup splits transfer from cancellation ownership | `cancelled_ready_transfer_keeps_original_joiner_until_every_worker_finishes` | The actual original joiner observes Ready, then the coordinator cancels and transfers that same four-worker owner. The original joiner must accept and physically join every handle; cancellation cannot close its receiver after ownership transfer. The real held executor and joiner are released before the exact causal assertion. |

@@ -16,36 +16,29 @@
 use super::*;
 use iroha::client::{SUMERAGI_EVIDENCE_LIST_MAX_LIMIT, SumeragiEvidenceListFilter};
 use iroha::data_model::block::consensus::{
-    ConsensusMode, EvidencePenaltyStatus, EvidenceRecord, EvidenceScope, RecordedEvidenceV1,
+    EvidencePenaltyStatus, EvidenceRecord, EvidenceScope, RecordedEvidenceV1,
 };
-use iroha::data_model::parameter::system::SumeragiConsensusMode;
-use iroha_config::{
-    base::read::ConfigReader,
-    parameters::{actual, user},
-};
+#[path = "peer_transport_config.rs"]
+mod peer_transport_config;
 use iroha_core::{
     IrohaNetwork,
-    governance::manifest::LaneManifestRegistry,
     sumeragi::{
         crypto::{KeyPairSigner, core_key},
         driver::traits::{Frame, Net as _, SendOutcome},
         net::P2pNet,
-        node::{PROTOCOL_VERSION, consensus_configuration_fingerprint, root_instance},
     },
 };
 use iroha_futures::supervisor::Supervisor;
 use iroha_p2p::{
     P2pIdentityKeys,
-    network::{
-        HandshakeCapabilities,
-        message::{UpdatePeers, UpdateTopology},
-    },
+    network::message::{UpdatePeers, UpdateTopology},
 };
 use iroha_sumeragi::{
     crypto::Signer as _,
     message::{Evidence as NativeEvidence, TrafficClass, Vote, VoteKind, WireMessage},
     types::{Committee, Hash32, SIGNATURE_LEN, Signature},
 };
+use peer_transport_config::{handshake_capabilities, stopped_process_config};
 use std::{collections::HashSet, sync::Arc};
 
 /// The two conflicting signed votes and the single consensus slot they share.
@@ -64,121 +57,6 @@ pub struct AppliedPenalty {
     pub admitted_height: u64,
     /// Height of the block that applied the slash.
     pub applied_height: u64,
-}
-
-/// Parse the effective configuration the stopped process itself booted from.
-fn stopped_process_config(peer: &NetworkPeer) -> Result<actual::Root> {
-    let log = peer
-        .latest_stdout_log_path()
-        .ok_or_else(|| eyre!("stopped transport process retained no boot log"))?;
-    let name = log
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_suffix("-stdout.log"))
-        .ok_or_else(|| eyre!("transport process boot log has no run identity"))?;
-    let path = log.with_file_name(format!("{name}-config.toml"));
-    ensure!(
-        path.is_file(),
-        "transport process retained no effective configuration at {}",
-        path.display()
-    );
-    ConfigReader::new()
-        .without_env()
-        .read_toml_with_extends(&path)
-        .map_err(|error| eyre!("read transport process configuration: {error:?}"))?
-        .read_and_complete::<user::Root>()
-        .map_err(|error| eyre!("complete transport process configuration: {error:?}"))?
-        .parse()
-        .map_err(|error| eyre!("parse transport process configuration: {error:?}"))
-}
-
-/// The handshake capabilities an honest daemon of this network advertises and requires.
-///
-/// Every value is derived from the signed genesis and the stopped process's own parsed
-/// configuration with the daemon's public primitives. A wrong value is refused by every
-/// honest peer's handshake, so drift fails this fixture instead of weakening a node.
-fn handshake_capabilities(
-    config: &actual::Root,
-    genesis: &iroha::data_model::block::SignedBlock,
-) -> Result<HandshakeCapabilities> {
-    let metadata = iroha_genesis::signed_genesis_consensus_metadata(genesis)?;
-    let mode = match metadata.mode {
-        SumeragiConsensusMode::Permissioned => ConsensusMode::Permissioned,
-        SumeragiConsensusMode::Npos => ConsensusMode::Npos,
-    };
-    let instance = root_instance(genesis, config.common.chain.as_ref())
-        .map_err(|error| eyre!("derive the signed root instance: {error:?}"))?;
-    let original_fees = iroha_genesis::signed_genesis_root_fee_policy(genesis)?;
-    let manifests = LaneManifestRegistry::from_config(
-        &config.nexus.lane_catalog,
-        &config.nexus.governance,
-        &config.nexus.registry,
-    );
-    ensure!(
-        !config.nexus.compliance.enabled,
-        "this fixture reproduces the handshake of a network without a lane compliance engine"
-    );
-    let nexus_policy_digest = actual::nexus_consensus_policy_digest_with_runtime_policies(
-        &config.nexus,
-        Some(&original_fees),
-        None,
-        Some(manifests.baseline_consensus_policy_digest()),
-    )
-    .map_err(|error| eyre!("derive the Nexus consensus-policy digest: {error}"))?;
-    let host_profiles = iroha_p2p::HostProfileSet::new(
-        iroha_core::runtime::attestation::release_host_profiles(
-            iroha_core::runtime::release_catalog()
-                .map_err(|error| eyre!("release catalog: {error}"))?,
-        )
-        .into_iter()
-        .map(|id| id.0),
-    )
-    .map_err(|error| eyre!("{error}"))?;
-    let consensus = iroha_p2p::ConsensusHandshakeCaps {
-        mode,
-        proto_version: u32::from(PROTOCOL_VERSION),
-        consensus_fingerprint: instance.0,
-        config: iroha_p2p::ConsensusConfigCaps {
-            // The daemon advertises its bootstrap value here; the signed execution policy
-            // is bound by the instance and the native configuration fingerprint below.
-            execution_policy_hash: [0; 32],
-            nexus_policy_digest,
-            native_config_fingerprint: consensus_configuration_fingerprint(genesis)
-                .map_err(|error| eyre!("derive the native configuration fingerprint: {error:?}"))?
-                .into(),
-            host_profiles,
-        },
-        // This endpoint reads no committed State and gates no peer on host profiles; every
-        // honest peer still checks the advertised release set against its own selection.
-        required_host_profiles: None,
-    };
-    let confidential = iroha_p2p::ConfidentialHandshakeCaps {
-        enabled: config.confidential.enabled,
-        assume_valid: config.confidential.assume_valid,
-        verifier_backend: config.confidential.verifier_backend.clone(),
-        features: Some(
-            iroha::data_model::confidential::ConfidentialFeatureDigest::new(
-                None,
-                None,
-                None,
-                Some(iroha_config::parameters::defaults::confidential::RULES_VERSION),
-                Some(iroha_core::state::default_genesis_confidential_policy_hash()),
-            ),
-        ),
-    };
-    let crypto = iroha_p2p::CryptoHandshakeCaps {
-        sm_enabled: iroha::crypto::Algorithm::Sm2
-            .require_implementation(iroha::crypto::CryptoOperation::VerifySignature)
-            .is_ok(),
-        sm_openssl_preview: config.crypto.enable_sm_openssl_preview,
-        require_sm_handshake_match: config.network.require_sm_handshake_match,
-        require_sm_openssl_preview_match: config.network.require_sm_openssl_preview_match,
-    };
-    Ok(HandshakeCapabilities {
-        consensus: Some(consensus),
-        confidential: Some(confidential),
-        crypto: Some(crypto),
-    })
 }
 
 /// Stop exactly one original process and retain the same exit evidence as an all-seat stop.

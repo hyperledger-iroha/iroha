@@ -8,7 +8,12 @@ use iroha_core::{
     state::{State, StateViewError, World},
     sumeragi::{
         crypto::BlsCrypto,
-        test_chain::{CertifiedTestChain, Signers, TestChainConfig},
+        driver::{
+            Completion, Kernel, Op,
+            exec::{Commit, ExecDone, ExecOp},
+            traits::{BlockStore as _, PublicationDeferral},
+        },
+        test_chain::{CertifiedTestChain, TestChainConfig},
     },
 };
 use iroha_crypto::Hash;
@@ -73,8 +78,66 @@ fn observation(
     )
 }
 
+/// Exercise both the store boundary and the scheduler's original wait registration.
+fn refuse_while_busy(
+    chain: &mut CertifiedTestChain,
+    state: &State,
+    kernel: &mut Kernel,
+    job: &Arc<Commit>,
+) {
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let writer = state.lane_manifests.write();
+        let original = state.lane_manifests.try_read_or_wait().err().unwrap();
+        let job = Arc::clone(job);
+
+        scope.spawn(move || {
+            let raw = chain.replay_block_store().append(&job.block, &job.qc);
+            let done = chain.replay_worker(ExecOp::Append(job));
+            tx.send((raw, done)).unwrap();
+        });
+        let attempt = rx.recv_timeout(Duration::from_secs(120));
+
+        let (raw, done) = attempt.expect("both append attempts return while blocked");
+        let Err(ExecutionAttemptError::Rejected(error)) = raw else {
+            panic!("expected original schedule reader refusal")
+        };
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let cause = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<StateViewError>());
+        assert!(matches!(cause, Some(StateViewError::Busy(wait)) if wait == &original));
+        let ExecDone::Appended {
+            durable: false,
+            deferred: Some(PublicationDeferral::StateViewBusy(wait)),
+        } = &done
+        else {
+            panic!("worker lost the original State refusal: {done:?}");
+        };
+        assert_eq!(wait, &original);
+        kernel.complete(0, Completion::Exec(done));
+        assert_eq!(kernel.exec().wakeup(), u64::MAX);
+        // The refusal still names the physical writer holding this view.
+        // The scheduler cannot dispatch the pending append while it is held.
+        assert!(
+            kernel
+                .poll(0)
+                .iter()
+                .all(|op| matches!(op, Op::Send { .. } | Op::Report(_)))
+        );
+        drop(writer);
+    });
+}
+
 #[test]
 fn prepared_frame_survives_refused_append_disk_retry_and_state_publication() {
+    use iroha_core::sumeragi::{
+        bodies::{BodyLimits, FileBodyStore},
+        driver::persist,
+        records::FileRecordStore,
+    };
+    use iroha_sumeragi::api::{Event, ExecOutcome};
+
     let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
     let state = Arc::clone(chain.state());
     let kura = Arc::clone(chain.kura());
@@ -82,78 +145,210 @@ fn prepared_frame_survives_refused_append_disk_retry_and_state_publication() {
     let body = chain.author_proposal(proposal, ControlWitness::default());
     let height = usize::try_from(body.header().height).unwrap();
     let block_hash = body.hash(&BlsCrypto::new());
-    let mut pending = chain.begin_available_proposal(body).unwrap();
-    assert!(pending.inspect_staged(|_, _| ()).is_none());
-    pending.prepare(Signers::Quorum).unwrap();
-    let result = pending.result();
-    let (requested, prepared_wire) = pending
-        .inspect_staged(|block, original| {
-            let qc: Qc =
-                norito::decode_canonical(block.commit_certificate().unwrap().commit_qc()).unwrap();
-            assert_eq!(&qc, original);
-            assert_eq!((qc.block_hash, qc.result), (block_hash, result));
-            assert_eq!(qc.height, u64::try_from(height).unwrap());
-            let wire = block.encode_wire().unwrap();
-            (frame_identity(block, &wire), wire)
+    let ExecDone::Executed(Ok(Some(ExecOutcome::Valid { result, .. }))) =
+        chain.replay_worker(ExecOp::Execute {
+            block: Arc::new(body.clone()),
+            block_hash,
+            certified: false,
         })
-        .expect("prepared frame staged for append");
-    let mut trace = vec![
-        format!("request {height} {requested}"),
-        observation("start", "observe", &state, &kura, height, None),
-    ];
-
-    // Keep the original worker and prepared frame. This physical writer prevents
-    // the store's historical schedule reader from authorizing the first append.
-    std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let blocked = state.lane_manifests.write();
-        let original = state.lane_manifests.try_read_or_wait().err().unwrap();
-        let pending = &mut pending;
-        scope.spawn(move || tx.send(pending.append_prepared()).unwrap());
-        let attempt = rx.recv_timeout(Duration::from_secs(120));
-        drop(blocked);
-        let Err(ExecutionAttemptError::Rejected(error)) =
-            attempt.expect("append returns while blocked")
-        else {
-            panic!("expected the original schedule reader refusal")
-        };
-        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert!(
-            matches!(error.get_ref().and_then(|cause| cause.downcast_ref::<StateViewError>()),
-            Some(StateViewError::Busy(wait)) if wait == &original)
-        );
-    });
-    trace.push(observation(
-        "refused",
-        "stateViewBusy",
-        &state,
-        &kura,
-        height,
-        None,
-    ));
-    pending.append_prepared().unwrap();
-    let original = Some(prepared_wire.as_slice());
-    assert_eq!(state.committed_height(), height - 1);
-    trace.push(observation("stored", "ok", &state, &kura, height, original));
-    pending.append_prepared().unwrap();
-    trace.push(observation("retry", "ok", &state, &kura, height, original));
-    let published = pending.publish(Signers::Quorum).unwrap();
-    assert_eq!(published.height(), u64::try_from(height).unwrap());
+    else {
+        panic!("original proposal must execute before signing")
+    };
+    let mut joined = Vec::new();
+    let (mut kernel, qc) = super::joined::form(&chain, &body, result, &mut joined);
     assert_eq!(
-        (published.core_hash(), published.result()),
-        (block_hash, result)
+        (qc.block_hash, qc.result, qc.height),
+        (block_hash, result, body.header().height)
     );
-    assert_eq!(published.block().encode_wire().unwrap(), prepared_wire);
-    assert_eq!(state.committed_height(), height);
-    trace.push(observation(
-        "published",
-        "ok",
-        &state,
-        &kura,
-        height,
-        original,
+    let staging = chain.replay_block_store().staging().clone();
+    assert!(staging.get(&block_hash).is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let records =
+        FileRecordStore::open(dir.path().join("records"), dir.path().join("log")).unwrap();
+    let bodies = FileBodyStore::open(
+        &dir.path().join("bodies"),
+        &body.header().instance,
+        Arc::new(BlsCrypto::new()),
+        BodyLimits::default(),
+        state.ivm_execution_budget(),
+    )
+    .unwrap();
+    let mut store = Vec::new();
+    let mut wire = None;
+    let mut refused = false;
+    let mut durable = false;
+    let mut published = false;
+    for _ in 0..32 {
+        for op in kernel.poll(0) {
+            match op {
+                Op::Persist { seq, write } => {
+                    let result = persist::perform(&records, &bodies, &BlsCrypto::new(), write);
+                    assert!(result.is_ok());
+                    kernel.complete(0, Completion::Persisted { seq, result });
+                }
+                Op::Exec(op) => {
+                    match &op {
+                        ExecOp::Prepare(job) | ExecOp::Append(job) | ExecOp::Commit(job) => {
+                            assert_eq!((&job.block, &job.qc), (&body, &qc));
+                        }
+                        ExecOp::Discard { .. } => {}
+                        other => panic!("unexpected operation {other:?}"),
+                    }
+                    let done = match op {
+                        ExecOp::Prepare(_) => {
+                            assert!(wire.is_none());
+                            let done = chain.replay_worker(op);
+                            assert!(matches!(done, ExecDone::Prepared(Ok(Some(r))) if r == result));
+                            joined.push(format!(
+                                "prepare {height} {} {}",
+                                hex::encode(block_hash.0),
+                                hex::encode(result.0)
+                            ));
+                            let staged = staging.get(&block_hash).expect("original frame staged");
+                            let block = &staged.executed;
+                            let original: Qc = norito::decode_canonical(
+                                block.commit_certificate().unwrap().commit_qc(),
+                            )
+                            .unwrap();
+                            assert_eq!(original, qc);
+                            let bytes = block.encode_wire().unwrap();
+                            store.push(format!(
+                                "request {height} {}",
+                                frame_identity(block, &bytes)
+                            ));
+                            store
+                                .push(observation("start", "observe", &state, &kura, height, None));
+                            wire = Some(bytes);
+                            done
+                        }
+                        ExecOp::Append(ref job) if !refused => {
+                            assert!(wire.is_some());
+                            refuse_while_busy(&mut chain, &state, &mut kernel, job);
+                            refused = true;
+                            joined.push(format!("refused {height}"));
+                            store.push(observation(
+                                "refused",
+                                "stateViewBusy",
+                                &state,
+                                &kura,
+                                height,
+                                None,
+                            ));
+                            continue;
+                        }
+                        ExecOp::Append(ref job) => {
+                            assert!(refused && !durable);
+                            let repeat = ExecOp::Append(Arc::clone(job));
+                            let done = chain.replay_worker(op);
+                            assert!(matches!(
+                                done,
+                                ExecDone::Appended {
+                                    durable: true,
+                                    deferred: None
+                                }
+                            ));
+                            assert_eq!(state.committed_height(), height - 1);
+                            store.push(observation(
+                                "stored",
+                                "ok",
+                                &state,
+                                &kura,
+                                height,
+                                wire.as_deref(),
+                            ));
+                            assert!(matches!(
+                                chain.replay_worker(repeat),
+                                ExecDone::Appended {
+                                    durable: true,
+                                    deferred: None
+                                }
+                            ));
+                            store.push(observation(
+                                "retry",
+                                "ok",
+                                &state,
+                                &kura,
+                                height,
+                                wire.as_deref(),
+                            ));
+                            durable = true;
+                            joined.push(format!("append {height}"));
+                            done
+                        }
+                        ExecOp::Commit(_) => {
+                            assert!(durable && !published);
+                            let done = chain.replay_worker(op);
+                            assert!(matches!(&done, ExecDone::Committed(Ok(_))));
+                            joined.push(format!("publish {height}"));
+                            let actual = chain.committed(qc.height);
+                            assert_eq!(
+                                (actual.height(), actual.core_hash(), actual.result()),
+                                (qc.height, block_hash, result)
+                            );
+                            assert_eq!(Some(actual.block().encode_wire().unwrap()), wire);
+                            assert_eq!(state.committed_height(), height);
+                            store.push(observation(
+                                "published",
+                                "ok",
+                                &state,
+                                &kura,
+                                height,
+                                wire.as_deref(),
+                            ));
+                            published = true;
+                            done
+                        }
+                        _ => chain.replay_worker(op),
+                    };
+                    kernel.complete(0, Completion::Exec(done));
+                }
+                _ => {}
+            }
+        }
+        if published {
+            break;
+        }
+    }
+    assert!(published);
+    assert_eq!(kernel.exec().applied(), qc.height);
+    assert_eq!(kernel.core().status().applied_height, qc.height - 1);
+    let event = kernel
+        .next_input(0)
+        .expect("published worker fills the feedback queue");
+    let Event::BlockApplied {
+        height: applied,
+        block_hash: hash,
+        header,
+        ..
+    } = &event
+    else {
+        panic!("unexpected feedback {event:?}")
+    };
+    assert_eq!(
+        (*applied, *hash, header.as_ref()),
+        (qc.height, block_hash, body.header())
+    );
+    joined.push(format!("feedback {height} {}", hex::encode(hash.0)));
+    kernel.handle(0, event);
+    assert_eq!(kernel.core().status().applied_height, qc.height);
+    let (next, _) = kernel
+        .core()
+        .control_work_context()
+        .expect("applied parent");
+    assert_eq!(
+        (next.height, next.parent_hash, next.parent_result),
+        (qc.height + 1, block_hash, result)
+    );
+    joined.push(format!(
+        "applied {height} {} {}",
+        hex::encode(next.parent_hash.0),
+        hex::encode(next.parent_result.0)
     ));
     if let Some(path) = std::env::var_os("SUMERAGI_LEAN_STORE_TRACE") {
-        std::fs::write(path, trace.join("\n") + "\n").unwrap();
+        std::fs::write(path, store.join("\n") + "\n").unwrap();
+    }
+    if let Some(path) = std::env::var_os("SUMERAGI_LEAN_JOINED_TRACE") {
+        joined.extend(store);
+        std::fs::write(path, joined.join("\n") + "\n").unwrap();
     }
 }

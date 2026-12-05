@@ -8,7 +8,7 @@
 
 use super::{
     ExecutionOutputAttemptError, ExecutionOutputPlanState, OwnedExecutionSource,
-    OwnedExecutionSources, StateBlock, StateTransaction,
+    OwnedExecutionSources, StateBlock, StateTransaction, checked_proposal_input_root,
 };
 use crate::execution_attempt::ExecutionAttemptError;
 use crate::state::StateReadOnly;
@@ -63,6 +63,8 @@ pub(in crate::state) struct SealedExecutionOutputs {
 /// Exact durable finality over this owner's complete outputs and actual witness.
 pub(in crate::state) struct AuthorizedExecutionOutputs {
     sealed: SealedExecutionOutputs,
+    // The witness check compared this immutable graph's executed wire with the seal.
+    measured_block: iroha_data_model::block::SharedSignedBlock,
     finality_hash: Hash,
     native_execution: crate::sumeragi::executor::NativeExecutionAuthorization,
 }
@@ -246,13 +248,10 @@ impl<'owner, 'state, 'source> ExecutionOutputProducer<'owner, 'state, 'source> {
         else {
             return Err("execution output plan is not available for its producer".into());
         };
-        {
-            let block = source.0;
-            block.validate_proposal_commitments()?;
-        }
+        let checked_root = checked_proposal_input_root(source.0)?;
         if source.header() != state._curr_block
             || plan.proposal != source.hash()
-            || plan.input_root != source.input_root()
+            || plan.input_root != checked_root()
             || usize::try_from(plan.network_inputs).ok() != Some(source.network_entrypoint_count())
         {
             return Err("output producer does not own this input projection".into());

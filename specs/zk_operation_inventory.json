@@ -5042,7 +5042,11 @@
    "routes": ["governance.anonymous_parliament.credential.draft"],
    "routes_note": "The credential draft takes RegisterParliamentCredentialV1 directly in its NoritoJson extractor and frames that typed input. The handler body contains the conversion to InstructionBox. The type name appears in its signature.",
    "sdk": {
-    "rust": [],
+    "rust": [
+     {"path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet.rs", "via": ["type_name"]},
+     {"path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet/draft.rs", "via": ["type_name"]},
+     {"path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet/voting.rs", "via": ["type_name"]}
+    ],
     "kotlin_java_android": [
      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
     ],
@@ -12059,7 +12063,7 @@
    {
     "product": "voting",
     "owner_paths": ["crates/iroha_core/src/governance"],
-    "census": {"blake2b": 6, "iroha_hash": 8},
+    "census": {"blake2b": 8, "iroha_hash": 9},
     "native": [
      {
       "role": "governance hash scheme",
@@ -12071,7 +12075,7 @@
       "role": "anonymous Parliament draw candidate score",
       "algorithm": "First 32 bytes of Blake2b-512 over the domain, draw seed and bare Norito account encoding",
       "path": "crates/iroha_core/src/governance/draw/checked.rs",
-      "symbol": "let mut writer = Writer(Blake2b512::new());"
+      "symbol": "let mut writer = Writer(prefix.clone()); encode_score_input(account, &mut writer)?;"
      }
     ],
     "in_circuit": {"none": "No ballot or tally circuit is qualified; the standalone relations are refused."}
@@ -12870,7 +12874,7 @@
    "pattern": "include_(?:bytes|str)!\\(\\s*\"[^\"]*\\.rs\"\\s*\\)",
    "scope": "Test modules and test-gated items are not counted.",
    "files": [
-    {"path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs", "count": 23, "use": "identity", "site": "race.source_hash_profile"},
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs", "count": 24, "use": "identity", "site": "race.source_hash_profile"},
     {
      "path": "crates/iroha_core_privacy/src/execution_proofs/classed_race_v1/proof.rs",
      "count": 25,
@@ -13249,6 +13253,7 @@
      "write_moderation_ballots_executor_bundle"
     ]
    },
+   {"family": "rust", "path": "crates/iroha_cli/src/gov/anonymous_parliament/driver.rs", "product": "voting", "symbols": ["ballot_board"]},
    {"family": "rust", "path": "crates/iroha_cli/src/gov/parliament/member.rs", "product": "voting", "symbols": ["parse_election_attempt_id"]},
    {"family": "rust", "path": "crates/iroha_cli/src/main_shared.rs", "product": "generic_proof", "symbols": ["parse_data_verifying_key_id"]},
    {

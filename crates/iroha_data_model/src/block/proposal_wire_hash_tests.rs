@@ -797,6 +797,48 @@ fn proposal_writer_propagates_partial_destination_refusal_and_retries_exactly() 
 }
 
 #[test]
+fn proposal_writer_preserves_original_meter_and_destination_prefix() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+    let block = complete_comparison_proposal();
+    let run = |original: bool, operations| {
+        let mut bytes = Vec::new();
+        let mut budget = EncodeWorkBudget::new(usize::MAX, operations);
+        let result = with_cumulative_encode_work(&mut budget, || {
+            with_bounded_encode_work(
+                EncodeWorkLimits {
+                    max_frame_bytes: 1 << 20,
+                    max_byte_visits: usize::MAX,
+                    max_operations: operations,
+                    max_depth: 256,
+                },
+                || {
+                    if original {
+                        let projection = proposal::Proposal::new(&block)?;
+                        projection.checked_payload_len()?;
+                        bytes.push(SignedBlock::WIRE_VERSION);
+                        norito::core::write_canonical_to_writer(&projection, &mut bytes)
+                    } else {
+                        block.write_resultless_proposal_wire(&mut bytes)
+                    }
+                },
+            )
+        })
+        .unwrap();
+        (
+            format!("{result:?}"),
+            bytes,
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    for limit in [1, 64, usize::MAX] {
+        assert_eq!(run(false, limit), run(true, limit));
+    }
+}
+
+#[test]
 fn proposal_writer_preserves_ambient_codec_flags_and_source_graph() {
     let mut block = plain_signed_block();
     block.result = Some(BlockResult::default());

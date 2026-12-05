@@ -105,6 +105,9 @@ pub struct Args {
     /// Defaults to 100 ms with a throughput profile, or one second without a profile.
     #[arg(long, value_name = "MILLISECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     block_cadence_ms: Option<u64>,
+    /// Signed NPoS epoch length in blocks. NPoS requires at least three blocks per epoch.
+    #[arg(long, value_name = "BLOCKS")]
+    npos_epoch_blocks: Option<std::num::NonZeroU64>,
     /// Consensus mode to emit in genesis/configs.
     /// Defaults to `permissioned`; perf profiles select their own mode.
     #[arg(long, value_enum, value_name = "MODE")]
@@ -140,6 +143,7 @@ impl<T: Write> RunArgs<T> for Args {
             sample_asset,
             asset_definition_id,
             block_cadence_ms,
+            npos_epoch_blocks,
             consensus_mode,
         } = self;
         // Own the CLI seed in a zeroizing guard before any fallible request
@@ -174,6 +178,7 @@ impl<T: Write> RunArgs<T> for Args {
             out_dir,
             extra_accounts,
             assets,
+            npos_epoch_blocks,
             consensus_mode,
             block_cadence_ms,
         };

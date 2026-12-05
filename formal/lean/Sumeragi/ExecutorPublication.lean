@@ -579,6 +579,7 @@ def rustRules : List (String × String) := [
                     .wire(),
                 certificate,
                 native_execution,
+                self.context.staging.appended_identity(staged),
             )?;
             self.recovery =
                 Some("finalizing original metadata; recovery required on failure".into());
@@ -620,6 +621,7 @@ def rustRules : List (String × String) := [
             hashes,
             committed,
             staged,
+            prepared_wire,
             qc,
             ..
         } = std::mem::replace(&mut live.phase, PublicationPhase::Consuming)
@@ -647,7 +649,11 @@ def rustRules : List (String × String) := [
                 .chain(state_events)
                 .collect(),
         });
-        live.phase = PublicationPhase::Published { staged, qc };
+        live.phase = PublicationPhase::Published {
+            staged,
+            prepared_wire,
+            qc,
+        };
         self.recovery = None;
         self.finish_commit()
     }"#),

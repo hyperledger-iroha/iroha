@@ -69,7 +69,7 @@ def admissible (valid : Config → Bool) (slots : Window) (headerHeight : UInt64
     | some (.pending boundary _),.ready _ => boundary == headerHeight
     | some old,_ => old == slot
 
-private def proposed (slots : Window) (h : UInt64) (epoch : EpochId) (out : Update) := do
+def proposed (slots : Window) (h : UInt64) (epoch : EpochId) (out : Update) := do
   let some (.ready current) := slots h | none
   guard (epoch == current.epoch.id && current.epoch.contains h)
   let next ← ahead h 1

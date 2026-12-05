@@ -9411,6 +9411,12 @@ impl NetworkPeer {
             .ok()
             .and_then(|probe| probe.last_status.as_ref().map(|snapshot| snapshot.peers))
     }
+    /// Run identifier carried by the live stderr stream of this peer.
+    /// Directory entries alone do not establish ownership of a current run.
+    pub fn live_log_run(&self) -> Option<usize> {
+        let live = self.stderr_live.lock().ok()?;
+        live.run_id.filter(|_| self.is_running())
+    }
     /// Path to the most recent stdout log file for this peer run, if any.
     pub fn latest_stdout_log_path(&self) -> Option<PathBuf> {
         self.latest_run_log_path_suffix("stdout")
@@ -16717,6 +16723,24 @@ mod tests {
         );
     }
     include!("lib/kura_restart_storage_test.rs");
+    #[test]
+    fn live_log_run_uses_stream_identity_and_requires_a_running_peer() -> Result<()> {
+        let root = tempdir()?;
+        let env = Environment {
+            dir: root.path().to_path_buf(),
+        };
+        let peer = NetworkPeer::builder().build(&env);
+        fs::write(peer.dir.join("run-99-stderr.log"), b"foreign")?;
+        assert_eq!(peer.live_log_run(), None);
+        peer.stderr_live.lock().unwrap().reset(2);
+        assert_eq!(peer.live_log_run(), None);
+        peer.is_running.store(true, Ordering::Relaxed);
+        assert_eq!(peer.live_log_run(), Some(2));
+        peer.is_running.store(false, Ordering::Relaxed);
+        assert_eq!(peer.live_log_run(), None);
+        Ok(())
+    }
+
     #[test]
     fn restart_genesis_file_reuses_latest_run_genesis_when_available() -> Result<()> {
         let root = tempdir()?;

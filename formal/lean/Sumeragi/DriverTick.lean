@@ -192,6 +192,10 @@ theorem selectsIngress (s : Core) (now : Millis) (early : now.val < coreWakeup s
     nextInput s ⟨[], id :: rest⟩ now = some (.message id, ⟨[], rest⟩) := by
   simp [nextInput, order, Priority.poll, List.findSome?, Nat.not_le_of_lt early]
 
+theorem selectsEmpty (s : Core) (now : Millis) (early : now.val < coreWakeup s) :
+    nextInput s ⟨[],[]⟩ now = none := by
+  simp [nextInput, order, Priority.poll, List.findSome?, Nat.not_le_of_lt early]
+
 private theorem crossing (sample : Nat → Millis) (deadline epsilon n : Nat)
     (start : (sample 0).val ≤ deadline) (reached : deadline ≤ (sample n).val)
     (gaps : ∀ i < n, (sample (i+1)).val ≤ (sample i).val + epsilon) :

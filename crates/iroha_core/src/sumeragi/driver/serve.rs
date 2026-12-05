@@ -319,6 +319,18 @@ impl ServeSched {
     pub fn done(&mut self, now: Millis, served: Served) -> Vec<Event> {
         self.in_flight = false;
         self.in_flight_refusal = None;
+        // A manifest can be queued while the worker finishes the last row. Retire
+        // only acquisitions for this verified authority before another worker turn.
+        // Future Core wants can issue fresh work after this completion is consumed.
+        #[cfg(not(all(test, sumeragi_core_mutation = "HC987")))]
+        for event in &served.events {
+            if let Event::BodyAvailable { block } = event {
+                self.work.retain(|work| {
+                    !matches!(work, PayloadWork::Acquire { source, .. }
+                    if source == block.source())
+                });
+            }
+        }
         for (key, bytes) in &served.charges {
             if let Some(p) = self.peers.get_mut(key) {
                 p.refill(self.limits, now);

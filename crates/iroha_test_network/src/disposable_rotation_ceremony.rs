@@ -1186,11 +1186,10 @@ fn read_owner_private_genesis_config_key(
     );
     let _guard =
         iroha_data_model::account::address::ChainDiscriminantGuard::enter(chain_discriminant);
-    let native: iroha_config::parameters::actual::Root = ConfigReader::new()
-        .without_env()
-        .with_toml_source(source)
-        .read_and_complete::<iroha_config::parameters::user::Root>()
-        .map_err(|_| eyre!("cannot read selected native genesis config seat"))?
+    let (user, _) = iroha_config::node_config::open_node_config_source(source, Default::default())
+        .and_then(iroha_config::node_config::NodeConfigReader::read)
+        .map_err(|_| eyre!("cannot read selected native genesis config seat"))?;
+    let native = user
         .parse()
         .map_err(|_| eyre!("cannot validate selected native genesis config seat"))?;
     ensure!(
@@ -3460,6 +3459,7 @@ test "$(/usr/bin/wc -c < /dev/fd/198)" -eq 71
         let table = Table::new()
             .write("chain", chain.to_string())
             .write("chain_discriminant", 369_i64)
+            .write("data_dir", "nodes/validator")
             .write("public_key", key.public_key().to_string())
             .write(
                 "private_key",

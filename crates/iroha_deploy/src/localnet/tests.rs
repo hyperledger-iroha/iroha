@@ -20,6 +20,7 @@ pub(super) fn private_parent() -> (tempfile::TempDir, PathBuf) {
 pub(super) fn options(out_dir: PathBuf, consensus_mode: SumeragiConsensusMode) -> LocalnetOptions {
     LocalnetOptions {
         perf_profile: None,
+        npos_epoch_blocks: None,
         peers: NonZeroU16::new(4).expect("non-zero peer count"),
         seed: Some("developer-localnet-tests".to_owned()),
         bind_host: "127.0.0.1".to_owned(),
@@ -409,11 +410,24 @@ fn developer_bundle_is_minimal_and_loads_like_the_node() {
 fn npos_localnet_registers_one_staked_validator_per_peer() {
     let (_temporary, parent) = private_parent();
     let out_dir = parent.join("npos");
-    generate_into(&options(out_dir.clone(), SumeragiConsensusMode::Npos));
+    let mut opts = options(out_dir.clone(), SumeragiConsensusMode::Permissioned);
+    opts.npos_epoch_blocks = std::num::NonZeroU64::new(8);
+    assert!(generate_localnet(&opts, &mut BufWriter::new(Vec::new())).is_err());
+    opts.consensus_mode = SumeragiConsensusMode::Npos;
+    generate_into(&opts);
     assert_genesis_applies(&out_dir);
     let manifest = RawGenesisTransaction::from_path(out_dir.join("genesis.json"))
         .expect("parse generated genesis");
     assert_eq!(manifest.consensus_mode(), SumeragiConsensusMode::Npos);
+    assert_eq!(
+        manifest
+            .effective_parameters()
+            .unwrap()
+            .sumeragi()
+            .epoch_length_blocks
+            .get(),
+        8
+    );
     let registrations = manifest
         .instructions()
         .filter(|instruction| {
@@ -567,9 +581,12 @@ fn transfer_benchmark_applies_its_capacity_in_signed_genesis() {
     for index in 0..opts.peers.get() {
         let peer = out_dir.join(format!("peer{index}.toml"));
         let parsed = config::parse_peer_config(&fs::read_to_string(&peer).unwrap(), &peer).unwrap();
+        assert_eq!(parsed.queue.capacity.get(), 32_768);
+        assert_eq!(parsed.queue.capacity_per_user.get(), 32_768);
+        assert_eq!(parsed.queue.max_retained_bytes.get(), 256 * 1024 * 1024);
         let gossip = parsed.transaction_gossiper;
-        assert_eq!(gossip.gossip_period, std::time::Duration::from_millis(20));
-        assert_eq!(gossip.gossip_resend_ticks.get(), 5);
+        assert_eq!(gossip.gossip_period, std::time::Duration::from_millis(10));
+        assert_eq!(gossip.gossip_resend_ticks.get(), 10);
         assert_eq!(
             gossip.dataspace.public_target_reshuffle,
             std::time::Duration::from_millis(100),

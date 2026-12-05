@@ -215,6 +215,16 @@ private theorem encodedOriginal {enc : Encoder} {p src pool a g rows} (checked :
   exact ⟨table, checked.lengthEq ▸ enc.systematic encoded, checked.lengthEq ▸ enc.padding encoded,
     checked.lengthEq, checked.hashEq⟩
 
+/-- A holder that successfully reopens retained custody has the original
+encoder output, its authenticated frame and the bytes bound by the header. -/
+theorem restoredEncoding {enc p src pool stored g out}
+    (ok : restore enc p src pool stored g = some out) :
+    Verified p src out.frame.value out.header g ∧
+    ∃ rows, enc.encode g out.payload.value = some rows ∧
+      Progress.Original p out.frame.value out.header g rows out.payload.value := by
+  obtain ⟨_, checks, rows, encoded, table⟩ := restored ok
+  exact ⟨checks.verified, rows, encoded, encodedOriginal checks encoded table⟩
+
 /-- Every issuance path binds the same authority, actual bytes, padding and all
 ordered signed row commitments. -/
 theorem integrity {enc p src f h g body} (done : Issued enc p src f h g body) :

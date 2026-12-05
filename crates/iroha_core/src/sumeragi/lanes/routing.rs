@@ -16,6 +16,7 @@ use iroha_data_model::{
     sumeragi_lanes::{SumeragiLanePolicy, SumeragiLaneState},
 };
 use iroha_model_base::topology::LaneId;
+use iroha_primitives::json::Json;
 use norito::codec::Encode as _;
 
 use crate::{
@@ -361,9 +362,9 @@ pub(crate) fn read_committed_root_scope(
     else {
         return Ok(None);
     };
-    let payload = metadata.payload().get().as_str();
+    let payload = metadata.payload();
     reuse_or_decode_root_scope(payload, || {
-        let metadata: ConsensusHandshakeMetadata = norito::json::from_str(payload)?;
+        let metadata: ConsensusHandshakeMetadata = norito::json::from_str(payload.get())?;
         if metadata.validate().is_err()
             || metadata.wire_protocol_version
                 != u32::from(iroha_data_model::sumeragi::PROTOCOL_VERSION)
@@ -376,8 +377,16 @@ pub(crate) fn read_committed_root_scope(
 
 /// One completed root-scope decode and the exact metadata JSON it decoded.
 struct CompletedRootScopeRead {
-    payload: String,
+    payload: Json,
     scope: Option<SumeragiRootScope>,
+}
+
+/// The operation that owns a completed metadata decode.
+pub(crate) enum RootScopeReadScope {
+    /// Reuse the completed decode across the policy steps of this single fee quote.
+    FeeQuote,
+    /// Share unmetered reads across ordered block inputs. A scoped read still pays its charges.
+    NetworkExecution,
 }
 
 /// Whether this thread reuses completed root-scope decodes.
@@ -385,7 +394,7 @@ enum RootScopeReads {
     /// Outside [`with_reused_root_scope_reads`]: every read decodes.
     Decode,
     /// Inside a reuse scope, holding its latest completed decode once one exists.
-    Reuse(Option<CompletedRootScopeRead>),
+    Reuse(RootScopeReadScope, Option<CompletedRootScopeRead>),
 }
 
 thread_local! {
@@ -398,8 +407,12 @@ thread_local! {
 /// The root scope is a pure function of that JSON, so inside `operation` a read of the same
 /// metadata returns the first completed decode instead of parsing it again. The first read
 /// still decodes under the caller's limits and keeps its local refusal; a failed decode is
-/// never reused. Reads outside such a scope always decode.
-pub(crate) fn with_reused_root_scope_reads<R>(operation: impl FnOnce() -> R) -> R {
+/// never reused. Network execution also retains every read under an enclosing codec budget.
+/// Reads outside such a scope always decode.
+pub(crate) fn with_reused_root_scope_reads<R>(
+    scope: RootScopeReadScope,
+    operation: impl FnOnce() -> R,
+) -> R {
     struct RestoreOuterScope(Option<RootScopeReads>);
     impl Drop for RestoreOuterScope {
         fn drop(&mut self) {
@@ -408,8 +421,9 @@ pub(crate) fn with_reused_root_scope_reads<R>(operation: impl FnOnce() -> R) -> 
             }
         }
     }
-    let outer = ROOT_SCOPE_READS
-        .with(|reads| core::mem::replace(&mut *reads.borrow_mut(), RootScopeReads::Reuse(None)));
+    let outer = ROOT_SCOPE_READS.with(|reads| {
+        core::mem::replace(&mut *reads.borrow_mut(), RootScopeReads::Reuse(scope, None))
+    });
     let _restore = RestoreOuterScope(Some(outer));
     operation()
 }
@@ -417,25 +431,39 @@ pub(crate) fn with_reused_root_scope_reads<R>(operation: impl FnOnce() -> R) -> 
 /// Return the reused decode of `payload` inside a reuse scope, otherwise run `decode`.
 /// Only a completed decode is remembered, and only inside a reuse scope.
 fn reuse_or_decode_root_scope(
-    payload: &str,
+    payload: &Json,
     decode: impl FnOnce() -> Result<Option<SumeragiRootScope>, norito::json::Error>,
 ) -> Result<Option<SumeragiRootScope>, norito::json::Error> {
-    let reused = ROOT_SCOPE_READS.with(|reads| match &*reads.borrow() {
-        RootScopeReads::Reuse(Some(read)) if read.payload == payload => Some(read.scope),
-        RootScopeReads::Reuse(_) | RootScopeReads::Decode => None,
+    let (remember, reused) = ROOT_SCOPE_READS.with(|reads| match &*reads.borrow() {
+        RootScopeReads::Decode => (false, None),
+        RootScopeReads::Reuse(RootScopeReadScope::NetworkExecution, _)
+            if norito::core::decode_limits_active()
+                || norito::core::encode_work_accounting_active() =>
+        {
+            (false, None)
+        }
+        RootScopeReads::Reuse(_, latest) => (
+            true,
+            latest
+                .as_ref()
+                .filter(|read| read.payload.ptr_eq(payload) || read.payload.get() == payload.get())
+                .map(|read| read.scope),
+        ),
     });
     if let Some(scope) = reused {
         return Ok(scope);
     }
     let scope = decode()?;
-    ROOT_SCOPE_READS.with(|reads| {
-        if let RootScopeReads::Reuse(latest) = &mut *reads.borrow_mut() {
-            *latest = Some(CompletedRootScopeRead {
-                payload: payload.to_owned(),
-                scope,
-            });
-        }
-    });
+    if remember {
+        ROOT_SCOPE_READS.with(|reads| {
+            if let RootScopeReads::Reuse(_, latest) = &mut *reads.borrow_mut() {
+                *latest = Some(CompletedRootScopeRead {
+                    payload: payload.clone(),
+                    scope,
+                });
+            }
+        });
+    }
     Ok(scope)
 }
 
@@ -979,7 +1007,7 @@ mod tests {
             dataspace_id: DataSpaceId::new(7),
         };
         let private = test_support::world(private_scope);
-        with_reused_root_scope_reads(|| {
+        with_reused_root_scope_reads(RootScopeReadScope::FeeQuote, || {
             assert!(
                 refused_read(&global_view).is_err(),
                 "the first read decodes and keeps its local refusal"
@@ -1006,6 +1034,48 @@ mod tests {
         assert!(
             refused_read(&global_view).is_err(),
             "the reuse scope ends with its operation"
+        );
+    }
+
+    #[test]
+    fn network_root_scope_reads_reuse_immutable_metadata_and_preserve_scoped_refusals() {
+        let payload = Json::new("original");
+        let equal_payload = Json::new("original");
+        let changed = Json::new("changed");
+        let global = Some(SumeragiRootScope::Global);
+        let unmetered = || panic!("a completed byte-identical unmetered read must be reused");
+
+        with_reused_root_scope_reads(RootScopeReadScope::NetworkExecution, || {
+            assert_eq!(
+                reuse_or_decode_root_scope(&payload, || Ok(global)).unwrap(),
+                global
+            );
+            assert_eq!(
+                reuse_or_decode_root_scope(&payload.clone(), unmetered).unwrap(),
+                global
+            );
+            assert_eq!(
+                reuse_or_decode_root_scope(&equal_payload, unmetered).unwrap(),
+                global
+            );
+
+            let world = test_support::world(SumeragiRootScope::Global);
+            let view = world.view();
+            assert_eq!(read_routing_root_scope(&view).unwrap(), global);
+            let refusing = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+            assert!(
+                norito::with_decode_limits_scope(refusing, || read_routing_root_scope(&view))
+                    .is_err()
+            );
+            assert_eq!(read_routing_root_scope(&view).unwrap(), global);
+            assert_eq!(
+                reuse_or_decode_root_scope(&changed, || Ok(None)).unwrap(),
+                None
+            );
+        });
+        assert_eq!(
+            reuse_or_decode_root_scope(&changed, || Ok(global)).unwrap(),
+            global
         );
     }
 

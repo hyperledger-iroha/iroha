@@ -570,6 +570,18 @@ impl Kernel {
 
     /// Carry out an effect the barrier let through.
     fn effect(&mut self, action: Action) {
+        // A tick or an older local event may ask for the same source before Core
+        // consumes the worker's completion. Only coalesce against custody Core
+        // can accept under its current want, height authority and allocation pool.
+        #[cfg(not(all(test, sumeragi_core_mutation = "HC988")))]
+        if let Action::AcquirePayload { source, .. } = &action
+            && self.local.iter().any(|event| {
+                matches!(event, Event::BodyAvailable { block }
+                if block.source() == source && self.core.wanted_body_hash(block).is_some())
+            })
+        {
+            return;
+        }
         // Effects produced before recovery may still be held behind an O2 write. Do not
         // release their votes, proposals or publications after the terminal local failure.
         if matches!(
@@ -1903,6 +1915,16 @@ fn check_frame_limit(config: &DriverConfig, start: &DriverStart) -> Result<(), D
     Ok(())
 }
 
+/// Run a native replay operation through the same dispatch as the executor thread.
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub(super) fn replay_worker<E: Executor, K: BlockStore + ?Sized>(
+    executor: &mut E,
+    blocks: &K,
+    op: ExecOp,
+) -> ExecDone {
+    run_exec(executor, blocks, op)
+}
+
 /// Exercise the actual append completion boundary with an original prepared fixture frame.
 #[cfg(test)]
 pub(crate) fn run_original_append_for_test<E: Executor, K: BlockStore + ?Sized>(
@@ -1922,7 +1944,8 @@ fn run_exec<E: Executor, K: BlockStore + ?Sized>(
     op: ExecOp,
 ) -> ExecDone {
     let failed = |what: &str| format!("executor panicked in {what}");
-    match op {
+    let timing = audit::WorkerTiming::start(&op);
+    let done = match op {
         ExecOp::Execute {
             block,
             block_hash,
@@ -2065,7 +2088,11 @@ fn run_exec<E: Executor, K: BlockStore + ?Sized>(
             }));
             ExecDone::Rejected
         }
+    };
+    if let Some(timing) = timing {
+        timing.finish(&done);
     }
+    done
 }
 
 /// Gate each physical send, including responses emitted inside a serving operation.

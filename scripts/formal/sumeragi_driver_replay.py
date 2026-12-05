@@ -18,12 +18,14 @@ def replay(
     votes: Path | None = None,
     application: Path | None = None,
     store: Path | None = None,
+    joined: Path | None = None,
 ) -> None:
     cases = [
         (path, "SUMERAGI_LEAN_DRIVER_TRACE", "DriverReplay", "node driver"),
         (votes, "SUMERAGI_LEAN_VOTE_TRACE", "VoteReplay", "received vote"),
         (application, "SUMERAGI_LEAN_APPLY_TRACE", "ApplyReplay", "certified block application"),
         (store, "SUMERAGI_LEAN_STORE_TRACE", "StoreReplay", "Kura storage"),
+        (joined, "SUMERAGI_LEAN_JOINED_TRACE", "JoinedReplay", "joined quorum, storage and Core"),
     ]
     selected = [case for case in cases if case[0] is not None]
     if not selected:
@@ -55,13 +57,16 @@ def main() -> None:
     parser.add_argument("--vote-capture", type=Path, help="recheck a saved incoming vote and QC trace")
     parser.add_argument("--apply-capture", type=Path, help="recheck a saved CommitQC, body and BlockApplied trace")
     parser.add_argument("--store-capture", type=Path, help="recheck a saved Kura append, retry and publication trace")
+    parser.add_argument("--joined-capture", type=Path, help="recheck one proxy-to-Kura-to-Core execution")
     args = parser.parse_args()
-    if any((args.capture, args.vote_capture, args.apply_capture, args.store_capture)):
-        replay(args.capture, False, votes=args.vote_capture, application=args.apply_capture, store=args.store_capture)
+    if any((args.capture, args.vote_capture, args.apply_capture, args.store_capture, args.joined_capture)):
+        replay(args.capture, False, votes=args.vote_capture, application=args.apply_capture,
+               store=args.store_capture, joined=args.joined_capture)
     else:
         with tempfile.TemporaryDirectory(prefix="sumeragi-driver-") as directory:
             replay(Path(directory) / "driver.trace", True, votes=Path(directory) / "votes.trace",
-                   application=Path(directory) / "apply.trace", store=Path(directory) / "store.trace")
+                   application=Path(directory) / "apply.trace", store=Path(directory) / "store.trace",
+                   joined=Path(directory) / "joined.trace")
 
 
 if __name__ == "__main__":

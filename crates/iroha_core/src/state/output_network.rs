@@ -13,6 +13,7 @@ use crate::{
     smartcontracts::ivm::cache::IvmCache,
     state::contract_event_journal::DrainedContractEvents,
     state::network_policy_routes::CapturedNetworkPolicyRoute,
+    sumeragi::lanes::routing::{RootScopeReadScope, with_reused_root_scope_reads},
     tx::{
         AcceptedTransaction, execution_attempt_from_admission_failure,
         rejected_transaction_gas_is_accountable,
@@ -118,10 +119,19 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                 self.state.pipeline.cache_size,
                 self.state.pipeline_ivm_prepared_cache.clone(),
             );
-            for index in order {
-                self.execute_network_source(index, &mut cache)?;
+            let execute = || {
+                for index in order {
+                    self.execute_network_source(index, &mut cache)?;
+                }
+                Ok(())
+            };
+            // Genesis can replace the handshake parameter. Each genesis source must
+            // release its original metadata custody before the next source runs.
+            if genesis.is_some() {
+                execute()
+            } else {
+                with_reused_root_scope_reads(RootScopeReadScope::NetworkExecution, execute)
             }
-            Ok(())
         })();
         if result.is_err() {
             self.failed = true;

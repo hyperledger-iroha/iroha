@@ -38,7 +38,7 @@ pub(super) const RANS_TABLE_RELATIVE_PATH: &str = "codec/rans/tables/rans_seed0.
 pub(super) const NEXUS_STORAGE_BUDGET_BYTES: i64 = 1024 * 1024 * 1024;
 /// Queue capacity for developer workloads.
 const QUEUE_CAPACITY: i64 = 20_000;
-/// Smaller queue for throughput presets, which measure finality rather than backlog.
+/// Queue count for the 10k log throughput presets.
 const PERF_QUEUE_CAPACITY: i64 = 4_096;
 /// Queue time to live.
 const QUEUE_TTL_MS: i64 = 600_000;
@@ -315,25 +315,31 @@ impl Layout<'_> {
                 )])),
             )])),
         );
-        let queue_capacity = if opts.perf_profile.is_some() {
-            PERF_QUEUE_CAPACITY
-        } else {
-            QUEUE_CAPACITY
+        let queue_capacity = match opts.perf_profile {
+            Some(LocalnetPerfProfile::Transfer20k) => 32_768,
+            Some(_) => PERF_QUEUE_CAPACITY,
+            None => QUEUE_CAPACITY,
         };
-        config.insert(
-            "queue".into(),
-            Value::Table(Table::from_iter([
-                ("capacity".to_owned(), Value::Integer(queue_capacity)),
-                (
-                    "capacity_per_user".to_owned(),
-                    Value::Integer(queue_capacity),
-                ),
-                (
-                    "transaction_time_to_live_ms".to_owned(),
-                    Value::Integer(QUEUE_TTL_MS),
-                ),
-            ])),
-        );
+        let mut queue = Table::from_iter([
+            ("capacity".to_owned(), Value::Integer(queue_capacity)),
+            (
+                "capacity_per_user".to_owned(),
+                Value::Integer(queue_capacity),
+            ),
+            (
+                "transaction_time_to_live_ms".to_owned(),
+                Value::Integer(QUEUE_TTL_MS),
+            ),
+        ]);
+        if opts.perf_profile == Some(LocalnetPerfProfile::Transfer20k) {
+            queue.insert(
+                "max_retained_bytes".to_owned(),
+                Value::Integer(i64::from(
+                    iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_RETAINED_BYTES,
+                )),
+            );
+        }
+        config.insert("queue".into(), Value::Table(queue));
         if let Some(workers) = self.storage_workers {
             config.insert(
                 "concurrency".into(),
@@ -404,10 +410,14 @@ impl Layout<'_> {
             let horizon = network_defaults::LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS;
             let (period, resend_ticks) =
                 request.opts.perf_profile.map_or((horizon, 1), |profile| {
-                    network_defaults::benchmark_transaction_gossip(
-                        request.block_cadence_ms,
-                        profile.inputs(),
-                    )
+                    if profile == LocalnetPerfProfile::Transfer20k {
+                        network_defaults::benchmark_paid_transfer_gossip(request.block_cadence_ms)
+                    } else {
+                        network_defaults::benchmark_transaction_gossip(
+                            request.block_cadence_ms,
+                            profile.inputs(),
+                        )
+                    }
                 });
             for (key, value) in [
                 ("transaction_gossip_period_ms", period),

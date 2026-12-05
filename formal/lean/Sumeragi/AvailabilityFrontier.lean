@@ -70,6 +70,24 @@ private theorem count_put {slots : Slots} {s i : Nat} {bytes : Bytes}
         omega
     · simp [putRow, same]
 
+/-- A single new coordinate crosses the readiness threshold exactly when it
+completes the one deficient stripe and all other stripes already suffice. -/
+theorem last_row {g : Shape} {slots : Slots} {s i : Nat} (bytes : Bytes)
+    (stripe : s < g.stripes) (index : i < g.width) (fresh : slots s i = none)
+    (deficit : countRows g.width slots s + 1 = g.k)
+    (others : ∀ t < g.stripes, t ≠ s → g.k ≤ countRows g.width slots t) :
+    ¬ Ready g.stripes g.width g.k slots ∧ Ready g.stripes g.width g.k (putRow slots s i bytes) := by
+  constructor
+  · intro ready
+    have := ready_iff_count.mp ready s stripe
+    omega
+  · apply ready_iff_count.mpr
+    intro t ht
+    rw [count_put fresh]
+    by_cases same : s = t
+    · subst t; simp [index, deficit]
+    · simpa [same] using others t ht (Ne.symm same)
+
 structure Cursor where
   stripe : Nat
   rows : Nat

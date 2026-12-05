@@ -246,6 +246,79 @@ theorem losslessRowService {p src f h g rows body schedule}
   exact ⟨colBound, t, _, arrived,
     ⟨rfl, rfl, rfl, hs, colBound, original.matchesRow s hs i colBound⟩, rfl, rfl⟩
 
+/-- Ordinal at which a retained source sends this coordinate. All systematic
+rows of every stripe precede the first parity row. -/
+def sendOrdinal (g : Shape) (s i : Nat) : Nat :=
+  if i < g.k then s*g.k+i
+  else g.stripes*g.k + s*(g.width-g.k) + (i-g.k)
+
+/-- Both cases are real sends before the one-past-end sentinel. -/
+theorem sendOrdinal_lt {g : Shape} (hk : g.k ≤ g.width) {s i}
+    (hs : s < g.stripes) (hi : i < g.width) : sendOrdinal g s i < g.stripes*g.width := by
+  by_cases data : i < g.k
+  · rw [sendOrdinal, if_pos data]
+    have endStripe := Nat.mul_le_mul_right g.k (show s+1 ≤ g.stripes from hs)
+    have endData := Nat.mul_le_mul_left g.stripes hk
+    rw [Nat.add_mul, Nat.one_mul] at endStripe
+    omega
+  · rw [sendOrdinal, if_neg data]
+    have endStripe := Nat.mul_le_mul_right (g.width-g.k) (show s+1 ≤ g.stripes from hs)
+    rw [Nat.add_mul, Nat.one_mul] at endStripe
+    have endStream := Nat.mul_add g.stripes g.k (g.width-g.k)
+    rw [show g.k + (g.width-g.k) = g.width by omega] at endStream
+    omega
+
+theorem cursor_at_sendOrdinal {g : Shape} (hk : 0 < g.k) (hp : g.k < g.width)
+    {s i} (hs : s < g.stripes) (hi : i < g.width) :
+    cursor g.k (g.width-g.k) g.stripes (sendOrdinal g s i) = s*g.width+i := by
+  have width : g.k+(g.width-g.k) = g.width := by omega
+  by_cases data : i < g.k
+  · simpa only [sendOrdinal, if_pos data, width] using
+      (systematicRow (p := g.width-g.k) hk (by omega) hs data)
+  · have row := parityRow (d := g.k) (p := g.width-g.k) hk (by omega) hs
+      (j := i-g.k) (by omega)
+    simp only [sendOrdinal, if_neg data, row, width]
+    omega
+
+/-- Each requester can lose different send ordinals. In each stripe at most
+its parity count may be lost. The remaining sends reach a funded receiver
+turn carrying the source's actual row. Delay, duplication and order are free. -/
+def BoundedRowLoss (src : Source) (g : Shape) (rows : WordRows)
+    (schedule : Nat → Progress.Turn) : Prop :=
+  ∃ lost : Nat → Bool, ∀ s < g.stripes,
+    (List.range g.width).countP (fun i => lost (sendOrdinal g s i)) ≤ g.width-g.k ∧
+    ∀ i < g.width, lost (sendOrdinal g s i) = false → ∃ t, schedule t = .row
+      (chunkAt src g rows (cursor g.k (g.width-g.k) g.stripes (sendOrdinal g s i))) true
+
+/-- Counting loss over the native sender's two passes supplies the receiver's
+distinct, authenticated row threshold even when systematic rows are lost. -/
+theorem boundedLossRowService {p src f h g rows body schedule}
+    (layout : 0 < g.k ∧ g.k < g.width) (original : Progress.Original p f h g rows body)
+    (service : BoundedRowLoss src g rows schedule) : Progress.RowService p src f g schedule := by
+  obtain ⟨lost, service⟩ := service
+  intro s hs
+  obtain ⟨budget, arrived⟩ := service s hs
+  let omitted := fun i => lost (sendOrdinal g s i)
+  let indices := (List.range g.width).filter fun i => !omitted i
+  have count := List.length_eq_countP_add_countP omitted (l := List.range g.width)
+  change (List.range g.width).countP omitted ≤ g.width-g.k at budget
+  have enough : g.k ≤ indices.length := by
+    dsimp only [indices]
+    rw [← List.countP_eq_length_filter]
+    simp only [List.length_range, Bool.not_eq_true, Bool.decide_eq_false] at count
+    have hk := layout.2
+    omega
+  refine ⟨indices, List.nodup_range.filter _, enough, ?_⟩
+  intro i member
+  obtain ⟨inRange, delivered⟩ := List.mem_filter.mp member
+  have hi := List.mem_range.mp inRange
+  obtain ⟨t, row⟩ := arrived i hi (by simpa [omitted] using delivered)
+  rw [cursor_at_sendOrdinal layout.1 layout.2 hs hi] at row
+  have stripe : (s*g.width+i) / g.width = s := by
+    rw [Nat.mul_comm s g.width, Nat.mul_add_div (by omega), Nat.div_eq_of_lt hi, Nat.add_zero]
+  simp only [chunkAt, stripe, column s g.width i hi] at row
+  exact ⟨hi, t, _, row, ⟨rfl, rfl, rfl, hs, hi, original.matchesRow s hs i hi⟩, rfl, rfl⟩
+
 /-- After a non-genesis CommitQC, a live quorum contains a correct historical
 holder. If its original codeword remains available for lossless systematic repair
 to the requesting peers, all of them acquire exactly that payload by a common cut.

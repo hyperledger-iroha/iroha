@@ -6,6 +6,10 @@ on:
   pull_request:
     paths:
       - "formal/lean/**"
+      - "ci/install_pinned_lean.sh"
+      - "ci/sumeragi_last_row.sh"
+      - "scripts/tests/sumeragi_last_row_ci_test.py"
+      - ".github/workflows/nightly_sumeragi_soak.yml"
       - "scripts/formal/isi_catalog.py"
       - "scripts/formal/isi_conformance.py"
       - "scripts/formal/parliament_*.py"
@@ -18,6 +22,16 @@ on:
       - "scripts/formal/sumeragi_contract.py"
       - "scripts/formal/sumeragi_replay.py"
       - "scripts/formal/sumeragi_driver_refinement.py"
+      - "scripts/formal/sumeragi_reducer_refinement.py"
+      - "scripts/formal/sumeragi_*_mir.py"
+      - "scripts/formal/sumeragi_commit_route_ir.py"
+      - "scripts/formal/sumeragi_commit_height_ir.py"
+      - "scripts/formal/sumeragi_input_ir.py"
+      - "pytests/scripts/sumeragi_*_mir_test.py"
+      - "pytests/scripts/sumeragi_commit_route_ir_test.py"
+      - "pytests/scripts/conftest.py"
+      - "pytests/scripts/sumeragi_commit_height_ir_test.py"
+      - "pytests/scripts/sumeragi_input_ir_test.py"
       - "scripts/formal/sumeragi_kura_*_rules.py"
       - "scripts/formal/sumeragi_driver_replay.py"
       - "pytests/scripts/sumeragi_driver_refinement_test.py"
@@ -29,14 +43,32 @@ on:
       - "crates/iroha_crypto/src/lib.rs"
       - "crates/iroha_crypto/src/hash.rs"
       - "scripts/formal/sumeragi_availability_replay.py"
+      - "scripts/formal/sumeragi_daemon_replay.py"
+      - "pytests/scripts/sumeragi_daemon_replay_test.py"
+      - "docs/validation/sumeragi_rs16_daemon/optimized_measurement.json"
       - "scripts/formal/sumeragi_availability_refinement.py"
       - "pytests/scripts/sumeragi_availability_refinement_test.py"
+      - "scripts/formal/sumeragi_avx2_refinement.py"
+      - "pytests/scripts/sumeragi_avx2_refinement_test.py"
+      - "scripts/formal/sumeragi_neon_refinement.py"
+      - "pytests/scripts/sumeragi_neon_refinement_test.py"
+      - "scripts/formal/sumeragi_scalar_refinement.py"
+      - "pytests/scripts/sumeragi_scalar_refinement_test.py"
+      - "scripts/formal/sumeragi_return_refinement.py"
+      - "pytests/scripts/sumeragi_return_refinement_test.py"
+      - "scripts/formal/sumeragi_workspace_refinement.py"
+      - "scripts/formal/sumeragi_encoder_refinement.py"
+      - "pytests/scripts/sumeragi_encoder_refinement_test.py"
+      - "pytests/scripts/sumeragi_workspace_refinement_test.py"
       - "scripts/formal/sumeragi_weight_refinement.py"
       - "pytests/scripts/sumeragi_weight_refinement_test.py"
       - "pytests/scripts/sumeragi_weight_kernel_test.py"
       - "scripts/formal/sumeragi_kernel_refinement.py"
       - "pytests/scripts/sumeragi_kernel_refinement_test.py"
       - "pytests/scripts/sumeragi_kernel_lookup_test.py"
+      - "scripts/formal/sumeragi_field_refinement.py"
+      - "pytests/scripts/sumeragi_field_refinement_test.py"
+      - "pytests/scripts/sumeragi_field_arithmetic_test.py"
       - "pytests/scripts/sumeragi_availability_replay_test.py"
       - "scripts/formal/sumeragi_signing_refinement.py"
       - "scripts/formal/sumeragi_rust_source.py"
@@ -45,6 +77,9 @@ on:
       - "scripts/formal/sumeragi_pacemaker_ir.py"
       - "scripts/formal/rust_text.py"
       - "rust-toolchain.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/config.toml"
       - "pytests/scripts/sumeragi_signing_refinement_test.py"
       - "pytests/scripts/sumeragi_timeout_refinement_test.py"
       - "pytests/scripts/sumeragi_arithmetic_ir_test.py"
@@ -73,6 +108,8 @@ on:
       - "crates/iroha_data_model/tests/grouped/group_01.rs"
       - "crates/kotodama_verify/**"
       - "crates/iroha_sumeragi/**"
+      - "crates/iroha_allocation/src/**"
+      - "crates/iroha_allocation/Cargo.toml"
       - "crates/norito/src/**"
       - "crates/norito_derive/src/**"
       - "crates/iroha_primitives/Cargo.toml"
@@ -107,16 +144,7 @@ jobs:
       - &install_pinned_lean
         name: Install the pinned Lean toolchain
         shell: bash
-        run: |
-          set -euo pipefail
-          version="$(sed -E 's/^leanprover\/lean4:v//' formal/lean/lean-toolchain)"
-          archive="lean-${version}-linux"
-          curl --fail --location --silent --show-error --output "$RUNNER_TEMP/${archive}.tar.zst" \
-            "https://github.com/leanprover/lean4/releases/download/v${version}/${archive}.tar.zst"
-          echo "$(tr -d '\n' < formal/lean/lean-toolchain.sha256)  $RUNNER_TEMP/${archive}.tar.zst" | sha256sum --check -
-          mkdir -p "$RUNNER_TEMP/lean"
-          tar --zstd -xf "$RUNNER_TEMP/${archive}.tar.zst" -C "$RUNNER_TEMP/lean" --strip-components=1
-          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+        run: bash ci/install_pinned_lean.sh
       - name: Check SORA Parliament decisions through governed runtime activation
         working-directory: formal/lean
         run: |
@@ -131,12 +159,18 @@ jobs:
           lake build Sumeragi
           lake env leanchecker Sumeragi
           lake env lean --run tools/SumeragiConformance.lean --check
+          lake env lean --run tools/AvailabilityFieldTables.lean
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           shared-key: sumeragi-formal-replay
       - name: Rebuild SORA Parliament and runtime upgrade Rust refinement evidence
         run: python3 -B scripts/formal/parliament_rust_refinement.py --check
+      - name: Check compiled Sumeragi reducer, commit routing and driver input handling
+        run: |
+          python3 -B scripts/formal/sumeragi_reducer_refinement.py --check
+          python3 -B scripts/formal/sumeragi_input_ir.py --check
+          python3 -B scripts/formal/sumeragi_commit_route_ir.py --check
       - name: Match the proved signing rules to the Rust methods
         run: python3 -B scripts/formal/sumeragi_signing_refinement.py --check
       - name: Match the proved timeout table and Tick decisions to Rust
@@ -147,11 +181,27 @@ jobs:
         run: python3 -B scripts/formal/sumeragi_replay.py
       - name: Check native DA row admission and reconstruction readiness against Lean
         run: python3 -B scripts/formal/sumeragi_availability_refinement.py --check
+      - name: Replay the observer daemon's recorded last-row admissions
+        run: python3 -B scripts/formal/sumeragi_daemon_replay.py
+      - name: Check the AVX2 and NEON RS16 intrinsics
+        run: |
+          python3 -B scripts/formal/sumeragi_avx2_refinement.py --check
+          python3 -B scripts/formal/sumeragi_neon_refinement.py --check
+      - name: Check the portable RS16 destination writes
+        run: python3 -B scripts/formal/sumeragi_scalar_refinement.py --check
+      - name: Check compact RS16 decoder return and byte ranges
+        run: python3 -B scripts/formal/sumeragi_return_refinement.py --check
+      - name: Check compact RS16 workspace partitioning
+        run: python3 -B scripts/formal/sumeragi_workspace_refinement.py --check
+      - name: Check the funded compact RS16 producer and parity kernel calls
+        run: python3 -B scripts/formal/sumeragi_encoder_refinement.py --check
       - name: Check the RS16 weight workspace against the Lean index rules
         run: python3 -B scripts/formal/sumeragi_weight_refinement.py --check
       - name: Match RS16 scalar product tables and lookup indices to Rust
         run: python3 -B scripts/formal/sumeragi_kernel_refinement.py --check
-      - name: Check the reducer and native driver persistence path
+      - name: Match RS16 field tables and interpolation coefficients to Rust
+        run: python3 -B scripts/formal/sumeragi_field_refinement.py --check
+      - name: Check reducer, driver persistence and DA/RBC completion queues
         run: python3 -B scripts/formal/sumeragi_driver_refinement.py --check
       - name: Compare Rust committee and leader rules with Lean
         run: cargo test --locked -p iroha_sumeragi --features sim --test lean_conformance
@@ -181,16 +231,24 @@ jobs:
       - name: Exercise the checkers' rejection controls
         run: |
           python3 -m pip install --disable-pip-version-check pytest
+          python3 -B -m pytest -q scripts/tests/sumeragi_last_row_ci_test.py
           python3 -B -m pytest -q pytests/scripts/parliament_*_test.py
           python3 -B -m pytest -q pytests/scripts/isi_catalog_test.py pytests/scripts/isi_conformance_test.py
           python3 -B -m pytest -q scripts/fastpq/tests/test_deep_hiding_candidate.py -k current_q77_full_closure
           python3 -B -m pytest -q pytests/scripts/sumeragi_signing_refinement_test.py pytests/scripts/sumeragi_arithmetic_ir_test.py pytests/scripts/sumeragi_pacemaker_ir_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_timeout_refinement_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_*_mir_test.py pytests/scripts/sumeragi_commit_height_ir_test.py pytests/scripts/sumeragi_input_ir_test.py pytests/scripts/sumeragi_commit_route_ir_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_driver_refinement_test.py pytests/scripts/sumeragi_driver_replay_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_availability_replay_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_daemon_replay_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_availability_refinement_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_avx2_refinement_test.py pytests/scripts/sumeragi_neon_refinement_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_scalar_refinement_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_return_refinement_test.py pytests/scripts/sumeragi_workspace_refinement_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_encoder_refinement_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_weight_refinement_test.py pytests/scripts/sumeragi_weight_kernel_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_kernel_refinement_test.py pytests/scripts/sumeragi_kernel_lookup_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_field_refinement_test.py pytests/scripts/sumeragi_field_arithmetic_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_replay_test.py pytests/scripts/sumeragi_contract_test.py pytests/scripts/fastpq_amx_contract_test.py
   conformance:
     runs-on: ubuntu-24.04

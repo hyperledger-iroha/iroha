@@ -939,7 +939,7 @@ enum PublicationPhase {
     },
     /// Each successful encoding remains owned while a later allocation is refused.
     EncodingCertificate {
-        valid: ValidBlock,
+        valid: WitnessedBlock,
         preimage: iroha_allocation::ChargedBuffer<u8>,
         header_wire: Option<iroha_allocation::ChargedBuffer<u8>>,
         qc_wire: Option<iroha_allocation::ChargedBuffer<u8>>,
@@ -949,7 +949,7 @@ enum PublicationPhase {
     },
     /// All four original byte allocations await shared-control admission.
     Certifying {
-        valid: ValidBlock,
+        valid: WitnessedBlock,
         parts: Option<iroha_data_model::block::ChargedCertificateParts>,
         qc: Qc,
         refusal: Option<iroha_data_model::block::CertificateAdmissionError>,
@@ -958,6 +958,7 @@ enum PublicationPhase {
         hashes: Vec<iroha_crypto::HashOf<TransactionEntrypoint>>,
         committed: CommittedBlock,
         staged: StagedBlock,
+        prepared_wire: PreparedWireIdentity,
         qc: Qc,
         state_events: Option<Vec<EventBox>>,
     },
@@ -965,6 +966,7 @@ enum PublicationPhase {
     Consuming,
     Published {
         staged: StagedBlock,
+        prepared_wire: PreparedWireIdentity,
         qc: Qc,
     },
 }
@@ -977,6 +979,8 @@ mod prepare_admission;
 #[path = "executor/prepare_admission_tests.rs"]
 mod prepare_admission_tests;
 mod proposal_publication;
+pub(super) mod witnessed_block;
+use witnessed_block::{PreparedWireIdentity, WitnessedBlock};
 pub(crate) mod publication;
 mod replay;
 
@@ -990,6 +994,7 @@ struct QuarantineContext {
 }
 
 mod payload_owner;
+mod proposal_sizing;
 use payload_owner::{CompletedPayload, OriginalPayloadScope};
 
 struct GlobalPayloadSource {
@@ -1247,6 +1252,7 @@ fn check_progress_clock(
 }
 
 struct Worker<'s> {
+    proposal_sizing: proposal_sizing::ProposalSizing,
     proposal_reads: Option<(payload_owner::ProposalReadRequest, lanes::ProposalReadScope)>,
     payload_build: Option<GlobalPayloadBuild>,
     assembly_parent_service: Option<(
@@ -1294,6 +1300,7 @@ impl Drop for Worker<'_> {
 fn run(context: &ExecutorContext, requests: &mpsc::Receiver<Request>) {
     let state = Arc::clone(&context.state);
     let mut worker = Worker {
+        proposal_sizing: Default::default(),
         proposal_reads: None,
         incoming_lane_reads: None,
         payload_build: None,
@@ -1631,7 +1638,26 @@ impl<'s> Worker<'s> {
             );
             return Ok(None);
         }
+        // Time only fresh speculative work. Cached verdicts return above, while finishing
+        // and decode retries can skip expensive stages and would understate the cost.
+        let started = (!certified
+            && self
+                .finishing
+                .as_ref()
+                .is_none_or(|old| old.block_hash != block_hash)
+            && self
+                .signature_decode
+                .as_ref()
+                .is_none_or(|old| old.block_hash != block_hash))
+        .then(std::time::Instant::now);
         let executed = self.run_execution(block, block_hash, certified)?;
+        if let (Some(started), Some(_), Some(live)) = (started, executed, self.live.as_ref())
+            && let PublicationPhase::Executed { valid, .. } = &live.phase
+            && valid.as_ref().lane_merge().is_none()
+        {
+            self.proposal_sizing
+                .observe(valid.as_ref().network_entrypoint_count(), started.elapsed());
+        }
         let admission = self
             .live
             .as_ref()
@@ -3180,11 +3206,13 @@ impl<'s> Worker<'s> {
         match &live.phase {
             PublicationPhase::Prepared {
                 staged,
+                prepared_wire,
                 qc: original,
                 ..
             }
             | PublicationPhase::Published {
                 staged,
+                prepared_wire,
                 qc: original,
             } => {
                 if original != qc {
@@ -3192,7 +3220,9 @@ impl<'s> Worker<'s> {
                         "prepared certificate cannot be replaced".into(),
                     ));
                 }
-                self.context.staging.stage(staged.clone());
+                self.context
+                    .staging
+                    .stage_prepared(staged.clone(), prepared_wire);
                 return Ok(Some(live.result));
             }
             PublicationPhase::Consuming => {
@@ -3217,32 +3247,18 @@ impl<'s> Worker<'s> {
             return Ok(Some(live.result));
         }
         let budget = self.state.ivm_execution_budget();
-        if let PublicationPhase::Executed { valid, .. } = &live.phase {
-            live.overlay
-                .as_ref()
-                .ok_or_else(|| {
-                    PublicationError::Retryable("original pending overlay was consumed".into())
-                })?
-                .verify_sumeragi_execution_witness(
-                    valid.as_ref(),
-                    live.witness
-                        .as_ref()
-                        .ok_or_else(|| {
-                            PublicationError::RecoveryRequired(
-                                "original witness disappeared before publication".into(),
-                            )
-                        })?
-                        .wire(),
-                )
-                .map_err(PublicationError::Retryable)?;
-        }
-        live.telemetry_origin = Some(origin);
         if matches!(live.phase, PublicationPhase::Executed { .. }) {
-            let PublicationPhase::Executed { valid, preimage } =
-                std::mem::replace(&mut live.phase, PublicationPhase::Consuming)
-            else {
-                unreachable!("original executed phase")
-            };
+            let overlay = live.overlay.as_ref().ok_or_else(|| {
+                PublicationError::Retryable("original pending overlay was consumed".into())
+            })?;
+            let witness = live.witness.as_ref().ok_or_else(|| {
+                PublicationError::RecoveryRequired(
+                    "original witness disappeared before publication".into(),
+                )
+            })?;
+            let (valid, preimage) =
+                WitnessedBlock::verify(&mut live.phase, overlay, witness.wire())
+                    .map_err(PublicationError::Retryable)?;
             live.phase = PublicationPhase::EncodingCertificate {
                 valid,
                 preimage,
@@ -3253,6 +3269,7 @@ impl<'s> Worker<'s> {
                 refusal: None,
             };
         }
+        live.telemetry_origin = Some(origin);
         if let PublicationPhase::EncodingCertificate {
             header_wire,
             qc_wire,
@@ -3347,10 +3364,7 @@ impl<'s> Worker<'s> {
         // Move the original graph once. Staging is an inline immutable handle; every reader
         // retains this same physically funded control and independently checked certificate.
         // TODO: finish admission of the graph's nested execution/decode allocations.
-        let committed = valid
-            .with_commit_certificate(certificate)
-            .commit_unchecked(shell)
-            .unpack(|event| live.events.push(event.into()));
+        let (committed, prepared_wire) = valid.certify(certificate, shell, &mut live.events);
         let staged = StagedBlock {
             block_hash,
             executed: committed.shared().clone(),
@@ -3365,10 +3379,11 @@ impl<'s> Worker<'s> {
             hashes,
             committed,
             staged: staged.clone(),
+            prepared_wire: prepared_wire.clone(),
             qc: qc.clone(),
             state_events: None,
         };
-        self.context.staging.stage(staged);
+        self.context.staging.stage_prepared(staged, &prepared_wire);
         Ok(Some(live.result))
     }
 
@@ -3526,6 +3541,7 @@ impl<'s> Worker<'s> {
                     .wire(),
                 certificate,
                 native_execution,
+                self.context.staging.appended_identity(staged),
             )?;
             self.recovery =
                 Some("finalizing original metadata; recovery required on failure".into());
@@ -3567,6 +3583,7 @@ impl<'s> Worker<'s> {
             hashes,
             committed,
             staged,
+            prepared_wire,
             qc,
             ..
         } = std::mem::replace(&mut live.phase, PublicationPhase::Consuming)
@@ -3594,7 +3611,11 @@ impl<'s> Worker<'s> {
                 .chain(state_events)
                 .collect(),
         });
-        live.phase = PublicationPhase::Published { staged, qc };
+        live.phase = PublicationPhase::Published {
+            staged,
+            prepared_wire,
+            qc,
+        };
         self.recovery = None;
         self.finish_commit()
     }
@@ -3929,10 +3950,11 @@ impl<'s> Worker<'s> {
         // One reading governs FIFO filtering, final SCCP recheck and payload assembly.
         // Retries of a retained original never replace its already authenticated time.
         let proposed_time = self.context.time_source.now();
-        let mut selected = match payload::select(
+        let mut selected = match payload::select_with_input_limit(
             &current_view,
             queue,
             max_bytes.saturating_sub(PAYLOAD_OVERHEAD),
+            self.proposal_sizing.input_limit(exec_budget_ms),
             &merges,
             proposed_time,
         ) {

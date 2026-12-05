@@ -420,6 +420,7 @@ fn finish_genesis(
             &witness,
             &certificate,
             authorization,
+            None,
         )
         .map_err(|error| match error {
             crate::execution_attempt::ExecutionAttemptError::Rejected(reason) => {

@@ -276,6 +276,7 @@ fn with_worker_chain_erased(
         schedule,
     );
     let mut worker = Worker {
+        proposal_sizing: Default::default(),
         proposal_reads: None,
         incoming_lane_reads: None,
         payload_build: None,
@@ -1177,6 +1178,123 @@ fn prepared_block_moves_original_graph_and_rejects_replaced_shared_control() {
         assert_eq!(worker.state.committed_height(), 1);
         assert!(worker.live.as_ref().unwrap().overlay.is_some());
         assert!(events.try_recv().is_err());
+    });
+}
+
+#[test]
+fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_durable_append() {
+    use iroha_data_model::block::SharedSignedBlock;
+    use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+
+    with_worker(|chain, worker, blocks, _| {
+        let (body, qc) = executed(chain, worker);
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        let PublicationPhase::Prepared {
+            staged,
+            prepared_wire,
+            ..
+        } = &worker.live.as_ref().unwrap().phase
+        else {
+            panic!("original prepared owner");
+        };
+        let measured = staged.executed.executed_block_wire_identity().unwrap();
+        assert_eq!(prepared_wire.for_block(&staged.executed), Some(measured));
+        let independent = SharedSignedBlock::reserve(&worker.state.ivm_execution_budget())
+            .unwrap()
+            .initialize(staged.executed.as_ref().clone());
+        assert_eq!(
+            independent.executed_block_wire_identity().unwrap(),
+            measured
+        );
+        assert_eq!(prepared_wire.for_block(&independent), None);
+        norito::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+            || assert_eq!(prepared_wire.for_block(&staged.executed), None),
+        );
+        with_bounded_encode_work(
+            EncodeWorkLimits {
+                max_frame_bytes: 4096,
+                max_byte_visits: 4096,
+                max_operations: 4096,
+                max_depth: 64,
+            },
+            || {
+                assert_eq!(prepared_wire.for_block(&staged.executed), None);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        // Only the wire identity distinguishes this change to result metadata:
+        // the signed proposal, certificate and both Merkle commitments still match.
+        let mut changed = staged.executed.as_ref().clone();
+        changed
+            .set_execution_outputs(
+                changed.execution_outputs().to_vec(),
+                changed.committed_fragment_count().unwrap() + 1,
+                changed.fastpq_transcripts().clone(),
+                changed.axt_envelopes().unwrap_or_default().to_vec(),
+                changed.axt_policy_snapshot().cloned().unwrap_or_default(),
+                changed
+                    .axt_transitioned_dataspaces()
+                    .cloned()
+                    .unwrap_or_default(),
+                &iroha_data_model::block::output_budget::ExecutionOutputLimits {
+                    max_outputs: u32::MAX,
+                    max_output_bytes: u64::MAX,
+                    max_total_output_bytes: u64::MAX,
+                    max_executed_wire_bytes: u64::MAX,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            changed.commit_certificate(),
+            staged.executed.commit_certificate()
+        );
+        assert_eq!(
+            changed.output_merkle_commitment(),
+            staged.executed.output_merkle_commitment()
+        );
+        assert_eq!(changed.header(), staged.executed.header());
+        assert_ne!(changed.executed_block_wire_identity().unwrap(), measured);
+        let substituted = StagedBlock {
+            block_hash: qc.block_hash,
+            executed: SharedSignedBlock::reserve(&worker.state.ivm_execution_budget())
+                .unwrap()
+                .initialize(changed),
+        };
+        let staging = worker.context.staging.clone();
+        staging.stage_prepared(substituted.clone(), prepared_wire);
+        assert!(
+            blocks
+                .append(&body, &qc)
+                .unwrap_err()
+                .to_string()
+                .contains("executed block differs from its certified result commitment")
+        );
+        assert!(staging.appended_identity(&substituted).is_none());
+
+        // A prepare retry restores the original owner even after independent staging.
+        staging.stage(StagedBlock {
+            block_hash: qc.block_hash,
+            executed: independent,
+        });
+        assert!(!SharedSignedBlock::ptr_eq(
+            &staging.get(&qc.block_hash).unwrap().executed,
+            &staged.executed
+        ));
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        let restored = staging.get(&qc.block_hash).unwrap();
+        assert!(staging.appended_identity(&restored).is_none());
+        blocks.append(&body, &qc).unwrap();
+        let durable = staging.appended_identity(&restored).unwrap();
+        assert_eq!(durable.measurement().1, measured);
+        assert!(SharedSignedBlock::ptr_eq(
+            durable.measurement().0,
+            &restored.executed
+        ));
+        worker.commit(&body, &qc).unwrap();
+        assert_eq!(worker.state.committed_height(), 2);
     });
 }
 

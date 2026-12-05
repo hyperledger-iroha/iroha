@@ -222,6 +222,8 @@ pub struct LocalnetOptions {
     /// Optional signed-genesis block cadence override in milliseconds.
     /// If unset, localnet uses a one-second cadence.
     pub block_cadence_ms: Option<u64>,
+    /// Optional epoch length to commit in both signed NPoS genesis parameters.
+    pub npos_epoch_blocks: Option<std::num::NonZeroU64>,
     /// Consensus mode to commit in signed genesis.
     pub consensus_mode: SumeragiConsensusMode,
 }
@@ -322,6 +324,7 @@ pub(crate) fn prepare_localnet_at(
     use crate::managed::{Error, ManagedContext, ManagedPeer, PreparedLocalnet};
     let opts = LocalnetOptions {
         perf_profile: None,
+        npos_epoch_blocks: None,
         peers: NonZeroU16::new(MANAGED_PEERS).expect("managed peer count is nonzero"),
         seed: None,
         bind_host: "127.0.0.1".into(),
@@ -429,6 +432,12 @@ impl<'a> Request<'a> {
             is_valid_committee_size(usize::from(peers)),
             "`--peers` ({peers}) must form an exact Sumeragi 3f+1 validator committee in the supported range 4..={MAX_VALIDATORS_PER_HEIGHT}"
         );
+        if let Some(epoch) = opts.npos_epoch_blocks {
+            ensure!(
+                opts.consensus_mode == SumeragiConsensusMode::Npos && epoch.get() >= 3,
+                "`--npos-epoch-blocks` requires NPoS consensus and at least three blocks"
+            );
+        }
         if let Some(profile) = opts.perf_profile {
             ensure!(
                 opts.consensus_mode == profile.consensus_mode(),

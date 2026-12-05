@@ -29,6 +29,11 @@ private theorem mulXBits_xor (x y : BitVec 16) :
   cases hx : x.getLsbD 15 <;> cases hy : y.getLsbD 15 <;>
     simp [BitVec.xor_assoc, BitVec.xor_comm, xor_left_comm]
 
+/-- Polynomial reduction by one bit is linear on the native word representation. -/
+theorem mulX_xor (a b : UInt16) : Codec.mulX (a ^^^ b) = Codec.mulX a ^^^ Codec.mulX b := by
+  apply UInt16.toBitVec_inj.mp
+  simp only [UInt16.toBitVec_xor, mulX_bits, mulXBits_xor]
+
 private def spread (shift : Nat) (word : BitVec 16) := word ^^^ (word <<< shift)
 
 private theorem spread_xor (n : Nat) (x y : BitVec 16) :
