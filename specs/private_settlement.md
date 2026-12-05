@@ -756,10 +756,17 @@ once.
 
 A record is **unbound** while it charges its sponsor's quota. Only certified
 evidence ends the charge: a verified Prepare certificate persisted for the
-record, or the committed global receipt that finalized it. Provisional
-records, `Collecting` and `Audited` records, `Prepared` records that hold only
-this node's own Prepare vote, and terminal records that never received a
-Prepare certificate are unbound. A local vote is not evidence: otherwise a
+record, or the committed global receipt that finalized it. A validator that
+signed a share but missed promotion keeps only the provisional record; when
+the committed receipt binds that record's exact material (the final manifest
+with its availability-certificate digests cleared equals the provisional
+manifest, which commits the leg's payload digest, and the receipt's leg delta
+and committee authority match), the finality worker writes the receipt's
+digest into the record as an accounting-only marker. The marker ends the
+charge; the record keeps its bytes and signed retention, and open rebuilds the
+release from it. Other provisional records, `Collecting` and `Audited`
+records, `Prepared` records that hold only this node's own Prepare vote, and
+terminal records that never received a Prepare certificate are unbound. A local vote is not evidence: otherwise a
 sponsor could free its quota with votes that never form a certificate. A
 record is **live** while it is provisional or nonterminal; only live records
 can still grow. The store keeps two counts:

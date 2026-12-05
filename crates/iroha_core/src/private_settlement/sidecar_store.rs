@@ -746,7 +746,9 @@ pub struct PrivateSettlementPublicBundleStatusV1 {
     pub durable_legs: u8,
 }
 
-/// Allowlisted nonterminal record selected for one bounded reconciliation pass.
+/// Allowlisted record selected for one bounded reconciliation pass: a
+/// nonterminal certified record, or an unpromoted provisional record whose
+/// sponsor charge is still open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrivateSettlementReconciliationCandidateV1 {
     /// Content address of the encrypted local leg.
@@ -755,8 +757,8 @@ pub struct PrivateSettlementReconciliationCandidateV1 {
     pub bundle_id: Hash,
     /// Manifest expiry height used for marker-free authoritative expiry.
     pub expiry_height: u64,
-    /// Current durable local lifecycle.
-    pub lifecycle: PrivateSettlementSidecarLifecycleV1,
+    /// Current durable local lifecycle; `None` for a provisional record.
+    pub lifecycle: Option<PrivateSettlementSidecarLifecycleV1>,
 }
 
 /// One deterministic bounded page of nonterminal local records.
@@ -871,6 +873,11 @@ struct DurablePrivateSettlementProvisionalSidecarV1 {
     version: u8,
     material: PrivateSettlementProvisionalLegMaterialV1,
     stored_at_height: u64,
+    /// Digest of the committed receipt that finalized this exact material,
+    /// written when this validator kept only the provisional record. It is
+    /// an accounting-only marker: it ends the sponsor charge, and the record
+    /// keeps its bytes and signed retention.
+    sponsor_charge_release: Option<Hash>,
 }
 
 impl DurablePrivateSettlementProvisionalSidecarV1 {
@@ -880,6 +887,7 @@ impl DurablePrivateSettlementProvisionalSidecarV1 {
             version: PROVISIONAL_RECORD_VERSION_V1,
             material,
             stored_at_height,
+            sponsor_charge_release: None,
         }
     }
 
@@ -888,6 +896,7 @@ impl DurablePrivateSettlementProvisionalSidecarV1 {
             || self.version != PROVISIONAL_RECORD_VERSION_V1
             || self.stored_at_height < self.material.manifest.authority_context_height
             || self.stored_at_height > self.material.manifest.expiry_height
+            || self.sponsor_charge_release == Some(Hash::prehashed([0; Hash::LENGTH]))
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
         }
@@ -1184,7 +1193,10 @@ struct IndexedPrivateSettlementProvisionalSidecarV1 {
     bundle_id: Hash,
     leg_ordinal: u8,
     sponsor: AccountId,
+    expiry_height: u64,
     retention_until_height: u64,
+    /// A committed receipt for this exact material ended the sponsor charge.
+    charge_released: bool,
 }
 
 /// One new upload holding quota and capacity while its proof verifies.
@@ -2285,10 +2297,14 @@ impl PrivateSettlementFileSidecarStoreV1 {
 
     /// Enumerate one deterministic bounded page of nonterminal local records.
     ///
-    /// The projection contains only opaque public identifiers and lifecycle
-    /// metadata. It never decodes or returns proof, capsule, policy, or account
-    /// material. The cursor advances across terminal records as well, ensuring
-    /// a bounded full-store pass even when most records are already complete.
+    /// Certified and provisional records are visited in one digest order; a
+    /// candidate is a nonterminal certified record or a provisional record
+    /// whose sponsor charge is still open, which a matching committed receipt
+    /// can end. The projection contains only opaque public identifiers and
+    /// lifecycle metadata. It never decodes or returns proof, capsule, policy,
+    /// or account material. The cursor advances across terminal and released
+    /// records as well, ensuring a bounded full-store pass even when most
+    /// records are already complete.
     ///
     /// # Errors
     ///
@@ -2307,24 +2323,55 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         ensure_healthy_v1(&state)?;
         let lower = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-        let mut rows = state.index.range((lower, std::ops::Bound::Unbounded));
+        let mut certified = state
+            .index
+            .range((lower, std::ops::Bound::Unbounded))
+            .peekable();
+        let mut provisional = state
+            .provisional_index
+            .range((lower, std::ops::Bound::Unbounded))
+            .peekable();
         let mut candidates = Vec::with_capacity(limit);
         let mut last_visited = None;
         for _ in 0..limit {
-            let Some((payload_digest, metadata)) = rows.next() else {
-                break;
+            // A digest names a certified or a provisional record, never both.
+            let take_certified = match (certified.peek(), provisional.peek()) {
+                (Some((certified_digest, _)), Some((provisional_digest, _))) => {
+                    certified_digest < provisional_digest
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
             };
-            last_visited = Some(*payload_digest);
-            if !metadata.lifecycle.is_terminal() {
-                candidates.push(PrivateSettlementReconciliationCandidateV1 {
-                    payload_digest: *payload_digest,
-                    bundle_id: metadata.bundle_id,
-                    expiry_height: metadata.expiry_height,
-                    lifecycle: metadata.lifecycle,
-                });
+            if take_certified {
+                let Some((payload_digest, metadata)) = certified.next() else {
+                    break;
+                };
+                last_visited = Some(*payload_digest);
+                if !metadata.lifecycle.is_terminal() {
+                    candidates.push(PrivateSettlementReconciliationCandidateV1 {
+                        payload_digest: *payload_digest,
+                        bundle_id: metadata.bundle_id,
+                        expiry_height: metadata.expiry_height,
+                        lifecycle: Some(metadata.lifecycle),
+                    });
+                }
+            } else {
+                let Some((payload_digest, metadata)) = provisional.next() else {
+                    break;
+                };
+                last_visited = Some(*payload_digest);
+                if !metadata.charge_released {
+                    candidates.push(PrivateSettlementReconciliationCandidateV1 {
+                        payload_digest: *payload_digest,
+                        bundle_id: metadata.bundle_id,
+                        expiry_height: metadata.expiry_height,
+                        lifecycle: None,
+                    });
+                }
             }
         }
-        let next_cursor = if rows.next().is_some() {
+        let next_cursor = if certified.peek().is_some() || provisional.peek().is_some() {
             last_visited
         } else {
             None
@@ -3091,6 +3138,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
         if receipt.is_some() && abort.is_some() {
             return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
         }
+        if let Some(outcome) =
+            self.release_provisional_charge_v1(digest, receipt, authoritative_height)?
+        {
+            return Ok(outcome);
+        }
         let (receipt, abort) = if receipt.is_none() && abort.is_none() {
             (None, None)
         } else {
@@ -3104,6 +3156,91 @@ impl PrivateSettlementFileSidecarStoreV1 {
             )
         };
         self.reconcile_terminal_observation_v1(digest, receipt, abort, authoritative_height)
+    }
+
+    /// End an unpromoted provisional record's sponsor charge on the committed
+    /// receipt that finalized its exact material.
+    ///
+    /// A validator that signed an availability share but missed promotion
+    /// keeps only the provisional record. A receipt that binds its exact
+    /// material shows that the bundle settled with this leg, so the record is
+    /// no failed attempt: the receipt's digest is written into the record as
+    /// an accounting-only marker. The record keeps its bytes and its signed
+    /// retention, and reopening rebuilds the release from the marker. An
+    /// abort, an expiry, a missing row or a receipt naming other material
+    /// leaves the charge until retention.
+    ///
+    /// Returns `None` when `digest` names no provisional record here, so the
+    /// caller reconciles a certified record instead.
+    fn release_provisional_charge_v1(
+        &self,
+        digest: Hash,
+        receipt: Option<&PrivateSettlementReceiptV1>,
+        authoritative_height: u64,
+    ) -> Result<
+        Option<PrivateSettlementReconciliationOutcomeV1>,
+        PrivateSettlementSidecarStoreErrorV1,
+    > {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+        ensure_healthy_v1(&state)?;
+        let Some(metadata) = state.provisional_index.get(&digest).cloned() else {
+            return Ok(None);
+        };
+        let Some(receipt) = receipt else {
+            return Ok(Some(PrivateSettlementReconciliationOutcomeV1::Pending));
+        };
+        if receipt.finalized_height > authoritative_height {
+            return Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition);
+        }
+        let mut durable = self.read_provisional_record_v1(digest)?;
+        if !receipt_binds_provisional_v1(receipt, &durable) {
+            return Ok(Some(PrivateSettlementReconciliationOutcomeV1::Pending));
+        }
+        verify_private_settlement_receipt_v1(receipt)
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidTransition)?;
+        let receipt_digest = private_settlement_receipt_digest_v1(receipt)?;
+        if let Some(released) = durable.sponsor_charge_release {
+            return if released == receipt_digest {
+                Ok(Some(PrivateSettlementReconciliationOutcomeV1::Finalized))
+            } else {
+                Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+            };
+        }
+        durable.sponsor_charge_release = Some(receipt_digest);
+        durable.validate()?;
+        let encoded = norito::encode_canonical(&durable)
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+        let encoded_len = u64::try_from(encoded.len())
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        // The marker grows the record by one digest, within the growth
+        // reserve the live record already holds.
+        if encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 {
+            return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
+        }
+        let next_total = state
+            .canonical_bytes
+            .checked_sub(metadata.canonical_bytes)
+            .and_then(|bytes| bytes.checked_add(encoded_len))
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+        if let Err(failure) =
+            self.persist_named_record_v1(&provisional_file_name_v1(digest), &encoded, true)
+        {
+            state.poisoned = failure.may_have_committed;
+            return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
+        }
+        // Rebuild this record's accounting exactly as reopening would.
+        if remove_provisional_index_v1(&mut state, digest, &metadata)
+            .and_then(|()| insert_provisional_index_v1(&mut state, &durable, encoded_len))
+            .is_err()
+        {
+            state.poisoned = true;
+            return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
+        }
+        state.canonical_bytes = next_total;
+        Ok(Some(PrivateSettlementReconciliationOutcomeV1::Finalized))
     }
 
     fn durable_manifest_v1(
@@ -3799,6 +3936,33 @@ fn final_matches_provisional_v1(
         && final_sidecar.payload.availability.body == material.availability_body
 }
 
+/// Whether a committed receipt finalized this provisional record's exact material.
+///
+/// The final manifest with its availability-certificate digests cleared must
+/// equal the provisional manifest; each manifest leg commits the payload
+/// digest of its complete restricted sidecar. The receipt's leg delta and
+/// committee authority must also match.
+fn receipt_binds_provisional_v1(
+    receipt: &PrivateSettlementReceiptV1,
+    provisional: &DurablePrivateSettlementProvisionalSidecarV1,
+) -> bool {
+    let material = &provisional.material;
+    let ordinal = usize::from(material.statement.leg_ordinal);
+    let mut projected_manifest = receipt.manifest.clone();
+    for leg in &mut projected_manifest.legs {
+        leg.availability_certificate_digest = Hash::prehashed([0; Hash::LENGTH]);
+    }
+    projected_manifest == material.manifest
+        && receipt
+            .legs
+            .get(ordinal)
+            .is_some_and(|leg| leg.delta == material.delta)
+        && receipt
+            .authority_catalog
+            .authority_for_leg(&receipt.manifest, ordinal)
+            .is_ok_and(|authority| authority == material.committee_authority)
+}
+
 fn insert_provisional_index_v1(
     state: &mut SidecarStoreStateV1,
     record: &DurablePrivateSettlementProvisionalSidecarV1,
@@ -3814,10 +3978,12 @@ fn insert_provisional_index_v1(
         return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
     }
     let sponsor = &record.material.manifest.sponsor;
-    // Provisional material is always unbound and live.
+    // Provisional material is live, and unbound until a committed receipt
+    // for its exact material is recorded in it.
+    let charge_released = record.sponsor_charge_release.is_some();
     state
         .accounting
-        .charge(sponsor, true, true, canonical_bytes)?;
+        .charge(sponsor, !charge_released, true, canonical_bytes)?;
     state.provisional_index.insert(
         digest,
         IndexedPrivateSettlementProvisionalSidecarV1 {
@@ -3825,7 +3991,9 @@ fn insert_provisional_index_v1(
             bundle_id: leg_key.0,
             leg_ordinal: leg_key.1,
             sponsor: sponsor.clone(),
+            expiry_height: record.material.manifest.expiry_height,
             retention_until_height: record.material.availability_body.retention_until_height,
+            charge_released,
         },
     );
     state.provisional_by_leg.insert(leg_key, digest);
@@ -3848,9 +4016,12 @@ fn remove_provisional_index_v1(
     {
         return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
     }
-    state
-        .accounting
-        .release(&metadata.sponsor, true, true, metadata.canonical_bytes)?;
+    state.accounting.release(
+        &metadata.sponsor,
+        !metadata.charge_released,
+        true,
+        metadata.canonical_bytes,
+    )?;
     state.canonical_bytes = state
         .canonical_bytes
         .checked_sub(metadata.canonical_bytes)
@@ -5893,7 +6064,7 @@ pub(crate) mod tests {
         assert_eq!(page.candidates[0].bundle_id, receipt.manifest.bundle_id);
         assert_eq!(
             page.candidates[0].lifecycle,
-            PrivateSettlementSidecarLifecycleV1::CommitCertified
+            Some(PrivateSettlementSidecarLifecycleV1::CommitCertified)
         );
         assert!(
             store
@@ -6302,6 +6473,84 @@ pub(crate) mod tests {
             ),
             Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
         );
+    }
+
+    #[test]
+    fn a_receipt_for_the_exact_provisional_material_releases_only_its_sponsor_charge() {
+        let fixture = sidecar_fixture();
+        let material = provisional_material_fixture(&fixture);
+        let digest = material.availability_body.payload_digest;
+        let sponsor = material.manifest.sponsor.clone();
+        let retention = material.availability_body.retention_until_height;
+        let receipt = global_receipt_fixture(&fixture);
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let root = temp.path().join("provisional-release");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        // This validator signed a share but never received the promotion.
+        assert_eq!(
+            store.store_provisional_unverified_for_tests(material.clone(), 11),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        let charged = store.accounting_v1();
+        assert_eq!(charged.unbound(&sponsor).records, 1);
+        let page = store
+            .reconciliation_page(None, 1)
+            .expect("open-charge page");
+        assert_eq!(page.candidates.len(), 1);
+        assert_eq!(page.candidates[0].payload_digest, digest);
+        assert_eq!(page.candidates[0].lifecycle, None);
+
+        // No row, or a receipt for other material, keeps the charge.
+        let mut variant = receipt.clone();
+        variant.manifest.expiry_height += 1;
+        for row in [None, Some(&variant)] {
+            assert_eq!(
+                store.reconcile_committed_state_v1(digest, row, None, 15),
+                Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+            );
+        }
+        assert_eq!(store.accounting_v1(), charged);
+
+        // The receipt for this exact material ends the charge, keeps the
+        // record live and its bytes, and is idempotent.
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
+        );
+        let released = store.accounting_v1();
+        assert_eq!(released.unbound(&sponsor), SidecarUsageV1::default());
+        assert_eq!(released.live_records, charged.live_records);
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), None, 16),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
+        );
+        assert!(
+            store
+                .reconciliation_page(None, 1)
+                .expect("released page")
+                .candidates
+                .is_empty()
+        );
+        drop(store);
+
+        // Reopening rebuilds the release from the durable marker; the bytes
+        // stay until the signed retention passes.
+        let reopened = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("reopen store");
+        assert_eq!(reopened.accounting_v1(), released);
+        assert_eq!(reopened.prune(retention).expect("prune at retention"), 0);
+        assert_eq!(
+            reopened.prune(retention + 1).expect("prune past retention"),
+            1
+        );
+        assert_eq!(reopened.accounting_v1().live_records, 0);
     }
 
     #[test]
