@@ -40027,21 +40027,21 @@ impl Torii {
             &routes::COMMITTEE_PROOF,
             catalog_get(private_settlement::handler_committee_proof)
                 .layer(axum::Extension(runtime.clone()))
-                .authenticated_identity_bound(app_state.clone()),
+                .authenticated_identity_bound(app_state.clone(), 0),
         );
         builder.route(
             &routes::AUDITOR_CAPSULE,
             catalog_post(private_settlement::handler_auditor_capsule)
                 .layer(axum::extract::DefaultBodyLimit::max(upload_limit))
                 .layer(axum::Extension(runtime.clone()))
-                .authenticated_identity_bound(app_state.clone()),
+                .authenticated_identity_bound(app_state.clone(), upload_limit),
         );
         builder.route(
             &routes::AUDITOR_APPROVAL,
             catalog_post(private_settlement::handler_auditor_approval)
                 .layer(axum::extract::DefaultBodyLimit::max(upload_limit))
                 .layer(axum::Extension(runtime))
-                .authenticated_identity_bound(app_state.clone()),
+                .authenticated_identity_bound(app_state.clone(), upload_limit),
         );
         builder.route(
             &routes::BUNDLE_SUBMIT,
@@ -40063,7 +40063,7 @@ impl Torii {
             &routes::TEST_NETWORK_STATE_COMMITMENT,
             catalog_get(private_settlement::handler_test_network_state_commitment)
                 .layer(axum::Extension(self.private_settlement_runtime.clone()))
-                .authenticated_identity_bound(app_state),
+                .authenticated_identity_bound(app_state, 0),
         );
         Ok(())
     }

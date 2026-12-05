@@ -1144,11 +1144,16 @@ Bodies are bounded before they are buffered:
   (`PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1`) for upload, share, vote,
   certificate and carrier bodies, and 0 bytes for authenticated `GET`s. It
   answers 413 `request_payload_too_large` above that.
-- The auditor `POST` routes apply the same 12 MiB extractor limit. The
-  identity-bound routes, the committee-proof `GET` included, first pass
-  `enforce_identity_bound_signature`, which buffers up to the operator-wide
-  `max_body_bytes` before it authenticates; the route limit applies only
-  after that. See APS-T11 in the threat model.
+- The identity-bound routes give their signature middleware
+  (`enforce_identity_bound_signature`) an outer limit, applied while it reads
+  the body and before any signature work: 12 MiB for the auditor capsule and
+  approval `POST`s, and 0 bytes for the committee-proof `GET` and the
+  test-network state-commitment `GET`. The limit never exceeds the
+  operator-wide `max_body_bytes`. A longer body, chunked or not, is refused as
+  soon as the read passes the limit with 413
+  `operator_signature_body_too_large`, the code the middleware already used
+  for the operator-wide limit. The auditor routes keep the 12 MiB extractor
+  limit behind it.
 
 All restricted and authenticated settlement responses advertise private
 `no-store` behavior. The ordinary leg-status response exposes lifecycle and

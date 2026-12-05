@@ -326,6 +326,18 @@ pub struct BoundedOperatorAccessState {
     /// Maximum body bytes authentication may buffer for this route.
     pub(crate) max_body_bytes: usize,
 }
+/// Route-local identity-bound signature state with an outer body limit.
+///
+/// The middleware reads at most the smaller of this limit and the operator-wide
+/// `max_body_bytes` before any signature work, so a route can only tighten what
+/// Torii already accepts.
+#[derive(Clone)]
+pub struct IdentityBoundSignatureState {
+    /// Shared Torii state used for signature verification and replay protection.
+    pub(crate) app: SharedAppState,
+    /// Maximum body bytes the middleware may buffer for this route.
+    pub(crate) max_body_bytes: usize,
+}
 impl OperatorSignatures {
     /// Build operator-signature authentication with a replay-safe freshness window.
     ///
@@ -967,19 +979,29 @@ async fn enforce_operator_access_inner(
 /// Verify a canonical signed request without applying the operator allow-list.
 ///
 /// Route handlers using this middleware must bind the authenticated header key to an
-/// authoritative identity before mutating state. This is used for `SoraFS` provider submissions,
-/// whose admitted advert key is dynamic and therefore cannot be copied into the static operator
-/// allow-list. Freshness, signature verification, body binding, and replay protection are still
-/// enforced here before the request reaches the handler.
+/// authoritative identity before mutating state. The private-settlement committee-proof and
+/// auditor routes use it: their validator and auditor keys come from committed state and
+/// cannot be copied into the static operator allow-list. Freshness, signature verification,
+/// body binding, and replay protection are still enforced here before the request reaches
+/// the handler.
+///
+/// The body is read under the route's limit, never above the operator-wide `max_body_bytes`,
+/// before any signature work. A longer body, chunked or not, is refused with 413
+/// `operator_signature_body_too_large` as soon as the read passes the limit.
 pub async fn enforce_identity_bound_signature(
-    State(app): State<SharedAppState>,
+    State(state): State<IdentityBoundSignatureState>,
     req: Request,
     next: Next,
 ) -> Response {
+    let IdentityBoundSignatureState {
+        app,
+        max_body_bytes,
+    } = state;
+    let max_body_bytes = max_body_bytes.min(app.operator_signatures.max_body_bytes);
     let (parts, body) = req.into_parts();
     let body_bytes = match collect_operator_signature_body(
         body,
-        app.operator_signatures.max_body_bytes,
+        max_body_bytes,
         app.operator_signatures.body_read_timeout,
     )
     .await
@@ -2474,5 +2496,361 @@ mod tests {
             response.headers().get(CACHE_CONTROL),
             Some(&HeaderValue::from_static("private, no-store")),
         );
+    }
+    /// Outer body limit `add_private_settlement_routes` gives each auditor `POST`.
+    fn private_settlement_auditor_body_limit() -> usize {
+        usize::try_from(
+            iroha_core::private_settlement::PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1,
+        )
+        .expect("sidecar record limit fits the address space")
+    }
+    /// Mount the committee-proof and auditor routes as `add_private_settlement_routes`
+    /// does (0 bytes for the `GET`, one sidecar record for each `POST`), with
+    /// handlers that count the requests reaching them.
+    fn private_settlement_identity_bound_router(
+        app: &SharedAppState,
+        reached: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> axum::Router {
+        use crate::router::builder::{RouterBuilder, catalog_get, catalog_post};
+        use iroha_torii_shared::route_catalog::{
+            EnabledFeatures, RouteCatalog, private_settlement as routes,
+        };
+        use std::sync::atomic::Ordering;
+
+        let upload_limit = private_settlement_auditor_body_limit();
+        let mut builder = RouterBuilder::new(
+            app.clone(),
+            RouteCatalog::new(&[
+                routes::COMMITTEE_PROOF,
+                routes::AUDITOR_CAPSULE,
+                routes::AUDITOR_APPROVAL,
+            ]),
+            EnabledFeatures::new(&["app_api"]),
+        )
+        .expect("valid identity-bound settlement catalog");
+        let get_reached = Arc::clone(reached);
+        builder.route(
+            &routes::COMMITTEE_PROOF,
+            catalog_get(
+                move |axum::Extension(_key): axum::Extension<AuthenticatedOperatorPublicKey>| {
+                    let reached = Arc::clone(&get_reached);
+                    async move {
+                        reached.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                },
+            )
+            .authenticated_identity_bound(app.clone(), 0),
+        );
+        for route in [&routes::AUDITOR_CAPSULE, &routes::AUDITOR_APPROVAL] {
+            let post_reached = Arc::clone(reached);
+            builder.route(
+                route,
+                catalog_post(
+                    move |axum::Extension(_key): axum::Extension<
+                        AuthenticatedOperatorPublicKey,
+                    >,
+                          body: axum::body::Bytes| {
+                        let reached = Arc::clone(&post_reached);
+                        async move {
+                            reached.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::OK, body.len().to_string())
+                        }
+                    },
+                )
+                .layer(axum::extract::DefaultBodyLimit::max(upload_limit))
+                .authenticated_identity_bound(app.clone(), upload_limit),
+            );
+        }
+        let (router, _) = builder
+            .finish()
+            .expect("every identity-bound settlement route is mounted");
+        router.with_state(app.clone())
+    }
+    fn identity_signed_request(
+        app: &SharedAppState,
+        signer: &KeyPair,
+        method: crate::Method,
+        path: &str,
+        body: Vec<u8>,
+    ) -> axum::http::Request<Body> {
+        let uri: crate::Uri = path.parse().expect("identity-bound route URI");
+        let headers =
+            signed_request_headers(signer, app.state.network_id_ref(), &method, &uri, &body)
+                .expect("identity-bound signature headers");
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::from(body))
+            .expect("signed identity-bound request");
+        request.headers_mut().extend(headers);
+        request
+    }
+    /// Chunked body of `chunks` frames of `chunk` bytes that counts every byte
+    /// the reader pulls from it.
+    fn counted_chunked_body(
+        chunk: usize,
+        chunks: usize,
+        pulled: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Body {
+        use futures::StreamExt as _;
+
+        let pulled = Arc::clone(pulled);
+        Body::from_stream(
+            futures::stream::repeat_with(move || {
+                pulled.fetch_add(chunk, std::sync::atomic::Ordering::SeqCst);
+                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(vec![0x5A_u8; chunk]))
+            })
+            .take(chunks),
+        )
+    }
+    async fn error_code(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("bounded error body");
+        let value =
+            norito::json::from_slice::<norito::json::Value>(&bytes).expect("typed JSON error body");
+        value["code"].as_str().expect("error code").to_owned()
+    }
+    #[tokio::test]
+    async fn settlement_identity_bound_routes_refuse_unsigned_chunked_bodies_at_their_limit() {
+        use iroha_torii_shared::route_catalog::private_settlement as routes;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const CHUNK: usize = 64 * 1024;
+        const CHUNKS_PAST_LIMIT: usize = 64;
+
+        let app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+        let upload_limit = private_settlement_auditor_body_limit();
+        // Every body below fits the operator-wide limit: only the route limit can refuse it.
+        assert!(
+            app.operator_signatures.max_body_bytes > upload_limit + CHUNK * CHUNKS_PAST_LIMIT,
+            "the operator-wide limit must exceed every test body"
+        );
+        let reached = Arc::new(AtomicUsize::new(0));
+        let router = private_settlement_identity_bound_router(&app, &reached);
+        let digest = "ab".repeat(32);
+        for (method, template, limit, chunk) in [
+            (crate::Method::GET, routes::COMMITTEE_PROOF.path(), 0, 1),
+            (
+                crate::Method::POST,
+                routes::AUDITOR_CAPSULE.path(),
+                upload_limit,
+                CHUNK,
+            ),
+            (
+                crate::Method::POST,
+                routes::AUDITOR_APPROVAL.path(),
+                upload_limit,
+                CHUNK,
+            ),
+        ] {
+            let pulled = Arc::new(AtomicUsize::new(0));
+            // No credentials: authentication would answer 401 if it ran first.
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(template.replace("{payload_digest}", &digest))
+                .body(counted_chunked_body(
+                    chunk,
+                    limit / chunk + CHUNKS_PAST_LIMIT,
+                    &pulled,
+                ))
+                .expect("unsigned chunked request");
+            let response = router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("identity-bound settlement response");
+            assert_eq!(
+                response.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{template}"
+            );
+            assert!(
+                response.headers().get(WWW_AUTHENTICATE).is_none(),
+                "{template} must refuse the body before any signature check"
+            );
+            assert_eq!(
+                error_code(response).await,
+                "operator_signature_body_too_large",
+                "{template}"
+            );
+            // The read stops at the first frame past the limit.
+            let pulled = pulled.load(Ordering::SeqCst);
+            assert!(
+                pulled > limit && pulled <= limit + chunk,
+                "{template} pulled {pulled} bytes for a {limit}-byte limit"
+            );
+        }
+        assert_eq!(reached.load(Ordering::SeqCst), 0);
+    }
+    #[tokio::test]
+    async fn settlement_identity_bound_routes_admit_a_signed_body_exactly_at_their_limit() {
+        use iroha_torii_shared::route_catalog::private_settlement as routes;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+        let upload_limit = private_settlement_auditor_body_limit();
+        let reached = Arc::new(AtomicUsize::new(0));
+        let router = private_settlement_identity_bound_router(&app, &reached);
+        let signer = checked_ed25519_keypair();
+        let digest = "ab".repeat(32);
+        let committee_path = routes::COMMITTEE_PROOF
+            .path()
+            .replace("{payload_digest}", &digest);
+        let response = router
+            .clone()
+            .oneshot(identity_signed_request(
+                &app,
+                &signer,
+                crate::Method::GET,
+                &committee_path,
+                Vec::new(),
+            ))
+            .await
+            .expect("committee-proof response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = router
+            .clone()
+            .oneshot(identity_signed_request(
+                &app,
+                &signer,
+                crate::Method::GET,
+                &committee_path,
+                vec![0x5A],
+            ))
+            .await
+            .expect("committee-proof response");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            error_code(response).await,
+            "operator_signature_body_too_large"
+        );
+        for template in [
+            routes::AUDITOR_CAPSULE.path(),
+            routes::AUDITOR_APPROVAL.path(),
+        ] {
+            let path = template.replace("{payload_digest}", &digest);
+            let response = router
+                .clone()
+                .oneshot(identity_signed_request(
+                    &app,
+                    &signer,
+                    crate::Method::POST,
+                    &path,
+                    vec![0x5A; upload_limit],
+                ))
+                .await
+                .expect("auditor response");
+            assert_eq!(response.status(), StatusCode::OK, "{template}");
+            let body = axum::body::to_bytes(response.into_body(), 64)
+                .await
+                .expect("handler body");
+            assert_eq!(&body[..], upload_limit.to_string().as_bytes(), "{template}");
+            let response = router
+                .clone()
+                .oneshot(identity_signed_request(
+                    &app,
+                    &signer,
+                    crate::Method::POST,
+                    &path,
+                    vec![0x5A; upload_limit + 1],
+                ))
+                .await
+                .expect("auditor response");
+            assert_eq!(
+                response.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{template}"
+            );
+            assert_eq!(
+                error_code(response).await,
+                "operator_signature_body_too_large",
+                "{template}"
+            );
+        }
+        assert_eq!(reached.load(Ordering::SeqCst), 3);
+    }
+    #[tokio::test]
+    async fn identity_bound_route_given_the_operator_wide_limit_keeps_that_limit() {
+        const OPERATOR_LIMIT: usize = 4096;
+        const PATH: &str = "/v1/tests/identity-bound";
+
+        let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+        {
+            let state = Arc::get_mut(&mut app).expect("unique test app state");
+            Arc::get_mut(&mut state.operator_signatures)
+                .expect("unique operator-signature state")
+                .max_body_bytes = OPERATOR_LIMIT;
+        }
+        let signer = checked_ed25519_keypair();
+        // The operator-wide limit itself, as any caller without a tighter
+        // bound passes, and a looser route limit, which cannot raise it.
+        for route_limit in [app.operator_signatures.max_body_bytes, usize::MAX] {
+            let layer = axum::middleware::from_fn_with_state::<
+                _,
+                _,
+                (
+                    axum::extract::State<IdentityBoundSignatureState>,
+                    axum::extract::Request,
+                ),
+            >(
+                IdentityBoundSignatureState {
+                    app: app.clone(),
+                    max_body_bytes: route_limit,
+                },
+                enforce_identity_bound_signature,
+            );
+            let expected_key = signer.public_key().clone();
+            let router: axum::Router = axum::Router::new().route(
+                PATH,
+                post(
+                    move |axum::Extension(authenticated): axum::Extension<
+                        AuthenticatedOperatorPublicKey,
+                    >,
+                          body: axum::body::Bytes| {
+                        let expected_key = expected_key.clone();
+                        async move {
+                            if authenticated.0 == expected_key {
+                                (StatusCode::OK, body.len().to_string())
+                            } else {
+                                (StatusCode::FORBIDDEN, String::new())
+                            }
+                        }
+                    },
+                )
+                .layer(layer),
+            );
+            let response = router
+                .clone()
+                .oneshot(identity_signed_request(
+                    &app,
+                    &signer,
+                    crate::Method::POST,
+                    PATH,
+                    vec![0x5A; OPERATOR_LIMIT],
+                ))
+                .await
+                .expect("identity-bound response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 64)
+                .await
+                .expect("handler body");
+            assert_eq!(&body[..], OPERATOR_LIMIT.to_string().as_bytes());
+            let response = router
+                .oneshot(identity_signed_request(
+                    &app,
+                    &signer,
+                    crate::Method::POST,
+                    PATH,
+                    vec![0x5A; OPERATOR_LIMIT + 1],
+                ))
+                .await
+                .expect("identity-bound response");
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(
+                error_code(response).await,
+                "operator_signature_body_too_large"
+            );
+        }
     }
 }
