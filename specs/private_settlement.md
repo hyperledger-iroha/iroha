@@ -598,12 +598,11 @@ for example, threshold-key lifecycle certificates still require their exact next
 When participant transactions travel on a lane, the lane only certifies their
 admission; the global block that merges the lane block executes them against
 the world state in its one canonical order
-([`sumeragi_lanes.md`](sumeragi_lanes.md)). A State or Kura frontier advance
-during candidate revalidation makes that round unavailable and preserves the
-durable signing journal for retry; it does not turn the already valid
-private-settlement effect into a semantic failure. The private-key action occurs
-only after the validator rechecks the exact State generation and durable Kura
-parent while both publication leases are held.
+([`sumeragi_lanes.md`](sumeragi_lanes.md)). Sumeragi persists its safety record before
+sending the corresponding consensus message. A participant signing Prepare
+verifies its committee and leg against one committed State view and durably
+stages the leg and its reservations before signing. Commit signing checks the
+registered global lock set and the participant's durable Prepare certificate.
 
 The complete prepared-bundle digest commits to every certified Prepare body and
 authority-catalog index, but normalizes away the signer bitmap and aggregate
@@ -819,10 +818,11 @@ Fast keeps the store and signers absent until a Strict restart.
   finalized receipts remain restart-valid after a rotation while exact replay
   is rejected byte-silently and old-policy in-flight bundles remain inadmissible.
 - Signed RS16 `PayloadManifest`/`PayloadChunk` availability is mandatory for
-  deployment qualification. The native core's full-body transport does not yet
-  integrate that contract; private-settlement qualification fails closed until
-  the actual signed availability path is exercised. Full-body delivery is not
-  substitute evidence; see `sumeragi_goals.md`, open question 8.
+  deployment qualification. The native Core and payload worker disseminate
+  signed availability metadata and acquire authenticated rows. Private-settlement
+  qualification requires exercising this path on the deployed network. See
+  [open question 8 in the Sumeragi goals](sumeragi_goals.md#open-questions-for-the-owner)
+  for the whole-node qualification criteria.
 
 ## Verification and publication gates
 
@@ -1199,7 +1199,8 @@ attempts to each profile/N/seed, with adjacent counterbalanced profile pairs and
 a common economic-workload commitment. The grouped and paired bootstrap helpers
 in the reporter resample complete session groups, preserve empty groups and
 undefined replicates, and condition quantiles on successful measured attempts.
-These planning/statistics helpers have no production call sites yet.
+The release runner calls the session planner, and the retained-scope publication
+tool uses the grouped and paired statistics helpers.
 
 TODO: replace benchmark process ownership coherently with separate durable
 session-process and per-attempt evidence. A live warmed network cannot be called

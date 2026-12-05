@@ -17,7 +17,8 @@ The model covers:
 - the restricted encrypted sidecar store in
   `crates/iroha_core/src/private_settlement/sidecar_store.rs`;
 - capsule encryption and auditor approval in
-  `crates/iroha_core/src/private_settlement/{audit,auditor}.rs`;
+  `crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/audit.rs`
+  and `crates/iroha_core/src/private_settlement/auditor.rs`;
 - four-validator availability, Prepare, and Commit certification in
   `crates/iroha_core/src/private_settlement/{availability,phase,protocol}.rs`;
 - proof verification and fixed-shape note transitions in
