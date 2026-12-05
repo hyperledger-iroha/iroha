@@ -3794,8 +3794,8 @@ mod tests {
                     &authority,
                 )
                 .expect_err("every Commit vote request is refused")
-                .to_string()
-                .contains("phase quorum is unavailable")
+                .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                .is_some_and(|error| error.verified_votes() == 0)
         );
         assert!(
             client
@@ -3804,8 +3804,8 @@ mod tests {
                     &barrier,
                 )
                 .expect_err("every leg's Commit vote requests are refused")
-                .to_string()
-                .contains("phase quorum is unavailable")
+                .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                .is_some_and(|error| error.verified_votes() == 0)
         );
         assert!(
             snapshots.lock().expect("snapshots").is_empty(),
@@ -4446,10 +4446,6 @@ mod tests {
                     .result
                     .as_ref()
                     .expect_err("two aligned votes are not a quorum");
-                assert_eq!(
-                    error.to_string(),
-                    "private-settlement phase quorum is unavailable"
-                );
                 let typed = error
                     .downcast_ref::<PrivateSettlementPhaseQuorumError>()
                     .expect("typed phase quorum error");
