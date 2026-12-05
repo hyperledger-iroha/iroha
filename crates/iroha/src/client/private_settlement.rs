@@ -1487,13 +1487,15 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on local binding errors, request signing/transport failure, Torii
-    /// rejection, or a malformed/substituted share.
+    /// Fails on an invalid endpoint base before any request, local binding
+    /// errors, request signing/transport failure, Torii rejection, or a
+    /// malformed/substituted share.
     pub fn request_private_settlement_availability_share_v1(
         &self,
         endpoint: &Url,
         material: &PrivateSettlementProvisionalLegMaterialV1,
     ) -> Result<PrivateSettlementAvailabilityShareResponseV1> {
+        validate_private_settlement_endpoint_v1(endpoint)?;
         let body = self.encode_private_settlement_availability_request_v1(material)?;
         self.send_private_settlement_availability_request_v1(endpoint, material, &body)
     }
@@ -1620,8 +1622,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on sponsor/binding errors, transport rejection, or a malformed or
-    /// substituted node vote.
+    /// Fails on an invalid endpoint base before any request, sponsor/binding
+    /// errors, transport rejection, or a malformed or substituted node vote.
     pub fn request_private_settlement_prepare_vote_v1(
         &self,
         endpoint: &Url,
@@ -1629,6 +1631,7 @@ impl Client {
         payload_digest: Hash,
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseVoteResponseV1> {
+        validate_private_settlement_endpoint_v1(endpoint)?;
         manifest
             .validate()
             .map_err(|_| eyre!("private-settlement Prepare manifest is invalid"))?;
@@ -1680,7 +1683,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on sponsor/binding errors, transport rejection, or a substituted acknowledgement.
+    /// Fails on an invalid endpoint base before any request, sponsor/binding
+    /// errors, transport rejection, or a substituted acknowledgement.
     pub fn persist_private_settlement_phase_certificate_v1(
         &self,
         endpoint: &Url,
@@ -1688,6 +1692,7 @@ impl Client {
         payload_digest: Hash,
         certificate: &PrivateSettlementPhaseCertificateV1,
     ) -> Result<PrivateSettlementPhaseCertificateResponseV1> {
+        validate_private_settlement_endpoint_v1(endpoint)?;
         if manifest.sponsor != self.account {
             return Err(eyre!(
                 "private-settlement phase persistence requires the manifest sponsor"
@@ -2199,8 +2204,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on invalid barrier material, transport rejection, or a malformed
-    /// or substituted node vote.
+    /// Fails on an invalid endpoint base before any request, invalid barrier
+    /// material, transport rejection, or a malformed or substituted node vote.
     pub fn request_private_settlement_commit_vote_v1(
         &self,
         endpoint: &Url,
@@ -2208,6 +2213,7 @@ impl Client {
         barrier: &PrivateSettlementPrepareBarrierV1,
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseVoteResponseV1> {
+        validate_private_settlement_endpoint_v1(endpoint)?;
         validate_prepare_barrier_v1(barrier)?;
         if barrier.manifest.sponsor != self.account {
             return Err(eyre!(
@@ -2781,12 +2787,14 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails under the same conditions as [`Self::upload_private_settlement_leg_v1`].
+    /// Fails on an invalid endpoint base before any request, and under the same
+    /// conditions as [`Self::upload_private_settlement_leg_v1`].
     pub fn upload_private_settlement_leg_to_v1(
         &self,
         endpoint: &Url,
         request: &PrivateSettlementLegUploadRequestV1,
     ) -> Result<PrivateSettlementLegUploadResponseV1> {
+        validate_private_settlement_endpoint_v1(endpoint)?;
         request
             .manifest
             .validate()
@@ -3036,13 +3044,15 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on request signing/transport failure, authorization denial, or a
+    /// Fails on an invalid endpoint base before any request, request
+    /// signing/transport failure, authorization denial, or a
     /// malformed/substituted recovery response.
     pub fn private_settlement_phase_certificates_from_v1(
         &self,
         endpoint: &Url,
         payload_digest: Hash,
     ) -> Result<PrivateSettlementPhaseCertificatesResponseV1> {
+        validate_private_settlement_endpoint_v1(endpoint)?;
         let path =
             private_settlement_resource_path_v1("legs", &payload_digest, "/phase-certificates");
         let url = join_torii_url(endpoint, &path);
@@ -5020,6 +5030,85 @@ mod tests {
         assert!(
             outcomes.iter().all(|(_, _, (requests, outcome))| {
                 *requests == 0 && outcome.starts_with("private-settlement committee endpoint")
+            }),
+            "{outcomes:#?}"
+        );
+    }
+
+    #[test]
+    fn single_endpoint_requests_refuse_an_invalid_base_without_panicking() {
+        let client = client_with_base_url(base_url());
+        let (material, _) = availability_material_fixture_v1(&client.network_id, &client.account);
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let leg = &barrier.manifest.legs[0];
+        let (authority, _) = finalization_authority_v1(leg.route, 0);
+        let mut outcomes = Vec::new();
+        for endpoint in [
+            Url::parse("http://127.0.0.1:24000/committee").expect("no trailing slash"),
+            Url::parse("http://127.0.0.1:24000/?replica=0").expect("with a query"),
+        ] {
+            outcomes.push((
+                "availability share",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .request_private_settlement_availability_share_v1(&endpoint, &material)
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                "Prepare vote",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .request_private_settlement_prepare_vote_v1(
+                            &endpoint,
+                            &barrier.manifest,
+                            leg.payload_digest,
+                            &authority,
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                "certificate handoff",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .persist_private_settlement_phase_certificate_v1(
+                            &endpoint,
+                            &barrier.manifest,
+                            leg.payload_digest,
+                            &barrier.prepare_certificates[0],
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                "Commit vote",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .request_private_settlement_commit_vote_v1(
+                            &endpoint,
+                            leg.payload_digest,
+                            &barrier,
+                            &authority,
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                "certificate read",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .private_settlement_phase_certificates_from_v1(
+                            &endpoint,
+                            leg.payload_digest,
+                        )
+                        .map(drop)
+                }),
+            ));
+        }
+        assert!(
+            outcomes.iter().all(|(_, (requests, outcome))| {
+                *requests == 0 && outcome == "private-settlement committee endpoint is invalid"
             }),
             "{outcomes:#?}"
         );

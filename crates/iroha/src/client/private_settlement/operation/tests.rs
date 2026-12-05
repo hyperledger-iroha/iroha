@@ -1279,3 +1279,30 @@ fn availability_checks_every_leg_endpoint_list_before_any_request() {
         "{outcomes:#?}"
     );
 }
+
+#[test]
+fn a_direct_leg_upload_refuses_an_invalid_base_without_panicking() {
+    let client = client_with_base_url(base_url());
+    let (request, certificates) = prepared(&client);
+    let materials = &request.0.materials;
+    let upload = PrivateSettlementLegUploadRequestV1 {
+        manifest: private_settlement_manifest_with_availability_v1(materials, &certificates)
+            .unwrap(),
+        audit_policy: materials[1].audit_policy.clone(),
+        committee_authority: materials[1].committee_authority.clone(),
+        payload: materials[1].payload_with_certificate(certificates[1].clone()),
+    };
+    let malformed = Url::parse("http://availability-3.mock/committee").unwrap();
+    let outcome = requests_sent_by(&client, |client| {
+        client
+            .upload_private_settlement_leg_to_v1(&malformed, &upload)
+            .map(drop)
+    });
+    assert_eq!(
+        outcome,
+        (
+            0,
+            "private-settlement committee endpoint is invalid".to_owned()
+        )
+    );
+}
