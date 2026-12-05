@@ -754,6 +754,22 @@ verifier. Exact retries of durable material reach it each time; the
 request-admission permits of the sponsor's account pool bound how many run at
 once.
 
+**What the proof check establishes.** The native verifier accepts the leg's
+proof for its exact statement (the committed head it spends, its nullifiers,
+output commitments and successor frontier), bound to the manifest's proof
+intent, the network and the authoritative height. Together with the World
+gates this shows that the leg is a relation-valid transition from the current
+committed head that nothing committed has already spent or created. It does
+not show that the leg moves value: the settlement relation balances inputs
+against outputs and accepts a leg whose inputs are all zero-value padding, so
+proof acceptance is no evidence of a funded input, of note ownership by the
+sponsor, or that the bundle will reach Prepare. What entitles a sponsor to
+custody today is only: a registered account that signs the canonical request
+and passes the structural sponsor check; a manifest inside the governed
+admission window and limits; a leg that passes the World gates and the proof
+check above; and room in that sponsor's per-validator quota and the
+validator's capacity. No on-chain sponsor permission exists.
+
 A record is **unbound** while it charges its sponsor's quota. Only certified
 evidence ends the charge: a verified Prepare certificate persisted for the
 record, or the committed global receipt that finalized it. A validator that
@@ -829,6 +845,20 @@ lifecycle or certificates. Only material this validator never attested to
 could be reclaimed earlier, and the store cannot tell such material apart:
 `persist_and_sign` writes a record immediately before signing it. Committee
 and auditor reads of a record end at its retention height.
+
+TODO: retained custody is not yet fully servable through retention. Committee
+and auditor reads consult only certified (promoted) records, so a validator
+that signed a share but missed promotion keeps the provisional record until
+its signed retention yet answers `private_settlement_unavailable` for it;
+after expiry the promotion route refuses even a requester holding the exact
+final certificate. The committee and auditor read routes also require the
+current private-settlement configuration to be active, so closing new
+admissions during a retention window refuses otherwise authorized historical
+reads. The intended fix is authenticated retrieval of the exact retained
+signed body (or certificate-backed recovery promotion) through retention
+without reopening voting, under a release-time access policy that does not
+depend on whether new settlements may start. Revoked auditor authority remains
+a legitimate refusal.
 
 Reconciliation moves an unresolved `Collecting`, `Audited`, `Prepared` or
 `CommitCertified` record to `Expired` once the height passes its expiry. The
