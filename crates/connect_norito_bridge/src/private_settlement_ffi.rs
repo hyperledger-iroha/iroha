@@ -246,11 +246,7 @@ pub unsafe extern "C" fn connect_norito_private_settlement_audit_approval_respon
         let request = decode_audit_approval_request(&request_json)?;
         if request.approval.body.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
             || request.approval.body.network_id != expected_network
-            || request
-                .approval
-                .signature
-                .verify(&auditor_key, &request.approval.body)
-                .is_err()
+            || request.approval.verify_signature(&auditor_key).is_err()
         {
             return Err(BridgeError::PrivateSettlementResponse);
         }

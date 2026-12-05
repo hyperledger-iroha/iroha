@@ -747,14 +747,17 @@ pub fn validate_private_settlement_committee_proof_response_v1(
             || approval.body.network_id != response.statement.network_id
             || approval.body.bundle_id != response.statement.bundle_id
             || approval.body.leg_ordinal != response.statement.leg_ordinal
-            || approval.body.dataspace_id != response.statement.route.dataspace_id
+            || approval.body.route != response.statement.route
             || approval.body.audit_policy_digest != response.audit_policy.policy_digest
             || approval.body.audit_key_epoch != response.audit_policy.body.key_epoch
+            || approval.body.statement_digest != statement_digest
             || approval.body.proof_digest != proof_digest
             || approval.body.capsule_digest != response.audit_capsule_digest
             || approval.body.delta_digest != delta_digest
             || approval.body.old_root != response.delta.old_root
             || approval.body.new_root != response.delta.new_root
+            || approval.body.authority_digest != authority_digest
+            || approval.body.authority_context_height != response.statement.authority_context_height
             || approval.body.expiry_height != response.statement.expiry_height
         {
             return Err(invalid);
@@ -1091,8 +1094,8 @@ pub fn validate_private_settlement_audit_approval_response_v1(
         || response.payload_digest != requested_payload_digest
         || response.bundle_id != request.approval.body.bundle_id
         || response.leg_ordinal != request.approval.body.leg_ordinal
-        || response.committee_authority.route.dataspace_id != request.approval.body.dataspace_id
-        || request.audit_policy.body.dataspace_id != request.approval.body.dataspace_id
+        || response.committee_authority.route != request.approval.body.route
+        || request.audit_policy.body.dataspace_id != request.approval.body.route.dataspace_id
         || request.audit_policy.policy_digest != request.approval.body.audit_policy_digest
         || request.audit_policy.body.key_epoch != request.approval.body.audit_key_epoch
         || response.collected == 0
@@ -1124,6 +1127,9 @@ pub fn validate_private_settlement_audit_approval_response_v1(
     let approval_digest = request.approval.digest().map_err(|_| invalid)?;
     let acknowledgement_digest = response.acknowledgement_digest().map_err(|_| invalid)?;
     let authority_digest = response.committee_authority.digest().map_err(|_| invalid)?;
+    if authority_digest != request.approval.body.authority_digest {
+        return Err(invalid);
+    }
     let attestation = &response.responder_attestation;
     attestation.validate_shape().map_err(|_| invalid)?;
     let expected_body =
@@ -1256,7 +1262,7 @@ pub enum PrivateSettlementBundleReceiptResponseV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_crypto::{HashOf, HybridKeyPair, KeyPair, SignatureOf};
+    use iroha_crypto::{HashOf, HybridKeyPair, KeyPair};
     use iroha_data_model::{
         account::AccountId,
         block::BlockHeader,
@@ -1656,22 +1662,23 @@ mod tests {
             network_id,
             bundle_id: manifest.bundle_id,
             leg_ordinal: 0,
-            dataspace_id: route.dataspace_id,
+            route,
             auditor_id,
             audit_policy_digest: audit_policy.policy_digest,
             audit_key_epoch: audit_policy.body.key_epoch,
+            statement_digest: statement.digest().expect("fixture statement digest"),
             proof_digest,
             capsule_digest,
             delta_digest,
             old_root: delta.old_root,
             new_root: delta.new_root,
+            authority_digest,
+            authority_context_height: manifest.authority_context_height,
             expiry_height: manifest.expiry_height,
         };
-        let approval = PrivateSettlementAuditApprovalV1 {
-            signature: SignatureOf::try_new(auditor_signing.private_key(), &approval_body)
-                .expect("fixture auditor approval"),
-            body: approval_body,
-        };
+        let approval =
+            PrivateSettlementAuditApprovalV1::sign(approval_body, auditor_signing.private_key())
+                .expect("fixture auditor approval");
         approval
             .verify(&audit_policy, manifest.authority_context_height)
             .expect("fixture governed approval");
@@ -1811,6 +1818,33 @@ mod tests {
     }
 
     #[test]
+    fn shared_committee_response_verifier_binds_each_approval_to_route_statement_and_authority() {
+        let fixture = response_validation_fixture_v1();
+        let mutations: [fn(&mut PrivateSettlementAuditApprovalBodyV1); 4] = [
+            |body| body.route.lane_incarnation = Hash::new(b"substituted lane incarnation"),
+            |body| body.statement_digest = Hash::new(b"substituted statement digest"),
+            |body| body.authority_digest = Hash::new(b"substituted authority digest"),
+            |body| body.authority_context_height += 1,
+        ];
+        for mutate in mutations {
+            let mut substituted = fixture.committee.clone();
+            let mut body = substituted.audit_approvals[0].body.clone();
+            mutate(&mut body);
+            substituted.audit_approvals[0] =
+                PrivateSettlementAuditApprovalV1::sign(body, fixture.auditor_signing.private_key())
+                    .expect("substituted approval is validly re-signed");
+            assert_eq!(
+                validate_private_settlement_committee_proof_response_v1(
+                    &fixture.network_id,
+                    fixture.payload_digest,
+                    &substituted,
+                ),
+                Err(PrivateSettlementResponseValidationErrorV1::CommitteeProofResponse)
+            );
+        }
+    }
+
+    #[test]
     fn shared_committee_response_verifier_binds_network_payload_and_private_material() {
         let fixture = response_validation_fixture_v1();
         validate_private_settlement_committee_proof_response_v1(
@@ -1858,12 +1892,13 @@ mod tests {
             .expect("substituted delta remains encodable");
         substituted_policy.manifest.legs[0].delta_digest = substituted_delta_digest;
         substituted_policy.audit_approvals[0].body.delta_digest = substituted_delta_digest;
-        let substituted_approval_signature = SignatureOf::try_new(
+        substituted_policy.audit_approvals[0].body.statement_digest =
+            substituted_policy.delta.statement_digest;
+        substituted_policy.audit_approvals[0] = PrivateSettlementAuditApprovalV1::sign(
+            substituted_policy.audit_approvals[0].body.clone(),
             fixture.auditor_signing.private_key(),
-            &substituted_policy.audit_approvals[0].body,
         )
         .expect("substituted approval remains internally signed");
-        substituted_policy.audit_approvals[0].signature = substituted_approval_signature;
         assert_eq!(
             validate_private_settlement_committee_proof_response_v1(
                 &fixture.network_id,

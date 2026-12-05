@@ -1612,6 +1612,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:nexus:private-settlement:asset-binding:v1\0",
             r"iroha:nexus:private-settlement:audit-approval-acknowledgement-attestation:v1\0",
             r"iroha:nexus:private-settlement:audit-approval-acknowledgement:v1\0",
+            r"iroha:nexus:private-settlement:audit-approval-signature:v1\0",
             r"iroha:nexus:private-settlement:audit-approval:v1\0",
             r"iroha:nexus:private-settlement:audit-capsule:v1\0",
             r"iroha:nexus:private-settlement:audit-plaintext:v1\0",

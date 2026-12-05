@@ -15743,11 +15743,7 @@ fn private_settlement_verify_audit_approval_response_v1_py(
         .map_err(|_| PyValueError::new_err("atomic private settlement response is invalid"))?;
     if request.approval.body.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
         || request.approval.body.network_id != expected_network
-        || request
-            .approval
-            .signature
-            .verify(&auditor_key, &request.approval.body)
-            .is_err()
+        || request.approval.verify_signature(&auditor_key).is_err()
     {
         return Err(PyValueError::new_err(
             "atomic private settlement response is invalid",

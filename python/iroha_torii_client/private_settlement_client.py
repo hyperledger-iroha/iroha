@@ -538,15 +538,18 @@ def _audit_approval_request_context(
             "network_id",
             "bundle_id",
             "leg_ordinal",
-            "dataspace_id",
+            "route",
             "auditor_id",
             "audit_policy_digest",
             "audit_key_epoch",
+            "statement_digest",
             "proof_digest",
             "capsule_digest",
             "delta_digest",
             "old_root",
             "new_root",
+            "authority_digest",
+            "authority_context_height",
             "expiry_height",
         }
     )
@@ -562,6 +565,7 @@ def _audit_approval_request_context(
     )
     for field in (
         "audit_policy_digest",
+        "statement_digest",
         "proof_digest",
         "capsule_digest",
         "delta_digest",
@@ -569,6 +573,14 @@ def _audit_approval_request_context(
         _canonical_attestation_hash(
             body.get(field), f"prepared settlement approval {field}"
         )
+    authority_digest = _canonical_attestation_hash(
+        body.get("authority_digest"), "prepared settlement approval authority_digest"
+    )
+    _u64(
+        body.get("authority_context_height"),
+        "prepared settlement approval authority_context_height",
+        nonzero=True,
+    )
     leg_ordinal = _u8(
         body.get("leg_ordinal"), "prepared settlement approval leg_ordinal"
     )
@@ -578,16 +590,33 @@ def _audit_approval_request_context(
         "network_id": AtomicPrivateSettlementIdentifierV1(network_id),
         "bundle_id": AtomicPrivateSettlementIdentifierV1(bundle_id),
         "leg_ordinal": leg_ordinal,
-        "dataspace_id": _u64(
-            body.get("dataspace_id"),
-            "prepared settlement approval dataspace_id",
+        "route": _settlement_route(
+            body.get("route"), "prepared settlement approval route"
         ),
+        "authority_digest": authority_digest,
         "expiry_height": _u64(
             body.get("expiry_height"),
             "prepared settlement approval expiry_height",
             nonzero=True,
         ),
     }
+
+
+def _settlement_route(value: Any, context: str) -> tuple[int, int, str]:
+    if not isinstance(value, dict) or frozenset(value) != frozenset(
+        {"dataspace_id", "lane_id", "lane_incarnation"}
+    ):
+        raise ValueError(f"{context} is invalid")
+    lane_id = value.get("lane_id")
+    if type(lane_id) is not int or lane_id < 0 or lane_id > 0xFFFF_FFFF:
+        raise ValueError(f"{context} lane_id must be a u32")
+    return (
+        _u64(value.get("dataspace_id"), f"{context} dataspace_id"),
+        lane_id,
+        _canonical_attestation_hash(
+            value.get("lane_incarnation"), f"{context} lane_incarnation"
+        ),
+    )
 
 
 def _validate_auditor_capsule_attestation(
@@ -785,12 +814,11 @@ def _validate_audit_approval_acknowledgement_attestation(
         else None
     )
     if (
-        not isinstance(authority_route, dict)
-        or _u64(
-            authority_route.get("dataspace_id"),
-            "settlement approval acknowledgement authority dataspace_id",
+        _settlement_route(
+            authority_route, "settlement approval acknowledgement authority route"
         )
-        != approval_context["dataspace_id"]
+        != approval_context["route"]
+        or body["authority_digest"] != approval_context["authority_digest"]
     ):
         raise ValueError("settlement approval acknowledgement authority is invalid")
     _validate_bls_normal_signature_literal(

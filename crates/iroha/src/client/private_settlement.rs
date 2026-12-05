@@ -324,7 +324,7 @@ fn validate_private_settlement_audit_approval_request_identity_v1(
         .ok_or_else(|| eyre!("private-settlement auditor approval identity is invalid"))?;
     if request.approval.body.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
         || &request.approval.body.network_id != network_id
-        || request.approval.body.dataspace_id != request.audit_policy.body.dataspace_id
+        || request.approval.body.route.dataspace_id != request.audit_policy.body.dataspace_id
         || request.approval.body.audit_policy_digest != request.audit_policy.policy_digest
         || request.approval.body.audit_key_epoch != request.audit_policy.body.key_epoch
         || &auditor.signing_key != auditor_signing_key
@@ -335,8 +335,7 @@ fn validate_private_settlement_audit_approval_request_identity_v1(
     }
     request
         .approval
-        .signature
-        .verify(auditor_signing_key, &request.approval.body)
+        .verify_signature(auditor_signing_key)
         .map_err(|_| eyre!("private-settlement auditor approval identity is invalid"))
 }
 
@@ -4014,24 +4013,24 @@ mod tests {
             network_id: client.network_id,
             bundle_id: material.manifest.bundle_id,
             leg_ordinal: 0,
-            dataspace_id: material.statement.route.dataspace_id,
+            route: material.statement.route,
             auditor_id: AccountId::new(auditor.public_key().clone()),
             audit_policy_digest: material.audit_policy.policy_digest,
             audit_key_epoch: material.audit_policy.body.key_epoch,
+            statement_digest: material.delta.statement_digest,
             proof_digest: Hash::new(b"structural audit fanout proof"),
             capsule_digest: material.statement.audit_capsule_digest,
             delta_digest: material.manifest.legs[0].delta_digest,
             old_root: material.delta.old_root,
             new_root: material.delta.new_root,
+            authority_digest: material.availability_body.authority_digest,
+            authority_context_height: material.manifest.authority_context_height,
             expiry_height: material.manifest.expiry_height,
         };
         let approval = PrivateSettlementAuditApprovalRequestV1 {
             audit_policy: material.audit_policy.clone(),
-            approval: PrivateSettlementAuditApprovalV1 {
-                signature: iroha_crypto::SignatureOf::try_new(auditor.private_key(), &body)
-                    .expect("signed fixture approval"),
-                body,
-            },
+            approval: PrivateSettlementAuditApprovalV1::sign(body, auditor.private_key())
+                .expect("signed fixture approval"),
         };
         let capsule = PrivateSettlementAuditorCapsuleRequestV1 {
             audit_policy: material.audit_policy.clone(),

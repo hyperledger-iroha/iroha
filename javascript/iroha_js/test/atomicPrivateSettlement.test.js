@@ -116,15 +116,19 @@ function auditApprovalRequest(networkId = attestationNetworkId()) {
           network_id: networkId,
           bundle_id: fixture.identifiers.bundle_json,
           leg_ordinal: 0,
-          dataspace_id: 7,
+          route: cloneJson(fixture.responses.audit_approval.committee_authority.route),
           auditor_id: "auditor-test",
           audit_policy_digest: fixture.identifiers.payload_json,
           audit_key_epoch: 1,
+          statement_digest: fixture.identifiers.payload_json,
           proof_digest: fixture.identifiers.payload_json,
           capsule_digest: fixture.identifiers.payload_json,
           delta_digest: fixture.identifiers.payload_json,
           old_root: "11".repeat(32),
           new_root: "22".repeat(32),
+          authority_digest:
+            fixture.responses.audit_approval.responder_attestation.body.authority_digest,
+          authority_context_height: 100,
           expiry_height: 200,
         },
         signature: "opaque-native-signature",
@@ -790,6 +794,19 @@ test("approval acknowledgement binds the prepared request and rejects substituti
   const wrongDataspace = cloneJson(valid);
   wrongDataspace.committee_authority.route.dataspace_id = 8;
   candidates.push(wrongDataspace);
+
+  for (const [field, replacement] of [
+    ["lane_id", 4],
+    ["lane_incarnation", fixture.identifiers.bundle_json],
+  ]) {
+    const wrongRoute = cloneJson(valid);
+    wrongRoute.committee_authority.route[field] = replacement;
+    candidates.push(wrongRoute);
+  }
+
+  const wrongAuthority = cloneJson(valid);
+  wrongAuthority.responder_attestation.body.authority_digest = fixture.identifiers.bundle_json;
+  candidates.push(wrongAuthority);
 
   const expired = cloneJson(valid);
   expired.authoritative_height = 201;

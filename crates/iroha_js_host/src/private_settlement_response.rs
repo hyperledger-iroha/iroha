@@ -130,11 +130,7 @@ pub fn verify_audit_approval_response_v1(
     let auditor_key = auditor_signing_key(&auditor_signing_key_literal)?;
     if request.approval.body.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
         || request.approval.body.network_id != network
-        || request
-            .approval
-            .signature
-            .verify(&auditor_key, &request.approval.body)
-            .is_err()
+        || request.approval.verify_signature(&auditor_key).is_err()
     {
         return Err(invalid());
     }

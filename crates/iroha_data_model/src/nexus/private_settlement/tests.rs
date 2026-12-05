@@ -1630,36 +1630,85 @@ fn pool_governance_rejects_wrong_policy_epoch_and_stale_lifecycle() {
     );
 }
 
+/// Approval body bound to every immutable field of `payload`.
+fn approval_body_for_payload(
+    payload: &PrivateSettlementLegPayloadV1,
+    policy: &PrivateSettlementAuditPolicyV1,
+    auditor_id: &AccountId,
+) -> PrivateSettlementAuditApprovalBodyV1 {
+    PrivateSettlementAuditApprovalBodyV1 {
+        version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+        network_id: payload.statement.network_id,
+        bundle_id: payload.statement.bundle_id,
+        leg_ordinal: payload.statement.leg_ordinal,
+        route: payload.statement.route,
+        auditor_id: auditor_id.clone(),
+        audit_policy_digest: policy.policy_digest,
+        audit_key_epoch: policy.body.key_epoch,
+        statement_digest: payload.statement.digest().expect("statement digest"),
+        proof_digest: payload.delta.proof_digest,
+        capsule_digest: payload.delta.capsule_digest,
+        delta_digest: payload.delta.digest().expect("delta digest"),
+        old_root: payload.delta.old_root,
+        new_root: payload.delta.new_root,
+        authority_digest: payload.audit_capsule.aad.authority_digest,
+        authority_context_height: payload.statement.authority_context_height,
+        expiry_height: payload.statement.expiry_height,
+    }
+}
+
+fn governed_auditor_signing_key<'a>(
+    policy: &PrivateSettlementAuditPolicyV1,
+    signing_keys: &'a [KeyPair],
+) -> &'a KeyPair {
+    signing_keys
+        .iter()
+        .find(|key| key.public_key() == &policy.body.auditors[0].signing_key)
+        .expect("matching signing key")
+}
+
 #[test]
 fn auditor_approval_is_purpose_bound_and_signature_checked() {
     let (policy, signing_keys) = policy(DataSpaceId::new(1));
     let auditor = &policy.body.auditors[0];
-    let signing = signing_keys
-        .iter()
-        .find(|key| key.public_key() == &auditor.signing_key)
-        .expect("matching signing key");
-    let body = PrivateSettlementAuditApprovalBodyV1 {
-        version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
-        network_id: network(1),
-        bundle_id: hash(9),
-        leg_ordinal: 0,
-        dataspace_id: DataSpaceId::new(1),
-        auditor_id: auditor.auditor_id.clone(),
-        audit_policy_digest: policy.policy_digest,
-        audit_key_epoch: policy.body.key_epoch,
-        proof_digest: hash(10),
-        capsule_digest: hash(11),
-        delta_digest: hash(12),
-        old_root: PrivacyRootV1::new([13; 32]),
-        new_root: PrivacyRootV1::new([14; 32]),
-        expiry_height: 100,
-    };
-    let approval = PrivateSettlementAuditApprovalV1 {
-        signature: SignatureOf::try_new(signing.private_key(), &body)
-            .expect("fixture approval signs"),
-        body,
-    };
+    let signing = governed_auditor_signing_key(&policy, &signing_keys);
+    let payload = unbound_leg_payload(vec![0xA5; 64]);
+    let body = approval_body_for_payload(&payload, &policy, &auditor.auditor_id);
+
+    // The signed message is the approval-signature domain, the u64-LE length
+    // of the canonical body, and that body: the shared settlement convention.
+    let preimage = body.signature_preimage().expect("approval preimage");
+    assert_eq!(
+        AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1,
+        b"iroha:nexus:private-settlement:audit-approval-signature:v1\0"
+    );
+    assert_eq!(
+        preimage,
+        legacy_signature_preimage(AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1, &body)
+    );
+    assert!(preimage.starts_with(AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1));
+    assert_ne!(
+        AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1,
+        AUDIT_APPROVAL_DIGEST_DOMAIN_V1
+    );
+
+    let approval =
+        PrivateSettlementAuditApprovalV1::sign(body, signing.private_key()).expect("signs");
+    approval
+        .signature
+        .verify(signing.public_key(), &preimage)
+        .expect("signature covers the framed preimage");
     approval.verify(&policy, 20).expect("approval verifies");
+    validate_private_settlement_audit_approval_v1(&approval, &policy, &payload, 20)
+        .expect("approval binds the exact payload");
+    let encoded = norito::encode_canonical(&approval).expect("approval encodes");
+    let decoded: PrivateSettlementAuditApprovalV1 =
+        norito::decode_canonical(&encoded).expect("approval decodes");
+    assert_eq!(decoded, approval);
+    let json = norito::json::to_json(&approval).expect("approval JSON");
+    let from_json: PrivateSettlementAuditApprovalV1 =
+        norito::json::from_str(&json).expect("approval JSON decodes");
+    assert_eq!(from_json, approval);
     assert_eq!(
         format!("{policy:?}"),
         "PrivateSettlementAuditPolicyV1(<restricted>)"
@@ -1681,12 +1730,203 @@ fn auditor_approval_is_purpose_bound_and_signature_checked() {
         "PrivateSettlementAuditApprovalV1(<restricted>)"
     );
 
-    let mut substituted = approval.clone();
-    substituted.body.proof_digest = hash(99);
+    // Altering any signed field without re-signing invalidates the signature.
+    let mut cases = Vec::new();
+    let mutations: [fn(&mut PrivateSettlementAuditApprovalBodyV1); 7] = [
+        |body| body.proof_digest = hash(99),
+        |body| body.statement_digest = hash(98),
+        |body| body.authority_digest = hash(97),
+        |body| body.authority_context_height += 1,
+        |body| body.expiry_height += 1,
+        |body| body.route.lane_incarnation = hash(0xB1),
+        |body| body.route.lane_id = LaneId::new(77),
+    ];
+    for mutate in mutations {
+        let mut body = approval.body.clone();
+        mutate(&mut body);
+        cases.push(body);
+    }
+    for body in cases {
+        let substituted = PrivateSettlementAuditApprovalV1 {
+            body,
+            signature: approval.signature.clone(),
+        };
+        assert_eq!(
+            substituted.verify(&policy, 20),
+            Err(PrivateSettlementValidationError::InvalidAuditSignature)
+        );
+    }
+}
+
+#[test]
+fn auditor_approval_rejects_signatures_over_any_other_message() {
+    let (policy, signing_keys) = policy(DataSpaceId::new(1));
+    let signing = governed_auditor_signing_key(&policy, &signing_keys);
+    let payload = unbound_leg_payload(vec![0xA5; 64]);
+    let body = approval_body_for_payload(&payload, &policy, &policy.body.auditors[0].auditor_id);
+    let body_bytes = norito::encode_canonical(&body).expect("body encodes");
+    let reject = |signature: Signature| {
+        assert_eq!(
+            PrivateSettlementAuditApprovalV1 {
+                body: body.clone(),
+                signature,
+            }
+            .verify(&policy, 20),
+            Err(PrivateSettlementValidationError::InvalidAuditSignature)
+        );
+    };
+    // Retired first-draft preimage: the bare typed-body hash with no domain.
+    reject(
+        Signature::try_new(signing.private_key(), HashOf::new(&body).as_ref())
+            .expect("bare-hash signature"),
+    );
+    // Bare canonical body bytes with no domain or length frame.
+    reject(Signature::try_new(signing.private_key(), &body_bytes).expect("bare body signature"));
+    // The same frame under the complete-approval digest domain.
+    reject(
+        Signature::try_new(
+            signing.private_key(),
+            &legacy_signature_preimage(AUDIT_APPROVAL_DIGEST_DOMAIN_V1, &body),
+        )
+        .expect("digest-domain signature"),
+    );
+}
+
+#[test]
+fn auditor_approval_and_other_settlement_signatures_are_not_interchangeable() {
+    let (policy, signing_keys) = policy(DataSpaceId::new(1));
+    let signing = governed_auditor_signing_key(&policy, &signing_keys);
+    let payload = unbound_leg_payload(vec![0xA5; 64]);
+    let approval = PrivateSettlementAuditApprovalV1::sign(
+        approval_body_for_payload(&payload, &policy, &policy.body.auditors[0].auditor_id),
+        signing.private_key(),
+    )
+    .expect("approval signs");
+    let approval_preimage = approval
+        .body
+        .signature_preimage()
+        .expect("approval preimage");
+
+    // Domain-framed settlement bodies signed by the same key.
+    let receipt = measured_receipt(2);
+    let phase_preimage = receipt.legs[0]
+        .prepare
+        .body
+        .signature_preimage()
+        .expect("phase preimage");
+    let availability_preimage = payload
+        .availability
+        .signature_preimage()
+        .expect("availability preimage");
+    let view_attestation_preimage = PrivateSettlementAuditorViewAttestationBodyV1 {
+        version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+        network_id: network(1),
+        payload_digest: hash(0xE1),
+        view_digest: hash(0xE2),
+        authority_digest: hash(0xE3),
+        lifecycle_code: PRIVATE_SETTLEMENT_LIFECYCLE_COLLECTING_V1,
+        authoritative_height: 20,
+        responder: receipt
+            .authority_catalog
+            .authority_for_leg(&receipt.manifest, 0)
+            .expect("fixture authority")
+            .validators[0]
+            .clone(),
+    }
+    .signature_preimage()
+    .expect("view attestation preimage");
+    for other in [
+        &phase_preimage,
+        &availability_preimage,
+        &view_attestation_preimage,
+    ] {
+        assert_ne!(
+            &approval_preimage[..AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1.len()],
+            &other[..AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1.len()]
+        );
+        let foreign = Signature::try_new(signing.private_key(), other).expect("foreign signs");
+        assert_eq!(
+            PrivateSettlementAuditApprovalV1 {
+                body: approval.body.clone(),
+                signature: foreign,
+            }
+            .verify(&policy, 20),
+            Err(PrivateSettlementValidationError::InvalidAuditSignature)
+        );
+        assert!(
+            approval
+                .signature
+                .verify(signing.public_key(), other)
+                .is_err()
+        );
+    }
+
+    // A payer-authorization signature by the same key is a typed-hash
+    // signature over a 32-byte message; it is never an approval signature.
+    let payer = placeholder_payer_authorization(signing);
+    let payer_signature = payer.signatures[0].signature.clone();
+    assert!(
+        payer_signature
+            .verify(signing.public_key(), &payer.body)
+            .is_ok(),
+        "fixture payer signature is valid in its own protocol"
+    );
     assert_eq!(
-        substituted.verify(&policy, 20),
+        PrivateSettlementAuditApprovalV1 {
+            body: approval.body.clone(),
+            signature: Signature::from(payer_signature),
+        }
+        .verify(&policy, 20),
         Err(PrivateSettlementValidationError::InvalidAuditSignature)
     );
+    assert!(
+        SignatureOf::<PrivateSettlementAuditPayerAuthorizationBodyV1>::from_signature(
+            approval.signature.clone()
+        )
+        .verify(signing.public_key(), &payer.body)
+        .is_err()
+    );
+}
+
+#[test]
+fn auditor_approval_binds_route_statement_authority_and_expiry_of_the_leg() {
+    let (policy, signing_keys) = policy(DataSpaceId::new(1));
+    let signing = governed_auditor_signing_key(&policy, &signing_keys);
+    let payload = unbound_leg_payload(vec![0xA5; 64]);
+    let auditor_id = policy.body.auditors[0].auditor_id.clone();
+    let exact = approval_body_for_payload(&payload, &policy, &auditor_id);
+    validate_private_settlement_audit_approval_v1(
+        &PrivateSettlementAuditApprovalV1::sign(exact.clone(), signing.private_key())
+            .expect("signs"),
+        &policy,
+        &payload,
+        20,
+    )
+    .expect("exact approval binds");
+    let mutations: [fn(&mut PrivateSettlementAuditApprovalBodyV1); 8] = [
+        |body| body.route.lane_incarnation = hash(0xB1),
+        |body| body.route.lane_id = LaneId::new(77),
+        |body| body.statement_digest = hash(0xB2),
+        |body| body.authority_digest = hash(0xB3),
+        |body| body.authority_context_height += 1,
+        |body| body.expiry_height += 1,
+        |body| body.old_root = PrivacyRootV1::new([0xB4; 32]),
+        |body| body.capsule_digest = hash(0xB5),
+    ];
+    for mutate in mutations {
+        let mut body = exact.clone();
+        mutate(&mut body);
+        // Validly re-signed by the governed key, but for a different leg context.
+        let approval =
+            PrivateSettlementAuditApprovalV1::sign(body, signing.private_key()).expect("signs");
+        approval
+            .verify(&policy, 20)
+            .expect("signature itself is valid");
+        assert_eq!(
+            validate_private_settlement_audit_approval_v1(&approval, &policy, &payload, 20),
+            Err(PrivateSettlementValidationError::AuditApprovalBindingMismatch)
+        );
+    }
 }
 
 #[test]

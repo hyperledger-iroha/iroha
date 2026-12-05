@@ -148,15 +148,24 @@ def _approval_request(fixture: dict[str, Any]) -> AtomicPrivateSettlementPrepare
                 "network_id": network_id,
                 "bundle_id": fixture["identifiers"]["bundle_json"],
                 "leg_ordinal": 0,
-                "dataspace_id": 7,
+                "route": copy.deepcopy(
+                    fixture["responses"]["audit_approval"]["committee_authority"][
+                        "route"
+                    ]
+                ),
                 "auditor_id": "auditor-test",
                 "audit_policy_digest": fixture["identifiers"]["payload_json"],
                 "audit_key_epoch": 1,
+                "statement_digest": fixture["identifiers"]["payload_json"],
                 "proof_digest": fixture["identifiers"]["payload_json"],
                 "capsule_digest": fixture["identifiers"]["payload_json"],
                 "delta_digest": fixture["identifiers"]["payload_json"],
                 "old_root": "11" * 32,
                 "new_root": "22" * 32,
+                "authority_digest": fixture["responses"]["audit_approval"][
+                    "responder_attestation"
+                ]["body"]["authority_digest"],
+                "authority_context_height": 100,
                 "expiry_height": 200,
             },
             "signature": "opaque-native-signature",
@@ -527,6 +536,20 @@ def test_approval_acknowledgement_binds_request_and_rejects_attestation_substitu
     wrong_dataspace["committee_authority"]["route"]["dataspace_id"] = 8
     candidates.append(wrong_dataspace)
 
+    for field, replacement in (
+        ("lane_id", 4),
+        ("lane_incarnation", fixture["identifiers"]["bundle_json"]),
+    ):
+        wrong_route = copy.deepcopy(valid)
+        wrong_route["committee_authority"]["route"][field] = replacement
+        candidates.append(wrong_route)
+
+    wrong_authority = copy.deepcopy(valid)
+    wrong_authority["responder_attestation"]["body"]["authority_digest"] = fixture[
+        "identifiers"
+    ]["bundle_json"]
+    candidates.append(wrong_authority)
+
     expired = copy.deepcopy(valid)
     expired["authoritative_height"] = 201
     expired["responder_attestation"]["body"]["authoritative_height"] = 201
@@ -553,15 +576,24 @@ def test_approval_acknowledgement_binds_request_and_rejects_attestation_substitu
                 "network_id": fixture["identifiers"]["payload_json"],
                 "bundle_id": fixture["identifiers"]["bundle_json"],
                 "leg_ordinal": 0,
-                "dataspace_id": 7,
+                "route": copy.deepcopy(
+                    fixture["responses"]["audit_approval"]["committee_authority"][
+                        "route"
+                    ]
+                ),
                 "auditor_id": "auditor-test",
                 "audit_policy_digest": fixture["identifiers"]["payload_json"],
                 "audit_key_epoch": 1,
+                "statement_digest": fixture["identifiers"]["payload_json"],
                 "proof_digest": fixture["identifiers"]["payload_json"],
                 "capsule_digest": fixture["identifiers"]["payload_json"],
                 "delta_digest": fixture["identifiers"]["payload_json"],
                 "old_root": "11" * 32,
                 "new_root": "22" * 32,
+                "authority_digest": fixture["responses"]["audit_approval"][
+                    "responder_attestation"
+                ]["body"]["authority_digest"],
+                "authority_context_height": 100,
                 "expiry_height": 200,
             },
             "signature": "opaque-native-signature",

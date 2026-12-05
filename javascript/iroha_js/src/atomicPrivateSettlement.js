@@ -460,15 +460,18 @@ function auditApprovalRequestContext(request) {
         "network_id",
         "bundle_id",
         "leg_ordinal",
-        "dataspace_id",
+        "route",
         "auditor_id",
         "audit_policy_digest",
         "audit_key_epoch",
+        "statement_digest",
         "proof_digest",
         "capsule_digest",
         "delta_digest",
         "old_root",
         "new_root",
+        "authority_digest",
+        "authority_context_height",
         "expiry_height",
       ],
       "prepared settlement audit approval body",
@@ -483,6 +486,7 @@ function auditApprovalRequestContext(request) {
     );
     for (const field of [
       "audit_policy_digest",
+      "statement_digest",
       "proof_digest",
       "capsule_digest",
       "delta_digest",
@@ -492,14 +496,21 @@ function auditApprovalRequestContext(request) {
         `prepared settlement approval ${field}`,
       );
     }
+    const authorityDigest = canonicalAttestationHash(
+      body.authority_digest,
+      "prepared settlement approval authority_digest",
+    );
     if (body.version !== 1) {
       throw new TypeError("prepared settlement approval version must be one");
     }
     if (!isLegOrdinal(body.leg_ordinal)) {
       throw new TypeError("prepared settlement approval leg_ordinal must be in 0..=254");
     }
-    if (!isU64(body.dataspace_id)) {
-      throw new TypeError("prepared settlement approval dataspace_id must be a u64");
+    const route = settlementRoute(body.route, "prepared settlement approval route");
+    if (!isU64(body.authority_context_height, true)) {
+      throw new TypeError(
+        "prepared settlement approval authority_context_height must be a nonzero u64",
+      );
     }
     if (!isU64(body.expiry_height, true)) {
       throw new TypeError("prepared settlement approval expiry_height must be a nonzero u64");
@@ -508,12 +519,45 @@ function auditApprovalRequestContext(request) {
       networkId,
       bundleId,
       legOrdinal: body.leg_ordinal,
-      dataspaceId: body.dataspace_id,
+      route,
+      authorityDigest,
       expiryHeight: body.expiry_height,
     });
   } finally {
     bytes.fill(0);
   }
+}
+
+function settlementRoute(value, context) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new TypeError(`${context} is invalid`);
+  }
+  exactFields(value, ["dataspace_id", "lane_id", "lane_incarnation"], context);
+  if (!isU64(value.dataspace_id)) {
+    throw new TypeError(`${context} dataspace_id must be a u64`);
+  }
+  if (
+    typeof value.lane_id !== "number"
+    || !Number.isInteger(value.lane_id)
+    || value.lane_id < 0
+    || value.lane_id > 0xffff_ffff
+  ) {
+    throw new TypeError(`${context} lane_id must be a u32`);
+  }
+  return Object.freeze({
+    dataspaceId: u64BigInt(value.dataspace_id),
+    laneId: value.lane_id,
+    laneIncarnation: canonicalAttestationHash(
+      value.lane_incarnation,
+      `${context} lane_incarnation`,
+    ).jsonLiteral,
+  });
+}
+
+function sameSettlementRoute(left, right) {
+  return left.dataspaceId === right.dataspaceId
+    && left.laneId === right.laneId
+    && left.laneIncarnation === right.laneIncarnation;
 }
 
 function validateAuditorCapsuleAttestation(value, identity) {
@@ -677,12 +721,14 @@ function validateAuditApprovalAcknowledgementAttestation(value, identity) {
     value.committee_authority === null
     || typeof value.committee_authority !== "object"
     || Array.isArray(value.committee_authority)
-    || value.committee_authority.route === null
-    || typeof value.committee_authority.route !== "object"
-    || Array.isArray(value.committee_authority.route)
-    || !isU64(value.committee_authority.route.dataspace_id)
-    || u64BigInt(value.committee_authority.route.dataspace_id)
-      !== u64BigInt(identity.approvalContext.dataspaceId)
+    || !sameSettlementRoute(
+      settlementRoute(
+        value.committee_authority.route,
+        "settlement approval acknowledgement authority route",
+      ),
+      identity.approvalContext.route,
+    )
+    || body.authority_digest !== identity.approvalContext.authorityDigest.jsonLiteral
   ) {
     throw new TypeError("settlement approval acknowledgement authority is invalid");
   }

@@ -39,7 +39,8 @@ use crate::{
     transaction::FeePaymentIntent,
 };
 use iroha_crypto::{
-    Hash, HashOf, HybridPublicKey, PublicKey, SignatureOf, zeroize_value_for_confidential_discard,
+    Hash, HashOf, HybridPublicKey, PrivateKey, PublicKey, Signature, SignatureOf,
+    zeroize_value_for_confidential_discard,
 };
 use iroha_model_base::peer::PeerId;
 use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
@@ -151,6 +152,8 @@ const AUDITOR_VIEW_ATTESTATION_SIGNATURE_DOMAIN_V1: &[u8] =
     b"iroha:nexus:private-settlement:auditor-view-attestation:v1\0";
 const AUDIT_APPROVAL_DIGEST_DOMAIN_V1: &[u8] =
     b"iroha:nexus:private-settlement:audit-approval:v1\0";
+const AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1: &[u8] =
+    b"iroha:nexus:private-settlement:audit-approval-signature:v1\0";
 const AUDIT_APPROVAL_ACKNOWLEDGEMENT_DIGEST_DOMAIN_V1: &[u8] =
     b"iroha:nexus:private-settlement:audit-approval-acknowledgement:v1\0";
 const AUDIT_APPROVAL_ACKNOWLEDGEMENT_ATTESTATION_SIGNATURE_DOMAIN_V1: &[u8] =
@@ -3997,7 +4000,14 @@ pub fn private_settlement_proof_digest_v1(proof: &[u8]) -> Hash {
     ])
 }
 
-/// Exact purpose-separated body signed by a local auditor.
+/// Exact body signed by a local auditor.
+///
+/// The auditor signs [`Self::signature_preimage`]: the approval-signature
+/// purpose domain, the little-endian `u64` length of the canonical Norito
+/// body, and that body. The body directly names the complete route and lane
+/// incarnation, the statement, proof, capsule, delta and policy digests, the
+/// old and new roots, the committee authority digest and context height, and
+/// the expiry height.
 #[derive(
     Clone,
     PartialEq,
@@ -4024,14 +4034,16 @@ pub struct PrivateSettlementAuditApprovalBodyV1 {
     pub bundle_id: Hash,
     /// Canonical leg ordinal.
     pub leg_ordinal: u8,
-    /// Participant dataspace.
-    pub dataspace_id: DataSpaceId,
+    /// Exact participant route, including the lane incarnation.
+    pub route: PrivateSettlementRouteV1,
     /// Auditor producing this approval.
     pub auditor_id: AccountId,
     /// Governed policy digest.
     pub audit_policy_digest: Hash,
     /// Exact policy key epoch.
     pub audit_key_epoch: u64,
+    /// Digest of the exact restricted proof statement.
+    pub statement_digest: Hash,
     /// Restricted proof digest.
     pub proof_digest: Hash,
     /// Encrypted capsule digest.
@@ -4042,6 +4054,10 @@ pub struct PrivateSettlementAuditApprovalBodyV1 {
     pub old_root: PrivacyRootV1,
     /// Successor private root.
     pub new_root: PrivacyRootV1,
+    /// Digest of the exact four-validator participant committee authority.
+    pub authority_digest: Hash,
+    /// Global/catalog height used to resolve the committee authority.
+    pub authority_context_height: u64,
     /// Last global height at which this approval is valid.
     pub expiry_height: u64,
 }
@@ -4049,6 +4065,21 @@ pub struct PrivateSettlementAuditApprovalBodyV1 {
 impl fmt::Debug for PrivateSettlementAuditApprovalBodyV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("PrivateSettlementAuditApprovalBodyV1(<restricted>)")
+    }
+}
+
+impl PrivateSettlementAuditApprovalBodyV1 {
+    /// Canonical purpose-separated bytes signed by the approving auditor.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Norito error if the body cannot be canonically encoded.
+    pub fn signature_preimage(&self) -> Result<Vec<u8>, norito::Error> {
+        private_settlement_signature_preimage(
+            AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1,
+            self,
+            "audit approval body is too large",
+        )
     }
 }
 
@@ -4071,10 +4102,11 @@ impl fmt::Debug for PrivateSettlementAuditApprovalBodyV1 {
     name = "iroha_data_model::nexus::private_settlement::PrivateSettlementAuditApprovalV1"
 )]
 pub struct PrivateSettlementAuditApprovalV1 {
-    /// Exact purpose-separated signed body.
+    /// Exact signed body.
     pub body: PrivateSettlementAuditApprovalBodyV1,
-    /// Auditor signature over `body`.
-    pub signature: SignatureOf<PrivateSettlementAuditApprovalBodyV1>,
+    /// Auditor signature over
+    /// [`PrivateSettlementAuditApprovalBodyV1::signature_preimage`].
+    pub signature: Signature,
 }
 
 impl fmt::Debug for PrivateSettlementAuditApprovalV1 {
@@ -4093,7 +4125,30 @@ impl PrivateSettlementAuditApprovalV1 {
         canonical_hash(AUDIT_APPROVAL_DIGEST_DOMAIN_V1, self)
     }
 
+    /// Sign one exact approval body with the auditor's governed approval key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrivateSettlementValidationError::CanonicalEncoding`] if the
+    /// body cannot be encoded, or
+    /// [`PrivateSettlementValidationError::InvalidAuditSignature`] if the
+    /// signing backend rejects the key.
+    pub fn sign(
+        body: PrivateSettlementAuditApprovalBodyV1,
+        private_key: &PrivateKey,
+    ) -> Result<Self, PrivateSettlementValidationError> {
+        let preimage = body
+            .signature_preimage()
+            .map_err(|_| PrivateSettlementValidationError::CanonicalEncoding)?;
+        let signature = Signature::try_new(private_key, &preimage)
+            .map_err(|_| PrivateSettlementValidationError::InvalidAuditSignature)?;
+        Ok(Self { body, signature })
+    }
+
     /// Verify membership, signature, policy/key epoch, and height validity.
+    ///
+    /// The signature must cover [`PrivateSettlementAuditApprovalBodyV1::signature_preimage`];
+    /// a signature over any other message, including the bare body hash, is rejected.
     ///
     /// # Errors
     ///
@@ -4111,7 +4166,7 @@ impl PrivateSettlementAuditApprovalV1 {
         }
         if !policy.is_active_at(at_height)
             || self.body.expiry_height < at_height
-            || self.body.dataspace_id != policy.body.dataspace_id
+            || self.body.route.dataspace_id != policy.body.dataspace_id
             || self.body.audit_policy_digest != policy.policy_digest
             || self.body.audit_key_epoch != policy.body.key_epoch
         {
@@ -4123,18 +4178,40 @@ impl PrivateSettlementAuditApprovalV1 {
             .iter()
             .find(|auditor| auditor.auditor_id == self.body.auditor_id)
             .ok_or(PrivateSettlementValidationError::UnauthorizedAuditor)?;
+        self.verify_signature(&auditor.signing_key)
+    }
+
+    /// Verify only that `signing_key` signed this body's purpose-separated preimage.
+    ///
+    /// This performs no policy, membership, or height check; use
+    /// [`Self::verify`] for governed approval validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrivateSettlementValidationError::CanonicalEncoding`] if the
+    /// body cannot be encoded, or
+    /// [`PrivateSettlementValidationError::InvalidAuditSignature`] for a
+    /// signature over any other message or by any other key.
+    pub fn verify_signature(
+        &self,
+        signing_key: &PublicKey,
+    ) -> Result<(), PrivateSettlementValidationError> {
+        let preimage = self
+            .body
+            .signature_preimage()
+            .map_err(|_| PrivateSettlementValidationError::CanonicalEncoding)?;
         self.signature
-            .verify(&auditor.signing_key, &self.body)
+            .verify(signing_key, &preimage)
             .map_err(|_| PrivateSettlementValidationError::InvalidAuditSignature)
     }
 }
 
 /// Validate one local-auditor approval against the exact encrypted leg.
 ///
-/// This checks every purpose-separated policy, proof, capsule, delta, root,
-/// route, bundle, network, epoch, and expiry binding without imposing the
-/// policy threshold.  Durable collectors use it while gathering a multi-
-/// auditor threshold one approval at a time.
+/// This checks every purpose-separated policy, statement, proof, capsule,
+/// delta, root, route and incarnation, authority, bundle, network, epoch, and
+/// expiry binding without imposing the policy threshold.  Durable collectors
+/// use it while gathering a multi-auditor threshold one approval at a time.
 ///
 /// # Errors
 ///
@@ -4147,6 +4224,10 @@ pub fn validate_private_settlement_audit_approval_v1(
     at_height: u64,
 ) -> Result<(), PrivateSettlementValidationError> {
     approval.verify(policy, at_height)?;
+    let statement_digest = payload
+        .statement
+        .digest()
+        .map_err(|_| PrivateSettlementValidationError::CanonicalEncoding)?;
     let delta_digest = payload
         .delta
         .digest()
@@ -4154,12 +4235,17 @@ pub fn validate_private_settlement_audit_approval_v1(
     if approval.body.network_id != payload.statement.network_id
         || approval.body.bundle_id != payload.statement.bundle_id
         || approval.body.leg_ordinal != payload.statement.leg_ordinal
-        || approval.body.dataspace_id != payload.statement.route.dataspace_id
+        || approval.body.route != payload.statement.route
+        || approval.body.statement_digest != statement_digest
+        || approval.body.statement_digest != payload.delta.statement_digest
         || approval.body.proof_digest != payload.delta.proof_digest
         || approval.body.capsule_digest != payload.delta.capsule_digest
         || approval.body.delta_digest != delta_digest
         || approval.body.old_root != payload.delta.old_root
         || approval.body.new_root != payload.delta.new_root
+        || approval.body.authority_digest != payload.audit_capsule.aad.authority_digest
+        || approval.body.authority_digest != payload.availability.body.authority_digest
+        || approval.body.authority_context_height != payload.statement.authority_context_height
         || approval.body.expiry_height != payload.statement.expiry_height
     {
         return Err(PrivateSettlementValidationError::AuditApprovalBindingMismatch);
