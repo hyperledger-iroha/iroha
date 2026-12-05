@@ -95,7 +95,8 @@ bulabilirsiniz.
 - ``iroha-burrow`` — Iroha 1.x ile `Burrow
   entegrasyonu
   <../integrations/index.html#hyperledger-burrow>`_ içeren
-  derleme (kullanımdan kaldırıldı: Burrow EOL);
+  derleme (Burrow upstream EOL; entegrasyon çalışır
+  durumda);
 - ``iroha-ursa`` — Iroha 1.x ile `Ursa
   entegrasyonu
   <../integrations/index.html#hyperledger-ursa>`_ içeren
@@ -500,12 +501,16 @@ Ana Parametreler
      - OFF
      - HL Burrow EVM entegrasyonunu etkinleştirir
 
-.. warning:: ``USE_LIBURSA`` ve ``USE_BURROW``
-  seçenekleri **kullanımdan kaldırılmıştır**:
-  Hyperledger Ursa 27 Nisan 2023'te, Hyperledger
-  Burrow 12 Mayıs 2022'de End of Life'a ulaştı. Her
-  iki entegrasyon yalnızca eski dağıtımlarla uyumluluk
-  için saklanmaktadır.
+.. warning:: ``USE_LIBURSA`` seçeneği
+  **kullanımdan kaldırılmıştır**: Hyperledger Ursa
+  27 Nisan 2023'te End of Life'a ulaştı ve artık
+  bakım görmemektedir; bu entegrasyon yalnızca eski
+  dağıtımlarla uyumluluk için saklanmaktadır.
+  ``USE_BURROW`` seçeneği HL Burrow EVM
+  entegrasyonunu etkinleştirir — Burrow upstream
+  12 Mayıs 2022'de End of Life'a ulaştı, ancak
+  Iroha tarafındaki entegrasyon çalışır durumdadır
+  ve bakım görmektedir.
 
 .. note:: Derlemeniz için HL Ursa kriptografisini
   kullanmak istiyorsanız, diğer bağımlılıkların

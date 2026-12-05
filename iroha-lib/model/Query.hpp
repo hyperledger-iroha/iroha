@@ -58,6 +58,7 @@ public:
             const std::string& account_id,
             const std::string& role_id);
     Query& getPeers(const std::string& account_id);
+    Query& getEngineReceipts(const std::string& tx_hash);
 
     const iroha::protocol::Query signAndAddSignature();
 

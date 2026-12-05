@@ -62,7 +62,7 @@ Iroha イメージ
 現在、以下のイメージがあります:
 
 - ``iroha`` -- Iroha 1.x の一般ビルド（Docker Hub 上のアップストリーム成果物）;
-- ``iroha-burrow`` -- `Burrow 統合 <../integrations/index.html#hyperledger-burrow>`_ を含む Iroha 1.x のビルド（非推奨: Burrow は EOL）;
+- ``iroha-burrow`` -- `Burrow 統合 <../integrations/index.html#hyperledger-burrow>`_ を含む Iroha 1.x のビルド（Burrow 上流は EOL ですが、統合は引き続き機能します）;
 - ``iroha-ursa`` -- `Ursa 統合 <../integrations/index.html#hyperledger-ursa>`_ を含む Iroha 1.x のビルド（非推奨: Ursa は EOL）;
 - ``iroha2`` -- Iroha 2 のビルド;
 - ``iroha-builder`` -- Docker 内で Iroha ビルダーを実行できる特別なイメージ。
@@ -345,7 +345,7 @@ CMakeパラメーター
      - OFF
      - HL Burrow EVM 統合を有効にする
 
-.. warning:: ``USE_LIBURSA`` と ``USE_BURROW`` オプションは **非推奨** です。Hyperledger Ursa は 2023 年 4 月 27 日に、Hyperledger Burrow は 2022 年 5 月 12 日に End of Life に達しました。両方の統合は古いデプロイメントとの互換性のためだけに保持されています。
+.. warning:: ``USE_LIBURSA`` オプションは **非推奨** です。Hyperledger Ursa は 2023 年 4 月 27 日に End of Life に達し、もはやメンテナンスされていないため、その統合は古いデプロイメントとの互換性のためだけに保持されています。``USE_BURROW`` オプションは HL Burrow EVM 統合を有効にします — Burrow 上流は 2022 年 5 月 12 日に End of Life に達しましたが、Iroha 側の統合は機能し、メンテナンスされています。
 
 .. note:: ビルドに HL Ursa 暗号を使用したい場合は、他の依存関係に加えて `Rust <https://www.rust-lang.org/tools/install>`_ もインストールしてください。HL Ursa 統合の詳細は `こちら <../integrations/index.html#hyperledger-ursa>`_ を参照してください。
 

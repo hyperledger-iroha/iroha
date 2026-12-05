@@ -210,4 +210,12 @@ if(USE_BURROW)
       test_db_manager
       test_logger
       )
+
+  addtest(rocksdb_burrow_storage_test rocksdb_burrow_storage_test.cpp)
+  target_link_libraries(rocksdb_burrow_storage_test
+      rocksdb_burrow_storage
+      RocksDB::rocksdb
+      common
+      shared_model_utils
+      )
 endif()

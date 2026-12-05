@@ -238,6 +238,19 @@ Tx& Tx::compareAndSetAccountDetail(
     return *this;
 }
 
+Tx& Tx::callEngine(
+        const std::string& caller,
+        const std::optional<std::string>& callee,
+        const std::string& input)
+{
+    auto cmd = cmd_generator_.generateCallEngine(
+                caller,
+                callee,
+                input);
+    addCommand(*cmd);
+    return *this;
+}
+
 const iroha::protocol::Transaction Tx::signAndAddSignature()
 {
     auto signature = iroha::sign(

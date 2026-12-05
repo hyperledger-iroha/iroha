@@ -69,7 +69,7 @@ Docker
 В настоящее время существуют следующие образы:
 
 - ``iroha`` -- общая сборка Iroha 1.x (артефакт из апстрима на Docker Hub);
-- ``iroha-burrow`` -- сборка Iroha 1.x с `интеграцией Burrow <../integrations/index.html#hyperledger-burrow>`_ (устарело: Burrow достиг EOL);
+- ``iroha-burrow`` -- сборка Iroha 1.x с `интеграцией Burrow <../integrations/index.html#hyperledger-burrow>`_ (upstream Burrow достиг EOL; интеграция остаётся функциональной);
 - ``iroha-ursa`` -- сборка Iroha 1.x с `интеграцией Ursa <../integrations/index.html#hyperledger-ursa>`_ (устарело: Ursa достиг EOL);
 - ``iroha2`` -- сборка Iroha 2;
 - ``iroha-builder`` -- специальный образ, позволяющий запустить конструктор Iroha внутри Docker.
@@ -374,7 +374,7 @@ Windows
      - OFF
      - Включает интеграцию с HL Burrow EVM
 
-.. warning:: Опции ``USE_LIBURSA`` и ``USE_BURROW`` **устарели**: Hyperledger Ursa достигла конца жизненного цикла (End of Life) 27 апреля 2023 года, а Hyperledger Burrow — 12 мая 2022 года. Обе интеграции сохранены только для совместимости со старыми развёртываниями.
+.. warning:: Опция ``USE_LIBURSA`` **устарела**: Hyperledger Ursa достигла конца жизненного цикла (End of Life) 27 апреля 2023 года и больше не поддерживается, поэтому эта интеграция сохранена только для совместимости со старыми развёртываниями. Опция ``USE_BURROW`` включает интеграцию HL Burrow EVM — upstream Burrow достиг EOL 12 мая 2022 года, но интеграция на стороне Iroha функциональна и поддерживается.
 
 .. note:: Если вы хотите использовать криптографию HL Ursa для вашей сборки, установите `Rust <https://www.rust-lang.org/tools/install>`_ в дополнение к другим зависимостям. Подробнее об интеграции HL Ursa читайте `здесь <../integrations/index.html#hyperledger-ursa>`_.
 

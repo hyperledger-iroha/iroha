@@ -166,6 +166,15 @@ Query& Query::getPeers(const std::string& account_id)
     return *this;
 }
 
+Query& Query::getEngineReceipts(const std::string& tx_hash)
+{
+    protobuf_query_ = *query_generator_.generateGetEngineReceipts(
+                tx_hash,
+                counter_,
+                created_time_);
+    return *this;
+}
+
 
 const iroha::protocol::Query Query::signAndAddSignature()
 {

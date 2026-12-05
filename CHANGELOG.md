@@ -23,6 +23,11 @@ for commits after the `1.6.0` tag, `1.6.1` for the tagged release).
   mutual TLS)
 - `iroha-lib`: utilities for key files, genesis block generation and
   peer list parsing
+- `iroha-lib`: `Tx::callEngine` / `Query::getEngineReceipts` and
+  `CallEngineExample` — end-to-end Burrow (EVM) contract
+  deploy/call/receipts flow through the C++ client library
+- `iroha-lib`: `rocksdb_burrow_storage_test` unit test for the
+  RocksDB Burrow storage backend
 - `iroha-cli`: ported to `iroha-lib` transport and model builders;
   `--tls_root_cert` for JSON transaction/query mode
 - Unit tests for `iroha-lib` model API (`Tx`, `Query`, `TxBatch`)
@@ -100,6 +105,15 @@ for commits after the `1.6.0` tag, `1.6.1` for the tagged release).
 - ametsuchi honors `kMustNotExist` on `kPut` operations
 - `compare_and_set_account_detail` acceptance test coverage
   (Postgres + RocksDB)
+- Burrow (EVM) integration fixes under modern toolchains:
+  `vmCaller` Go code compiles with Go ≥1.21 (`char_buffer.go`
+  method-on-C-type removal, `-mod=mod` for stale `go.sum`), the
+  protobuf runtime was bumped to v1.28.0, and string arguments
+  decoded by Burrow's ABI layer are sanitized for trailing NUL
+  padding before building Iroha commands
+- `engine_call_test` gained a multi-command contract scenario
+  (`MultiOpCalls`: delegatecall to Iroha native methods
+  `addAssetQuantity` + `transferAsset` inside one EVM call)
 
 ### Tests
 

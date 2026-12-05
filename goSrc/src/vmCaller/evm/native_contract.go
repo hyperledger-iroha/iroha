@@ -307,6 +307,13 @@ var (
 			PermFlag: permission.Call,
 			F:       createRole,
 		},
+		native.Function{
+			Comment: `
+				* @notice Get Engine Receipts
+				* @param tx hash`,
+			PermFlag: permission.Call,
+			F:       getEngineReceipts,
+		},
 	)
 )
 
@@ -989,6 +996,24 @@ func getTransactions(ctx native.Context, args GetTransactionsArgs) (getTransacti
 	ctx.Logger.Trace.Log("function", "GetTransactions", "hashes", args.Hashes)
 	result, err := json.Marshal(transactions)
 	return getTransactionsRets{Result: string(result)}, nil
+}
+
+type GetEngineReceiptsArgs struct {
+	TxHash string
+}
+
+type getEngineReceiptsRets struct {
+	Result string
+}
+
+func getEngineReceipts(ctx native.Context, args GetEngineReceiptsArgs) (getEngineReceiptsRets, error) {
+	receipts, err := iroha.GetEngineReceipts(args.TxHash)
+	if err != nil {
+		return getEngineReceiptsRets{}, err
+	}
+	ctx.Logger.Trace.Log("function", "GetEngineReceipts", "tx_hash", args.TxHash)
+	result, err := json.Marshal(receipts)
+	return getEngineReceiptsRets{Result: string(result)}, nil
 }
 
 func MustCreateNatives() *native.Natives {

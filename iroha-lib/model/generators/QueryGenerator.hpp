@@ -77,6 +77,10 @@ public:
             const std::string& account_id,
             uint64_t counter,
             const uint64_t created_time);
+    std::shared_ptr<iroha::protocol::Query> generateGetEngineReceipts(
+            const std::string& tx_hash,
+            uint64_t counter,
+            const uint64_t created_time);
 
 private:
     std::shared_ptr<iroha::protocol::Query> generateQuery(

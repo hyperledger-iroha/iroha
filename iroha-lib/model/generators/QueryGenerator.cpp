@@ -259,4 +259,18 @@ std::shared_ptr<iroha::protocol::Query> QueryGenerator::generateGetPeers(
     return query;
 }
 
+std::shared_ptr<iroha::protocol::Query> QueryGenerator::generateGetEngineReceipts(
+        const std::string& tx_hash,
+        uint64_t counter,
+        const uint64_t created_time)
+{
+    auto query = generateQuery(
+                "",
+                counter,
+                created_time);
+    query->mutable_payload()->mutable_get_engine_receipts()
+            ->set_tx_hash(tx_hash);
+    return query;
+}
+
 }

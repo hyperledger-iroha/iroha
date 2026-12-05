@@ -97,6 +97,10 @@ public:
             const std::string& value,
             const std::optional<std::string>& old_value,
             bool check_empty);
+    Tx& callEngine(
+            const std::string& caller,
+            const std::optional<std::string>& callee,
+            const std::string& input);
 
     const iroha::protocol::Transaction& getTransaction() const
     {

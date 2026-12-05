@@ -93,7 +93,7 @@ Obecnie istnieją następujące obrazy:
   upstream na Docker Hub);
 - ``iroha-burrow`` — kompilacja z `integracją
   Burrow <../integrations/index.html#hyperledger-burrow>`_
-  w Iroha 1.x (przestarzała: Burrow jest EOL);
+  w Iroha 1.x (Burrow w upstream osiągnął EOL; integracja pozostaje funkcjonalna);
 - ``iroha-ursa`` — kompilacja z `integracją
   Ursa <../integrations/index.html#hyperledger-ursa>`_
   w Iroha 1.x (przestarzała: Ursa jest EOL);
@@ -488,11 +488,15 @@ Główne parametry
      - OFF
      - Włącza integrację HL Burrow EVM
 
-.. warning:: Opcje ``USE_LIBURSA`` i ``USE_BURROW`` są
-  **przestarzałe**: Hyperledger Ursa osiągnęła End of
-  Life 27 kwietnia 2023, a Hyperledger Burrow
-  12 maja 2022. Obie integracje są zachowane tylko dla
-  zgodności ze starszymi wdrożeniami.
+.. warning:: Opcja ``USE_LIBURSA`` jest
+  **przestarzała**: Hyperledger Ursa osiągnęła End of
+  Life 27 kwietnia 2023 i nie jest już
+  utrzymywana, więc ta integracja jest zachowana
+  tylko dla zgodności ze starszymi wdrożeniami.
+  Opcja ``USE_BURROW`` włącza integrację HL Burrow
+  EVM — Burrow w upstream osiągnął End of Life
+  12 maja 2022, ale integracja po stronie Irohy
+  jest funkcjonalna i utrzymywana.
 
 .. note:: Jeśli chcesz użyć kryptografii HL Ursa dla
   swojej kompilacji, zainstaluj `Rust

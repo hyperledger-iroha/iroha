@@ -12,9 +12,11 @@ import (
 	"time"
 	"unsafe"
 	"github.com/golang/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	pb "iroha.protocol"
 	"vmCaller/iroha_model"
 	"encoding/json"
+	"strings"
 )
 
 var (
@@ -589,6 +591,31 @@ func GetTransactions(hashes string) ([]*pb.Transaction, error) {
 	}
 }
 
+func GetEngineReceipts(txHash string) ([]*pb.EngineReceipt, error) {
+	metaPayload := MakeQueryPayloadMeta()
+	query := &pb.Query{Payload: &pb.Query_Payload{
+		Meta: &metaPayload,
+		Query: &pb.Query_Payload_GetEngineReceipts{
+			GetEngineReceipts: &pb.GetEngineReceipts{TxHash: txHash}}}}
+	queryResponse, err := makeProtobufQueryAndExecute(IrohaQueryExecutor, query)
+	if err != nil {
+		return []*pb.EngineReceipt{}, err
+	}
+	switch response := queryResponse.Response.(type) {
+	case *pb.QueryResponse_ErrorResponse:
+		return []*pb.EngineReceipt{}, fmt.Errorf(
+			"ErrorResponse in GetEngineReceipts: %d, %v",
+			response.ErrorResponse.ErrorCode,
+			response.ErrorResponse.Message,
+		)
+	case *pb.QueryResponse_EngineReceiptsResponse:
+		engineReceiptsResponse := queryResponse.GetEngineReceiptsResponse()
+		return engineReceiptsResponse.EngineReceipts, nil
+	default:
+		return []*pb.EngineReceipt{}, fmt.Errorf("Wrong response type in GetEngineReceipts")
+	}
+}
+
 // -----------------------Helper functions---------------------------------------
 
 func MakeQueryPayloadMeta() pb.QueryPayloadMeta {
@@ -598,8 +625,34 @@ func MakeQueryPayloadMeta() pb.QueryPayloadMeta {
 			QueryCounter:     1}
 } 
 
+// sanitizeProtoStrings strips trailing NUL bytes that Burrow's ABI decoder may
+// leave in string arguments (e.g. EVMString.unpack reads past the data length).
+// Iroha identifiers, keys and amounts never legitimately end with NUL.
+func sanitizeProtoStrings(m protoreflect.Message) {
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		switch {
+		case fd.IsList():
+			if fd.Kind() == protoreflect.MessageKind || fd.Kind() == protoreflect.GroupKind {
+				list := v.List()
+				for i := 0; i < list.Len(); i++ {
+					sanitizeProtoStrings(list.Get(i).Message())
+				}
+			}
+		case fd.Kind() == protoreflect.MessageKind || fd.Kind() == protoreflect.GroupKind:
+			sanitizeProtoStrings(v.Message())
+		case fd.Kind() == protoreflect.StringKind:
+			s := v.String()
+			if strings.HasSuffix(s, "\x00") {
+				m.Set(fd, protoreflect.ValueOfString(strings.TrimRight(s, "\x00")))
+			}
+		}
+		return true
+	})
+}
+
 // Execute Iroha command
 func makeProtobufCmdAndExecute(cmdExecutor unsafe.Pointer, command *pb.Command) (res *C.Iroha_CommandError, err error) {
+	sanitizeProtoStrings(command.ProtoReflect())
 	out, err := proto.Marshal(command)
 	if err != nil {
 		// magic constant, if not 0 => fail happened
@@ -612,6 +665,7 @@ func makeProtobufCmdAndExecute(cmdExecutor unsafe.Pointer, command *pb.Command) 
 
 // Perform Iroha query
 func makeProtobufQueryAndExecute(queryExecutor unsafe.Pointer, query *pb.Query) (res *pb.QueryResponse, err error) {
+	sanitizeProtoStrings(query.ProtoReflect())
 	out, err := proto.Marshal(query)
 	if err != nil {
 		return nil, err

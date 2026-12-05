@@ -69,7 +69,7 @@ You can find all the Iroha Docker Images by `searching the Docker Hub <https://h
 There are currently the following images:
 
 - ``iroha`` -- general build of Iroha 1.x (upstream artifact on Docker Hub);
-- ``iroha-burrow`` -- build that has Iroha 1.x with `Burrow integration <../integrations/index.html#hyperledger-burrow>`_ (deprecated: Burrow is EOL);
+- ``iroha-burrow`` -- build that has Iroha 1.x with `Burrow integration <../integrations/index.html#hyperledger-burrow>`_ (upstream Burrow is EOL; the integration remains functional);
 - ``iroha-ursa`` -- build that has Iroha 1.x with `Ursa integration <../integrations/index.html#hyperledger-ursa>`_ (deprecated: Ursa is EOL);
 - ``iroha2`` -- Iroha 2 build;
 - ``iroha-builder`` -- a special image that allows you to run an Iroha builder within Docker.
@@ -365,7 +365,7 @@ Main Parameters
 | USE_BURROW                       |                 | OFF     | Enables the HL Burrow EVM integration                                  |
 +----------------------------------+-----------------+---------+------------------------------------------------------------------------+
 
-.. warning:: The ``USE_LIBURSA`` and ``USE_BURROW`` options are **deprecated**: Hyperledger Ursa reached End of Life on 27 April 2023 and Hyperledger Burrow on 12 May 2022. Both integrations are kept for compatibility with older deployments only.
+.. warning:: The ``USE_LIBURSA`` option is **deprecated**: Hyperledger Ursa reached End of Life on 27 April 2023 and is no longer maintained, so that integration is kept for compatibility with older deployments only. The ``USE_BURROW`` option enables the HL Burrow EVM integration — upstream Burrow reached End of Life on 12 May 2022, but the Iroha-side integration is functional and maintained.
 
 .. note:: If you would like to use HL Ursa cryptography for your build, please install `Rust <https://www.rust-lang.org/tools/install>`_ in addition to other dependencies. Learn more about HL Ursa integration `here <../integrations/index.html#hyperledger-ursa>`_.
 

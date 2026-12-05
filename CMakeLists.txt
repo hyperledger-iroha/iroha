@@ -155,7 +155,7 @@ option(PACKAGE_TGZ           "Create TGZ package"                       OFF)
 option(PACKAGE_RPM           "Create RPM package"                       OFF)
 option(PACKAGE_DEB           "Create DEB package"                       OFF)
 option(USE_LIBURSA           "Use Hyperledger Ursa cryptography (deprecated: Ursa is EOL since 27 Apr 2023)" OFF)
-option(USE_BURROW            "Use Hyperledger Burrow EVM (deprecated: Burrow is EOL since 12 May 2022)"        OFF)
+option(USE_BURROW            "Use Hyperledger Burrow EVM (upstream Burrow is EOL since 12 May 2022; the Iroha integration remains functional)"        OFF)
 option(SANITIZE_THREAD       "Build with thread sanitizer"              OFF)
 option(SANITIZE_ADDRESS      "Build with address sanitizer"             OFF)
 option(SANITIZE_MEMORY       "Build with memory sanitizer"              OFF)
@@ -165,7 +165,7 @@ if(USE_LIBURSA)
   message(DEPRECATION "USE_LIBURSA is deprecated: Hyperledger Ursa reached End of Life on 27 April 2023 and is no longer maintained. Consider migrating to the default ed25519/sha3 cryptography.")
 endif()
 if(USE_BURROW)
-  message(DEPRECATION "USE_BURROW is deprecated: Hyperledger Burrow reached End of Life on 12 May 2022 and is no longer maintained.")
+  message(STATUS "USE_BURROW: Hyperledger Burrow upstream reached End of Life on 12 May 2022; the Iroha-side integration is provided as-is and remains functional.")
 endif()
 
 
@@ -281,6 +281,14 @@ else()
     set(_iroha_all_name "libiroha_all.a")
     set(_iroha_merge_mode "ar")
     set(_iroha_merge_tool "${CMAKE_CXX_COMPILER_AR}")
+    # CMAKE_CXX_COMPILER_AR can be <...>-NOTFOUND on toolchains where
+    # CMake fails to detect the archiver (observed with clang in CI);
+    # GNU binutils ar handles the archives fine, so fall back to it.
+    if(NOT _iroha_merge_tool OR _iroha_merge_tool MATCHES "NOTFOUND"
+            OR NOT EXISTS "${_iroha_merge_tool}")
+        find_program(_iroha_ar NAMES ar llvm-ar REQUIRED)
+        set(_iroha_merge_tool "${_iroha_ar}")
+    endif()
 endif()
 set(_iroha_all_output "${CMAKE_BINARY_DIR}/lib/${_iroha_all_name}")
 
