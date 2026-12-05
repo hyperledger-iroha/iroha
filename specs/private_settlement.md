@@ -96,8 +96,10 @@ V1 explicitly and are encoded with canonical Norito.
 - `PrivateSettlementAuditPolicyV1` carries distinct auditor signing and hybrid
   encryption keys, key epoch and height validity, and `min_approvals`.
 - `PrivateSettlementAuditApprovalV1` is a purpose-separated signature over the
-  exact bundle, leg, route, roots, statement/proof/capsule/policy digests, key
-  epoch, authority context, and expiry.
+  exact network, bundle, leg, full route (data space, lane and lane
+  incarnation), auditor, policy digest and key epoch, statement/proof/capsule/
+  delta digests, old and new roots, authority digest and
+  `authority_context_height`, and expiry.
 - `PrivateSettlementReceiptV1` carries the exact manifest plus a compact,
   deduplicated authority catalog and per-leg delta, Prepare-QC, and Commit-QC
   references. `PrivateSettlementAbortReceiptV1` carries only opaque identifiers
@@ -265,9 +267,14 @@ Global timeout certificates are delivered to the immutable union of the global r
 
 ## Audit capsule and approval
 
-`crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/audit.rs` pads the canonical plaintext
-to one configured class and encrypts it under a random 256-bit DEK with
-XChaCha20-Poly1305. The same DEK is independently wrapped to every auditor in
+`crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/audit.rs` frames the canonical plaintext
+as `APC1` magic, a little-endian `u32` length and the plaintext, zero-fills the
+rest of one configured class, and encrypts the whole class under a random
+256-bit DEK with XChaCha20-Poly1305. The ciphertext length is therefore the
+class size plus the 16-byte tag, independent of the plaintext length. Opening
+rejects a frame whose magic, length or plaintext commitment is wrong, and also
+any nonzero byte after the declared plaintext, so each plaintext and class has
+exactly one valid padded frame. The same DEK is independently wrapped to every auditor in
 the exact policy order using the existing X25519/ML-KEM-768 hybrid KEM and an
 independent authenticated nonce. Capsule and wrap AAD bind the network,
 dataspace route and incarnation, bundle, leg, policy, key epoch, and canonical
@@ -287,6 +294,22 @@ signs through `crates/iroha_core/src/private_settlement/auditor.rs`. A
 deployment-owned credential-provider boundary keeps encryption and signing keys
 outside Iroha; Iroha independently checks the provider's governed public keys and
 returned approval signature.
+
+The approval signature is made with the auditor's governed signing key over
+`b"iroha:nexus:private-settlement:audit-approval-signature:v1\0"`, the
+little-endian `u64` length of the canonical Norito approval body, and that body.
+The body names the network, bundle, leg ordinal, full route (data space, lane
+and lane incarnation), auditor, audit-policy digest and key epoch, statement,
+proof, capsule and delta digests, old and new roots, the committee authority
+digest and `authority_context_height`, and the expiry height. Core approval
+validation and the shared committee-proof response verifier check the signature
+over that preimage and require each field to equal the leg's own statement,
+delta, capsule AAD and availability authority. The Rust client and the SDK
+native bridges check the same signature on the approval request whose
+acknowledgement they verify. The domain differs from every
+other private-settlement signing domain, so an availability, phase-vote or
+payer signature by the same key does not verify as an approval, and an approval
+signature does not verify as one of those.
 Capsule access is a read-only authenticated `POST`, not a bearer read keyed only
 by the payload digest. Its strict `PrivateSettlementAuditorCapsuleRequestV1`
 body contains the complete access policy, and the canonical Norito JSON body is
@@ -818,11 +841,14 @@ Fast keeps the store and signers absent until a Strict restart.
   finalized receipts remain restart-valid after a rotation while exact replay
   is rejected byte-silently and old-policy in-flight bundles remain inadmissible.
 - Signed RS16 `PayloadManifest`/`PayloadChunk` availability is mandatory for
-  deployment qualification. The native Core and payload worker disseminate
-  signed availability metadata and acquire authenticated rows. Private-settlement
-  qualification requires exercising this path on the deployed network. See
-  [open question 8 in the Sumeragi goals](sumeragi_goals.md#open-questions-for-the-owner)
-  for the whole-node qualification criteria.
+  deployment qualification. The node driver integrates it: startup wires the
+  payload worker (`crates/iroha_core/src/sumeragi/driver/startup.rs`), which
+  carries signed manifests, authenticated RS16 row acquisition and source-bound
+  payload custody. Whole-node loss/withholding, committee-geometry and resource
+  qualification remain open, so private-settlement qualification still requires
+  candidate runs that exercise that signed availability path; component tests
+  are not substitute evidence. See
+  [open question 8 in the Sumeragi goals](sumeragi_goals.md#open-questions-for-the-owner).
 
 ## Verification and publication gates
 
