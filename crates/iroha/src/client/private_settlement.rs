@@ -4296,7 +4296,8 @@ mod tests {
     ///
     /// Votes carry genuine BLS signatures and every response passes the SDK's
     /// own per-request validation. Each member keeps its own custody, starting
-    /// from `held`: an exact handoff stores the posted QC, and its recovery read
+    /// from `held`: an exact handoff stores the posted QC unless the member
+    /// already stores an equivalent one, which it keeps, and its recovery read
     /// reports only what that member stores. With `recover`, the restart-safe
     /// variant first reads and finally rereads the leg's durable certificates.
     /// The sponsor `client` fixes the bundle, so rounds with one client share it.
@@ -4400,8 +4401,20 @@ mod tests {
                         ScriptedMemberV1::Aligned
                         | ScriptedMemberV1::SignedBy(_)
                         | ScriptedMemberV1::Unavailable => {
-                            custody.lock().expect("member custody")[index] =
-                                Some(posted.certificate);
+                            // As the sidecar does, a member that already stores a
+                            // quorum-equivalent QC keeps it, with its own signer
+                            // set, and acknowledges; a different statement conflicts.
+                            let mut slots = custody.lock().expect("member custody");
+                            if let Some(stored) = slots[index].as_ref() {
+                                if !phase_certificates_are_quorum_equivalent_v1(
+                                    stored,
+                                    &posted.certificate,
+                                ) {
+                                    return Err(eyre!("scripted member stores another statement"));
+                                }
+                            } else {
+                                slots[index] = Some(posted.certificate);
+                            }
                         }
                     }
                     norito::json::to_vec(&response)?
@@ -4645,6 +4658,7 @@ mod tests {
     fn assert_handoff_boundary_with_member_custody_v1(phase: PrivateSettlementPhaseV1) {
         use ScriptedMemberV1::{
             AcknowledgesWithoutPersisting, Aligned, HandoffFails, HandoffRefusedByAdmission,
+            Unavailable,
         };
         let holders = |round: &ScriptedPhaseRoundV1| -> BTreeSet<usize> {
             round
@@ -4666,12 +4680,13 @@ mod tests {
             assert_eq!(holders(&round), BTreeSet::from([0, 1, 3]));
             assert!(round.held.iter().flatten().all(|held| held == certificate));
         }
-        // Two acknowledgements fail closed although two members already store the QC.
+        // Two acknowledgements fail closed although two members already store the
+        // QC. Member 1 does not vote, so that QC is signed by members 0, 2 and 3.
         let sponsor = client_with_base_url(base_url());
         let failed = scripted_phase_round_holding_v1(
             &sponsor,
             phase,
-            [Aligned, HandoffFails, HandoffFails, Aligned],
+            [Aligned, Unavailable, HandoffFails, Aligned],
             true,
             Default::default(),
         );
@@ -4680,9 +4695,39 @@ mod tests {
             .as_ref()
             .expect_err("two acknowledgements are not a quorum");
         assert_eq!(holders(&failed), BTreeSet::from([0, 3]));
-        // A restart that reaches every member recovers that same QC and hands it to
-        // both members that missed it; no second QC is formed.
         let stored = failed.held[0].clone().expect("member 0 stores the QC");
+        assert_eq!(stored.signers_bitmap, 0b1101);
+        // A retry without recovery forms the lowest-three QC from all four votes:
+        // an equivalent QC with another signer set. Members 0 and 3 keep the QC
+        // they store and still acknowledge, so an acknowledgement does not show
+        // which encoding a member retains.
+        let regenerated = scripted_phase_round_holding_v1(
+            &sponsor,
+            phase,
+            [Aligned; 4],
+            false,
+            failed.held.clone(),
+        );
+        let fresh = regenerated
+            .result
+            .as_ref()
+            .unwrap_or_else(|error| panic!("{phase:?}: {error:#}"));
+        assert_eq!(fresh.signers_bitmap, 0b0111);
+        assert!(phase_certificates_are_quorum_equivalent_v1(fresh, &stored));
+        assert_ne!(fresh, &stored);
+        assert_eq!(
+            regenerated.held,
+            [
+                Some(stored.clone()),
+                Some(fresh.clone()),
+                Some(fresh.clone()),
+                Some(stored.clone()),
+            ]
+        );
+        // A restart that reaches every member recovers the stored QC and hands it
+        // to both members that missed it. All four votes would now select the
+        // other signer set, so returning the stored QC shows it was reused, not
+        // formed again.
         let repaired = scripted_phase_round_holding_v1(
             &sponsor,
             phase,
