@@ -798,62 +798,98 @@ fn nexus_atomic_private_settlement_admission_bounds_are_exact() {
     use iroha_config_base::util::Emitter;
 
     // Defaults stay inside the store totals and the in-flight ceiling.
-    assert!(SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR <= SIDECAR_MAX_RECORDS);
-    assert!(SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR <= SIDECAR_MAX_TOTAL_BYTES);
-    assert!(MAX_INFLIGHT_REQUESTS_PER_ACCOUNT <= MAX_INFLIGHT_REQUESTS);
-    assert!(MAX_INFLIGHT_REQUESTS <= MAX_INFLIGHT_REQUESTS_LIMIT);
+    const _: () = assert!(SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR <= SIDECAR_MAX_RECORDS);
+    const _: () = assert!(SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR <= SIDECAR_MAX_TOTAL_BYTES);
+    const _: () = assert!(MAX_INFLIGHT_REQUESTS_PER_ACCOUNT <= MAX_INFLIGHT_REQUESTS);
+    const _: () = assert!(MAX_INFLIGHT_REQUESTS <= MAX_INFLIGHT_REQUESTS_LIMIT);
 
     let base = NexusAtomicPrivateSettlement::default();
-    let cases: [(&str, NexusAtomicPrivateSettlement, bool); 11] = [
-        ("defaults", base, true),
+    // Expected (sponsor records, sponsor bytes, in-flight, per-account), or
+    // `None` when the configuration is refused.
+    let defaults = Some((
+        SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR,
+        SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR,
+        MAX_INFLIGHT_REQUESTS,
+        MAX_INFLIGHT_REQUESTS_PER_ACCOUNT,
+    ));
+    let cases: [(
+        &str,
+        NexusAtomicPrivateSettlement,
+        Option<(u32, u64, u32, u32)>,
+    ); 13] = [
+        ("defaults", base, defaults),
+        (
+            "omitted children follow lowered parents",
+            NexusAtomicPrivateSettlement {
+                sidecar_max_records: 16,
+                sidecar_max_total_bytes: 1 << 20,
+                max_inflight_requests: 4,
+                ..base
+            },
+            Some((16, 1 << 20, 4, 4)),
+        ),
+        (
+            "explicit children are kept",
+            NexusAtomicPrivateSettlement {
+                sidecar_max_unbound_records_per_sponsor: Some(5),
+                sidecar_max_unbound_bytes_per_sponsor: Some(7),
+                max_inflight_requests_per_account: Some(3),
+                ..base
+            },
+            Some((5, 7, MAX_INFLIGHT_REQUESTS, 3)),
+        ),
         (
             "sponsor records equal to the store",
             NexusAtomicPrivateSettlement {
-                sidecar_max_unbound_records_per_sponsor: base.sidecar_max_records,
+                sidecar_max_unbound_records_per_sponsor: Some(base.sidecar_max_records),
                 ..base
             },
-            true,
+            Some((
+                base.sidecar_max_records,
+                SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR,
+                MAX_INFLIGHT_REQUESTS,
+                MAX_INFLIGHT_REQUESTS_PER_ACCOUNT,
+            )),
         ),
         (
             "zero sponsor records",
             NexusAtomicPrivateSettlement {
-                sidecar_max_unbound_records_per_sponsor: 0,
+                sidecar_max_unbound_records_per_sponsor: Some(0),
                 ..base
             },
-            false,
+            None,
         ),
         (
-            "sponsor records above the store",
+            "explicit sponsor records above the store",
             NexusAtomicPrivateSettlement {
-                sidecar_max_unbound_records_per_sponsor: base.sidecar_max_records + 1,
+                sidecar_max_unbound_records_per_sponsor: Some(base.sidecar_max_records + 1),
                 ..base
             },
-            false,
+            None,
         ),
         (
             "zero sponsor bytes",
             NexusAtomicPrivateSettlement {
-                sidecar_max_unbound_bytes_per_sponsor: 0,
+                sidecar_max_unbound_bytes_per_sponsor: Some(0),
                 ..base
             },
-            false,
+            None,
         ),
         (
-            "sponsor bytes above the store",
+            "explicit sponsor bytes above the store",
             NexusAtomicPrivateSettlement {
-                sidecar_max_unbound_bytes_per_sponsor: base.sidecar_max_total_bytes + 1,
+                sidecar_max_unbound_bytes_per_sponsor: Some(base.sidecar_max_total_bytes + 1),
                 ..base
             },
-            false,
+            None,
         ),
         (
             "zero in-flight requests",
             NexusAtomicPrivateSettlement {
                 max_inflight_requests: 0,
-                max_inflight_requests_per_account: 0,
                 ..base
             },
-            false,
+            None,
         ),
         (
             "in-flight requests at the ceiling",
@@ -861,7 +897,12 @@ fn nexus_atomic_private_settlement_admission_bounds_are_exact() {
                 max_inflight_requests: MAX_INFLIGHT_REQUESTS_LIMIT,
                 ..base
             },
-            true,
+            Some((
+                SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR,
+                SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR,
+                MAX_INFLIGHT_REQUESTS_LIMIT,
+                MAX_INFLIGHT_REQUESTS_PER_ACCOUNT,
+            )),
         ),
         (
             "in-flight requests above the ceiling",
@@ -869,54 +910,44 @@ fn nexus_atomic_private_settlement_admission_bounds_are_exact() {
                 max_inflight_requests: MAX_INFLIGHT_REQUESTS_LIMIT + 1,
                 ..base
             },
-            false,
+            None,
         ),
         (
             "zero per-account requests",
             NexusAtomicPrivateSettlement {
-                max_inflight_requests_per_account: 0,
+                max_inflight_requests_per_account: Some(0),
                 ..base
             },
-            false,
+            None,
         ),
         (
-            "per-account requests above the global bound",
+            "explicit per-account requests above the global bound",
             NexusAtomicPrivateSettlement {
-                max_inflight_requests_per_account: base.max_inflight_requests + 1,
+                max_inflight_requests_per_account: Some(base.max_inflight_requests + 1),
                 ..base
             },
-            false,
+            None,
         ),
     ];
-    for (label, settlement, valid) in cases {
+    for (label, settlement, expected) in cases {
         let mut emitter = Emitter::<ParseError>::new();
         let nexus = Nexus {
             atomic_private_settlement: settlement,
             ..Nexus::default()
         };
         let parsed = nexus.parse(&mut emitter);
-        assert_eq!(parsed.is_some(), valid, "{label}");
-        assert_eq!(emitter.into_result().is_ok(), valid, "{label}");
-        if let Some(actual) = parsed {
+        assert_eq!(parsed.is_some(), expected.is_some(), "{label}");
+        assert_eq!(emitter.into_result().is_ok(), expected.is_some(), "{label}");
+        if let (Some(actual), Some((records, bytes, inflight, per_account))) = (parsed, expected) {
             let actual = actual.atomic_private_settlement;
             assert_eq!(
-                actual.sidecar_max_unbound_records_per_sponsor.get(),
-                settlement.sidecar_max_unbound_records_per_sponsor,
-                "{label}"
-            );
-            assert_eq!(
-                actual.sidecar_max_unbound_bytes_per_sponsor.get(),
-                settlement.sidecar_max_unbound_bytes_per_sponsor,
-                "{label}"
-            );
-            assert_eq!(
-                actual.max_inflight_requests.get(),
-                settlement.max_inflight_requests,
-                "{label}"
-            );
-            assert_eq!(
-                actual.max_inflight_requests_per_account.get(),
-                settlement.max_inflight_requests_per_account,
+                (
+                    actual.sidecar_max_unbound_records_per_sponsor.get(),
+                    actual.sidecar_max_unbound_bytes_per_sponsor.get(),
+                    actual.max_inflight_requests.get(),
+                    actual.max_inflight_requests_per_account.get(),
+                ),
+                (records, bytes, inflight, per_account),
                 "{label}"
             );
         }
