@@ -57,7 +57,7 @@ pub fn admit_private_settlement_provisional_upload_v1(
     admit_provisional_upload_with_v1(
         state.world(),
         material,
-        || store.precheck_provisional_admission_v1(material),
+        || store.precheck_provisional_admission_v1(material, authoritative_height),
         || {
             verify_atomic_private_settlement_intent_v1(
                 &material.manifest.proof_intent(),
@@ -461,14 +461,14 @@ mod tests {
         let store = PrivateSettlementFileSidecarStoreV1::open(temp.path().join("precheck"), config)
             .expect("store");
         store
-            .precheck_provisional_admission_v1(&upload.material)
+            .precheck_provisional_admission_v1(&upload.material, 11)
             .expect("empty store admits");
         assert_eq!(
             store.store_provisional(upload.material.clone(), 11),
             Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
         );
         store
-            .precheck_provisional_admission_v1(&upload.material)
+            .precheck_provisional_admission_v1(&upload.material, 11)
             .expect("an exact retry passes the precheck");
         // The unaligned fixture is a different upload by the same sponsor.
         let other = provisional_material_fixture(&sidecar_fixture());
@@ -477,8 +477,52 @@ mod tests {
             upload.material.availability_body.payload_digest
         );
         assert_eq!(
-            store.precheck_provisional_admission_v1(&other),
+            store.precheck_provisional_admission_v1(&other, 11),
             Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded)
         );
+    }
+
+    #[test]
+    fn store_precheck_measures_the_exact_record_before_proof_verification() {
+        let upload = aligned_upload();
+        let encoded_len = u64::try_from(
+            norito::canonical_frame_len(
+                &super::super::DurablePrivateSettlementProvisionalSidecarV1::new(
+                    upload.material.clone(),
+                    11,
+                ),
+            )
+            .expect("provisional record length"),
+        )
+        .expect("record length fits u64");
+        let exact_total =
+            encoded_len + super::super::PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1;
+        let temp = tempfile::tempdir().expect("temporary parent");
+        for (label, total, expected) in [
+            (
+                "short",
+                exact_total - 1,
+                Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded),
+            ),
+            ("exact", exact_total, Ok(())),
+        ] {
+            let config =
+                PrivateSettlementSidecarStoreConfigV1::new(4, total).expect("bounded store config");
+            let store = PrivateSettlementFileSidecarStoreV1::open(temp.path().join(label), config)
+                .expect("store");
+            assert_eq!(
+                store.precheck_provisional_admission_v1(&upload.material, 11),
+                expected,
+                "{label} byte budget"
+            );
+            // The write applies the identical bound, so the two never disagree.
+            assert_eq!(
+                store
+                    .store_provisional(upload.material.clone(), 11)
+                    .map(|_| ()),
+                expected,
+                "{label} byte budget at write"
+            );
+        }
     }
 }

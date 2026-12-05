@@ -1707,14 +1707,26 @@ impl PrivateSettlementFileSidecarStoreV1 {
 
     /// Refuse, before proof verification, an upload the write could not admit.
     ///
-    /// An exact retry of durable content passes so idempotent share requests
-    /// keep working at quota. `store_provisional` repeats the binding check
-    /// under the same lock as the write; this early check only saves work.
+    /// The record is measured exactly as `store_provisional` would encode it
+    /// at `stored_at_height`, so size, quota and capacity refusals all happen
+    /// before the verifier runs. An exact retry of durable content passes so
+    /// idempotent share requests keep working at quota. `store_provisional`
+    /// repeats the binding check under the same lock as the write, because
+    /// another upload may be admitted between the two.
     fn precheck_provisional_admission_v1(
         &self,
         material: &PrivateSettlementProvisionalLegMaterialV1,
+        stored_at_height: u64,
     ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
         let digest = material.availability_body.payload_digest;
+        let candidate =
+            DurablePrivateSettlementProvisionalSidecarV1::new(material.clone(), stored_at_height);
+        let encoded_len = norito::canonical_frame_len(&candidate)
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+            .and_then(|len| {
+                u64::try_from(len)
+                    .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)
+            })?;
         let state = self
             .state
             .lock()
@@ -1723,8 +1735,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
         if state.provisional_index.contains_key(&digest) || state.index.contains_key(&digest) {
             return Ok(());
         }
-        // One byte is the smallest record the write could admit.
-        admit_new_record_v1(&state, self.config, &material.manifest.sponsor, 1)
+        admit_new_record_v1(&state, self.config, &material.manifest.sponsor, encoded_len)
     }
 
     #[cfg(test)]
