@@ -958,9 +958,15 @@ Fast keeps the store and signers absent until a Strict restart.
   is part of the specification rather than TLC `SYMMETRY` or `VIEW`, preserving
   sound liveness checking with the pinned tool while the real-process matrix
   retains every concrete controller mode. Durability is a temporal action
-  property over every transition, with abort/expiry as the sole staged-lock
-  release. A dedicated indexed mutation must violate that property by losing a
-  staged record on crash. Exact signer sets are retained until certification;
+  property over every transition. The global receipt, abort, or expiry removes
+  the replicated staged-lock rows, and each participant releases its local
+  staged reservation only later, by reconciling that authenticated terminal
+  outcome; a crash may fall between the two, and
+  `APSStagedReleaseOnlyAfterTerminal` requires every local release to start
+  from a committed terminal outcome. Dedicated indexed mutations must violate
+  these properties by losing a staged record on crash and by releasing a
+  reservation before any terminal outcome. Exact signer sets are retained
+  until certification;
   a second temporal action property checks every new sidecar, Prepare QC, and
   Commit QC against its authenticated pre-state quorum before that no-longer-
   observable vote history is discarded. Durable QCs are opaque markers rather
@@ -974,12 +980,13 @@ Fast keeps the store and signers absent until a Strict restart.
   indexed expiry action abstracts crossing the configured height and does not
   claim to model block-height passage or timing. The release runner requires the N=2
   validator-focused and full bounded-fault configurations, paper-primary N=3
-  fault configuration, N=4 clean path, and N=3 expiry/replay configuration.
-  Current mutable-checkout runs pass all five indexed positive rows, including
-  58,085 distinct states for full N=2 and 8,898,534 for paper-primary N=3, and
-  the staged-loss mutation produces the required action-property violation at
-  status 13. These are frozen-input development results, not clean-candidate
-  release evidence.
+  fault configuration, N=4 clean path, N=3 expiry/replay configuration, and N=3
+  abort/expiry configuration with committee, coordinator, and global crashes.
+  Current frozen-input runs pass all six indexed positive rows, including
+  120,215 distinct states for full N=2 and 11,827,554 for paper-primary N=3,
+  and each indexed mutation produces its required violation: status 13 for the
+  staged-loss and early-release mutations, status 12 for the others. These are
+  frozen-input development results, not clean-candidate release evidence.
 - Complete formal-release evidence is fail-closed over one exact ordered
   `(configuration, expected outcome, model)` matrix. Its source-sealed digest
   binds both TLA+ models, every configuration, and a separate evidence-code
