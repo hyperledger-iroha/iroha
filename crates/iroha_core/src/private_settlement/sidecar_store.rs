@@ -106,6 +106,42 @@ pub const PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_RECORDS_V1: usize = 256;
 pub const PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_TOTAL_BYTES_V1: u64 =
     PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1
         * PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_RECORDS_V1 as u64;
+/// Canonical bytes reserved at admission for the later growth of one live record.
+///
+/// Promotion adds the aggregate availability certificate; the certified
+/// lifecycle adds at most one approval per governed auditor (at most 32), one
+/// verified leg, two phase certificates and two evidence digests. Each of
+/// these is bounded far below this reserve, so a transition never needs
+/// capacity that admission did not already set aside.
+pub const PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1: u64 = 1024 * 1024;
+/// Maximum canonical bytes of one newly admitted record.
+///
+/// The reserve keeps every later lifecycle record inside
+/// [`PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1`].
+pub const PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1: u64 =
+    PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1
+        - PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1;
+/// Default number of records one sponsor may hold unbound by a Prepare.
+pub const PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_RECORDS_PER_SPONSOR_V1: usize = 32;
+/// Default canonical bytes one sponsor may hold unbound by a Prepare.
+pub const PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_BYTES_PER_SPONSOR_V1: u64 =
+    PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1
+        * PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_RECORDS_PER_SPONSOR_V1 as u64;
+// A sponsor's quota of largest admissible records fits its byte quota, so the
+// record quota binds first.
+const _: () = assert!(
+    PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1
+        * PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_RECORDS_PER_SPONSOR_V1 as u64
+        <= PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_BYTES_PER_SPONSOR_V1
+);
+// A full default store of largest admissible records, each with its reserve,
+// fits the default byte total.
+const _: () = assert!(
+    (PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1
+        + PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1)
+        * PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_RECORDS_V1 as u64
+        <= PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_TOTAL_BYTES_V1
+);
 /// Maximum records examined by one finality-reconciliation page.
 pub const PRIVATE_SETTLEMENT_RECONCILIATION_MAX_PAGE_RECORDS_V1: usize = 256;
 
@@ -240,14 +276,25 @@ mod staged_lock_evidence_tests {
 }
 
 /// Capacity policy for one durable restricted-sidecar store.
+///
+/// The totals bound every retained record. The sponsor quotas bound only
+/// material not yet bound to a Prepare: provisional records, collecting and
+/// audited records, and aborted or expired records without a verified leg.
+/// Both are checked when a new upload is admitted and never afterwards, so a
+/// certificate-dependent transition is never refused for capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrivateSettlementSidecarStoreConfigV1 {
     max_records: usize,
     max_total_bytes: u64,
+    max_unbound_records_per_sponsor: usize,
+    max_unbound_bytes_per_sponsor: u64,
 }
 
 impl PrivateSettlementSidecarStoreConfigV1 {
     /// Construct a bounded store configuration.
+    ///
+    /// The sponsor quotas start equal to the totals; narrow them with
+    /// [`Self::with_sponsor_quota`].
     ///
     /// # Errors
     ///
@@ -266,6 +313,30 @@ impl PrivateSettlementSidecarStoreConfigV1 {
         Ok(Self {
             max_records,
             max_total_bytes,
+            max_unbound_records_per_sponsor: max_records,
+            max_unbound_bytes_per_sponsor: max_total_bytes,
+        })
+    }
+
+    /// Bound the material one sponsor may hold unbound by a Prepare.
+    ///
+    /// A quota above the matching total never binds before the total does.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a zero quota.
+    pub fn with_sponsor_quota(
+        self,
+        max_unbound_records_per_sponsor: usize,
+        max_unbound_bytes_per_sponsor: u64,
+    ) -> Result<Self, PrivateSettlementSidecarStoreErrorV1> {
+        if max_unbound_records_per_sponsor == 0 || max_unbound_bytes_per_sponsor == 0 {
+            return Err(PrivateSettlementSidecarStoreErrorV1::ConfigurationInvalid);
+        }
+        Ok(Self {
+            max_unbound_records_per_sponsor,
+            max_unbound_bytes_per_sponsor,
+            ..self
         })
     }
 
@@ -280,6 +351,18 @@ impl PrivateSettlementSidecarStoreConfigV1 {
     pub const fn max_total_bytes(self) -> u64 {
         self.max_total_bytes
     }
+
+    /// Maximum records one sponsor may hold unbound by a Prepare.
+    #[must_use]
+    pub const fn max_unbound_records_per_sponsor(self) -> usize {
+        self.max_unbound_records_per_sponsor
+    }
+
+    /// Maximum canonical bytes one sponsor may hold unbound by a Prepare.
+    #[must_use]
+    pub const fn max_unbound_bytes_per_sponsor(self) -> u64 {
+        self.max_unbound_bytes_per_sponsor
+    }
 }
 
 impl Default for PrivateSettlementSidecarStoreConfigV1 {
@@ -287,6 +370,10 @@ impl Default for PrivateSettlementSidecarStoreConfigV1 {
         Self {
             max_records: PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_RECORDS_V1,
             max_total_bytes: PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_TOTAL_BYTES_V1,
+            max_unbound_records_per_sponsor:
+                PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_RECORDS_PER_SPONSOR_V1,
+            max_unbound_bytes_per_sponsor:
+                PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_BYTES_PER_SPONSOR_V1,
         }
     }
 }
@@ -691,6 +778,12 @@ pub enum PrivateSettlementSidecarStoreErrorV1 {
     /// A record exceeds configured count or byte capacity.
     #[error("private-settlement sidecar store capacity is exhausted")]
     CapacityExceeded,
+    /// The sponsor already holds its quota of material not bound to a Prepare.
+    #[error("private-settlement sponsor upload quota is exhausted")]
+    SponsorQuotaExceeded,
+    /// Committed state does not entitle this upload to local custody.
+    #[error("private-settlement upload is not admissible against committed state")]
+    NotAdmissible,
     /// Same content address or bundle leg was presented with different material.
     #[error("private-settlement restricted sidecar conflicts with durable content")]
     Conflict,
@@ -1020,12 +1113,37 @@ struct IndexedPrivateSettlementSidecarV1 {
     canonical_bytes: u64,
     bundle_id: Hash,
     leg_ordinal: u8,
+    sponsor: AccountId,
     expiry_height: u64,
     retention_until_height: u64,
     stored_at_height: u64,
     lifecycle: PrivateSettlementSidecarLifecycleV1,
     lifecycle_height: u64,
+    verified: bool,
     reservations: Option<PrivateSettlementReservationKeysV1>,
+}
+
+impl IndexedPrivateSettlementSidecarV1 {
+    /// Material never bound to a Prepare: no verified leg and no global receipt.
+    fn unbound(&self) -> bool {
+        !self.verified && self.lifecycle != PrivateSettlementSidecarLifecycleV1::Finalized
+    }
+
+    /// A record that can still grow by a lifecycle transition.
+    fn live(&self) -> bool {
+        !self.lifecycle.is_terminal()
+    }
+
+    /// Whether `prune` at `authoritative_height` reclaims this record.
+    ///
+    /// Terminal records stay until their signed retention height passes.
+    /// Terminal records that never bound a Prepare are reclaimed once the
+    /// manifest expiry passes: no Prepare, Commit or receipt can use them.
+    fn reclaimable_at(&self, authoritative_height: u64) -> bool {
+        self.lifecycle.is_terminal()
+            && (authoritative_height > self.retention_until_height
+                || (self.unbound() && authoritative_height > self.expiry_height))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1033,7 +1151,135 @@ struct IndexedPrivateSettlementProvisionalSidecarV1 {
     canonical_bytes: u64,
     bundle_id: Hash,
     leg_ordinal: u8,
-    retention_until_height: u64,
+    sponsor: AccountId,
+    expiry_height: u64,
+}
+
+/// Records and canonical bytes charged to one sponsor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SidecarUsageV1 {
+    records: usize,
+    bytes: u64,
+}
+
+/// Admission accounting rebuilt exactly from the index on every open.
+///
+/// Every index insertion, update and removal adjusts it, so restart, prune
+/// and lifecycle transitions keep it equal to a recomputation from the
+/// retained records.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SidecarAccountingV1 {
+    /// Unbound records and bytes per manifest sponsor.
+    unbound_by_sponsor: BTreeMap<AccountId, SidecarUsageV1>,
+    /// Provisional and nonterminal certified records.
+    live_records: usize,
+}
+
+impl SidecarAccountingV1 {
+    fn unbound(&self, sponsor: &AccountId) -> SidecarUsageV1 {
+        self.unbound_by_sponsor
+            .get(sponsor)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn charge(
+        &mut self,
+        sponsor: &AccountId,
+        unbound: bool,
+        live: bool,
+        bytes: u64,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        let live_records = if live {
+            self.live_records
+                .checked_add(1)
+                .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?
+        } else {
+            self.live_records
+        };
+        if unbound {
+            let usage = self.unbound(sponsor);
+            let usage = SidecarUsageV1 {
+                records: usage
+                    .records
+                    .checked_add(1)
+                    .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?,
+                bytes: usage
+                    .bytes
+                    .checked_add(bytes)
+                    .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?,
+            };
+            self.unbound_by_sponsor.insert(sponsor.clone(), usage);
+        }
+        self.live_records = live_records;
+        Ok(())
+    }
+
+    fn release(
+        &mut self,
+        sponsor: &AccountId,
+        unbound: bool,
+        live: bool,
+        bytes: u64,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        let live_records = if live {
+            self.live_records
+                .checked_sub(1)
+                .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?
+        } else {
+            self.live_records
+        };
+        if unbound {
+            let usage = self
+                .unbound_by_sponsor
+                .get(sponsor)
+                .copied()
+                .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+            let usage = SidecarUsageV1 {
+                records: usage
+                    .records
+                    .checked_sub(1)
+                    .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?,
+                bytes: usage
+                    .bytes
+                    .checked_sub(bytes)
+                    .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?,
+            };
+            if usage == SidecarUsageV1::default() {
+                self.unbound_by_sponsor.remove(sponsor);
+            } else if usage.records == 0 {
+                return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
+            } else {
+                self.unbound_by_sponsor.insert(sponsor.clone(), usage);
+            }
+        }
+        self.live_records = live_records;
+        Ok(())
+    }
+
+    fn charge_indexed(
+        &mut self,
+        metadata: &IndexedPrivateSettlementSidecarV1,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        self.charge(
+            &metadata.sponsor,
+            metadata.unbound(),
+            metadata.live(),
+            metadata.canonical_bytes,
+        )
+    }
+
+    fn release_indexed(
+        &mut self,
+        metadata: &IndexedPrivateSettlementSidecarV1,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        self.release(
+            &metadata.sponsor,
+            metadata.unbound(),
+            metadata.live(),
+            metadata.canonical_bytes,
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1089,6 +1335,7 @@ struct SidecarStoreStateV1 {
         Hash,
     >,
     canonical_bytes: u64,
+    accounting: SidecarAccountingV1,
     poisoned: bool,
 }
 
@@ -1261,7 +1508,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
         let encoded_len = u64::try_from(encoded.len())
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
-        if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 {
+        if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1
+        {
             return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
         }
 
@@ -1290,17 +1538,15 @@ impl PrivateSettlementFileSidecarStoreV1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
         }
         state.inventory.ensure_slot_available()?;
-        state
-            .index
-            .len()
-            .checked_add(state.provisional_index.len())
-            .and_then(|count| count.checked_add(1))
-            .filter(|count| *count <= self.config.max_records)
-            .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        admit_new_record_v1(
+            &state,
+            self.config,
+            &candidate.material.manifest.sponsor,
+            encoded_len,
+        )?;
         let next_bytes = state
             .canonical_bytes
             .checked_add(encoded_len)
-            .filter(|bytes| *bytes <= self.config.max_total_bytes)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
         match self.persist_provisional_record_v1(digest, &encoded) {
             Ok(()) => {}
@@ -1373,6 +1619,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
         let encoded_len = u64::try_from(encoded.len())
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        // Promotion replaces an admitted record whose growth was reserved at
+        // admission, so only the readable per-record bound applies here.
         if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
         }
@@ -1380,8 +1628,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .canonical_bytes
             .checked_sub(provisional_metadata.canonical_bytes)
             .and_then(|bytes| bytes.checked_add(encoded_len))
-            .filter(|bytes| *bytes <= self.config.max_total_bytes)
-            .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
         self.create_inventoried_record_v1(&mut state, digest, &encoded)?;
         if self.remove_provisional_record_v1(digest).is_err() {
             state.poisoned = true;
@@ -1418,7 +1665,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
         let encoded_len = u64::try_from(encoded.len())
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
-        if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 {
+        if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1
+        {
             return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
         }
 
@@ -1438,22 +1686,29 @@ impl PrivateSettlementFileSidecarStoreV1 {
         if state.by_leg.contains_key(&leg_key) {
             return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
         }
-        state
-            .index
-            .len()
-            .checked_add(state.provisional_index.len())
-            .and_then(|count| count.checked_add(1))
-            .filter(|count| *count <= self.config.max_records)
-            .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        admit_new_record_v1(
+            &state,
+            self.config,
+            &candidate.sidecar.manifest.sponsor,
+            encoded_len,
+        )?;
         let next_bytes = state
             .canonical_bytes
             .checked_add(encoded_len)
-            .filter(|bytes| *bytes <= self.config.max_total_bytes)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
         self.create_inventoried_record_v1(&mut state, digest, &encoded)?;
         insert_index_v1(&mut state, &candidate, encoded_len)?;
         state.canonical_bytes = next_bytes;
         Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+    }
+
+    #[cfg(test)]
+    fn accounting_v1(&self) -> SidecarAccountingV1 {
+        self.state
+            .lock()
+            .expect("sidecar store lock")
+            .accounting
+            .clone()
     }
 
     /// Test-only direct access to fsync-backed Prepare evidence.
@@ -2628,12 +2883,17 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
         let encoded_len = u64::try_from(encoded.len())
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        // Admission reserved this record's lifecycle growth, so a certified
+        // transition is never refused for store capacity. The record must
+        // still be readable by `read_record_v1`.
+        if encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 {
+            return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
+        }
         let next_total = state
             .canonical_bytes
             .checked_sub(metadata.canonical_bytes)
             .and_then(|bytes| bytes.checked_add(encoded_len))
-            .filter(|bytes| *bytes <= self.config.max_total_bytes)
-            .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
         if let Err(failure) = self.persist_record_v1(digest, &encoded, true) {
             state.poisoned = failure.may_have_committed;
             return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
@@ -2656,11 +2916,14 @@ impl PrivateSettlementFileSidecarStoreV1 {
         Ok(())
     }
 
-    /// Remove terminal records whose advertised retention height has passed.
+    /// Reclaim records that no Prepare, Commit or receipt can still use.
     ///
     /// Certified collecting, audited, prepared, and commit-certified records
-    /// are never pruned. Unpromoted provisional records are released only after
-    /// their signed retention height passes.
+    /// are never pruned. Terminal records are removed once their signed
+    /// retention height passes; terminal records without a verified leg that
+    /// did not finalize are removed once the manifest expiry passes.
+    /// Unpromoted provisional records are removed once the manifest expiry
+    /// passes, because neither promotion nor Prepare can use them afterwards.
     ///
     /// # Errors
     ///
@@ -2679,8 +2942,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .index
             .iter()
             .filter_map(|(digest, metadata)| {
-                (metadata.lifecycle.is_terminal()
-                    && authoritative_height > metadata.retention_until_height)
+                metadata
+                    .reclaimable_at(authoritative_height)
                     .then_some(*digest)
             })
             .collect::<Vec<_>>();
@@ -2709,7 +2972,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .provisional_index
             .iter()
             .filter_map(|(digest, metadata)| {
-                (authoritative_height > metadata.retention_until_height).then_some(*digest)
+                (authoritative_height > metadata.expiry_height).then_some(*digest)
             })
             .collect::<Vec<_>>();
         for digest in provisional_candidates {
@@ -2977,6 +3240,57 @@ impl DurableSidecarMutationFailureV1 {
     }
 }
 
+/// Decide whether one new record of `encoded_len` bytes may enter the store.
+///
+/// This is the only capacity gate. It runs before a new record is written
+/// and never on promotion or a lifecycle transition, so material that a
+/// certificate depends on is never evicted or refused for capacity. It
+/// charges the sponsor's unbound quota first, then the global record count,
+/// then the global bytes together with one growth reserve per live record.
+fn admit_new_record_v1(
+    state: &SidecarStoreStateV1,
+    config: PrivateSettlementSidecarStoreConfigV1,
+    sponsor: &AccountId,
+    encoded_len: u64,
+) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+    if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1 {
+        return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
+    }
+    let usage = state.accounting.unbound(sponsor);
+    let within_quota = usage
+        .records
+        .checked_add(1)
+        .is_some_and(|records| records <= config.max_unbound_records_per_sponsor)
+        && usage
+            .bytes
+            .checked_add(encoded_len)
+            .is_some_and(|bytes| bytes <= config.max_unbound_bytes_per_sponsor);
+    if !within_quota {
+        return Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded);
+    }
+    state
+        .index
+        .len()
+        .checked_add(state.provisional_index.len())
+        .and_then(|count| count.checked_add(1))
+        .filter(|count| *count <= config.max_records)
+        .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+    let reserve = state
+        .accounting
+        .live_records
+        .checked_add(1)
+        .and_then(|live| u64::try_from(live).ok())
+        .and_then(|live| live.checked_mul(PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1))
+        .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+    state
+        .canonical_bytes
+        .checked_add(encoded_len)
+        .and_then(|bytes| bytes.checked_add(reserve))
+        .filter(|bytes| *bytes <= config.max_total_bytes)
+        .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+    Ok(())
+}
+
 fn ensure_healthy_v1(
     state: &SidecarStoreStateV1,
 ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
@@ -3030,13 +3344,19 @@ fn insert_provisional_index_v1(
     {
         return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
     }
+    let sponsor = &record.material.manifest.sponsor;
+    // Provisional material is always unbound and live.
+    state
+        .accounting
+        .charge(sponsor, true, true, canonical_bytes)?;
     state.provisional_index.insert(
         digest,
         IndexedPrivateSettlementProvisionalSidecarV1 {
             canonical_bytes,
             bundle_id: leg_key.0,
             leg_ordinal: leg_key.1,
-            retention_until_height: record.material.availability_body.retention_until_height,
+            sponsor: sponsor.clone(),
+            expiry_height: record.material.manifest.expiry_height,
         },
     );
     state.provisional_by_leg.insert(leg_key, digest);
@@ -3059,6 +3379,9 @@ fn remove_provisional_index_v1(
     {
         return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
     }
+    state
+        .accounting
+        .release(&metadata.sponsor, true, true, metadata.canonical_bytes)?;
     state.canonical_bytes = state
         .canonical_bytes
         .checked_sub(metadata.canonical_bytes)
@@ -3078,6 +3401,7 @@ fn insert_index_v1(
         return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
     }
     ensure_reservations_available_v1(state, digest, metadata.reservations.as_ref())?;
+    state.accounting.charge_indexed(&metadata)?;
     insert_reservations_v1(state, digest, metadata.reservations.as_ref())?;
     state.index.insert(digest, metadata);
     state.by_leg.insert(leg_key, digest);
@@ -3097,6 +3421,8 @@ fn update_index_v1(
         .cloned()
         .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
     ensure_reservations_available_v1(state, digest, metadata.reservations.as_ref())?;
+    state.accounting.release_indexed(&existing)?;
+    state.accounting.charge_indexed(&metadata)?;
     remove_reservations_v1(state, digest, existing.reservations.as_ref())?;
     insert_reservations_v1(state, digest, metadata.reservations.as_ref())?;
     state.index.insert(digest, metadata);
@@ -3119,6 +3445,7 @@ fn remove_index_v1(
     if removed != Some(digest) {
         return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
     }
+    state.accounting.release_indexed(metadata)?;
     state.canonical_bytes = state
         .canonical_bytes
         .checked_sub(metadata.canonical_bytes)
@@ -3254,6 +3581,7 @@ fn indexed_metadata_v1(
         canonical_bytes,
         bundle_id: record.sidecar.manifest.bundle_id,
         leg_ordinal: record.sidecar.payload.statement.leg_ordinal,
+        sponsor: record.sidecar.manifest.sponsor.clone(),
         expiry_height: record.sidecar.manifest.expiry_height,
         retention_until_height: record
             .sidecar
@@ -3264,6 +3592,7 @@ fn indexed_metadata_v1(
         stored_at_height: record.sidecar.stored_at_height,
         lifecycle: record.lifecycle,
         lifecycle_height: record.lifecycle_height,
+        verified: record.verified_leg.is_some(),
         reservations,
     }
 }
@@ -3476,6 +3805,7 @@ fn load_file_store_v1(
         nullifier_reservations: BTreeMap::new(),
         output_reservations: BTreeMap::new(),
         canonical_bytes: 0,
+        accounting: SidecarAccountingV1::default(),
         poisoned: false,
     };
     let mut entries = root
@@ -3565,7 +3895,12 @@ fn load_file_store_v1(
         .len()
         .checked_add(state.provisional_index.len())
         .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
-    if record_count > config.max_records || state.canonical_bytes > config.max_total_bytes {
+    // Only admission adds records, and it holds the count bound. Bytes grow
+    // after admission through certified transitions, which are never refused
+    // for capacity, so a byte refusal here would strand certificate-dependent
+    // material. A store above its byte total admits nothing new until prune
+    // reclaims space.
+    if record_count > config.max_records {
         return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
     }
     state.inventory =
@@ -3678,6 +4013,7 @@ pub(crate) mod tests {
         use super::*;
         include!("sidecar_store/crash_tests.rs");
     }
+    include!("sidecar_store/quota_tests.rs");
     use crate::privacy_engines::atomic_private_settlement::test_fixtures::*;
     use crate::private_settlement::protocol::{
         private_settlement_prepare_barrier_v1, private_settlement_prepared_bundle_digest_v1,
@@ -4236,6 +4572,7 @@ pub(crate) mod tests {
             nullifier_reservations: BTreeMap::new(),
             output_reservations: BTreeMap::new(),
             canonical_bytes: 0,
+            accounting: SidecarAccountingV1::default(),
             poisoned: false,
         };
 

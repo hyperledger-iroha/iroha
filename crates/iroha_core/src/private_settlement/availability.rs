@@ -565,8 +565,14 @@ mod tests {
                 0o600
             );
         }
-        assert_eq!(stores[0].prune(120).expect("retain through ticket"), 0);
-        assert_eq!(stores[0].prune(121).expect("prune after ticket"), 1);
+        // An unpromoted upload is reclaimed once its manifest expiry passes;
+        // neither promotion nor Prepare can use it afterwards.
+        let expiry = material.manifest.expiry_height;
+        assert_eq!(stores[0].prune(expiry).expect("retain through expiry"), 0);
+        assert_eq!(
+            stores[0].prune(expiry + 1).expect("reclaim after expiry"),
+            1
+        );
     }
 
     #[test]

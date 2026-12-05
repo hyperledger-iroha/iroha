@@ -1,0 +1,389 @@
+// Admission quota, growth reserve and reclamation tests for the sidecar store.
+// Included into `sidecar_store::tests`, so every private store item is in scope.
+
+fn quota_test_sponsor_v1(seed: u8) -> AccountId {
+    AccountId::new(
+        KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone(),
+    )
+}
+
+fn empty_quota_test_state_v1() -> SidecarStoreStateV1 {
+    SidecarStoreStateV1 {
+        inventory: InventoryIndex::default(),
+        index: BTreeMap::new(),
+        by_leg: BTreeMap::new(),
+        provisional_index: BTreeMap::new(),
+        provisional_by_leg: BTreeMap::new(),
+        pool_reservations: BTreeMap::new(),
+        nullifier_reservations: BTreeMap::new(),
+        output_reservations: BTreeMap::new(),
+        canonical_bytes: 0,
+        accounting: SidecarAccountingV1::default(),
+        poisoned: false,
+    }
+}
+
+fn certified_record_len_v1(fixture: &SidecarFixtureV1) -> u64 {
+    norito::encode_canonical(&DurablePrivateSettlementSidecarV1::new(
+        fixture.sidecar.clone(),
+    ))
+    .expect("canonical certified record")
+    .len() as u64
+}
+
+#[test]
+fn sidecar_store_config_sponsor_quota_is_closed_and_defaults_fit_the_totals() {
+    let config = PrivateSettlementSidecarStoreConfigV1::default();
+    assert_eq!(
+        config.max_unbound_records_per_sponsor(),
+        PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_RECORDS_PER_SPONSOR_V1
+    );
+    assert_eq!(
+        config.max_unbound_bytes_per_sponsor(),
+        PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_BYTES_PER_SPONSOR_V1
+    );
+    assert!(config.max_unbound_records_per_sponsor() <= config.max_records());
+    assert!(config.max_unbound_bytes_per_sponsor() <= config.max_total_bytes());
+    let unbounded = PrivateSettlementSidecarStoreConfigV1::new(7, 9).expect("bounded config");
+    assert_eq!(unbounded.max_unbound_records_per_sponsor(), 7);
+    assert_eq!(unbounded.max_unbound_bytes_per_sponsor(), 9);
+    assert_eq!(
+        unbounded.with_sponsor_quota(0, 1),
+        Err(PrivateSettlementSidecarStoreErrorV1::ConfigurationInvalid)
+    );
+    assert_eq!(
+        unbounded.with_sponsor_quota(1, 0),
+        Err(PrivateSettlementSidecarStoreErrorV1::ConfigurationInvalid)
+    );
+    let narrowed = unbounded.with_sponsor_quota(2, 3).expect("narrowed quota");
+    assert_eq!(narrowed.max_records(), 7);
+    assert_eq!(narrowed.max_total_bytes(), 9);
+    assert_eq!(narrowed.max_unbound_records_per_sponsor(), 2);
+    assert_eq!(narrowed.max_unbound_bytes_per_sponsor(), 3);
+}
+
+#[test]
+fn sidecar_sponsor_quotas_are_isolated_per_sponsor_and_ignore_bound_material() {
+    let sponsor_a = quota_test_sponsor_v1(0xA1);
+    let sponsor_b = quota_test_sponsor_v1(0xB2);
+    let config = PrivateSettlementSidecarStoreConfigV1::new(16, 1 << 30)
+        .and_then(|config| config.with_sponsor_quota(1, 15))
+        .expect("quota config");
+    let mut state = empty_quota_test_state_v1();
+
+    state
+        .accounting
+        .charge(&sponsor_a, true, true, 10)
+        .expect("charge sponsor a");
+    assert_eq!(
+        admit_new_record_v1(&state, config, &sponsor_a, 1),
+        Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded)
+    );
+    admit_new_record_v1(&state, config, &sponsor_b, 15)
+        .expect("another sponsor keeps its whole quota");
+    assert_eq!(
+        admit_new_record_v1(&state, config, &sponsor_b, 16),
+        Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded)
+    );
+
+    // Bound (prepared or finalized) material never counts against a quota.
+    state
+        .accounting
+        .charge(&sponsor_b, false, true, 1_000)
+        .expect("charge bound material");
+    admit_new_record_v1(&state, config, &sponsor_b, 15)
+        .expect("bound material leaves the quota free");
+
+    // The byte dimension binds independently of the record dimension.
+    let bytes_config = config.with_sponsor_quota(8, 15).expect("byte quota");
+    admit_new_record_v1(&state, bytes_config, &sponsor_a, 5).expect("exactly at the byte quota");
+    assert_eq!(
+        admit_new_record_v1(&state, bytes_config, &sponsor_a, 6),
+        Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded)
+    );
+
+    state
+        .accounting
+        .release(&sponsor_a, true, true, 10)
+        .expect("release sponsor a");
+    state
+        .accounting
+        .release(&sponsor_b, false, true, 1_000)
+        .expect("release bound material");
+    assert_eq!(state.accounting, SidecarAccountingV1::default());
+    assert_eq!(
+        state.accounting.release(&sponsor_a, true, true, 10),
+        Err(PrivateSettlementSidecarStoreErrorV1::Corrupt),
+        "releasing material that was never charged is corruption"
+    );
+}
+
+#[test]
+fn sidecar_admission_holds_one_growth_reserve_per_live_record() {
+    let sponsor = quota_test_sponsor_v1(0xC3);
+    let reserve = PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1;
+    let config =
+        PrivateSettlementSidecarStoreConfigV1::new(16, 100 + 2 * reserve).expect("reserve config");
+    let mut state = empty_quota_test_state_v1();
+    assert_eq!(
+        admit_new_record_v1(&state, config, &sponsor, 0),
+        Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)
+    );
+    assert_eq!(
+        admit_new_record_v1(
+            &state,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+            &sponsor,
+            PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1 + 1,
+        ),
+        Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)
+    );
+    admit_new_record_v1(
+        &state,
+        PrivateSettlementSidecarStoreConfigV1::default(),
+        &sponsor,
+        PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1,
+    )
+    .expect("largest admissible record");
+
+    admit_new_record_v1(&state, config, &sponsor, 100 + reserve).expect("one record, one reserve");
+    state.canonical_bytes = 60;
+    state
+        .accounting
+        .charge(&sponsor, true, true, 60)
+        .expect("one live record");
+    // 60 retained + 40 new + two reserves is exactly the total.
+    admit_new_record_v1(&state, config, &sponsor, 40).expect("exactly at the total");
+    assert_eq!(
+        admit_new_record_v1(&state, config, &sponsor, 41),
+        Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)
+    );
+    // A terminal record no longer holds a reserve.
+    state
+        .accounting
+        .release(&sponsor, true, true, 60)
+        .expect("leave live set");
+    state
+        .accounting
+        .charge(&sponsor, true, false, 60)
+        .expect("terminal record");
+    admit_new_record_v1(&state, config, &sponsor, 40 + reserve)
+        .expect("terminal record frees its reserve");
+}
+
+#[test]
+fn sidecar_sponsor_quota_refuses_unbound_uploads_and_survives_restart() {
+    let first = sidecar_fixture_with_threshold_and_ordinal(1, 0);
+    let second = sidecar_fixture_with_threshold_and_ordinal(1, 1);
+    let sponsor = first.sidecar.manifest.sponsor.clone();
+    assert_eq!(second.sidecar.manifest.sponsor, sponsor);
+    let config = PrivateSettlementSidecarStoreConfigV1::default()
+        .with_sponsor_quota(
+            1,
+            PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_BYTES_PER_SPONSOR_V1,
+        )
+        .expect("one-record sponsor quota");
+    let temp = tempfile::tempdir().expect("temporary parent");
+    let root = temp.path().join("sponsor-quota");
+    let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("store");
+    let first_material = provisional_material_fixture(&first);
+    assert_eq!(
+        store.store_provisional(first_material.clone(), 11),
+        Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+    );
+    let charged = store.accounting_v1();
+    let usage = charged.unbound(&sponsor);
+    assert_eq!(usage.records, 1);
+    assert!(usage.bytes > 0);
+    assert_eq!(charged.live_records, 1);
+    assert_eq!(
+        store.store_provisional(provisional_material_fixture(&second), 11),
+        Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded)
+    );
+    assert_eq!(
+        store.store_provisional(first_material.clone(), 12),
+        Ok(PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored),
+        "an exact retry stays idempotent at the quota"
+    );
+    assert_eq!(store.accounting_v1(), charged);
+    drop(store);
+
+    let reopened = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen");
+    assert_eq!(reopened.accounting_v1(), charged);
+    assert_eq!(
+        reopened.store_provisional(provisional_material_fixture(&second), 12),
+        Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded)
+    );
+}
+
+#[test]
+fn sidecar_prepare_binding_returns_the_sponsor_quota_across_restart() {
+    let first = sidecar_fixture_with_threshold_and_ordinal(1, 0);
+    let second = sidecar_fixture_with_threshold_and_ordinal(1, 1);
+    let sponsor = first.sidecar.manifest.sponsor.clone();
+    let first_digest = first.sidecar.payload_digest();
+    let config = PrivateSettlementSidecarStoreConfigV1::default()
+        .with_sponsor_quota(
+            1,
+            PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_BYTES_PER_SPONSOR_V1,
+        )
+        .expect("one-record sponsor quota");
+    let temp = tempfile::tempdir().expect("temporary parent");
+    let root = temp.path().join("prepare-binding");
+    let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("store");
+    store
+        .store(first.sidecar.clone())
+        .expect("collecting record");
+    assert_eq!(store.accounting_v1().unbound(&sponsor).records, 1);
+    assert_eq!(
+        store.store(second.sidecar.clone()),
+        Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded)
+    );
+    stage_fixture(&store, &first, first_digest);
+    let prepared = store.accounting_v1();
+    assert_eq!(prepared.unbound(&sponsor), SidecarUsageV1::default());
+    assert_eq!(
+        prepared.live_records, 1,
+        "prepared material keeps its reserve"
+    );
+    assert_eq!(
+        store.store(second.sidecar.clone()),
+        Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+    );
+    let mixed = store.accounting_v1();
+    assert_eq!(mixed.unbound(&sponsor).records, 1);
+    assert_eq!(mixed.live_records, 2);
+    drop(store);
+
+    let reopened = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen");
+    assert_eq!(reopened.accounting_v1(), mixed);
+}
+
+#[test]
+fn sidecar_unreferenced_uploads_expire_and_return_their_capacity() {
+    let first = sidecar_fixture_with_threshold_and_ordinal(1, 0);
+    let second = sidecar_fixture_with_threshold_and_ordinal(1, 1);
+    let sponsor = first.sidecar.manifest.sponsor.clone();
+    let expiry = first.sidecar.manifest.expiry_height;
+    let retention = first
+        .sidecar
+        .payload
+        .availability
+        .body
+        .retention_until_height;
+    assert!(expiry < retention);
+    let config = PrivateSettlementSidecarStoreConfigV1::default()
+        .with_sponsor_quota(
+            2,
+            PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_BYTES_PER_SPONSOR_V1,
+        )
+        .expect("two-record sponsor quota");
+    let temp = tempfile::tempdir().expect("temporary parent");
+    let root = temp.path().join("expiry-reclamation");
+    let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("store");
+
+    // A provisional upload that was never promoted.
+    store
+        .store_provisional(provisional_material_fixture(&first), 11)
+        .expect("provisional upload");
+    // A certified upload that never bound a Prepare.
+    let second_digest = second.sidecar.payload_digest();
+    store
+        .store(second.sidecar.clone())
+        .expect("collecting upload");
+    assert_eq!(store.accounting_v1().unbound(&sponsor).records, 2);
+
+    assert_eq!(store.prune(expiry).expect("nothing expires early"), 0);
+    assert_eq!(
+        store
+            .reconcile_terminal_state(second_digest, None, None, expiry + 1)
+            .expect("height expiry"),
+        PrivateSettlementReconciliationOutcomeV1::Expired
+    );
+    let expired = store.accounting_v1();
+    assert_eq!(expired.unbound(&sponsor).records, 2);
+    assert_eq!(
+        expired.live_records, 1,
+        "only the provisional record is live"
+    );
+    drop(store);
+
+    let reopened = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen");
+    assert_eq!(reopened.accounting_v1(), expired);
+    assert_eq!(
+        reopened
+            .prune(expiry + 1)
+            .expect("reclaim before retention"),
+        2
+    );
+    assert_eq!(reopened.accounting_v1(), SidecarAccountingV1::default());
+    let state = reopened.state.lock().expect("store state");
+    assert_eq!(state.canonical_bytes, 0);
+    assert!(state.index.is_empty());
+    assert!(state.provisional_index.is_empty());
+    admit_new_record_v1(&state, config, &sponsor, 1).expect("capacity returned");
+}
+
+#[test]
+fn sidecar_bound_material_is_never_reclaimed_before_retention() {
+    let fixture = sidecar_fixture();
+    let digest = fixture.sidecar.payload_digest();
+    let expiry = fixture.sidecar.manifest.expiry_height;
+    let retention = fixture
+        .sidecar
+        .payload
+        .availability
+        .body
+        .retention_until_height;
+    let temp = tempfile::tempdir().expect("temporary parent");
+    let root = temp.path().join("bound-retention");
+    let store = PrivateSettlementFileSidecarStoreV1::open(
+        &root,
+        PrivateSettlementSidecarStoreConfigV1::default(),
+    )
+    .expect("store");
+    stage_fixture(&store, &fixture, digest);
+    assert_eq!(store.prune(u64::MAX).expect("prepared is in flight"), 0);
+    assert_eq!(
+        store
+            .reconcile_terminal_state(digest, None, None, expiry + 1)
+            .expect("prepared record expires"),
+        PrivateSettlementReconciliationOutcomeV1::Expired
+    );
+    assert_eq!(store.prune(expiry + 1).expect("bound record kept"), 0);
+    assert_eq!(store.prune(retention).expect("kept through retention"), 0);
+    assert_eq!(store.prune(retention + 1).expect("retention passed"), 1);
+    assert_eq!(store.accounting_v1(), SidecarAccountingV1::default());
+}
+
+#[test]
+fn sidecar_growth_reserve_keeps_certified_transitions_inside_the_byte_total() {
+    let first = sidecar_fixture_with_threshold_and_ordinal(1, 0);
+    let second = sidecar_fixture_with_threshold_and_ordinal(1, 1);
+    let first_digest = first.sidecar.payload_digest();
+    let first_len = certified_record_len_v1(&first);
+    let second_len = certified_record_len_v1(&second);
+    let config = PrivateSettlementSidecarStoreConfigV1::new(
+        4,
+        first_len + PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1 + second_len,
+    )
+    .expect("tight byte total");
+    let temp = tempfile::tempdir().expect("temporary parent");
+    let store = PrivateSettlementFileSidecarStoreV1::open(temp.path().join("reserve"), config)
+        .expect("store");
+    store.store(first.sidecar.clone()).expect("first record");
+    // Without the reserve the second record would fit and leave the first
+    // record's certified growth unfunded.
+    assert_eq!(
+        store.store(second.sidecar.clone()),
+        Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)
+    );
+    // Audit, verified-leg staging and the prepared reservations all succeed.
+    stage_fixture(&store, &first, first_digest);
+    let state = store.state.lock().expect("store state");
+    assert!(state.canonical_bytes > first_len, "the record grew");
+    assert!(state.canonical_bytes <= config.max_total_bytes());
+    assert_eq!(state.accounting.live_records, 1);
+}
