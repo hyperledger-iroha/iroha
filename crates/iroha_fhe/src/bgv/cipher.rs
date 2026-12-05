@@ -958,11 +958,14 @@ mod tests {
             lift_centered_into(&coefficients, modulus, prime, residues.iter_mut());
             for (&coefficient, &residue) in coefficients.iter().zip(&residues) {
                 let centered = if coefficient <= modulus / 2 {
-                    coefficient as i64
+                    coefficient.cast_signed()
                 } else {
-                    coefficient as i64 - modulus as i64
+                    coefficient.cast_signed() - modulus.cast_signed()
                 };
-                assert_eq!(residue, centered.rem_euclid(prime as i64) as u64);
+                assert_eq!(
+                    residue,
+                    centered.rem_euclid(prime.cast_signed()).cast_unsigned()
+                );
             }
         }
     }
