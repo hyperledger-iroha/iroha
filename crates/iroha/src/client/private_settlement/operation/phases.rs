@@ -136,12 +136,18 @@ pub(super) fn run(
         let recovered = collect_private_settlement_leg_results_v1(legs, |leg| {
             let (material, endpoints) = (&request.0.materials[leg], &request.0.endpoints[leg]);
             if read_only {
-                client.recover_private_settlement_prepare_certificate_v1(
-                    endpoints,
-                    &manifest,
-                    payload_digests[leg],
-                    &material.committee_authority,
-                )
+                // A stop between the durable round intent and promotion leaves members that
+                // answer 404 for provisional-only material. That is pending, not a failure:
+                // active continuation repeats the journal-bound promotion before voting.
+                client
+                    .recover_private_settlement_phase_certificate_v1(
+                        endpoints,
+                        &manifest,
+                        payload_digests[leg],
+                        &material.committee_authority,
+                        PrivateSettlementPhaseRecoveryV1::Prepare,
+                    )?
+                    .into_prepare_probe()
             } else {
                 client
                     .recover_or_certify_private_settlement_prepare_v1(

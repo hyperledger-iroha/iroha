@@ -25,8 +25,13 @@ struct World {
     reject_register: bool,
     reject_finalize: bool,
     shed_forwarded_register: bool,
+    // Stateful committees answering the committee endpoints instead of scripted phases.
+    sidecars: Option<Arc<crash_recovery::Sidecars>>,
 }
 struct Transport(Mutex<World>);
+
+#[path = "tests/crash_recovery.rs"]
+mod crash_recovery;
 
 #[derive(Debug, thiserror::Error)]
 #[error("restricted-original-phase-cause")]
@@ -111,6 +116,10 @@ fn json<T: norito::json::JsonSerialize>(
 }
 impl Transport {
     fn respond(&self, request: &TransportRequest) -> eyre::Result<Response<Vec<u8>>> {
+        let sidecars = self.0.lock().unwrap().sidecars.clone();
+        if let Some(sidecars) = sidecars.filter(|sidecars| sidecars.serves(&request.url)) {
+            return sidecars.respond(request);
+        }
         let mut world = self.0.lock().unwrap();
         let path = request.url.path();
         if path.ends_with("/bundles") {
@@ -379,6 +388,7 @@ fn restart_fixture(
         reject_register: false,
         reject_finalize: false,
         shed_forwarded_register: false,
+        sidecars: None,
     })));
     let client =
         client.with_test_http_transport(DefaultHttpTransport::from_shared(transport.clone()));

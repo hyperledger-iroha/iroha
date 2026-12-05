@@ -1,0 +1,606 @@
+//! Coordinator crashes inside Prepare, resumed against stateful simulated sidecar committees.
+//!
+//! Each simulated member keeps one record per leg and applies the acceptance rules of the
+//! node's sidecar store and Torii routes that these restarts depend on: a provisional-only
+//! record is invisible to the sponsor's phase-certificate read (404), promotion requires the
+//! member's own provisional material, a Prepare QC handoff requires the member's own staged
+//! vote, and a Commit vote requires the member's own durable equivalent Prepare QC. Votes and
+//! QCs are real BLS signatures; proofs, World execution and the store's persistence are not.
+
+use super::*;
+use iroha_torii_shared::private_settlement_api::PrivateSettlementLegUploadDispositionV1;
+
+/// One member's local record of one leg.
+#[derive(Clone, Debug, Default)]
+struct Record {
+    provisional: bool,
+    // The final manifest of the promoted record.
+    manifest: Option<AtomicPrivateSettlementV1>,
+    prepared: bool,
+    prepare: Option<PrivateSettlementPhaseCertificateV1>,
+    commit: Option<PrivateSettlementPhaseCertificateV1>,
+}
+
+/// Four simulated committee members answering both legs' committee endpoints.
+pub(super) struct Sidecars {
+    request: PrivateSettlementRequest,
+    hosts: Vec<String>,
+    records: Mutex<BTreeMap<(usize, usize), Record>>,
+    // Requests that never reach a member: the coordinator stopped before sending them.
+    cut: Mutex<BTreeSet<(&'static str, usize)>>,
+    // Members retaining different material under this leg's identity.
+    conflicting: Mutex<BTreeSet<usize>>,
+    // Every request a member was sent, delivered or not: (stage, leg, member).
+    requests: Mutex<Vec<(&'static str, usize, usize)>>,
+}
+
+fn refusal(status: StatusCode, code: &str) -> eyre::Result<Response<Vec<u8>>> {
+    json(
+        status,
+        &iroha_torii_shared::ErrorEnvelope::new(code, "simulated sidecar refusal"),
+    )
+}
+
+fn unavailable() -> eyre::Result<Response<Vec<u8>>> {
+    refusal(StatusCode::NOT_FOUND, "private_settlement_unavailable")
+}
+
+fn rejected() -> eyre::Result<Response<Vec<u8>>> {
+    refusal(StatusCode::BAD_REQUEST, "private_settlement_phase_rejected")
+}
+
+impl Sidecars {
+    fn new(request: &PrivateSettlementRequest) -> Arc<Self> {
+        let hosts = request.0.endpoints[0]
+            .iter()
+            .map(|endpoint| endpoint.host_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            request.0.endpoints.iter().all(|committee| committee
+                .iter()
+                .map(|endpoint| endpoint.host_str().unwrap())
+                .eq(hosts.iter().map(String::as_str))),
+            "both fixture legs address the same four members"
+        );
+        Arc::new(Self {
+            request: request.clone(),
+            hosts,
+            records: Mutex::new(BTreeMap::new()),
+            cut: Mutex::new(BTreeSet::new()),
+            conflicting: Mutex::new(BTreeSet::new()),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(super) fn serves(&self, url: &Url) -> bool {
+        url.host_str()
+            .is_some_and(|host| self.hosts.iter().any(|known| known == host))
+    }
+
+    fn cut(&self, stage: &'static str, members: std::ops::Range<usize>) {
+        self.cut
+            .lock()
+            .unwrap()
+            .extend(members.map(|member| (stage, member)));
+    }
+
+    fn restore(&self) {
+        self.cut.lock().unwrap().clear();
+    }
+
+    fn records(&self) -> BTreeMap<(usize, usize), Record> {
+        self.records.lock().unwrap().clone()
+    }
+
+    fn stages_from(&self, first: usize) -> Vec<&'static str> {
+        self.requests.lock().unwrap()[first..]
+            .iter()
+            .map(|(stage, _, _)| *stage)
+            .collect()
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    fn leg_of(&self, payload_digest: Hash) -> eyre::Result<usize> {
+        self.request
+            .0
+            .materials
+            .iter()
+            .position(|material| material.payload_digest().ok() == Some(payload_digest))
+            .ok_or_else(|| eyre!("simulated sidecar has no leg {payload_digest}"))
+    }
+
+    fn authority(
+        &self,
+        leg: usize,
+    ) -> (
+        PrivateSettlementCommitteeAuthorityV1,
+        Vec<iroha_crypto::KeyPair>,
+    ) {
+        let material = &self.request.0.materials[leg];
+        fixtures::finalization_authority_v1(
+            material.statement.route,
+            material.statement.leg_ordinal,
+        )
+    }
+
+    fn vote(
+        &self,
+        leg: usize,
+        member: usize,
+        body: &PrivateSettlementPhaseBodyV1,
+        payload_digest: Hash,
+    ) -> eyre::Result<Response<Vec<u8>>> {
+        let (authority, keys) = self.authority(leg);
+        let vote = crate::client::private_settlement::tests::phase_votes_v1(
+            &authority,
+            &keys,
+            body,
+            &[member],
+        )
+        .remove(0);
+        json(
+            StatusCode::OK,
+            &PrivateSettlementPhaseVoteResponseV1 {
+                bundle_id: body.bundle_id,
+                payload_digest,
+                leg_ordinal: body.leg_ordinal,
+                vote,
+            },
+        )
+    }
+
+    pub(super) fn respond(&self, http: &TransportRequest) -> eyre::Result<Response<Vec<u8>>> {
+        let member = self
+            .hosts
+            .iter()
+            .position(|host| Some(host.as_str()) == http.url.host_str())
+            .expect("served host");
+        let path = http.url.path().to_owned();
+        let (stage, leg) = if path.ends_with("/availability-shares") {
+            let upload: PrivateSettlementAvailabilityShareRequestV1 =
+                norito::json::from_slice(&http.body)?;
+            (
+                "availability",
+                usize::from(upload.material.statement.leg_ordinal),
+            )
+        } else if path.ends_with("/legs") {
+            let upload: PrivateSettlementLegUploadRequestV1 = norito::json::from_slice(&http.body)?;
+            (
+                "promotion",
+                usize::from(upload.payload.statement.leg_ordinal),
+            )
+        } else if path.ends_with("/phase-certificates") {
+            let leg = self
+                .request
+                .0
+                .materials
+                .iter()
+                .position(|material| {
+                    material
+                        .payload_digest()
+                        .is_ok_and(|digest| path.contains(&digest.to_string()))
+                })
+                .ok_or_else(|| eyre!("recovery path names no original leg"))?;
+            ("recover", leg)
+        } else if path.ends_with("/prepare-votes") {
+            let vote: PrivateSettlementPrepareVoteRequestV1 = norito::json::from_slice(&http.body)?;
+            ("prepare-vote", self.leg_of(vote.payload_digest)?)
+        } else if path.ends_with("/commit-votes") {
+            let vote: PrivateSettlementCommitVoteRequestV1 = norito::json::from_slice(&http.body)?;
+            ("commit-vote", self.leg_of(vote.payload_digest)?)
+        } else if path.ends_with("/phases/certificates") {
+            let handoff: PrivateSettlementPhaseCertificateRequestV1 =
+                norito::json::from_slice(&http.body)?;
+            let stage = match handoff.certificate.body.phase {
+                PrivateSettlementPhaseV1::Prepare => "prepare-handoff",
+                PrivateSettlementPhaseV1::Commit => "commit-handoff",
+            };
+            (stage, self.leg_of(handoff.payload_digest)?)
+        } else {
+            panic!("unexpected committee request {path}")
+        };
+        self.requests.lock().unwrap().push((stage, leg, member));
+        if self.cut.lock().unwrap().contains(&(stage, member)) {
+            return Err(eyre!(
+                "simulated coordinator stop: the request never arrived"
+            ));
+        }
+        let material = &self.request.0.materials[leg];
+        let payload_digest = material.payload_digest()?;
+        let conflicting = self.conflicting.lock().unwrap().contains(&member);
+        let mut records = self.records.lock().unwrap();
+        let record = records.entry((leg, member)).or_default();
+        match stage {
+            "availability" => {
+                let upload: PrivateSettlementAvailabilityShareRequestV1 =
+                    norito::json::from_slice(&http.body)?;
+                if conflicting || &upload.material != material {
+                    return refusal(StatusCode::CONFLICT, "private_settlement_conflict");
+                }
+                let disposition = if record.provisional || record.manifest.is_some() {
+                    PrivateSettlementLegUploadDispositionV1::AlreadyStored
+                } else {
+                    PrivateSettlementLegUploadDispositionV1::Stored
+                };
+                if record.manifest.is_none() {
+                    record.provisional = true;
+                }
+                let (_, keys) = self.authority(leg);
+                let share = PrivateSettlementAvailabilityShareV1 {
+                    version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+                    body: material.availability_body,
+                    signer: material.committee_authority.validators[member].clone(),
+                    signature: Signature::try_new(
+                        keys[member].private_key(),
+                        &material.availability_body.signature_preimage()?,
+                    )?
+                    .payload()
+                    .to_vec(),
+                };
+                json(
+                    StatusCode::OK,
+                    &PrivateSettlementAvailabilityShareResponseV1 {
+                        bundle_id: share.body.bundle_id,
+                        payload_digest: share.body.payload_digest,
+                        leg_ordinal: share.body.leg_ordinal,
+                        disposition,
+                        share,
+                    },
+                )
+            }
+            "promotion" => {
+                let upload: PrivateSettlementLegUploadRequestV1 =
+                    norito::json::from_slice(&http.body)?;
+                if conflicting {
+                    return refusal(StatusCode::CONFLICT, "private_settlement_conflict");
+                }
+                validate_availability_certificate_v1(
+                    &upload.payload.availability,
+                    &material.committee_authority,
+                )?;
+                if upload.payload.availability.body.payload_digest != payload_digest
+                    || upload.manifest.legs[leg].payload_digest != payload_digest
+                {
+                    return refusal(StatusCode::CONFLICT, "private_settlement_conflict");
+                }
+                let disposition = match &record.manifest {
+                    Some(manifest) if manifest == &upload.manifest => {
+                        PrivateSettlementLegUploadDispositionV1::AlreadyStored
+                    }
+                    Some(_) => {
+                        return refusal(StatusCode::CONFLICT, "private_settlement_conflict");
+                    }
+                    // Promotion moves only this member's own provisional record.
+                    None if !record.provisional => return unavailable(),
+                    None => {
+                        record.manifest = Some(upload.manifest.clone());
+                        record.provisional = false;
+                        PrivateSettlementLegUploadDispositionV1::Stored
+                    }
+                };
+                json(
+                    StatusCode::OK,
+                    &PrivateSettlementLegUploadResponseV1 {
+                        bundle_id: upload.manifest.bundle_id,
+                        payload_digest,
+                        leg_ordinal: material.statement.leg_ordinal,
+                        disposition,
+                        lifecycle: PrivateSettlementLifecycleDtoV1::Audited,
+                    },
+                )
+            }
+            "recover" => {
+                // The sponsor read consults only certified (promoted) records.
+                let Some(manifest) = &record.manifest else {
+                    return unavailable();
+                };
+                json(
+                    StatusCode::OK,
+                    &PrivateSettlementPhaseCertificatesResponseV1 {
+                        bundle_id: manifest.bundle_id,
+                        payload_digest,
+                        leg_ordinal: material.statement.leg_ordinal,
+                        lifecycle: if record.commit.is_some() {
+                            PrivateSettlementLifecycleDtoV1::CommitCertified
+                        } else if record.prepared {
+                            PrivateSettlementLifecycleDtoV1::Prepared
+                        } else {
+                            PrivateSettlementLifecycleDtoV1::Audited
+                        },
+                        prepare_certificate: record.prepare.clone(),
+                        commit_certificate: record.commit.clone(),
+                    },
+                )
+            }
+            "prepare-vote" => {
+                let vote: PrivateSettlementPrepareVoteRequestV1 =
+                    norito::json::from_slice(&http.body)?;
+                if record.manifest.as_ref() != Some(&vote.manifest) {
+                    return rejected();
+                }
+                let (authority, _) = self.authority(leg);
+                let body = expected_phase_body_v1(
+                    &vote.manifest,
+                    material.statement.leg_ordinal,
+                    &authority,
+                    PrivateSettlementPhaseV1::Prepare,
+                    private_settlement_reserved_prepared_digest_v1(),
+                )?;
+                // Staging is idempotent for the same transition.
+                record.prepared = true;
+                drop(records);
+                self.vote(leg, member, &body, payload_digest)
+            }
+            "commit-vote" => {
+                let vote: PrivateSettlementCommitVoteRequestV1 =
+                    norito::json::from_slice(&http.body)?;
+                let barrier = vote.barrier;
+                // Commit signing requires this member's own durable equivalent Prepare QC.
+                let own_prepare = record.prepare.as_ref().is_some_and(|own| {
+                    barrier
+                        .prepare_certificates
+                        .get(leg)
+                        .is_some_and(|registered| {
+                            phase_certificates_are_quorum_equivalent_v1(own, registered)
+                        })
+                });
+                if !record.prepared
+                    || !own_prepare
+                    || record.manifest.as_ref() != Some(&barrier.manifest)
+                {
+                    return rejected();
+                }
+                let (authority, _) = self.authority(leg);
+                let body = expected_phase_body_v1(
+                    &barrier.manifest,
+                    material.statement.leg_ordinal,
+                    &authority,
+                    PrivateSettlementPhaseV1::Commit,
+                    barrier.prepared_bundle_digest,
+                )?;
+                drop(records);
+                self.vote(leg, member, &body, payload_digest)
+            }
+            _ => {
+                let handoff: PrivateSettlementPhaseCertificateRequestV1 =
+                    norito::json::from_slice(&http.body)?;
+                let certificate = handoff.certificate;
+                let phase = certificate.body.phase;
+                let Some(manifest) = record.manifest.clone() else {
+                    return rejected();
+                };
+                if manifest != handoff.manifest || !record.prepared {
+                    return rejected();
+                }
+                let (authority, _) = self.authority(leg);
+                let expected = expected_phase_body_v1(
+                    &manifest,
+                    material.statement.leg_ordinal,
+                    &authority,
+                    phase,
+                    certificate.body.prepared_bundle_digest,
+                )?;
+                if validate_phase_certificate_v1(
+                    &certificate,
+                    &expected,
+                    material.statement.leg_ordinal,
+                    &authority,
+                )
+                .is_err()
+                    || (phase == PrivateSettlementPhaseV1::Commit && record.prepare.is_none())
+                {
+                    return rejected();
+                }
+                let slot = match phase {
+                    PrivateSettlementPhaseV1::Prepare => &mut record.prepare,
+                    PrivateSettlementPhaseV1::Commit => &mut record.commit,
+                };
+                if let Some(existing) = slot.as_ref() {
+                    if !phase_certificates_are_quorum_equivalent_v1(existing, &certificate) {
+                        return rejected();
+                    }
+                } else {
+                    *slot = Some(certificate);
+                }
+                json(
+                    StatusCode::OK,
+                    &PrivateSettlementPhaseCertificateResponseV1 {
+                        bundle_id: manifest.bundle_id,
+                        payload_digest,
+                        leg_ordinal: material.statement.leg_ordinal,
+                        phase,
+                        lifecycle: if record.commit.is_some() {
+                            PrivateSettlementLifecycleDtoV1::CommitCertified
+                        } else {
+                            PrivateSettlementLifecycleDtoV1::Prepared
+                        },
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// A file-backed operation using the SDK's own phase owners against simulated committees.
+fn sidecar_fixture() -> (
+    impl Fn() -> PrivateSettlementOperation,
+    Arc<Transport>,
+    Arc<Sidecars>,
+    Client,
+) {
+    let native = NativeFinalityFixture::start("private-settlement-prepare-crash-recovery");
+    let verifier = native.verifier();
+    let mut client = client_with_base_url(base_url());
+    client.network_id = native.network_id();
+    client.chain = native.chain_id().parse().unwrap();
+    let (request, _) = prepared(&client);
+    let sidecars = Sidecars::new(&request);
+    let transport = Arc::new(Transport(Mutex::new(World {
+        proofs: BTreeMap::from([(1, native.genesis_proof().clone())]),
+        native,
+        carriers: BTreeMap::new(),
+        receipt: None,
+        submissions: 0,
+        defer_registration_observation: false,
+        defer_terminal_observation: false,
+        hold_finalize: false,
+        reject_register: false,
+        reject_finalize: false,
+        shed_forwarded_register: false,
+        sidecars: Some(sidecars.clone()),
+    })));
+    let client =
+        client.with_test_http_transport(DefaultHttpTransport::from_shared(transport.clone()));
+    crate::client::evidence_http_tests::mark_data_model_compatible(&client);
+    let account = client.account_client().unwrap();
+    let sponsor = client.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let open = move || {
+        let storage =
+            Arc::new(FileWorkflowStorage::open_or_create(dir.path().join("settlement")).unwrap());
+        let finality = Arc::new(
+            FilePrivateSettlementFinality::open(dir.path().join("finality"), &[56; 32], 2 << 20)
+                .unwrap(),
+        );
+        account
+            .private_settlement(request.clone(), storage, finality, verifier.clone())
+            .unwrap()
+    };
+    (open, transport, sidecars, sponsor)
+}
+
+fn prepare_state(operation: &PrivateSettlementOperation) -> crate::workflow::RoundStateV1 {
+    operation.load().unwrap().unwrap().steps[PREPARE]
+        .round
+        .as_ref()
+        .expect("the Prepare round identity is durable")
+        .state
+}
+
+/// Read-only recovery sends reads only and leaves Prepare incomplete.
+async fn assert_read_only_recovery_keeps_prepare_pending(
+    open: &(impl Fn() -> PrivateSettlementOperation + Sync),
+    transport: &Transport,
+    sidecars: &Sidecars,
+) {
+    let before = sidecars.request_count();
+    let submissions = transport.0.lock().unwrap().submissions;
+    let recovered = open()
+        .recover(&interrupted_options())
+        .await
+        .expect("read-only recovery reports incomplete Prepare custody as pending");
+    assert!(recovered.outcome.is_none());
+    assert!(
+        sidecars
+            .stages_from(before)
+            .iter()
+            .all(|stage| *stage == "recover"),
+        "read-only recovery only reads: {:?}",
+        sidecars.stages_from(before)
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, submissions);
+    let journal = open().load().unwrap().unwrap();
+    assert!(!journal.steps[PREPARE].is_done());
+    // Register is a transaction step, so its record always exists: nothing was opened.
+    let register = journal.steps[REGISTER]
+        .transaction
+        .as_ref()
+        .expect("transaction step record");
+    assert!(register.attempts.is_empty());
+    assert!(register.unsigned_payload.is_none() && register.signed_transaction.is_none());
+}
+
+/// Resume to a verified settlement; every member of both committees ends with the same QCs.
+async fn assert_resume_settles(
+    open: &(impl Fn() -> PrivateSettlementOperation + Sync),
+    transport: &Transport,
+    sidecars: &Sidecars,
+) -> BTreeMap<(usize, usize), Record> {
+    let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+        Ok(settled) => settled,
+        Err(error) => panic!(
+            "resume must settle on a healthy committee; register submitted: {}, error: {error:?}",
+            transport.0.lock().unwrap().submissions > 0
+        ),
+    };
+    assert_eq!(
+        settled
+            .outcome
+            .settled_receipt()
+            .expect("verified settlement")
+            .receipt()
+            .finalized_height,
+        3
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    let records = sidecars.records();
+    for leg in 0..2 {
+        let prepare = records[&(leg, 0)].prepare.clone().unwrap();
+        for member in 0..4 {
+            let record = &records[&(leg, member)];
+            assert!(record.prepared && record.manifest.is_some());
+            assert_eq!(record.prepare.as_ref(), Some(&prepare));
+            assert!(record.commit.is_some());
+        }
+    }
+    records
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_prepare_resumes_a_crash_between_round_intent_and_promotion() {
+    // Zero members: the stop follows the durable round intent before any promotion arrives.
+    // Two members: promotion reached fewer than three members of each committee.
+    for promoted in [0, 2] {
+        let (open, transport, sidecars, _) = sidecar_fixture();
+        sidecars.cut("promotion", promoted..4);
+        assert!(open().run(&interrupted_options()).await.is_err());
+        let operation = open();
+        let journal = operation.load().unwrap().unwrap();
+        assert!(journal.steps[AVAILABILITY].is_done());
+        assert_eq!(
+            prepare_state(&operation),
+            crate::workflow::RoundStateV1::RoundStarted
+        );
+        drop(operation);
+        let records = sidecars.records();
+        for leg in 0..2 {
+            for member in 0..4 {
+                let record = &records[&(leg, member)];
+                assert_eq!(record.manifest.is_some(), member < promoted);
+                assert!(!record.prepared);
+            }
+        }
+        sidecars.restore();
+        assert_read_only_recovery_keeps_prepare_pending(&open, &transport, &sidecars).await;
+        assert_resume_settles(&open, &transport, &sidecars).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_prepare_resume_fails_closed_on_conflicting_leg_custody() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    sidecars.cut("promotion", 0..4);
+    assert!(open().run(&interrupted_options()).await.is_err());
+    sidecars.restore();
+    // Two members now retain different material under this leg's identity.
+    sidecars.conflicting.lock().unwrap().extend([2, 3]);
+    let before = sidecars.request_count();
+    assert!(
+        open()
+            .run(&PrivateSettlementRunOptions::default())
+            .await
+            .is_err()
+    );
+    let stages = sidecars.stages_from(before);
+    assert!(
+        stages
+            .iter()
+            .all(|stage| ["recover", "promotion", "availability"].contains(stage)),
+        "no vote or handoff is requested without three promoted members: {stages:?}"
+    );
+    assert!(!open().load().unwrap().unwrap().steps[PREPARE].is_done());
+    assert_eq!(transport.0.lock().unwrap().submissions, 0);
+}

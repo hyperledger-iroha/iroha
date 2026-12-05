@@ -1014,6 +1014,44 @@ enum PrivateSettlementPhaseRecoveryV1<'a> {
     },
 }
 
+/// What one recovery read of a leg's four-member committee established.
+#[derive(Debug)]
+struct PrivateSettlementPhaseCustodyV1 {
+    /// Canonical genuine certificate among the bound replies, if any member returned one.
+    certificate: Option<PrivateSettlementPhaseCertificateV1>,
+    /// Distinct roster members that returned a valid bound reply, with or without one.
+    answered: usize,
+    /// Preferred typed admission refusal among the failed reads.
+    admission: Option<PrivateSettlementAdmissionError>,
+}
+
+impl PrivateSettlementPhaseCustodyV1 {
+    /// Require three valid bound replies before the read may conclude anything.
+    fn require_answer_quorum(self) -> Result<Self> {
+        if self.answered < usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
+            if let Some(cause) = self.admission {
+                return Err(cause.into());
+            }
+            return Err(eyre!(
+                "private-settlement phase recovery requires three valid committee responses"
+            ));
+        }
+        Ok(self)
+    }
+
+    /// The read-only resume probe of one Prepare leg; it never changes a member.
+    ///
+    /// Fewer than three bound replies leave Prepare pending: a member holding only its
+    /// provisional upload answers 404 until the journal-bound promotion is repeated, and
+    /// only active continuation repeats it. A typed admission refusal is still returned.
+    fn into_prepare_probe(self) -> Result<Option<PrivateSettlementPhaseCertificateV1>> {
+        if self.answered < usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
+            return self.admission.map_or(Ok(None), |cause| Err(cause.into()));
+        }
+        Ok(self.certificate)
+    }
+}
+
 fn phase_certificate_acknowledgement_is_valid_v1(
     phase: PrivateSettlementPhaseV1,
     lifecycle: PrivateSettlementLifecycleDtoV1,
@@ -1746,6 +1784,8 @@ impl Client {
         Ok(decoded)
     }
 
+    // Local binding failures are errors. Every endpoint outcome is only counted: the
+    // callers decide what the counted replies establish.
     fn recover_private_settlement_phase_certificate_v1(
         &self,
         committee_endpoints: &[Url],
@@ -1753,7 +1793,7 @@ impl Client {
         payload_digest: Hash,
         authority: &PrivateSettlementCommitteeAuthorityV1,
         recovery: PrivateSettlementPhaseRecoveryV1<'_>,
-    ) -> Result<Option<PrivateSettlementPhaseCertificateV1>> {
+    ) -> Result<PrivateSettlementPhaseCustodyV1> {
         // Both public recovery reads come through here: no member is asked unless
         // all four configured bases are valid and distinct.
         validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
@@ -1839,15 +1879,11 @@ impl Client {
             }
             valid_responses += 1;
         }
-        if valid_responses < usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
-            if let Some(cause) = admission {
-                return Err(cause.into());
-            }
-            return Err(eyre!(
-                "private-settlement phase recovery requires three valid committee responses"
-            ));
-        }
-        Ok(recovered)
+        Ok(PrivateSettlementPhaseCustodyV1 {
+            certificate: recovered,
+            answered: valid_responses,
+            admission,
+        })
     }
 
     /// Recover one exact durable Prepare QC after a coordinator restart.
@@ -1869,13 +1905,16 @@ impl Client {
         payload_digest: Hash,
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<Option<PrivateSettlementPhaseCertificateV1>> {
-        self.recover_private_settlement_phase_certificate_v1(
-            committee_endpoints,
-            manifest,
-            payload_digest,
-            authority,
-            PrivateSettlementPhaseRecoveryV1::Prepare,
-        )
+        Ok(self
+            .recover_private_settlement_phase_certificate_v1(
+                committee_endpoints,
+                manifest,
+                payload_digest,
+                authority,
+                PrivateSettlementPhaseRecoveryV1::Prepare,
+            )?
+            .require_answer_quorum()?
+            .certificate)
     }
 
     /// Recover one exact durable Commit QC against an already recovered barrier.
@@ -1900,16 +1939,19 @@ impl Client {
             .prepare_certificates
             .get(usize::from(ordinal))
             .ok_or_else(|| eyre!("private-settlement Prepare barrier is incomplete"))?;
-        self.recover_private_settlement_phase_certificate_v1(
-            committee_endpoints,
-            &barrier.manifest,
-            payload_digest,
-            authority,
-            PrivateSettlementPhaseRecoveryV1::Commit {
-                prepared_bundle_digest: barrier.prepared_bundle_digest,
-                expected_prepare,
-            },
-        )
+        Ok(self
+            .recover_private_settlement_phase_certificate_v1(
+                committee_endpoints,
+                &barrier.manifest,
+                payload_digest,
+                authority,
+                PrivateSettlementPhaseRecoveryV1::Commit {
+                    prepared_bundle_digest: barrier.prepared_bundle_digest,
+                    expected_prepare,
+                },
+            )?
+            .require_answer_quorum()?
+            .certificate)
     }
 
     /// Fan out to all four validators, select exactly three votes canonically,
