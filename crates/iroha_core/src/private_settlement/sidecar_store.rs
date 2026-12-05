@@ -850,6 +850,12 @@ struct DurablePrivateSettlementSidecarV1 {
     commit_certificate: Option<PrivateSettlementPhaseCertificateV1>,
     terminal_evidence_digest: Option<Hash>,
     lifecycle_evidence_digest: Option<Hash>,
+    /// Digest of the committed receipt that finalized this leg's exact
+    /// payload under this or another valid availability certificate. Like the
+    /// provisional marker it continues, it is accounting-only and monotonic:
+    /// it ends the sponsor charge, the record keeps its lifecycle, bytes and
+    /// signed retention, and no later transition removes it.
+    sponsor_charge_release: Option<Hash>,
 }
 
 #[derive(Clone, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
@@ -959,6 +965,7 @@ impl DurablePrivateSettlementSidecarV1 {
             commit_certificate: None,
             terminal_evidence_digest: None,
             lifecycle_evidence_digest: None,
+            sponsor_charge_release: None,
         }
     }
 
@@ -966,6 +973,13 @@ impl DurablePrivateSettlementSidecarV1 {
         if self.magic != SIDECAR_RECORD_MAGIC_V1
             || self.version != SIDECAR_RECORD_VERSION_V1
             || self.lifecycle_height < self.sidecar.stored_at_height
+            || self.sponsor_charge_release == Some(Hash::prehashed([0; Hash::LENGTH]))
+            // A bundle has one committed receipt: a record finalized by it
+            // and released by a receipt names the same one.
+            || (self.lifecycle == PrivateSettlementSidecarLifecycleV1::Finalized
+                && self
+                    .sponsor_charge_release
+                    .is_some_and(|released| Some(released) != self.terminal_evidence_digest))
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
         }
@@ -1163,6 +1177,12 @@ struct IndexedPrivateSettlementSidecarV1 {
     /// Digest of the record's final manifest, against which reconciliation
     /// matches a committed receipt or abort without reading the record.
     manifest_digest: Hash,
+    /// [`projected_manifest_digest_v1`] of that manifest. A committed
+    /// receipt with the same projection finalized this leg's exact payload,
+    /// possibly under another valid availability certificate.
+    projected_manifest_digest: Hash,
+    /// The record holds a durable finality release of its sponsor charge.
+    charge_released: bool,
 }
 
 impl IndexedPrivateSettlementSidecarV1 {
@@ -1170,9 +1190,12 @@ impl IndexedPrivateSettlementSidecarV1 {
     ///
     /// The charge ends only on certified evidence: a verified Prepare
     /// certificate persisted here, or the committed global receipt that
-    /// finalized the bundle. A local Prepare vote is not such evidence.
+    /// finalized the bundle, recorded as this record's lifecycle or as its
+    /// release marker. A local Prepare vote is not such evidence.
     fn unbound(&self) -> bool {
-        !self.prepare_certified && self.lifecycle != PrivateSettlementSidecarLifecycleV1::Finalized
+        !self.prepare_certified
+            && self.lifecycle != PrivateSettlementSidecarLifecycleV1::Finalized
+            && !self.charge_released
     }
 
     /// A record that can still grow by a lifecycle transition.
@@ -1899,7 +1922,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
         }
         let provisional = self.read_provisional_record_v1(digest)?;
         sidecar.stored_at_height = provisional.stored_at_height;
-        let candidate = DurablePrivateSettlementSidecarV1::new(sidecar);
+        let mut candidate = DurablePrivateSettlementSidecarV1::new(sidecar);
+        // A finality release recorded on the provisional record carries over,
+        // whichever valid certificate the promotion presents: promotion never
+        // reinstates a charge that finality ended.
+        candidate.sponsor_charge_release = provisional.sponsor_charge_release;
         candidate.validate()?;
         if !final_matches_provisional_v1(&candidate.sidecar, &provisional) {
             return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
@@ -3197,17 +3224,31 @@ impl PrivateSettlementFileSidecarStoreV1 {
         let (receipt, abort) = if receipt.is_none() && abort.is_none() {
             (None, None)
         } else {
-            // The index holds the manifest digest, so a row naming another
+            // The index holds the manifest digests, so a row naming another
             // manifest is set aside without reading the record.
             let metadata = self.indexed_record_v1(digest)?;
             let receipt = match receipt {
-                Some(receipt) => (receipt
-                    .manifest
-                    .manifest_digest()
-                    .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidTransition)?
-                    == metadata.manifest_digest)
-                    .then_some(receipt),
                 None => None,
+                Some(receipt) => {
+                    let named = receipt
+                        .manifest
+                        .manifest_digest()
+                        .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidTransition)?;
+                    if named == metadata.manifest_digest {
+                        Some(receipt)
+                    } else {
+                        // Another valid final manifest can still have
+                        // finalized this leg's exact payload under another
+                        // availability certificate; that ends the charge.
+                        self.release_certified_charge_v1(
+                            digest,
+                            &metadata,
+                            receipt,
+                            authoritative_height,
+                        )?;
+                        None
+                    }
+                }
             };
             (
                 receipt,
@@ -3341,6 +3382,78 @@ impl PrivateSettlementFileSidecarStoreV1 {
         Ok(Some(PrivateSettlementReconciliationOutcomeV1::Finalized))
     }
 
+    /// End a certified record's sponsor charge on a committed receipt that
+    /// finalized its exact leg under another valid final manifest.
+    ///
+    /// Final manifests of one bundle can differ in which valid quorum
+    /// certified a leg's availability body. A verified receipt with this
+    /// record's projected manifest, leg delta and committee authority
+    /// finalized this leg's exact payload, so the record is no failed attempt
+    /// even though the receipt names another certificate: the receipt's
+    /// digest is written into the record as its release marker. The marker
+    /// is accounting-only: the lifecycle is unchanged, so the record still
+    /// expires after its manifest height, and it keeps its bytes and signed
+    /// retention. The match is by payload, which the projected manifest
+    /// commits; the receipt does not carry the winning availability body, so
+    /// its retention height is not compared, and the record keeps its own.
+    ///
+    /// A record that is already released, Prepare-certified or finalized has
+    /// no charge to end, and a receipt with another projection finalized
+    /// other material; neither reads the record. A projection that matches
+    /// while the delta or authority does not leaves the charge in place.
+    fn release_certified_charge_v1(
+        &self,
+        digest: Hash,
+        metadata: &IndexedPrivateSettlementSidecarV1,
+        receipt: &PrivateSettlementReceiptV1,
+        authoritative_height: u64,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        if !metadata.unbound()
+            || projected_manifest_digest_v1(&receipt.manifest)
+                .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidTransition)?
+                != metadata.projected_manifest_digest
+        {
+            return Ok(());
+        }
+        if receipt.finalized_height > authoritative_height {
+            return Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition);
+        }
+        verify_private_settlement_receipt_v1(receipt)
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidTransition)?;
+        let receipt_digest = private_settlement_receipt_digest_v1(receipt)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+        ensure_healthy_v1(&state)?;
+        // Another writer may have advanced the record while the receipt
+        // verified.
+        let metadata = state
+            .index
+            .get(&digest)
+            .cloned()
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
+        if !metadata.unbound() {
+            return Ok(());
+        }
+        let mut durable = self.read_record_v1(digest)?;
+        let ordinal = usize::from(durable.sidecar.payload.statement.leg_ordinal);
+        let binds = receipt
+            .legs
+            .get(ordinal)
+            .is_some_and(|leg| leg.delta == durable.sidecar.payload.delta)
+            && receipt
+                .authority_catalog
+                .authority_for_leg(&receipt.manifest, ordinal)
+                .is_ok_and(|authority| authority == durable.sidecar.authority);
+        if !binds {
+            return Ok(());
+        }
+        durable.sponsor_charge_release = Some(receipt_digest);
+        durable.validate()?;
+        self.persist_lifecycle_record_v1(&mut state, digest, &metadata, &durable)
+    }
+
     /// Index metadata of one certified record, read without touching its file.
     fn indexed_record_v1(
         &self,
@@ -3409,6 +3522,13 @@ impl PrivateSettlementFileSidecarStoreV1 {
             })
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition);
+        }
+        // A recorded release names the bundle's one committed receipt.
+        if durable
+            .sponsor_charge_release
+            .is_some_and(|released| released != receipt_digest)
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
         }
         durable.lifecycle = PrivateSettlementSidecarLifecycleV1::Finalized;
         durable.lifecycle_height = metadata.lifecycle_height.max(receipt.finalized_height);
@@ -4313,6 +4433,8 @@ fn indexed_metadata_v1(
         .manifest
         .manifest_digest()
         .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+    let projected_manifest_digest = projected_manifest_digest_v1(&record.sidecar.manifest)
+        .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
     let reservations = matches!(
         record.lifecycle,
         PrivateSettlementSidecarLifecycleV1::Prepared
@@ -4361,6 +4483,8 @@ fn indexed_metadata_v1(
         committee: record.sidecar.authority.validators.clone(),
         reservations,
         manifest_digest,
+        projected_manifest_digest,
+        charge_released: record.sponsor_charge_release.is_some(),
     })
 }
 
@@ -4647,7 +4771,11 @@ fn load_file_store_v1(
         let final_record = final_records
             .get(&digest)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
-        if !final_matches_provisional_v1(&final_record.sidecar, &provisional) {
+        // Promotion copies the provisional release marker under the store
+        // lock, so both files of an interrupted promotion carry the same one.
+        if !final_matches_provisional_v1(&final_record.sidecar, &provisional)
+            || final_record.sponsor_charge_release != provisional.sponsor_charge_release
+        {
             return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
         }
         let metadata = state
@@ -6689,6 +6817,215 @@ pub(crate) mod tests {
             1
         );
         assert_eq!(reopened.accounting_v1().live_records, 0);
+    }
+
+    /// `fixture`'s leg 0 sidecar with the same availability body certified by
+    /// another valid quorum: the validators whose bits are set in
+    /// `signers_bitmap`. Its final manifest differs only in that leg's
+    /// availability-certificate digest.
+    fn recertified_sidecar(
+        fixture: &SidecarFixtureV1,
+        signers_bitmap: u8,
+    ) -> PrivateSettlementRestrictedSidecarV1 {
+        let mut sidecar = fixture.sidecar.clone();
+        let preimage = sidecar
+            .payload
+            .availability
+            .signature_preimage()
+            .expect("availability preimage");
+        let signatures = fixture
+            .validator_keys
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| signers_bitmap & (1_u8 << *index) != 0)
+            .map(|(_, key)| {
+                Signature::try_new(key.private_key(), &preimage)
+                    .expect("availability signature")
+                    .payload()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        sidecar.payload.availability.signers_bitmap = signers_bitmap;
+        sidecar.payload.availability.aggregate_signature =
+            iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
+                .expect("availability aggregate");
+        sidecar.manifest.legs[0].availability_certificate_digest = sidecar
+            .payload
+            .availability
+            .digest()
+            .expect("availability digest");
+        sidecar.validate().expect("recertified sidecar");
+        sidecar
+    }
+
+    #[test]
+    fn a_finality_release_survives_late_promotion_under_any_valid_certificate_and_restart() {
+        let fixture = sidecar_fixture();
+        let material = provisional_material_fixture(&fixture);
+        let digest = material.availability_body.payload_digest;
+        let sponsor = material.manifest.sponsor.clone();
+        let expiry = material.manifest.expiry_height;
+        let receipt = global_receipt_fixture(&fixture);
+        let alternate = recertified_sidecar(&fixture, 0b1110);
+        assert_eq!(
+            alternate.payload.availability.body,
+            fixture.sidecar.payload.availability.body
+        );
+        assert_ne!(alternate.manifest, receipt.manifest);
+        let other_leg =
+            provisional_material_fixture(&sidecar_fixture_with_threshold_and_ordinal(1, 1));
+        assert_eq!(other_leg.manifest.sponsor, sponsor);
+        let config = PrivateSettlementSidecarStoreConfigV1::default()
+            .with_sponsor_quota(1, 1 << 30)
+            .expect("one-record sponsor quota");
+        let temp = tempfile::tempdir().expect("temporary parent");
+        for (label, promoted) in [
+            ("winning", fixture.sidecar.clone()),
+            ("alternate", alternate),
+        ] {
+            let root = temp.path().join(label);
+            let store =
+                PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("open store");
+            assert_eq!(
+                store.store_provisional_unverified_for_tests(material.clone(), 11),
+                Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+            );
+            // This validator missed promotion; finality releases the charge.
+            assert_eq!(
+                store.reconcile_committed_state_v1(digest, Some(&receipt), None, 15),
+                Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
+            );
+            assert_eq!(
+                store.accounting_v1().unbound(&sponsor),
+                SidecarUsageV1::default()
+            );
+            // The sponsor reuses the freed slot of its one-record quota.
+            assert_eq!(
+                store.store_provisional_unverified_for_tests(other_leg.clone(), 11),
+                Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+            );
+            let reused = store.accounting_v1();
+            assert_eq!(reused.unbound(&sponsor).records, 1);
+
+            // A late promotion keeps the release, whichever valid certificate
+            // it presents.
+            let provisional_path = root.join(provisional_file_name_v1(digest));
+            let provisional_bytes = fs::read(&provisional_path).expect("released provisional");
+            assert_eq!(
+                store.promote(promoted.clone()),
+                Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored),
+                "{label} promotion"
+            );
+            assert_eq!(store.accounting_v1(), reused, "{label} promotion");
+
+            // Crash point: the promoted record committed, the provisional
+            // deletion did not. Reopening keeps the release.
+            store
+                .persist_named_record_v1(
+                    &provisional_file_name_v1(digest),
+                    &provisional_bytes,
+                    false,
+                )
+                .expect("restore the provisional file of the interrupted promotion");
+            drop(store);
+            let reopened =
+                PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen store");
+            assert!(!provisional_path.exists());
+            assert_eq!(reopened.accounting_v1(), reused, "{label} restart");
+
+            // Reconciliation finalizes the winning manifest and lets the
+            // alternate one expire; neither reinstates the charge.
+            let at_receipt =
+                reopened.reconcile_committed_state_v1(digest, Some(&receipt), None, 15);
+            if label == "winning" {
+                assert_eq!(
+                    at_receipt,
+                    Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
+                );
+            } else {
+                assert_eq!(
+                    at_receipt,
+                    Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+                );
+                assert_eq!(
+                    reopened.reconcile_committed_state_v1(digest, Some(&receipt), None, expiry + 1),
+                    Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
+                );
+            }
+            assert_eq!(
+                reopened.accounting_v1().unbound(&sponsor),
+                reused.unbound(&sponsor),
+                "{label} reconciliation"
+            );
+        }
+    }
+
+    #[test]
+    fn a_receipt_naming_another_certificate_for_the_same_body_releases_a_promoted_record() {
+        let fixture = sidecar_fixture();
+        let material = provisional_material_fixture(&fixture);
+        let digest = material.availability_body.payload_digest;
+        let sponsor = material.manifest.sponsor.clone();
+        let expiry = material.manifest.expiry_height;
+        let retention = material.availability_body.retention_until_height;
+        // The network finalized the manifest certified by validators 0, 1
+        // and 2; this validator was promoted with validators 1, 2 and 3.
+        let receipt = global_receipt_fixture(&fixture);
+        let alternate = recertified_sidecar(&fixture, 0b1110);
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let root = temp.path().join("alternate-certificate");
+        let config = PrivateSettlementSidecarStoreConfigV1::default();
+        let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("open store");
+        assert_eq!(
+            store.store_provisional_unverified_for_tests(material, 11),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        assert_eq!(
+            store.promote(alternate),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        let charged = store.accounting_v1();
+        assert_eq!(charged.unbound(&sponsor).records, 1);
+
+        // The receipt names another manifest, so the record is not finalized,
+        // but it finalized this leg's exact payload: the charge ends.
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+        );
+        let released = store.accounting_v1();
+        assert_eq!(released.unbound(&sponsor), SidecarUsageV1::default());
+        assert_eq!(released.live_records, charged.live_records);
+        // A repeated observation reads nothing.
+        let path = root.join(sidecar_file_name_v1(digest));
+        let intact = fs::read(&path).expect("read the released record");
+        fs::write(&path, b"damaged").expect("overwrite the certified record");
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), None, 16),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+        );
+        fs::write(&path, &intact).expect("restore the certified record");
+        drop(store);
+
+        // The release is durable; the record still expires after its own
+        // manifest height and keeps its bytes until the signed retention.
+        let reopened =
+            PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen store");
+        assert_eq!(reopened.accounting_v1(), released);
+        assert_eq!(
+            reopened.reconcile_committed_state_v1(digest, Some(&receipt), None, expiry + 1),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
+        );
+        assert_eq!(
+            reopened.accounting_v1().unbound(&sponsor),
+            SidecarUsageV1::default()
+        );
+        assert_eq!(reopened.prune(retention).expect("prune at retention"), 0);
+        assert_eq!(
+            reopened.prune(retention + 1).expect("prune past retention"),
+            1
+        );
     }
 
     #[test]
