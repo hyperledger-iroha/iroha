@@ -3142,6 +3142,14 @@ pub struct NexusAtomicPrivateSettlement {
     pub sidecar_max_records: NonZeroU32,
     /// Maximum canonical bytes retained by one local sidecar store.
     pub sidecar_max_total_bytes: NonZeroU64,
+    /// Maximum sidecar records one sponsor may hold unbound by a Prepare.
+    pub sidecar_max_unbound_records_per_sponsor: NonZeroU32,
+    /// Maximum canonical sidecar bytes one sponsor may hold unbound by a Prepare.
+    pub sidecar_max_unbound_bytes_per_sponsor: NonZeroU64,
+    /// Maximum private-settlement requests doing blocking work at once.
+    pub max_inflight_requests: NonZeroU32,
+    /// Maximum private-settlement requests one account may have in flight at once.
+    pub max_inflight_requests_per_account: NonZeroU32,
 }
 impl_default!(NexusAtomicPrivateSettlement => {
         Self {
@@ -3153,6 +3161,22 @@ impl_default!(NexusAtomicPrivateSettlement => {
                 defaults::nexus::atomic_private_settlement::SIDECAR_MAX_TOTAL_BYTES,
             )
             .expect("private-settlement sidecar byte bound must be non-zero"),
+            sidecar_max_unbound_records_per_sponsor: NonZeroU32::new(
+                defaults::nexus::atomic_private_settlement::SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR,
+            )
+            .expect("private-settlement sponsor record quota must be non-zero"),
+            sidecar_max_unbound_bytes_per_sponsor: NonZeroU64::new(
+                defaults::nexus::atomic_private_settlement::SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR,
+            )
+            .expect("private-settlement sponsor byte quota must be non-zero"),
+            max_inflight_requests: NonZeroU32::new(
+                defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS,
+            )
+            .expect("private-settlement in-flight bound must be non-zero"),
+            max_inflight_requests_per_account: NonZeroU32::new(
+                defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS_PER_ACCOUNT,
+            )
+            .expect("private-settlement per-account in-flight bound must be non-zero"),
         }
 });
 /// Storage component participating in Nexus disk budgeting.

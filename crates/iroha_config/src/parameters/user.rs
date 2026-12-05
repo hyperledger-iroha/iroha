@@ -10343,11 +10343,55 @@ pub struct NexusAtomicPrivateSettlement {
     /// Maximum canonical bytes retained by one local sidecar store.
     #[config(default = "defaults::nexus::atomic_private_settlement::SIDECAR_MAX_TOTAL_BYTES")]
     pub sidecar_max_total_bytes: u64,
+    /// Maximum sidecar records one sponsor may hold unbound by a Prepare.
+    ///
+    /// Provisional, collecting, audited and never-prepared terminal records
+    /// count. The store refuses only new uploads above this quota.
+    #[config(
+        default = "defaults::nexus::atomic_private_settlement::SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR"
+    )]
+    pub sidecar_max_unbound_records_per_sponsor: u32,
+    /// Maximum canonical sidecar bytes one sponsor may hold unbound by a Prepare.
+    #[config(
+        default = "defaults::nexus::atomic_private_settlement::SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR"
+    )]
+    pub sidecar_max_unbound_bytes_per_sponsor: u64,
+    /// Maximum private-settlement requests doing blocking work at once.
+    ///
+    /// Requests above the bound are shed with a retryable response.
+    #[config(default = "defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS")]
+    pub max_inflight_requests: u32,
+    /// Maximum private-settlement requests one account may have in flight at once.
+    #[config(
+        default = "defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS_PER_ACCOUNT"
+    )]
+    pub max_inflight_requests_per_account: u32,
 }
 impl_default!(NexusAtomicPrivateSettlement {
     sidecar_max_records: defaults::nexus::atomic_private_settlement::SIDECAR_MAX_RECORDS,
     sidecar_max_total_bytes: defaults::nexus::atomic_private_settlement::SIDECAR_MAX_TOTAL_BYTES,
+    sidecar_max_unbound_records_per_sponsor:
+        defaults::nexus::atomic_private_settlement::SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR,
+    sidecar_max_unbound_bytes_per_sponsor:
+        defaults::nexus::atomic_private_settlement::SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR,
+    max_inflight_requests: defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS,
+    max_inflight_requests_per_account:
+        defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS_PER_ACCOUNT,
 });
+
+/// Records one invalid `nexus.atomic_private_settlement` admission bound.
+fn reject_atomic_private_settlement_v1(
+    emitter: &mut Emitter<ParseError>,
+    invalid: &mut bool,
+    requirement: &str,
+) {
+    *invalid = true;
+    emitter.emit(
+        Report::new(ParseError::InvalidNexusConfig)
+            .attach(format!("nexus.atomic_private_settlement.{requirement}")),
+    );
+}
+
 impl NexusAtomicPrivateSettlement {
     fn parse(
         self,
@@ -10390,12 +10434,85 @@ impl NexusAtomicPrivateSettlement {
                 defaults::nexus::atomic_private_settlement::SIDECAR_MAX_TOTAL_BYTES_LIMIT
             )));
         }
+        let sidecar_max_unbound_records_per_sponsor =
+            NonZeroU32::new(self.sidecar_max_unbound_records_per_sponsor).unwrap_or_else(|| {
+                reject_atomic_private_settlement_v1(
+                    emitter,
+                    &mut invalid,
+                    "sidecar_max_unbound_records_per_sponsor must be > 0",
+                );
+                NonZeroU32::MIN
+            });
+        if self.sidecar_max_unbound_records_per_sponsor > self.sidecar_max_records {
+            reject_atomic_private_settlement_v1(
+                emitter,
+                &mut invalid,
+                "sidecar_max_unbound_records_per_sponsor must be at most sidecar_max_records",
+            );
+        }
+        let sidecar_max_unbound_bytes_per_sponsor =
+            NonZeroU64::new(self.sidecar_max_unbound_bytes_per_sponsor).unwrap_or_else(|| {
+                reject_atomic_private_settlement_v1(
+                    emitter,
+                    &mut invalid,
+                    "sidecar_max_unbound_bytes_per_sponsor must be > 0",
+                );
+                NonZeroU64::MIN
+            });
+        if self.sidecar_max_unbound_bytes_per_sponsor > self.sidecar_max_total_bytes {
+            reject_atomic_private_settlement_v1(
+                emitter,
+                &mut invalid,
+                "sidecar_max_unbound_bytes_per_sponsor must be at most sidecar_max_total_bytes",
+            );
+        }
+        let max_inflight_requests =
+            NonZeroU32::new(self.max_inflight_requests).unwrap_or_else(|| {
+                reject_atomic_private_settlement_v1(
+                    emitter,
+                    &mut invalid,
+                    "max_inflight_requests must be > 0",
+                );
+                NonZeroU32::MIN
+            });
+        if self.max_inflight_requests
+            > defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS_LIMIT
+        {
+            reject_atomic_private_settlement_v1(
+                emitter,
+                &mut invalid,
+                &format!(
+                    "max_inflight_requests must be at most {}",
+                    defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS_LIMIT
+                ),
+            );
+        }
+        let max_inflight_requests_per_account =
+            NonZeroU32::new(self.max_inflight_requests_per_account).unwrap_or_else(|| {
+                reject_atomic_private_settlement_v1(
+                    emitter,
+                    &mut invalid,
+                    "max_inflight_requests_per_account must be > 0",
+                );
+                NonZeroU32::MIN
+            });
+        if self.max_inflight_requests_per_account > self.max_inflight_requests {
+            reject_atomic_private_settlement_v1(
+                emitter,
+                &mut invalid,
+                "max_inflight_requests_per_account must be at most max_inflight_requests",
+            );
+        }
         if invalid {
             return None;
         }
         Some(actual::NexusAtomicPrivateSettlement {
             sidecar_max_records,
             sidecar_max_total_bytes,
+            sidecar_max_unbound_records_per_sponsor,
+            sidecar_max_unbound_bytes_per_sponsor,
+            max_inflight_requests,
+            max_inflight_requests_per_account,
         })
     }
 }

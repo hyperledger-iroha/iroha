@@ -389,6 +389,7 @@ mod governed_sidecar_store_config_tests {
             sidecar_max_records: NonZeroU32::new(17).expect("non-zero record bound"),
             sidecar_max_total_bytes: NonZeroU64::new(23 * 1024 * 1024)
                 .expect("non-zero byte bound"),
+            ..iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default()
         };
 
         let store = governed_sidecar_store_config_v1(&config).expect("bounded store config");

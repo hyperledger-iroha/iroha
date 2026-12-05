@@ -3578,6 +3578,28 @@ pub mod nexus {
         /// Hard byte ceiling implemented by the V1 sidecar store.
         pub const SIDECAR_MAX_TOTAL_BYTES_LIMIT: u64 =
             12 * 1024 * 1024 * SIDECAR_MAX_RECORDS_LIMIT as u64;
+        /// Sidecar records one sponsor may hold unbound by a Prepare.
+        ///
+        /// A validator holds at most one record per leg it serves, so a three-leg
+        /// bundle leaves at most three unbound records on one validator. 32 admits
+        /// ten such bundles from one sponsor in flight on the same validator.
+        pub const SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR: u32 = 32;
+        /// Canonical sidecar bytes one sponsor may hold unbound by a Prepare.
+        ///
+        /// Every admitted record is below the 12 MiB record cap, so at this default
+        /// the byte quota never binds before the record quota.
+        pub const SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR: u64 =
+            12 * 1024 * 1024 * SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR as u64;
+        /// Private-settlement requests doing blocking proof, signing or storage work at once.
+        pub const MAX_INFLIGHT_REQUESTS: u32 = 32;
+        /// Hard ceiling for the private-settlement in-flight request bound.
+        pub const MAX_INFLIGHT_REQUESTS_LIMIT: u32 = 1_024;
+        /// Private-settlement requests one account may have in flight at once.
+        ///
+        /// The SDK runs at most four legs of one phase together and sends each
+        /// committee member one request per leg, so one bundle puts at most four
+        /// concurrent requests on a validator. Eight admit two such bundles.
+        pub const MAX_INFLIGHT_REQUESTS_PER_ACCOUNT: u32 = 8;
     }
     /// Storage budget defaults for Nexus nodes.
     pub mod storage {
