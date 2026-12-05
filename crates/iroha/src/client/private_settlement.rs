@@ -99,6 +99,8 @@ enum PrivateSettlementAvailabilityFailureV1 {
     InvalidShare,
     #[error("substituted_response_binding")]
     SubstitutedResponse,
+    #[error("substituted_endpoint_identity")]
+    SubstitutedIdentity,
     #[error("request_failed")]
     Request,
 }
@@ -148,7 +150,8 @@ impl std::error::Error for PrivateSettlementAvailabilityQuorumFailureV1 {}
 ///
 /// Its display is exactly `private-settlement phase quorum is unavailable`;
 /// match this type rather than that text. The error source states the
-/// verified-vote count. A typed [`PrivateSettlementAdmissionError`] that
+/// verified-vote count and names every endpoint that answered with another
+/// roster member's vote. A typed [`PrivateSettlementAdmissionError`] that
 /// prevented quorum is returned instead of this error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivateSettlementPhaseQuorumError {
@@ -160,6 +163,13 @@ impl PrivateSettlementPhaseQuorumError {
     #[must_use]
     pub fn verified_votes(&self) -> usize {
         self.detail.verified_votes
+    }
+
+    /// Zero-based roster indices whose endpoint answered with a vote verified
+    /// for another roster member. Such a vote was excluded, never counted.
+    #[must_use]
+    pub fn substituted_roster_indices(&self) -> &[usize] {
+        &self.detail.substituted_roster
     }
 }
 
@@ -178,6 +188,8 @@ impl std::error::Error for PrivateSettlementPhaseQuorumError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PrivateSettlementPhaseQuorumDetailV1 {
     verified_votes: usize,
+    // Bounded to the four roster positions by the collectors.
+    substituted_roster: Vec<usize>,
 }
 
 impl std::fmt::Display for PrivateSettlementPhaseQuorumDetailV1 {
@@ -186,7 +198,11 @@ impl std::fmt::Display for PrivateSettlementPhaseQuorumDetailV1 {
             formatter,
             "verified_votes={}, required_quorum={}",
             self.verified_votes, PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1
-        )
+        )?;
+        for index in &self.substituted_roster {
+            write!(formatter, "; roster[{index}]=substituted_endpoint_identity")?;
+        }
+        Ok(())
     }
 }
 
@@ -324,10 +340,14 @@ fn collect_private_settlement_availability_shares_v1(
                 continue;
             }
         };
+        // A share verified for another roster member never counts for this
+        // endpoint's slot; its own endpoint's response is the only one counted.
         if response.share.signer != authority.validators[index] {
-            return Err(eyre!(
-                "private-settlement availability endpoint identity is substituted at roster[{index}]"
+            failures.push((
+                index,
+                PrivateSettlementAvailabilityFailureV1::SubstitutedIdentity,
             ));
+            continue;
         }
         shares.push(response.share);
     }
@@ -1037,15 +1057,19 @@ fn aggregate_phase_votes_v1(
     Ok(certificate)
 }
 
-fn canonical_phase_vote_quorum_v1(
-    votes: &[PrivateSettlementPhaseVoteV1],
-) -> Result<&[PrivateSettlementPhaseVoteV1]> {
+// `votes` are distinct and roster-aligned; `substituted_roster` only names the
+// excluded endpoints in the diagnostic.
+fn canonical_phase_vote_quorum_v1<'votes>(
+    votes: &'votes [PrivateSettlementPhaseVoteV1],
+    substituted_roster: &[usize],
+) -> Result<&'votes [PrivateSettlementPhaseVoteV1]> {
     votes
         .get(..usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1))
         .ok_or_else(|| {
             eyre::Report::new(PrivateSettlementPhaseQuorumError {
                 detail: PrivateSettlementPhaseQuorumDetailV1 {
                     verified_votes: votes.len(),
+                    substituted_roster: substituted_roster.to_vec(),
                 },
             })
         })
@@ -1511,7 +1535,8 @@ impl Client {
     ///
     /// Endpoints must be supplied in the same order as the authority roster.
     /// Unavailable endpoints are skipped; every accepted response must be
-    /// signed by the validator at its endpoint's roster index.
+    /// signed by the validator at its endpoint's roster index. A share signed
+    /// by another roster member is excluded and reported for its endpoint.
     ///
     /// # Errors
     ///
@@ -1839,15 +1864,16 @@ impl Client {
     ///
     /// Exactly four scoped requests run concurrently and all initiated requests
     /// finish before response selection or certificate handoff. Endpoint order
-    /// must exactly match the authority roster. Request failures do not count
-    /// toward quorum; an otherwise valid vote from the wrong endpoint is fatal.
+    /// must exactly match the authority roster. Request failures and an
+    /// otherwise valid vote signed by another roster member never count toward
+    /// quorum; one such endpoint cannot veto three roster-aligned votes.
     /// On rejection, later endpoints may already hold durable Prepare staging;
     /// recovery remains responsible for that staging and any interrupted QC handoff.
     ///
     /// # Errors
     ///
-    /// Fails for a non-four-node roster, fewer than three valid votes
-    /// ([`PrivateSettlementPhaseQuorumError`] unless an admission refusal
+    /// Fails for a non-four-node roster, fewer than three valid roster-aligned
+    /// votes ([`PrivateSettlementPhaseQuorumError`] unless an admission refusal
     /// prevented quorum), or any failed durable certificate handoff.
     pub fn certify_private_settlement_prepare_v1(
         &self,
@@ -1924,9 +1950,8 @@ impl Client {
             private_settlement_reserved_prepared_digest_v1(),
         )?;
         // The validated authority fixes this operation to four roster-indexed
-        // requests. Later roster members may stage before an earlier identity
-        // rejection is observed; every request is joined before that rejection
-        // returns, and no QC handoff starts until the ordered checks succeed.
+        // requests. Every request is joined before any response is checked,
+        // and no QC handoff starts until three roster-aligned votes verify.
         let responses = collect_private_settlement_committee_responses_v1(|index| {
             self.request_private_settlement_prepare_vote_v1(
                 &committee_endpoints[index],
@@ -1937,20 +1962,22 @@ impl Client {
         })?;
         let mut votes = Vec::with_capacity(authority.validators.len());
         let mut responders = Vec::with_capacity(authority.validators.len());
+        let mut substituted = Vec::new();
         let admission = committee_admission(&responses);
         for (index, response) in responses.into_iter().enumerate() {
             let Ok(response) = response else {
                 continue;
             };
+            // A vote verified for another roster member never counts for this
+            // endpoint's slot, and its endpoint is not handed the certificate.
             if response.vote.signer != authority.validators[index] {
-                return Err(eyre!(
-                    "private-settlement Prepare endpoint identity is substituted"
-                ));
+                substituted.push(index);
+                continue;
             }
             votes.push(response.vote);
             responders.push(index);
         }
-        let selected = canonical_phase_vote_quorum_v1(&votes)
+        let selected = canonical_phase_vote_quorum_v1(&votes, &substituted)
             .map_err(|error| admission.map_or(error, eyre::Report::new))?;
         let certificate = if let Some(certificate) = recovered {
             validate_phase_certificate_v1(&certificate, &body, ordinal, authority)?;
@@ -2190,8 +2217,8 @@ impl Client {
     /// # Errors
     ///
     /// Fails for incomplete local Prepare persistence, fewer than three exact
-    /// votes ([`PrivateSettlementPhaseQuorumError`] unless an admission refusal
-    /// prevented quorum), identity substitution, or any failed Commit-QC handoff.
+    /// roster-aligned votes ([`PrivateSettlementPhaseQuorumError`] unless an
+    /// admission refusal prevented quorum), or any failed Commit-QC handoff.
     pub fn certify_private_settlement_commit_v1(
         &self,
         committee_endpoints: &[Url],
@@ -2263,6 +2290,7 @@ impl Client {
         )?;
         let mut votes = Vec::with_capacity(authority.validators.len());
         let mut responders = Vec::with_capacity(authority.validators.len());
+        let mut substituted = Vec::new();
         let responses = collect_private_settlement_committee_responses_v1(|index| {
             self.request_private_settlement_commit_vote_v1(
                 &committee_endpoints[index],
@@ -2276,15 +2304,15 @@ impl Client {
             let Ok(response) = response else {
                 continue;
             };
+            // As for Prepare: another member's vote is excluded, never counted.
             if response.vote.signer != authority.validators[index] {
-                return Err(eyre!(
-                    "private-settlement Commit endpoint identity is substituted"
-                ));
+                substituted.push(index);
+                continue;
             }
             votes.push(response.vote);
             responders.push(index);
         }
-        let selected = canonical_phase_vote_quorum_v1(&votes)
+        let selected = canonical_phase_vote_quorum_v1(&votes, &substituted)
             .map_err(|error| admission.map_or(error, eyre::Report::new))?;
         let certificate = if let Some(certificate) = recovered {
             validate_phase_certificate_v1(&certificate, &body, ordinal, authority)?;
@@ -3830,8 +3858,8 @@ mod tests {
                         vote.signature[0] ^= 1;
                     }
                     if case == 3 && index == 0 {
-                        // Valid cryptography from the wrong roster endpoint is fatal,
-                        // even though another request below is also unavailable.
+                        // Valid cryptography from the wrong roster endpoint is excluded;
+                        // with another request below unavailable, two aligned votes remain.
                         vote = votes[1].clone();
                     }
                     let mut response = PrivateSettlementPhaseVoteResponseV1 {
@@ -3973,12 +4001,17 @@ mod tests {
                 BTreeSet::from([0, 1, 2, 3])
             );
             if case == 2 || case == 3 {
-                let error = result.expect_err("invalid quorum or endpoint identity must fail");
-                assert!(error.to_string().contains(if case == 2 {
-                    "phase quorum is unavailable"
-                } else {
-                    "Prepare endpoint identity is substituted"
-                }));
+                let error = result.expect_err("fewer than three aligned valid votes must fail");
+                let typed = error
+                    .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                    .expect("typed phase quorum error");
+                assert_eq!(typed.verified_votes(), 2);
+                let substituted: &[usize] = if case == 3 { &[0] } else { &[] };
+                assert_eq!(typed.substituted_roster_indices(), substituted);
+                assert_eq!(
+                    format!("{error:#}").contains("roster[0]=substituted_endpoint_identity"),
+                    case == 3
+                );
                 assert_eq!(events.len(), 4);
                 assert!(handed_off.lock().expect("handoffs").is_empty());
                 continue;
@@ -4128,6 +4161,233 @@ mod tests {
                 assert_eq!(result.expect("exact original Commit QC"), expected);
             }
         }
+    }
+
+    /// How one committee endpoint answers a scripted Prepare or Commit round.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ScriptedMemberV1 {
+        /// Its own valid vote, then an exact durable acknowledgement.
+        Aligned,
+        /// Another roster member's genuine vote over the same body.
+        SignedBy(usize),
+        /// The vote request fails.
+        Unavailable,
+    }
+
+    struct ScriptedPhaseRoundV1 {
+        result: Result<PrivateSettlementPhaseCertificateV1>,
+        body: PrivateSettlementPhaseBodyV1,
+        authority: PrivateSettlementCommitteeAuthorityV1,
+        events: Vec<(&'static str, usize)>,
+    }
+
+    impl ScriptedPhaseRoundV1 {
+        fn asked(&self, step: &str) -> BTreeSet<usize> {
+            self.events
+                .iter()
+                .filter_map(|(observed, index)| (*observed == step).then_some(*index))
+                .collect()
+        }
+
+        fn count(&self, step: &str) -> usize {
+            self.events
+                .iter()
+                .filter(|(observed, _)| *observed == step)
+                .count()
+        }
+    }
+
+    /// Run one leg's real Prepare or Commit collector against scripted endpoints.
+    ///
+    /// Votes carry genuine BLS signatures and every response passes the SDK's
+    /// own per-request validation. With `recover`, the restart-safe variant
+    /// first reads and finally rereads the leg's durable certificates.
+    fn scripted_phase_round_v1(
+        phase: PrivateSettlementPhaseV1,
+        members: [ScriptedMemberV1; 4],
+        recover: bool,
+    ) -> ScriptedPhaseRoundV1 {
+        let client = client_with_base_url(base_url());
+        let (barrier, commit_certificates) = finalization_fixture_v1(&client);
+        let payload_digest = barrier.manifest.legs[0].payload_digest;
+        let (authority, keys) = finalization_authority_v1(barrier.manifest.legs[0].route, 0);
+        let (prepared_bundle_digest, recovered_commit, lifecycle) = match phase {
+            PrivateSettlementPhaseV1::Prepare => (
+                private_settlement_reserved_prepared_digest_v1(),
+                None,
+                PrivateSettlementLifecycleDtoV1::Prepared,
+            ),
+            PrivateSettlementPhaseV1::Commit => (
+                barrier.prepared_bundle_digest,
+                Some(commit_certificates[0].clone()),
+                PrivateSettlementLifecycleDtoV1::CommitCertified,
+            ),
+        };
+        let body = expected_phase_body_v1(
+            &barrier.manifest,
+            0,
+            &authority,
+            phase,
+            prepared_bundle_digest,
+        )
+        .expect("scripted phase body");
+        let votes = phase_votes_v1(&authority, &keys, &body, &[0, 1, 2, 3]);
+        let recovery = PrivateSettlementPhaseCertificatesResponseV1 {
+            bundle_id: barrier.manifest.bundle_id,
+            payload_digest,
+            leg_ordinal: 0,
+            lifecycle,
+            prepare_certificate: Some(barrier.prepare_certificates[0].clone()),
+            commit_certificate: recovered_commit,
+        };
+        let acknowledgement = PrivateSettlementPhaseCertificateResponseV1 {
+            bundle_id: barrier.manifest.bundle_id,
+            payload_digest,
+            leg_ordinal: 0,
+            phase,
+            lifecycle,
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&events);
+        let endpoints = committee_endpoint_fixture_v1();
+        let result = with_mock_http(
+            move |snapshot| {
+                let index = usize::from(snapshot.url.port().expect("fixture port") - 24_000);
+                let path = snapshot.url.path();
+                let body = if path.ends_with("/prepare-votes") || path.ends_with("/commit-votes") {
+                    observed.lock().expect("event log").push(("vote", index));
+                    let vote = match members[index] {
+                        ScriptedMemberV1::Unavailable => {
+                            return Err(eyre!("scripted vote unavailable"));
+                        }
+                        ScriptedMemberV1::SignedBy(signer) => votes[signer].clone(),
+                        ScriptedMemberV1::Aligned => votes[index].clone(),
+                    };
+                    norito::json::to_vec(&PrivateSettlementPhaseVoteResponseV1 {
+                        bundle_id: acknowledgement.bundle_id,
+                        payload_digest,
+                        leg_ordinal: 0,
+                        vote,
+                    })?
+                } else if path.ends_with("/phases/certificates") {
+                    observed.lock().expect("event log").push(("handoff", index));
+                    norito::json::to_vec(&acknowledgement)?
+                } else {
+                    assert!(path.ends_with("/phase-certificates"));
+                    observed.lock().expect("event log").push(("recover", index));
+                    norito::json::to_vec(&recovery)?
+                };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header("Content-Type", APPLICATION_JSON)
+                    .body(body)?)
+            },
+            |transport| {
+                let client = client.clone().with_test_http_transport(transport);
+                match (phase, recover) {
+                    (PrivateSettlementPhaseV1::Prepare, false) => client
+                        .certify_private_settlement_prepare_v1(
+                            &endpoints,
+                            &barrier.manifest,
+                            payload_digest,
+                            &authority,
+                        ),
+                    (PrivateSettlementPhaseV1::Prepare, true) => client
+                        .recover_or_certify_private_settlement_prepare_v1(
+                            &endpoints,
+                            &barrier.manifest,
+                            payload_digest,
+                            &authority,
+                        ),
+                    (PrivateSettlementPhaseV1::Commit, false) => client
+                        .certify_private_settlement_commit_v1(
+                            &endpoints,
+                            payload_digest,
+                            &barrier,
+                            &authority,
+                        ),
+                    (PrivateSettlementPhaseV1::Commit, true) => client
+                        .recover_or_certify_private_settlement_commit_v1(
+                            &endpoints,
+                            payload_digest,
+                            &barrier,
+                            &authority,
+                        ),
+                }
+            },
+        );
+        let events = events.lock().expect("event log").clone();
+        ScriptedPhaseRoundV1 {
+            result,
+            body,
+            authority,
+            events,
+        }
+    }
+
+    // One leg collector's roster-alignment rule, with and without restart recovery.
+    fn assert_substituted_vote_is_excluded_and_never_counted_v1(phase: PrivateSettlementPhaseV1) {
+        use ScriptedMemberV1::{Aligned, SignedBy, Unavailable};
+        for recover in [false, true] {
+            // One endpoint answers with another member's genuine vote: it is excluded,
+            // never counted for its slot, and never handed the certificate.
+            for (members, bitmap, responders) in [
+                ([SignedBy(1), Aligned, Aligned, Aligned], 0b1110, [1, 2, 3]),
+                ([Aligned, Aligned, Aligned, SignedBy(0)], 0b0111, [0, 1, 2]),
+            ] {
+                let round = scripted_phase_round_v1(phase, members, recover);
+                let certificate = round.result.as_ref().unwrap_or_else(|error| {
+                    panic!("{phase:?}: one substituted endpoint vetoed the round: {error:#}")
+                });
+                validate_phase_certificate_v1(certificate, &round.body, 0, &round.authority)
+                    .expect("returned QC cryptographically validates");
+                if !recover {
+                    assert_eq!(certificate.signers_bitmap, bitmap);
+                }
+                assert_eq!(round.asked("vote"), BTreeSet::from([0, 1, 2, 3]));
+                assert_eq!(round.asked("handoff"), BTreeSet::from(responders));
+            }
+            // Fewer than three aligned votes fail closed before any handoff and name
+            // each substituted endpoint. A relayed vote never stands in for its signer.
+            for (members, substituted) in [
+                ([SignedBy(1), Aligned, Aligned, Unavailable], vec![0_usize]),
+                ([SignedBy(1), Unavailable, Aligned, Aligned], vec![0]),
+                ([SignedBy(1), SignedBy(0), Aligned, Aligned], vec![0, 1]),
+            ] {
+                let round = scripted_phase_round_v1(phase, members, recover);
+                let error = round
+                    .result
+                    .as_ref()
+                    .expect_err("two aligned votes are not a quorum");
+                assert_eq!(
+                    error.to_string(),
+                    "private-settlement phase quorum is unavailable"
+                );
+                let typed = error
+                    .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                    .expect("typed phase quorum error");
+                assert_eq!(typed.verified_votes(), 2);
+                assert_eq!(typed.substituted_roster_indices(), substituted.as_slice());
+                let text = format!("{error:#}");
+                for index in substituted {
+                    assert!(
+                        text.contains(&format!("roster[{index}]=substituted_endpoint_identity")),
+                        "{phase:?}: {text}"
+                    );
+                }
+                assert_eq!(round.count("handoff"), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_collector_excludes_a_substituted_vote_and_still_requires_three_aligned() {
+        assert_substituted_vote_is_excluded_and_never_counted_v1(PrivateSettlementPhaseV1::Prepare);
+    }
+
+    #[test]
+    fn commit_collector_excludes_a_substituted_vote_and_still_requires_three_aligned() {
+        assert_substituted_vote_is_excluded_and_never_counted_v1(PrivateSettlementPhaseV1::Commit);
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4968,15 +5228,18 @@ mod tests {
         assert!(aggregate_phase_votes_v1(&body, 0, &authority, &malformed).is_err());
 
         let all_four = phase_votes_v1(&authority, &keys, &body, &[0, 1, 2, 3]);
-        let selected = canonical_phase_vote_quorum_v1(&all_four)
+        let selected = canonical_phase_vote_quorum_v1(&all_four, &[])
             .expect("four-endpoint fanout deterministically selects a quorum");
         assert_eq!(selected.len(), 3);
         assert_eq!(selected[0].signer, authority.validators[0]);
         assert_eq!(selected[1].signer, authority.validators[1]);
         assert_eq!(selected[2].signer, authority.validators[2]);
         assert!(
-            canonical_phase_vote_quorum_v1(&phase_votes_v1(&authority, &keys, &body, &[0, 1],))
-                .is_err()
+            canonical_phase_vote_quorum_v1(
+                &phase_votes_v1(&authority, &keys, &body, &[0, 1],),
+                &[]
+            )
+            .is_err()
         );
     }
 
@@ -4984,7 +5247,7 @@ mod tests {
     fn phase_quorum_unavailable_is_a_typed_error_with_a_stable_display() {
         let (authority, keys, body) = phase_fixture_v1();
         let error =
-            canonical_phase_vote_quorum_v1(&phase_votes_v1(&authority, &keys, &body, &[0, 1]))
+            canonical_phase_vote_quorum_v1(&phase_votes_v1(&authority, &keys, &body, &[0, 1]), &[])
                 .expect_err("two votes are not a quorum");
         assert_eq!(
             error.to_string(),
@@ -4999,6 +5262,7 @@ mod tests {
             .downcast_ref::<PrivateSettlementPhaseQuorumError>()
             .expect("typed phase quorum error");
         assert_eq!(typed.verified_votes(), 2);
+        assert!(typed.substituted_roster_indices().is_empty());
         assert!(format!("{error:#}").contains("verified_votes=2, required_quorum=3"));
         // The match an integration harness can use on the prepared operation's cause.
         let wrapped: std::result::Result<(), _> = Err(PrivateSettlementError::Protocol(error));
@@ -5931,19 +6195,109 @@ mod tests {
     }
 
     #[test]
-    fn availability_collection_keeps_substituted_roster_identity_fatal_even_after_three_shares() {
+    fn availability_collection_excludes_substituted_roster_identities_and_names_them() {
         let (authority, keys, _) = phase_fixture_v1();
         let shares = availability_shares_v1(&authority, &keys);
-        let error = collect_private_settlement_availability_shares_v1(&authority, |index| {
-            Ok(availability_response_fixture_v1(
-                shares[if index == 3 { 0 } else { index }].clone(),
-            ))
-        })
-        .expect_err("wrong endpoint signer must not be tolerated as unavailable");
-        assert_eq!(
-            error.to_string(),
-            "private-settlement availability endpoint identity is substituted at roster[3]"
-        );
+        // Each endpoint answers with the genuine share of the named member, or fails.
+        for (answers, expected_bitmap) in [
+            ([Some(0), Some(1), Some(2), Some(0)], Some(0b0111_u8)),
+            // roster[1]'s share arrives twice and still counts once.
+            ([Some(1), Some(1), Some(2), Some(3)], Some(0b1110)),
+            ([Some(1), Some(1), Some(2), None], None),
+            ([Some(1), Some(0), Some(2), Some(3)], None),
+        ] {
+            let result = collect_private_settlement_availability_shares_v1(&authority, |index| {
+                answers[index].map_or_else(
+                    || {
+                        Err(eyre!(PrivateSettlementAvailabilityFailureV1::Http {
+                            status: 503,
+                            public_code: None,
+                        }))
+                    },
+                    |signer: usize| Ok(availability_response_fixture_v1(shares[signer].clone())),
+                )
+            });
+            let substituted = (0..4)
+                .filter(|index| answers[*index].is_some_and(|signer| signer != *index))
+                .collect::<Vec<_>>();
+            if let Some(bitmap) = expected_bitmap {
+                let collected =
+                    result.expect("one substituted endpoint cannot veto three aligned shares");
+                assert_eq!(collected.len(), 3);
+                let certificate = aggregate_availability_shares_v1(
+                    shares[0].body,
+                    &authority,
+                    canonical_availability_share_quorum_v1(&collected).expect("exact quorum"),
+                )
+                .expect("valid exact-three certificate");
+                assert_eq!(certificate.signers_bitmap, bitmap);
+            } else {
+                let error = result.expect_err("fewer than three aligned shares fail closed");
+                let details = error
+                    .downcast_ref::<PrivateSettlementAvailabilityQuorumFailureV1>()
+                    .expect("typed bounded quorum detail");
+                assert_eq!(details.valid_shares, 2);
+                for index in &substituted {
+                    assert!(
+                        details
+                            .failures
+                            .iter()
+                            .any(|(failed, cause)| failed == index
+                                && matches!(
+                                    cause,
+                                    PrivateSettlementAvailabilityFailureV1::SubstitutedIdentity
+                                ))
+                    );
+                }
+                let text = format!("{error:#}");
+                for index in substituted {
+                    assert!(
+                        text.contains(&format!("roster[{index}]=substituted_endpoint_identity")),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn availability_public_certifier_excludes_a_substituted_endpoint_and_certifies_three_shares() {
+        let client = client_with_base_url(base_url());
+        let (material, shares) =
+            availability_material_fixture_v1(&client.network_id, &client.account);
+        let endpoints = availability_endpoints_fixture_v1();
+        let expected = aggregate_availability_shares_v1(
+            material.availability_body,
+            &material.committee_authority,
+            &[shares[0].clone(), shares[2].clone(), shares[3].clone()],
+        )
+        .expect("expected exact-three certificate");
+        let response_endpoints = endpoints.clone();
+        let certificate = with_mock_http(
+            move |request| {
+                let index = response_endpoints
+                    .iter()
+                    .position(|endpoint| endpoint.host_str() == request.url.host_str())
+                    .expect("requested fixture endpoint");
+                // roster[1]'s endpoint relays roster[0]'s genuine share for the same body.
+                let signer = if index == 1 { 0 } else { index };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header("Content-Type", APPLICATION_JSON)
+                    .body(norito::json::to_vec(&availability_response_fixture_v1(
+                        shares[signer].clone(),
+                    ))?)?)
+            },
+            |transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(transport)
+                    .certify_private_settlement_leg_availability_v1(&endpoints, &material)
+            },
+        )
+        .expect("a substituted endpoint is excluded, not a veto");
+        assert_eq!(certificate, expected);
+        assert_eq!(certificate.signers_bitmap, 0b1101);
     }
 
     #[test]
