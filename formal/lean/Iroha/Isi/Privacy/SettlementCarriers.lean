@@ -175,7 +175,9 @@ isi "iroha.private_settlement.abort_atomic_bundle.v1" where
     "crates/iroha_core/src/private_settlement/policy.rs::pub fn read(",
     "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_abort_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::fn exact_staged_lock_keys_v1(",
-    "crates/iroha_core/src/state.rs::pub(crate) fn apply_private_settlement_abort_v1("]
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn rebuild_private_settlement_lock_indexes_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn apply_private_settlement_abort_v1(",
+    "crates/iroha_core/src/state.rs::fn release_private_settlement_lock_v1("]
   model := abort
   characterization := [abort_ok]
   effects := [abort_effects]
