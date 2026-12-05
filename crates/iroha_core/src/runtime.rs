@@ -38,6 +38,7 @@ pub mod sorafs_repair;
 pub mod state_row_permission;
 pub mod state_scope_permission;
 pub mod taira_activation;
+pub mod taira_keyed_state;
 pub mod taira_parliament_bootstrap;
 pub mod taira_read_scope;
 

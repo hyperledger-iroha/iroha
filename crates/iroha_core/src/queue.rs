@@ -805,11 +805,11 @@ fn relay_lease_reservation_maps(
     Ok((relay_lease_charges, relay_lease_remaining))
 }
 #[cfg(test)]
-#[path = "queue/fee_total_tests.rs"]
-mod fee_total_tests;
-#[cfg(test)]
 #[path = "queue/fee_hold_storage_tests.rs"]
 mod fee_hold_storage_tests;
+#[cfg(test)]
+#[path = "queue/fee_total_tests.rs"]
+mod fee_total_tests;
 
 /// Per-resource sum of live positive charges. An unusually wide sum keeps the original
 /// hash-ordered checked fold, including any intermediate decimal range error.
@@ -1056,8 +1056,12 @@ impl FeeAdmissionReservationStore {
     }
     fn release(&mut self, hash: &EntrypointHash) {
         if let Some(reservation) = self.live_by_entrypoint.remove(hash) {
-            self.assets
-                .release(reservation.asset_charges.iter().map(|(key, amount)| (key, amount)));
+            self.assets.release(
+                reservation
+                    .asset_charges
+                    .iter()
+                    .map(|(key, amount)| (key, amount)),
+            );
             self.windows.release(&reservation.window_charges);
             self.leases.release(&reservation.relay_lease_charges);
         }
@@ -1442,7 +1446,8 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
         };
         if matches!(transaction.entrypoint(), TransactionEntrypoint::External(_))
             && (crate::runtime::sorafs_repair::queue_admits(self.view, signed)
-                || crate::runtime::taira_activation::queue_admits(self.view, signed))
+                || crate::runtime::taira_activation::queue_admits(self.view, signed)
+                || crate::runtime::taira_keyed_state::queue_admits(self.view, signed))
         {
             return Ok(None);
         }

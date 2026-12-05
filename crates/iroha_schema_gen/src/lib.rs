@@ -96,6 +96,9 @@ macro_rules! schema_types {
             // Separate immutable Taira activation wire; its full all-four plan is public review
             // material.
             iroha_data_model::isi::taira_activation::ScheduleTairaTimeIronwoodV1,
+            // Separate immutable Taira keyed State wire; each step's full all-four plan is public
+            // review material.
+            iroha_data_model::isi::taira_keyed_state::ScheduleTairaKeyedStateV1,
             iroha_data_model::isi::taira_read_scope::ScheduleTairaReadScopeV1,
             iroha_data_model::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
             iroha_data_model::smart_contract::ContractArtifactId,

@@ -64,27 +64,28 @@ use sorafs_manifest::ProviderAdmissionEnvelopeV1;
 /// Holds the network open after the run, so application scenarios can point at it.
 const HOLD_ENV: &str = "TAIRA_ACTIVATION_CAMPAIGN_HOLD_SECS";
 /// Taira's selection as read from its authenticated runtime route and replayed State.
-const REPAIRED_SELECTION: &str = "f4f73c1261d087963bdfdd045b09551e9dbefbc889b9e735b62f72d9e49e07bb";
+pub(crate) const REPAIRED_SELECTION: &str =
+    "f4f73c1261d087963bdfdd045b09551e9dbefbc889b9e735b62f72d9e49e07bb";
 const ENVELOPE: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../fixtures/sorafs_manifest/provider_admission/envelope_v1.to"
 ));
 
-fn fee() -> FeePaymentIntent {
+pub(crate) fn fee() -> FeePaymentIntent {
     FeePaymentIntent::authority(vec![], NonZeroU64::new(1_000_000))
 }
 
-fn unix_ms() -> Result<u64> {
+pub(crate) fn unix_ms() -> Result<u64> {
     Ok(u64::try_from(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
     )?)
 }
 
-fn account(seed: u8) -> AccountId {
+pub(crate) fn account(seed: u8) -> AccountId {
     AccountId::new(key(seed).public_key().clone())
 }
 
-fn asset_definition() -> Result<AssetDefinitionId> {
+pub(crate) fn asset_definition() -> Result<AssetDefinitionId> {
     Ok(AssetDefinitionId::derive_from_components(
         DomainId::try_new("wonderland", "universal")?,
         "ironwood_campaign".parse()?,
@@ -100,11 +101,11 @@ fn pool(seed: u8) -> Result<PrivacyIronwoodPoolBootstrapV1> {
     )?)
 }
 
-fn tip(client: &Client) -> Result<u64> {
+pub(crate) fn tip(client: &Client) -> Result<u64> {
     Ok(client.client().get_sumeragi_status()?.committed_height)
 }
 
-fn tick(client: &Client) -> Result<()> {
+pub(crate) fn tick(client: &Client) -> Result<()> {
     client.submit(
         Log::new(
             Level::INFO,
@@ -116,7 +117,7 @@ fn tick(client: &Client) -> Result<()> {
 }
 
 /// Submit and require state-resolved success; an error names the rejection.
-fn applied(client: &Client, instruction: InstructionBox) -> Result<()> {
+pub(crate) fn applied(client: &Client, instruction: InstructionBox) -> Result<()> {
     let hash = client.submit(instruction, fee())?;
     client.wait_for_transaction_applied(hash, TransactionWaitOptions::default())?;
     Ok(())
@@ -138,7 +139,11 @@ fn refused(client: &Client, instruction: InstructionBox, reason: &str) -> Result
     Ok(())
 }
 
-fn wait_until(what: &str, limit: Duration, mut done: impl FnMut() -> Result<bool>) -> Result<()> {
+pub(crate) fn wait_until(
+    what: &str,
+    limit: Duration,
+    mut done: impl FnMut() -> Result<bool>,
+) -> Result<()> {
     let deadline = Instant::now() + limit;
     loop {
         if done()? {
@@ -149,21 +154,21 @@ fn wait_until(what: &str, limit: Duration, mut done: impl FnMut() -> Result<bool
     }
 }
 
-fn upgrades(peer: &NetworkPeer) -> Result<Value> {
+pub(crate) fn upgrades(peer: &NetworkPeer) -> Result<Value> {
     peer.client()
         .client()
         .get_runtime_upgrades_json()
         .wrap_err("read the runtime upgrades route")
 }
 
-fn selection_id(peer: &NetworkPeer) -> Result<String> {
+pub(crate) fn selection_id(peer: &NetworkPeer) -> Result<String> {
     upgrades(peer)?["selection_id_hex"]
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| eyre!("the route names no selection"))
 }
 
-fn record(peer: &NetworkPeer, id: &str) -> Result<Option<ChangeSetRecordV1>> {
+pub(crate) fn record(peer: &NetworkPeer, id: &str) -> Result<Option<ChangeSetRecordV1>> {
     let route = upgrades(peer)?;
     let items = route["items"]
         .as_array()
@@ -175,13 +180,13 @@ fn record(peer: &NetworkPeer, id: &str) -> Result<Option<ChangeSetRecordV1>> {
         .transpose()
 }
 
-fn committee(network: &Network) -> Result<Vec<PeerId>> {
+pub(crate) fn committee(network: &Network) -> Result<Vec<PeerId>> {
     Ok(canonical_committee(
         network.validators().iter().map(NetworkPeer::id),
     )?)
 }
 
-fn signer<'a>(network: &'a Network, seat: &PeerId) -> Result<&'a KeyPair> {
+pub(crate) fn signer<'a>(network: &'a Network, seat: &PeerId) -> Result<&'a KeyPair> {
     network
         .validators()
         .iter()
@@ -285,7 +290,7 @@ fn repair_payload(network: &Network, now_secs: u64) -> Result<SorafsBootstrapPay
 }
 
 /// Take the real certified repair at the next block, standing where Taira stands.
-fn apply_repair(network: &Network, client: &Client) -> Result<()> {
+pub(crate) fn apply_repair(network: &Network, client: &Client) -> Result<()> {
     let parent = tip(client)?;
     let (core, result) = certified_tip(network, parent)?;
     let catalog = release_catalog()?;
@@ -348,7 +353,7 @@ fn apply_repair(network: &Network, client: &Client) -> Result<()> {
 }
 
 /// One local file with a pin, as the operator hands it to the signing tool.
-fn pinned(directory: &Path, name: &str, bytes: &[u8]) -> Result<(PathBuf, String)> {
+pub(crate) fn pinned(directory: &Path, name: &str, bytes: &[u8]) -> Result<(PathBuf, String)> {
     let path = directory.join(name);
     fs::write(&path, bytes)?;
     Ok((path, blake3::hash(bytes).to_hex().to_string()))
@@ -371,21 +376,21 @@ fn signing_tool(operation: &str, arguments: &[String]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-fn printed(output: &str, name: &str) -> Result<String> {
+pub(crate) fn printed(output: &str, name: &str) -> Result<String> {
     output
         .lines()
         .find_map(|line| line.strip_prefix(&format!("{name}=")).map(str::to_owned))
         .ok_or_else(|| eyre!("the tool printed no {name}"))
 }
 
-struct Activation {
-    effective_height: u64,
-    change_set: String,
-    successor: String,
+pub(crate) struct Activation {
+    pub(crate) effective_height: u64,
+    pub(crate) change_set: String,
+    pub(crate) successor: String,
 }
 
 /// Draft, sign and submit the activation through the tool real signing uses.
-fn schedule_activation(network: &Network, client: &Client) -> Result<Activation> {
+pub(crate) fn schedule_activation(network: &Network, client: &Client) -> Result<Activation> {
     // Keep the exact public signing originals with the retained first peer. Private
     // validator credentials remain in a separate TempDir and never enter this evidence.
     let store = network.peers()[0].kura_store_dir();

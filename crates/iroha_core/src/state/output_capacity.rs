@@ -164,6 +164,8 @@ pub(crate) use producer::VerifiedExecutionOutput;
 pub use producer::{ExecutionOutputSealError, ExecutionOutputSealMetadata};
 pub use producer::{
     SorafsRepairRehearsalReport, SorafsRepairWorldChange, TairaActivationRehearsalReport,
+    TairaKeyedStateCaptureReport, TairaKeyedStateCellDigest, TairaKeyedStatePoolReport,
+    TairaKeyedStateRehearsalReport, TairaKeyedStateStepReport,
 };
 
 impl StateBlock<'_> {
