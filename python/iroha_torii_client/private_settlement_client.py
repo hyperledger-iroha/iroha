@@ -32,6 +32,35 @@ _RESPONSE_PUBLIC_BUNDLE_MAX_BYTES = 8 * 1024 * 1024
 _RESPONSE_RESTRICTED_MAX_BYTES = 32 * 1024 * 1024
 _JSON_MAX_DEPTH = 128
 _JSON_MAX_NODES = 1_000_000
+# Purpose domain that begins every approval signing preimage. A native module
+# built before approvals carried it verified a bare body hash and lacks the
+# domain export, so every restricted-response verifier refuses that module.
+# TODO: rebuild and pin the iroha_python native wheel from this source; wheels
+# built before the domain export are refused.
+_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1 = (
+    b"iroha:nexus:private-settlement:audit-approval-signature:v1\x00"
+)
+
+
+def _require_current_approval_signature_domain(verifier: Any) -> None:
+    report = getattr(
+        verifier, "private_settlement_audit_approval_signature_domain_v1", None
+    )
+    if not callable(report):
+        raise RuntimeError(
+            "native verifier is missing "
+            "private_settlement_audit_approval_signature_domain_v1; "
+            "install/rebuild iroha_python for this SDK version"
+        )
+    reported = report()
+    if (
+        not isinstance(reported, (bytes, bytearray))
+        or bytes(reported) != _AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1
+    ):
+        raise RuntimeError(
+            "native verifier uses another approval signature domain; "
+            "install/rebuild iroha_python for this SDK version"
+        )
 _U64_MAX = (1 << 64) - 1
 _U256_MAX = (1 << 256) - 1
 
@@ -886,6 +915,7 @@ def create_atomic_private_settlement_client_mixin(
                             f"native verifier is missing {name}; "
                             "install/rebuild iroha_python for this SDK version"
                         )
+                _require_current_approval_signature_domain(verifier)
             self.__private_settlement_native_verifier = verifier
 
         def _private_settlement_native_verifier(self) -> Any:
@@ -906,12 +936,14 @@ def create_atomic_private_settlement_client_mixin(
             return verifier
 
         def _private_settlement_native_function(self, name: str) -> Callable[..., Any]:
-            function = getattr(self._private_settlement_native_verifier(), name, None)
+            verifier = self._private_settlement_native_verifier()
+            function = getattr(verifier, name, None)
             if not callable(function):
                 raise RuntimeError(
                     f"native verifier is missing {name}; "
                     "install/rebuild iroha_python for this SDK version"
                 )
+            _require_current_approval_signature_domain(verifier)
             return function
 
         @staticmethod

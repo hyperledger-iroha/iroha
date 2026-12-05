@@ -455,6 +455,15 @@ int32_t connect_norito_private_settlement_audit_approval_response_verify_v1(
     const char* auditor_signing_key,
     unsigned long auditor_signing_key_len);
 
+// Writes the exact purpose-domain bytes that begin every approval signing
+// preimage this bridge verifies and returns their length (59). Returns -507
+// without writing when `out` is null or `out_capacity` is too small. Wrappers
+// compare the bytes with their own constant and refuse a bridge that lacks
+// this export or reports other bytes.
+int32_t connect_norito_private_settlement_audit_approval_signature_domain_v1(
+    uint8_t* out,
+    unsigned long out_capacity);
+
 // ---------------- Chain discriminant helpers ----------------
 // Thread-scoped overrides must be exited on the same thread and in LIFO order.
 // enter returns zero on failure; exit returns zero on success and -1 on misuse.

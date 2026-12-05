@@ -14,6 +14,31 @@ const RESPONSE_SMALL_MAX_BYTES = 1024 * 1024;
 const RESPONSE_PUBLIC_BUNDLE_MAX_BYTES = 8 * 1024 * 1024;
 const RESPONSE_RESTRICTED_MAX_BYTES = 32 * 1024 * 1024;
 const U64_MAX = 0xffffffffffffffffn;
+// Purpose domain that begins every approval signing preimage. A native module
+// built before approvals carried it verified a bare body hash and lacks the
+// domain export, so every restricted-response verifier refuses that module.
+// TODO: rebuild and pin the iroha_js_host native module from this source;
+// modules built before the domain export are refused.
+const AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1 = Object.freeze([
+  ...new TextEncoder().encode(
+    "iroha:nexus:private-settlement:audit-approval-signature:v1\0",
+  ),
+]);
+
+function requireCurrentApprovalSignatureDomain(binding) {
+  const report = binding.privateSettlementAuditApprovalSignatureDomainV1;
+  if (typeof report !== "function") {
+    throw new TypeError("native approval signature domain is unavailable");
+  }
+  const reported = report();
+  if (
+    !(reported instanceof Uint8Array) ||
+    reported.length !== AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1.length ||
+    !reported.every((byte, index) => byte === AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1[index])
+  ) {
+    throw new TypeError("native approval signature domain differs");
+  }
+}
 
 /** Authentication classes for atomic-private-settlement V1 routes. */
 export const AtomicPrivateSettlementAuthV1 = Object.freeze({
@@ -944,6 +969,7 @@ export class AtomicPrivateSettlementToriiClientV1 {
       if (typeof verifier !== "function") {
         throw new TypeError("native response verifier is unavailable");
       }
+      requireCurrentApprovalSignatureDomain(binding);
       return verifier;
     } catch {
       throw new AtomicPrivateSettlementToriiErrorV1(

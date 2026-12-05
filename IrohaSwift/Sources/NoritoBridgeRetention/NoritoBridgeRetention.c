@@ -185,6 +185,7 @@ static NoritoBridgeExportReference volatile required_exports[] = {
     (NoritoBridgeExportReference)connect_norito_keypair_from_seed,
     (NoritoBridgeExportReference)connect_norito_multisig_proposal_id,
     (NoritoBridgeExportReference)connect_norito_private_settlement_audit_approval_response_verify_v1,
+    (NoritoBridgeExportReference)connect_norito_private_settlement_audit_approval_signature_domain_v1,
     (NoritoBridgeExportReference)connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1,
     (NoritoBridgeExportReference)connect_norito_private_settlement_committee_proof_response_verify_v1,
     (NoritoBridgeExportReference)connect_norito_public_key_from_private,

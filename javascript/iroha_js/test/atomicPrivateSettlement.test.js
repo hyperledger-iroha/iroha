@@ -85,6 +85,11 @@ function roleHeaders() {
 
 function acceptingNativeVerifier(calls = undefined) {
   return {
+    privateSettlementAuditApprovalSignatureDomainV1() {
+      return new TextEncoder().encode(
+        "iroha:nexus:private-settlement:audit-approval-signature:v1\0",
+      );
+    },
     privateSettlementVerifyCommitteeProofResponseV1(...arguments_) {
       calls?.committee.push(arguments_);
     },
@@ -906,6 +911,44 @@ test("committee proof is network-bound and restricted routes fail closed nativel
     ),
     /restricted response verifier is unavailable/u,
   );
+  assert.equal(fetched, false);
+
+  // A module without the approval-domain export (built before approvals
+  // carried the domain), or reporting other bytes, is refused before any fetch.
+  for (const domainReport of [
+    undefined,
+    () => new TextEncoder().encode("iroha:nexus:private-settlement:audit-approval-signature:v0\0"),
+  ]) {
+    const retiredModule = acceptingNativeVerifier();
+    if (domainReport === undefined) {
+      delete retiredModule.privateSettlementAuditApprovalSignatureDomainV1;
+    } else {
+      retiredModule.privateSettlementAuditApprovalSignatureDomainV1 = domainReport;
+    }
+    const retired = new AtomicPrivateSettlementToriiClientV1("https://torii.example", {
+      networkId: attestationNetworkId(),
+      nativeVerifier: retiredModule,
+      async fetchImpl() {
+        fetched = true;
+        throw new Error("must not fetch");
+      },
+    });
+    await assert.rejects(
+      () => retired.submitAuditApproval(
+        fixture.identifiers.payload_hex,
+        auditApprovalRequest(),
+        { roleHeaderProvider: roleHeaders },
+      ),
+      /restricted response verifier is unavailable/u,
+    );
+    await assert.rejects(
+      () => retired.getCommitteeProof(
+        fixture.identifiers.payload_hex,
+        { roleHeaderProvider: roleHeaders },
+      ),
+      /restricted response verifier is unavailable/u,
+    );
+  }
   assert.equal(fetched, false);
 
   const rejecting = acceptingNativeVerifier();

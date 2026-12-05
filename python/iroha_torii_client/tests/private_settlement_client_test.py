@@ -84,6 +84,10 @@ class _AcceptingNativeVerifier:
         self.capsule_calls: list[tuple[Any, ...]] = []
         self.approval_calls: list[tuple[Any, ...]] = []
 
+    @staticmethod
+    def private_settlement_audit_approval_signature_domain_v1() -> bytes:
+        return b"iroha:nexus:private-settlement:audit-approval-signature:v1\x00"
+
     def private_settlement_verify_committee_proof_response_v1(
         self, *arguments: Any
     ) -> None:
@@ -643,6 +647,35 @@ def test_restricted_routes_require_and_redact_native_verification() -> None:
     assert rejected.value.__cause__ is None
     assert rejected.value.__context__ is None
     assert "LEAK_CANARY_NATIVE_RESPONSE" not in repr(rejected.value)
+
+
+class _RetiredDomainNativeVerifier(_AcceptingNativeVerifier):
+    """A module built before approvals carried their signature domain."""
+
+    private_settlement_audit_approval_signature_domain_v1 = None
+
+
+class _OtherDomainNativeVerifier(_AcceptingNativeVerifier):
+    @staticmethod
+    def private_settlement_audit_approval_signature_domain_v1() -> bytes:
+        return b"iroha:nexus:private-settlement:audit-approval-signature:v0\x00"
+
+
+def test_native_verifier_without_the_current_approval_domain_is_refused() -> None:
+    fixture = _fixture()
+    valid = fixture["responses"]["auditor_capsule"]
+    for verifier, message in (
+        (_RetiredDomainNativeVerifier(), "missing private_settlement_audit_approval"),
+        (_OtherDomainNativeVerifier(), "another approval signature domain"),
+    ):
+        session = _ExactSession(_ExactResponse(valid))
+        with pytest.raises(RuntimeError, match=message):
+            ToriiClient(
+                "https://node.test",
+                session=session,
+                private_settlement_native_verifier=verifier,
+            )
+        assert session.calls == []
 
 
 def test_http_errors_redact_bodies_and_untrusted_reject_codes() -> None:
