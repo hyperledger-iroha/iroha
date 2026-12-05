@@ -453,6 +453,30 @@ async fn substituted_saved_phase_pin_refuses_even_when_other_slot_answers() {
 }
 
 #[tokio::test]
+async fn ordinary_fee_guard_cannot_authorize_expiry_without_finality() {
+    let fixture = Fixture::new(3);
+    let ledger = fixture.reopen();
+    let mut saved = ledger.finality.load().unwrap();
+    saved.record.ordinary_abort_closed = true;
+    ledger
+        .finality
+        .compare_and_publish(saved.digest.as_ref(), &saved.record)
+        .unwrap();
+    drop(ledger);
+    let ledger = fixture.reopen();
+    ledger.begin_call(0).unwrap();
+    assert!(ledger.expiry_reached(None).await.unwrap());
+    let expiry = ledger.request.manifest().expiry_height;
+    for target in [expiry, expiry + 1] {
+        assert!(matches!(
+            ledger.expiry_reached(Some(target)).await,
+            Err(PrivateSettlementError::ReadBudget)
+        ));
+    }
+    assert!(ledger.finality.load().unwrap().record.terminal.is_none());
+}
+
+#[tokio::test]
 async fn publication_capacity_refusal_does_not_install_unpublished_progress() {
     let fixture = Fixture::new(3);
     let ledger = fixture.ledger(1);
@@ -734,6 +758,7 @@ impl AbortFixture {
         } else {
             PublicContext::Available {
                 manifest: self.manifest.clone(),
+                abort: None,
             }
         };
         SettlementLedger::new(
@@ -835,21 +860,34 @@ async fn forged_abort_height_and_included_rejection_never_create_abort_authority
     let rejected = AbortFixture::new(true, None);
     let ledger = rejected.ledger(false);
     ledger.begin_call(4).unwrap();
-    assert!(ledger.recover_business(&rejected.journal).await.is_err());
+    assert!(
+        ledger
+            .recover_business(&rejected.journal, None)
+            .await
+            .is_err()
+    );
     assert!(ledger.finality.load().unwrap().record.terminal.is_none());
 
     let fixture = AbortFixture::new(false, Some(true));
     *fixture.locator_height.lock().unwrap() = 3;
     let ledger = fixture.ledger(false);
     ledger.begin_call(4).unwrap();
-    assert!(ledger.recover_business(&fixture.journal).await.is_err());
+    assert!(
+        ledger
+            .recover_business(&fixture.journal, None)
+            .await
+            .is_err()
+    );
     assert!(ledger.finality.load().unwrap().record.terminal.is_none());
     drop(ledger);
     *fixture.locator_height.lock().unwrap() = 2;
     let ledger = fixture.ledger(false);
     ledger.begin_call(2).unwrap();
     assert!(matches!(
-        ledger.recover_business(&fixture.journal).await.unwrap(),
+        ledger
+            .recover_business(&fixture.journal, None)
+            .await
+            .unwrap(),
         Some(VerifiedPrivateSettlementOutcome::Aborted(_))
     ));
 }
@@ -860,7 +898,10 @@ async fn abort_terminal_is_immutable_while_exact_later_rejected_finalize_survive
     let ledger = fixture.ledger(true);
     ledger.begin_call(3).unwrap();
     assert!(matches!(
-        ledger.recover_business(&fixture.journal).await.unwrap(),
+        ledger
+            .recover_business(&fixture.journal, None)
+            .await
+            .unwrap(),
         Some(VerifiedPrivateSettlementOutcome::Aborted(_))
     ));
     let rejected = fixture.later.unwrap();
@@ -882,7 +923,10 @@ async fn abort_terminal_is_immutable_while_exact_later_rejected_finalize_survive
         CommittedOutcome::Rejected { .. }
     ));
     assert!(matches!(
-        ledger.recover_business(&fixture.journal).await.unwrap(),
+        ledger
+            .recover_business(&fixture.journal, None)
+            .await
+            .unwrap(),
         Some(VerifiedPrivateSettlementOutcome::Aborted(_))
     ));
     assert_eq!(
@@ -905,7 +949,10 @@ async fn conflicting_applied_terminal_or_substituted_terminal_kind_is_refused() 
     let ledger = fixture.ledger(true);
     ledger.begin_call(3).unwrap();
     assert!(matches!(
-        ledger.recover_business(&fixture.journal).await.unwrap(),
+        ledger
+            .recover_business(&fixture.journal, None)
+            .await
+            .unwrap(),
         Some(VerifiedPrivateSettlementOutcome::Aborted(_))
     ));
     assert!(matches!(

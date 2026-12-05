@@ -929,14 +929,16 @@ fn validate_selected_request(
     context: &iroha_data_model::nexus::VerifiedPrivateSettlementContextV1<'_>,
 ) -> std::result::Result<u64, OneCallPrivateSettlementError> {
     let limits = context.admission_limits();
-    if !limits.permits_padding(request.0.padding)
-        // A cold original can be uploaded at any still-authorized height through expiry.
-        // Its signed retention must satisfy the store's minimum even at that last height.
-        || request.intent().expiry_height
-            .checked_add(limits.sidecar_retention_blocks)
-            .is_none_or(|minimum| request.0.retention_height < minimum)
-    {
+    if !limits.permits_padding(request.0.padding) {
         return Err(OneCallPrivateSettlementError::Binding);
+    }
+    if request
+        .intent()
+        .expiry_height
+        .checked_add(limits.sidecar_retention_blocks)
+        != Some(request.0.retention_height)
+    {
+        return Err(OneCallPrivateSettlementError::RetentionPolicy);
     }
     Ok(request.0.max_carrier_bytes.min(limits.max_carrier_bytes))
 }

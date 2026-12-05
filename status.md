@@ -178,9 +178,14 @@ bound, signed native releases or reference-host p95 latency.
 Confidential preparation retains an encrypted, request-bound finality checkpoint
 across cold restart and bounded proof-read calls. The prepared operation also
 retains an authenticated prefix, original Register evidence and an immutable
-Settled-or-Aborted outcome in bounded encrypted custody. An authenticated Abort at
-the final tip can release the original wallet reservations even before Prepare;
-expiry or a rejected carrier cannot. Original workflow leases cover publication;
+Settled-or-Aborted outcome in bounded encrypted custody. The prepared SDK and
+native one-call wallet can submit a paid sponsor Abort after Register, including
+an Expired Abort once the last eligible Finalize height is certified. With the original
+availability-complete manifest and an unsigned or verifiably rejected Register, an
+Expired Abort requires finality strictly past that height. A verified
+successful Abort releases the original reservations, including an externally
+submitted Abort observed before Prepare. A bare expiry or rejected carrier
+leaves them reserved. Original workflow leases cover publication;
 native workers retain permits through cancellation, panic and thread-local cleanup.
 Current Rust component checks cover terminal recovery, atomic wallet reconciliation,
 original artifact bounds and committed policy consumption. Private validity now

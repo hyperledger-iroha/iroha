@@ -89,50 +89,78 @@ impl SettlementLedger {
             .client()
             .read_sumeragi_finality_proof_response_async(height, SumeragiRootScope::Global)
             .await
-            .map_err(PrivateSettlementError::Protocol)?;
+            .map_err(PrivateSettlementError::from_protocol)?;
         Ok(response)
     }
-    async fn located(
+    // Only a finality-verified result can close an identity. A locator or exact
+    // absence leaves a signed carrier unresolved, including after a cold reopen.
+    async fn carrier_applied(
         &self,
+        journal: &WorkflowJournalV1,
+        index: usize,
         phase: FinalityPhase,
-        identity: &TransactionIdentityV1,
-        height: Option<u64>,
-    ) -> Result<Option<(VerifiedSumeragiBlock, CommittedTransaction)>, PrivateSettlementError> {
-        Ok(self
-            .finality_located(phase, Some(*identity), height)
+    ) -> Result<Option<bool>, PrivateSettlementError> {
+        let transaction = journal.steps[index]
+            .transaction
+            .as_ref()
+            .ok_or(PrivateSettlementError::Binding)?;
+        let Some((attempt, identity)) = transaction
+            .attempts
+            .iter()
+            .rev()
+            .find_map(|attempt| attempt.identity.map(|identity| (attempt, identity)))
+        else {
+            return Ok(None);
+        };
+        let height = attempt.evidence.as_ref().and_then(|e| e.block_height);
+        let (_, evidence) = self
+            .finality_located(phase, Some(identity), height)
             .await?
-            .found())
+            .found()
+            .ok_or(PrivateSettlementError::Unresolved)?;
+        Ok(Some(evidence.result().is_ok()))
     }
+
+    pub(super) async fn registration_applied(
+        &self,
+        journal: &WorkflowJournalV1,
+    ) -> Result<bool, PrivateSettlementError> {
+        Ok(self
+            .carrier_applied(journal, REGISTER, FinalityPhase::Register)
+            .await?
+            == Some(true))
+    }
+
     pub async fn verify_registration(
         &self,
         journal: &WorkflowJournalV1,
-    ) -> std::result::Result<(), PrivateSettlementError> {
-        let attempt = journal
-            .steps
-            .get(REGISTER)
-            .and_then(|s| s.transaction.as_ref())
-            .and_then(|t| t.attempts.last())
-            .ok_or(PrivateSettlementError::Binding)?;
-        let identity = attempt
-            .identity
-            .as_ref()
-            .ok_or(PrivateSettlementError::Binding)?;
-        let height = attempt.evidence.as_ref().and_then(|e| e.block_height);
-        let (block, evidence) = self
-            .located(FinalityPhase::Register, identity, height)
-            .await?
-            .ok_or(PrivateSettlementError::Unresolved)?;
-        // The native entry was already fully checked under the original observation lease.
-        let _ = block;
-        if evidence.result().is_ok() {
+    ) -> Result<(), PrivateSettlementError> {
+        if self.registration_applied(journal).await? {
             Ok(())
         } else {
             Err(PrivateSettlementError::Unresolved)
         }
     }
+
+    pub(super) async fn exclude_live_finalize(
+        &self,
+        journal: &WorkflowJournalV1,
+    ) -> Result<(), PrivateSettlementError> {
+        match self
+            .carrier_applied(journal, FINALIZE, FinalityPhase::Finalize)
+            .await
+        {
+            Ok(None | Some(false)) => Ok(()),
+            Ok(Some(true)) | Err(PrivateSettlementError::Unresolved) => {
+                Err(PrivateSettlementError::CarrierConflict)
+            }
+            Err(error) => Err(error),
+        }
+    }
     pub async fn recover_business(
         &self,
         journal: &WorkflowJournalV1,
+        abort_journal: Option<&WorkflowJournalV1>,
     ) -> std::result::Result<Option<VerifiedPrivateSettlementOutcome>, PrivateSettlementError> {
         // Abort needs the original availability-complete manifest, not a Prepare quorum.
         // Before availability completes we have no independently retained full manifest.
@@ -157,22 +185,31 @@ impl SettlementLedger {
         }
         // Exact persisted carrier identity is a locator only. A later included rejection
         // cannot become a terminal receipt or erase an independently pinned Abort/settlement.
-        if prepared
-            && let Some(attempt) = journal.steps[FINALIZE]
-                .transaction
-                .as_ref()
-                .and_then(|t| t.attempts.last())
-            && let Some(identity) = attempt.identity
-            && let Some(outcome) = self
-                .finality_located(
-                    FinalityPhase::Finalize,
-                    Some(identity),
-                    attempt.evidence.as_ref().and_then(|e| e.block_height),
-                )
-                .await?
-                .terminal()
-        {
-            return Ok(Some(outcome));
+        for (phase, step) in [
+            (
+                FinalityPhase::Abort,
+                abort_journal.and_then(|journal| journal.steps.first()),
+            ),
+            (
+                FinalityPhase::Finalize,
+                prepared.then(|| &journal.steps[FINALIZE]),
+            ),
+        ] {
+            if let Some(attempt) = step
+                .and_then(|step| step.transaction.as_ref())
+                .and_then(|tx| tx.attempts.last())
+                && let Some(identity) = attempt.identity
+                && let Some(outcome) = self
+                    .finality_located(
+                        phase,
+                        Some(identity),
+                        attempt.evidence.as_ref().and_then(|e| e.block_height),
+                    )
+                    .await?
+                    .terminal()
+            {
+                return Ok(Some(outcome));
+            }
         }
         let bundle_id = {
             let state = lock(&self.state)?;
@@ -199,7 +236,7 @@ impl SettlementLedger {
         })
         .await?;
         drop(lease);
-        let response = response.map_err(PrivateSettlementError::Protocol)?;
+        let response = response.map_err(PrivateSettlementError::from_protocol)?;
         let (phase, height) = match response {
             PrivateSettlementBundleReceiptResponseV1::Finalized(receipt) if prepared => {
                 (FinalityPhase::Finalize, receipt.finalized_height)
@@ -216,6 +253,18 @@ impl SettlementLedger {
             .map(Some)
             .ok_or(PrivateSettlementError::Binding)
     }
+    // None probes the authenticated local cursor without requesting a newer block.
+    pub(super) async fn expiry_reached(
+        &self,
+        target: Option<u64>,
+    ) -> Result<bool, PrivateSettlementError> {
+        Ok(matches!(
+            self.finality_located(FinalityPhase::ExpiryBoundary, None, target)
+                .await?,
+            finality::LocatedOutcome::ExpiryBoundary
+        ))
+    }
+
     async fn outcome(
         &self,
         identity: &TransactionIdentityV1,
@@ -227,10 +276,14 @@ impl SettlementLedger {
         {
             REGISTER => FinalityPhase::Register,
             FINALIZE => FinalityPhase::Finalize,
+            ABORT => FinalityPhase::Abort,
             _ => return Err(PrivateSettlementError::Binding),
         };
         let entry = match self.finality_located(phase, Some(*identity), None).await? {
             finality::LocatedOutcome::Absent => return Ok(CommittedOutcome::ExactAbsence),
+            finality::LocatedOutcome::ExpiryBoundary => {
+                return Err(PrivateSettlementError::Binding);
+            }
             finality::LocatedOutcome::Pending => return Ok(CommittedOutcome::ObservedNotFinal),
             finality::LocatedOutcome::Found(entry) => entry,
         };

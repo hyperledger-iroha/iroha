@@ -629,7 +629,7 @@ closed.
 `AccountClient::private_settlement` uses the existing durable workflow owner for
 caller-retained prepared artifacts. It persists the exact availability snapshot
 before promotion, recovers committee certificates, and signs the exact Register
-and Finalize carriers through the normal account context. The returned
+and Finalize carriers through the normal account context. A returned
 `VerifiedPrivateSettlementReceipt` requires successful original Finalize
 input/output under pinned-genesis finality; a query receipt alone is insufficient.
 Read-only resume reauthenticates that original block, including at the final tip.
@@ -643,11 +643,70 @@ original provisional material is still being qualified. The new SDK tests use
 synthetic outputs with real certificates; genuine localnet integration remains an
 acceptance requirement. See [the workflow contract](zk_durable_workflow.md).
 
+A Torii admission refusal carries a typed status and error code. For 503
+`private_settlement_overloaded`, 503 `private_settlement_admission_pending` and
+429 `private_settlement_account_busy`,
+the prepared operation and native wallet allow at most two retries per endpoint
+request, with fresh HTTP authentication over the same body. They wait the exact
+single `Retry-After` delta when it is one to five seconds and fits the original
+request deadline. A 429 `private_settlement_sponsor_quota_exceeded` or 403
+`private_settlement_upload_not_admissible` ends that endpoint request immediately.
+The bundle carrier route uses ordinary transaction ingress. Once sent, a carrier
+retains its journaled identity and any ambiguous admission, even if the HTTP response
+contains an overload code. Only the workflow authorizes retransmission.
+A committee can still meet quorum through other members. When policy prevents
+quorum, the caller receives the policy refusal and retains the original wallet
+reservations. The sponsor can explicitly resume after its quota or eligibility changes.
+
+An ordinary `abort(reason, &options)` requires a verified Register. The sponsor
+selects `ParticipantRejected`, `AuditUnavailable` or `SidecarUnavailable` and
+signs the original manifest and fee intent. A signed Finalize with unknown
+outcome excludes an ordinary Abort. A finalized rejection of that exact
+Finalize permits an ordinary Abort while the authenticated cursor is below
+`h_e`. Once the SDK knows that finality has reached `h_e`, it refuses to sign
+an ordinary Abort because the next execution height requires `Expired`.
+
+Run, Abort and Recover share the request's action lease. A call waits for
+another call on the same handle. A reopened handle returns a custody Busy
+error while another runner holds the lease. Run resumes the durably selected
+reason-bound child. Recover observes it and returns its progress. Each
+settlement carrier step admits one signed identity. An explicitly authorized
+retransmission uses its original bytes. A new child can mint its own first
+identity when the sponsor selects an eligible Abort or supersedes an ordinary
+Abort with Expired. An ambiguous or rejected submission never grants another
+identity for that same step.
+
+For a registered bundle, authenticating global finality through `h_e` permits a
+paid Expired Abort, including after an unresolved Finalize or ordinary Abort.
+With the original availability-complete manifest and either an unsigned
+Register or its authenticated rejection, finality must reach **strictly past**
+`h_e` before the sponsor can select Expired. A signed Register of unknown
+outcome remains unresolved. Only successful Abort execution verified under
+global finality releases the original reservations. A settled bundle returns
+its authenticated settlement. The block-start sweep, a height, a missing receipt
+and a rejected carrier leave wallet reservations in place.
+
+Each submitted Register, Finalize, ordinary Abort or Expired Abort is subject
+to normal fee admission, including a rejected attempt followed by another
+eligible carrier. An Abort creates no private reimbursement.
+
+Native preparation requires the signed retention height to equal the bundle expiry
+height plus the authenticated sidecar retention window. A mismatch or arithmetic
+overflow fails before preparation requests a wallet opening or reserves an input.
+The native one-call command `Abort(reason)` uses the same prepared operation.
+For either form of successful Abort, the native wallet validates every original
+reservation, then releases all input exclusions and records immutable completion
+markers in one publication. After interruption, Recover reauthenticates the
+terminal evidence and retries that publication. A repeated reconciliation has
+no effect. A consumed reservation can never be released, and a released
+reservation can never be consumed for the same intent.
+
 Within one phase the requests to the four validators of a leg's committee
 overlap, and up to four legs overlap, so at most sixteen requests are in flight.
 Every started request and leg joins before any response is used, and responses
-are read in roster order and leg order, so selected certificates, returned values
-and the reported error equal those of a serial loop. On a failure path a later
+are read in roster order and leg order for certificate selection. When a joined
+window cannot progress, an upload policy refusal takes precedence over a sponsor
+quota refusal, and either takes precedence over temporary overload. On a failure path a later
 validator or a later leg of the same window may already have been asked. Every
 worker runs in the calling thread's Tokio runtime context, if it has one, so the
 SDK's blocking-call guard refuses exactly the requests it would refuse on the
@@ -698,11 +757,12 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    public fee intent and the V1 constant of two successful fee-bearing
    carriers, and local auditor policy must accept the agreed aggregate
    sponsorship cost in that leg's CBDC. V1 does not introduce a fee-free
-   control transaction or silently infer a second reimbursement. Failures
-   before registration incur no settlement-carrier fee. If an already
-   registered bundle expires, the sponsor bears its one registration fee; if
-   the sponsor submits an abort carrier, it bears both registration and abort
-   fees. Neither failure path creates the private reimbursement output.
+   control transaction or silently infer a second reimbursement. Without a submitted carrier the sponsor pays no
+   settlement-carrier fee. A never-registered bundle can incur the Expired Abort
+   fee alone, or fees for a rejected Register and its Expired close-out. For a
+   registered bundle the sponsor can pay for Register, a subsequently rejected
+   Finalize or ordinary Abort, and a later eligible Abort. Each attempted carrier
+   follows normal fee admission. Only settlement creates private reimbursement.
 6. Every validator verifies that the barrier's certified-body identity and its
    complete replicated WSV lock set are live before voting Commit. The canonical
    Commit QC binds the exact complete-bundle digest and is persisted on every
@@ -855,7 +915,7 @@ not create a missing parameter.
 `PrivateSettlementValidityLimitsV1` binds participant count, original
 context-to-expiry span, three phase durations, selected fixed padding classes,
 proof and complete canonical capsule bytes, canonical signed carrier bytes,
-minimum sidecar retention and minimum auditor threshold. The selected-context
+the sidecar retention window and minimum auditor threshold. The selected-context
 proof authenticates the complete Parameters cell before extracting the extension,
 and the native protocol's exact optional policy row or its absence in the same
 World cut. Neither node configuration nor a caller-supplied policy grants native
@@ -940,7 +1000,8 @@ Fast keeps the store and signers absent until a Strict restart.
   separation; no JSON or platform-native layout enters consensus.
 - Committee choice is canonical and independent of arrival timing once at least
   three valid votes exist.
-- Expiry is height based, not wall-clock based.
+- Finalize may execute through the manifest expiry height. An Expired Abort can
+  execute only at a strictly greater finalized height.
 - A QC is never returned before the corresponding sidecar/delta/certificate is
   durably persisted.
 - Commit votes require the complete all-Prepare certified-body identity to be

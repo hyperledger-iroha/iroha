@@ -143,6 +143,48 @@ async fn admission_and_global_ids_are_finite_before_open_and_not_reused_across_h
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn sponsor_abort_and_expiry_closeout_require_original_preparation() {
+    let root = tempfile::tempdir().unwrap();
+    let host = NativePrivateSettlementHost::new(Handle::current(), limits()).unwrap();
+    let session = opened(&host, operation(root.path(), Arc::new(NoSource))).await;
+    for reason in [
+        PrivateSettlementAbortReasonV1::ParticipantRejected,
+        PrivateSettlementAbortReasonV1::Expired,
+    ] {
+        let ticket = host
+            .start(
+                session,
+                NativePrivateSettlementCommand::Abort(reason),
+                PrivateSettlementRunOptions {
+                    max_finality_proof_reads: 0,
+                    ..PrivateSettlementRunOptions::default()
+                },
+            )
+            .unwrap();
+        host.wait(ticket).await.unwrap();
+        assert!(matches!(
+            host.take(ticket).unwrap(),
+            NativePrivateSettlementOutcome::Failed(NativePrivateSettlementCommandError::Operation(
+                OneCallPrivateSettlementError::Pending
+            ))
+        ));
+        assert!(matches!(
+            host.take(ticket),
+            Err(NativePrivateSettlementSessionError::NotReady)
+        ));
+    }
+    for directory in ["journals", "artifacts"] {
+        assert_eq!(
+            std::fs::read_dir(root.path().join(directory))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn queued_command_close_and_dropped_waiters_preserve_one_result_and_no_fresh_effects() {
     let root = tempfile::tempdir().unwrap();
     let host = NativePrivateSettlementHost::new(Handle::current(), limits()).unwrap();
@@ -463,6 +505,59 @@ fn typed_verified_success_and_pending_local_cleanup_never_become_generic_failure
 }
 
 #[test]
+fn native_abort_results_preserve_the_verified_reason_identity_and_progress() {
+    use iroha::workflow::{
+        PartialCompletionV1, WorkflowKindV1, WorkflowProgressV1, WorkflowStatusV1,
+    };
+
+    let fixture = crate::wallet_store::test_fixture::complete();
+    let progress = WorkflowProgressV1 {
+        workflow_id: WorkflowId::from_bytes([28; 32]),
+        kind: WorkflowKindV1::PrivateSettlement,
+        status: WorkflowStatusV1::Completed,
+        sequence: 12,
+        cancel_requested: false,
+        atomicity: "per_transaction_only",
+        current_step: None,
+        failure_code: None,
+        steps: Vec::new(),
+        partial_completion: PartialCompletionV1::default(),
+    };
+    let expiry = fixture.intent.expiry_height;
+    for (height, reason) in [
+        (expiry, PrivateSettlementAbortReasonV1::ParticipantRejected),
+        (expiry + 1, PrivateSettlementAbortReasonV1::Expired),
+    ] {
+        let receipt = crate::wallet_store::test_fixture::abort_at(
+            &fixture,
+            "private-wallet-all-leg-cleanup",
+            height,
+            reason,
+        )
+        .unwrap();
+        let hash = receipt.transaction_hash();
+        let value = NativePrivateSettlementOutcome::terminal(Ok(PrivateSettlementResult {
+            outcome: VerifiedPrivateSettlementOutcome::Aborted(receipt),
+            progress: progress.clone(),
+        }));
+        let NativePrivateSettlementOutcome::Verified {
+            outcome,
+            progress: actual,
+        } = value
+        else {
+            panic!("expected the original verified receipt");
+        };
+        assert_eq!(actual.as_ref(), Some(&progress));
+        let abort = outcome.abort_receipt().unwrap();
+        assert_eq!(abort.transaction_hash(), hash);
+        assert_eq!(
+            (abort.receipt().reason, abort.receipt().finalized_height),
+            (reason, height)
+        );
+    }
+}
+
+#[test]
 fn typed_verified_abort_and_pending_local_release_preserve_original_authority() {
     let fixture = crate::wallet_store::test_fixture::complete();
     let abort = crate::wallet_store::test_fixture::verified_abort(
@@ -480,7 +575,7 @@ fn typed_verified_abort_and_pending_local_release_preserve_original_authority() 
     assert!(outcome.settled_receipt().is_none());
     assert_eq!(outcome.abort_receipt().unwrap().transaction_hash(), hash);
     assert!(progress.is_none());
-    let value = NativePrivateSettlementOutcome::error(
+    let value = NativePrivateSettlementOutcome::terminal(Err(
         OneCallPrivateSettlementError::ReconciliationPending(Box::new(
             PrivateSettlementReconciliationPending::new(
                 VerifiedPrivateSettlementOutcome::Aborted(abort),
@@ -488,7 +583,7 @@ fn typed_verified_abort_and_pending_local_release_preserve_original_authority() 
                 OneCallPrivateSettlementError::Provider(eyre::eyre!("restricted-abort-canary")),
             ),
         )),
-    );
+    ));
     assert!(!format!("{value:?}").contains("canary"));
     let NativePrivateSettlementOutcome::ReconciliationPending(original) = value else {
         panic!("authenticated Abort was downgraded")
@@ -689,4 +784,50 @@ async fn cancelled_taken_result_export_keeps_host_shutdown_pending_through_nativ
         .unwrap()
         .unwrap();
     assert_eq!(host.shared.registry().exports, 0);
+}
+
+#[test]
+fn admission_refusals_keep_their_category_in_opaque_native_results() {
+    use iroha::{
+        client::{PrivateSettlementAdmissionError as E, PrivateSettlementError},
+        workflow::WorkflowErrorCode,
+    };
+    let delay = Some(std::time::Duration::from_secs(1));
+    for (refusal, expected) in [
+        (
+            E::Overloaded { retry_after: delay },
+            WorkflowErrorCode::EvidenceUnavailable,
+        ),
+        (
+            E::AdmissionPending { retry_after: delay },
+            WorkflowErrorCode::EvidenceUnavailable,
+        ),
+        (
+            E::AccountBusy { retry_after: delay },
+            WorkflowErrorCode::EvidenceUnavailable,
+        ),
+        (
+            E::SponsorQuotaExceeded,
+            WorkflowErrorCode::ResourceLimitExceeded,
+        ),
+        (
+            E::UploadNotAdmissible,
+            WorkflowErrorCode::AuthorizationDenied,
+        ),
+    ] {
+        for error in [
+            OneCallPrivateSettlementError::Settlement(PrivateSettlementError::Admission(refusal)),
+            OneCallPrivateSettlementError::Provider(refusal.into()),
+        ] {
+            let outcome = NativePrivateSettlementOutcome::terminal(Err(error));
+            assert_eq!(format!("{outcome:?}"), "Failed(<redacted>)");
+            let NativePrivateSettlementOutcome::Failed(
+                NativePrivateSettlementCommandError::Operation(error),
+            ) = outcome
+            else {
+                panic!("an admission refusal must remain an operation error")
+            };
+            assert_eq!(error.workflow_code(), expected);
+        }
+    }
 }

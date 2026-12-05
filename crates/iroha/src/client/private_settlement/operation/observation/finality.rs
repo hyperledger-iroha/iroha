@@ -11,6 +11,7 @@ pub(super) struct AuthenticatedEntry {
 pub(super) enum LocatedOutcome {
     Absent,
     Pending,
+    ExpiryBoundary,
     // A verified entry is about 18 KiB; boxing keeps it out of every observation future
     // that holds a located entry across a later await.
     Found(Box<AuthenticatedEntry>),
@@ -19,13 +20,13 @@ impl LocatedOutcome {
     pub(super) fn found(self) -> Option<(VerifiedSumeragiBlock, CommittedTransaction)> {
         match self {
             Self::Found(entry) => Some((entry.block, entry.evidence)),
-            Self::Absent | Self::Pending => None,
+            Self::Absent | Self::Pending | Self::ExpiryBoundary => None,
         }
     }
     pub(super) fn terminal(self) -> Option<VerifiedPrivateSettlementOutcome> {
         match self {
             Self::Found(entry) => entry.terminal,
-            Self::Absent | Self::Pending => None,
+            Self::Absent | Self::Pending | Self::ExpiryBoundary => None,
         }
     }
 }
@@ -79,7 +80,7 @@ fn checked_entry(
     let TransactionEntrypoint::External(transaction) = evidence.entrypoint() else {
         return Err(PrivateSettlementError::Binding);
     };
-    let terminal = if phase == FinalityPhase::Abort {
+    let terminal = if phase == FinalityPhase::Abort && evidence.result().is_ok() {
         Some(VerifiedPrivateSettlementOutcome::Aborted(
             VerifiedPrivateSettlementAbort::verify_recovered(
                 block,
@@ -101,7 +102,8 @@ fn checked_entry(
         let expected = match phase {
             FinalityPhase::Register => REGISTER,
             FinalityPhase::Finalize => FINALIZE,
-            FinalityPhase::Abort => unreachable!("Abort has its own successful-execution verifier"),
+            FinalityPhase::Abort => ABORT,
+            FinalityPhase::ExpiryBoundary => return Err(PrivateSettlementError::Binding),
         };
         if check_payload(request, Some(context), transaction.payload(), false)? != expected {
             return Err(PrivateSettlementError::Binding);
@@ -312,7 +314,7 @@ impl Walk {
                                 .manifest
                                 .bundle_id
                         }
-                        FinalityPhase::Register => return None,
+                        FinalityPhase::Register | FinalityPhase::ExpiryBoundary => return None,
                     };
                     let index = u32::try_from(index).ok()?;
                     (bundle_id == request.manifest().bundle_id
@@ -344,7 +346,9 @@ impl Walk {
             let kind = match lookup.phase {
                 FinalityPhase::Finalize => FinalityTerminalKind::Settled,
                 FinalityPhase::Abort => FinalityTerminalKind::Aborted,
-                FinalityPhase::Register => unreachable!("registration handled above"),
+                FinalityPhase::Register | FinalityPhase::ExpiryBoundary => {
+                    return Err(PrivateSettlementError::Binding);
+                }
             };
             if let Some(previous) = &self.saved.record.terminal {
                 if previous.kind != kind {
@@ -374,6 +378,13 @@ impl SettlementLedger {
         identity: Option<TransactionIdentityV1>,
         mut height: Option<u64>,
     ) -> Result<LocatedOutcome, PrivateSettlementError> {
+        let expiry = self.request.manifest().expiry_height;
+        if phase == FinalityPhase::ExpiryBoundary
+            && (identity.is_some()
+                || height.is_some_and(|h| h != expiry && Some(h) != expiry.checked_add(1)))
+        {
+            return Err(PrivateSettlementError::Binding);
+        }
         let mut lease = self
             .storage
             .acquire_runner(&self.finality_lease)
@@ -391,17 +402,34 @@ impl SettlementLedger {
             let selected = lock(&selected)?;
             let context = lock(&state)?;
             let context = context.as_ref().ok_or(PrivateSettlementError::Binding)?;
-            let walk = Walk::load(&custody, &selected, &request, context)?;
-            let found = walk
-                .saved_entry(&request, context, phase, identity.as_ref())?
-                .map(Box::new);
+            let mut walk = Walk::load(&custody, &selected, &request, context)?;
+            let known_height = [
+                selected.authenticated_height(),
+                walk.cursor.authenticated_height(),
+                walk.register.as_ref().map(VerifiedSumeragiBlock::height),
+                walk.terminal.as_ref().map(VerifiedSumeragiBlock::height),
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            walk.saved.record.ordinary_abort_closed |= known_height.is_some_and(|h| h >= expiry);
+            let found = if phase == FinalityPhase::ExpiryBoundary
+                && match height {
+                    None => walk.saved.record.ordinary_abort_closed,
+                    Some(target) => known_height.is_some_and(|h| h >= target),
+                } {
+                Some(LocatedOutcome::ExpiryBoundary)
+            } else {
+                walk.saved_entry(&request, context, phase, identity.as_ref())?
+                    .map(|entry| LocatedOutcome::Found(Box::new(entry)))
+            };
             Ok::<_, PrivateSettlementError>((walk, found))
         })
         .await?;
         lease = returned_lease;
         let (mut walk, found) = loaded?;
         if let Some(entry) = found {
-            return Ok(LocatedOutcome::Found(entry));
+            return Ok(entry);
         }
         if height.is_none() {
             let Some(identity) = identity else {
@@ -475,18 +503,24 @@ impl SettlementLedger {
                 };
                 let checkpoint = candidate.export_checkpoint(&proof)?;
                 candidate.retain_recent_decisions(3);
-                let result = if block.height() == lookup.height {
-                    let context = lock(&state)?;
-                    Some(walk.pin_target(
-                        &lookup,
-                        &request,
-                        context.as_ref().ok_or(PrivateSettlementError::Binding)?,
-                        &checkpoint,
-                        &block,
-                    ))
-                } else {
+                let result = if block.height() != lookup.height {
                     None
+                } else if lookup.phase == FinalityPhase::ExpiryBoundary {
+                    Some(Ok(LocatedOutcome::ExpiryBoundary))
+                } else {
+                    let context = lock(&state)?;
+                    Some(
+                        walk.pin_target(
+                            &lookup,
+                            &request,
+                            context.as_ref().ok_or(PrivateSettlementError::Binding)?,
+                            &checkpoint,
+                            &block,
+                        )
+                        .map(|entry| LocatedOutcome::Found(Box::new(entry))),
+                    )
                 };
+                walk.saved.record.ordinary_abort_closed |= block.height() >= expiry;
                 walk.saved.record.prefix = Some(PendingFinalityPrefix { lookup, checkpoint });
                 let digest =
                     custody.compare_and_publish(walk.saved.digest.as_ref(), &walk.saved.record)?;
@@ -501,8 +535,7 @@ impl SettlementLedger {
             let (advanced, result) = advanced?;
             walk = advanced;
             if let Some(result) = result {
-                let entry = result?;
-                return Ok(LocatedOutcome::Found(Box::new(entry)));
+                return result;
             }
         }
     }

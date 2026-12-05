@@ -104,3 +104,55 @@ fn verified_abort_rejects_composite_success_and_a_finalize_receipt() {
         ));
     }
 }
+
+#[tokio::test]
+async fn private_settlement_abort_signer_binds_the_durable_reason_and_original_manifest() {
+    let client = client_with_base_url(base_url());
+    let account = client.account_client().unwrap();
+    let (request, certificates) = prepared(&client);
+    let barrier = request
+        .barrier(&checkpoint(&request, &certificates))
+        .unwrap();
+    let manifest = barrier.manifest.clone();
+    let selected = PrivateSettlementAbortReasonV1::AuditUnavailable;
+    let signer = Arc::new(CountingSigner {
+        context: AccountWorkflowContext::new(account.clone()).unwrap(),
+        calls: AtomicUsize::new(0),
+    });
+    let guarded = SettlementAccount {
+        account: signer.clone(),
+        request,
+        state: Arc::new(Mutex::new(Some(PublicContext::Prepared {
+            barrier,
+            phase: ABORT,
+            abort: Some(selected),
+        }))),
+    };
+    let payload = |manifest, reason| {
+        let draft = AccountTransactionDraft::new(
+            [InstructionBox::from(AbortAtomicPrivateSettlementV1::new(
+                manifest, reason,
+            ))],
+            guarded.request.manifest().public_fee_intent.clone(),
+            Metadata::default(),
+        );
+        norito::encode_canonical(&account.prepare_transaction(draft).unwrap()).unwrap()
+    };
+    let mut substituted = manifest.clone();
+    substituted.legs[0].availability_certificate_digest = Hash::new(b"foreign availability");
+    for changed in [
+        payload(
+            manifest.clone(),
+            PrivateSettlementAbortReasonV1::ParticipantRejected,
+        ),
+        payload(substituted, selected),
+    ] {
+        assert_eq!(
+            guarded.sign(&changed).await.unwrap_err().code,
+            WorkflowErrorCode::BindingMismatch
+        );
+    }
+    assert_eq!(signer.calls.load(Ordering::SeqCst), 0);
+    guarded.sign(&payload(manifest, selected)).await.unwrap();
+    assert_eq!(signer.calls.load(Ordering::SeqCst), 1);
+}

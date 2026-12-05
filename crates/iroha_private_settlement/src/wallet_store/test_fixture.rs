@@ -4,10 +4,10 @@
 use super::*;
 use iroha::client::Client;
 use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
-    self as native, AtomicPrivateSettlementInputSecretV1,
+    self as native,
     test_fixtures::{
-        aps_sidecar_material_fixture_with_threshold_and_ordinal_v1, authorize_output_view_keys,
-        authorize_payer_inputs,
+        ApsSidecarMaterialFixtureV1, aps_sidecar_material_fixture_with_threshold_and_ordinal_v1,
+        authorize_output_view_keys, authorize_payer_inputs,
     },
 };
 use iroha_core_privacy::privacy_engines::ivm_private_note::ivm_private_recipient_public_key_v1;
@@ -23,7 +23,7 @@ use iroha_data_model::{
     nexus::*,
     privacy::{PrivacyCommitmentV1, PrivacyPoolIdV1},
     query::CommittedTransaction,
-    sumeragi_finality::test_fixtures::NativeFinalityFixture,
+    sumeragi_finality::{SumeragiFinalityProof, test_fixtures::NativeFinalityFixture},
     transaction::{TransactionBuilder, TransactionResult},
 };
 use std::{collections::BTreeMap, time::Duration};
@@ -86,24 +86,28 @@ pub fn complete() -> Fixture {
     complete_for("private-wallet-all-leg-cleanup")
 }
 
-pub(super) fn complete_for(label: &str) -> Fixture {
+fn genesis(label: &str) -> NativeFinalityFixture {
     // A chain label alone does not change signed genesis or its network identity.
     // Bind this fixture's distinct context into the actual signed genesis metadata.
-    let mut chain = NativeFinalityFixture::start_with_genesis_extension(
+    NativeFinalityFixture::start_with_genesis_extension(
         label,
         *Hash::new(label.as_bytes()).as_ref(),
         Vec::new(),
-    );
-    let mut independent = chain.verifier();
+    )
+}
+
+pub(super) fn original_materials(
+    network: iroha_data_model::NetworkId,
+    height: u64,
+    expiry: u64,
+) -> (Vec<ApsSidecarMaterialFixtureV1>, AtomicPrivateSettlementV1) {
     let mut originals = (0..2)
         .map(|ordinal| aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(1, ordinal))
         .collect::<Vec<_>>();
-    let payer = KeyPair::from_seed(vec![0x38; 32], Algorithm::Ed25519);
-    let recipient = KeyPair::from_seed(vec![0x39; 32], Algorithm::Ed25519);
-    let sponsor = KeyPair::from_seed(vec![0x23; 32], Algorithm::Ed25519);
     let mut manifest = originals[0].sidecar.manifest.clone();
-    manifest.network_id = chain.network_id();
-    manifest.authority_context_height = 1;
+    manifest.network_id = network;
+    manifest.authority_context_height = height;
+    manifest.expiry_height = expiry;
     manifest.reimbursement_leg_ordinal = 0;
     manifest.fee_intent_digest = manifest.computed_fee_intent_digest().unwrap();
     for (index, original) in (0_u8..).zip(originals.iter_mut()) {
@@ -126,6 +130,7 @@ pub(super) fn complete_for(label: &str) -> Fixture {
         .unwrap();
         let plaintext = &mut original.plaintext;
         plaintext.network_id = manifest.network_id;
+        plaintext.settlement_expiry_height = manifest.expiry_height;
         plaintext.fee_intent_digest = manifest.fee_intent_digest;
         plaintext.pool_id = original.pool_governance.body.pool_id;
         plaintext.policy_references = vec![original.pool_governance.governance_digest];
@@ -156,6 +161,48 @@ pub(super) fn complete_for(label: &str) -> Fixture {
         .reimbursement_terms_commitment()
         .unwrap();
     manifest.bundle_id = manifest.computed_bundle_id().unwrap();
+    (originals, manifest)
+}
+
+pub(super) fn authorize_original(
+    intent: &PrivateSettlementProofIntentV1,
+    ordinal: u8,
+    original: &mut ApsSidecarMaterialFixtureV1,
+) -> AtomicPrivateSettlementAuthorizedWalletLegV1 {
+    let payer = KeyPair::from_seed(vec![0x38; 32], Algorithm::Ed25519);
+    let recipient = KeyPair::from_seed(vec![0x39; 32], Algorithm::Ed25519);
+    let sponsor = KeyPair::from_seed(vec![0x23; 32], Algorithm::Ed25519);
+    let plaintext = &mut original.plaintext;
+    plaintext.bundle_id = intent.bundle_id;
+    let spending = Zeroizing::new([[0x81; 32], [0x82; 32]]);
+    let nullifiers = native::prepare_atomic_private_settlement_authorization_inputs_v1(
+        intent,
+        ordinal,
+        &mut plaintext.inputs,
+        &spending,
+    )
+    .unwrap();
+    authorize_payer_inputs(plaintext, &nullifiers, &payer);
+    authorize_output_view_keys(plaintext, [&recipient, &payer, &sponsor]);
+    for output in &mut plaintext.outputs {
+        output.note.commitment = PrivacyCommitmentV1::new([0; 32]);
+        output.note.memo_digest = [0; 32];
+    }
+    let commitments = core::array::from_fn(|slot| plaintext.inputs[slot].commitment);
+    let inputs = native::plan_atomic_private_settlement_initial_inputs_v1(
+        plaintext.pool_id,
+        commitments,
+        *spending,
+    )
+    .unwrap();
+    AtomicPrivateSettlementAuthorizedWalletLegV1::new(plaintext.clone(), inputs)
+}
+
+pub(super) fn complete_for(label: &str) -> Fixture {
+    let mut chain = genesis(label);
+    let mut independent = chain.verifier();
+    let (mut originals, mut manifest) = original_materials(chain.network_id(), 1, 3);
+    let sponsor = KeyPair::from_seed(vec![0x23; 32], Algorithm::Ed25519);
     let intent = manifest.proof_intent();
     let mut terms = Vec::new();
     let mut openings = Vec::new();
@@ -163,31 +210,8 @@ pub(super) fn complete_for(label: &str) -> Fixture {
     let mut payloads = Vec::new();
     for (index, original) in originals.iter_mut().enumerate() {
         let ordinal = u8::try_from(index).unwrap();
+        let owner = authorize_original(&intent, ordinal, original);
         let plaintext = &mut original.plaintext;
-        plaintext.bundle_id = manifest.bundle_id;
-        let spending = Zeroizing::new([[0x81; 32], [0x82; 32]]);
-        let nullifiers = native::prepare_atomic_private_settlement_authorization_inputs_v1(
-            &intent,
-            ordinal,
-            &mut plaintext.inputs,
-            &spending,
-        )
-        .unwrap();
-        authorize_payer_inputs(plaintext, &nullifiers, &payer);
-        authorize_output_view_keys(plaintext, [&recipient, &payer, &sponsor]);
-        for output in &mut plaintext.outputs {
-            output.note.commitment = PrivacyCommitmentV1::new([0; 32]);
-            output.note.memo_digest = [0; 32];
-        }
-        let inputs = core::array::from_fn(|slot| {
-            AtomicPrivateSettlementInputSecretV1::new(
-                spending[slot],
-                u32::try_from(slot).unwrap(),
-                &core::array::from_fn(|level| [0x40 + u8::try_from(level).unwrap(); 32]),
-            )
-            .unwrap()
-        });
-        let owner = AtomicPrivateSettlementAuthorizedWalletLegV1::new(plaintext.clone(), inputs);
         let (_, inspected) =
             native::encode_atomic_private_settlement_reservation_v1(&intent, ordinal, &owner)
                 .unwrap();
@@ -209,13 +233,14 @@ pub(super) fn complete_for(label: &str) -> Fixture {
         statement.network_id = manifest.network_id;
         statement.bundle_id = manifest.bundle_id;
         statement.authority_context_height = manifest.authority_context_height;
+        statement.expiry_height = manifest.expiry_height;
         statement.pool_id = manifest.legs[index].pool_id;
         statement.asset_binding_commitment = manifest.legs[index].asset_binding_commitment;
         statement.audit_policy_digest = manifest.legs[index].audit_policy_digest;
         statement.fee_intent_digest = manifest.fee_intent_digest;
         statement.reimbursement_terms_commitment = manifest.reimbursement_terms_commitment;
         statement.reimbursement_leg_ordinal = manifest.reimbursement_leg_ordinal;
-        statement.nullifiers = nullifiers.to_vec();
+        statement.nullifiers = inspected.nullifiers.to_vec();
         statement.audit_plaintext_commitment = inspected.audit_plaintext_commitment;
         statement.audit_input_commitment = inspected.audit_input_commitment;
         let mut rng = iroha_crypto::rng_from_seed_slice(&[0x50 + ordinal; 32]);
@@ -431,14 +456,43 @@ pub(super) fn complete_for(label: &str) -> Fixture {
 }
 
 pub fn verified_abort(fixture: &Fixture, label: &str) -> VerifiedPrivateSettlementAbort {
+    abort_at(
+        fixture,
+        label,
+        2,
+        PrivateSettlementAbortReasonV1::ParticipantRejected,
+    )
+    .unwrap()
+}
+
+pub(crate) fn abort_at(
+    fixture: &Fixture,
+    label: &str,
+    height: u64,
+    reason: PrivateSettlementAbortReasonV1,
+) -> Result<VerifiedPrivateSettlementAbort, iroha::client::PrivateSettlementReceiptError> {
+    verify_abort_history(
+        fixture,
+        label,
+        &abort_history(fixture, label, height, reason),
+    )
+}
+
+pub(super) fn abort_history(
+    fixture: &Fixture,
+    label: &str,
+    height: u64,
+    reason: PrivateSettlementAbortReasonV1,
+) -> Vec<SumeragiFinalityProof> {
     // Alternative fixture branch at the same independently pinned genesis, not an Abort
     // after a successful settlement. The synthetic outputs do not claim World execution.
-    let mut chain = NativeFinalityFixture::start_with_genesis_extension(
-        label,
-        *Hash::new(label.as_bytes()).as_ref(),
-        Vec::new(),
-    );
-    let mut independent = chain.verifier();
+    let mut chain = genesis(label);
+    let mut history = Vec::new();
+    assert!(height >= 2);
+    while chain.latest().height() + 1 < height {
+        let block = chain.block_with_submitted_work(chain.next_header());
+        history.push(chain.certify(block));
+    }
     let manifest = &fixture.receipt.receipt().manifest;
     assert_eq!(chain.network_id(), manifest.network_id);
     let sponsor = KeyPair::from_seed(vec![0x23; 32], Algorithm::Ed25519);
@@ -450,7 +504,7 @@ pub fn verified_abort(fixture: &Fixture, label: &str) -> VerifiedPrivateSettleme
     )
     .with_instructions([AbortAtomicPrivateSettlementV1::new(
         manifest.clone(),
-        PrivateSettlementAbortReasonV1::ParticipantRejected,
+        reason,
     )]);
     transaction.set_creation_time(Duration::from_millis(header.creation_time_ms - 1));
     let mut builder = BlockBuilder::new(header);
@@ -476,7 +530,22 @@ pub fn verified_abort(fixture: &Fixture, label: &str) -> VerifiedPrivateSettleme
             },
         )
         .unwrap();
-    let authenticated = independent.verify(&chain.certify(block)).unwrap();
+    history.push(chain.certify(block));
+    history
+}
+
+pub(super) fn verify_abort_history(
+    fixture: &Fixture,
+    label: &str,
+    history: &[SumeragiFinalityProof],
+) -> Result<VerifiedPrivateSettlementAbort, iroha::client::PrivateSettlementReceiptError> {
+    let mut independent = genesis(label).verifier();
+    let (terminal, prefix) = history.split_last().expect("original Abort proof");
+    for proof in prefix {
+        independent.verify(proof).unwrap();
+    }
+    let authenticated = independent.verify(terminal).unwrap();
+    let manifest = &fixture.receipt.receipt().manifest;
     let block = authenticated.block();
     let entrypoint = block.network_entrypoint_at(0).unwrap().clone();
     let (index, _) = block.network_output_at(0).unwrap();
@@ -490,5 +559,5 @@ pub fn verified_abort(fixture: &Fixture, label: &str) -> VerifiedPrivateSettleme
         output_proof: block.output_proof(index).unwrap(),
         output,
     };
-    VerifiedPrivateSettlementAbort::verify_recovered(&authenticated, manifest, evidence).unwrap()
+    VerifiedPrivateSettlementAbort::verify_recovered(&authenticated, manifest, evidence)
 }

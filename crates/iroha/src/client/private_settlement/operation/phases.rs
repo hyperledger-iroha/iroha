@@ -104,7 +104,7 @@ pub(super) fn run(
                 &request.0.materials[leg],
             )
         })
-        .map_err(PrivateSettlementError::Protocol)?;
+        .map_err(PrivateSettlementError::from_protocol)?;
         request.manifest_with(&certificates)?;
         return encode(&certificates);
     }
@@ -128,7 +128,7 @@ pub(super) fn run(
                     &availability,
                     &request.0.endpoints,
                 )
-                .map_err(PrivateSettlementError::Protocol)?;
+                .map_err(PrivateSettlementError::from_protocol)?;
         }
         // Every promotion above has joined. Each committee now stages and votes on its own
         // leg; the legs overlap within the bounded leg fan-out and all join before the
@@ -153,7 +153,7 @@ pub(super) fn run(
                     .map(Some)
             }
         })
-        .map_err(PrivateSettlementError::Protocol)?;
+        .map_err(PrivateSettlementError::from_protocol)?;
         let Some(certificates) = recovered else {
             return Ok(None);
         };
@@ -174,7 +174,7 @@ pub(super) fn run(
                 .collect(),
             certificates.clone(),
         )
-        .map_err(PrivateSettlementError::Protocol)?;
+        .map_err(PrivateSettlementError::from_protocol)?;
         return encode(&certificates);
     }
     if phase == COMMIT {
@@ -201,12 +201,12 @@ pub(super) fn run(
                     .map(Some)
             }
         })
-        .map_err(PrivateSettlementError::Protocol)?;
+        .map_err(PrivateSettlementError::from_protocol)?;
         let Some(certificates) = recovered else {
             return Ok(None);
         };
         build_private_settlement_commit_bundle_v1(&barrier, &certificates)
-            .map_err(PrivateSettlementError::Protocol)?;
+            .map_err(PrivateSettlementError::from_protocol)?;
         return encode(&certificates);
     }
     Err(PrivateSettlementError::Binding)

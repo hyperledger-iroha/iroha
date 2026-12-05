@@ -6,7 +6,7 @@ use crate::{
     http_default::DefaultHttpTransport,
 };
 use iroha_data_model::{
-    nexus::PrivateSettlementReceiptV1, sumeragi_finality::SumeragiFinalityProof,
+    nexus::PrivateSettlementAbortReceiptV1, sumeragi_finality::SumeragiFinalityProof,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,9 +17,14 @@ struct World {
     native: NativeFinalityFixture,
     proofs: BTreeMap<u64, SumeragiFinalityProof>,
     carriers: BTreeMap<String, u64>,
-    receipt: Option<PrivateSettlementReceiptV1>,
+    receipt: Option<PrivateSettlementBundleReceiptResponseV1>,
     submissions: usize,
     defer_registration_observation: bool,
+    defer_terminal_observation: bool,
+    hold_finalize: bool,
+    reject_register: bool,
+    reject_finalize: bool,
+    shed_forwarded_register: bool,
 }
 struct Transport(Mutex<World>);
 
@@ -114,6 +119,12 @@ impl Transport {
                     .expect("exact SDK carrier request must decode at the owned transport");
             let transaction = request.transaction;
             let manifest = exact_private_settlement_carrier_v1(&transaction)?.clone();
+            transaction.verify_signature()?;
+            assert_eq!(transaction.payload().authority(), &manifest.sponsor);
+            assert_eq!(
+                transaction.payload().fee_payment,
+                manifest.public_fee_intent
+            );
             world.submissions += 1;
             assert!(
                 !world.carriers.contains_key(&transaction.hash().to_string()),
@@ -121,12 +132,45 @@ impl Transport {
             );
             let header = world.native.next_header();
             let height = header.height().get();
-            if let Executable::Instructions(instructions) = transaction.instructions()
-                && let Some(finalize) = instructions[0]
-                    .as_any()
-                    .downcast_ref::<FinalizeAtomicPrivateSettlementV1>()
+            let Executable::Instructions(instructions) = transaction.instructions() else {
+                panic!("carrier must be a direct instruction")
+            };
+            let rejected;
+            if let Some(finalize) = instructions[0]
+                .as_any()
+                .downcast_ref::<FinalizeAtomicPrivateSettlementV1>()
             {
-                world.receipt = Some(finalize.commit_bundle.clone().into_receipt(height));
+                if world.hold_finalize {
+                    return Err(eyre!("simulated ambiguous Finalize submission"));
+                }
+                assert!(height <= manifest.expiry_height);
+                rejected = world.reject_finalize;
+                if !rejected {
+                    world.receipt = Some(PrivateSettlementBundleReceiptResponseV1::Finalized(
+                        finalize.commit_bundle.clone().into_receipt(height),
+                    ));
+                }
+            } else if let Some(abort) = instructions[0]
+                .as_any()
+                .downcast_ref::<AbortAtomicPrivateSettlementV1>()
+            {
+                assert!(world.receipt.is_none());
+                rejected = (abort.reason == PrivateSettlementAbortReasonV1::Expired)
+                    != (height > manifest.expiry_height);
+                if !rejected {
+                    world.receipt = Some(PrivateSettlementBundleReceiptResponseV1::Aborted(
+                        PrivateSettlementAbortReceiptV1 {
+                            version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+                            bundle_id: manifest.bundle_id,
+                            network_id: manifest.network_id,
+                            manifest_digest: manifest.manifest_digest()?,
+                            reason: abort.reason,
+                            finalized_height: height,
+                        },
+                    ));
+                }
+            } else {
+                rejected = world.reject_register;
             }
             let hash = transaction.hash();
             let mut builder = BlockBuilder::new(header);
@@ -135,7 +179,15 @@ impl Transport {
             block.set_execution_outputs(
                 vec![ExecutionOutputV1::Network(NetworkExecutionOutputV1 {
                     input_index: 0,
-                    result: TransactionResult::new(Ok(Vec::new())),
+                    result: TransactionResult::new(if rejected {
+                        Err(TransactionRejectionReason::LimitCheck(
+                            TransactionLimitError {
+                                reason: "synthetic carrier rejection".into(),
+                            },
+                        ))
+                    } else {
+                        Ok(Vec::new())
+                    }),
                     completions: Vec::new(),
                 })],
                 0,
@@ -155,8 +207,21 @@ impl Transport {
             world.carriers.insert(hash.to_string(), height);
             // Both carriers commit even though the first response is lost. Recovery must
             // authenticate that exact input/output, never create another signed carrier.
-            if world.submissions == 1 {
-                return Err(eyre!("simulated lost Register response"));
+            if world.submissions == 1 && world.shed_forwarded_register {
+                let mut response = json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &iroha_torii_shared::ErrorEnvelope::new(
+                        "private_settlement_overloaded",
+                        "busy",
+                    ),
+                )?;
+                response
+                    .headers_mut()
+                    .insert("retry-after", http::HeaderValue::from_static("1"));
+                return Ok(response);
+            }
+            if world.submissions == 1 || world.defer_terminal_observation {
+                return Err(eyre!("simulated lost carrier response"));
             }
             return json(
                 StatusCode::ACCEPTED,
@@ -169,10 +234,8 @@ impl Transport {
         }
         if path.ends_with("/receipt") {
             let response = match &world.receipt {
-                Some(receipt) => {
-                    PrivateSettlementBundleReceiptResponseV1::Finalized(receipt.clone())
-                }
-                None => PrivateSettlementBundleReceiptResponseV1::Pending {
+                Some(receipt) if !world.defer_terminal_observation => receipt.clone(),
+                _ => PrivateSettlementBundleReceiptResponseV1::Pending {
                     bundle_id: path.split('/').rev().nth(1).unwrap().parse()?,
                 },
             };
@@ -206,6 +269,12 @@ impl Transport {
             if world.defer_registration_observation {
                 return Err(eyre!("simulated Register observation interruption"));
             }
+            if world.defer_terminal_observation
+                && world.receipt.is_some()
+                && *height == world.native.latest().height()
+            {
+                return Err(eyre!("simulated terminal observation interruption"));
+            }
             return json(
                 StatusCode::OK,
                 &norito::json!({ "hash": hash, "scope": "global", "resolved_from": "state", "status": { "kind": "Applied", "block_height": height } }),
@@ -215,7 +284,7 @@ impl Transport {
         let proof = world
             .proofs
             .get(&height)
-            .expect("no unrelated successor block exists");
+            .ok_or_else(|| eyre!("fixture height {height} unavailable"))?;
         Ok(Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "application/x-norito")
@@ -283,13 +352,21 @@ impl SettlementPhases for Phases {
     }
 }
 
-async fn restart_operation(defer_registration_observation: bool) {
+fn restart_fixture(
+    expiry: u64,
+    defer_registration_observation: bool,
+    stop_before_promotion: bool,
+) -> (
+    impl Fn() -> PrivateSettlementOperation,
+    Arc<Transport>,
+    Arc<Phases>,
+) {
     let native = NativeFinalityFixture::start("prepared-private-settlement-operation");
     let verifier = native.verifier();
     let mut client = client_with_base_url(base_url());
     client.network_id = native.network_id();
     client.chain = native.chain_id().parse().unwrap();
-    let (request, certificates) = prepared(&client);
+    let (request, certificates) = prepared_with_expiry(&client, expiry);
     let transport = Arc::new(Transport(Mutex::new(World {
         proofs: BTreeMap::from([(1, native.genesis_proof().clone())]),
         native,
@@ -297,6 +374,11 @@ async fn restart_operation(defer_registration_observation: bool) {
         receipt: None,
         submissions: 0,
         defer_registration_observation,
+        defer_terminal_observation: false,
+        hold_finalize: false,
+        reject_register: false,
+        reject_finalize: false,
+        shed_forwarded_register: false,
     })));
     let client =
         client.with_test_http_transport(DefaultHttpTransport::from_shared(transport.clone()));
@@ -307,24 +389,33 @@ async fn restart_operation(defer_registration_observation: bool) {
         certificates,
         availability_calls: AtomicUsize::new(0),
         promoted: AtomicBool::new(false),
-        stop_before_promotion: AtomicBool::new(true),
+        stop_before_promotion: AtomicBool::new(stop_before_promotion),
     });
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settlement");
-    let finality_path = dir.path().join("finality");
     let finality_key = [54; 32];
-    let open = || {
-        let storage = Arc::new(FileWorkflowStorage::open_or_create(&path).unwrap());
+    let phase_owner = phases.clone();
+    let open = move || {
+        let storage =
+            Arc::new(FileWorkflowStorage::open_or_create(dir.path().join("settlement")).unwrap());
         let finality = Arc::new(
-            FilePrivateSettlementFinality::open(&finality_path, &finality_key, 2 * 1024 * 1024)
-                .unwrap(),
+            FilePrivateSettlementFinality::open(
+                dir.path().join("finality"),
+                &finality_key,
+                2 * 1024 * 1024,
+            )
+            .unwrap(),
         );
         let mut operation = account
             .private_settlement(request.clone(), storage, finality, verifier.clone())
             .unwrap();
-        Arc::get_mut(&mut operation.driver).unwrap().phases = phases.clone();
+        Arc::get_mut(&mut operation.driver).unwrap().phases = phase_owner.clone();
         operation
     };
+    (open, transport, phases)
+}
+
+async fn restart_operation(defer_registration_observation: bool) {
+    let (open, transport, phases) = restart_fixture(100, defer_registration_observation, true);
     let first = open();
     let id = first.id();
     assert!(
@@ -378,7 +469,9 @@ async fn restart_operation(defer_registration_observation: bool) {
         );
         if transport.0.lock().unwrap().submissions == 0 {
             let request = norito::json::from_slice(&body).unwrap();
-            let direct = account
+            let direct = resumed
+                .driver
+                .account
                 .client()
                 .submit_private_settlement_bundle_v1(&request);
             panic!(
@@ -446,4 +539,483 @@ async fn private_settlement_operation_restarts_exact_checkpoint_and_recovers_los
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_unresolved_signed_register_reopens_from_original_file_journal() {
     restart_operation(true).await;
+}
+
+fn interrupted_options() -> PrivateSettlementRunOptions {
+    let mut options = PrivateSettlementRunOptions::default();
+    options.workflow.observation_timeout = Duration::from_millis(100);
+    options.workflow.poll_interval = Duration::from_millis(10);
+    options
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_abort_reopens_lost_register_and_abort_responses_once() {
+    let (open, transport, phases) = restart_fixture(4, true, false);
+    let options = interrupted_options();
+    let reason = PrivateSettlementAbortReasonV1::ParticipantRejected;
+    let fresh = open();
+    assert!(matches!(
+        fresh.abort(reason, &options).await,
+        Err(PrivateSettlementError::Unresolved)
+    ));
+    assert!(fresh.run(&options).await.is_err());
+    assert_eq!(transport.0.lock().unwrap().submissions, 1);
+    // A second handle may be in a different process. Both choices acquire the same file lease.
+    let lease = fresh.storage.acquire_runner(&fresh.action_lease).unwrap();
+    for competing in [
+        open().abort(reason, &options).await,
+        open().run(&options).await,
+    ] {
+        assert!(matches!(
+            competing,
+            Err(PrivateSettlementError::Custody(error)) if error.kind == crate::workflow::WorkflowStorageErrorKind::Busy
+        ));
+    }
+    assert_eq!(transport.0.lock().unwrap().submissions, 1);
+    drop(lease);
+    drop(fresh);
+
+    {
+        let mut world = transport.0.lock().unwrap();
+        world.defer_registration_observation = false;
+        world.defer_terminal_observation = true;
+    }
+    let aborting = open();
+    assert!(aborting.abort(reason, &options).await.is_err());
+    let active = aborting.active_abort().unwrap().unwrap();
+    assert_eq!(active.reason, reason);
+    let journal = active.handle.journal_snapshot().unwrap().unwrap();
+    let tx = journal.steps[0].transaction.as_ref().unwrap();
+    assert_eq!(tx.attempts.len(), 1);
+    let signed =
+        crate::client::workflow_ledger::decode_signed(tx.signed_transaction.as_ref().unwrap())
+            .unwrap();
+    assert_eq!(tx.current_identity(), Some(identity(&signed)));
+    let id = signed.hash();
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    drop(aborting);
+
+    let conflicting = open()
+        .abort(PrivateSettlementAbortReasonV1::AuditUnavailable, &options)
+        .await;
+    assert!(matches!(
+        conflicting,
+        Err(PrivateSettlementError::CarrierConflict)
+    ));
+    transport.0.lock().unwrap().defer_terminal_observation = false;
+    let recovered = open().recover(&options).await.unwrap().outcome.unwrap();
+    let receipt = recovered.abort_receipt().unwrap();
+    assert_eq!(receipt.transaction_hash(), id);
+    assert_eq!(receipt.receipt().reason, reason);
+    assert_eq!(receipt.receipt().finalized_height, 3);
+    for result in [
+        open().abort(reason, &options).await,
+        open().run(&options).await,
+    ] {
+        assert_eq!(
+            result
+                .unwrap()
+                .outcome
+                .abort_receipt()
+                .unwrap()
+                .transaction_hash(),
+            id
+        );
+    }
+    assert_eq!(phases.availability_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_an_outstanding_finalize_excludes_abort_until_verified_expiry() {
+    let expiry = 3;
+    let (open, transport, _) = restart_fixture(expiry, false, false);
+    transport.0.lock().unwrap().hold_finalize = true;
+    let options = interrupted_options();
+    let finalize = open();
+    assert!(finalize.run(&options).await.is_err());
+    assert!(
+        finalize.load().unwrap().unwrap().steps[FINALIZE]
+            .transaction
+            .as_ref()
+            .unwrap()
+            .current_identity()
+            .is_some()
+    );
+    drop(finalize);
+
+    let reason = PrivateSettlementAbortReasonV1::Expired;
+    assert!(matches!(
+        open()
+            .abort(
+                PrivateSettlementAbortReasonV1::ParticipantRejected,
+                &options
+            )
+            .await,
+        Err(PrivateSettlementError::CarrierConflict)
+    ));
+    // At h_e - 1 there is still a height at which Finalize could execute.
+    assert_eq!(
+        transport.0.lock().unwrap().native.latest().height(),
+        expiry - 1
+    );
+    assert!(open().abort(reason, &options).await.is_err());
+    {
+        let mut world = transport.0.lock().unwrap();
+        let stale = world.native.latest().clone();
+        world.proofs.insert(expiry, stale);
+    }
+    assert!(open().abort(reason, &options).await.is_err());
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    {
+        let mut world = transport.0.lock().unwrap();
+        let block = world
+            .native
+            .block_with_submitted_work(world.native.next_header());
+        let boundary = world.native.certify(block);
+        assert_eq!(boundary.height(), expiry);
+        world.proofs.insert(expiry, boundary);
+    }
+    let result = open()
+        .abort(reason, &PrivateSettlementRunOptions::default())
+        .await
+        .unwrap();
+    let abort = result.outcome.abort_receipt().unwrap();
+    assert_eq!(abort.receipt().finalized_height, expiry + 1);
+    assert_eq!(abort.receipt().reason, reason);
+    let id = abort.transaction_hash();
+    let again = open().abort(reason, &options).await.unwrap();
+    assert_eq!(
+        again.outcome.abort_receipt().unwrap().transaction_hash(),
+        id
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 3);
+}
+
+fn advance_tip(transport: &Transport, height: u64) {
+    let mut world = transport.0.lock().unwrap();
+    while world.native.latest().height() < height {
+        let block = world
+            .native
+            .block_with_submitted_work(world.native.next_header());
+        let proof = world.native.certify(block);
+        world.proofs.insert(proof.height(), proof);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_expiry_walk_resumes_after_each_read_budget_before_prepare_quorum() {
+    let expiry = 4;
+    let (open, transport, _) = restart_fixture(expiry, false, true);
+    let options = interrupted_options();
+    assert!(open().run(&options).await.is_err());
+    let original = open().load().unwrap().unwrap();
+    assert!(original.steps[AVAILABILITY].is_done());
+    assert!(!original.steps[PREPARE].is_done());
+    advance_tip(&transport, expiry + 1);
+    let bounded = PrivateSettlementRunOptions {
+        max_finality_proof_reads: 1,
+        ..options
+    };
+    for _ in 2..=expiry {
+        assert!(matches!(
+            open()
+                .abort(PrivateSettlementAbortReasonV1::Expired, &bounded)
+                .await,
+            Err(PrivateSettlementError::ReadBudget)
+        ));
+        assert!(open().active_abort().unwrap().is_none());
+        assert_eq!(transport.0.lock().unwrap().submissions, 0);
+    }
+    let result = open()
+        .abort(PrivateSettlementAbortReasonV1::Expired, &options)
+        .await
+        .unwrap();
+    assert_eq!(
+        result
+            .outcome
+            .abort_receipt()
+            .unwrap()
+            .receipt()
+            .finalized_height,
+        expiry + 2
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_never_registered_expiry_requires_finality_strictly_past_expiry() {
+    let expiry = 4;
+    let ordinary = PrivateSettlementAbortReasonV1::ParticipantRejected;
+    let expired = PrivateSettlementAbortReasonV1::Expired;
+    let options = interrupted_options();
+    for rejected in [false, true] {
+        let (open, transport, phases) = restart_fixture(expiry, false, false);
+        let operation = open();
+        if rejected {
+            transport.0.lock().unwrap().reject_register = true;
+            assert!(operation.run(&options).await.is_err());
+        } else {
+            // Crash after the durable Prepare transcript, before signing Register.
+            let binding = AccountWorkflowContext::new(operation.driver.account.clone())
+                .unwrap()
+                .binding();
+            let journal = checkpoint_with_binding(&phases.request, &phases.certificates, &binding);
+            operation
+                .storage
+                .compare_and_store(&journal.id(), None, &journal.encode_record().unwrap())
+                .unwrap();
+        }
+        drop(operation);
+        let initial = usize::from(rejected);
+        assert!(matches!(
+            open().abort(ordinary, &options).await,
+            Err(PrivateSettlementError::Unresolved)
+        ));
+        for height in [expiry - 1, expiry] {
+            advance_tip(&transport, height);
+            assert!(open().abort(expired, &options).await.is_err());
+            assert!(open().active_abort().unwrap().is_none());
+            assert!(open().recover(&options).await.unwrap().outcome.is_none());
+            assert_eq!(transport.0.lock().unwrap().submissions, initial);
+        }
+        advance_tip(&transport, expiry + 1);
+        let result = open().abort(expired, &options).await.unwrap();
+        let receipt = result.outcome.abort_receipt().unwrap();
+        assert_eq!(receipt.receipt().reason, expired);
+        assert_eq!(receipt.receipt().finalized_height, expiry + 2);
+        assert_eq!(
+            open()
+                .recover(&options)
+                .await
+                .unwrap()
+                .outcome
+                .unwrap()
+                .abort_receipt()
+                .unwrap()
+                .transaction_hash(),
+            receipt.transaction_hash()
+        );
+        assert_eq!(transport.0.lock().unwrap().submissions, initial + 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_ambiguous_register_cannot_authorize_expired_abort() {
+    let (open, transport, _) = restart_fixture(3, true, false);
+    let options = interrupted_options();
+    assert!(open().run(&options).await.is_err());
+    advance_tip(&transport, 4);
+    assert!(
+        open()
+            .abort(PrivateSettlementAbortReasonV1::Expired, &options)
+            .await
+            .is_err()
+    );
+    assert!(open().active_abort().unwrap().is_none());
+    assert_eq!(transport.0.lock().unwrap().submissions, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_ordinary_abort_after_verified_finalize_rejection_checks_known_boundary()
+{
+    let expiry = 5;
+    let reason = PrivateSettlementAbortReasonV1::ParticipantRejected;
+    let options = interrupted_options();
+    for at_boundary in [false, true] {
+        let (open, transport, _) = restart_fixture(expiry, false, false);
+        transport.0.lock().unwrap().reject_finalize = true;
+        assert!(open().run(&options).await.is_err());
+        assert!(open().recover(&options).await.unwrap().outcome.is_none());
+        if at_boundary {
+            advance_tip(&transport, expiry);
+            let prior = open();
+            prior.load().unwrap();
+            prior.ledger.begin_call(8).unwrap();
+            assert!(prior.ledger.expiry_reached(Some(expiry)).await.unwrap());
+            drop(prior);
+            assert!(matches!(
+                open().abort(reason, &options).await,
+                Err(PrivateSettlementError::CarrierConflict)
+            ));
+            assert!(open().active_abort().unwrap().is_none());
+            assert_eq!(transport.0.lock().unwrap().submissions, 2);
+        } else {
+            let result = open().abort(reason, &options).await.unwrap();
+            assert_eq!(
+                result.outcome.abort_receipt().unwrap().receipt().reason,
+                reason
+            );
+            assert_eq!(transport.0.lock().unwrap().submissions, 3);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_rejected_ordinary_abort_recovers_only_the_lost_expired_child() {
+    let expiry = 3;
+    let (open, transport, _) = restart_fixture(expiry, true, false);
+    let options = interrupted_options();
+    let ordinary = PrivateSettlementAbortReasonV1::ParticipantRejected;
+    let expired = PrivateSettlementAbortReasonV1::Expired;
+    assert!(open().run(&options).await.is_err());
+    transport.0.lock().unwrap().defer_registration_observation = false;
+    advance_tip(&transport, expiry); // The SDK has only authenticated Register at height two.
+    assert!(open().abort(ordinary, &options).await.is_err());
+    let rejected = open().recover(&options).await.unwrap();
+    assert!(rejected.outcome.is_none());
+    let original = rejected.progress.unwrap().workflow_id;
+    assert!(transport.0.lock().unwrap().receipt.is_none());
+
+    transport.0.lock().unwrap().defer_terminal_observation = true;
+    assert!(open().abort(expired, &options).await.is_err());
+    let operation = open();
+    let expected = operation
+        .aborts
+        .iter()
+        .find(|child| child.reason == expired)
+        .unwrap()
+        .handle
+        .id();
+    assert_ne!(expected, original);
+    {
+        let mut world = transport.0.lock().unwrap();
+        world.defer_terminal_observation = false;
+        world.receipt = None; // Only the selected child's signed identity can locate execution.
+    }
+    let recovered = open().recover(&options).await.unwrap();
+    assert_eq!(recovered.progress.unwrap().workflow_id, expected);
+    assert_eq!(
+        recovered
+            .outcome
+            .unwrap()
+            .abort_receipt()
+            .unwrap()
+            .receipt()
+            .reason,
+        expired
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 3);
+}
+
+#[tokio::test]
+async fn private_settlement_prepared_admission_is_typed_and_bounds_freshly_signed_retries() {
+    use crate::client::evidence_http_tests::{
+        SnapshotStore, mark_data_model_compatible, respond_with, with_mock_http,
+    };
+    use PrivateSettlementAdmissionError as E;
+    let delay = Some(Duration::from_secs(1));
+    for (status, refusal, attempts) in [
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            E::Overloaded { retry_after: delay },
+            3,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            E::AdmissionPending { retry_after: delay },
+            3,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            E::AccountBusy { retry_after: delay },
+            3,
+        ),
+        (StatusCode::TOO_MANY_REQUESTS, E::SponsorQuotaExceeded, 1),
+        (StatusCode::FORBIDDEN, E::UploadNotAdmissible, 1),
+    ] {
+        let native = NativeFinalityFixture::start("private-settlement-admission");
+        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        // Even a Retry-After on the 429 quota refusal must not trigger another send.
+        let response = Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .header("retry-after", "1")
+            .body(
+                norito::json::to_vec(&iroha_torii_shared::ErrorEnvelope::new(
+                    refusal.to_string(),
+                    "discarded",
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        let mut client = with_mock_http(respond_with(&snapshots, response), |transport| {
+            client_with_base_url(base_url()).with_test_http_transport(transport)
+        });
+        client.network_id = native.network_id();
+        client.chain = native.chain_id().parse().unwrap();
+        client.torii_request_timeout = Duration::from_secs(60);
+        mark_data_model_compatible(&client);
+        let (request, _) = prepared(&client);
+        let legs = request.0.materials.len();
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            FileWorkflowStorage::open_or_create(directory.path().join("journal")).unwrap(),
+        );
+        let finality = Arc::new(
+            FilePrivateSettlementFinality::open(
+                directory.path().join("finality"),
+                &[53; 32],
+                2 * 1024 * 1024,
+            )
+            .unwrap(),
+        );
+        let operation = client
+            .account_client()
+            .unwrap()
+            .private_settlement(request, storage, finality, native.verifier())
+            .unwrap();
+        let start = std::time::Instant::now();
+        let error = operation
+            .run(&PrivateSettlementRunOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, PrivateSettlementError::Admission(actual) if actual == refusal),
+            "{error:?}"
+        );
+        assert!(start.elapsed() >= Duration::from_secs(attempts as u64 - 1));
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), attempts * legs * 4);
+        let mut nonces = BTreeSet::new();
+        let mut by_request = BTreeMap::new();
+        for snapshot in snapshots.iter() {
+            assert!(snapshot.url.path().ends_with("/availability-shares"));
+            let nonce = snapshot
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("x-iroha-nonce"))
+                .unwrap();
+            assert!(nonces.insert(&nonce.1));
+            *by_request
+                .entry((&snapshot.url, &snapshot.body))
+                .or_insert(0) += 1;
+        }
+        assert!(by_request.values().all(|count| *count == attempts));
+    }
+}
+
+#[tokio::test]
+async fn private_settlement_ingress_refusal_cannot_replay_or_disown_a_forwarded_register() {
+    let (open, transport, _) = restart_fixture(100, true, false);
+    transport.0.lock().unwrap().shed_forwarded_register = true;
+    let operation = open();
+    let mut options = PrivateSettlementRunOptions::default();
+    options.workflow.observation_timeout = Duration::from_millis(100);
+    options.workflow.poll_interval = Duration::from_millis(10);
+    assert!(operation.run(&options).await.is_err());
+    let journal = operation.load().unwrap().unwrap();
+    let tx = journal.steps[REGISTER].transaction.as_ref().unwrap();
+    assert_eq!(tx.attempts.last().unwrap().possible_admissions, 1);
+    let identity = tx.current_identity().unwrap();
+    assert_eq!(transport.0.lock().unwrap().submissions, 1);
+    drop(operation);
+    let reopened = open();
+    transport.0.lock().unwrap().defer_registration_observation = false;
+    let recovery = reopened.recover(&options).await.unwrap();
+    assert!(recovery.outcome.is_none());
+    let journal = reopened.load().unwrap().unwrap();
+    let recovered = journal.steps[REGISTER].transaction.as_ref().unwrap();
+    assert_eq!(recovered.current_identity().unwrap(), identity);
+    assert_eq!(transport.0.lock().unwrap().submissions, 1);
 }

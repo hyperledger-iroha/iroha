@@ -7,6 +7,8 @@
 
 use super::*;
 
+pub(super) mod admission;
+pub use admission::PrivateSettlementAdmissionError;
 pub mod finality_custody;
 mod leg_fanout;
 mod operation;
@@ -141,6 +143,30 @@ impl std::fmt::Display for PrivateSettlementAvailabilityQuorumFailureV1 {
 
 impl std::error::Error for PrivateSettlementAvailabilityQuorumFailureV1 {}
 
+// Responses are in roster (or leg) order. Keep the first equally ranked cause.
+fn preferred_admission<'a>(
+    errors: impl Iterator<Item = &'a eyre::Report>,
+) -> Option<PrivateSettlementAdmissionError> {
+    errors
+        .filter_map(eyre::Report::downcast_ref::<PrivateSettlementAdmissionError>)
+        .min_by_key(|error| match error {
+            PrivateSettlementAdmissionError::UploadNotAdmissible => 0,
+            PrivateSettlementAdmissionError::SponsorQuotaExceeded => 1,
+            PrivateSettlementAdmissionError::Overloaded { .. }
+            | PrivateSettlementAdmissionError::AccountBusy { .. }
+            | PrivateSettlementAdmissionError::AdmissionPending { .. } => 2,
+        })
+        .copied()
+}
+
+fn committee_admission<T>(responses: &[Result<T>]) -> Option<PrivateSettlementAdmissionError> {
+    preferred_admission(
+        responses
+            .iter()
+            .filter_map(|response| response.as_ref().err()),
+    )
+}
+
 fn private_settlement_availability_public_code_v1(
     response: &Response<Vec<u8>>,
 ) -> Option<&'static str> {
@@ -167,6 +193,11 @@ fn private_settlement_availability_public_code_v1(
         "route_unavailable",
         "unauthorized",
         "forbidden",
+        "private_settlement_overloaded",
+        "private_settlement_account_busy",
+        "private_settlement_admission_pending",
+        "private_settlement_sponsor_quota_exceeded",
+        "private_settlement_upload_not_admissible",
         "private_settlement_unavailable",
         "private_settlement_invalid_request",
         "private_settlement_phase_rejected",
@@ -220,7 +251,7 @@ fn decode_private_settlement_availability_response_v1(
 
 fn collect_private_settlement_availability_shares_v1(
     authority: &PrivateSettlementCommitteeAuthorityV1,
-    mut request: impl FnMut(usize) -> Result<PrivateSettlementAvailabilityShareResponseV1>,
+    request: impl FnMut(usize) -> Result<PrivateSettlementAvailabilityShareResponseV1>,
 ) -> Result<Vec<PrivateSettlementAvailabilityShareV1>> {
     let roster_len = PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1;
     if authority.validators.len() != roster_len {
@@ -230,8 +261,10 @@ fn collect_private_settlement_availability_shares_v1(
     }
     let mut shares = Vec::with_capacity(roster_len);
     let mut failures = Vec::with_capacity(roster_len);
-    for index in 0..roster_len {
-        let response = match request(index) {
+    let responses: [_; PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1] = std::array::from_fn(request);
+    let admission = committee_admission(&responses);
+    for (index, response) in responses.into_iter().enumerate() {
+        let response = match response {
             Ok(response) => response,
             Err(error) => {
                 let cause = error
@@ -250,6 +283,9 @@ fn collect_private_settlement_availability_shares_v1(
         shares.push(response.share);
     }
     if shares.len() < usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
+        if let Some(cause) = admission {
+            return Err(cause.into());
+        }
         return Err(eyre!(PrivateSettlementAvailabilityQuorumFailureV1 {
             valid_shares: shares.len(),
             failures,
@@ -1282,13 +1318,6 @@ impl Client {
             .map_err(|_| eyre!("{context}: invalid JSON response"))
     }
 
-    fn send_private_settlement_builder_v1(
-        &self,
-        builder: DefaultRequestBuilder,
-    ) -> Result<Response<Vec<u8>>> {
-        self.send_builder(builder.max_response_bytes(PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1))
-    }
-
     /// Read the redacted APS state commitment from this exact test-network validator.
     ///
     /// The route and this method are compiled only for the feature-isolated
@@ -1307,10 +1336,11 @@ impl Client {
             &self.torii_url,
             "v1/nexus/private-settlements/test-network/state-commitment",
         );
-        let response = self.send_private_settlement_builder_v1(
-            self.operator_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .operator_signed_request(HttpMethod::GET, url.clone(), Vec::new())?
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let cache_control = response
             .headers()
             .get("cache-control")
@@ -1353,7 +1383,7 @@ impl Client {
         material: &PrivateSettlementProvisionalLegMaterialV1,
     ) -> Result<PrivateSettlementAvailabilityShareResponseV1> {
         let body = self.encode_private_settlement_availability_request_v1(material)?;
-        self.send_private_settlement_availability_request_v1(endpoint, material, body)
+        self.send_private_settlement_availability_request_v1(endpoint, material, &body)
     }
 
     // Encoding is independent of endpoint identity. One committee can share this exact
@@ -1381,20 +1411,29 @@ impl Client {
         &self,
         endpoint: &Url,
         material: &PrivateSettlementProvisionalLegMaterialV1,
-        body: Vec<u8>,
+        body: &[u8],
     ) -> Result<PrivateSettlementAvailabilityShareResponseV1> {
         let url = join_torii_url(
             endpoint,
             "v1/nexus/private-settlements/legs/availability-shares",
         );
         let response = self
-            .send_private_settlement_builder_v1(
-                self.account_signed_request(HttpMethod::POST, url, body)
+            .send_private_settlement_builder_v1(|| {
+                Ok(self
+                    .account_signed_request(HttpMethod::POST, url.clone(), body.to_vec())
                     .map_err(|_| eyre!(PrivateSettlementAvailabilityFailureV1::RequestSigning))?
                     .header("Content-Type", APPLICATION_JSON)
-                    .header("Accept", APPLICATION_JSON),
-            )
-            .map_err(|error| eyre!(PrivateSettlementAvailabilityFailureV1::transport(&error)))?;
+                    .header("Accept", APPLICATION_JSON))
+            })
+            .map_err(|error| {
+                if error.is::<PrivateSettlementAdmissionError>()
+                    || error.is::<PrivateSettlementAvailabilityFailureV1>()
+                {
+                    error
+                } else {
+                    eyre!(PrivateSettlementAvailabilityFailureV1::transport(&error))
+                }
+            })?;
         let decoded = decode_private_settlement_availability_response_v1(&response)?;
         validate_availability_share_v1(
             &decoded.share,
@@ -1422,8 +1461,9 @@ impl Client {
     /// # Errors
     ///
     /// Fails if endpoint ordering is invalid or fewer than three exact shares
-    /// can be verified. Quorum failures include the valid-share count, required
-    /// quorum, and a bounded failure category for each failed zero-based roster index.
+    /// can be verified. When admission prevents quorum, the typed refusal is returned.
+    /// Other quorum failures include the valid-share count, required quorum and a
+    /// bounded failure category for each failed zero-based roster index.
     /// HTTP failures include status and a recognized public rejection code when
     /// available; request contents, endpoint URLs and raw error bodies are omitted.
     pub fn certify_private_settlement_leg_availability_v1(
@@ -1441,7 +1481,7 @@ impl Client {
             self.send_private_settlement_availability_request_v1(
                 &committee_endpoints[index],
                 material,
-                body.clone(),
+                &body,
             )
         })?;
         let mut responses = responses.into_iter();
@@ -1500,11 +1540,12 @@ impl Client {
             endpoint,
             "v1/nexus/private-settlements/phases/prepare-votes",
         );
-        let response = self.send_private_settlement_builder_v1(
-            self.account_signed_request(HttpMethod::POST, url, body)?
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .account_signed_request(HttpMethod::POST, url.clone(), body.clone())?
                 .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded: PrivateSettlementPhaseVoteResponseV1 =
             Self::decode_private_settlement_response_v1(
                 &response,
@@ -1545,11 +1586,12 @@ impl Client {
         let body = norito::json::to_vec(&request)
             .wrap_err("failed to encode private-settlement phase certificate")?;
         let url = join_torii_url(endpoint, "v1/nexus/private-settlements/phases/certificates");
-        let response = self.send_private_settlement_builder_v1(
-            self.account_signed_request(HttpMethod::POST, url, body)?
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .account_signed_request(HttpMethod::POST, url.clone(), body.clone())?
                 .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded: PrivateSettlementPhaseCertificateResponseV1 =
             Self::decode_private_settlement_response_v1(
                 &response,
@@ -1629,6 +1671,7 @@ impl Client {
                 payload_digest,
             )
         })?;
+        let admission = committee_admission(&responses);
         for response in responses {
             let response = match response {
                 Ok(response) => response,
@@ -1668,6 +1711,9 @@ impl Client {
             valid_responses += 1;
         }
         if valid_responses < usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
+            if let Some(cause) = admission {
+                return Err(cause.into());
+            }
             return Err(eyre!(
                 "private-settlement phase recovery requires three valid committee responses"
             ));
@@ -1835,6 +1881,7 @@ impl Client {
         })?;
         let mut votes = Vec::with_capacity(authority.validators.len());
         let mut responders = Vec::with_capacity(authority.validators.len());
+        let admission = committee_admission(&responses);
         for (index, response) in responses.into_iter().enumerate() {
             let Ok(response) = response else {
                 continue;
@@ -1847,7 +1894,8 @@ impl Client {
             votes.push(response.vote);
             responders.push(index);
         }
-        let selected = canonical_phase_vote_quorum_v1(&votes)?;
+        let selected = canonical_phase_vote_quorum_v1(&votes)
+            .map_err(|error| admission.map_or(error, eyre::Report::new))?;
         let certificate = if let Some(certificate) = recovered {
             validate_phase_certificate_v1(&certificate, &body, ordinal, authority)?;
             certificate
@@ -1866,6 +1914,9 @@ impl Client {
             )?;
             Ok(())
         })?;
+        if let Some(cause) = committee_admission(&persisted) {
+            return Err(cause.into());
+        }
         for result in persisted {
             result?;
         }
@@ -2056,11 +2107,12 @@ impl Client {
         let body = norito::json::to_vec(&request)
             .wrap_err("failed to encode private-settlement Commit request")?;
         let url = join_torii_url(endpoint, "v1/nexus/private-settlements/phases/commit-votes");
-        let response = self.send_private_settlement_builder_v1(
-            self.account_signed_request(HttpMethod::POST, url, body)?
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .account_signed_request(HttpMethod::POST, url.clone(), body.clone())?
                 .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded: PrivateSettlementPhaseVoteResponseV1 =
             Self::decode_private_settlement_response_v1(
                 &response,
@@ -2162,6 +2214,7 @@ impl Client {
                 authority,
             )
         })?;
+        let admission = committee_admission(&responses);
         for (index, response) in responses.into_iter().enumerate() {
             let Ok(response) = response else {
                 continue;
@@ -2174,7 +2227,8 @@ impl Client {
             votes.push(response.vote);
             responders.push(index);
         }
-        let selected = canonical_phase_vote_quorum_v1(&votes)?;
+        let selected = canonical_phase_vote_quorum_v1(&votes)
+            .map_err(|error| admission.map_or(error, eyre::Report::new))?;
         let certificate = if let Some(certificate) = recovered {
             validate_phase_certificate_v1(&certificate, &body, ordinal, authority)?;
             certificate
@@ -2193,6 +2247,9 @@ impl Client {
             )?;
             Ok(())
         })?;
+        if let Some(cause) = committee_admission(&persisted) {
+            return Err(cause.into());
+        }
         for result in persisted {
             result?;
         }
@@ -2619,11 +2676,12 @@ impl Client {
         let body = norito::json::to_vec(request)
             .wrap_err("failed to encode private-settlement leg upload")?;
         let url = join_torii_url(endpoint, "v1/nexus/private-settlements/legs");
-        let response = self.send_private_settlement_builder_v1(
-            self.account_signed_request(HttpMethod::POST, url, body)?
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .account_signed_request(HttpMethod::POST, url.clone(), body.clone())?
                 .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded: PrivateSettlementLegUploadResponseV1 =
             Self::decode_private_settlement_response_v1(
                 &response,
@@ -2745,8 +2803,8 @@ impl Client {
             let n = material.committee_authority.validators.len();
             let required = n - (n - 1) / 3;
             let mut promoted = 0;
-            let mut first_failure = None;
-            let mut failed = Vec::with_capacity(n);
+            let mut failures = Vec::with_capacity(n);
+            let mut rehydratable = Vec::with_capacity(n);
             let uploaded = collect_private_settlement_committee_responses_v1(|index| {
                 self.upload_private_settlement_leg_to_v1(&endpoints[index], &request)
             })?;
@@ -2757,18 +2815,22 @@ impl Client {
                         responses.push(response);
                     }
                     Err(error) => {
-                        failed.push(index);
-                        first_failure.get_or_insert(error);
+                        // Missing original material can be repaired. Admission refusals
+                        // have their own retry rules and cannot establish missing custody.
+                        if !error.is::<PrivateSettlementAdmissionError>() {
+                            rehydratable.push(index);
+                        }
+                        failures.push(error);
                     }
                 }
             }
-            if promoted < required {
+            if promoted < required && promoted + rehydratable.len() >= required {
                 // A returned replica may have missed the original provisional upload.
                 // Rehydrate only failed endpoints, with the exact original material,
                 // at most once per replica in this call. A verified new share confirms
                 // its identity/custody but is never selected into a new certificate.
                 let rehydrated = collect_private_settlement_committee_responses_v1(|index| {
-                    if !failed.contains(&index) {
+                    if !rehydratable.contains(&index) {
                         return Ok(None);
                     }
                     let endpoint = &endpoints[index];
@@ -2780,13 +2842,24 @@ impl Client {
                     self.upload_private_settlement_leg_to_v1(endpoint, &request)
                         .map(Some)
                 })?;
-                for response in rehydrated.into_iter().flatten().flatten() {
-                    promoted += 1;
-                    responses.push(response);
+                for result in rehydrated {
+                    match result {
+                        Ok(Some(response)) => {
+                            promoted += 1;
+                            responses.push(response);
+                        }
+                        Err(error) => failures.push(error),
+                        Ok(None) => {}
+                    }
                 }
             }
             if promoted < required {
-                let error = first_failure
+                if let Some(cause) = preferred_admission(failures.iter()) {
+                    return Err(cause.into());
+                }
+                let error = failures
+                    .into_iter()
+                    .next()
                     .unwrap_or_else(|| eyre!("private-settlement promotion has no quorum"));
                 return Err(error).wrap_err(format!("private-settlement promotion acknowledgements unavailable ({promoted}/{required})"));
             }
@@ -2807,10 +2880,11 @@ impl Client {
     ) -> Result<PrivateSettlementLegStatusResponseV1> {
         let path = private_settlement_resource_path_v1("legs", &payload_digest, "/status");
         let url = join_torii_url(&self.torii_url, &path);
-        let response = self.send_private_settlement_builder_v1(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .account_signed_request(HttpMethod::GET, url.clone(), Vec::new())?
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded = Self::decode_private_settlement_response_v1(
             &response,
             "private-settlement leg status failed",
@@ -2837,10 +2911,11 @@ impl Client {
         let path =
             private_settlement_resource_path_v1("legs", &payload_digest, "/phase-certificates");
         let url = join_torii_url(endpoint, &path);
-        let response = self.send_private_settlement_builder_v1(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .account_signed_request(HttpMethod::GET, url.clone(), Vec::new())?
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded = Self::decode_private_settlement_response_v1(
             &response,
             "private-settlement phase-certificate recovery failed",
@@ -2877,10 +2952,11 @@ impl Client {
     ) -> Result<PrivateSettlementCommitteeProofResponseV1> {
         let path = private_settlement_resource_path_v1("legs", &payload_digest, "/committee-proof");
         let url = join_torii_url(&self.torii_url, &path);
-        let response = self.send_private_settlement_builder_v1(
-            self.identity_signed_request(validator_key, HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .identity_signed_request(validator_key, HttpMethod::GET, url.clone(), Vec::new())?
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded = Self::decode_private_settlement_response_v1(
             &response,
             "private-settlement committee proof fetch failed",
@@ -2924,11 +3000,17 @@ impl Client {
             .wrap_err("failed to encode private-settlement auditor capsule request")?;
         let path = private_settlement_resource_path_v1("legs", &payload_digest, "/audit-capsule");
         let url = join_torii_url(endpoint, &path);
-        let response = self.send_private_settlement_builder_v1(
-            self.identity_signed_request_with_signer(auditor_signer, HttpMethod::POST, url, body)?
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .identity_signed_request_with_signer(
+                    auditor_signer,
+                    HttpMethod::POST,
+                    url.clone(),
+                    body.clone(),
+                )?
                 .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded = Self::decode_private_settlement_response_v1(
             &response,
             "private-settlement auditor capsule fetch failed",
@@ -2986,6 +3068,7 @@ impl Client {
                 auditor_signer,
             )
         })?;
+        let admission = committee_admission(&responses);
         for (endpoint_index, response) in responses.into_iter().enumerate() {
             let Ok(response) = response else {
                 continue;
@@ -3012,6 +3095,7 @@ impl Client {
             });
         }
         select_private_settlement_authenticated_quorum_v1(expected_authority, candidates)
+            .map_err(|error| admission.map_or(error, eyre::Report::new))
     }
 
     /// Fetch one authority-pinned committee-quorum auditor view.
@@ -3136,11 +3220,17 @@ impl Client {
             .wrap_err("failed to encode private-settlement auditor approval")?;
         let path = private_settlement_resource_path_v1("legs", &payload_digest, "/audit-approvals");
         let url = join_torii_url(endpoint, &path);
-        let response = self.send_private_settlement_builder_v1(
-            self.identity_signed_request_with_signer(auditor_signer, HttpMethod::POST, url, body)?
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .identity_signed_request_with_signer(
+                    auditor_signer,
+                    HttpMethod::POST,
+                    url.clone(),
+                    body.clone(),
+                )?
                 .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded: PrivateSettlementAuditApprovalResponseV1 =
             Self::decode_private_settlement_response_v1(
                 &response,
@@ -3197,6 +3287,7 @@ impl Client {
                 request,
             )
         })?;
+        let admission = committee_admission(&responses);
         for (endpoint_index, response) in responses.into_iter().enumerate() {
             let Ok(response) = response else {
                 continue;
@@ -3216,6 +3307,7 @@ impl Client {
             });
         }
         select_private_settlement_authenticated_quorum_v1(expected_authority, candidates)
+            .map_err(|error| admission.map_or(error, eyre::Report::new))
     }
 
     /// Submit one approval to an authority-pinned four-validator committee.
@@ -3332,10 +3424,13 @@ impl Client {
         let body = norito::json::to_vec(request)
             .wrap_err("failed to encode private-settlement bundle carrier")?;
         let url = join_torii_url(&self.torii_url, "v1/nexus/private-settlements/bundles");
-        let response = self.send_private_settlement_builder_v1(
+        // This route forwards to ordinary transaction ingress. An HTTP refusal
+        // cannot prove the signed carrier never reached it. Its workflow owns replay.
+        let response = self.send_builder(
             self.account_signed_request(HttpMethod::POST, url, body)?
                 .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
+                .header("Accept", APPLICATION_JSON)
+                .max_response_bytes(PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1),
         )?;
         let decoded: PrivateSettlementBundleSubmitResponseV1 =
             Self::decode_private_settlement_accepted_response_v1(
@@ -3359,10 +3454,11 @@ impl Client {
     ) -> Result<PrivateSettlementBundleStatusResponseV1> {
         let path = private_settlement_resource_path_v1("bundles", &bundle_id, "");
         let url = join_torii_url(&self.torii_url, &path);
-        let response = self.send_private_settlement_builder_v1(
-            self.request_without_iroha_identity_auth(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .request_without_iroha_identity_auth(HttpMethod::GET, url.clone())
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded = Self::decode_private_settlement_response_v1(
             &response,
             "private-settlement bundle status failed",
@@ -3382,10 +3478,11 @@ impl Client {
     ) -> Result<PrivateSettlementBundleReceiptResponseV1> {
         let path = private_settlement_resource_path_v1("bundles", &bundle_id, "/receipt");
         let url = join_torii_url(&self.torii_url, &path);
-        let response = self.send_private_settlement_builder_v1(
-            self.request_without_iroha_identity_auth(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .request_without_iroha_identity_auth(HttpMethod::GET, url.clone())
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded = Self::decode_private_settlement_response_v1(
             &response,
             "private-settlement bundle receipt failed",
@@ -5760,6 +5857,103 @@ mod tests {
             error.to_string(),
             "private-settlement availability endpoint identity is substituted at roster[3]"
         );
+    }
+
+    #[test]
+    fn admission_refusals_survive_prepare_commit_and_recovery_quorum_collection() {
+        let client = client_with_base_url(base_url());
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let leg = &barrier.manifest.legs[0];
+        let (authority, _) = finalization_authority_v1(leg.route, 0);
+        let endpoints = committee_endpoint_fixture_v1();
+        let requests: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        let response = Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header("Content-Type", APPLICATION_JSON)
+            .body(
+                norito::json::to_vec(&ErrorEnvelope::new(
+                    "private_settlement_account_busy",
+                    "busy",
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        with_mock_http(respond_with(&requests, response), |transport| {
+            let client = client.clone().with_test_http_transport(transport);
+            for error in [
+                client
+                    .certify_private_settlement_prepare_v1(
+                        &endpoints,
+                        &barrier.manifest,
+                        leg.payload_digest,
+                        &authority,
+                    )
+                    .unwrap_err(),
+                client
+                    .certify_private_settlement_commit_v1(
+                        &endpoints,
+                        leg.payload_digest,
+                        &barrier,
+                        &authority,
+                    )
+                    .unwrap_err(),
+                client
+                    .recover_private_settlement_prepare_certificate_v1(
+                        &endpoints,
+                        &barrier.manifest,
+                        leg.payload_digest,
+                        &authority,
+                    )
+                    .unwrap_err(),
+                client
+                    .recover_private_settlement_commit_certificate_v1(
+                        &endpoints,
+                        leg.payload_digest,
+                        &barrier,
+                        &authority,
+                    )
+                    .unwrap_err(),
+            ] {
+                assert_eq!(
+                    error.downcast_ref(),
+                    Some(&PrivateSettlementAdmissionError::AccountBusy { retry_after: None })
+                );
+            }
+        });
+        assert_eq!(requests.lock().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn admission_refusals_surface_only_when_availability_quorum_fails() {
+        use PrivateSettlementAdmissionError::{
+            AccountBusy, SponsorQuotaExceeded, UploadNotAdmissible,
+        };
+        let (authority, keys, _) = phase_fixture_v1();
+        let shares = availability_shares_v1(&authority, &keys);
+        let busy = AccountBusy { retry_after: None };
+        let available = collect_private_settlement_availability_shares_v1(&authority, |index| {
+            if index == 2 {
+                Err(UploadNotAdmissible.into())
+            } else {
+                Ok(availability_response_fixture_v1(shares[index].clone()))
+            }
+        })
+        .unwrap();
+        assert_eq!(available.len(), 3);
+        for expected in [busy, SponsorQuotaExceeded, UploadNotAdmissible] {
+            let error =
+                collect_private_settlement_availability_shares_v1(
+                    &authority,
+                    |index| match index {
+                        0 => Err(eyre!("validator unavailable")),
+                        1 => Err(busy.into()),
+                        2 => Err(expected.into()),
+                        _ => Ok(availability_response_fixture_v1(shares[index].clone())),
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&expected));
+        }
     }
 
     #[test]

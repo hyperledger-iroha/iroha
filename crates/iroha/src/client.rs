@@ -82,8 +82,8 @@ pub use payment_return::{
 };
 pub use private_settlement::{
     FilePrivateSettlementFinality, MAX_PRIVATE_SETTLEMENT_FINALITY_BYTES,
-    PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1, PrivateSettlementError,
-    PrivateSettlementFinalityStorageError, PrivateSettlementOperation,
+    PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1, PrivateSettlementAdmissionError,
+    PrivateSettlementError, PrivateSettlementFinalityStorageError, PrivateSettlementOperation,
     PrivateSettlementReceiptError, PrivateSettlementRecovery, PrivateSettlementRequest,
     PrivateSettlementResult, PrivateSettlementRunOptions, VerifiedPrivateSettlementAbort,
     VerifiedPrivateSettlementOutcome, VerifiedPrivateSettlementReceipt,

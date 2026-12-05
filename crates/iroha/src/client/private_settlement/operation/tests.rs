@@ -38,10 +38,21 @@ pub(super) fn prepared(
     PrivateSettlementRequest,
     Vec<PrivateSettlementSidecarAvailabilityV1>,
 ) {
+    prepared_with_expiry(client, 100)
+}
+
+fn prepared_with_expiry(
+    client: &Client,
+    expiry_height: u64,
+) -> (
+    PrivateSettlementRequest,
+    Vec<PrivateSettlementSidecarAvailabilityV1>,
+) {
     let (template, _) =
         fixtures::availability_material_fixture_v1(&client.network_id, &client.account);
     let mut manifest = template.manifest.clone();
     manifest.authority_context_height = 1;
+    manifest.expiry_height = expiry_height;
     let mut materials = (0..2)
         .map(|index| {
             let ordinal = u8::try_from(index).expect("two-leg fixture index fits u8");
@@ -74,6 +85,7 @@ pub(super) fn prepared(
         statement.leg_ordinal = ordinal;
         statement.route = leg.route;
         statement.authority_context_height = manifest.authority_context_height;
+        statement.expiry_height = expiry_height;
         statement.pool_id = leg.pool_id;
         statement.asset_binding_commitment = leg.asset_binding_commitment;
         statement.old_root = delta.old_root;
@@ -205,7 +217,14 @@ pub(super) fn checkpoint(
         network: request.manifest().network_id.to_string(),
         authority: "test-sponsor".into(),
     };
-    let mut journal = WorkflowJournalV1::new(&request.plan(), &binding, 1).unwrap();
+    checkpoint_with_binding(request, certificates, &binding)
+}
+fn checkpoint_with_binding(
+    request: &PrivateSettlementRequest,
+    certificates: &[PrivateSettlementSidecarAvailabilityV1],
+    binding: &WorkflowBindingV1,
+) -> WorkflowJournalV1 {
+    let mut journal = WorkflowJournalV1::new(&request.plan(), binding, 1).unwrap();
     complete_round(
         &mut journal,
         AVAILABILITY,
@@ -518,7 +537,7 @@ async fn private_settlement_receipt_locator_recovers_only_successful_matching_fi
             finality,
         );
         ledger.begin_call(2).unwrap();
-        let recovered = ledger.recover_business(&journal).await;
+        let recovered = ledger.recover_business(&journal, None).await;
         if rejected {
             assert!(matches!(recovered, Err(PrivateSettlementError::Binding)));
         } else {
@@ -682,6 +701,96 @@ fn private_settlement_promotion_refuses_substituted_upload_identity_before_prepa
             requests.iter().all(|r| r.url.path().ends_with("/legs")
                 || r.url.path().ends_with("/availability-shares")),
             "all invalid upload acknowledgements must leave Prepare unrequested"
+        );
+    }
+}
+
+#[test]
+fn admission_refusals_do_not_rehydrate_ineligible_replicas_or_hide_a_quorum() {
+    use crate::client::evidence_http_tests::with_mock_http;
+    use iroha_torii_shared::private_settlement_api::PrivateSettlementLegUploadDispositionV1;
+    let client = client_with_base_url(base_url());
+    let (request, certificates) = prepared(&client);
+    let legs = request.materials().len();
+    // Exercise a refusal alongside quorum, below quorum, and first seen in rehydration.
+    for (refusals, during_rehydration) in [(1, false), (2, false), (2, true)] {
+        let endpoints = request.0.endpoints[0].clone();
+        let counts = Arc::new(Mutex::new((0, 0)));
+        let observed = counts.clone();
+        let result = with_mock_http(
+            move |http| {
+                let index = endpoints
+                    .iter()
+                    .position(|endpoint| endpoint.host_str() == http.url.host_str())
+                    .unwrap();
+                let rehydrating = http.url.path().ends_with("/availability-shares");
+                if rehydrating {
+                    observed.lock().unwrap().1 += 1;
+                    assert!(during_rehydration && index < refusals);
+                } else {
+                    assert!(http.url.path().ends_with("/legs"));
+                    observed.lock().unwrap().0 += 1;
+                }
+                let (status, body) = if index >= refusals {
+                    let upload: PrivateSettlementLegUploadRequestV1 =
+                        norito::json::from_slice(&http.body)?;
+                    (
+                        200,
+                        norito::json::to_vec(&PrivateSettlementLegUploadResponseV1 {
+                            bundle_id: upload.manifest.bundle_id,
+                            payload_digest: upload.payload.availability.body.payload_digest,
+                            leg_ordinal: upload.payload.statement.leg_ordinal,
+                            disposition: PrivateSettlementLegUploadDispositionV1::AlreadyStored,
+                            lifecycle: PrivateSettlementLifecycleDtoV1::Collecting,
+                        })?,
+                    )
+                } else if during_rehydration && !rehydrating {
+                    (503, Vec::new())
+                } else {
+                    let (status, code) = if index + 1 == refusals {
+                        (403, "private_settlement_upload_not_admissible")
+                    } else {
+                        (503, "private_settlement_overloaded")
+                    };
+                    (
+                        status,
+                        norito::json::to_vec(&ErrorEnvelope::new(code, "refused"))?,
+                    )
+                };
+                Ok(Response::builder()
+                    .status(status)
+                    .header("Content-Type", APPLICATION_JSON)
+                    .body(body)?)
+            },
+            |transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(transport)
+                    .promote_private_settlement_legs_v1(
+                        request.materials(),
+                        &certificates,
+                        &request.0.endpoints,
+                    )
+            },
+        );
+        if refusals == 1 {
+            assert_eq!(result.unwrap().len(), 3 * legs);
+        } else {
+            assert_eq!(
+                result.unwrap_err().downcast_ref(),
+                Some(&PrivateSettlementAdmissionError::UploadNotAdmissible)
+            );
+        }
+        assert_eq!(
+            *counts.lock().unwrap(),
+            (
+                4 * legs,
+                if during_rehydration {
+                    refusals * legs
+                } else {
+                    0
+                }
+            )
         );
     }
 }

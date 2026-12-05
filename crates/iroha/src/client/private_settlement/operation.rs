@@ -17,6 +17,7 @@ use iroha_data_model::{
 };
 use std::sync::{Arc, Mutex};
 
+mod abort;
 mod observation;
 mod phases;
 use observation::SettlementLedger;
@@ -27,6 +28,7 @@ const PREPARE: usize = 1;
 const REGISTER: usize = 2;
 const COMMIT: usize = 3;
 const FINALIZE: usize = 4;
+const ABORT: usize = 5;
 // 255 fixed-shape BLS certificates fit well below this original transcript ceiling.
 // The exact maximum-size fixture is the contract; restricted materials never enter it.
 const CERTIFICATE_TRANSCRIPT_BYTES: u32 = 1_048_576;
@@ -211,26 +213,33 @@ impl Default for PrivateSettlementRunOptions {
 pub struct PrivateSettlementResult {
     /// Independently authenticated settlement or successful Abort of the original intent.
     pub outcome: VerifiedPrivateSettlementOutcome,
-    /// Durable phase and carrier state; completion never rewrites a rejected carrier as Applied.
+    /// Progress of the selected carrier workflow (the reason-bound child for a local Abort).
+    /// Its identity and actual carrier state are retained even on external business completion.
     pub progress: WorkflowProgressV1,
 }
 /// Read-only recovery, which never signs, certifies, uploads or submits.
 #[derive(Debug)]
 pub struct PrivateSettlementRecovery {
-    /// Existing durable workflow state, when one was created.
+    /// Existing durable progress of the selected carrier workflow, when one was created.
     pub progress: Option<WorkflowProgressV1>,
     /// Original terminal outcome only after fresh independent finality verification.
     pub outcome: Option<VerifiedPrivateSettlementOutcome>,
 }
-/// A retryable observation, journal, or independently retained request failure.
+/// An observation, journal, policy or independently retained request failure.
 #[derive(Debug, thiserror::Error)]
 pub enum PrivateSettlementError {
     /// The request, checkpoint, account or trusted root was substituted.
     #[error("private settlement binding mismatch")]
     Binding,
+    /// Another terminal carrier choice is already durable for this operation.
+    #[error("private settlement already selected a conflicting carrier")]
+    CarrierConflict,
     /// Existing typed workflow failure, including progress and ambiguous writes.
     #[error(transparent)]
     Workflow(#[from] WorkflowError),
+    /// Typed Torii refusal, including policy decisions and exhausted admission retries.
+    #[error(transparent)]
+    Admission(#[from] PrivateSettlementAdmissionError),
     /// Original phase worker lease is busy or unavailable; no ledger failure is inferred.
     #[error("private settlement original phase custody unavailable")]
     Custody(#[source] crate::workflow::WorkflowStorageError),
@@ -268,14 +277,25 @@ pub enum PrivateSettlementError {
     #[error("private settlement synchronization unavailable")]
     Synchronization,
 }
+impl PrivateSettlementError {
+    fn from_protocol(error: eyre::Report) -> Self {
+        match error.downcast::<PrivateSettlementAdmissionError>() {
+            Ok(refusal) => Self::Admission(refusal),
+            Err(error) => Self::Protocol(error),
+        }
+    }
+}
+
 fn failure(error: &PrivateSettlementError) -> StepFailure {
     let code = match error {
+        PrivateSettlementError::Admission(refusal) => refusal.workflow_code(),
         PrivateSettlementError::Binding
         | PrivateSettlementError::Receipt(_)
         | PrivateSettlementError::FinalityStorage(PrivateSettlementFinalityStorageError::Binding) => {
             WorkflowErrorCode::BindingMismatch
         }
-        PrivateSettlementError::FinalityStorage(
+        PrivateSettlementError::CarrierConflict
+        | PrivateSettlementError::FinalityStorage(
             PrivateSettlementFinalityStorageError::Conflict,
         ) => WorkflowErrorCode::JournalConflict,
         _ => WorkflowErrorCode::LocalResourceUnavailable,
@@ -331,6 +351,9 @@ fn transcript<T: norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'d
 /// Cancellation retains that lease and its permit; recovery reads the original state first.
 pub struct PrivateSettlementOperation {
     handle: WorkflowHandle,
+    aborts: Vec<abort::AbortWorkflow>,
+    storage: Arc<dyn WorkflowStorage>,
+    action_lease: WorkflowId,
     driver: Arc<SettlementDriver>,
     ledger: Arc<SettlementLedger>,
     call: tokio::sync::Mutex<()>,
@@ -399,12 +422,18 @@ impl AccountClient {
             state,
         });
         let engine = WorkflowEngine::new(
-            storage,
+            storage.clone(),
             account,
             ledger.clone(),
             Arc::new(SystemWorkflowClock::new()),
         );
         Ok(PrivateSettlementOperation {
+            aborts: abort::workflows(&engine, &plan)?,
+            action_lease: WorkflowId::from_bytes(domain_digest(
+                b"iroha:private-settlement:carrier-choice:v1\0",
+                &[workflow.as_bytes()],
+            )),
+            storage,
             handle: engine.workflow(plan)?,
             driver,
             ledger,
@@ -432,32 +461,88 @@ impl PrivateSettlementOperation {
         &self,
         options: &PrivateSettlementRunOptions,
     ) -> std::result::Result<PrivateSettlementResult, PrivateSettlementError> {
+        self.execute(None, options).await
+    }
+
+    /// Submit or resume a sponsor-paid Abort with the original availability-complete manifest.
+    ///
+    /// An ordinary Abort requires verified registration and excludes a live Finalize.
+    /// An Expired Abort requires global finality through expiry for a registered bundle,
+    /// or strictly past expiry for an unsigned or verifiably rejected Register.
+    /// Only successful finalized execution authorizes wallet release.
+    /// # Errors
+    /// Conflicting choice, unresolved registration or expiry, or workflow failure.
+    pub async fn abort(
+        &self,
+        reason: PrivateSettlementAbortReasonV1,
+        options: &PrivateSettlementRunOptions,
+    ) -> Result<PrivateSettlementResult, PrivateSettlementError> {
+        self.execute(Some(reason), options).await
+    }
+
+    async fn execute(
+        &self,
+        requested: Option<PrivateSettlementAbortReasonV1>,
+        options: &PrivateSettlementRunOptions,
+    ) -> Result<PrivateSettlementResult, PrivateSettlementError> {
         let _call = self.call.lock().await;
+        let _lease = self
+            .storage
+            .acquire_runner(&self.action_lease)
+            .map_err(PrivateSettlementError::Custody)?;
         self.ledger
             .begin_call(usize::from(options.max_finality_proof_reads))?;
-        if let Some(journal) = self.load()?
-            && let Some(outcome) = self.ledger.recover_business(&journal).await?
-        {
-            return Ok(PrivateSettlementResult {
-                outcome,
-                progress: journal.progress(),
-            });
-        }
-        let result = self
-            .handle
-            .run(self.driver.as_ref(), &options.workflow)
-            .await;
+        let active = self.active_abort()?;
+        let selected = if let Some(journal) = self.load()? {
+            let observed = self.recover_business(&journal, active).await;
+            if let Ok(Some(outcome)) = observed {
+                return Ok(PrivateSettlementResult {
+                    outcome,
+                    progress: self.carrier_progress(active, &journal)?,
+                });
+            }
+            if let (Some(active), Some(requested)) = (active, requested)
+                && requested != active.reason
+                && requested != PrivateSettlementAbortReasonV1::Expired
+            {
+                return Err(PrivateSettlementError::CarrierConflict);
+            }
+            observed?;
+            self.select_abort(&journal, active, requested).await?
+        } else if requested.is_some() || active.is_some() {
+            return Err(PrivateSettlementError::Unresolved);
+        } else {
+            None
+        };
+        let handle = selected.map_or(&self.handle, |abort| &abort.handle);
+        let result = match selected {
+            Some(workflow) => {
+                handle
+                    .run(
+                        &abort::AbortDriver {
+                            workflow,
+                            settlement: &self.driver,
+                        },
+                        &options.workflow,
+                    )
+                    .await
+            }
+            None => handle.run(self.driver.as_ref(), &options.workflow).await,
+        };
         let original_error = self.ledger.take_error()?;
         let journal = self.load()?;
         let recovered = if let Some(journal) = &journal {
-            self.ledger.recover_business(journal).await
+            self.recover_business(journal, selected).await
         } else {
             Ok(None)
         };
         if let Ok(Some(outcome)) = recovered {
             return Ok(PrivateSettlementResult {
                 outcome,
-                progress: journal.ok_or(PrivateSettlementError::Binding)?.progress(),
+                progress: self.carrier_progress(
+                    selected,
+                    journal.as_ref().ok_or(PrivateSettlementError::Binding)?,
+                )?,
             });
         }
         if let Some(error) = original_error {
@@ -467,7 +552,9 @@ impl PrivateSettlementOperation {
         result?;
         Err(PrivateSettlementError::Unresolved)
     }
-    /// Reopen and reverify without any new phase, signature, promotion or dispatch effects.
+
+    /// Observe without starting a phase, signing or dispatching. A call on this handle
+    /// waits for the current action. A competing handle holding the action lease returns Busy.
     /// # Errors
     /// Exact original observation/storage failure; no failure authorizes another identity.
     pub async fn recover(
@@ -477,30 +564,39 @@ impl PrivateSettlementOperation {
         let _call = self.call.lock().await;
         self.ledger
             .begin_call(usize::from(options.max_finality_proof_reads))?;
-        let Some(original) = self.load()? else {
+        if self.handle.journal_snapshot()?.is_none() {
             return Ok(PrivateSettlementRecovery {
                 progress: None,
                 outcome: None,
             });
-        };
-        // A verified Abort can precede Prepare. Observe the original terminal before any
-        // committee recovery so a final-tip Abort does not depend on live committee traffic.
-        if let Some(outcome) = self.ledger.recover_business(&original).await? {
+        }
+        let _lease = self
+            .storage
+            .acquire_runner(&self.action_lease)
+            .map_err(PrivateSettlementError::Custody)?;
+        let original = self.load()?.ok_or(PrivateSettlementError::Binding)?;
+        let active = self.active_abort()?;
+        if let Some(outcome) = self.recover_business(&original, active).await? {
             return Ok(PrivateSettlementRecovery {
-                progress: Some(original.progress()),
+                progress: Some(self.carrier_progress(active, &original)?),
                 outcome: Some(outcome),
             });
         }
-        let result = self
-            .handle
+        let handle = if let Some(abort) = active {
+            self.driver.aborting(abort.reason)?;
+            &abort.handle
+        } else {
+            &self.handle
+        };
+        let result = handle
             .recover(Some(self.driver.as_ref()), &options.workflow)
             .await;
         let original_error = self.ledger.take_error()?;
         let journal = self.load()?.ok_or(PrivateSettlementError::Binding)?;
-        let recovered = self.ledger.recover_business(&journal).await;
+        let recovered = self.recover_business(&journal, active).await;
         if let Ok(Some(outcome)) = recovered {
             return Ok(PrivateSettlementRecovery {
-                progress: Some(journal.progress()),
+                progress: Some(self.carrier_progress(active, &journal)?),
                 outcome: Some(outcome),
             });
         }
@@ -508,9 +604,8 @@ impl PrivateSettlementOperation {
             return Err(error);
         }
         recovered?;
-        result?;
         Ok(PrivateSettlementRecovery {
-            progress: Some(journal.progress()),
+            progress: Some(result?),
             outcome: None,
         })
     }
@@ -519,19 +614,25 @@ impl PrivateSettlementOperation {
 enum PublicContext {
     Available {
         manifest: AtomicPrivateSettlementV1,
+        abort: Option<PrivateSettlementAbortReasonV1>,
     },
     Prepared {
         barrier: PrivateSettlementPrepareBarrierV1,
         phase: usize,
+        abort: Option<PrivateSettlementAbortReasonV1>,
     },
 }
 impl PublicContext {
     fn prepared(barrier: PrivateSettlementPrepareBarrierV1, phase: usize) -> Self {
-        Self::Prepared { barrier, phase }
+        Self::Prepared {
+            barrier,
+            phase,
+            abort: None,
+        }
     }
     fn manifest(&self) -> &AtomicPrivateSettlementV1 {
         match self {
-            Self::Available { manifest } => manifest,
+            Self::Available { manifest, .. } => manifest,
             Self::Prepared { barrier, .. } => &barrier.manifest,
         }
     }
@@ -544,7 +645,8 @@ impl PublicContext {
     fn phase(&self) -> usize {
         match self {
             Self::Prepared { phase, .. } => *phase,
-            Self::Available { .. } => PREPARE,
+            Self::Available { abort: Some(_), .. } => ABORT,
+            Self::Available { abort: None, .. } => PREPARE,
         }
     }
 }
@@ -564,7 +666,10 @@ impl SettlementDriver {
             let manifest = self.request.manifest_with(&transcript::<
                 Vec<PrivateSettlementSidecarAvailabilityV1>,
             >(journal, AVAILABILITY)?)?;
-            *lock(&self.state)? = Some(PublicContext::Available { manifest });
+            *lock(&self.state)? = Some(PublicContext::Available {
+                manifest,
+                abort: None,
+            });
         }
         if journal.steps[PREPARE].is_done() {
             let barrier = self.request.barrier(journal)?;
@@ -678,27 +783,33 @@ impl WorkflowDriver for SettlementDriver {
                 }
                 _ => return Err(failure(&PrivateSettlementError::Binding)),
             };
-            let payload = self
-                .account
-                .prepare_transaction(AccountTransactionDraft::new(
-                    [instruction],
-                    barrier.manifest.public_fee_intent.clone(),
-                    Metadata::default(),
-                ))
-                .map_err(|error| super::super::workflow_ledger::signing_failure(&error))?;
-            check_payload(
-                &self.request,
-                lock(&self.state).map_err(|error| failure(&error))?.as_ref(),
-                &payload,
-                true,
-            )
-            .map_err(|error| failure(&error))?;
-            let unsigned_payload =
-                norito::encode_canonical(&payload).map_err(|e| failure(&e.into()))?;
-            Ok(BuiltStepPayload {
-                intent_digest: self.request.0.digest,
-                unsigned_payload,
-            })
+            self.build_payload(instruction)
+        })
+    }
+}
+
+impl SettlementDriver {
+    fn build_payload(&self, instruction: InstructionBox) -> Result<BuiltStepPayload, StepFailure> {
+        let payload = self
+            .account
+            .prepare_transaction(AccountTransactionDraft::new(
+                [instruction],
+                self.request.manifest().public_fee_intent.clone(),
+                Metadata::default(),
+            ))
+            .map_err(|error| super::super::workflow_ledger::signing_failure(&error))?;
+        check_payload(
+            &self.request,
+            lock(&self.state).map_err(|error| failure(&error))?.as_ref(),
+            &payload,
+            true,
+        )
+        .map_err(|error| failure(&error))?;
+        let unsigned_payload =
+            norito::encode_canonical(&payload).map_err(|e| failure(&e.into()))?;
+        Ok(BuiltStepPayload {
+            intent_digest: self.request.0.digest,
+            unsigned_payload,
         })
     }
 }
@@ -710,7 +821,6 @@ fn check_payload(
     signing: bool,
 ) -> std::result::Result<usize, PrivateSettlementError> {
     let context = context.ok_or(PrivateSettlementError::Binding)?;
-    let barrier = context.barrier()?;
     verified::check_carrier_context(payload, context.manifest())?;
     let Executable::Instructions(instructions) = payload.instructions() else {
         return Err(PrivateSettlementError::Binding);
@@ -723,7 +833,7 @@ fn check_payload(
         .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
     {
         validate_prepare_barrier_v1(&register.barrier).map_err(PrivateSettlementError::Protocol)?;
-        if !register.barrier.quorum_equivalent_to(barrier) {
+        if !register.barrier.quorum_equivalent_to(context.barrier()?) {
             return Err(PrivateSettlementError::Binding);
         }
         REGISTER
@@ -737,7 +847,7 @@ fn check_payload(
             .iter()
             .map(|leg| leg.commit.clone())
             .collect::<Vec<_>>();
-        let expected = build_private_settlement_commit_bundle_v1(barrier, &commits)
+        let expected = build_private_settlement_commit_bundle_v1(context.barrier()?, &commits)
             .map_err(PrivateSettlementError::Protocol)?;
         // Exact checkpoint bytes are used for newly authorized effects. Original successful
         // recovery separately permits valid quorum-equivalent Prepare certificates.
@@ -745,6 +855,19 @@ fn check_payload(
             return Err(PrivateSettlementError::Binding);
         }
         FINALIZE
+    } else if let Some(abort) = instruction
+        .as_any()
+        .downcast_ref::<AbortAtomicPrivateSettlementV1>()
+    {
+        let selected = match context {
+            PublicContext::Available { abort, .. } | PublicContext::Prepared { abort, .. } => {
+                *abort
+            }
+        };
+        if &abort.manifest != context.manifest() || (signing && selected != Some(abort.reason)) {
+            return Err(PrivateSettlementError::Binding);
+        }
+        ABORT
     } else {
         return Err(PrivateSettlementError::Binding);
     };

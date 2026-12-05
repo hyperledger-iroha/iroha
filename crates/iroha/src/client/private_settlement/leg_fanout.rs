@@ -1,5 +1,6 @@
 //! Bounded concurrent dispatch of the independent per-leg committee work of one phase.
 
+use super::{PrivateSettlementAdmissionError, preferred_admission};
 use eyre::{Result, eyre};
 
 /// Greatest number of legs whose committee work is in flight together.
@@ -12,19 +13,19 @@ pub(super) const PRIVATE_SETTLEMENT_LEG_FANOUT_V1: usize = 4;
 ///
 /// Legs are taken in leg-ordered windows. Every leg started in a window joins before any
 /// of its results is used and before the next window starts. Results are then read in leg
-/// order, exactly as a leg-by-leg loop would produce them: the first leg that failed
-/// returns its error, the first leg that is not complete yet (`Ok(None)`) returns
-/// `Ok(None)`, and no later window starts. Legs of the deciding window that follow the
-/// deciding leg have already run; their results are discarded.
+/// order. A known admission policy refusal in the joined window takes priority over a
+/// transient or pending leg. An ordinary failure (including a binding error) takes
+/// priority over a transient admission failure. Without an admission refusal the
+/// first failed or pending leg decides. No later window starts after a refusal.
 ///
 /// Every leg runs in the calling thread's Tokio runtime context, if it has one, so the
 /// blocking-call guard answers a leg's requests exactly as it would on the calling thread.
 ///
 /// # Errors
-/// The first failed leg's error in leg order, or a leg worker that could not start.
+/// The selected leg failure or a leg worker that could not start.
 ///
 /// # Panics
-/// Resumes a leg's own panic once that leg is the first in leg order not to complete.
+/// Resumes a leg's own panic if it decides the window. An admission refusal cannot hide it.
 pub(super) fn collect_private_settlement_leg_results_v1<T, F>(
     legs: usize,
     work: F,
@@ -39,7 +40,7 @@ where
 /// [`collect_private_settlement_leg_results_v1`] for work that always completes a leg.
 ///
 /// # Errors
-/// The first failed leg's error in leg order, or a leg worker that could not start.
+/// The selected leg failure or a leg worker that could not start.
 pub(super) fn collect_private_settlement_legs_v1<T, F>(legs: usize, work: F) -> Result<Vec<T>>
 where
     T: Send,
@@ -62,7 +63,7 @@ where
     let mut first = 0;
     while first < legs {
         let last = legs.min(first + width.max(1));
-        let joined = std::thread::scope(|scope| {
+        let mut joined = std::thread::scope(|scope| {
             let work = &work;
             let runtime = &runtime;
             // Start the whole window before joining any of it: a lazily driven iterator
@@ -86,6 +87,26 @@ where
                 .map(|child| child.map(std::thread::ScopedJoinHandle::join))
                 .collect::<Vec<_>>()
         });
+        let admission = preferred_admission(joined.iter().filter_map(|outcome| match outcome {
+            Ok(Ok(Err(error))) => Some(error),
+            _ => None,
+        }));
+        if let Some(cause) = admission {
+            // Do not relabel a worker failure as admission, or a possible binding
+            // failure as retryable load. All workers have already joined.
+            let fatal = joined.iter().position(|outcome| match outcome {
+                Err(_) | Ok(Err(_)) => true,
+                Ok(Ok(Err(error))) => {
+                    !cause.is_policy_refusal() && !error.is::<PrivateSettlementAdmissionError>()
+                }
+                Ok(Ok(Ok(_))) => false,
+            });
+            if let Some(index) = fatal {
+                joined.swap(0, index);
+            } else {
+                return Err(cause.into());
+            }
+        }
         for outcome in joined {
             let result = match outcome {
                 Err(_) => return Err(eyre!("private-settlement leg worker could not start")),
@@ -280,6 +301,35 @@ mod tests {
             collect_private_settlement_legs_v1(0, Ok).expect("no legs"),
             Vec::<usize>::new()
         );
+    }
+
+    #[test]
+    fn admission_refusals_remain_typed_across_pending_and_overloaded_legs() {
+        use PrivateSettlementAdmissionError::{
+            Overloaded, SponsorQuotaExceeded, UploadNotAdmissible,
+        };
+
+        let busy = Overloaded { retry_after: None };
+        let error = collect_private_settlement_leg_results_v1(4, |leg| match leg {
+            0 => Ok(None::<usize>),
+            1 => Err(busy.into()),
+            2 => Err(SponsorQuotaExceeded.into()),
+            _ => Err(UploadNotAdmissible.into()),
+        })
+        .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&UploadNotAdmissible));
+        let error = collect_private_settlement_leg_results_v1(2, |leg| match leg {
+            0 => Ok(None::<usize>),
+            _ => Err(busy.into()),
+        })
+        .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&busy));
+        let error = collect_private_settlement_legs_v1(2, |leg| match leg {
+            0 => Err::<usize, _>(busy.into()),
+            _ => Err(eyre!("invalid certificate binding")),
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "invalid certificate binding");
     }
 
     #[test]

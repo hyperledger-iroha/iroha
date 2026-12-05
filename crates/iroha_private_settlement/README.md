@@ -18,10 +18,9 @@ verification requirements.
 
 The caller retains exact private business terms, original wallet reservations,
 genesis/schema pins and the encrypted artifact key. The selected context authenticates
-private-payment limits at the same World cut. Preparation checks the intent, padding
-and signed retention through the latest permitted admission height before wallet
-effects, and checks the actual proof, complete
-capsule and auditor threshold before publishing an artifact. Its carrier ceiling is
+private-payment limits at the same World cut. Before requesting a wallet opening or reservation, preparation checks the intent,
+padding and exact signed retention height (expiry plus the governed retention window).
+It checks the actual proof, complete capsule and auditor threshold before publishing an artifact. Its carrier ceiling is
 the smaller of the caller's allowance and the authenticated policy limit. Selected context is durable
 before wallet work. One caller-key authenticated finality checkpoint retains only
 the newest bounded prefix for that pending request and round. Every verified
@@ -66,14 +65,24 @@ software custody for caller-supplied original authorizations. Explicit
 `stage_authorized` stores only authenticated encryption of the native witness
 codec and restricted openings, reserves active inputs across rounds, and never
 generates keys or chooses replacement notes. The same wallet supplies every
-original leg. Both `run` and `recover` invoke its required `reconcile_verified`
+original leg. The `run`, `abort` and `recover` methods invoke `reconcile_verified`
 only after independently verified successful Finalize or Abort execution, on the
 original bounded worker and round lease. `VerifiedPrivateSettlementOutcome`
 distinguishes settlement from abortion. One atomic publication consumes all
 original live witnesses after settlement or releases their pending reservations
-after an authenticated Abort. Rejection, observed expiry and local cancellation
-never release notes. Keys, pending ciphertexts and terminal markers share the
-caller's finite store allowance.
+after an authenticated Abort. Call `abort(PrivateSettlementAbortReasonV1::Expired,
+&options)` to close out a bundle. A verified Register requires global finality
+through the inclusive expiry height. With the availability-complete original
+manifest and an unsigned or verifiably rejected Register, the cursor must be
+strictly past expiry. A signed Register with unknown outcome remains unresolved.
+The sponsor pays under the original fee intent. Only verified successful Abort
+execution releases inputs. Ordinary Abort requires a verified Register, a cursor
+below expiry and either an unsigned Finalize or its verified rejection. Each
+carrier step owns one signed identity. Explicit retransmission reuses those
+bytes. An eligible Expired child can sign its own first carrier after a previous
+ordinary Abort. Recovery waits for the active call on the same handle and can
+return a custody Busy error when another handle holds the action lease. Keys,
+pending ciphertexts and terminal markers share the caller's finite store allowance.
 
 `FilePrivateSettlementWallet::release_verified_abort` accepts only an opaque
 `VerifiedPrivateSettlementAbort` issued by native successful execution verification
@@ -115,7 +124,7 @@ unknown files, excess stages, oversized extents, and replaced locks fail closed.
 existing Tokio runtime and explicit finite session, original-request, aggregate
 artifact and prepared-result allowances. Call `admit` before copying boundary
 inputs or constructing the original operation, then hand it to the admission
-token's `open`. `start` accepts one Prepare, Run, Prepared or Recover command;
+token's `open`. `start` accepts one Prepare, Run, Prepared, Abort(reason) or Recover command;
 `wait` observes its exact ticket and `take` transfers its one result. Original
 and prepared canonical accounting includes private terms, repeated manifests and
 endpoint strings. Run and Recover reserve the protocol-derived terminal-result
