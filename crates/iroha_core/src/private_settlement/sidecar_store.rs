@@ -7036,6 +7036,132 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn release_markers_refuse_zero_another_receipt_and_a_split_promotion() {
+        let fixture = sidecar_fixture();
+        let material = provisional_material_fixture(&fixture);
+        let digest = material.availability_body.payload_digest;
+        let receipt = global_receipt_fixture(&fixture);
+        let receipt_digest =
+            private_settlement_receipt_digest_v1(&receipt).expect("receipt digest");
+        let zero = Hash::prehashed([0; Hash::LENGTH]);
+        let another = Hash::new(b"another committed receipt");
+        let config = PrivateSettlementSidecarStoreConfigV1::default();
+        let temp = tempfile::tempdir().expect("temporary parent");
+
+        // A provisional marker is a non-zero receipt digest.
+        let mut provisional =
+            DurablePrivateSettlementProvisionalSidecarV1::new(material.clone(), 11);
+        assert_eq!(provisional.validate(), Ok(()));
+        provisional.sponsor_charge_release = Some(zero);
+        assert_eq!(
+            provisional.validate(),
+            Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+        provisional.sponsor_charge_release = Some(receipt_digest);
+        assert_eq!(provisional.validate(), Ok(()));
+
+        // A finalized record released by a receipt names that receipt, and no
+        // certified marker is zero.
+        let root = temp.path().join("finalized");
+        let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("open store");
+        assert_eq!(
+            store.store_provisional_unverified_for_tests(material.clone(), 11),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
+        );
+        assert_eq!(
+            store.promote(fixture.sidecar.clone()),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
+        );
+        let mut finalized = store.read_record_v1(digest).expect("finalized record");
+        assert_eq!(
+            finalized.lifecycle,
+            PrivateSettlementSidecarLifecycleV1::Finalized
+        );
+        assert_eq!(finalized.terminal_evidence_digest, Some(receipt_digest));
+        assert_eq!(finalized.sponsor_charge_release, Some(receipt_digest));
+        assert_eq!(finalized.validate(), Ok(()));
+        for refused in [another, zero] {
+            finalized.sponsor_charge_release = Some(refused);
+            assert_eq!(
+                finalized.validate(),
+                Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+            );
+        }
+        finalized.sponsor_charge_release = None;
+        assert_eq!(finalized.validate(), Ok(()));
+        drop(store);
+
+        // A durable release names the bundle's one committed receipt, so
+        // finalization by another receipt is a conflict and writes nothing.
+        let root = temp.path().join("another-release");
+        let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("open store");
+        assert_eq!(
+            store.store_provisional_unverified_for_tests(material.clone(), 11),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        assert_eq!(
+            store.promote(fixture.sidecar.clone()),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        let mut released = store.read_record_v1(digest).expect("certified record");
+        released.sponsor_charge_release = Some(another);
+        assert_eq!(released.validate(), Ok(()));
+        store
+            .persist_record_v1(
+                digest,
+                &norito::encode_canonical(&released).expect("encode the record"),
+                true,
+            )
+            .expect("record a release by another receipt");
+        drop(store);
+        let reopened =
+            PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen store");
+        assert_eq!(
+            reopened.finalize_with_receipt(digest, &receipt),
+            Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+        );
+        assert!(reopened.read_record_v1(digest).expect("unchanged record") == released);
+        drop(reopened);
+
+        // Promotion copies the provisional marker under the store lock, so
+        // the two files of an interrupted promotion with different markers
+        // refuse restart.
+        let root = temp.path().join("split-promotion");
+        let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("open store");
+        assert_eq!(
+            store.store_provisional_unverified_for_tests(material, 11),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        let unreleased =
+            fs::read(root.join(provisional_file_name_v1(digest))).expect("unreleased provisional");
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
+        );
+        assert_eq!(
+            store.promote(fixture.sidecar.clone()),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        store
+            .persist_named_record_v1(&provisional_file_name_v1(digest), &unreleased, false)
+            .expect("restore the unreleased provisional file");
+        drop(store);
+        assert_eq!(
+            PrivateSettlementFileSidecarStoreV1::open(&root, config)
+                .expect_err("split release markers must refuse restart"),
+            PrivateSettlementSidecarStoreErrorV1::Corrupt
+        );
+    }
+
+    #[test]
     fn a_receipt_for_another_final_manifest_sets_a_provisional_record_aside_without_rereading_it() {
         let mut fixture = sidecar_fixture();
         let original = fixture.sidecar.clone();
