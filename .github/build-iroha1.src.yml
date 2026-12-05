@@ -392,7 +392,8 @@ jobs:
   ## Build iroha in a container made of the image earlier prepared
   ## Result artifacts are
   ## - stand-alone irohad (linked statically)
-  ## - iroha.deb (with irohad, migration-tool, wsv_checker inside)
+  ## - iroha-*.deb packages: irohad (with migration-tool, wsv_checker),
+  ##   iroha_shepherd, and iroha_lib_sdk (headers + libiroha_all.a)
   build-UD: &job_ubuntu
     name: Build Ubuntu (Debug)
     needs:
@@ -701,6 +702,7 @@ jobs:
           path: &step_artifact_irohad_path |
             build/bin/irohad
             build/bin/iroha-cli
+            build/bin/shepherd
       - &step_artifact_iroha_deb
         name: Upload artifact iroha-deb
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -803,9 +805,11 @@ jobs:
           set -e
           irohad_bin=$(find dist-bin -name irohad    -type f | head -1)
           cli_bin=$(find    dist-bin -name iroha-cli -type f | head -1)
-          test -n "$irohad_bin" && test -n "$cli_bin"
-          ./packaging/appimage/make-appimage.sh "$irohad_bin" irohad    dist/irohad-x86_64.AppImage
-          ./packaging/appimage/make-appimage.sh "$cli_bin"   iroha-cli dist/iroha-cli-x86_64.AppImage
+          shepherd_bin=$(find dist-bin -name shepherd -type f | head -1)
+          test -n "$irohad_bin" && test -n "$cli_bin" && test -n "$shepherd_bin"
+          ./packaging/appimage/make-appimage.sh "$irohad_bin"    irohad    dist/irohad-x86_64.AppImage
+          ./packaging/appimage/make-appimage.sh "$cli_bin"      iroha-cli dist/iroha-cli-x86_64.AppImage
+          ./packaging/appimage/make-appimage.sh "$shepherd_bin" shepherd  dist/shepherd-x86_64.AppImage
           ls -lh dist/
       -
         name: Upload AppImage artifacts

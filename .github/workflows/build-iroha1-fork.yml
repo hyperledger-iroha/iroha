@@ -625,6 +625,7 @@ jobs:
           path: |
             build/bin/irohad
             build/bin/iroha-cli
+            build/bin/shepherd
       - name: Upload artifact iroha-deb
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -944,6 +945,7 @@ jobs:
           path: |
             build/bin/irohad
             build/bin/iroha-cli
+            build/bin/shepherd
       - name: Upload artifact iroha-deb
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

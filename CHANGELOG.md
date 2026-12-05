@@ -27,6 +27,8 @@ for commits after the `1.6.0` tag, `1.6.1` for the tagged release).
   `--tls_root_cert` for JSON transaction/query mode
 - Unit tests for `iroha-lib` model API (`Tx`, `Query`, `TxBatch`)
 - Integration tests for examples, CLI and TLS against a live node
+- Packaging: `shepherd` AppImage alongside `irohad`/`iroha-cli`, and a
+  dedicated `iroha_lib_sdk` .deb package (headers + `libiroha_all.a`)
 
 ### Changed
 

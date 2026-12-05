@@ -52,7 +52,7 @@ else()
   SET(CPACK_STRIP_FILES FALSE)
 endif()
 
-set(CPACK_COMPONENTS_ALL irohad iroha_shepherd)
+set(CPACK_COMPONENTS_ALL irohad iroha_shepherd iroha_lib_sdk)
 
 if (APPLE)
   # cmake is running on mac os
