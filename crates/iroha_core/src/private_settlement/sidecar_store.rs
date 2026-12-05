@@ -6,7 +6,10 @@
 //! to the exact four-validator committee and to governed auditors. No plaintext
 //! audit material is accepted or persisted by this module.
 
+mod admission;
 mod inventory;
+
+pub use admission::admit_private_settlement_provisional_upload_v1;
 
 #[cfg(test)]
 mod fault_tests;
@@ -1700,6 +1703,28 @@ impl PrivateSettlementFileSidecarStoreV1 {
         insert_index_v1(&mut state, &candidate, encoded_len)?;
         state.canonical_bytes = next_bytes;
         Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+    }
+
+    /// Refuse, before proof verification, an upload the write could not admit.
+    ///
+    /// An exact retry of durable content passes so idempotent share requests
+    /// keep working at quota. `store_provisional` repeats the binding check
+    /// under the same lock as the write; this early check only saves work.
+    fn precheck_provisional_admission_v1(
+        &self,
+        material: &PrivateSettlementProvisionalLegMaterialV1,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        let digest = material.availability_body.payload_digest;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+        ensure_healthy_v1(&state)?;
+        if state.provisional_index.contains_key(&digest) || state.index.contains_key(&digest) {
+            return Ok(());
+        }
+        // One byte is the smallest record the write could admit.
+        admit_new_record_v1(&state, self.config, &material.manifest.sponsor, 1)
     }
 
     #[cfg(test)]
