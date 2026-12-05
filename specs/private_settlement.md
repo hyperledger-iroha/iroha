@@ -777,7 +777,13 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    so a stale or replayed leg is refused without its cost.
 4. The coordinator selects the canonical lowest exact three valid votes and
    hands the resulting Prepare QC to every successfully staged responder;
-   three exact durable acknowledgements complete the handoff.
+   three exact acknowledgements from distinct configured members complete the
+   handoff. An acknowledgement is unsigned public status with no responder
+   signature and no digest of the stored QC. Over authenticated channels to the
+   configured members, and with at most one Byzantine member, three of them
+   mean that at least two honest members persisted the QC; otherwise they are
+   only the coordinator's observation. The QC is valid because of its three
+   member signatures, not because of the acknowledgements.
    Once every leg has a Prepare QC, the complete Prepare barrier is immutable.
 5. The sponsor submits that complete barrier in one exact
    `RegisterAtomicPrivateSettlementPrepareV1` control carrier through the
@@ -807,8 +813,8 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
 6. Every validator verifies that the barrier's certified-body identity and its
    complete replicated WSV lock set are live before voting Commit. The canonical
    Commit QC binds the exact complete-bundle digest and is handed to every
-   successful responder; three exact durable acknowledgements complete the
-   handoff. Commit certification does not mutate WSV.
+   successful responder; three exact acknowledgements complete the handoff,
+   with the limits stated in step 4. Commit certification does not mutate WSV.
 7. The sponsor signs and submits one carrier containing exactly one
    `FinalizeAtomicPrivateSettlementV1` instruction. The carrier binds the
    sponsor and exact public fee intent and carries the complete certified

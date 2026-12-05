@@ -1031,10 +1031,20 @@ fn phase_certificate_acknowledgement_is_valid_v1(
 }
 
 // One result per roster member: `Ok(false)` marks a member that was not asked
-// because it did not vote. Three exact acknowledgements from distinct members
-// make the QC durable on a quorum, so one failed handoff cannot veto. Below
-// that, a typed admission refusal or else the first failure in roster order is
-// returned.
+// because it did not vote. Three exact acknowledgements from distinct
+// configured members complete the handoff, so one failed handoff cannot veto.
+// Below that, a typed admission refusal or else the first failure in roster
+// order is returned.
+//
+// An acknowledgement is unsigned and carries only public fields (bundle,
+// payload, leg, phase, lifecycle): no responder signature and no digest of the
+// stored QC. The client therefore learns only that three distinct configured
+// endpoints answered as a member answers after persisting the QC. If each
+// endpoint is authentically its member (an authenticated channel) and at most
+// one member is Byzantine, at least two honest members persisted it; an active
+// network adversary can forge acknowledgements, and no acknowledgement makes a
+// faulty disk keep bytes. The QC's validity rests on its three member
+// signatures, never on this count.
 fn require_phase_certificate_handoff_quorum_v1(handoffs: Vec<Result<bool>>) -> Result<()> {
     let acknowledged = handoffs
         .iter()
@@ -1901,7 +1911,8 @@ impl Client {
 
     /// Fan out to all four validators, select exactly three votes canonically,
     /// and hand the QC back to every successfully staged node, requiring three
-    /// exact durable acknowledgements.
+    /// exact acknowledgements. An acknowledgement is unsigned public status and
+    /// does not prove that the member stored the QC.
     ///
     /// Exactly four scoped requests run concurrently and all initiated requests
     /// finish before response selection or certificate handoff. Endpoint order
@@ -1916,8 +1927,8 @@ impl Client {
     /// Fails before any request for a non-four-node roster or endpoints that are
     /// not four distinct valid base URLs. Fails for fewer than three valid
     /// roster-aligned votes ([`PrivateSettlementPhaseQuorumError`] unless an
-    /// admission refusal prevented quorum), or fewer than three exact durable
-    /// certificate handoffs.
+    /// admission refusal prevented quorum), or fewer than three exact
+    /// certificate-handoff acknowledgements.
     pub fn certify_private_settlement_prepare_v1(
         &self,
         committee_endpoints: &[Url],
@@ -2259,15 +2270,16 @@ impl Client {
 
     /// Fan out to all four validators, select exactly three Commit votes
     /// canonically, and hand the QC back to every successful responder,
-    /// requiring three exact durable acknowledgements.
+    /// requiring three exact acknowledgements. An acknowledgement is unsigned
+    /// public status and does not prove that the member stored the QC.
     ///
     /// # Errors
     ///
     /// Fails before any request for endpoints that are not four distinct valid
     /// base URLs. Fails for incomplete local Prepare persistence, fewer than three
     /// exact roster-aligned votes ([`PrivateSettlementPhaseQuorumError`] unless an
-    /// admission refusal prevented quorum), or fewer than three exact durable
-    /// Commit-QC handoffs.
+    /// admission refusal prevented quorum), or fewer than three exact Commit-QC
+    /// handoff acknowledgements.
     pub fn certify_private_settlement_commit_v1(
         &self,
         committee_endpoints: &[Url],
@@ -4089,7 +4101,7 @@ mod tests {
                 expected_responders.into_iter().collect::<BTreeSet<_>>()
             );
             if case == 5 {
-                // One substituted acknowledgement of four leaves three exact durable handoffs.
+                // One substituted acknowledgement of four leaves three exact acknowledgements.
                 assert_eq!(events.len(), 8, "all initiated QC handoffs are joined");
             }
             let certificate = result.expect("complete exact quorum and handoff quorum");
@@ -4208,7 +4220,7 @@ mod tests {
                 BTreeSet::from([0, 1, 2, 3])
             );
             if rejected_handoffs < 2 {
-                // Three exact durable handoffs remain, and the reread confirms them.
+                // Three exact acknowledgements remain, and the reread finds the QC.
                 assert_eq!(result.expect("exact original Commit QC"), expected);
             } else {
                 assert!(
@@ -4471,7 +4483,7 @@ mod tests {
         for recover in [false, true] {
             let reads = if recover { 4 } else { 0 };
             // Four staged responders, one refused or substituted acknowledgement:
-            // three exact handoffs already make the QC durable on a quorum.
+            // three exact acknowledgements complete the handoff.
             for failing in [HandoffFails, HandoffSubstituted] {
                 let round =
                     scripted_phase_round_v1(phase, [Aligned, Aligned, failing, Aligned], recover);
