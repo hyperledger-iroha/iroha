@@ -420,6 +420,10 @@
           "role": "source"
         },
         {
+          "path": "crates/iroha_data_model/tests/fastpq_amx_formal.rs",
+          "role": "test"
+        },
+        {
           "path": "crates/iroha_data_model/tests/manual_frame_identity/protocol.rs",
           "role": "test"
         },
@@ -1608,6 +1612,10 @@
           {
             "path": "crates/iroha_core/src/smartcontracts/isi/game_resources.rs",
             "role": "source"
+          },
+          {
+            "path": "crates/iroha_core/tests/isi_findings.rs",
+            "role": "test"
           },
           {
             "path": "crates/iroha_torii/src/game.rs",
