@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3618,
+  "proved": 3624,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -21578,16 +21578,38 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeSccpRouteGovernance",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_sccp_route_governance_proposer(",
-    "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub const fn parliament_binding_ballot_available("
+    "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub const fn parliament_binding_ballot_available(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(crate) fn is_test_network_operator(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(in crate::smartcontracts::isi) fn enact_as_operator(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(super) fn preflight_rejection_in(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn enact_as(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn apply_action(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn register_route(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn release_stranded(",
+    "crates/iroha_data_model/src/sccp/governance.rs::pub fn validate_static(&self, live: &NetworkId)"
    ],
    "obligations": [
     {
-     "id": "Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.refused",
-     "kind": "refusal",
+     "id": "Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.ok_iff",
+     "kind": "characterization",
      "status": "proved",
-     "title": "∀ {R : Type} (a : Iroha.AccountId) (valid : Nat → Bool) (w : Iroha.World (Iroha.Isi.Governance.Proposal.State R)),\n  (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.exec a valid).run w =\n    Except.error\n      ((Iroha.Isi.Governance.verdict (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.checks a valid w)).getD\n        Iroha.Err.closed)",
+     "title": "∀ {R : Type} (e : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Env) (a : Iroha.AccountId)\n  (i : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Input)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Proposal.State R)),\n  (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.exec e a i).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.selected w.fam.sccp a = true ∧\n      ∃ next ops l,\n        Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.prepare e a i w = Except.ok (next, ops) ∧\n          Iroha.replay (List.map Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.ValueEffect.event ops)\n                w.ledger =\n              Except.ok l ∧\n            w' =\n              { ledger := l, authz := w.authz,\n                fam :=\n                  have __src := w.fam;\n                  { height := __src.height, bondAmount := __src.bondAmount, citizens := __src.citizens,\n                    proposals := __src.proposals, feeIndex := __src.feeIndex, standalone := __src.standalone,\n                    contracts := __src.contracts, instances := __src.instances, abiKnown := __src.abiKnown,\n                    network := __src.network, votingAsset := __src.votingAsset, assets := __src.assets,\n                    xorAsset := __src.xorAsset, fees := __src.fees, runtime := __src.runtime, sccp := next } }",
      "location": null,
      "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {R : Type} {e : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Env} {a : Iroha.AccountId}\n  {i : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Input}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Proposal.State R)},\n  (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.exec e a i).run w = Except.ok ((), w') →\n    w.fam.sccp.initialized = true ∧ w.fam.sccp.operator = some (some a)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
       "propext"
      ],
      "counterexample": null,
@@ -21597,17 +21619,59 @@
      "id": "Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.within",
      "kind": "effects",
      "status": "proved",
-     "title": "∀ {R : Type} (a : Iroha.AccountId) (valid : Nat → Bool),\n  Iroha.Prog.Within Iroha.Effects.none (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.exec a valid)",
+     "title": "∀ {R : Type} (e : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Env) (a : Iroha.AccountId)\n  (i : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Input),\n  Iroha.Prog.Within Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.footprint\n    (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.exec e a i)",
      "location": null,
-     "axioms": [],
+     "axioms": [
+      "propext"
+     ],
      "counterexample": null,
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.never",
+     "id": "Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.supply_kept",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {R : Type} {e : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Env} {a : Iroha.AccountId}\n  {i : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Input}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Proposal.State R)},\n  (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.exec e a i).run w = Except.ok ((), w') →\n    w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.keeps_register",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {R : Type} (a : Iroha.AccountId) (valid : Nat → Bool) (w w' : Iroha.World (Iroha.Isi.Governance.Proposal.State R)),\n  (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.exec a valid).run w ≠ Except.ok ((), w')",
+     "title": "∀ {R : Type} {e : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Env} {a : Iroha.AccountId}\n  {i : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Input}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Proposal.State R)},\n  (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.exec e a i).run w = Except.ok ((), w') →\n    w'.fam.proposals = w.fam.proposals ∧ w'.fam.feeIndex = w.fam.feeIndex ∧ w'.fam.height = w.fam.height",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.parliament_refuses",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {R : Type} (e : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Env) (a : Iroha.AccountId)\n  (i : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Input)\n  (w : Iroha.World (Iroha.Isi.Governance.Proposal.State R)),\n  Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.selected w.fam.sccp a = false →\n    (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.exec e a i).run w =\n      Except.error (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.fallback e a i w)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.GovernanceProposals.sccp_operator_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.exec Iroha.Isi.Witness.GovernanceProposals.pauseEnv\n        Iroha.Isi.Witness.GovernanceProposals.bob Iroha.Isi.Witness.GovernanceProposals.pauseRoute).succeeds\n    Iroha.Isi.Witness.GovernanceProposals.operatorWorld =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -42839,6 +42903,9 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for SetParameter {",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
     "crates/iroha_core/src/state/parliament_candidate_testing.rs::pub(crate) fn consume_parliament_candidate_testing_parameter(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(crate) fn admit_test_network_operator(",
+    "crates/iroha_core/src/state/network_policy_routes.rs::pub(crate) fn for_transaction(",
+    "crates/iroha_data_model/src/parameter/sccp_operator.rs::pub fn account_id(",
     "crates/iroha_core/src/smartcontracts/isi/world/parameter_validation.rs::pub(super) fn prepare_private_settlement_parameter(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub(crate) fn admit_parameter(",
     "crates/iroha_core/src/runtime/committed_policy.rs::pub(crate) fn admit_parameter(",
@@ -42938,6 +43005,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {a : Iroha.AccountId} {id : String} {p : Nat}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  id ∈ Iroha.Isi.Runtime.Parameters.reservedIds ∨ id ∈ Iroha.Isi.Runtime.Parameters.commandIds →\n    (Iroha.Isi.Runtime.Parameters.setCustom e a id p).run w ≠ Except.ok ((), w')",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Parameters.setCustom_operator_once",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {a : Iroha.AccountId} {p : Nat}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  (Iroha.Isi.Runtime.Parameters.setCustom e a Iroha.Isi.Runtime.Parameters.operatorId p).run w = Except.ok ((), w') →\n    Iroha.Isi.Runtime.Parameters.initialGenesis w.fam = true ∧\n      w.fam.authenticatedGlobalInput = true ∧\n        w.fam.custom Iroha.Isi.Runtime.Parameters.operatorId = none ∧ ∃ account, e.operatorAccount p = some account",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -43900,6 +43981,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {e : Iroha.Isi.Runtime.Upgrade.Env} {pre : String → Bool} {a : Iroha.AccountId} {raw : Nat}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Upgrade.State},\n  (Iroha.Isi.Runtime.Upgrade.upgrade e pre a raw).run w = Except.ok ((), w') →\n    ∀ (id : String), Iroha.Isi.Runtime.Upgrade.owned pre w.fam id = true → w'.fam.custom id = w.fam.custom id",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Upgrade.upgrade_keeps_sccp_operator",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Upgrade.Env} {pre : String → Bool} {a : Iroha.AccountId} {raw : Nat}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Upgrade.State},\n  (Iroha.Isi.Runtime.Upgrade.upgrade e pre a raw).run w = Except.ok ((), w') →\n    w'.fam.custom \"sccp_test_network_operator\" = w.fam.custom \"sccp_test_network_operator\"",
      "location": null,
      "axioms": [
       "Quot.sound",

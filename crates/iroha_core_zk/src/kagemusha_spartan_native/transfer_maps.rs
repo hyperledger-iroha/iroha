@@ -1082,7 +1082,11 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(snapshot(&root), damaged, "reading the source root writes nothing");
+        assert_eq!(
+            snapshot(&root),
+            damaged,
+            "reading the source root writes nothing"
+        );
     }
 
     /// Exact copy of a retained custody tree into an owner-only scratch root.

@@ -937,10 +937,12 @@ fn issue_genesis_bound_fixture_from_closed_public_programs() {
 #[test]
 #[ignore = "requires real compiled programs; software fixture only"]
 fn qualify_wallet_program_release_from_compiled_bundle() {
-    use iroha_data_model::sumeragi_finality::{SumeragiCommitVerifierV1, test_fixtures::NativeFinalityFixture};
-    use iroha_data_model::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1 as Install;
-    use std::{fs, path::PathBuf};
     use ff::PrimeField as _;
+    use iroha_data_model::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1 as Install;
+    use iroha_data_model::sumeragi_finality::{
+        SumeragiCommitVerifierV1, test_fixtures::NativeFinalityFixture,
+    };
+    use std::{fs, path::PathBuf};
     let source = PathBuf::from(std::env::var_os("BOI_QUALIFICATION_BUNDLE").unwrap());
     let output = PathBuf::from(std::env::var_os("BOI_QUALIFICATION_OUTPUT").unwrap());
     let bundle = fs::read(&source).unwrap();
@@ -949,34 +951,78 @@ fn qualify_wallet_program_release_from_compiled_bundle() {
     let finality = SumeragiCommitVerifierV1::new(&fixture.verifier()).unwrap();
     let cert = engine::test_artifact_certificate(&scheme.scheme_id());
     let artifact = [cert.body.as_slice(), cert.signature.as_slice()].concat();
-    let (manifest, digest, original_signature) = if let Some(path) = std::env::var_os("BOI_EXISTING_FIXTURE_MANIFEST") {
+    let (manifest, digest, original_signature) = if let Some(path) =
+        std::env::var_os("BOI_EXISTING_FIXTURE_MANIFEST")
+    {
         let manifest = fs::read(path).unwrap();
         let digest = engine::manifest_signing_message(&manifest).to_repr();
-        let signature: [u8;64] = fs::read(source.parent().unwrap().join("parameter-signature.bin")).unwrap().try_into().unwrap();
+        let signature: [u8; 64] =
+            fs::read(source.parent().unwrap().join("parameter-signature.bin"))
+                .unwrap()
+                .try_into()
+                .unwrap();
         (manifest, digest, signature)
     } else {
         let profile = built_in_five_programs().unwrap();
-        let (manifest, digest) = profile.prepare_manifest_for_signing(&bundle, &scheme, &finality, &artifact).unwrap();
+        let (manifest, digest) = profile
+            .prepare_manifest_for_signing(&bundle, &scheme, &finality, &artifact)
+            .unwrap();
         let signature = engine::test_sign_manifest(&manifest);
-        let sizes = profile.verify_signed_originals(&bundle, &manifest, &signature, &digest, &scheme, &finality).unwrap();
-        eprintln!("Verified both curves in five-family governed profile. Column bits {:?}", sizes.map(|s|s.column_bits));
+        let sizes = profile
+            .verify_signed_originals(&bundle, &manifest, &signature, &digest, &scheme, &finality)
+            .unwrap();
+        eprintln!(
+            "Verified both curves in five-family governed profile. Column bits {:?}",
+            sizes.map(|s| s.column_bits)
+        );
         (manifest, digest, signature)
     };
-    let parameters=AuthenticatedParameters::install_governed(&bundle,&manifest,original_signature,&digest,&scheme,finality).unwrap();
+    let parameters = AuthenticatedParameters::install_governed(
+        &bundle,
+        &manifest,
+        original_signature,
+        &digest,
+        &scheme,
+        finality,
+    )
+    .unwrap();
     assert_eq!(parameters.id(), &scheme.relation_id);
     let scope = device_fixture::vector_asset();
-    let installation = Install { scheme: scheme.scheme_id(), asset: scope.asset_digest(), manifest_digest: digest, manifest: manifest.clone(), programs: bundle, signature: original_signature };
+    let installation = Install {
+        scheme: scheme.scheme_id(),
+        asset: scope.asset_digest(),
+        manifest_digest: digest,
+        manifest: manifest.clone(),
+        programs: bundle,
+        signature: original_signature,
+    };
     fs::create_dir(&output).unwrap();
     let world_frame = {
-        let _layout=norito::core::WireLayoutGuard::enter(norito::core::WireLayout::Fixed);
+        let _layout = norito::core::WireLayoutGuard::enter(norito::core::WireLayout::Fixed);
         norito::to_bytes(&installation).unwrap()
     };
     for (name, bytes) in [
-        ("registered-scheme.norito", scheme.to_canonical_bytes().unwrap()),
-        ("asset-scope.norito", norito::encode_canonical(&scope).unwrap()),
-        ("selected-world-install.norito",world_frame),
+        (
+            "registered-scheme.norito",
+            scheme.to_canonical_bytes().unwrap(),
+        ),
+        (
+            "asset-scope.norito",
+            norito::encode_canonical(&scope).unwrap(),
+        ),
+        ("selected-world-install.norito", world_frame),
         ("genesis.norito", fixture.genesis().encode_wire().unwrap()),
-        ("parameter-manifest.norito",manifest),("parameter-signature.bin",original_signature.to_vec()),
-        ("digest",digest.iter().map(|b|format!("{b:02x}")).collect::<String>().into_bytes())
-    ] { fs::write(output.join(name),bytes).unwrap(); }
+        ("parameter-manifest.norito", manifest),
+        ("parameter-signature.bin", original_signature.to_vec()),
+        (
+            "digest",
+            digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                .into_bytes(),
+        ),
+    ] {
+        fs::write(output.join(name), bytes).unwrap();
+    }
 }

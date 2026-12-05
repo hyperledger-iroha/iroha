@@ -71,10 +71,7 @@ fn counterexamples_name_the_functions_they_give_values() {
         let Verdict::Refuted(model) = prove(&mut a, &obligation, Limits::default()) else {
             panic!("expected a counterexample");
         };
-        assert_eq!(
-            model.applied_functions(&a).collect::<Vec<_>>(),
-            functions
-        );
+        assert_eq!(model.applied_functions(&a).collect::<Vec<_>>(), functions);
     }
 }
 
