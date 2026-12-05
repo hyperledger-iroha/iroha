@@ -151,6 +151,7 @@ impl PrivateSettlementPhaseSignerV1 {
         }
         validate_private_settlement_prepare_lock_registration_v1(
             &state.world.private_settlement_staged_locks,
+            &state.world.private_settlement_lock_counts,
             barrier,
             authoritative_height,
         )

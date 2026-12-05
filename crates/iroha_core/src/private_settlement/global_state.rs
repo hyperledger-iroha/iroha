@@ -606,15 +606,74 @@ fn prepare_barrier_from_receipt_v1(
     Ok(barrier)
 }
 
-fn exact_staged_lock_keys_v1(
+/// Point reads available to the live lock planners and the participant Commit gate.
+pub trait PrivateSettlementLockLookupV1 {
+    /// Read the canonical record for this exact resource or bundle.
+    fn lock(
+        &self,
+        key: &PrivateSettlementStagedLockKeyV1,
+    ) -> Option<&PrivateSettlementStagedLockRecordV1>;
+}
+
+impl<T: StorageReadOnly<PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1>>
+    PrivateSettlementLockLookupV1 for T
+{
+    fn lock(
+        &self,
+        key: &PrivateSettlementStagedLockKeyV1,
+    ) -> Option<&PrivateSettlementStagedLockRecordV1> {
+        self.get(key)
+    }
+}
+
+/// Every possible predecessor of one route-scoped pool is consecutive in the primary key order.
+pub(crate) fn pool_head_lock_range_v1(
+    pool: PrivateSettlementPoolKeyV1,
+) -> std::ops::RangeInclusive<PrivateSettlementStagedLockKeyV1> {
+    PrivateSettlementStagedLockKeyV1::PoolHead {
+        pool,
+        epoch: 0,
+        root: PrivacyRootV1::new([0; 32]),
+    }..=PrivateSettlementStagedLockKeyV1::PoolHead {
+        pool,
+        epoch: u64::MAX,
+        root: PrivacyRootV1::new([u8::MAX; 32]),
+    }
+}
+
+/// Derive owner cardinalities from actual rows, independently of the manifest's expected keys.
+/// A resource with a missing bundle row still contributes to its owner's count.
+pub(crate) fn rebuild_private_settlement_lock_indexes_v1(
     staged_locks: &impl StorageReadOnly<
         PrivateSettlementStagedLockKeyV1,
         PrivateSettlementStagedLockRecordV1,
     >,
+) -> (BTreeMap<Hash, usize>, BTreeMap<(u64, Hash), ()>) {
+    let mut counts = BTreeMap::new();
+    let mut expiries = BTreeMap::new();
+    for (key, record) in staged_locks.iter() {
+        let owner = match record {
+            PrivateSettlementStagedLockRecordV1::Bundle { barrier, .. } => {
+                let id = barrier.manifest.bundle_id;
+                if *key == PrivateSettlementStagedLockKeyV1::Bundle(id) {
+                    expiries.insert((barrier.manifest.expiry_height, id), ());
+                }
+                id
+            }
+            PrivateSettlementStagedLockRecordV1::Resource { bundle_id, .. } => *bundle_id,
+        };
+        *counts.entry(owner).or_default() += 1;
+    }
+    (counts, expiries)
+}
+
+fn exact_staged_lock_keys_v1(
+    staged_locks: &impl PrivateSettlementLockLookupV1,
+    lock_counts: &impl StorageReadOnly<Hash, usize>,
     barrier: &PrivateSettlementPrepareBarrierV1,
 ) -> Result<Vec<PrivateSettlementStagedLockKeyV1>, PrivateSettlementGlobalStateErrorV1> {
     let bundle_key = PrivateSettlementStagedLockKeyV1::Bundle(barrier.manifest.bundle_id);
-    let (stored_barrier, registered_at_height) = match staged_locks.get(&bundle_key) {
+    let (stored_barrier, registered_at_height) = match staged_locks.lock(&bundle_key) {
         Some(PrivateSettlementStagedLockRecordV1::Bundle {
             barrier: existing,
             registered_at_height,
@@ -623,16 +682,12 @@ fn exact_staged_lock_keys_v1(
         None => return Err(PrivateSettlementGlobalStateErrorV1::MissingPrepareLock),
     };
     let expected = private_settlement_staged_lock_records_v1(stored_barrier, registered_at_height)?;
-    if expected
-        .iter()
-        .any(|(key, record)| staged_locks.get(key) != Some(record))
-        || staged_locks.iter().any(|(key, record)| {
-            matches!(
-                record,
-                PrivateSettlementStagedLockRecordV1::Resource { bundle_id, .. }
-                    if *bundle_id == barrier.manifest.bundle_id && !expected.contains_key(key)
-            )
-        })
+    // All expected rows must exist with their exact values. Equal owner cardinality
+    // then rules out any extra row without traversing other registrations.
+    if lock_counts.get(&barrier.manifest.bundle_id) != Some(&expected.len())
+        || expected
+            .iter()
+            .any(|(key, record)| staged_locks.lock(key) != Some(record))
     {
         return Err(PrivateSettlementGlobalStateErrorV1::Substitution);
     }
@@ -645,10 +700,8 @@ fn exact_staged_lock_keys_v1(
 /// recovered coordinator may supply independently valid quorum-equivalent QCs;
 /// signer-subset encoding therefore does not orphan the replicated lock.
 pub fn validate_private_settlement_prepare_lock_registration_v1(
-    staged_locks: &impl StorageReadOnly<
-        PrivateSettlementStagedLockKeyV1,
-        PrivateSettlementStagedLockRecordV1,
-    >,
+    staged_locks: &impl PrivateSettlementLockLookupV1,
+    lock_counts: &impl StorageReadOnly<Hash, usize>,
     barrier: &PrivateSettlementPrepareBarrierV1,
     current_height: u64,
 ) -> Result<(), PrivateSettlementGlobalStateErrorV1> {
@@ -659,7 +712,7 @@ pub fn validate_private_settlement_prepare_lock_registration_v1(
     {
         return Err(PrivateSettlementGlobalStateErrorV1::Height);
     }
-    exact_staged_lock_keys_v1(staged_locks, barrier).map(|_| ())
+    exact_staged_lock_keys_v1(staged_locks, lock_counts, barrier).map(|_| ())
 }
 
 /// Validate and plan one complete all-Prepare control-lock registration.
@@ -680,10 +733,8 @@ pub fn plan_private_settlement_prepare_locks_v1(
         PrivacyRecipientIdV1,
         PrivateSettlementFinalizationReferenceV1,
     >,
-    staged_locks: &impl StorageReadOnly<
-        PrivateSettlementStagedLockKeyV1,
-        PrivateSettlementStagedLockRecordV1,
-    >,
+    staged_locks: &impl PrivateSettlementLockLookupV1,
+    lock_counts: &impl StorageReadOnly<Hash, usize>,
     receipts: &impl StorageReadOnly<Hash, PrivateSettlementReceiptV1>,
     aborts: &impl StorageReadOnly<Hash, PrivateSettlementAbortReceiptV1>,
     barrier: &PrivateSettlementPrepareBarrierV1,
@@ -702,19 +753,11 @@ pub fn plan_private_settlement_prepare_locks_v1(
         return Err(PrivateSettlementGlobalStateErrorV1::Terminal);
     }
     let bundle_key = PrivateSettlementStagedLockKeyV1::Bundle(bundle_id);
-    if staged_locks.get(&bundle_key).is_some() {
-        exact_staged_lock_keys_v1(staged_locks, barrier)?;
+    if staged_locks.lock(&bundle_key).is_some() {
+        exact_staged_lock_keys_v1(staged_locks, lock_counts, barrier)?;
         return Ok(None);
     }
-    if staged_locks.iter().any(|(_, record)| {
-        matches!(
-            record,
-            PrivateSettlementStagedLockRecordV1::Resource {
-                bundle_id: existing,
-                ..
-            } if *existing == bundle_id
-        )
-    }) {
+    if lock_counts.get(&bundle_id).is_some() {
         return Err(PrivateSettlementGlobalStateErrorV1::Substitution);
     }
 
@@ -767,7 +810,7 @@ pub fn plan_private_settlement_prepare_locks_v1(
             return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
         }
     }
-    if records.keys().any(|key| staged_locks.get(key).is_some()) {
+    if records.keys().any(|key| staged_locks.lock(key).is_some()) {
         return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
     }
     Ok(Some(PrivateSettlementPrepareLockPlanV1 { records }))
@@ -791,10 +834,8 @@ pub fn plan_private_settlement_receipt_v1(
         PrivacyRecipientIdV1,
         PrivateSettlementFinalizationReferenceV1,
     >,
-    staged_locks: &impl StorageReadOnly<
-        PrivateSettlementStagedLockKeyV1,
-        PrivateSettlementStagedLockRecordV1,
-    >,
+    staged_locks: &impl PrivateSettlementLockLookupV1,
+    lock_counts: &impl StorageReadOnly<Hash, usize>,
     receipts: &impl StorageReadOnly<Hash, PrivateSettlementReceiptV1>,
     aborts: &impl StorageReadOnly<Hash, PrivateSettlementAbortReceiptV1>,
     receipt: &PrivateSettlementReceiptV1,
@@ -817,7 +858,7 @@ pub fn plan_private_settlement_receipt_v1(
         return Err(PrivateSettlementGlobalStateErrorV1::Terminal);
     }
     let barrier = prepare_barrier_from_receipt_v1(receipt)?;
-    let staged_lock_keys = exact_staged_lock_keys_v1(staged_locks, &barrier)?;
+    let staged_lock_keys = exact_staged_lock_keys_v1(staged_locks, lock_counts, &barrier)?;
     let receipt_digest = canonical_receipt_digest_v1(receipt)?;
     let mut seen_pools = BTreeSet::new();
     let mut seen_nullifiers = BTreeSet::new();
@@ -917,10 +958,8 @@ pub fn plan_private_settlement_receipt_v1(
 
 /// Validate an abort marker against terminal WSV state without mutating it.
 pub fn plan_private_settlement_abort_v1(
-    staged_locks: &impl StorageReadOnly<
-        PrivateSettlementStagedLockKeyV1,
-        PrivateSettlementStagedLockRecordV1,
-    >,
+    staged_locks: &impl PrivateSettlementLockLookupV1,
+    lock_counts: &impl StorageReadOnly<Hash, usize>,
     receipts: &impl StorageReadOnly<Hash, PrivateSettlementReceiptV1>,
     aborts: &impl StorageReadOnly<Hash, PrivateSettlementAbortReceiptV1>,
     receipt: &PrivateSettlementAbortReceiptV1,
@@ -943,14 +982,8 @@ pub fn plan_private_settlement_abort_v1(
         };
     }
     let bundle_key = PrivateSettlementStagedLockKeyV1::Bundle(receipt.bundle_id);
-    let Some(bundle_record) = staged_locks.get(&bundle_key) else {
-        if staged_locks.iter().any(|(_, record)| {
-            matches!(
-                record,
-                PrivateSettlementStagedLockRecordV1::Resource { bundle_id, .. }
-                    if *bundle_id == receipt.bundle_id
-            )
-        }) {
+    let Some(bundle_record) = staged_locks.lock(&bundle_key) else {
+        if lock_counts.get(&receipt.bundle_id).is_some() {
             return Err(PrivateSettlementGlobalStateErrorV1::Substitution);
         }
         return Ok(Vec::new());
@@ -966,37 +999,35 @@ pub fn plan_private_settlement_abort_v1(
     {
         return Err(PrivateSettlementGlobalStateErrorV1::Substitution);
     }
-    exact_staged_lock_keys_v1(staged_locks, barrier)
+    exact_staged_lock_keys_v1(staged_locks, lock_counts, barrier)
 }
 
 /// Return every exact row whose owner bundle expired before `current_height`.
 pub fn expired_private_settlement_staged_lock_keys_v1(
-    staged_locks: &impl StorageReadOnly<
-        PrivateSettlementStagedLockKeyV1,
-        PrivateSettlementStagedLockRecordV1,
-    >,
+    staged_locks: &impl PrivateSettlementLockLookupV1,
+    lock_counts: &impl StorageReadOnly<Hash, usize>,
+    lock_expiries: &impl StorageReadOnly<(u64, Hash), ()>,
     current_height: u64,
 ) -> Result<Vec<PrivateSettlementStagedLockKeyV1>, PrivateSettlementGlobalStateErrorV1> {
-    if current_height == 0 {
+    let Some(last_expired) = current_height.checked_sub(1) else {
         return Ok(Vec::new());
-    }
-    let expired = staged_locks
-        .iter()
-        .filter_map(|(key, record)| match (key, record) {
-            (
-                PrivateSettlementStagedLockKeyV1::Bundle(bundle_id),
-                PrivateSettlementStagedLockRecordV1::Bundle { barrier, .. },
-            ) if bundle_id == &barrier.manifest.bundle_id
-                && barrier.manifest.expiry_height < current_height =>
-            {
-                Some((*bundle_id, barrier))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    };
     let mut keys = BTreeSet::new();
-    for (_, barrier) in expired {
-        keys.extend(exact_staged_lock_keys_v1(staged_locks, barrier)?);
+    let end = (last_expired, Hash::prehashed([u8::MAX; Hash::LENGTH]));
+    for ((height, id), ()) in lock_expiries.range(..=end) {
+        let Some(PrivateSettlementStagedLockRecordV1::Bundle { barrier, .. }) =
+            staged_locks.lock(&PrivateSettlementStagedLockKeyV1::Bundle(*id))
+        else {
+            return Err(PrivateSettlementGlobalStateErrorV1::Substitution);
+        };
+        if barrier.manifest.expiry_height != *height || barrier.manifest.bundle_id != *id {
+            return Err(PrivateSettlementGlobalStateErrorV1::Substitution);
+        }
+        keys.extend(exact_staged_lock_keys_v1(
+            staged_locks,
+            lock_counts,
+            barrier,
+        )?);
     }
     Ok(keys.into_iter().collect())
 }
@@ -1449,13 +1480,12 @@ impl PrivateSettlementGlobalStateV1 {
     ) -> Result<PrivateSettlementGlobalStateOutcomeV1, PrivateSettlementGlobalStateErrorV1> {
         let replacement_key =
             PrivateSettlementPoolKeyV1::new(replacement.route, replacement.pool_id)?;
-        if self.staged_locks.keys().any(|key| {
-            matches!(
-                key,
-                PrivateSettlementStagedLockKeyV1::PoolHead { pool, .. }
-                    if *pool == replacement_key
-            )
-        }) {
+        if self
+            .staged_locks
+            .range(pool_head_lock_range_v1(replacement_key))
+            .next()
+            .is_some()
+        {
             return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
         }
         let governance = mv::storage::Storage::from_iter(self.governance.clone());
@@ -1490,6 +1520,8 @@ impl PrivateSettlementGlobalStateV1 {
         let outputs = mv::storage::Storage::from_iter(self.outputs.clone());
         let recipient_index = mv::storage::Storage::from_iter(self.recipient_index.clone());
         let staged_locks = mv::storage::Storage::from_iter(self.staged_locks.clone());
+        let (counts, _) = rebuild_private_settlement_lock_indexes_v1(&staged_locks.view());
+        let counts = mv::storage::Storage::from_iter(counts);
         let receipts = mv::storage::Storage::from_iter(self.receipts.clone());
         let aborts = mv::storage::Storage::from_iter(self.aborts.clone());
         let plan = plan_private_settlement_prepare_locks_v1(
@@ -1500,6 +1532,7 @@ impl PrivateSettlementGlobalStateV1 {
             &outputs.view(),
             &recipient_index.view(),
             &staged_locks.view(),
+            &counts.view(),
             &receipts.view(),
             &aborts.view(),
             barrier,
@@ -1525,6 +1558,8 @@ impl PrivateSettlementGlobalStateV1 {
         let outputs = mv::storage::Storage::from_iter(self.outputs.clone());
         let recipient_index = mv::storage::Storage::from_iter(self.recipient_index.clone());
         let staged_locks = mv::storage::Storage::from_iter(self.staged_locks.clone());
+        let (counts, _) = rebuild_private_settlement_lock_indexes_v1(&staged_locks.view());
+        let counts = mv::storage::Storage::from_iter(counts);
         let receipts = mv::storage::Storage::from_iter(self.receipts.clone());
         let aborts = mv::storage::Storage::from_iter(self.aborts.clone());
         let plan = plan_private_settlement_receipt_v1(
@@ -1535,6 +1570,7 @@ impl PrivateSettlementGlobalStateV1 {
             &outputs.view(),
             &recipient_index.view(),
             &staged_locks.view(),
+            &counts.view(),
             &receipts.view(),
             &aborts.view(),
             &receipt,
@@ -1573,10 +1609,13 @@ impl PrivateSettlementGlobalStateV1 {
         current_height: u64,
     ) -> Result<PrivateSettlementGlobalStateOutcomeV1, PrivateSettlementGlobalStateErrorV1> {
         let staged_locks = mv::storage::Storage::from_iter(self.staged_locks.clone());
+        let (counts, _) = rebuild_private_settlement_lock_indexes_v1(&staged_locks.view());
+        let counts = mv::storage::Storage::from_iter(counts);
         let receipts = mv::storage::Storage::from_iter(self.receipts.clone());
         let aborts = mv::storage::Storage::from_iter(self.aborts.clone());
         let keys = plan_private_settlement_abort_v1(
             &staged_locks.view(),
+            &counts.view(),
             &receipts.view(),
             &aborts.view(),
             &receipt,
@@ -1834,6 +1873,11 @@ impl crate::state::WorldBlock<'_> {
 
 #[cfg(test)]
 pub mod tests {
+    mod commit_vote;
+    mod max_legs;
+    mod state_lock_indexes;
+    mod state_machine_fixture;
+
     use super::*;
     use crate::private_settlement::{
         protocol::{
@@ -2142,10 +2186,10 @@ pub mod tests {
         receipt
     }
 
-    fn private_settlement_transaction_bytes(
+    fn private_settlement_transaction_snapshot(
         transaction: &crate::state::StateTransaction<'_, '_>,
-    ) -> Vec<u8> {
-        let state = PrivateSettlementGlobalStateV1 {
+    ) -> PrivateSettlementGlobalStateV1 {
+        PrivateSettlementGlobalStateV1 {
             governance: transaction
                 .world
                 .private_settlement_governance
@@ -2200,13 +2244,20 @@ pub mod tests {
                 .iter()
                 .map(|(key, value)| (*key, *value))
                 .collect(),
-        };
-        norito::encode_canonical(&state).expect("private-settlement transaction state encodes")
+        }
+    }
+
+    fn private_settlement_transaction_bytes(
+        transaction: &crate::state::StateTransaction<'_, '_>,
+    ) -> Vec<u8> {
+        norito::encode_canonical(&private_settlement_transaction_snapshot(transaction))
+            .expect("private-settlement transaction state encodes")
     }
 
     fn install_private_settlement_authority_fixture(
         state: &crate::state::State,
-        receipt: &PrivateSettlementReceiptV1,
+        manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
+        catalog: &PrivateSettlementAuthorityCatalogV1,
         validator_keys: &[KeyPair],
     ) {
         use crate::state::derive_committee_key_id;
@@ -2247,10 +2298,9 @@ pub mod tests {
         }
         // Component setup installs the committed native owner. Physical catalog
         // metadata cannot substitute for native authority or its pinned PoPs.
-        for (index, leg) in receipt.manifest.legs.iter().enumerate() {
-            let authority = receipt
-                .authority_catalog
-                .authority_for_leg(&receipt.manifest, index)
+        for (index, leg) in manifest.legs.iter().enumerate() {
+            let authority = catalog
+                .authority_for_leg(manifest, index)
                 .expect("fixture route authority");
             world.sumeragi_lanes.get_mut().upsert(SumeragiLaneRecord {
                 da_layout: iroha_sumeragi::availability::recommended_data_availability_layout(),
@@ -2581,8 +2631,13 @@ pub mod tests {
         )
         .expect("restore exact staged rows");
         let staged_storage = mv::storage::Storage::from_iter(state.staged_locks.clone());
+        let (counts, expiries) = rebuild_private_settlement_lock_indexes_v1(&staged_storage.view());
+        let counts = mv::storage::Storage::from_iter(counts);
+        let expiries = mv::storage::Storage::from_iter(expiries);
         let expired = expired_private_settlement_staged_lock_keys_v1(
             &staged_storage.view(),
+            &counts.view(),
+            &expiries.view(),
             receipt.manifest.expiry_height + 1,
         )
         .expect("derive expired staged rows");
@@ -2592,6 +2647,108 @@ pub mod tests {
         }
         assert!(state.staged_locks.is_empty());
         state.validate().expect("expired lock release validates");
+    }
+
+    #[test]
+    fn indexed_lock_checks_reject_orphans_and_extra_owned_rows() {
+        let (mut state, receipt, _) = fixture();
+        let barrier = prepare_barrier_from_receipt_v1(&receipt).unwrap();
+        register_receipt_prepare(&mut state, &receipt).unwrap();
+        let height = barrier.manifest.authority_context_height;
+        let id = barrier.manifest.bundle_id;
+        let resource_key = state
+            .staged_locks
+            .keys()
+            .find(|key| matches!(key, PrivateSettlementStagedLockKeyV1::PoolHead { .. }))
+            .copied()
+            .unwrap();
+        let exact = state
+            .staged_locks
+            .insert(
+                resource_key,
+                PrivateSettlementStagedLockRecordV1::Resource {
+                    bundle_id: id,
+                    prepared_bundle_digest: Hash::new(b"substituted owned lock"),
+                    leg_ordinal: 0,
+                },
+            )
+            .unwrap();
+        // Matching cardinality alone cannot authenticate a changed row.
+        assert_eq!(
+            state.register_prepare(&barrier, height),
+            Err(PrivateSettlementGlobalStateErrorV1::Substitution)
+        );
+        state.staged_locks.insert(resource_key, exact);
+        let foreign_key =
+            PrivateSettlementStagedLockKeyV1::Recipient(PrivacyRecipientIdV1::new([0xD3; 32]));
+        assert!(
+            state
+                .staged_locks
+                .insert(foreign_key, staged_lock_resource_record_v1(&barrier, 0))
+                .is_none()
+        );
+        let abort = PrivateSettlementAbortReceiptV1 {
+            version: receipt.version,
+            network_id: receipt.manifest.network_id,
+            bundle_id: id,
+            manifest_digest: receipt.manifest.manifest_digest().unwrap(),
+            finalized_height: height,
+            reason: iroha_data_model::nexus::PrivateSettlementAbortReasonV1::ParticipantRejected,
+        };
+        for registered in [true, false] {
+            if !registered {
+                state
+                    .staged_locks
+                    .remove(&PrivateSettlementStagedLockKeyV1::Bundle(id))
+                    .unwrap();
+            }
+            assert_eq!(
+                state.register_prepare(&barrier, height),
+                Err(PrivateSettlementGlobalStateErrorV1::Substitution)
+            );
+            assert_eq!(
+                state.apply_abort(abort, height),
+                Err(PrivateSettlementGlobalStateErrorV1::Substitution)
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_expiry_only_reads_due_registrations() {
+        let (mut state, receipt, _) = fixture();
+        let barrier = prepare_barrier_from_receipt_v1(&receipt).unwrap();
+        register_receipt_prepare(&mut state, &receipt).unwrap();
+        let expiry = barrier.manifest.expiry_height;
+        let id = barrier.manifest.bundle_id;
+        let locks = mv::storage::Storage::from_iter(state.staged_locks.clone());
+        let (counts, mut deadlines) = rebuild_private_settlement_lock_indexes_v1(&locks.view());
+        // A future sentinel with no corresponding primary row makes any premature read fail.
+        let future = Hash::new(b"future expiry sentinel");
+        deadlines.insert((expiry + 1, future), ());
+        let counts = mv::storage::Storage::from_iter(counts);
+        let deadlines = mv::storage::Storage::from_iter(deadlines);
+        let release = |h| {
+            expired_private_settlement_staged_lock_keys_v1(
+                &locks.view(),
+                &counts.view(),
+                &deadlines.view(),
+                h,
+            )
+        };
+        assert!(release(0).unwrap().is_empty());
+        assert!(release(expiry).unwrap().is_empty());
+        assert_eq!(
+            release(expiry + 1).unwrap(),
+            state.staged_locks.keys().copied().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            release(expiry + 2),
+            Err(PrivateSettlementGlobalStateErrorV1::Substitution)
+        );
+        assert_eq!(
+            deadlines.view().first_key_value(),
+            Some((&(expiry, id), &()))
+        );
     }
 
     #[test]
@@ -2727,6 +2884,27 @@ pub mod tests {
             receipt.legs[0].delta.pool_id,
         )
         .expect("fixture pool key");
+        let other = PrivateSettlementPoolKeyV1::new(
+            receipt.legs[1].delta.route,
+            receipt.legs[1].delta.pool_id,
+        )
+        .unwrap();
+        let range = pool_head_lock_range_v1(key);
+        for (epoch, root) in [(0, [0; 32]), (u64::MAX, [u8::MAX; 32])] {
+            let root = PrivacyRootV1::new(root);
+            assert!(range.contains(&PrivateSettlementStagedLockKeyV1::PoolHead {
+                pool: key,
+                epoch,
+                root
+            }));
+            assert!(
+                !range.contains(&PrivateSettlementStagedLockKeyV1::PoolHead {
+                    pool: other,
+                    epoch,
+                    root
+                })
+            );
+        }
         let current = state.governance.get(&key).expect("governance").clone();
         let mut replacement = current.clone();
         replacement.audit_policy_digest = Hash::new(b"locked rotation audit policy");
@@ -3281,6 +3459,12 @@ pub mod tests {
         world.private_settlement_outputs = mv::storage::Storage::from_iter(outputs);
         world.private_settlement_recipient_index = mv::storage::Storage::from_iter(recipient_index);
         world.private_settlement_staged_locks = mv::storage::Storage::from_iter(staged_locks);
+        (
+            world.private_settlement_lock_counts,
+            world.private_settlement_lock_expiries,
+        ) = crate::state::private_settlement_lock_index_storage(
+            &world.private_settlement_staged_locks,
+        );
         world.private_settlement_receipts = mv::storage::Storage::from_iter(receipts);
         world.private_settlement_aborts = mv::storage::Storage::from_iter(aborts);
         world
@@ -3512,7 +3696,8 @@ pub mod tests {
                     );
                 install_private_settlement_authority_fixture(
                     &state,
-                    &receipt,
+                    &receipt.manifest,
+                    &receipt.authority_catalog,
                     &sidecar.validator_keys,
                 );
                 let height = if is_abort {
@@ -3603,7 +3788,8 @@ pub mod tests {
         );
         install_private_settlement_authority_fixture(
             &state,
-            &receipt,
+            &receipt.manifest,
+            &receipt.authority_catalog,
             &sidecar_fixture.validator_keys,
         );
         let header = BlockHeader::new(

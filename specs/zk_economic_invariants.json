@@ -319,6 +319,8 @@
     {"field": "private_settlement_nullifiers", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_outputs", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_recipient_index", "protocols": ["atomic_settlement"]},
+    {"field": "private_settlement_lock_counts", "protocols": ["atomic_settlement"]},
+    {"field": "private_settlement_lock_expiries", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_staged_locks", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_receipts", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_aborts", "protocols": ["atomic_settlement"]},

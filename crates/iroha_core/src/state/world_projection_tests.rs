@@ -216,3 +216,73 @@ fn encoding_error_or_unwind_permanently_refuses_partial_projection() {
     );
     assert!(overflow.finish().is_err());
 }
+
+#[test]
+fn private_lock_journals_bind_owner_counts_and_expiry_keys() {
+    let id = Hash::new(b"lock-index-owner");
+    let capture = |count, expiry| {
+        let world = World::default();
+        let mut block = world.block();
+        block.private_settlement_lock_counts.insert(id, count);
+        block
+            .private_settlement_lock_expiries
+            .insert((expiry, id), ());
+        (
+            block.net_state_delta().unwrap(),
+            block.publication_state_delta().unwrap(),
+        )
+    };
+
+    let (net, publication) = capture(1, 10);
+    let (same_net, same_publication) = capture(1, 10);
+    assert_eq!(net, same_net);
+    assert_eq!(publication, same_publication);
+    assert_eq!(net.changed_values(), 2);
+    assert_eq!(publication.0.changed_values(), 2);
+
+    for (changed_net, changed_publication) in [capture(2, 10), capture(1, 11)] {
+        // Equal cardinality isolates the changed count value or the moved expiry key.
+        assert_eq!(changed_net.changed_values(), net.changed_values());
+        assert_eq!(
+            changed_publication.0.changed_values(),
+            publication.0.changed_values()
+        );
+        assert_ne!(changed_net.root, net.root);
+        assert_ne!(changed_publication.0.root, publication.0.root);
+    }
+}
+
+#[test]
+fn private_lock_journals_discard_dropped_children_and_bind_publication_noops() {
+    let world = World::default();
+    let mut block = world.block();
+    let net = block.net_state_delta().unwrap();
+    let publication = block.publication_state_delta().unwrap();
+    let id = Hash::new(b"absent-lock-index-owner");
+    {
+        let mut child = block
+            .try_transaction(
+                #[cfg(feature = "telemetry")]
+                None,
+                iroha_config::parameters::actual::LaneConfig::default(),
+                0,
+            )
+            .expect("admit child World transaction");
+        child.private_settlement_lock_counts.insert(id, 1);
+        child.private_settlement_lock_expiries.insert((10, id), ());
+    }
+    assert_eq!(block.net_state_delta().unwrap(), net);
+    assert_eq!(block.publication_state_delta().unwrap(), publication);
+
+    block.private_settlement_lock_counts.remove(id);
+    let count_touch = block.publication_state_delta().unwrap();
+    assert_eq!(block.net_state_delta().unwrap(), net);
+    assert_ne!(count_touch.0.root, publication.0.root);
+
+    block.private_settlement_lock_expiries.remove((10, id));
+    assert_eq!(block.net_state_delta().unwrap(), net);
+    assert_ne!(
+        block.publication_state_delta().unwrap().0.root,
+        count_touch.0.root
+    );
+}

@@ -2167,7 +2167,9 @@ def require_block_start_enactment_phases(state: str) -> None:
         state_path,
     )
     require_all(state_path, expiry, (
-        "barrier.manifest.expiry_height < now_h",
+        ".private_settlement_lock_expiries",
+        ".first_key_value()",
+        ".is_some_and(|((expiry, _), ())| *expiry < now_h)",
         "let mut expiry = sb.try_transaction()?;",
         ".reconcile_expired_private_settlement_staged_locks_v1()",
         "expiry.apply();",

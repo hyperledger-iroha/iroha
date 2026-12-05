@@ -8868,6 +8868,8 @@ fn decode_world_fields(
         PrivateSettlementStagedLockKeyV1,
         PrivateSettlementStagedLockRecordV1,
     > = take_required(&mut map, "private_settlement_staged_locks")?;
+    let (private_settlement_lock_counts, private_settlement_lock_expiries) =
+        private_settlement_lock_index_storage(&private_settlement_staged_locks);
     let private_settlement_receipts: Storage<
         Hash,
         iroha_data_model::nexus::PrivateSettlementReceiptV1,
@@ -9392,6 +9394,8 @@ fn decode_world_fields(
         private_settlement_outputs,
         private_settlement_recipient_index,
         private_settlement_staged_locks,
+        private_settlement_lock_counts,
+        private_settlement_lock_expiries,
         private_settlement_receipts,
         private_settlement_aborts,
         privacy_pgc_accounts,
