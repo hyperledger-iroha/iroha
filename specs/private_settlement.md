@@ -847,13 +847,26 @@ identifier, which does not bind the final manifest: this validator can hold
 another valid final manifest of the same intent, for example one with a
 different availability certificate for some leg, while the network settles
 the selected one. The production entry point `reconcile_committed_state_v1`
-sets aside a row that names another manifest; that record follows its own
+first refuses a receipt and an abort for the same bundle together, whichever
+manifests they name, because committed state never holds both. It then sets
+aside a single row that names another manifest; that record follows its own
 expiry and retention. A row that names the record's manifest must match it
 exactly, and any other inconsistency fails closed. Torii's supervised
 finality worker runs each reconciliation page as one blocking job: the page
 read, the committed rows at one authoritative height, reconciliation, and
-pruning at that height, including on an empty page. Any reconciliation or
-pruning error stops the worker and fails the service closed.
+pruning at that height, including on an empty page.
+
+The page holds no store lock between its snapshot and a record's
+reconciliation, so an authorized writer (an audit approval, a certificate)
+can advance a record from a newer committed view in between. With no
+terminal row, `reconcile_committed_state_v1` then reports
+`StaleObservation` for a snapshot height below the record's local lifecycle
+height and writes nothing. The worker reads that bundle's rows again from a
+new committed view and reconciles the record once more; a record still stale
+after that stays pending until the next page reaches it. Any other
+reconciliation or pruning error stops the worker and fails the service
+closed. The exact-row entry point `reconcile_terminal_state` keeps refusing a
+height below the record's as an invalid transition.
 
 ## Prepared Rust SDK operation
 

@@ -779,6 +779,14 @@ pub enum PrivateSettlementReconciliationOutcomeV1 {
     Aborted,
     /// An exact expiry marker or authoritative height expiry is durable locally.
     Expired,
+    /// The committed observation predates the record's local lifecycle
+    /// height: a writer advanced the record from a newer committed view after
+    /// the observation was taken. The observation cannot decide expiry at the
+    /// record's height, so nothing was written; reconcile again from a newer
+    /// committed view. Only
+    /// [`PrivateSettlementFileSidecarStoreV1::reconcile_committed_state_v1`]
+    /// returns it.
+    StaleObservation,
 }
 
 /// Redacted restricted-sidecar persistence or access failure.
@@ -2982,8 +2990,34 @@ impl PrivateSettlementFileSidecarStoreV1 {
     ///
     /// # Errors
     ///
-    /// Returns a redacted substitution, transition, corruption, or backend error.
+    /// Returns a redacted substitution, transition, corruption, or backend
+    /// error. With neither row present, a height below the record's local
+    /// lifecycle height is an invalid transition.
     pub fn reconcile_terminal_state(
+        &self,
+        digest: Hash,
+        receipt: Option<&PrivateSettlementReceiptV1>,
+        abort: Option<&PrivateSettlementAbortReceiptV1>,
+        authoritative_height: u64,
+    ) -> Result<PrivateSettlementReconciliationOutcomeV1, PrivateSettlementSidecarStoreErrorV1>
+    {
+        match self.reconcile_terminal_observation_v1(
+            digest,
+            receipt,
+            abort,
+            authoritative_height,
+        )? {
+            PrivateSettlementReconciliationOutcomeV1::StaleObservation => {
+                Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition)
+            }
+            outcome => Ok(outcome),
+        }
+    }
+
+    /// [`Self::reconcile_terminal_state`], except that an observation below
+    /// the record's local lifecycle height with neither row present is
+    /// reported as [`PrivateSettlementReconciliationOutcomeV1::StaleObservation`].
+    fn reconcile_terminal_observation_v1(
         &self,
         digest: Hash,
         receipt: Option<&PrivateSettlementReceiptV1>,
@@ -3016,13 +3050,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
                     }
                 })
             }
-            (None, None) => {
-                if self.expire_at_authoritative_height(digest, authoritative_height)? {
-                    Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
-                } else {
-                    Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
-                }
-            }
+            (None, None) => self.expire_at_authoritative_height(digest, authoritative_height),
         }
     }
 
@@ -3037,12 +3065,21 @@ impl PrivateSettlementFileSidecarStoreV1 {
     /// local expiry after its manifest height, then its signed retention. A
     /// row naming this record's exact manifest goes to
     /// [`Self::reconcile_terminal_state`], which still fails closed on every
-    /// other inconsistency.
+    /// other inconsistency. A receipt and an abort for the same bundle are
+    /// refused before either is set aside: committed state never holds both,
+    /// whichever manifests they name.
+    ///
+    /// An observation taken before a writer advanced the record (an audit
+    /// approval or certificate recorded from a newer committed view) returns
+    /// [`PrivateSettlementReconciliationOutcomeV1::StaleObservation`] and
+    /// writes nothing, so an ordinary block between the caller's snapshot and
+    /// this call does not fail reconciliation.
     ///
     /// # Errors
     ///
-    /// As [`Self::reconcile_terminal_state`], plus unavailable for an unknown
-    /// record and corruption for an unreadable one.
+    /// As [`Self::reconcile_terminal_state`], plus conflict for a receipt and
+    /// an abort together, unavailable for an unknown record and corruption for
+    /// an unreadable one.
     pub fn reconcile_committed_state_v1(
         &self,
         digest: Hash,
@@ -3051,6 +3088,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
         authoritative_height: u64,
     ) -> Result<PrivateSettlementReconciliationOutcomeV1, PrivateSettlementSidecarStoreErrorV1>
     {
+        if receipt.is_some() && abort.is_some() {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
+        }
         let (receipt, abort) = if receipt.is_none() && abort.is_none() {
             (None, None)
         } else {
@@ -3063,7 +3103,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
                 abort.filter(|abort| abort.manifest_digest == manifest_digest),
             )
         };
-        self.reconcile_terminal_state(digest, receipt, abort, authoritative_height)
+        self.reconcile_terminal_observation_v1(digest, receipt, abort, authoritative_height)
     }
 
     fn durable_manifest_v1(
@@ -3214,11 +3254,15 @@ impl PrivateSettlementFileSidecarStoreV1 {
         self.persist_lifecycle_record_v1(&mut state, digest, &metadata, &durable)
     }
 
+    /// Expire a record locally once `authoritative_height` passes its manifest
+    /// expiry: `Expired`, `Pending` before that, or `StaleObservation` for a
+    /// height below the record's local lifecycle height, writing nothing.
     fn expire_at_authoritative_height(
         &self,
         digest: Hash,
         authoritative_height: u64,
-    ) -> Result<bool, PrivateSettlementSidecarStoreErrorV1> {
+    ) -> Result<PrivateSettlementReconciliationOutcomeV1, PrivateSettlementSidecarStoreErrorV1>
+    {
         let mut state = self
             .state
             .lock()
@@ -3230,10 +3274,10 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?
             .clone();
         if authoritative_height < metadata.lifecycle_height {
-            return Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition);
+            return Ok(PrivateSettlementReconciliationOutcomeV1::StaleObservation);
         }
         if authoritative_height <= metadata.expiry_height {
-            return Ok(false);
+            return Ok(PrivateSettlementReconciliationOutcomeV1::Pending);
         }
         let mut durable = self.read_record_v1(digest)?;
         if metadata.lifecycle == PrivateSettlementSidecarLifecycleV1::Expired {
@@ -3243,7 +3287,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
                 metadata.lifecycle_height,
             )?;
             return if durable.terminal_evidence_digest == Some(evidence) {
-                Ok(true)
+                Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
             } else {
                 Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
             };
@@ -3265,7 +3309,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
         durable.terminal_evidence_digest = Some(evidence);
         durable.validate()?;
         self.persist_lifecycle_record_v1(&mut state, digest, &metadata, &durable)?;
-        Ok(true)
+        Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
     }
 
     fn persist_lifecycle_record_v1(
@@ -6206,6 +6250,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_write_after_the_reconciliation_snapshot_makes_the_observation_stale_not_a_failure() {
+        let fixture = sidecar_fixture_with_threshold(2);
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let root = temp.path().join("stale-observation");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        store
+            .store(fixture.sidecar.clone())
+            .expect("store collecting sidecar");
+        // The reconciler snapshots committed state at H, which holds no
+        // terminal row for the bundle.
+        let snapshot_height = fixture.sidecar.stored_at_height;
+        // Before it reconciles, an authorized approval completes from a view
+        // at H + 1 and advances the record's local lifecycle height.
+        let approval = audit_approval(&store, &fixture, digest, snapshot_height + 1);
+        store
+            .record_audit_approval(digest, approval, snapshot_height + 1)
+            .expect("record an approval at H + 1");
+        let path = root.join(sidecar_file_name_v1(digest));
+        let written = fs::read(&path).expect("read the record after the H + 1 write");
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, None, None, snapshot_height),
+            Ok(PrivateSettlementReconciliationOutcomeV1::StaleObservation)
+        );
+        assert_eq!(
+            fs::read(&path).expect("read after the stale observation"),
+            written
+        );
+        // The exact-row entry point still refuses a height below the record's.
+        assert_eq!(
+            store.reconcile_terminal_state(digest, None, None, snapshot_height),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition)
+        );
+        // A resnapshot at H + 1 classifies the record normally, and expiry
+        // still applies once its height passes.
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, None, None, snapshot_height + 1),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+        );
+        assert_eq!(
+            store.reconcile_committed_state_v1(
+                digest,
+                None,
+                None,
+                fixture.sidecar.manifest.expiry_height + 1
+            ),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
+        );
+    }
+
+    #[test]
     fn committed_rows_for_another_final_manifest_leave_the_record_to_its_own_custody() {
         let fixture = sidecar_fixture();
         let digest = fixture.sidecar.payload_digest();
@@ -6253,18 +6352,27 @@ pub(crate) mod tests {
             store.reconcile_terminal_state(digest, None, Some(&variant_abort), 15),
             Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition)
         );
-        // The committed-row entry point sets them aside instead of failing the
-        // whole reconciliation pass, and writes nothing.
-        for (receipt_row, abort_row) in [
-            (Some(&variant_receipt), None),
-            (None, Some(&variant_abort)),
-            (Some(&variant_receipt), Some(&variant_abort)),
-        ] {
+        // The committed-row entry point sets a single variant row aside
+        // instead of failing the whole reconciliation pass, and writes nothing.
+        for (receipt_row, abort_row) in
+            [(Some(&variant_receipt), None), (None, Some(&variant_abort))]
+        {
             assert_eq!(
                 store.reconcile_committed_state_v1(digest, receipt_row, abort_row, 15),
                 Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
             );
         }
+        // Committed state never holds a receipt and an abort for one bundle,
+        // so the pair is refused before either row is set aside.
+        assert_eq!(
+            store.reconcile_committed_state_v1(
+                digest,
+                Some(&variant_receipt),
+                Some(&variant_abort),
+                15
+            ),
+            Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+        );
         assert_eq!(
             fs::read(&record_path).expect("read after variant rows"),
             certified_bytes

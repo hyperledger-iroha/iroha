@@ -24,10 +24,10 @@ use iroha_core::private_settlement::{
     PrivateSettlementAvailabilityErrorV1, PrivateSettlementAvailabilitySignerV1,
     PrivateSettlementFileSidecarStoreV1, PrivateSettlementPhaseErrorV1,
     PrivateSettlementPhaseSignerV1, PrivateSettlementReconciliationCandidateV1,
-    PrivateSettlementRestrictedSidecarV1, PrivateSettlementSidecarLifecycleV1,
-    PrivateSettlementSidecarStoreConfigV1, PrivateSettlementSidecarStoreErrorV1,
-    PrivateSettlementSidecarStoreOutcomeV1, fetch_private_settlement_auditor_view_v1,
-    validate_private_settlement_committee_authority_v1,
+    PrivateSettlementReconciliationOutcomeV1, PrivateSettlementRestrictedSidecarV1,
+    PrivateSettlementSidecarLifecycleV1, PrivateSettlementSidecarStoreConfigV1,
+    PrivateSettlementSidecarStoreErrorV1, PrivateSettlementSidecarStoreOutcomeV1,
+    fetch_private_settlement_auditor_view_v1, validate_private_settlement_committee_authority_v1,
 };
 use iroha_core::state::{StateReadOnly as _, StorageReadOnly as _, WorldReadOnly as _};
 use iroha_crypto::{Hash, PublicKey};
@@ -1071,28 +1071,54 @@ mod governed_sidecar_store_config_tests {
         let store = PrivateSettlementFileSidecarStoreV1::open(&store_root, config)
             .expect("open empty sidecar store");
 
-        let removed = reconcile_and_prune_private_settlement_page_v1(&store, Vec::new(), 10)
+        let removed =
+            reconcile_and_prune_private_settlement_page_v1(&store, Vec::new(), 10, |_| {
+                panic!("an empty page takes no new snapshot")
+            })
             .expect("empty reconciliation page still prunes");
 
         assert_eq!(removed, 0);
     }
 }
 
-struct PrivateSettlementReconciliationWorkV1 {
-    payload_digest: Hash,
+/// Committed terminal rows of one bundle at one committed height.
+struct PrivateSettlementCommittedRowsV1 {
+    authoritative_height: u64,
     receipt: Option<iroha_data_model::nexus::PrivateSettlementReceiptV1>,
     abort: Option<iroha_data_model::nexus::PrivateSettlementAbortReceiptV1>,
 }
 
-fn reconcile_and_prune_private_settlement_page_v1(
+struct PrivateSettlementReconciliationWorkV1 {
+    payload_digest: Hash,
+    bundle_id: Hash,
+    receipt: Option<iroha_data_model::nexus::PrivateSettlementReceiptV1>,
+    abort: Option<iroha_data_model::nexus::PrivateSettlementAbortReceiptV1>,
+}
+
+/// Reconcile one page's records against their snapshotted rows, then prune.
+///
+/// A writer can advance a record from a newer committed view between the
+/// page snapshot and its reconciliation; the store then reports a stale
+/// observation and writes nothing. That record is reconciled once more from
+/// `resnapshot`, a new committed view of its bundle's rows. A record still
+/// stale after that stays pending until the next page reaches it. Every
+/// other store refusal stops the reconciler.
+fn reconcile_and_prune_private_settlement_page_v1<R>(
     store: &PrivateSettlementFileSidecarStoreV1,
     work: Vec<PrivateSettlementReconciliationWorkV1>,
     authoritative_height: u64,
-) -> Result<usize, PrivateSettlementReconciliationFailureV1> {
+    mut resnapshot: R,
+) -> Result<usize, PrivateSettlementReconciliationFailureV1>
+where
+    R: FnMut(
+        Hash,
+    )
+        -> Result<PrivateSettlementCommittedRowsV1, PrivateSettlementReconciliationFailureV1>,
+{
     for item in work {
         // Committed rows are found by bundle; one naming another final manifest
         // of the same intent is set aside by the store, not treated as failure.
-        store
+        let outcome = store
             .reconcile_committed_state_v1(
                 item.payload_digest,
                 item.receipt.as_ref(),
@@ -1100,10 +1126,37 @@ fn reconcile_and_prune_private_settlement_page_v1(
                 authoritative_height,
             )
             .map_err(|_| PrivateSettlementReconciliationFailureV1::StoreRejected)?;
+        if outcome == PrivateSettlementReconciliationOutcomeV1::StaleObservation {
+            let fresh = resnapshot(item.bundle_id)?;
+            store
+                .reconcile_committed_state_v1(
+                    item.payload_digest,
+                    fresh.receipt.as_ref(),
+                    fresh.abort.as_ref(),
+                    fresh.authoritative_height,
+                )
+                .map_err(|_| PrivateSettlementReconciliationFailureV1::StoreRejected)?;
+        }
     }
     store
         .prune(authoritative_height)
         .map_err(|_| PrivateSettlementReconciliationFailureV1::StoreRejected)
+}
+
+/// Read one bundle's committed terminal rows from a new committed view.
+fn snapshot_private_settlement_committed_rows_v1(
+    state: &iroha_core::state::State,
+    bundle_id: Hash,
+) -> Result<PrivateSettlementCommittedRowsV1, PrivateSettlementReconciliationFailureV1> {
+    let view = state.view();
+    let authoritative_height = u64::try_from(view.height())
+        .map_err(|_| PrivateSettlementReconciliationFailureV1::HeightUnavailable)?;
+    let world = view.world();
+    Ok(PrivateSettlementCommittedRowsV1 {
+        authoritative_height,
+        receipt: world.private_settlement_receipt_v1(&bundle_id).cloned(),
+        abort: world.private_settlement_abort_v1(&bundle_id).copied(),
+    })
 }
 
 fn snapshot_private_settlement_reconciliation_work_v1(
@@ -1121,6 +1174,7 @@ fn snapshot_private_settlement_reconciliation_work_v1(
         .into_iter()
         .map(|candidate| PrivateSettlementReconciliationWorkV1 {
             payload_digest: candidate.payload_digest,
+            bundle_id: candidate.bundle_id,
             receipt: world
                 .private_settlement_receipt_v1(&candidate.bundle_id)
                 .cloned(),
@@ -1174,7 +1228,12 @@ fn reconcile_private_settlement_page_v1(
     }
     let (authoritative_height, work) =
         snapshot_private_settlement_reconciliation_work_v1(state, page.candidates)?;
-    reconcile_and_prune_private_settlement_page_v1(store, work, authoritative_height)?;
+    reconcile_and_prune_private_settlement_page_v1(
+        store,
+        work,
+        authoritative_height,
+        |bundle_id| snapshot_private_settlement_committed_rows_v1(state, bundle_id),
+    )?;
     Ok(page.next_cursor)
 }
 
