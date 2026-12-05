@@ -3590,7 +3590,12 @@ pub mod nexus {
         /// the byte quota never binds before the record quota.
         pub const SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR: u64 =
             12 * 1024 * 1024 * SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR as u64;
-        /// Private-settlement requests doing blocking proof, signing or storage work at once.
+        /// Private-settlement requests of one class doing blocking proof, signing
+        /// or storage work at once.
+        ///
+        /// Sponsor-account, operator-key and unauthenticated status requests each
+        /// get this many permits. 32 admits four sponsors at the per-account cap,
+        /// or eight sponsors each running one bundle (four requests apiece).
         pub const MAX_INFLIGHT_REQUESTS: u32 = 32;
         /// Hard ceiling for the private-settlement in-flight request bound.
         pub const MAX_INFLIGHT_REQUESTS_LIMIT: u32 = 1_024;

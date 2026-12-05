@@ -655,14 +655,105 @@ Access views are least privilege:
 - missing, unauthorized, and retention-expired restricted reads share one
   unavailable result class.
 
+Custody starts only at the availability-share route: `persist_and_sign` writes
+the sole new record, a provisional one. The leg-upload route promotes an
+existing provisional record whose restricted bytes match exactly; it cannot
+create one. Before `persist_and_sign` runs, Torii calls
+`admit_private_settlement_provisional_upload_v1` at the authoritative height.
+It writes nothing and runs these checks in order:
+
+1. The provisional material passes its shape check and names this node's
+   network. Otherwise Torii answers 400 `private_settlement_invalid_request`.
+2. The current committed World entitles the leg to custody. Otherwise Torii
+   answers 403 `private_settlement_upload_not_admissible`. Entitlement means:
+   - the statement's pool has committed state and governance, and both validate;
+   - the governance validates against the leg's audit policy at the
+     authority-context height;
+   - its digest is non-zero and equals the pool's restricted policy digest;
+   - route, pool and asset binding match;
+   - the pool does not retire at or before the leg's expiry;
+   - the statement spends the current committed head (`old_epoch`, `old_root`);
+   - no nullifier is spent, no output commitment exists, and no output
+     recipient is already indexed;
+   - statement and delta both name the successor frontier that the committed
+     pool derives from the leg's outputs.
+
+   These are the public gates of Prepare, evaluated at the current head.
+   Auditor approvals and durable availability do not exist yet; Prepare
+   checks them.
+3. The store measures the record exactly as it would write it, then applies
+   the capacity rules below. An exact retry of stored content passes.
+   Otherwise Torii answers 429 `private_settlement_sponsor_quota_exceeded` or
+   507 `private_settlement_capacity_exceeded`.
+4. Native proof verification of the leg intent. Otherwise Torii answers 400
+   `private_settlement_invalid_request`.
+
+`store_provisional` repeats step 3 under the store lock just before the write,
+because another upload may be admitted in between. Torii also requires the
+signed `retention_until_height` to equal `expiry_height` plus the committed
+`sidecar_retention_blocks`. An uploader therefore cannot choose a longer
+custody period.
+
+A record is **bound** when it holds a verified leg (its Prepare passed on this
+node) or is `Finalized`. Every other record is **unbound**: provisional,
+`Collecting` and `Audited` records, and terminal records that never reached
+`Prepared`. A sponsor can create unbound records alone. A record is **live**
+while it is provisional or nonterminal; only live records can still grow.
+The store keeps two counts:
+- for each sponsor, the number and canonical bytes of its unbound records;
+- the number of live records.
+
+It rebuilds both exactly from the records on open, so a restart preserves them.
+
+Capacity is checked only when a new provisional record is admitted, in this
+order:
+
+| Order | Bound | Refusal |
+|---|---|---|
+| 1 | The sponsor's unbound records + 1 ≤ `sidecar_max_unbound_records_per_sponsor`, and its unbound bytes + the new record ≤ `sidecar_max_unbound_bytes_per_sponsor` | `SponsorQuotaExceeded` |
+| 2 | All records + 1 ≤ `sidecar_max_records` | `CapacityExceeded` |
+| 3 | Stored bytes + the new record + 1 MiB × (live records + 1) ≤ `sidecar_max_total_bytes` | `CapacityExceeded` |
+
+A new record is at most 11 MiB
+(`PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1`), 1 MiB below the
+12 MiB readable record bound.
+
+The 1 MiB held per live record (`PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1`)
+reserves room for later growth: promotion, approvals, certificates and terminal
+evidence. Promotion and lifecycle transitions therefore never check the record
+count or byte total; they keep only the 12 MiB readable bound. Open checks only
+the record count. Nothing is evicted to make room, so material that a
+certificate depends on is never refused or evicted for capacity.
+
+The reserve size comes from inspecting those additions, not from measurement.
+A record that grows by more than 1 MiB after admission is still accepted, and
+the byte total can then exceed `sidecar_max_total_bytes` by the excess.
+
+Bound records do not count against the sponsor quota, so completed settlements
+do not consume it.
+
 Nonterminal `Collecting`, `Audited`, `Prepared`, and `CommitCertified` records
-are never pruned. Terminal records may be pruned only after their signed
-retention height. A finalized global receipt or authoritative abort/expiry is
-required before staged reservations are released. Torii's supervised finality
-worker runs retention pruning against its synchronously snapshotted
-authoritative height on every reconciliation page, including an empty page;
-any reconciliation or pruning error stops the worker and fails the service
-closed.
+are never pruned. Pruning removes:
+- a terminal record, once the authoritative height passes its signed retention
+  height;
+- a terminal unbound record, once the height passes the manifest expiry,
+  because no Prepare, Commit or receipt can use it;
+- a provisional record, once the height passes the manifest expiry, because
+  neither promotion nor Prepare can use it after that.
+
+Reconciliation moves an unresolved `Collecting` or `Audited` record to
+`Expired` once the height passes its expiry. Unbound material therefore lives
+at most until its
+expiry plus one reconciliation pass, and pruning returns its quota and
+capacity. The leg-status route then answers `private_settlement_unavailable`
+for that leg. Bundle status then answers only from a public terminal record,
+when one exists.
+
+A finalized global receipt or authoritative abort/expiry is required before
+staged reservations are released. Torii's supervised finality worker runs
+pruning against its synchronously snapshotted authoritative height on every
+reconciliation page, including an empty page. Any reconciliation or pruning
+error stops the worker and fails the service closed.
 
 ## Prepared Rust SDK operation
 
@@ -920,6 +1011,41 @@ Receipt polling never reads encrypted sidecars. The separate bundle-status route
 aggregates the node's validated local ordinal subset; advanced all-leg lifecycle
 states still require every manifest leg to be present locally.
 
+**Request admission.** Every route in the table except carrier submission and
+receipt polling runs its proof verification, signing, and sidecar reads and
+writes on Tokio's blocking pool through `spawn_blocking_recoverable`. Before
+such a job starts, Torii takes a permit from one of three node-local pools.
+Each pool has `max_inflight_requests` permits:
+- canonical-account routes;
+- identity-bound routes (committee proof and the two auditor routes);
+- the unauthenticated bundle-status route.
+
+One canonical account may hold at most `max_inflight_requests_per_account`
+permits of its pool. The permit moves into the worker and is released when
+the job ends, including when the client disconnects.
+
+A request that finds no permit is shed before any work, with `Retry-After: 1`:
+- 503 `private_settlement_overloaded` when the pool is full;
+- 429 `private_settlement_account_busy` when the account is at its cap.
+
+Nothing queues. A worker panic or cancellation answers 503
+`private_settlement_service_unavailable`.
+
+The Prepare-vote, Commit-vote and certificate routes admit two jobs in
+sequence:
+1. the deadline check, which reads the durable record, before test-network
+   route control;
+2. the signing job, after route control.
+
+A request held by test-network route control therefore holds no permit.
+
+Bodies are bounded before they are buffered:
+- Canonical-account authentication reads at most 12 MiB
+  (`PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1`) for upload, share, vote,
+  certificate and carrier bodies, and 0 bytes for authenticated `GET`s. It
+  answers 413 `request_payload_too_large` above that.
+- The auditor `POST` routes apply the same 12 MiB extractor limit.
+
 All restricted and authenticated settlement responses advertise private
 `no-store` behavior. The ordinary leg-status response exposes lifecycle and
 public route/timing fields only; audit approval counts and the governed
@@ -1040,15 +1166,35 @@ fresh current count/byte admission. A terminal status or receipt remains readabl
 after admission closes. These rules do not treat expiry, a rejected carrier,
 local capacity refusal or an absent response as an authenticated business abort.
 
-`[nexus.atomic_private_settlement]` contains only `sidecar_max_records` and
-`sidecar_max_total_bytes`. They bound the local encrypted-sidecar store and are
-excluded from consensus policy identity. Exhaustion refuses local custody without
-establishing a settlement outcome or releasing unresolved reservations. Retired
-semantic configuration keys are rejected; there are no compatibility fields or
-environment-variable bypasses. Strict startup constructs settlement signers from
-the original configured node key and opens the durable store with these local
-bounds. Missing signers or a failed store open refuse Strict startup. Emergency
-Fast keeps the store and signers absent until a Strict restart.
+`[nexus.atomic_private_settlement]` contains only node-local resource bounds.
+They are excluded from consensus policy identity:
+
+| Key | Default | Bounds |
+|---|---|---|
+| `sidecar_max_records` | 256 | 1–4,096 |
+| `sidecar_max_total_bytes` | 3 GiB | 1 byte to 48 GiB |
+| `sidecar_max_unbound_records_per_sponsor` | 32 | 1 to `sidecar_max_records` |
+| `sidecar_max_unbound_bytes_per_sponsor` | 384 MiB | 1 to `sidecar_max_total_bytes` |
+| `max_inflight_requests` | 32 permits per pool | 1–1,024 |
+| `max_inflight_requests_per_account` | 8 | 1 to `max_inflight_requests` |
+
+The defaults admit the store's worst case: 256 records at the 11 MiB admitted
+maximum plus their 1 MiB reserves need exactly 3 GiB, and 32 such records fit
+the 384 MiB sponsor byte quota. A three-leg bundle leaves at most three unbound
+records for its sponsor on a validator, so one sponsor can keep ten bundles
+uploading on the same validator at once. Each SDK phase has at most four legs
+in flight, and one leg sends one request to each of its committee's
+validators. A sponsor therefore has at most four requests in flight per
+validator per bundle, and the account cap of 8 covers two bundles' phases at
+once.
+
+Exhaustion refuses local custody or sheds the request without establishing a
+settlement outcome or releasing unresolved reservations. Retired semantic
+configuration keys are rejected; there are no compatibility fields or
+environment-variable bypasses. Strict startup constructs settlement signers
+from the original configured node key and opens the durable store with these
+local bounds. Missing signers or a failed store open refuse Strict startup.
+Emergency Fast keeps the store and signers absent until a Strict restart.
 
 ## Determinism and recovery invariants
 
