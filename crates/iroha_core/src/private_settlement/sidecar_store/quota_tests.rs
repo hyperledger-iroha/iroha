@@ -429,3 +429,43 @@ fn sidecar_growth_reserve_keeps_certified_transitions_inside_the_byte_total() {
     assert!(state.canonical_bytes <= config.max_total_bytes());
     assert_eq!(state.accounting.live_records, 1);
 }
+
+#[test]
+fn sidecar_store_opens_above_reduced_bounds_serves_custody_and_admits_nothing_new() {
+    let first = sidecar_fixture_with_threshold_and_ordinal(1, 0);
+    let second = sidecar_fixture_with_threshold_and_ordinal(1, 1);
+    let temp = tempfile::tempdir().expect("temporary parent");
+    let root = temp.path().join("reduced-bounds");
+    let store = PrivateSettlementFileSidecarStoreV1::open(
+        &root,
+        PrivateSettlementSidecarStoreConfigV1::default(),
+    )
+    .expect("store");
+    store.store(first.sidecar.clone()).expect("first record");
+    let second_material = provisional_material_fixture(&second);
+    assert_eq!(
+        store.store_provisional(second_material.clone(), 11),
+        Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+    );
+    drop(store);
+
+    // The operator lowers the record count and byte total below what the
+    // store already holds. Signed custody must stay readable and drainable.
+    let reduced = PrivateSettlementSidecarStoreConfigV1::new(1, 1).expect("reduced bounds");
+    let reopened = PrivateSettlementFileSidecarStoreV1::open(&root, reduced)
+        .expect("a store above reduced bounds still opens");
+    reopened
+        .fetch_for_committee(first.sidecar.payload_digest(), &first.validator, 12)
+        .expect("durable custody is still served");
+    assert_eq!(
+        reopened.store_provisional(second_material, 12),
+        Ok(PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored),
+        "an exact retry is recognised before any capacity check"
+    );
+    let state = reopened.state.lock().expect("store state");
+    assert_eq!(
+        admit_new_record_v1(&state, reopened.config, &quota_test_sponsor_v1(0xC3), 1),
+        Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded),
+        "nothing new is admitted until the store is back within its bounds"
+    );
+}
