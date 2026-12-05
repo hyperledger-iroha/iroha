@@ -1,9 +1,20 @@
 //! Durable restricted-availability storage for atomic private settlement legs.
 //!
 //! The store persists encrypted sidecars as canonical Norito records addressed
-//! by their committed payload digest. It exposes separate least-privilege views
+//! by their committed payload digest. An independent inventory binds every
+//! nonterminal certified digest across restart. The store exposes separate views
 //! to the exact four-validator committee and to governed auditors. No plaintext
 //! audit material is accepted or persisted by this module.
+
+mod inventory;
+
+#[cfg(test)]
+mod fault_tests;
+#[cfg(test)]
+use fault_tests::PrivateDirectory;
+#[cfg(test)]
+use inventory::SidecarInventorySlotV1;
+use inventory::{INVENTORY_DIRECTORY, INVENTORY_SIZE, InventoryIndex};
 
 #[cfg(test)]
 use super::state::private_settlement_approvals_digest_v1;
@@ -53,7 +64,9 @@ use iroha_data_model::{
     },
     privacy::{PrivacyCommitmentV1, PrivacyNullifierV1, PrivacyPoolIdV1, PrivacyRootV1},
 };
-use iroha_fs::{FileIdentity, FileSnapshot, PrivateDirectory, PublishMode};
+#[cfg(not(test))]
+use iroha_fs::PrivateDirectory;
+use iroha_fs::{FileIdentity, FileSnapshot, PublishMode};
 use iroha_model_base::peer::PeerId;
 use norito::codec::{Decode, Encode};
 use std::{
@@ -1045,6 +1058,7 @@ struct PrivateSettlementReservationKeysV1 {
 
 #[derive(Debug)]
 struct SidecarStoreStateV1 {
+    inventory: InventoryIndex,
     index: BTreeMap<Hash, IndexedPrivateSettlementSidecarV1>,
     by_leg: BTreeMap<(Hash, u8), Hash>,
     provisional_index: BTreeMap<Hash, IndexedPrivateSettlementProvisionalSidecarV1>,
@@ -1099,6 +1113,7 @@ impl Drop for SidecarStoreDirectoryLeaseV1 {
 pub struct PrivateSettlementFileSidecarStoreV1 {
     root: PrivateDirectory,
     staging: PrivateDirectory,
+    inventory_directory: PrivateDirectory,
     config: PrivateSettlementSidecarStoreConfigV1,
     state: Mutex<SidecarStoreStateV1>,
     _lease: SidecarStoreDirectoryLeaseV1,
@@ -1121,7 +1136,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
     /// # Errors
     ///
     /// Rejects unsafe filesystems, concurrent openers, permissive ownership,
-    /// unknown entries, corrupt/non-canonical records, and capacity violations.
+    /// unknown entries, missing custody obligations or their records,
+    /// corrupt/non-canonical records, and capacity violations.
     pub fn open(
         root: impl AsRef<Path>,
         config: PrivateSettlementSidecarStoreConfigV1,
@@ -1135,12 +1151,20 @@ impl PrivateSettlementFileSidecarStoreV1 {
         let lease = acquire_sidecar_store_lease_v1(root.path().to_owned())?;
         let staging = open_sidecar_staging_v1(&root)?;
         let writer_lock = acquire_sidecar_store_writer_lock_v1(&staging)?;
-        reconcile_sidecar_staging_v1(&root, &staging)?;
-        let state = load_file_store_v1(&root, config)?;
+        let (inventory_directory, size) = inventory::open(&root, &staging)?;
+        // Persist the namespace observed after an interrupted rename before any
+        // repair can make that observation authoritative across a second crash.
+        for directory in [&root, &staging, &inventory_directory] {
+            directory
+                .sync()
+                .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+        }
+        let state = load_file_store_v1(&root, &staging, &inventory_directory, size, config)?;
         validate_sidecar_writer_v1(&staging, &writer_lock)?;
         Ok(Self {
             root,
             staging,
+            inventory_directory,
             config,
             state: Mutex::new(state),
             _lease: lease,
@@ -1265,6 +1289,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
         if state.provisional_by_leg.contains_key(&leg_key) || state.by_leg.contains_key(&leg_key) {
             return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
         }
+        state.inventory.ensure_slot_available()?;
         state
             .index
             .len()
@@ -1357,10 +1382,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .and_then(|bytes| bytes.checked_add(encoded_len))
             .filter(|bytes| *bytes <= self.config.max_total_bytes)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
-        if let Err(failure) = self.persist_record_v1(digest, &encoded, false) {
-            state.poisoned = failure.may_have_committed;
-            return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
-        }
+        self.create_inventoried_record_v1(&mut state, digest, &encoded)?;
         if self.remove_provisional_record_v1(digest).is_err() {
             state.poisoned = true;
             return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
@@ -1428,16 +1450,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .checked_add(encoded_len)
             .filter(|bytes| *bytes <= self.config.max_total_bytes)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
-        match self.persist_record_v1(digest, &encoded, false) {
-            Ok(()) => {}
-            Err(failure) if failure.may_have_committed => {
-                insert_index_v1(&mut state, &candidate, encoded_len)?;
-                state.canonical_bytes = next_bytes;
-                state.poisoned = true;
-                return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
-            }
-            Err(_) => return Err(PrivateSettlementSidecarStoreErrorV1::Backend),
-        }
+        self.create_inventoried_record_v1(&mut state, digest, &encoded)?;
         insert_index_v1(&mut state, &candidate, encoded_len)?;
         state.canonical_bytes = next_bytes;
         Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
@@ -2366,8 +2379,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
     /// An exact receipt has precedence over height expiry. Conflicting receipt
     /// and abort rows fail closed. With neither row present, expiry is admitted
     /// only after the manifest height has passed. Every terminal transition is
-    /// persisted and fsynced before its staged reservations are released from
-    /// the in-memory index.
+    /// persisted and fsynced before its inventory slot is vacated and the
+    /// in-memory reservations are released.
     ///
     /// # Errors
     ///
@@ -2621,18 +2634,19 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .and_then(|bytes| bytes.checked_add(encoded_len))
             .filter(|bytes| *bytes <= self.config.max_total_bytes)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
-        match self.persist_record_v1(digest, &encoded, true) {
-            Ok(()) => {}
-            Err(failure) if failure.may_have_committed => {
-                if update_index_v1(state, durable, encoded_len).is_err() {
-                    state.poisoned = true;
-                    return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
-                }
-                state.canonical_bytes = next_total;
-                state.poisoned = true;
-                return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
-            }
-            Err(_) => return Err(PrivateSettlementSidecarStoreErrorV1::Backend),
+        if let Err(failure) = self.persist_record_v1(digest, &encoded, true) {
+            state.poisoned = failure.may_have_committed;
+            return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
+        }
+        if !metadata.lifecycle.is_terminal() && durable.lifecycle.is_terminal() {
+            // Both the terminal record and the slot release must survive before
+            // the in-memory reservations can be used for another Prepare.
+            state.poisoned = true;
+            state
+                .inventory
+                .release(&self.inventory_directory, &self.staging, digest)?;
+            validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+            state.poisoned = false;
         }
         if update_index_v1(state, durable, encoded_len).is_err() {
             state.poisoned = true;
@@ -2726,7 +2740,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
         digest: Hash,
     ) -> Result<DurablePrivateSettlementSidecarV1, PrivateSettlementSidecarStoreErrorV1> {
         validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
-        let bytes = read_sidecar_bytes_v1(&self.root, &sidecar_file_name_v1(digest))?;
+        let bytes = read_private_journal_bytes_v1(
+            &self.root,
+            &sidecar_file_name_v1(digest),
+            PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1,
+        )?;
         let record = norito::decode_canonical::<DurablePrivateSettlementSidecarV1>(&bytes)
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
         record.validate()?;
@@ -2743,7 +2761,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
     ) -> Result<DurablePrivateSettlementProvisionalSidecarV1, PrivateSettlementSidecarStoreErrorV1>
     {
         validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
-        let bytes = read_sidecar_bytes_v1(&self.root, &provisional_file_name_v1(digest))?;
+        let bytes = read_private_journal_bytes_v1(
+            &self.root,
+            &provisional_file_name_v1(digest),
+            PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1,
+        )?;
         let record =
             norito::decode_canonical::<DurablePrivateSettlementProvisionalSidecarV1>(&bytes)
                 .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
@@ -2753,6 +2775,32 @@ impl PrivateSettlementFileSidecarStoreV1 {
         }
         validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
         Ok(record)
+    }
+
+    fn create_inventoried_record_v1(
+        &self,
+        state: &mut SidecarStoreStateV1,
+        digest: Hash,
+        bytes: &[u8],
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+        state.inventory.ensure_slot_available()?;
+        // Any error after beginning an intent requires a fresh inventory scan.
+        state.poisoned = true;
+        let slot = state.inventory.begin_create(
+            &self.root,
+            &self.inventory_directory,
+            &self.staging,
+            digest,
+        )?;
+        self.persist_record_v1(digest, bytes, false)
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+        state
+            .inventory
+            .acknowledge(&self.inventory_directory, &self.staging, slot, digest)?;
+        validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+        state.poisoned = false;
+        Ok(())
     }
 
     fn persist_record_v1(
@@ -3221,8 +3269,8 @@ fn indexed_metadata_v1(
 }
 
 // A promotion publishes one certified record before deleting its provisional
-// counterpart. A crash may therefore leave one extra record, plus the staging child.
-const SIDECAR_MAX_COMMITTED_NAMES_V1: usize = PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 + 2;
+// counterpart. A crash may leave one extra record alongside staging, inventory and its size.
+const SIDECAR_MAX_COMMITTED_NAMES_V1: usize = PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 + 4;
 // The operation mutex and persistent exclusive lock serialize atomic writers;
 // open cleans a prior interrupted publication before admitting another operation.
 const SIDECAR_MAX_STAGED_FILES_V1: usize = 1;
@@ -3288,15 +3336,16 @@ fn validate_sidecar_target_v1(
     }
 }
 
-fn read_sidecar_bytes_v1(
+fn read_private_journal_bytes_v1(
     root: &PrivateDirectory,
     name: &str,
+    max_bytes: u64,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, PrivateSettlementSidecarStoreErrorV1> {
     let read = || -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
         let original = root.open_retained_private(name)?;
         let before = FileSnapshot::private_journal(original.file())?;
         let length = original.file().metadata()?.len();
-        if length == 0 || length > PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 {
+        if length == 0 || length > max_bytes {
             return Err(std::io::Error::other("invalid sidecar extent"));
         }
         let length = usize::try_from(length)
@@ -3337,8 +3386,10 @@ fn open_sidecar_staging_v1(
         let name = name
             .to_str()
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
-        if name != SIDECAR_STAGING_DIRECTORY_V1
-            && parse_sidecar_file_name_v1(name).is_err()
+        if !matches!(
+            name,
+            SIDECAR_STAGING_DIRECTORY_V1 | INVENTORY_DIRECTORY | INVENTORY_SIZE
+        ) && parse_sidecar_file_name_v1(name).is_err()
             && parse_provisional_file_name_v1(name).is_err()
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
@@ -3360,13 +3411,14 @@ fn reconcile_sidecar_staging_v1(
         .entries(SIDECAR_MAX_COMMITTED_NAMES_V1)
         .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
     for name in &names {
-        if name == SIDECAR_STAGING_DIRECTORY_V1 {
+        if name == SIDECAR_STAGING_DIRECTORY_V1 || name == INVENTORY_DIRECTORY {
             continue;
         }
         let name = name
             .to_str()
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
-        if parse_sidecar_file_name_v1(name).is_err()
+        if name != INVENTORY_SIZE
+            && parse_sidecar_file_name_v1(name).is_err()
             && parse_provisional_file_name_v1(name).is_err()
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
@@ -3409,9 +3461,13 @@ fn reconcile_sidecar_staging_v1(
 
 fn load_file_store_v1(
     root: &PrivateDirectory,
+    staging: &PrivateDirectory,
+    inventory_directory: &PrivateDirectory,
+    inventory_size: u32,
     config: PrivateSettlementSidecarStoreConfigV1,
 ) -> Result<SidecarStoreStateV1, PrivateSettlementSidecarStoreErrorV1> {
     let mut state = SidecarStoreStateV1 {
+        inventory: InventoryIndex::default(),
         index: BTreeMap::new(),
         by_leg: BTreeMap::new(),
         provisional_index: BTreeMap::new(),
@@ -3437,7 +3493,10 @@ fn load_file_store_v1(
         let name = entry
             .into_string()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
-        if name == SIDECAR_STAGING_DIRECTORY_V1 {
+        if matches!(
+            name.as_str(),
+            SIDECAR_STAGING_DIRECTORY_V1 | INVENTORY_DIRECTORY | INVENTORY_SIZE
+        ) {
             continue;
         }
         let provisional = name.ends_with(PROVISIONAL_RECORD_EXTENSION_V1);
@@ -3446,7 +3505,11 @@ fn load_file_store_v1(
         } else {
             parse_sidecar_file_name_v1(&name)?
         };
-        let bytes = read_sidecar_bytes_v1(root, &name)?;
+        let bytes = read_private_journal_bytes_v1(
+            root,
+            &name,
+            PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1,
+        )?;
         let canonical_bytes = bytes.len() as u64;
         let next_total = state
             .canonical_bytes
@@ -3474,6 +3537,7 @@ fn load_file_store_v1(
         }
         state.canonical_bytes = next_total;
     }
+    let mut promoted = Vec::new();
     for (digest, provisional) in provisional_records {
         let leg_key = provisional.leg_key();
         let Some(final_digest) = state.by_leg.get(&leg_key).copied() else {
@@ -3493,12 +3557,7 @@ fn load_file_store_v1(
             .get(&digest)
             .cloned()
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
-        if !root
-            .remove_private(provisional_file_name_v1(digest))
-            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?
-        {
-            return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
-        }
+        promoted.push(digest);
         remove_provisional_index_v1(&mut state, digest, &metadata)?;
     }
     let record_count = state
@@ -3508,6 +3567,16 @@ fn load_file_store_v1(
         .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
     if record_count > config.max_records || state.canonical_bytes > config.max_total_bytes {
         return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
+    }
+    state.inventory =
+        InventoryIndex::recover(root, inventory_directory, staging, inventory_size, &state)?;
+    for digest in promoted {
+        if !root
+            .remove_private(provisional_file_name_v1(digest))
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
+        }
     }
     Ok(state)
 }
@@ -3605,6 +3674,10 @@ pub(crate) mod tests {
     use super::*;
     use std::{fs, fs::OpenOptions, io::Write as _};
     include!("sidecar_custody_tests.rs");
+    mod crash {
+        use super::*;
+        include!("sidecar_store/crash_tests.rs");
+    }
     use crate::privacy_engines::atomic_private_settlement::test_fixtures::*;
     use crate::private_settlement::protocol::{
         private_settlement_prepare_barrier_v1, private_settlement_prepared_bundle_digest_v1,
@@ -3674,6 +3747,10 @@ pub(crate) mod tests {
             };
         }
         check!(PrivateSettlementStagedLockCountsV1, counts);
+        check!(
+            SidecarInventorySlotV1,
+            SidecarInventorySlotV1::Held(fixture.sidecar.payload_digest())
+        );
         check!(PrivateSettlementRestrictedSidecarWireV1, wire);
         check!(DurablePrivateSettlementSidecarV1, durable);
         check!(DurablePrivateSettlementProvisionalSidecarV1, provisional);
@@ -4150,6 +4227,7 @@ pub(crate) mod tests {
         let owner_a = Hash::new(b"bundle-a");
         let owner_b = Hash::new(b"bundle-b");
         let mut state = SidecarStoreStateV1 {
+            inventory: InventoryIndex::default(),
             index: BTreeMap::new(),
             by_leg: BTreeMap::new(),
             provisional_index: BTreeMap::new(),
@@ -4241,6 +4319,25 @@ pub(crate) mod tests {
         assert_eq!(
             store.public_bundle_status(wrong_bundle, 12),
             Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+    }
+
+    #[test]
+    fn missing_prepared_record_refuses_restart() {
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("prepared");
+        let config = PrivateSettlementSidecarStoreConfigV1::default();
+        let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).unwrap();
+        stage_fixture(&store, &fixture, digest);
+        assert_eq!(store.staged_lock_evidence_v1().unwrap().counts.total, 6);
+        drop(store);
+        fs::remove_file(root.join(sidecar_file_name_v1(digest))).unwrap();
+        assert_eq!(
+            PrivateSettlementFileSidecarStoreV1::open(&root, config)
+                .expect_err("loss of an acknowledged Prepared record must refuse restart"),
+            PrivateSettlementSidecarStoreErrorV1::Corrupt
         );
     }
 

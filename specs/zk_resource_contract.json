@@ -26942,7 +26942,7 @@
         ]
       },
       {
-        "reason": "The private-settlement sidecar committed namespace contains at most the configured hard record ceiling plus one promotion overlap and one private staging child. Its distinct staging namespace holds only the retained exclusive writer lock and one interrupted native temporary. These are bounded local filesystem inventory checks, not consensus validity or proof qualification. Startup scans committed records sequentially; staging cleanup retains both original objects without a descriptor per committed record.",
+        "reason": "The private-settlement sidecar root can contain the hard record ceiling, one extra record during promotion, the staging and inventory directories, and the inventory size frame. Staging holds the retained exclusive writer lock and at most one interrupted native temporary. The inventory admits at most the hard record ceiling in numbered slots. Its size and slot frames each have a 256-byte local read limit. Startup validates committed files one at a time and retains the original staging files during cleanup.",
         "files": [
           {
             "path": "crates/iroha_core/src/private_settlement/sidecar_store.rs",
@@ -26951,8 +26951,17 @@
               "SIDECAR_MAX_STAGED_FILES_V1"
             ],
             "exprs": {
-              "SIDECAR_MAX_COMMITTED_NAMES_V1": "PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 + 2",
+              "SIDECAR_MAX_COMMITTED_NAMES_V1": "PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 + 4",
               "SIDECAR_MAX_STAGED_FILES_V1": "1"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/private_settlement/sidecar_store/inventory.rs",
+            "symbols": [
+              "MAX_FRAME_BYTES"
+            ],
+            "exprs": {
+              "MAX_FRAME_BYTES": "256"
             }
           }
         ]

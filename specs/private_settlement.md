@@ -584,8 +584,48 @@ and the retired `.tmp` directory layout are refused without migration. A failed
 publication with uncertain durability poisons the store until restart. These
 source contracts require native platform testing and crash-durability evidence;
 cross-compilation does not establish runtime qualification.
-Startup scanning rejects unknown, noncanonical, substituted, or capacity-
-violating records and reconstructs staged pool/nullifier/output reservations.
+
+Before admitting either signer, startup validates the canonical records against
+an independent inventory of certified nonterminal payload digests. The
+owner-private `.inventory-size` frame fixes the number of numbered slots in
+`.inventory`. A new store publishes size zero before creating that directory.
+At peak occupancy there are at most 4,096 slots. Freed slots are reused.
+
+To grow the inventory, the writer publishes one vacant slot and then its new
+size. To create a certified record it publishes the slot's creation intent,
+the record, and finally the held digest, in that order. Each publication uses
+the same fsynced staging and rename as the record. Nonterminal phase changes
+replace only the record. A terminal transition persists its evidence in the
+record, then vacates the slot before releasing in-memory reservations. Retention
+pruning can subsequently unlink that terminal record.
+
+On restart the store checks every allocated slot, including vacant slots.
+It can discard one excess vacant slot from interrupted growth, resolve a
+creation intent from the absence or presence of its validated initial record,
+or vacate a held slot whose exact record is durably terminal. A missing held
+record, an unaccounted nonterminal record, or a missing or malformed inventory
+in a populated store returns `Corrupt`. A successful scan reconstructs pool-head,
+nullifier and output reservations from the verified `Prepared` and
+`CommitCertified` legs.
+
+The inventory and records share the Kura store root. Wiping that root for a
+resync erases both. A fresh root opens empty, and replaying the public chain
+cannot reconstruct private pre-registration obligations. Rolling back the
+entire store to an older internally consistent copy can also pass the scan.
+Restoring just one leg's earlier valid phase can pass because the slot binds
+its payload digest, which stays the same across phases.
+
+After `Corrupt` or a known custody erasure or rollback, preserve the evidence
+and keep the validator out of availability and Prepare signing. To resume with
+outstanding legs, use independently authenticated, current committee evidence
+to establish each leg’s latest phase and reservations, then verify the repaired
+store passes startup. If a complete accounting is unavailable, keep signing
+offline until every possible obligation has a verified terminal outcome or has
+expired at the finalized height. An empty global lock table cannot establish
+this for unregistered legs. Preserve
+restricted material through its retention height. A populated pre-inventory
+store is refused. Drain it using its existing software, meet its retention
+obligations, and provision a fresh store before activating the new signer.
 
 Those locks use exact-route keys: pool heads are reserved by
 `(route, pool_id, old_epoch, old_root)`, nullifiers by
@@ -594,9 +634,9 @@ Those locks use exact-route keys: pool heads are reserved by
 alias, while a conflict on the same full route cannot be bypassed by reusing a
 pool identifier.
 
-Windows configured APS storage uses retained private root and `.tmp` owners,
-an exclusive original writer lock, bounded original-file reads and borrowed
-cross-parent journal publication. Failed mutations retain their original handles;
+On Windows, APS retains handles to the private root, `.staging` and `.inventory`.
+It uses an exclusive original writer lock, bounded original-file reads and
+borrowed cross-parent journal publication. Failed mutations retain their original handles;
 publication/disposition latches preserve the existing committed-error and restart
 boundary. The canonical records, reservation keys and lifecycle policy are shared
 with Unix. Native source and failure controls still require current-source
@@ -1003,7 +1043,11 @@ Fast keeps the store and signers absent until a Strict restart.
 - Finalize may execute through the manifest expiry height. An Expired Abort can
   execute only at a strictly greater finalized height.
 - A QC is never returned before the corresponding sidecar/delta/certificate is
-  durably persisted.
+  durably persisted. Every acknowledged nonterminal certified sidecar has a
+  durable inventory obligation. With intact inventory, restart refuses a
+  missing obligated record. This check assumes the store and the leg's phase
+  have not been rolled back and the Kura root has not been erased.
+  Only a persisted terminal transition permits release.
 - Commit votes require the complete all-Prepare certified-body identity to be
   present in the globally replicated WSV lock map. Independently valid 3-of-4
   aggregate encodings over the same bodies are accepted without rewriting the
