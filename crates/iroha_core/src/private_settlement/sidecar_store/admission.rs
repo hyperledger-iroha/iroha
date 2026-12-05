@@ -392,7 +392,7 @@ fn committed_state_entitles_upload_v1(
         return false;
     }
     if governance.governance_digest == Hash::prehashed([0; Hash::LENGTH])
-        || governance.governance_digest != pool_state.restricted_pool_policy_digest
+        || governance.governance_digest != pool_state.restricted_pool_policy_digest()
         || governance.route != statement.route
         || governance.pool_id != statement.pool_id
         || governance.asset_binding_commitment != statement.asset_binding_commitment
@@ -400,10 +400,10 @@ fn committed_state_entitles_upload_v1(
             .lifecycle
             .retirement_height
             .is_some_and(|retirement| manifest.expiry_height >= retirement)
-        || statement.route != pool_state.route
-        || statement.pool_id != pool_state.pool_id
-        || statement.old_epoch != pool_state.epoch
-        || statement.old_root != pool_state.root
+        || statement.route != pool_state.route()
+        || statement.pool_id != pool_state.pool_id()
+        || statement.old_epoch != pool_state.epoch()
+        || statement.old_root != pool_state.root()
     {
         return false;
     }
