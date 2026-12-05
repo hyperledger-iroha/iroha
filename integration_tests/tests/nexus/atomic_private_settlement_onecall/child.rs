@@ -720,8 +720,9 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
             );
             None
         } else if input.mode == Mode::Unaudited {
+            // The SDK returns the original, unjournaled phase error; the parent checks the step.
             ensure!(
-                matches!(&result, Err(iroha_private_settlement::OneCallPrivateSettlementError::Settlement(iroha::client::PrivateSettlementError::Workflow(error))) if error.step_index == Some(1) && error.code == iroha::workflow::WorkflowErrorCode::LocalResourceUnavailable),
+                matches!(&result, Err(iroha_private_settlement::OneCallPrivateSettlementError::Settlement(iroha::client::PrivateSettlementError::Protocol(error))) if error.to_string() == "private-settlement phase quorum is unavailable"),
                 "unaudited original must stop at Prepare: {result:?}"
             );
             None
