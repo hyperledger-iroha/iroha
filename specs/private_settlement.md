@@ -833,9 +833,9 @@ It rebuilds both exactly from the records on open, so a restart preserves
 them. Reservations of admitted but unwritten uploads exist only in memory; a
 restart drops them together with their requests.
 
-Capacity is checked only when a new provisional record is admitted. Admitted
-but unwritten uploads count as stored records in every bound. The checks run
-in this order:
+The bounds below are checked only when a new provisional record is admitted.
+Admitted but unwritten uploads count as stored records in every bound. The
+checks run in this order:
 
 | Order | Bound | Refusal |
 |---|---|---|
@@ -847,11 +847,19 @@ in this order:
 An exact retry is recognized before these checks, so material already durable
 here is never refused for capacity, even above the current bounds.
 
+Independently of these bounds, the write of a new provisional record and every
+creation of a certified record, promotion included, first check that the
+inventory can supply a slot. With all 4,096 slots allocated and none vacant,
+either is refused with `CapacityExceeded` (507
+`private_settlement_capacity_exceeded`) before any publication and before the
+store is poisoned; on the share route no share is signed.
+
 The 1 MiB held per live record (`PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1`)
 reserves room for later growth: promotion, approvals, certificates and terminal
 evidence. Promotion and lifecycle transitions never check the record count or
 byte total. Nothing is evicted to make room. A later transition is refused
-only if the record would pass the 12 MiB readable bound.
+only if the record would pass the 12 MiB readable bound, or, for promotion, by
+the inventory-slot check above.
 
 The reserve size comes from inspecting those additions for small approval
 sets, not from a bound or a measurement. Approvals repeat the auditor's

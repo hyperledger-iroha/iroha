@@ -1943,7 +1943,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
         let encoded_len = u64::try_from(encoded.len())
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
         // Promotion replaces an admitted record whose growth was reserved at
-        // admission, so only the readable per-record bound applies here.
+        // admission, so of the byte bounds only the readable per-record bound
+        // applies; the certified record still needs an inventory slot.
         if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
         }
