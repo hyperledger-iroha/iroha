@@ -48,11 +48,21 @@ pub enum PrivateSettlementAvailabilityErrorV1 {
     /// Exact provisional material could not be made durable.
     #[error("private-settlement availability storage failed")]
     Storage,
+    /// The store refused new material: the sponsor quota or local capacity
+    /// is exhausted. Nothing was written and no share was signed.
+    #[error("private-settlement availability admission was refused")]
+    AdmissionRefused(PrivateSettlementSidecarStoreErrorV1),
 }
 
 impl From<PrivateSettlementSidecarStoreErrorV1> for PrivateSettlementAvailabilityErrorV1 {
-    fn from(_: PrivateSettlementSidecarStoreErrorV1) -> Self {
-        Self::Storage
+    fn from(error: PrivateSettlementSidecarStoreErrorV1) -> Self {
+        match error {
+            PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded
+            | PrivateSettlementSidecarStoreErrorV1::CapacityExceeded => {
+                Self::AdmissionRefused(error)
+            }
+            _ => Self::Storage,
+        }
     }
 }
 
@@ -572,6 +582,58 @@ mod tests {
         assert_eq!(
             stores[0].prune(expiry + 1).expect("reclaim after expiry"),
             1
+        );
+    }
+
+    #[test]
+    fn admission_refusals_stay_typed_and_sign_nothing() {
+        for error in [
+            PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded,
+            PrivateSettlementSidecarStoreErrorV1::CapacityExceeded,
+        ] {
+            assert_eq!(
+                PrivateSettlementAvailabilityErrorV1::from(error),
+                PrivateSettlementAvailabilityErrorV1::AdmissionRefused(error)
+            );
+        }
+        for error in [
+            PrivateSettlementSidecarStoreErrorV1::InvalidSidecar,
+            PrivateSettlementSidecarStoreErrorV1::NotAdmissible,
+            PrivateSettlementSidecarStoreErrorV1::Conflict,
+            PrivateSettlementSidecarStoreErrorV1::Corrupt,
+            PrivateSettlementSidecarStoreErrorV1::Backend,
+        ] {
+            assert_eq!(
+                PrivateSettlementAvailabilityErrorV1::from(error),
+                PrivateSettlementAvailabilityErrorV1::Storage
+            );
+        }
+
+        // A store too small for one record plus its growth reserve refuses
+        // the upload before any file is written or any share is signed.
+        let fixture = sidecar_fixture();
+        let material = provisional_material_fixture(&fixture);
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let root = temp.path().join("full-store");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::new(4, 1024).expect("tiny store"),
+        )
+        .expect("store");
+        let signer = PrivateSettlementAvailabilitySignerV1::new(fixture.validator_keys[0].clone())
+            .expect("signer");
+        assert_eq!(
+            signer.persist_and_sign(&store, material, 11),
+            Err(PrivateSettlementAvailabilityErrorV1::AdmissionRefused(
+                PrivateSettlementSidecarStoreErrorV1::CapacityExceeded
+            ))
+        );
+        assert!(
+            fs::read_dir(&root)
+                .expect("store directory")
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().ends_with(".apv1")),
+            "a refused upload leaves no provisional record"
         );
     }
 
