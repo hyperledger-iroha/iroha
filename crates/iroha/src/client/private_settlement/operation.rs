@@ -176,6 +176,18 @@ impl PrivateSettlementRequest {
         let manifest = self.manifest_with(&availability)?;
         let certificates =
             transcript::<Vec<PrivateSettlementPhaseCertificateV1>>(journal, PREPARE)?;
+        self.barrier_with(manifest, certificates)
+    }
+
+    /// The complete barrier over the retained manifest, deltas and committee authorities.
+    ///
+    /// The Prepare QCs may come from anywhere: each is verified against the retained
+    /// authority of its leg, and its body is fixed by the retained manifest and leg.
+    fn barrier_with(
+        &self,
+        manifest: AtomicPrivateSettlementV1,
+        certificates: Vec<PrivateSettlementPhaseCertificateV1>,
+    ) -> std::result::Result<PrivateSettlementPrepareBarrierV1, PrivateSettlementError> {
         Client::build_private_settlement_prepare_barrier_v1(
             manifest,
             &self

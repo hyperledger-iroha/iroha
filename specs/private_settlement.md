@@ -969,6 +969,10 @@ and Finalize carriers through the normal account context. A returned
 `VerifiedPrivateSettlementReceipt` requires successful original Finalize
 input/output under pinned-genesis finality; a query receipt alone is insufficient.
 Read-only resume reauthenticates that original block, including at the final tip.
+Without a local Prepare checkpoint, resume still recognizes a settlement of the
+same exact request by another coordinator: it verifies the Prepare QCs of the
+authenticated Finalize against the retained manifest, deltas and committee
+authorities, then applies the same receipt checks.
 No plaintext witness or restricted proof/capsule bytes enter its public journal.
 The caller still owns proving and retention of the prepared artifacts. Promotion
 retains the exact availability certificate and attempts every authorized replica;

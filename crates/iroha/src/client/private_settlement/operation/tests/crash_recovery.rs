@@ -32,6 +32,8 @@ pub(super) struct Sidecars {
     conflicting: Mutex<BTreeSet<usize>>,
     // Every request a member was sent, delivered or not: (stage, leg, member).
     requests: Mutex<Vec<(&'static str, usize, usize)>>,
+    // Signed retention has passed: every member refuses the sponsor as unavailable.
+    retired: AtomicBool,
 }
 
 fn refusal(status: StatusCode, code: &str) -> eyre::Result<Response<Vec<u8>>> {
@@ -69,6 +71,7 @@ impl Sidecars {
             cut: Mutex::new(BTreeSet::new()),
             conflicting: Mutex::new(BTreeSet::new()),
             requests: Mutex::new(Vec::new()),
+            retired: AtomicBool::new(false),
         })
     }
 
@@ -211,6 +214,9 @@ impl Sidecars {
             return Err(eyre!(
                 "simulated coordinator stop: the request never arrived"
             ));
+        }
+        if self.retired.load(Ordering::Relaxed) {
+            return unavailable();
         }
         let material = &self.request.0.materials[leg];
         let payload_digest = material.payload_digest()?;
@@ -435,6 +441,19 @@ fn sidecar_fixture() -> (
     Arc<Sidecars>,
     Client,
 ) {
+    let (open, _, transport, sidecars, sponsor) = sidecar_fixture_with_peer();
+    (open, transport, sidecars, sponsor)
+}
+
+/// As [`sidecar_fixture`], with a second coordinator that has its own durable stores
+/// and the same exact request, sponsor, committees and chain.
+fn sidecar_fixture_with_peer() -> (
+    impl Fn() -> PrivateSettlementOperation,
+    impl Fn() -> PrivateSettlementOperation,
+    Arc<Transport>,
+    Arc<Sidecars>,
+    Client,
+) {
     let native = NativeFinalityFixture::start("private-settlement-prepare-crash-recovery");
     let verifier = native.verifier();
     let mut client = client_with_base_url(base_url());
@@ -461,19 +480,39 @@ fn sidecar_fixture() -> (
     crate::client::evidence_http_tests::mark_data_model_compatible(&client);
     let account = client.account_client().unwrap();
     let sponsor = client.clone();
-    let dir = tempfile::tempdir().unwrap();
-    let open = move || {
-        let storage =
-            Arc::new(FileWorkflowStorage::open_or_create(dir.path().join("settlement")).unwrap());
-        let finality = Arc::new(
-            FilePrivateSettlementFinality::open(dir.path().join("finality"), &[56; 32], 2 << 20)
-                .unwrap(),
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let coordinator = |name: &'static str| {
+        let (account, request, verifier, dir) = (
+            account.clone(),
+            request.clone(),
+            verifier.clone(),
+            dir.clone(),
         );
-        account
-            .private_settlement(request.clone(), storage, finality, verifier.clone())
-            .unwrap()
+        move || {
+            let storage = Arc::new(
+                FileWorkflowStorage::open_or_create(dir.path().join(format!("{name}-settlement")))
+                    .unwrap(),
+            );
+            let finality = Arc::new(
+                FilePrivateSettlementFinality::open(
+                    dir.path().join(format!("{name}-finality")),
+                    &[56; 32],
+                    2 << 20,
+                )
+                .unwrap(),
+            );
+            account
+                .private_settlement(request.clone(), storage, finality, verifier.clone())
+                .unwrap()
+        }
     };
-    (open, transport, sidecars, sponsor)
+    (
+        coordinator("original"),
+        coordinator("peer"),
+        transport,
+        sidecars,
+        sponsor,
+    )
 }
 
 fn prepare_state(operation: &PrivateSettlementOperation) -> crate::workflow::RoundStateV1 {
@@ -645,6 +684,48 @@ async fn private_settlement_prepare_resume_fails_closed_on_conflicting_leg_custo
     );
     assert!(!open().load().unwrap().unwrap().steps[PREPARE].is_done());
     assert_eq!(transport.0.lock().unwrap().submissions, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_cold_reopen_before_prepare_finds_a_peer_settlement() {
+    let (open, open_peer, transport, sidecars, _) = sidecar_fixture_with_peer();
+    // This coordinator stops after durable availability, before any promotion arrives.
+    sidecars.cut("promotion", 0..4);
+    assert!(open().run(&interrupted_options()).await.is_err());
+    sidecars.restore();
+    // Another coordinator holding the same exact request settles the bundle meanwhile.
+    let settled = open_peer()
+        .run(&PrivateSettlementRunOptions::default())
+        .await
+        .expect("the other coordinator settles");
+    let finalize = settled
+        .outcome
+        .settled_receipt()
+        .expect("verified settlement")
+        .transaction_hash();
+    // Signed retention passes: no member serves this sponsor's phase evidence any more.
+    sidecars.retired.store(true, Ordering::Relaxed);
+    let journal = open().load().unwrap().unwrap();
+    assert!(journal.steps[AVAILABILITY].is_done());
+    assert!(!journal.steps[PREPARE].is_done());
+    let submissions = transport.0.lock().unwrap().submissions;
+    // Two cold reopens: the first authenticates the executed Finalize, the second reuses the
+    // pinned terminal without another proof read.
+    let mut cached = interrupted_options();
+    cached.max_finality_proof_reads = 0;
+    for options in [interrupted_options(), cached] {
+        let recovered = open()
+            .recover(&options)
+            .await
+            .expect("read-only recovery")
+            .outcome
+            .expect("the settlement is this wallet's verified outcome");
+        let receipt = recovered.settled_receipt().expect("settled, not aborted");
+        assert_eq!(receipt.transaction_hash(), finalize);
+        assert_eq!(receipt.receipt().finalized_height, 3);
+    }
+    assert_eq!(transport.0.lock().unwrap().submissions, submissions);
+    assert!(!open().load().unwrap().unwrap().steps[PREPARE].is_done());
 }
 
 #[test]

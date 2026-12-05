@@ -168,11 +168,12 @@ impl SettlementLedger {
             return Ok(None);
         }
         let prepared = journal.steps[PREPARE].is_done();
-        if prepared
-            && let Some(outcome) = self
-                .finality_located(FinalityPhase::Finalize, None, None)
-                .await?
-                .terminal()
+        // Without a local Prepare checkpoint, a settlement of this exact request by another
+        // coordinator is still verified: see the Finalize branch of `checked_entry`.
+        if let Some(outcome) = self
+            .finality_located(FinalityPhase::Finalize, None, None)
+            .await?
+            .terminal()
         {
             return Ok(Some(outcome));
         }
@@ -238,14 +239,13 @@ impl SettlementLedger {
         drop(lease);
         let response = response.map_err(PrivateSettlementError::from_protocol)?;
         let (phase, height) = match response {
-            PrivateSettlementBundleReceiptResponseV1::Finalized(receipt) if prepared => {
+            PrivateSettlementBundleReceiptResponseV1::Finalized(receipt) => {
                 (FinalityPhase::Finalize, receipt.finalized_height)
             }
             PrivateSettlementBundleReceiptResponseV1::Aborted(receipt) => {
                 (FinalityPhase::Abort, receipt.finalized_height)
             }
-            PrivateSettlementBundleReceiptResponseV1::Finalized(_)
-            | PrivateSettlementBundleReceiptResponseV1::Pending { .. } => return Ok(None),
+            PrivateSettlementBundleReceiptResponseV1::Pending { .. } => return Ok(None),
         };
         self.finality_located(phase, None, Some(height))
             .await?

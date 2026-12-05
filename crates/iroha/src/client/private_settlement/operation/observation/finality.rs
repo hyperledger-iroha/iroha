@@ -57,6 +57,29 @@ fn import(
     Ok((verifier, tip))
 }
 
+// The Prepare QCs one executed Finalize carrier presented, in leg order. They are only
+// candidates: the caller verifies them against its own retained request.
+fn executed_prepare(
+    transaction: &SignedTransaction,
+) -> Result<Vec<PrivateSettlementPhaseCertificateV1>, PrivateSettlementError> {
+    let Executable::Instructions(instructions) = transaction.instructions() else {
+        return Err(PrivateSettlementError::Binding);
+    };
+    let [instruction] = instructions.as_ref() else {
+        return Err(PrivateSettlementError::Binding);
+    };
+    let finalize = instruction
+        .as_any()
+        .downcast_ref::<FinalizeAtomicPrivateSettlementV1>()
+        .ok_or(PrivateSettlementError::Binding)?;
+    Ok(finalize
+        .commit_bundle
+        .legs
+        .iter()
+        .map(|leg| leg.prepare.clone())
+        .collect())
+}
+
 fn checked_entry(
     request: &PrivateSettlementRequest,
     context: &PublicContext,
@@ -91,12 +114,19 @@ fn checked_entry(
     } else if phase == FinalityPhase::Finalize && evidence.result().is_ok() {
         // Successful recovery accepts every independently valid matching Prepare quorum.
         // The canonical receipt owner checks phase, request, certificates and exact fees.
+        let derived;
+        let expected = match context {
+            PublicContext::Prepared { barrier, .. } => barrier,
+            // No local Prepare checkpoint: another coordinator may have settled the same
+            // exact request. Its executed Prepare QCs are checked against the retained
+            // manifest, deltas and authorities before the complete receipt checks.
+            PublicContext::Available { manifest, .. } => {
+                derived = request.barrier_with(manifest.clone(), executed_prepare(transaction)?)?;
+                &derived
+            }
+        };
         Some(VerifiedPrivateSettlementOutcome::Settled(
-            VerifiedPrivateSettlementReceipt::verify_recovered(
-                block,
-                context.barrier()?,
-                evidence.clone(),
-            )?,
+            VerifiedPrivateSettlementReceipt::verify_recovered(block, expected, evidence.clone())?,
         ))
     } else {
         let expected = match phase {
