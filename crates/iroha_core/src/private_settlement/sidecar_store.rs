@@ -1160,6 +1160,9 @@ struct IndexedPrivateSettlementSidecarV1 {
     /// view; indexed so an outside key is refused without reading the record.
     committee: Vec<PeerId>,
     reservations: Option<PrivateSettlementReservationKeysV1>,
+    /// Digest of the record's final manifest, against which reconciliation
+    /// matches a committed receipt or abort without reading the record.
+    manifest_digest: Hash,
 }
 
 impl IndexedPrivateSettlementSidecarV1 {
@@ -1195,8 +1198,54 @@ struct IndexedPrivateSettlementProvisionalSidecarV1 {
     sponsor: AccountId,
     expiry_height: u64,
     retention_until_height: u64,
-    /// A committed receipt for this exact material ended the sponsor charge.
-    charge_released: bool,
+    /// Digest of the committed receipt for this exact material that ended
+    /// the sponsor charge, rebuilt from the record's durable marker.
+    charge_release: Option<Hash>,
+    /// [`projected_manifest_digest_v1`] of the provisional manifest. A
+    /// committed receipt whose projection differs finalized other material
+    /// for this bundle, which reconciliation knows without reading the record.
+    manifest_digest: Hash,
+    /// Digest of a verified committed receipt that finalized other material
+    /// for this bundle. One committed receipt resolves a bundle for good, so
+    /// reconciliation sets the record aside: the page skips it and a repeated
+    /// observation of that receipt reads nothing. The record keeps its
+    /// sponsor charge, bytes and signed retention. Held in memory only; after
+    /// a restart the first observation of the receipt sets it again from the
+    /// index, without reading the record.
+    set_aside_by: Option<Hash>,
+}
+
+impl IndexedPrivateSettlementProvisionalSidecarV1 {
+    /// Whether reconciliation already recorded what a committed receipt
+    /// established about this record, so the page need not offer it again.
+    fn reconciled(&self) -> bool {
+        self.charge_release.is_some() || self.set_aside_by.is_some()
+    }
+
+    /// The outcome already recorded for the receipt `receipt_digest`, if any.
+    ///
+    /// A bundle has at most one committed receipt, so a different receipt
+    /// after one was recorded is a conflict.
+    fn recorded_receipt_outcome(
+        &self,
+        receipt_digest: Hash,
+    ) -> Option<
+        Result<PrivateSettlementReconciliationOutcomeV1, PrivateSettlementSidecarStoreErrorV1>,
+    > {
+        let (recorded, outcome) = match (self.charge_release, self.set_aside_by) {
+            (Some(released), _) => (
+                released,
+                PrivateSettlementReconciliationOutcomeV1::Finalized,
+            ),
+            (None, Some(examined)) => (examined, PrivateSettlementReconciliationOutcomeV1::Pending),
+            (None, None) => return None,
+        };
+        Some(if recorded == receipt_digest {
+            Ok(outcome)
+        } else {
+            Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+        })
+    }
 }
 
 /// One new upload holding quota and capacity while its proof verifies.
@@ -2299,8 +2348,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
     ///
     /// Certified and provisional records are visited in one digest order; a
     /// candidate is a nonterminal certified record or a provisional record
-    /// whose sponsor charge is still open, which a matching committed receipt
-    /// can end. The projection contains only opaque public identifiers and
+    /// that no committed receipt has yet released or set aside. The
+    /// projection contains only opaque public identifiers and
     /// lifecycle metadata. It never decodes or returns proof, capsule, policy,
     /// or account material. The cursor advances across terminal and released
     /// records as well, ensuring a bounded full-store pass even when most
@@ -2361,7 +2410,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
                     break;
                 };
                 last_visited = Some(*payload_digest);
-                if !metadata.charge_released {
+                if !metadata.reconciled() {
                     candidates.push(PrivateSettlementReconciliationCandidateV1 {
                         payload_digest: *payload_digest,
                         bundle_id: metadata.bundle_id,
@@ -3126,7 +3175,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
     ///
     /// As [`Self::reconcile_terminal_state`], plus conflict for a receipt and
     /// an abort together, unavailable for an unknown record and corruption for
-    /// an unreadable one.
+    /// an unreadable one. For a provisional record, a receipt of another
+    /// bundle or one that does not verify is an invalid transition and
+    /// records nothing.
     pub fn reconcile_committed_state_v1(
         &self,
         digest: Hash,
@@ -3139,40 +3190,56 @@ impl PrivateSettlementFileSidecarStoreV1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
         }
         if let Some(outcome) =
-            self.release_provisional_charge_v1(digest, receipt, authoritative_height)?
+            self.reconcile_provisional_receipt_v1(digest, receipt, authoritative_height)?
         {
             return Ok(outcome);
         }
         let (receipt, abort) = if receipt.is_none() && abort.is_none() {
             (None, None)
         } else {
-            let manifest = self.durable_manifest_v1(digest)?;
-            let manifest_digest = manifest
-                .manifest_digest()
-                .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+            // The index holds the manifest digest, so a row naming another
+            // manifest is set aside without reading the record.
+            let metadata = self.indexed_record_v1(digest)?;
+            let receipt = match receipt {
+                Some(receipt) => (receipt
+                    .manifest
+                    .manifest_digest()
+                    .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidTransition)?
+                    == metadata.manifest_digest)
+                    .then_some(receipt),
+                None => None,
+            };
             (
-                receipt.filter(|receipt| receipt.manifest == manifest),
-                abort.filter(|abort| abort.manifest_digest == manifest_digest),
+                receipt,
+                abort.filter(|abort| abort.manifest_digest == metadata.manifest_digest),
             )
         };
         self.reconcile_terminal_observation_v1(digest, receipt, abort, authoritative_height)
     }
 
-    /// End an unpromoted provisional record's sponsor charge on the committed
-    /// receipt that finalized its exact material.
+    /// Reconcile an unpromoted provisional record against its bundle's
+    /// committed receipt.
     ///
     /// A validator that signed an availability share but missed promotion
     /// keeps only the provisional record. A receipt that binds its exact
     /// material shows that the bundle settled with this leg, so the record is
     /// no failed attempt: the receipt's digest is written into the record as
-    /// an accounting-only marker. The record keeps its bytes and its signed
-    /// retention, and reopening rebuilds the release from the marker. An
-    /// abort, an expiry, a missing row or a receipt naming other material
-    /// leaves the charge until retention.
+    /// an accounting-only marker that ends the sponsor charge. The record
+    /// keeps its bytes and its signed retention, and reopening rebuilds the
+    /// release from the marker.
+    ///
+    /// A verified receipt that finalized other material for the bundle sets
+    /// the record aside: one committed receipt resolves a bundle for good, so
+    /// later pages skip the record and a repeated observation of that receipt
+    /// reads nothing. When the receipt's projected manifest differs from the
+    /// indexed one, which includes every receipt naming another payload on
+    /// any leg, this is decided without reading the record. A set-aside
+    /// record keeps its charge, bytes and retention, as do records with an
+    /// abort, an expiry or no row.
     ///
     /// Returns `None` when `digest` names no provisional record here, so the
     /// caller reconciles a certified record instead.
-    fn release_provisional_charge_v1(
+    fn reconcile_provisional_receipt_v1(
         &self,
         digest: Hash,
         receipt: Option<&PrivateSettlementReceiptV1>,
@@ -3181,34 +3248,65 @@ impl PrivateSettlementFileSidecarStoreV1 {
         Option<PrivateSettlementReconciliationOutcomeV1>,
         PrivateSettlementSidecarStoreErrorV1,
     > {
+        let metadata = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+            ensure_healthy_v1(&state)?;
+            let Some(metadata) = state.provisional_index.get(&digest).cloned() else {
+                return Ok(None);
+            };
+            metadata
+        };
+        let Some(receipt) = receipt else {
+            return Ok(Some(PrivateSettlementReconciliationOutcomeV1::Pending));
+        };
+        if receipt.finalized_height > authoritative_height
+            || receipt.manifest.bundle_id != metadata.bundle_id
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition);
+        }
+        let receipt_digest = private_settlement_receipt_digest_v1(receipt)?;
+        if let Some(outcome) = metadata.recorded_receipt_outcome(receipt_digest) {
+            return outcome.map(Some);
+        }
+        let may_bind = projected_manifest_digest_v1(&receipt.manifest)
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidTransition)?
+            == metadata.manifest_digest;
+        // Verified outside the store lock; the classification below is
+        // recorded only for a receipt that verifies.
+        verify_private_settlement_receipt_v1(receipt)
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidTransition)?;
         let mut state = self
             .state
             .lock()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         ensure_healthy_v1(&state)?;
+        // Promotion may have replaced the record, or another pass recorded
+        // this receipt, while it verified.
         let Some(metadata) = state.provisional_index.get(&digest).cloned() else {
             return Ok(None);
         };
-        let Some(receipt) = receipt else {
+        if let Some(outcome) = metadata.recorded_receipt_outcome(receipt_digest) {
+            return outcome.map(Some);
+        }
+        // Only a receipt whose projection matches can bind this material; the
+        // record is read for the remaining checks and the marker write.
+        let binding = if may_bind {
+            let durable = self.read_provisional_record_v1(digest)?;
+            receipt_binds_provisional_v1(receipt, &durable).then_some(durable)
+        } else {
+            None
+        };
+        let Some(mut durable) = binding else {
+            state
+                .provisional_index
+                .get_mut(&digest)
+                .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?
+                .set_aside_by = Some(receipt_digest);
             return Ok(Some(PrivateSettlementReconciliationOutcomeV1::Pending));
         };
-        if receipt.finalized_height > authoritative_height {
-            return Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition);
-        }
-        let mut durable = self.read_provisional_record_v1(digest)?;
-        if !receipt_binds_provisional_v1(receipt, &durable) {
-            return Ok(Some(PrivateSettlementReconciliationOutcomeV1::Pending));
-        }
-        verify_private_settlement_receipt_v1(receipt)
-            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidTransition)?;
-        let receipt_digest = private_settlement_receipt_digest_v1(receipt)?;
-        if let Some(released) = durable.sponsor_charge_release {
-            return if released == receipt_digest {
-                Ok(Some(PrivateSettlementReconciliationOutcomeV1::Finalized))
-            } else {
-                Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
-            };
-        }
         durable.sponsor_charge_release = Some(receipt_digest);
         durable.validate()?;
         let encoded = norito::encode_canonical(&durable)
@@ -3243,19 +3341,21 @@ impl PrivateSettlementFileSidecarStoreV1 {
         Ok(Some(PrivateSettlementReconciliationOutcomeV1::Finalized))
     }
 
-    fn durable_manifest_v1(
+    /// Index metadata of one certified record, read without touching its file.
+    fn indexed_record_v1(
         &self,
         digest: Hash,
-    ) -> Result<AtomicPrivateSettlementV1, PrivateSettlementSidecarStoreErrorV1> {
+    ) -> Result<IndexedPrivateSettlementSidecarV1, PrivateSettlementSidecarStoreErrorV1> {
         let state = self
             .state
             .lock()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         ensure_healthy_v1(&state)?;
-        if !state.index.contains_key(&digest) {
-            return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
-        }
-        Ok(self.read_record_v1(digest)?.sidecar.manifest)
+        state
+            .index
+            .get(&digest)
+            .cloned()
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)
     }
 
     /// Persist a cryptographically complete global receipt and release locks.
@@ -3456,7 +3556,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
         metadata: &IndexedPrivateSettlementSidecarV1,
         durable: &DurablePrivateSettlementSidecarV1,
     ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
-        let candidate_metadata = indexed_metadata_v1(durable, metadata.canonical_bytes);
+        let candidate_metadata = indexed_metadata_v1(durable, metadata.canonical_bytes)?;
         ensure_reservations_available_v1(state, digest, candidate_metadata.reservations.as_ref())?;
         let encoded = norito::encode_canonical(durable)
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
@@ -3936,6 +4036,22 @@ fn final_matches_provisional_v1(
         && final_sidecar.payload.availability.body == material.availability_body
 }
 
+/// Digest of a manifest with every availability-certificate digest cleared.
+///
+/// Final manifests that differ only in which valid quorum certified each
+/// leg's availability body share it, and it equals the digest of the
+/// provisional manifest their legs were uploaded under. A committed receipt
+/// with another projection finalized other material for the bundle.
+fn projected_manifest_digest_v1(
+    manifest: &AtomicPrivateSettlementV1,
+) -> Result<Hash, norito::Error> {
+    let mut projected = manifest.clone();
+    for leg in &mut projected.legs {
+        leg.availability_certificate_digest = Hash::prehashed([0; Hash::LENGTH]);
+    }
+    projected.manifest_digest()
+}
+
 /// Whether a committed receipt finalized this provisional record's exact material.
 ///
 /// The final manifest with its availability-certificate digests cleared must
@@ -3978,12 +4094,14 @@ fn insert_provisional_index_v1(
         return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
     }
     let sponsor = &record.material.manifest.sponsor;
+    let manifest_digest = projected_manifest_digest_v1(&record.material.manifest)
+        .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
     // Provisional material is live, and unbound until a committed receipt
     // for its exact material is recorded in it.
-    let charge_released = record.sponsor_charge_release.is_some();
+    let charge_release = record.sponsor_charge_release;
     state
         .accounting
-        .charge(sponsor, !charge_released, true, canonical_bytes)?;
+        .charge(sponsor, charge_release.is_none(), true, canonical_bytes)?;
     state.provisional_index.insert(
         digest,
         IndexedPrivateSettlementProvisionalSidecarV1 {
@@ -3993,7 +4111,9 @@ fn insert_provisional_index_v1(
             sponsor: sponsor.clone(),
             expiry_height: record.material.manifest.expiry_height,
             retention_until_height: record.material.availability_body.retention_until_height,
-            charge_released,
+            charge_release,
+            manifest_digest,
+            set_aside_by: None,
         },
     );
     state.provisional_by_leg.insert(leg_key, digest);
@@ -4018,7 +4138,7 @@ fn remove_provisional_index_v1(
     }
     state.accounting.release(
         &metadata.sponsor,
-        !metadata.charge_released,
+        metadata.charge_release.is_none(),
         true,
         metadata.canonical_bytes,
     )?;
@@ -4035,7 +4155,7 @@ fn insert_index_v1(
     canonical_bytes: u64,
 ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
     let digest = record.payload_digest();
-    let metadata = indexed_metadata_v1(record, canonical_bytes);
+    let metadata = indexed_metadata_v1(record, canonical_bytes)?;
     let leg_key = (metadata.bundle_id, metadata.leg_ordinal);
     if state.index.contains_key(&digest) || state.by_leg.contains_key(&leg_key) {
         return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
@@ -4054,7 +4174,7 @@ fn update_index_v1(
     canonical_bytes: u64,
 ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
     let digest = record.payload_digest();
-    let metadata = indexed_metadata_v1(record, canonical_bytes);
+    let metadata = indexed_metadata_v1(record, canonical_bytes)?;
     let existing = state
         .index
         .get(&digest)
@@ -4187,7 +4307,12 @@ fn remove_reservations_v1(
 fn indexed_metadata_v1(
     record: &DurablePrivateSettlementSidecarV1,
     canonical_bytes: u64,
-) -> IndexedPrivateSettlementSidecarV1 {
+) -> Result<IndexedPrivateSettlementSidecarV1, PrivateSettlementSidecarStoreErrorV1> {
+    let manifest_digest = record
+        .sidecar
+        .manifest
+        .manifest_digest()
+        .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
     let reservations = matches!(
         record.lifecycle,
         PrivateSettlementSidecarLifecycleV1::Prepared
@@ -4217,7 +4342,7 @@ fn indexed_metadata_v1(
                 .collect(),
         }
     });
-    IndexedPrivateSettlementSidecarV1 {
+    Ok(IndexedPrivateSettlementSidecarV1 {
         canonical_bytes,
         bundle_id: record.sidecar.manifest.bundle_id,
         leg_ordinal: record.sidecar.payload.statement.leg_ordinal,
@@ -4235,7 +4360,8 @@ fn indexed_metadata_v1(
         prepare_certified: record.prepare_certificate.is_some(),
         committee: record.sidecar.authority.validators.clone(),
         reservations,
-    }
+        manifest_digest,
+    })
 }
 
 // A promotion publishes one certified record before deleting its provisional
@@ -6504,16 +6630,28 @@ pub(crate) mod tests {
         assert_eq!(page.candidates[0].payload_digest, digest);
         assert_eq!(page.candidates[0].lifecycle, None);
 
-        // No row, or a receipt for other material, keeps the charge.
+        // No row keeps the charge. A receipt whose certificates do not verify
+        // (here an altered manifest under the original certificates) is
+        // refused and records nothing, so the record stays on the page.
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, None, None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+        );
         let mut variant = receipt.clone();
         variant.manifest.expiry_height += 1;
-        for row in [None, Some(&variant)] {
-            assert_eq!(
-                store.reconcile_committed_state_v1(digest, row, None, 15),
-                Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
-            );
-        }
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&variant), None, 15),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition)
+        );
         assert_eq!(store.accounting_v1(), charged);
+        assert_eq!(
+            store
+                .reconciliation_page(None, 1)
+                .expect("page after a refused receipt")
+                .candidates
+                .len(),
+            1
+        );
 
         // The receipt for this exact material ends the charge, keeps the
         // record live and its bytes, and is idempotent.
@@ -6551,6 +6689,123 @@ pub(crate) mod tests {
             1
         );
         assert_eq!(reopened.accounting_v1().live_records, 0);
+    }
+
+    #[test]
+    fn a_receipt_for_another_final_manifest_sets_a_provisional_record_aside_without_rereading_it() {
+        let mut fixture = sidecar_fixture();
+        let original = fixture.sidecar.clone();
+        let exact = global_receipt_fixture(&fixture);
+        let material = provisional_material_fixture(&fixture);
+        let digest = material.availability_body.payload_digest;
+        let expiry = material.manifest.expiry_height;
+        let retention = material.availability_body.retention_until_height;
+        assert!(15 <= expiry && expiry < retention);
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let root = temp.path().join("provisional-set-aside");
+        let config = PrivateSettlementSidecarStoreConfigV1::default();
+        let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("open store");
+        assert_eq!(
+            store.store_provisional_unverified_for_tests(material.clone(), 11),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        let charged = store.accounting_v1();
+
+        // The bundle finalized another final manifest: this leg is unchanged,
+        // but the sibling leg committed other material.
+        fixture.sidecar.manifest.legs[1].payload_digest = Hash::new(b"sibling leg material");
+        let sibling = global_receipt_fixture(&fixture);
+        assert_eq!(sibling.manifest.bundle_id, material.manifest.bundle_id);
+        verify_private_settlement_receipt_v1(&sibling).expect("the sibling receipt verifies");
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&sibling), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+        );
+
+        // Damage the record so that any later read of it reports corruption.
+        let path = root.join(provisional_file_name_v1(digest));
+        let intact = fs::read(&path).expect("read the set-aside record");
+        fs::write(&path, b"damaged").expect("overwrite the provisional record");
+        assert!(
+            store
+                .reconciliation_page(None, 16)
+                .expect("page after the set-aside")
+                .candidates
+                .is_empty(),
+            "the page no longer offers the set-aside record"
+        );
+        for height in [15, 16, expiry + 1, retention] {
+            assert_eq!(
+                store.reconcile_committed_state_v1(digest, Some(&sibling), None, height),
+                Ok(PrivateSettlementReconciliationOutcomeV1::Pending),
+                "a repeated observation at {height} reads nothing"
+            );
+        }
+        // The record keeps its sponsor charge; only one receipt can resolve
+        // the bundle, so another one conflicts.
+        assert_eq!(store.accounting_v1(), charged);
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&exact), None, 15),
+            Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+        );
+        fs::write(&path, &intact).expect("restore the provisional record");
+        drop(store);
+
+        // A restart forgets the classification; the first observation sets
+        // the record aside again from the index alone.
+        let reopened =
+            PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen store");
+        assert_eq!(reopened.accounting_v1(), charged);
+        assert_eq!(
+            reopened
+                .reconciliation_page(None, 16)
+                .expect("page after restart")
+                .candidates
+                .len(),
+            1
+        );
+        fs::write(&path, b"damaged").expect("overwrite the provisional record again");
+        assert_eq!(
+            reopened.reconcile_committed_state_v1(digest, Some(&sibling), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+        );
+        assert!(
+            reopened
+                .reconciliation_page(None, 16)
+                .expect("page after the second set-aside")
+                .candidates
+                .is_empty()
+        );
+        fs::write(&path, &intact).expect("restore the provisional record again");
+
+        // A promotion is a new generation and is reconsidered: the certified
+        // record expires after its manifest height under the same receipt.
+        assert_eq!(
+            reopened.promote(original),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        assert_eq!(
+            reopened
+                .reconciliation_page(None, 16)
+                .expect("page after promotion")
+                .candidates
+                .len(),
+            1
+        );
+        assert_eq!(
+            reopened.reconcile_committed_state_v1(digest, Some(&sibling), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+        );
+        assert_eq!(
+            reopened.reconcile_committed_state_v1(digest, Some(&sibling), None, expiry + 1),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
+        );
+        // The bytes stay until the signed retention passes.
+        assert_eq!(reopened.prune(retention).expect("prune at retention"), 0);
+        assert_eq!(
+            reopened.prune(retention + 1).expect("prune past retention"),
+            1
+        );
     }
 
     #[test]
