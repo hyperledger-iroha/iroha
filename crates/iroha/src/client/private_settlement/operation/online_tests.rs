@@ -327,6 +327,8 @@ struct Phases {
     availability_calls: AtomicUsize,
     promoted: AtomicBool,
     stop_before_promotion: AtomicBool,
+    // Governed carrier limit for the next opened handle; zero keeps the fixture's limit.
+    carrier_cap: std::sync::atomic::AtomicU64,
 }
 impl SettlementPhases for Phases {
     fn run(
@@ -414,6 +416,7 @@ fn restart_fixture(
         availability_calls: AtomicUsize::new(0),
         promoted: AtomicBool::new(false),
         stop_before_promotion: AtomicBool::new(stop_before_promotion),
+        carrier_cap: std::sync::atomic::AtomicU64::new(0),
     });
     let dir = tempfile::tempdir().unwrap();
     let finality_key = [54; 32];
@@ -429,8 +432,17 @@ fn restart_fixture(
             )
             .unwrap(),
         );
+        let request = match phase_owner.carrier_cap.load(Ordering::SeqCst) {
+            0 => request.clone(),
+            cap => PrivateSettlementRequest::new(
+                request.0.materials.clone(),
+                request.0.endpoints.clone(),
+                cap,
+            )
+            .unwrap(),
+        };
         let mut operation = account
-            .private_settlement(request.clone(), storage, finality, verifier.clone())
+            .private_settlement(request, storage, finality, verifier.clone())
             .unwrap();
         Arc::get_mut(&mut operation.driver).unwrap().phases = phase_owner.clone();
         operation
@@ -881,6 +893,72 @@ async fn private_settlement_register_resumed_one_height_before_expiry_keeps_expi
         );
         assert_eq!(transport.0.lock().unwrap().submissions, refused + 1);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_register_signing_applies_the_admission_carrier_reservation() {
+    let (open, transport, phases) = restart_fixture(100, false, false);
+    let operation = open();
+    let binding = AccountWorkflowContext::new(operation.driver.account.clone())
+        .unwrap()
+        .binding();
+    let journal = checkpoint_with_binding(&phases.request, &phases.certificates, &binding);
+    operation
+        .storage
+        .compare_and_store(&journal.id(), None, &journal.encode_record().unwrap())
+        .unwrap();
+    // Admission's continuation reservation for this sponsor's Register over the barrier.
+    let barrier = phases.request.barrier(&journal).unwrap();
+    let client = operation.driver.account.client().clone();
+    drop(operation);
+    let unbounded = client
+        .build_private_settlement_prepare_registration_request_v1(
+            &barrier,
+            PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
+        )
+        .unwrap();
+    let reserved = iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
+        &unbounded.transaction,
+        &barrier,
+    )
+    .unwrap();
+    // One byte below the reservation admission refuses Register, so nothing is signed.
+    phases.carrier_cap.store(reserved - 1, Ordering::SeqCst);
+    assert!(open().run(&interrupted_options()).await.is_err());
+    let register = open().load().unwrap().unwrap().steps[REGISTER]
+        .transaction
+        .clone()
+        .unwrap();
+    assert!(register.current_identity().is_none());
+    assert!(register.signed_transaction.is_none());
+    assert_eq!(transport.0.lock().unwrap().submissions, 0);
+    // At the exact reservation the same checkpoint signs and submits Register. The journal
+    // keeps the signed bytes only while the outcome is unknown, so read them then.
+    phases.carrier_cap.store(reserved, Ordering::SeqCst);
+    transport.0.lock().unwrap().defer_registration_observation = true;
+    assert!(open().run(&interrupted_options()).await.is_err());
+    assert_eq!(transport.0.lock().unwrap().submissions, 1);
+    let signed = open().load().unwrap().unwrap().steps[REGISTER]
+        .transaction
+        .clone()
+        .unwrap()
+        .signed_transaction
+        .unwrap();
+    let signed = crate::client::workflow_ledger::decode_signed(&signed).unwrap();
+    assert_eq!(
+        iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
+            &signed, &barrier
+        )
+        .unwrap(),
+        reserved
+    );
+    transport.0.lock().unwrap().defer_registration_observation = false;
+    let settled = open()
+        .run(&PrivateSettlementRunOptions::default())
+        .await
+        .unwrap();
+    assert!(settled.outcome.settled_receipt().is_some());
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

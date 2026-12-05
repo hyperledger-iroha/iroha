@@ -671,6 +671,42 @@ fn exact_private_settlement_carrier_v1(
     ))
 }
 
+/// Transaction admission's size rule for one signed direct carrier.
+///
+/// Admission measures the canonical signed frame, not the bare wire bytes, and
+/// accepts a Register only while the Finalize/Abort continuation it reserves
+/// fits the same governed limit. The Register builder and the durable workflow
+/// signer both apply this rule, so the SDK signs only Registers admission can
+/// accept. A measurement failure is a refusal.
+fn carrier_within_admission_limit_v1(
+    transaction: &SignedTransaction,
+    wire_bytes: usize,
+    max_carrier_bytes: u64,
+) -> bool {
+    let Some(frame_bytes) = SignedTransaction::canonical_frame_len_from_wire_len_v1(wire_bytes)
+        .and_then(|bytes| u64::try_from(bytes).ok())
+    else {
+        return false;
+    };
+    let Executable::Instructions(instructions) = transaction.instructions() else {
+        return false;
+    };
+    max_carrier_bytes != 0
+        && frame_bytes <= max_carrier_bytes
+        && instructions.iter().all(|instruction| {
+            instruction
+                .as_any()
+                .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
+                .is_none_or(|register| {
+                    iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
+                        transaction,
+                        &register.barrier,
+                    )
+                    .is_ok_and(|reserved| reserved <= max_carrier_bytes)
+                })
+        })
+}
+
 // One validator for the final manifest over the exact retained all-leg snapshot.
 fn private_settlement_manifest_with_availability_v1(
     materials: &[PrivateSettlementProvisionalLegMaterialV1],
@@ -2582,8 +2618,10 @@ impl Client {
     /// # Errors
     ///
     /// Rejects an invalid or incomplete barrier, sponsor/network/fee
-    /// substitution, signing or canonical encoding failure, and both direct
-    /// instruction and complete signed-wire size overflow.
+    /// substitution, signing or canonical encoding failure, a direct
+    /// instruction over the limit, and a signed carrier that admission would
+    /// refuse: its canonical frame or its reserved Finalize/Abort continuation
+    /// exceeds `max_carrier_bytes`.
     pub fn build_private_settlement_prepare_registration_request_v1(
         &self,
         barrier: &PrivateSettlementPrepareBarrierV1,
@@ -2636,16 +2674,13 @@ impl Client {
                 "private-settlement Prepare registration signed carrier binding is invalid"
             ));
         }
-        let signed_bytes = u64::try_from(
-            transaction
-                .encode_wire_v1()
-                .map_err(|_| {
-                    eyre!("private-settlement Prepare registration transaction encoding failed")
-                })?
-                .len(),
-        )
-        .map_err(|_| eyre!("private-settlement Prepare registration transaction is too large"))?;
-        if signed_bytes > max_carrier_bytes {
+        let wire_bytes = transaction
+            .encode_wire_v1()
+            .map_err(|_| {
+                eyre!("private-settlement Prepare registration transaction encoding failed")
+            })?
+            .len();
+        if !carrier_within_admission_limit_v1(&transaction, wire_bytes, max_carrier_bytes) {
             return Err(eyre!(
                 "private-settlement Prepare registration signed carrier exceeds the governed byte limit"
             ));
@@ -6264,6 +6299,53 @@ mod tests {
             .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
             .expect("sole instruction is the Prepare registration carrier");
         assert_eq!(registration.barrier, barrier);
+    }
+
+    #[test]
+    fn prepare_registration_builder_refuses_one_byte_below_the_continuation_reservation() {
+        let client = client_with_base_url(base_url());
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let unbounded = client
+            .build_private_settlement_prepare_registration_request_v1(
+                &barrier,
+                u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)
+                    .expect("hard carrier ceiling fits u64"),
+            )
+            .expect("complete Prepare barrier builds a registration request");
+        let reserved = iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
+            &unbounded.transaction,
+            &barrier,
+        )
+        .expect("admission sizes the original continuation");
+        let frame = SignedTransaction::canonical_frame_len_from_wire_len_v1(
+            unbounded
+                .transaction
+                .encode_wire_v1()
+                .expect("registration encodes")
+                .len(),
+        )
+        .expect("registration frame length fits");
+        // Admission requires both the canonical frame and the reservation to fit;
+        // the reservation is the larger of the two.
+        assert!(u64::try_from(frame).expect("frame length fits u64") < reserved);
+
+        let exact = client
+            .build_private_settlement_prepare_registration_request_v1(&barrier, reserved)
+            .expect("admission accepts a Register at its exact reservation");
+        assert_eq!(
+            iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
+                &exact.transaction,
+                &barrier,
+            )
+            .expect("admission sizes the original continuation"),
+            reserved
+        );
+        assert!(
+            client
+                .build_private_settlement_prepare_registration_request_v1(&barrier, reserved - 1)
+                .is_err(),
+            "admission refuses a Register one byte below its reservation"
+        );
     }
 
     #[test]

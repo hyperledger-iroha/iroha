@@ -1393,7 +1393,9 @@ including original sponsor identity and roster, metadata, fee intent, instructio
 framing and signatures. Register reserves the larger of its own frame and the
 conservative complete Finalize/Abort envelope derived from its original manifest,
 account and fee context. The sole canonical writer supplies size counting; the
-V1 wire-to-frame conversion is applied once. Native carriers allow at most sixteen
+V1 wire-to-frame conversion is applied once. The SDK Register builder and the
+durable workflow signer apply the same frame and reservation rule before they
+return or journal a signed carrier. Native carriers allow at most sixteen
 actual signers, while retaining the complete original nonsigning account roster.
 Current signature authentication and revocation still apply. While the same
 authenticated World cut contains staged private-settlement locks, generic

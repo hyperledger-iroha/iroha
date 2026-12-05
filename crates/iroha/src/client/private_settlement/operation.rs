@@ -930,7 +930,11 @@ impl WorkflowAccount for SettlementAccount {
             let transaction =
                 super::super::workflow_ledger::decode_signed(&signed.signed_transaction)?;
             if transaction.payload() != &payload
-                || signed.signed_transaction.len() as u64 > self.request.0.max_carrier_bytes
+                || !carrier_within_admission_limit_v1(
+                    &transaction,
+                    signed.signed_transaction.len(),
+                    self.request.0.max_carrier_bytes,
+                )
                 || self.identify(&signed.signed_transaction)? != signed.identity
             {
                 return Err(failure(&PrivateSettlementError::Binding));
