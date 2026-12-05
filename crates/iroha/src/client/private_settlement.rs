@@ -4247,6 +4247,10 @@ mod tests {
         HandoffFails,
         /// Its own valid vote, then an acknowledgement with a lifecycle the phase forbids.
         HandoffSubstituted,
+        /// Its own valid vote, then Torii refuses the handoff with typed admission.
+        HandoffRefusedByAdmission,
+        /// Its own valid vote, then an exact acknowledgement without persisting the QC.
+        AcknowledgesWithoutPersisting,
     }
 
     struct ScriptedPhaseRoundV1 {
@@ -4254,6 +4258,8 @@ mod tests {
         body: PrivateSettlementPhaseBodyV1,
         authority: PrivateSettlementCommitteeAuthorityV1,
         events: Vec<(&'static str, usize)>,
+        /// The QC of the phase under test that each member holds after the round.
+        held: [Option<PrivateSettlementPhaseCertificateV1>; 4],
     }
 
     impl ScriptedPhaseRoundV1 {
@@ -4272,21 +4278,37 @@ mod tests {
         }
     }
 
-    /// Run one leg's real Prepare or Commit collector against scripted endpoints.
-    ///
-    /// Votes carry genuine BLS signatures and every response passes the SDK's
-    /// own per-request validation. With `recover`, the restart-safe variant
-    /// first reads and finally rereads the leg's durable certificates.
+    /// Run one leg's real Prepare or Commit collector against scripted endpoints
+    /// that hold nothing for the phase yet.
     fn scripted_phase_round_v1(
         phase: PrivateSettlementPhaseV1,
         members: [ScriptedMemberV1; 4],
         recover: bool,
     ) -> ScriptedPhaseRoundV1 {
         let client = client_with_base_url(base_url());
-        let (barrier, commit_certificates) = finalization_fixture_v1(&client);
+        scripted_phase_round_holding_v1(&client, phase, members, recover, Default::default())
+    }
+
+    /// Run one leg's real Prepare or Commit collector against scripted endpoints.
+    ///
+    /// Votes carry genuine BLS signatures and every response passes the SDK's
+    /// own per-request validation. Each member keeps its own custody, starting
+    /// from `held`: an exact handoff stores the posted QC, and its recovery read
+    /// reports only what that member stores. With `recover`, the restart-safe
+    /// variant first reads and finally rereads the leg's durable certificates.
+    /// The sponsor `client` fixes the bundle, so rounds with one client share it.
+    fn scripted_phase_round_holding_v1(
+        client: &Client,
+        phase: PrivateSettlementPhaseV1,
+        members: [ScriptedMemberV1; 4],
+        recover: bool,
+        held: [Option<PrivateSettlementPhaseCertificateV1>; 4],
+    ) -> ScriptedPhaseRoundV1 {
+        let (barrier, _) = finalization_fixture_v1(client);
         let payload_digest = barrier.manifest.legs[0].payload_digest;
         let (authority, keys) = finalization_authority_v1(barrier.manifest.legs[0].route, 0);
-        let (prepared_bundle_digest, recovered_commit, lifecycle, forbidden) = match phase {
+        // In a Commit round every member already holds the leg's Prepare QC.
+        let (prepared_bundle_digest, held_prepare, lifecycle, forbidden) = match phase {
             PrivateSettlementPhaseV1::Prepare => (
                 private_settlement_reserved_prepared_digest_v1(),
                 None,
@@ -4295,7 +4317,7 @@ mod tests {
             ),
             PrivateSettlementPhaseV1::Commit => (
                 barrier.prepared_bundle_digest,
-                Some(commit_certificates[0].clone()),
+                Some(barrier.prepare_certificates[0].clone()),
                 PrivateSettlementLifecycleDtoV1::CommitCertified,
                 PrivateSettlementLifecycleDtoV1::Prepared,
             ),
@@ -4314,8 +4336,8 @@ mod tests {
             payload_digest,
             leg_ordinal: 0,
             lifecycle,
-            prepare_certificate: Some(barrier.prepare_certificates[0].clone()),
-            commit_certificate: recovered_commit,
+            prepare_certificate: held_prepare,
+            commit_certificate: None,
         };
         let acknowledgement = PrivateSettlementPhaseCertificateResponseV1 {
             bundle_id: barrier.manifest.bundle_id,
@@ -4326,6 +4348,8 @@ mod tests {
         };
         let events = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&events);
+        let held = Arc::new(Mutex::new(held));
+        let custody = Arc::clone(&held);
         let endpoints = committee_endpoint_fixture_v1();
         let result = with_mock_http(
             move |snapshot| {
@@ -4340,7 +4364,9 @@ mod tests {
                         ScriptedMemberV1::SignedBy(signer) => votes[signer].clone(),
                         ScriptedMemberV1::Aligned
                         | ScriptedMemberV1::HandoffFails
-                        | ScriptedMemberV1::HandoffSubstituted => votes[index].clone(),
+                        | ScriptedMemberV1::HandoffSubstituted
+                        | ScriptedMemberV1::HandoffRefusedByAdmission
+                        | ScriptedMemberV1::AcknowledgesWithoutPersisting => votes[index].clone(),
                     };
                     norito::json::to_vec(&PrivateSettlementPhaseVoteResponseV1 {
                         bundle_id: acknowledgement.bundle_id,
@@ -4350,19 +4376,47 @@ mod tests {
                     })?
                 } else if path.ends_with("/phases/certificates") {
                     observed.lock().expect("event log").push(("handoff", index));
+                    let posted: PrivateSettlementPhaseCertificateRequestV1 =
+                        norito::json::from_slice(&snapshot.body)?;
                     let mut response = acknowledgement;
                     match members[index] {
                         ScriptedMemberV1::HandoffFails => {
                             return Err(eyre!("scripted handoff unavailable"));
                         }
+                        ScriptedMemberV1::HandoffRefusedByAdmission => {
+                            return Ok(Response::builder()
+                                .status(StatusCode::TOO_MANY_REQUESTS)
+                                .header("Content-Type", APPLICATION_JSON)
+                                .body(norito::json::to_vec(&ErrorEnvelope::new(
+                                    "private_settlement_account_busy",
+                                    "busy",
+                                ))?)?);
+                        }
                         ScriptedMemberV1::HandoffSubstituted => response.lifecycle = forbidden,
-                        _ => {}
+                        ScriptedMemberV1::AcknowledgesWithoutPersisting => {}
+                        ScriptedMemberV1::Aligned
+                        | ScriptedMemberV1::SignedBy(_)
+                        | ScriptedMemberV1::Unavailable => {
+                            custody.lock().expect("member custody")[index] =
+                                Some(posted.certificate);
+                        }
                     }
                     norito::json::to_vec(&response)?
                 } else {
                     assert!(path.ends_with("/phase-certificates"));
                     observed.lock().expect("event log").push(("recover", index));
-                    norito::json::to_vec(&recovery)?
+                    // A member reports exactly the QC it stores for this phase,
+                    // and the lifecycle that goes with it.
+                    let mut response = recovery.clone();
+                    let stored = custody.lock().expect("member custody")[index].clone();
+                    if stored.is_none() {
+                        response.lifecycle = forbidden;
+                    }
+                    match phase {
+                        PrivateSettlementPhaseV1::Prepare => response.prepare_certificate = stored,
+                        PrivateSettlementPhaseV1::Commit => response.commit_certificate = stored,
+                    }
+                    norito::json::to_vec(&response)?
                 };
                 Ok(Response::builder()
                     .status(StatusCode::OK)
@@ -4404,11 +4458,13 @@ mod tests {
             },
         );
         let events = events.lock().expect("event log").clone();
+        let held = held.lock().expect("member custody").clone();
         ScriptedPhaseRoundV1 {
             result,
             body,
             authority,
             events,
+            held,
         }
     }
 
@@ -4580,6 +4636,120 @@ mod tests {
             require_phase_certificate_handoff_quorum_v1((0..4).map(|_| Ok(false)).collect())
                 .is_err()
         );
+    }
+
+    // The three-versus-two handoff boundary against each member's own custody.
+    fn assert_handoff_boundary_with_member_custody_v1(phase: PrivateSettlementPhaseV1) {
+        use ScriptedMemberV1::{
+            AcknowledgesWithoutPersisting, Aligned, HandoffFails, HandoffRefusedByAdmission,
+        };
+        let holders = |round: &ScriptedPhaseRoundV1| -> BTreeSet<usize> {
+            round
+                .held
+                .iter()
+                .enumerate()
+                .filter_map(|(index, held)| held.is_some().then_some(index))
+                .collect()
+        };
+        // Three exact acknowledgements: exactly those three members store the
+        // returned QC, and the restart-safe reread finds it in their custody.
+        for recover in [false, true] {
+            let round =
+                scripted_phase_round_v1(phase, [Aligned, Aligned, HandoffFails, Aligned], recover);
+            let certificate = round
+                .result
+                .as_ref()
+                .unwrap_or_else(|error| panic!("{phase:?}: {error:#}"));
+            assert_eq!(holders(&round), BTreeSet::from([0, 1, 3]));
+            assert!(round.held.iter().flatten().all(|held| held == certificate));
+        }
+        // Two acknowledgements fail closed although two members already store the QC.
+        let sponsor = client_with_base_url(base_url());
+        let failed = scripted_phase_round_holding_v1(
+            &sponsor,
+            phase,
+            [Aligned, HandoffFails, HandoffFails, Aligned],
+            true,
+            Default::default(),
+        );
+        failed
+            .result
+            .as_ref()
+            .expect_err("two acknowledgements are not a quorum");
+        assert_eq!(holders(&failed), BTreeSet::from([0, 3]));
+        // A restart that reaches every member recovers that same QC and hands it to
+        // both members that missed it; no second QC is formed.
+        let stored = failed.held[0].clone().expect("member 0 stores the QC");
+        let repaired = scripted_phase_round_holding_v1(
+            &sponsor,
+            phase,
+            [Aligned; 4],
+            true,
+            failed.held.clone(),
+        );
+        assert_eq!(
+            repaired
+                .result
+                .as_ref()
+                .unwrap_or_else(|error| panic!("{phase:?}: {error:#}")),
+            &stored
+        );
+        assert_eq!(holders(&repaired), BTreeSet::from([0, 1, 2, 3]));
+        assert!(repaired.held.iter().flatten().all(|held| held == &stored));
+        // An acknowledgement is not proof of storage: a member that acknowledges
+        // without persisting still counts, so three acknowledgements can leave two
+        // stored copies. The reread finds the QC on those two.
+        let round = scripted_phase_round_v1(
+            phase,
+            [
+                Aligned,
+                AcknowledgesWithoutPersisting,
+                Aligned,
+                HandoffFails,
+            ],
+            true,
+        );
+        round
+            .result
+            .as_ref()
+            .unwrap_or_else(|error| panic!("{phase:?}: {error:#}"));
+        assert_eq!(holders(&round), BTreeSet::from([0, 2]));
+        // Torii refusing one handoff with typed admission cannot veto three exact
+        // acknowledgements; below three the typed refusal is returned.
+        let round = scripted_phase_round_v1(
+            phase,
+            [Aligned, Aligned, HandoffRefusedByAdmission, Aligned],
+            false,
+        );
+        round
+            .result
+            .as_ref()
+            .unwrap_or_else(|error| panic!("{phase:?}: {error:#}"));
+        assert_eq!(holders(&round), BTreeSet::from([0, 1, 3]));
+        let round = scripted_phase_round_v1(
+            phase,
+            [Aligned, HandoffFails, HandoffRefusedByAdmission, Aligned],
+            false,
+        );
+        let error = round
+            .result
+            .as_ref()
+            .expect_err("two acknowledgements are not a quorum");
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&PrivateSettlementAdmissionError::AccountBusy { retry_after: None }),
+            "{phase:?}: {error:#}"
+        );
+    }
+
+    #[test]
+    fn prepare_handoff_boundary_holds_against_member_custody_and_typed_admission() {
+        assert_handoff_boundary_with_member_custody_v1(PrivateSettlementPhaseV1::Prepare);
+    }
+
+    #[test]
+    fn commit_handoff_boundary_holds_against_member_custody_and_typed_admission() {
+        assert_handoff_boundary_with_member_custody_v1(PrivateSettlementPhaseV1::Commit);
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
