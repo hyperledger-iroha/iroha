@@ -10,6 +10,7 @@ set(URSA_LIBRARY "${URSA_LIB}/${URSA_LIBRARY_FILE_NAME}")
 set(URSA_INCL ${EP_PREFIX}/include/ursa)
 set(URSA_HEADERS "")
 list(APPEND URSA_HEADERS "${URSA_INCL}/ursa_crypto_ed25519.h")
+list(APPEND URSA_HEADERS "${URSA_INCL}/ursa_crypto_encryption.h")
 list(APPEND URSA_HEADERS "${URSA_INCL}/ursa_crypto.h")
 
 add_library(ursa STATIC IMPORTED)
