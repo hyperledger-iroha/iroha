@@ -1,4 +1,4 @@
-# gRPC keepalive soak test — PR #8 (`fix/grpc-keepalive`)
+# gRPC keepalive soak test (merged in PR #8, `fix/grpc-keepalive`)
 
 End-to-end verification scenario for the server-side gRPC keepalive added in
 `irohad/torii/server_runner.cpp` (KEEPALIVE_TIME_MS=60s,
@@ -50,8 +50,8 @@ python3 -c "import grpc, grpc_tools; print('grpc OK')"
 #   docker, or a reachable PostgreSQL instance
 ```
 
-Repo checkout must be the `fix/grpc-keepalive` branch (or `iroha1-main`
-after merge) — the test exercises `server_runner.cpp`.
+Repo checkout must contain the keepalive change (any `iroha1-main`
+commit after PR #8) — the test exercises `server_runner.cpp`.
 
 ---
 
@@ -203,7 +203,7 @@ Save as `$SOAK_DIR/soak_client.py`:
 
 ```python
 #!/usr/bin/env python3
-"""24h+ idle-connection soak test for Iroha Torii (PR #8 verification).
+"""24h+ idle-connection soak test for Iroha Torii (keepalive regression check).
 
 Two independent gRPC channels, both deliberately kept mostly idle:
 
@@ -453,7 +453,8 @@ tail -20 "$SOAK_DIR/events.jsonl"
 | `verdict` | `"PASS"` |
 
 If `probe_fail`/`stream_errors` stay `0` for the full duration → the
-keepalive fix works; merge PR #8.
+keepalive fix works (PR #8 is merged — this is now a
+regression check for future changes to server_runner.cpp keepalive args).
 
 **Control experiment (optional but recommended):** run the identical soak
 against a build *without* the fix (`iroha1-main` before merge, or revert
