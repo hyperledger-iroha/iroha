@@ -473,6 +473,7 @@ fn sidecar_fixture_with_peer() -> (
         reject_register: false,
         reject_finalize: false,
         shed_forwarded_register: false,
+        refuse_late_register: false,
         sidecars: Some(sidecars.clone()),
     })));
     let client =

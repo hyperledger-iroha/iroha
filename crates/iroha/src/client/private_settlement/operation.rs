@@ -776,7 +776,20 @@ impl WorkflowDriver for SettlementDriver {
                 .barrier(context.journal)
                 .map_err(|error| failure(&error))?;
             let instruction: InstructionBox = match context.step_index as usize {
-                REGISTER => RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone()).into(),
+                REGISTER => {
+                    // Admission refuses Register once fewer than two inclusion heights remain.
+                    // An identity created then stays unresolved, so create none: the
+                    // never-registered Expired close-out remains available.
+                    if self
+                        .ledger
+                        .registration_window_closed()
+                        .await
+                        .map_err(|error| failure(&error))?
+                    {
+                        return Err(failure(&PrivateSettlementError::Unresolved));
+                    }
+                    RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone()).into()
+                }
                 FINALIZE => {
                     self.ledger
                         .verify_registration(context.journal)

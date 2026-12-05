@@ -25,6 +25,8 @@ struct World {
     reject_register: bool,
     reject_finalize: bool,
     shed_forwarded_register: bool,
+    // Refuse Register as Torii does once fewer than two inclusion heights remain.
+    refuse_late_register: bool,
     // Stateful committees answering the committee endpoints instead of scripted phases.
     sidecars: Option<Arc<crash_recovery::Sidecars>>,
 }
@@ -179,6 +181,17 @@ impl Transport {
                     ));
                 }
             } else {
+                if world.refuse_late_register
+                    && world.native.latest().height() + 2 > manifest.expiry_height
+                {
+                    return json(
+                        StatusCode::BAD_REQUEST,
+                        &iroha_torii_shared::ErrorEnvelope::new(
+                            "private_settlement_invalid_carrier",
+                            "private-settlement carrier is invalid",
+                        ),
+                    );
+                }
                 rejected = world.reject_register;
             }
             let hash = transaction.hash();
@@ -388,6 +401,7 @@ fn restart_fixture(
         reject_register: false,
         reject_finalize: false,
         shed_forwarded_register: false,
+        refuse_late_register: false,
         sidecars: None,
     })));
     let client =
@@ -807,6 +821,65 @@ async fn private_settlement_never_registered_expiry_requires_finality_strictly_p
             receipt.transaction_hash()
         );
         assert_eq!(transport.0.lock().unwrap().submissions, initial + 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_register_resumed_one_height_before_expiry_keeps_expired_close_out() {
+    let expiry = 4;
+    let expired = PrivateSettlementAbortReasonV1::Expired;
+    let options = interrupted_options();
+    // `known`: this wallet has already authenticated height `expiry - 1` locally.
+    for known in [false, true] {
+        let (open, transport, phases) = restart_fixture(expiry, false, false);
+        transport.0.lock().unwrap().refuse_late_register = true;
+        // Crash after the durable Prepare transcript, before signing Register.
+        let operation = open();
+        let binding = AccountWorkflowContext::new(operation.driver.account.clone())
+            .unwrap()
+            .binding();
+        let journal = checkpoint_with_binding(&phases.request, &phases.certificates, &binding);
+        operation
+            .storage
+            .compare_and_store(&journal.id(), None, &journal.encode_record().unwrap())
+            .unwrap();
+        drop(operation);
+        advance_tip(&transport, expiry - 1);
+        if known {
+            // An early Expired request authenticates the tip, then waits for expiry.
+            assert!(open().abort(expired, &options).await.is_err());
+            assert!(open().active_abort().unwrap().is_none());
+        }
+        // Ordinary resume one height before expiry: admission refuses Register.
+        assert!(open().run(&options).await.is_err());
+        let register = open().load().unwrap().unwrap().steps[REGISTER]
+            .transaction
+            .clone()
+            .unwrap();
+        // With the closed window known, no Register identity is created at all.
+        assert_eq!(register.current_identity().is_some(), !known);
+        let refused = transport.0.lock().unwrap().submissions;
+        assert_eq!(refused == 0, known);
+        assert!(transport.0.lock().unwrap().carriers.is_empty());
+        // Explicit close-out strictly past expiry, then a verified Abort releases the wallet.
+        advance_tip(&transport, expiry + 1);
+        let result = open().abort(expired, &options).await.unwrap();
+        let receipt = result.outcome.abort_receipt().unwrap();
+        assert_eq!(receipt.receipt().reason, expired);
+        assert_eq!(receipt.receipt().finalized_height, expiry + 2);
+        assert_eq!(
+            open()
+                .recover(&options)
+                .await
+                .unwrap()
+                .outcome
+                .unwrap()
+                .abort_receipt()
+                .unwrap()
+                .transaction_hash(),
+            receipt.transaction_hash()
+        );
+        assert_eq!(transport.0.lock().unwrap().submissions, refused + 1);
     }
 }
 

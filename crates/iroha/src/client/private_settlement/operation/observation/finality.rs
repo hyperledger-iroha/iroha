@@ -269,6 +269,20 @@ impl Walk {
         Ok(None)
     }
 
+    // The highest authenticated height known locally: the selected verifier, this walk's
+    // cursor and the pinned Register and terminal blocks. It never reads the network.
+    fn known_height(&self, selected: &SumeragiFinalityVerifier) -> Option<u64> {
+        [
+            selected.authenticated_height(),
+            self.cursor.authenticated_height(),
+            self.register.as_ref().map(VerifiedSumeragiBlock::height),
+            self.terminal.as_ref().map(VerifiedSumeragiBlock::height),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    }
+
     fn select_cursor(&mut self, height: u64) -> Result<(), PrivateSettlementError> {
         if self
             .cursor
@@ -402,6 +416,40 @@ impl Walk {
 }
 
 impl SettlementLedger {
+    /// Whether the locally known authenticated height already closes the Register window.
+    ///
+    /// Torii admits Register only while two inclusion heights remain (`height + 2 <=
+    /// expiry`). This reads no proof: a stale local cursor can only under-report, and an
+    /// identity created then is covered by the Expired close-out strictly past expiry.
+    pub(in super::super) async fn registration_window_closed(
+        &self,
+    ) -> Result<bool, PrivateSettlementError> {
+        let expiry = self.request.manifest().expiry_height;
+        let lease = self
+            .storage
+            .acquire_runner(&self.finality_lease)
+            .map_err(PrivateSettlementError::Custody)?;
+        let selected = self.verifier.clone();
+        let custody = self.finality.clone();
+        let state = self.state.clone();
+        let request = self.request.clone();
+        let permit = self
+            .worker
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| PrivateSettlementError::Capacity)?;
+        let (known, lease) = run_native_worker(permit, lease, move || {
+            let selected = lock(&selected)?;
+            let context = lock(&state)?;
+            let context = context.as_ref().ok_or(PrivateSettlementError::Binding)?;
+            let walk = Walk::load(&custody, &selected, &request, context)?;
+            Ok::<_, PrivateSettlementError>(walk.known_height(&selected))
+        })
+        .await?;
+        drop(lease);
+        Ok(known?.is_some_and(|height| height.checked_add(2).is_none_or(|last| last > expiry)))
+    }
+
     pub(super) async fn finality_located(
         &self,
         phase: FinalityPhase,
@@ -433,15 +481,7 @@ impl SettlementLedger {
             let context = lock(&state)?;
             let context = context.as_ref().ok_or(PrivateSettlementError::Binding)?;
             let mut walk = Walk::load(&custody, &selected, &request, context)?;
-            let known_height = [
-                selected.authenticated_height(),
-                walk.cursor.authenticated_height(),
-                walk.register.as_ref().map(VerifiedSumeragiBlock::height),
-                walk.terminal.as_ref().map(VerifiedSumeragiBlock::height),
-            ]
-            .into_iter()
-            .flatten()
-            .max();
+            let known_height = walk.known_height(&selected);
             walk.saved.record.ordinary_abort_closed |= known_height.is_some_and(|h| h >= expiry);
             let found = if phase == FinalityPhase::ExpiryBoundary
                 && match height {

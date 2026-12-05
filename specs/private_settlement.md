@@ -1025,7 +1025,10 @@ paid Expired Abort, including after an unresolved Finalize or ordinary Abort.
 With the original availability-complete manifest and either an unsigned
 Register or its authenticated rejection, finality must reach **strictly past**
 `h_e` before the sponsor can select Expired. A signed Register of unknown
-outcome remains unresolved. Only successful Abort execution verified under
+outcome also permits Expired strictly past `h_e`, where no Finalize can
+execute. The SDK signs no Register once its locally authenticated height leaves
+fewer than the two inclusion heights admission requires before `h_e`. Only
+successful Abort execution verified under
 global finality releases the original reservations. A settled bundle returns
 its authenticated settlement. The block-start sweep, a height, a missing receipt
 and a rejected carrier leave wallet reservations in place.

@@ -92,7 +92,14 @@ impl PrivateSettlementOperation {
             return Err(PrivateSettlementError::Unresolved);
         }
         if reason == Reason::Expired {
-            let registered = self.ledger.registration_applied(original).await?;
+            // A Register identity without an authenticated execution (for example one that
+            // admission refused near expiry) may or may not have executed. Finality strictly
+            // past expiry admits Expired either way, and no Finalize can follow it.
+            let registered = match self.ledger.registration_applied(original).await {
+                Ok(registered) => registered,
+                Err(PrivateSettlementError::Unresolved) => false,
+                Err(error) => return Err(error),
+            };
             let expiry = self.driver.request.manifest().expiry_height;
             let target = if registered {
                 expiry
