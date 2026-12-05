@@ -1134,6 +1134,9 @@ struct IndexedPrivateSettlementSidecarV1 {
     lifecycle: PrivateSettlementSidecarLifecycleV1,
     lifecycle_height: u64,
     prepare_certified: bool,
+    /// The leg committee's four validators, the only readers of the proof
+    /// view; indexed so an outside key is refused without reading the record.
+    committee: Vec<PeerId>,
     reservations: Option<PrivateSettlementReservationKeysV1>,
 }
 
@@ -2022,12 +2025,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .lock()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         ensure_healthy_v1(&state)?;
+        // Only this bundle's legs: a range of the leg index, not a store scan.
         let mut digests = state
             .by_leg
-            .iter()
-            .filter_map(|((candidate_bundle, ordinal), digest)| {
-                (*candidate_bundle == bundle_id).then_some((*ordinal, *digest))
-            })
+            .range((bundle_id, 0)..=(bundle_id, u8::MAX))
+            .map(|((_, ordinal), digest)| (*ordinal, *digest))
             .collect::<Vec<_>>();
         if digests.is_empty() {
             return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
@@ -2197,7 +2199,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .index
             .get(&digest)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
-        if authoritative_height > metadata.retention_until_height {
+        // Refuse a key outside the leg committee from the index, before the
+        // record is read under the store mutex.
+        if authoritative_height > metadata.retention_until_height
+            || !metadata.committee.contains(validator)
+        {
             return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
         }
         let durable = self.read_record_v1(digest)?;
@@ -2866,6 +2872,61 @@ impl PrivateSettlementFileSidecarStoreV1 {
                 }
             }
         }
+    }
+
+    /// Reconcile one record against the committed terminal rows of its bundle.
+    ///
+    /// Committed rows are found by bundle identifier, which does not bind the
+    /// final manifest: this validator can hold another valid final manifest of
+    /// the same intent (for example one carrying a different availability
+    /// certificate for some leg) while the network finalizes or aborts the
+    /// selected one. A row naming another manifest is no evidence about this
+    /// record, so it is set aside and the record keeps its own custody rules:
+    /// local expiry after its manifest height, then its signed retention. A
+    /// row naming this record's exact manifest goes to
+    /// [`Self::reconcile_terminal_state`], which still fails closed on every
+    /// other inconsistency.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::reconcile_terminal_state`], plus unavailable for an unknown
+    /// record and corruption for an unreadable one.
+    pub fn reconcile_committed_state_v1(
+        &self,
+        digest: Hash,
+        receipt: Option<&PrivateSettlementReceiptV1>,
+        abort: Option<&PrivateSettlementAbortReceiptV1>,
+        authoritative_height: u64,
+    ) -> Result<PrivateSettlementReconciliationOutcomeV1, PrivateSettlementSidecarStoreErrorV1>
+    {
+        let (receipt, abort) = if receipt.is_none() && abort.is_none() {
+            (None, None)
+        } else {
+            let manifest = self.durable_manifest_v1(digest)?;
+            let manifest_digest = manifest
+                .manifest_digest()
+                .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+            (
+                receipt.filter(|receipt| receipt.manifest == manifest),
+                abort.filter(|abort| abort.manifest_digest == manifest_digest),
+            )
+        };
+        self.reconcile_terminal_state(digest, receipt, abort, authoritative_height)
+    }
+
+    fn durable_manifest_v1(
+        &self,
+        digest: Hash,
+    ) -> Result<AtomicPrivateSettlementV1, PrivateSettlementSidecarStoreErrorV1> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+        ensure_healthy_v1(&state)?;
+        if !state.index.contains_key(&digest) {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
+        }
+        Ok(self.read_record_v1(digest)?.sidecar.manifest)
     }
 
     /// Persist a cryptographically complete global receipt and release locks.
@@ -3805,6 +3866,7 @@ fn indexed_metadata_v1(
         lifecycle: record.lifecycle,
         lifecycle_height: record.lifecycle_height,
         prepare_certified: record.prepare_certificate.is_some(),
+        committee: record.sidecar.authority.validators.clone(),
         reservations,
     }
 }
@@ -5954,6 +6016,131 @@ pub(crate) mod tests {
                 .expect("delayed abort recovery is idempotent after restart"),
             PrivateSettlementReconciliationOutcomeV1::Aborted
         );
+    }
+
+    #[test]
+    fn committee_reads_refuse_outside_keys_from_the_index_before_reading_the_record() {
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("committee-index-sidecars");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        store
+            .store(fixture.sidecar.clone())
+            .expect("store fixture leg");
+        // Damage the durable record so that any read of it reports corruption.
+        fs::write(root.join(sidecar_file_name_v1(digest)), b"damaged")
+            .expect("overwrite durable record");
+        let outside = PeerId::from(
+            KeyPair::from_seed(vec![0xF3; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        assert_eq!(
+            store.fetch_for_committee(digest, &outside, 12).err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::Unavailable),
+            "an outside key is refused from the index without reading the record"
+        );
+        assert_eq!(
+            store
+                .fetch_for_committee(digest, &fixture.validator, 12)
+                .err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::Corrupt),
+            "a committee member's read does reach the record"
+        );
+    }
+
+    #[test]
+    fn committed_rows_for_another_final_manifest_leave_the_record_to_its_own_custody() {
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let expiry = fixture.sidecar.manifest.expiry_height;
+        let retention = fixture
+            .sidecar
+            .payload
+            .availability
+            .body
+            .retention_until_height;
+        assert!(15 <= expiry && expiry < retention);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("variant-manifest-sidecars");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        let receipt = commit_certified_fixture(&store, &fixture, digest);
+        let record_path = root.join(sidecar_file_name_v1(digest));
+        let certified_bytes = fs::read(&record_path).expect("read CommitCertified record");
+
+        // The bundle settled, or aborted, under another final manifest of the
+        // same intent: here one with another availability certificate on leg 0.
+        let mut variant_receipt = receipt.clone();
+        variant_receipt.manifest.legs[0].availability_certificate_digest =
+            Hash::new(b"another availability certificate");
+        assert_eq!(
+            variant_receipt.manifest.bundle_id,
+            fixture.sidecar.manifest.bundle_id
+        );
+        let mut variant_abort = abort_receipt(
+            &fixture,
+            15,
+            PrivateSettlementAbortReasonV1::ParticipantRejected,
+        );
+        variant_abort.manifest_digest = Hash::new(b"another final manifest");
+
+        // The exact-row entry point keeps refusing both rows.
+        assert_eq!(
+            store.reconcile_terminal_state(digest, Some(&variant_receipt), None, 15),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition)
+        );
+        assert_eq!(
+            store.reconcile_terminal_state(digest, None, Some(&variant_abort), 15),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition)
+        );
+        // The committed-row entry point sets them aside instead of failing the
+        // whole reconciliation pass, and writes nothing.
+        for (receipt_row, abort_row) in [
+            (Some(&variant_receipt), None),
+            (None, Some(&variant_abort)),
+            (Some(&variant_receipt), Some(&variant_abort)),
+        ] {
+            assert_eq!(
+                store.reconcile_committed_state_v1(digest, receipt_row, abort_row, 15),
+                Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+            );
+        }
+        assert_eq!(
+            fs::read(&record_path).expect("read after variant rows"),
+            certified_bytes
+        );
+        // A row naming this exact manifest still fails closed on conflict.
+        let exact_abort = abort_receipt(
+            &fixture,
+            15,
+            PrivateSettlementAbortReasonV1::ParticipantRejected,
+        );
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), Some(&exact_abort), 15),
+            Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+        );
+
+        // Past its own expiry the record expires locally and keeps the
+        // retention its availability signature promised.
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&variant_receipt), None, expiry + 1),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
+        );
+        assert_eq!(store.prune(retention).expect("prune at retention"), 0);
+        store
+            .fetch_for_committee(digest, &fixture.validator, retention)
+            .expect("expired signed custody stays readable through retention");
+        assert_eq!(store.prune(retention + 1).expect("prune past retention"), 1);
+        assert!(!record_path.exists());
     }
 
     #[test]

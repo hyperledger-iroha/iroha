@@ -496,6 +496,24 @@ mod runtime_startup_tests {
     }
 
     #[test]
+    fn reconciliation_page_job_is_synchronous_and_owns_the_page_read() {
+        // The tick hands this whole function to a blocking worker; it needs no
+        // async runtime, so the page read and the State snapshot never run on
+        // the executor.
+        let state = state();
+        let directory = tempfile::tempdir().expect("temporary sidecar directory");
+        let store_root = directory.path().join("restricted-sidecars");
+        let config = PrivateSettlementSidecarStoreConfigV1::new(4, 1024 * 1024)
+            .expect("bounded sidecar configuration");
+        let store = PrivateSettlementFileSidecarStoreV1::open(&store_root, config)
+            .expect("open empty sidecar store");
+        assert_eq!(
+            reconcile_private_settlement_page_v1(&store, &state, None),
+            Ok(None)
+        );
+    }
+
+    #[test]
     fn strict_startup_requires_both_supplied_signers_before_opening_store() {
         let state = state();
         let directory = tempfile::tempdir().expect("temporary Kura root");
@@ -1072,8 +1090,10 @@ fn reconcile_and_prune_private_settlement_page_v1(
     authoritative_height: u64,
 ) -> Result<usize, PrivateSettlementReconciliationFailureV1> {
     for item in work {
+        // Committed rows are found by bundle; one naming another final manifest
+        // of the same intent is set aside by the store, not treated as failure.
         store
-            .reconcile_terminal_state(
+            .reconcile_committed_state_v1(
                 item.payload_digest,
                 item.receipt.as_ref(),
                 item.abort.as_ref(),
@@ -1137,34 +1157,42 @@ impl PrivateSettlementReconciliationFailureV1 {
     }
 }
 
+/// One reconciliation page: read it, snapshot committed rows, reconcile and prune.
+///
+/// Every step takes the store mutex or a State view, so the whole page runs on
+/// a blocking worker and never on the async executor.
+fn reconcile_private_settlement_page_v1(
+    store: &PrivateSettlementFileSidecarStoreV1,
+    state: &iroha_core::state::State,
+    cursor: Option<Hash>,
+) -> Result<Option<Hash>, PrivateSettlementReconciliationFailureV1> {
+    let page = store
+        .reconciliation_page(cursor, PRIVATE_SETTLEMENT_RECONCILIATION_PAGE_RECORDS_V1)
+        .map_err(|_| PrivateSettlementReconciliationFailureV1::StoreRejected)?;
+    if page.next_cursor.is_some() && page.next_cursor == cursor {
+        return Err(PrivateSettlementReconciliationFailureV1::CursorDidNotAdvance);
+    }
+    let (authoritative_height, work) =
+        snapshot_private_settlement_reconciliation_work_v1(state, page.candidates)?;
+    reconcile_and_prune_private_settlement_page_v1(store, work, authoritative_height)?;
+    Ok(page.next_cursor)
+}
+
 async fn reconcile_private_settlement_finality_tick_v1(
     store: Arc<PrivateSettlementFileSidecarStoreV1>,
     state: Arc<iroha_core::state::State>,
     mut cursor: Option<Hash>,
 ) -> Result<Option<Hash>, PrivateSettlementReconciliationFailureV1> {
     for _ in 0..PRIVATE_SETTLEMENT_RECONCILIATION_MAX_PAGES_PER_TICK_V1 {
-        let page = store
-            .reconciliation_page(cursor, PRIVATE_SETTLEMENT_RECONCILIATION_PAGE_RECORDS_V1)
-            .map_err(|_| PrivateSettlementReconciliationFailureV1::StoreRejected)?;
-        if page.next_cursor.is_some() && page.next_cursor == cursor {
-            return Err(PrivateSettlementReconciliationFailureV1::CursorDidNotAdvance);
-        }
-        let (authoritative_height, work) =
-            snapshot_private_settlement_reconciliation_work_v1(&state, page.candidates)?;
         let blocking_store = Arc::clone(&store);
-        crate::panic_recovery::join_recoverable(crate::panic_recovery::spawn_blocking_recoverable(
-            move || {
-                reconcile_and_prune_private_settlement_page_v1(
-                    &blocking_store,
-                    work,
-                    authoritative_height,
-                )
-                .map(|_| ())
-            },
-        ))
+        let blocking_state = Arc::clone(&state);
+        cursor = crate::panic_recovery::join_recoverable(
+            crate::panic_recovery::spawn_blocking_recoverable(move || {
+                reconcile_private_settlement_page_v1(&blocking_store, &blocking_state, cursor)
+            }),
+        )
         .await
         .map_err(|_| PrivateSettlementReconciliationFailureV1::BlockingWorkerFailed)??;
-        cursor = page.next_cursor;
         if cursor.is_none() {
             break;
         }
@@ -2585,30 +2613,30 @@ pub async fn handler_committee_proof(
         Err(response) => return response,
     };
     let validator = iroha_model_base::peer::PeerId::from(authenticated.0);
-    let view = runtime
+    // The response, up to a full proof, is encoded inside the admitted job.
+    let served = runtime
         .run_blocking(PrivateSettlementPrincipalV1::Operator, move || {
-            store
+            let view = store
                 .fetch_for_committee(digest, &validator, height)
-                .map_err(map_store_error)
+                .map_err(map_store_error)?;
+            Ok(JsonBody(PrivateSettlementCommitteeProofResponseV1 {
+                manifest: view.manifest,
+                audit_policy: view.policy,
+                committee_authority: view.authority,
+                statement: view.statement,
+                proof: view.proof,
+                delta: view.delta,
+                audit_approvals: view.audit_approvals,
+                audit_capsule_digest: view.audit_capsule_digest,
+                availability: view.availability,
+                lifecycle: lifecycle_dto(view.lifecycle),
+            })
+            .into_response())
         })
         .await;
-    let view = match view {
-        Ok(view) => view,
-        Err(response) => return response,
-    };
-    JsonBody(PrivateSettlementCommitteeProofResponseV1 {
-        manifest: view.manifest,
-        audit_policy: view.policy,
-        committee_authority: view.authority,
-        statement: view.statement,
-        proof: view.proof,
-        delta: view.delta,
-        audit_approvals: view.audit_approvals,
-        audit_capsule_digest: view.audit_capsule_digest,
-        availability: view.availability,
-        lifecycle: lifecycle_dto(view.lifecycle),
-    })
-    .into_response()
+    match served {
+        Ok(response) | Err(response) => response,
+    }
 }
 
 #[expect(
@@ -3193,14 +3221,30 @@ fn public_bundle_receipt(
 }
 
 /// Return public terminal state from one committed view, independently of sidecar placement.
+///
+/// A finalized receipt can be megabytes; reading, cloning and encoding it run
+/// as one admitted job of the public pool.
 pub async fn handler_bundle_receipt(
     State(app): State<SharedAppState>,
+    Extension(runtime): Extension<PrivateSettlementToriiRuntimeV1>,
     Path(bundle_id): Path<String>,
 ) -> Response {
     let bundle_id = match parse_digest(&bundle_id) {
         Ok(bundle_id) => bundle_id,
         Err(response) => return response,
     };
+    let served = runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Public, move || {
+            Ok(bundle_receipt_v1(&app, bundle_id))
+        })
+        .await;
+    match served {
+        Ok(response) | Err(response) => response,
+    }
+}
+
+/// Blocking body of [`handler_bundle_receipt`].
+fn bundle_receipt_v1(app: &SharedAppState, bundle_id: Hash) -> Response {
     let view = app.state.view();
     let height = match u64::try_from(view.height()) {
         Ok(height) => height,
@@ -3552,6 +3596,19 @@ mod tests {
         (app, receipt, abort)
     }
 
+    /// A runtime as Emergency Fast leaves it: request pools but no sidecar store.
+    #[cfg(feature = "app_api")]
+    fn storeless_runtime_v1() -> PrivateSettlementToriiRuntimeV1 {
+        PrivateSettlementToriiRuntimeV1 {
+            store: None,
+            availability_signer: None,
+            phase_signer: None,
+            admission: PrivateSettlementRequestAdmissionV1::new(
+                &iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default(),
+            ),
+        }
+    }
+
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn terminal_receipt_reads_survive_current_admission_tightening() {
@@ -3559,12 +3616,13 @@ mod tests {
 
         let (app, receipt, abort) = terminal_read_fixture_after_admission_closure();
         let pending = Hash::new(b"unknown original remains pending");
-        // No sidecar runtime is installed: public terminal custody is World.
+        // The runtime carries no sidecar store: public terminal custody is World.
         let router = axum::Router::new()
             .route(
                 "/receipt/{bundle_id}",
                 axum::routing::get(handler_bundle_receipt),
             )
+            .layer(Extension(storeless_runtime_v1()))
             .with_state(app);
         let expected = [
             (
@@ -3824,12 +3882,14 @@ mod tests {
                 .is_none()
         );
         drop(view);
-        // The real route has no PrivateSettlementToriiRuntimeV1 Extension at all.
+        // The real route carries the runtime only for its public request pool;
+        // the runtime here has no sidecar store at all.
         let router = axum::Router::new()
             .route(
                 "/v1/nexus/private-settlements/bundles/{bundle_id}/receipt",
                 axum::routing::get(handler_bundle_receipt),
             )
+            .layer(Extension(storeless_runtime_v1()))
             .with_state(app);
         let response = router
             .oneshot(
@@ -3901,12 +3961,22 @@ mod tests {
     async fn public_receipt_requires_history_and_survives_admission_closure_without_runtime() {
         let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
         let digest = Hash::new(b"unknown receipt bundle");
-        let uncommitted =
-            handler_bundle_receipt(State(app.clone()), Path(digest.to_string())).await;
+        let runtime = storeless_runtime_v1();
+        let uncommitted = handler_bundle_receipt(
+            State(app.clone()),
+            Extension(runtime.clone()),
+            Path(digest.to_string()),
+        )
+        .await;
         assert_eq!(uncommitted.status(), StatusCode::NOT_FOUND);
         let baseline = configured_private_settlement_chain_for_test(None);
         Arc::get_mut(&mut app).expect("unique receipt app").state = Arc::clone(baseline.state());
-        let available = handler_bundle_receipt(State(app.clone()), Path(digest.to_string())).await;
+        let available = handler_bundle_receipt(
+            State(app.clone()),
+            Extension(runtime.clone()),
+            Path(digest.to_string()),
+        )
+        .await;
         assert_eq!(
             available.status(),
             StatusCode::OK,
@@ -3925,13 +3995,23 @@ mod tests {
             active_config(&app, 2).is_err(),
             "new settlement admission is closed"
         );
-        let pending = handler_bundle_receipt(State(app.clone()), Path(digest.to_string())).await;
+        let pending = handler_bundle_receipt(
+            State(app.clone()),
+            Extension(runtime.clone()),
+            Path(digest.to_string()),
+        )
+        .await;
         assert_eq!(
             pending.status(),
             StatusCode::OK,
             "public receipt reads survive admission closure"
         );
-        let malformed = handler_bundle_receipt(State(app), Path("invalid-digest".to_owned())).await;
+        let malformed = handler_bundle_receipt(
+            State(app),
+            Extension(runtime),
+            Path("invalid-digest".to_owned()),
+        )
+        .await;
         assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
     }
 

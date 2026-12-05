@@ -40055,7 +40055,8 @@ impl Torii {
         );
         builder.route(
             &routes::BUNDLE_RECEIPT,
-            catalog_get(private_settlement::handler_bundle_receipt),
+            catalog_get(private_settlement::handler_bundle_receipt)
+                .layer(axum::Extension(self.private_settlement_runtime.clone())),
         );
         #[cfg(feature = "test-network-private-settlement-route-control")]
         builder.route(
