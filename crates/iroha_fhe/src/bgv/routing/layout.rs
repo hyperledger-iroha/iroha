@@ -301,7 +301,8 @@ impl<const I: usize, const O: usize> SlotLinearLayout<I, O> {
         if output_bank >= O || input_bank >= I || element.is_multiple_of(2) {
             return false;
         }
-        let bit = (element as usize % (2 * self.slots()) - 1) / 2;
+        // For an odd element 2j + 1, reducing modulo 2S indexes j modulo S.
+        let bit = (element as usize >> 1) & (self.slots() - 1);
         let words = self.slots().div_ceil(64);
         let word = self.data.active_diagonals[(output_bank * I + input_bank) * words + bit / 64];
         word & (1_u64 << (bit % 64)) != 0
@@ -577,5 +578,67 @@ mod tests {
                 budget: required - 1
             }
         );
+    }
+
+    #[test]
+    fn mixed_runs_and_large_odd_elements_match_explicit_coordinates() {
+        let mut rows = vec![3; 17];
+        rows[0] = 0;
+        let layout = SlotLinearLayout::<2, 1>::new(
+            16,
+            rows,
+            vec![
+                SlotLinearSegment::new(0, 7, 1),
+                SlotLinearSegment::new(10, 3, 10),
+                SlotLinearSegment::new(31, 1, usize::MAX),
+            ],
+            usize::MAX,
+        )
+        .unwrap();
+        let coordinates = [0, 1, 2, 3, 4, 5, 6, 10, 20, 30, 31];
+        for column in (0..=33).chain([usize::MAX]) {
+            assert_eq!(
+                layout.coefficient_index(0, column),
+                coordinates.iter().position(|&x| x == column)
+            );
+        }
+        for input in 0..2 {
+            for element in (0..64).chain((u32::MAX - 63)..=u32::MAX) {
+                // In row zero, the odd-unit action sends 1 to element mod 32.
+                let expected = element % 2 == 1
+                    && coordinates.contains(&(16 * input + (element as usize % 32) / 2));
+                assert_eq!(layout.diagonal_active(0, input, element), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn multiword_diagonal_bits_reduce_elements_at_the_top_of_u32() {
+        let slots = 256_usize;
+        let mut offsets = vec![0];
+        let mut segments = Vec::new();
+        for row in 0..slots {
+            if row % 3 == 0 {
+                segments.push(SlotLinearSegment::new(row * 37 % (2 * slots), 1, 1));
+            }
+            offsets.push(segments.len());
+        }
+        let layout = SlotLinearLayout::<2, 1>::new(slots, offsets, segments, usize::MAX).unwrap();
+        for input in 0..2 {
+            for odd in (1..2 * slots).step_by(2) {
+                let expected = (0..slots).any(|row| {
+                    let column = (odd * (2 * row + 1) % (2 * slots) - 1) / 2;
+                    layout
+                        .coefficient_index(row, input * slots + column)
+                        .is_some()
+                });
+                let low = u32::try_from(odd).expect("small slot geometry");
+                // 2S divides 2^32, so this element is congruent to odd modulo 2S.
+                let top =
+                    u32::MAX - u32::try_from(2 * slots - 1 - odd).expect("small slot geometry");
+                assert_eq!(layout.diagonal_active(0, input, low), expected);
+                assert_eq!(layout.diagonal_active(0, input, top), expected);
+            }
+        }
     }
 }
