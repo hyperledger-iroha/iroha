@@ -449,12 +449,13 @@ mod tests {
         private_settlement::{
             global_state::{
                 PrivateSettlementFinalizationReferenceV1, PrivateSettlementOutputRecordV1,
+                PrivateSettlementRootKeyV1, PrivateSettlementRootProvenanceV1,
             },
             sidecar_store::{
                 PrivateSettlementProvisionalAdmissionV1, PrivateSettlementSidecarStoreConfigV1,
                 PrivateSettlementSidecarStoreOutcomeV1,
                 tests::{
-                    provisional_material_fixture, sidecar_fixture,
+                    SidecarFixtureV1, provisional_material_fixture, sidecar_fixture,
                     sidecar_fixture_with_threshold_and_ordinal,
                 },
             },
@@ -505,7 +506,19 @@ mod tests {
     /// digest, byte count and certificate is rebound to it, so the material
     /// stays structurally valid and only the successor comparison refuses it.
     fn aligned_upload_with_successor(caller_selected_root: bool) -> AlignedUploadV1 {
-        let mut restricted = sidecar_fixture();
+        aligned_upload_from(sidecar_fixture(), caller_selected_root)
+    }
+
+    /// As [`aligned_upload_with_successor`], aligning `restricted` itself.
+    ///
+    /// Use it to build another upload of the same bundle: each fixture call
+    /// draws a fresh auditor encryption key (ML-KEM key generation hedges with
+    /// OS entropy), so the audit policy digest, and with it the bundle id,
+    /// differ between calls. Alignment keeps the bundle id.
+    fn aligned_upload_from(
+        mut restricted: SidecarFixtureV1,
+        caller_selected_root: bool,
+    ) -> AlignedUploadV1 {
         let initial_commitments = restricted
             .plaintext
             .inputs
@@ -598,6 +611,9 @@ mod tests {
         }
     }
 
+    /// A World holding `pool` under the upload's governance, with the epoch-1
+    /// governance origin root that State startup requires of every governed
+    /// pool, so a `State` opened on it validates.
     fn world_with_pool(
         upload: &AlignedUploadV1,
         pool: PrivateSettlementPoolStateV1,
@@ -605,6 +621,17 @@ mod tests {
         let mut world = World::default();
         let key = PrivateSettlementPoolKeyV1::new(pool.route(), pool.pool_id())
             .expect("fixture pool key");
+        world.private_settlement_roots.insert(
+            PrivateSettlementRootKeyV1 {
+                pool: key,
+                epoch: pool.epoch(),
+                root: pool.root(),
+            },
+            PrivateSettlementRootProvenanceV1::Governance {
+                governance_digest: upload.governance.governance_digest,
+                admitted_at_height: upload.governance.lifecycle.activation_height,
+            },
+        );
         world
             .private_settlement_governance
             .insert(key, upload.governance.clone());
@@ -1229,7 +1256,11 @@ mod tests {
 
     #[test]
     fn store_precheck_passes_only_exact_durable_retries_and_refuses_conflicts() {
-        let upload = aligned_upload();
+        // One fixture yields both the aligned upload and, unaligned, another
+        // upload of the same bundle leg (see `aligned_upload_from`).
+        let fixture = sidecar_fixture();
+        let same_leg = provisional_material_fixture(&fixture);
+        let upload = aligned_upload_from(fixture, false);
         let config = PrivateSettlementSidecarStoreConfigV1::default()
             .with_sponsor_quota(1, 1 << 30)
             .expect("one-record sponsor quota");
@@ -1267,8 +1298,16 @@ mod tests {
                 .err(),
             Some(PrivateSettlementSidecarStoreErrorV1::Conflict)
         );
-        // A different upload for the same bundle leg.
-        let same_leg = provisional_material_fixture(&sidecar_fixture());
+        // A different upload for the same bundle leg, from a sponsor at its
+        // quota: identity is decided before capacity.
+        assert_eq!(
+            (same_leg.manifest.bundle_id, same_leg.statement.leg_ordinal),
+            (
+                upload.material.manifest.bundle_id,
+                upload.material.statement.leg_ordinal
+            ),
+            "the variant names the stored bundle leg"
+        );
         assert_ne!(
             same_leg.availability_body.payload_digest,
             upload.material.availability_body.payload_digest
