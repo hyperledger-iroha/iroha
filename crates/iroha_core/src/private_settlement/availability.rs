@@ -817,7 +817,9 @@ mod tests {
         substituted.availability_body.retention_until_height += 1;
         assert_eq!(
             signer.persist_and_sign(&store, substituted, 12),
-            Err(PrivateSettlementAvailabilityErrorV1::Storage)
+            Err(PrivateSettlementAvailabilityErrorV1::AdmissionRefused(
+                PrivateSettlementSidecarStoreErrorV1::Conflict
+            ))
         );
         drop(store);
 

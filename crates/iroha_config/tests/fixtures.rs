@@ -760,10 +760,8 @@ fn nexus_atomic_private_settlement_local_custody_bounds_are_exact() {
             atomic_private_settlement: NexusAtomicPrivateSettlement {
                 sidecar_max_records: records,
                 sidecar_max_total_bytes: bytes,
-                // Sponsor quotas may not exceed the store totals; keep them inside so
-                // this matrix exercises only the store bounds.
-                sidecar_max_unbound_records_per_sponsor: records.max(1),
-                sidecar_max_unbound_bytes_per_sponsor: bytes.max(1),
+                // The sponsor quotas stay omitted, so they derive from these
+                // totals and this matrix exercises only the store bounds.
                 ..NexusAtomicPrivateSettlement::default()
             },
             ..Nexus::default()

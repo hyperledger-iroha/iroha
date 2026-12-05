@@ -1508,7 +1508,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
                 .sync()
                 .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         }
-        let state = load_file_store_v1(&root, &staging, &inventory_directory, size, config)?;
+        let state = load_file_store_v1(&root, &staging, &inventory_directory, size)?;
         validate_sidecar_writer_v1(&staging, &writer_lock)?;
         Ok(Self {
             root,
@@ -4072,7 +4072,6 @@ fn load_file_store_v1(
     staging: &PrivateDirectory,
     inventory_directory: &PrivateDirectory,
     inventory_size: u32,
-    config: PrivateSettlementSidecarStoreConfigV1,
 ) -> Result<SidecarStoreStateV1, PrivateSettlementSidecarStoreErrorV1> {
     let mut state = SidecarStoreStateV1 {
         inventory: InventoryIndex::default(),
