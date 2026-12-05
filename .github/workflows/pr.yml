@@ -928,6 +928,10 @@ jobs:
           set -euo pipefail
           PYTHONDONTWRITEBYTECODE=1 \
             python3 -m unittest scripts.tests.private_settlement_tlc_report_test
+          # Bounded PR subset. The indexed configurations _2, _3 (hours),
+          # _terminal_recovery and _commit_without_registration_bug run only in
+          # the complete release matrix (the runner without --config), which the
+          # release evidence verifier requires.
           scripts/formal/run_atomic_private_settlement_tlc.sh \
             --workers 2 \
             --config AtomicPrivateSettlementV1_3.cfg \
@@ -937,9 +941,15 @@ jobs:
             --config AtomicPrivateSettlementV1CommitteeFaults_4_clean.cfg \
             --config AtomicPrivateSettlementV1CommitteeFaults_expiry.cfg \
             --config AtomicPrivateSettlementV1CommitteeFaults_drop_stage_bug.cfg \
+            --config AtomicPrivateSettlementV1CommitteeFaults_apply_after_abort_bug.cfg \
+            --config AtomicPrivateSettlementV1CommitteeFaults_release_wallet_without_terminal_bug.cfg \
+            --config AtomicPrivateSettlementV1CommitteeFaults_release_stage_without_terminal_bug.cfg \
             --config AtomicPrivateSettlementV1_partial_apply_bug.cfg \
             --config AtomicPrivateSettlementV1_commit_before_prepare_bug.cfg \
             --config AtomicPrivateSettlementV1_drop_stage_on_crash_bug.cfg \
+            --config AtomicPrivateSettlementV1_apply_after_abort_bug.cfg \
+            --config AtomicPrivateSettlementV1_release_wallet_before_terminal_bug.cfg \
+            --config AtomicPrivateSettlementV1_release_stage_before_terminal_bug.cfg \
             --output-dir "$ATOMIC_PRIVATE_SETTLEMENT_FORMAL_EVIDENCE_DIR"
       - name: SORA Parliament source contract and bounded TLC model
         run: |

@@ -228,8 +228,9 @@ def fixture_formal_transcript() -> bytes:
         else:
             if outcome != "action_property_violation":
                 raise AssertionError(f"unsupported formal fixture outcome: {outcome}")
+            validator = MODULE._load_formal_tlc_report_validator()
             result_body = (
-                "Error: Action property APSDurabilityTemporal is violated.\n"
+                f"{validator.action_property_violation_marker(name)}\n"
                 "Error: The behavior up to this point is:\n"
                 "1 states generated, 1 distinct states found, 0 states left on queue.\n"
                 "The depth of the complete state graph search is 1.\n"

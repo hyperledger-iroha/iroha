@@ -212,14 +212,18 @@ indexed negative controls are:
 Current results are recorded in `MODEL_CHECK_EVIDENCE.md`. These bounded
 configurations are not a substitute for the 255-leg count-symmetry run.
 
-TODO: `scripts/formal/run_atomic_private_settlement_tlc.sh`,
-`scripts/formal/private_settlement_tlc_report.py`,
-`scripts/private_settlement_release_evidence.py`, and the pull-request
-workflow still list only the thirteen configurations that predate the
-terminal-reconciliation, abort-after-Commit, and wallet-release checks, and the
-report builder accepts only `APSDurabilityTemporal` as an action-property
-violation. Until they list the seven newer configurations, run those with TLC
-directly as shown below.
+The release matrix has twenty configurations: nine that must pass, eight that
+must violate `Safety` (status 12), and three that must violate a named action
+property (status 13). The runner, the report builder
+(`ACTION_PROPERTY_BY_CONFIGURATION` names the property each action-property
+control must violate), and `scripts/private_settlement_release_evidence.py`
+list the same ordered matrix. The pull-request job runs every count
+configuration, the indexed `_2_validator_focused`, `_4_clean` and `_expiry`
+configurations, and all eleven negative controls except
+`_commit_without_registration_bug`. The indexed `_2`, `_3` (hours on a shared
+host), `_terminal_recovery` and `_commit_without_registration_bug`
+configurations run only in the complete release matrix, which release evidence
+requires.
 
 Run the complete release matrix with the repository-pinned TLA+ toolchain,
 once installed. The runner authenticates the TLA+ tools 1.7.4 JAR, fixes the
@@ -236,7 +240,7 @@ scripts/formal/run_atomic_private_settlement_tlc.sh \
 
 The complete run writes `formal_model_report.json` plus its digest-bound
 `formal_model_report.log`. The report's `model_sha256` is the framed aggregate
-SHA-256 of both TLA modules and all thirteen ordered configuration files, so a
+SHA-256 of both TLA modules and all twenty ordered configuration files, so a
 configuration-only change cannot reuse old evidence. Existing evidence paths
 are never replaced. Each aggregate entry is encoded as the eight-byte
 big-endian UTF-8 path length, the relative path bytes, the eight-byte

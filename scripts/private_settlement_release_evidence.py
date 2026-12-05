@@ -248,6 +248,11 @@ REQUIRED_FORMAL_CONFIGURATION_MODELS = (
         "AtomicPrivateSettlementV1CommitteeFaults.tla",
     ),
     (
+        "AtomicPrivateSettlementV1CommitteeFaults_terminal_recovery.cfg",
+        "pass",
+        "AtomicPrivateSettlementV1CommitteeFaults.tla",
+    ),
+    (
         "AtomicPrivateSettlementV1_partial_apply_bug.cfg",
         "safety_violation",
         "AtomicPrivateSettlementV1.tla",
@@ -263,12 +268,42 @@ REQUIRED_FORMAL_CONFIGURATION_MODELS = (
         "AtomicPrivateSettlementV1.tla",
     ),
     (
+        "AtomicPrivateSettlementV1_apply_after_abort_bug.cfg",
+        "safety_violation",
+        "AtomicPrivateSettlementV1.tla",
+    ),
+    (
+        "AtomicPrivateSettlementV1_release_wallet_before_terminal_bug.cfg",
+        "safety_violation",
+        "AtomicPrivateSettlementV1.tla",
+    ),
+    (
         "AtomicPrivateSettlementV1CommitteeFaults_commit_without_registration_bug.cfg",
         "safety_violation",
         "AtomicPrivateSettlementV1CommitteeFaults.tla",
     ),
     (
+        "AtomicPrivateSettlementV1CommitteeFaults_apply_after_abort_bug.cfg",
+        "safety_violation",
+        "AtomicPrivateSettlementV1CommitteeFaults.tla",
+    ),
+    (
+        "AtomicPrivateSettlementV1CommitteeFaults_release_wallet_without_terminal_bug.cfg",
+        "safety_violation",
+        "AtomicPrivateSettlementV1CommitteeFaults.tla",
+    ),
+    (
+        "AtomicPrivateSettlementV1_release_stage_before_terminal_bug.cfg",
+        "action_property_violation",
+        "AtomicPrivateSettlementV1.tla",
+    ),
+    (
         "AtomicPrivateSettlementV1CommitteeFaults_drop_stage_bug.cfg",
+        "action_property_violation",
+        "AtomicPrivateSettlementV1CommitteeFaults.tla",
+    ),
+    (
+        "AtomicPrivateSettlementV1CommitteeFaults_release_stage_without_terminal_bug.cfg",
         "action_property_violation",
         "AtomicPrivateSettlementV1CommitteeFaults.tla",
     ),
