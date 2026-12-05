@@ -10112,7 +10112,10 @@ pub struct WorldView<'world> {
         StorageView<'world, PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1>,
     /// Total canonical lock rows owned by each bundle.
     pub(crate) private_settlement_lock_counts: StorageView<'world, Hash, usize>,
-    /// One ordered expiry key per registered bundle.
+    /// One ordered expiry key per registered bundle. Only block and
+    /// transaction overlays sweep expiries; the published view carries the
+    /// index for the tests that compare it with the staged-lock table.
+    #[allow(dead_code)]
     pub(crate) private_settlement_lock_expiries: StorageView<'world, (u64, Hash), ()>,
     /// Public finalized private-settlement receipt view.
     pub(crate) private_settlement_receipts:
