@@ -1095,9 +1095,10 @@ aggregates the node's validated local ordinal subset; advanced all-leg lifecycle
 states still require every manifest leg to be present locally.
 
 **Request admission.** Every route in the table except carrier submission runs
-its committed-state policy, cryptography, sidecar reads and writes, and the
-encoding of proof-sized responses on Tokio's blocking pool through
-`spawn_blocking_recoverable`. Before such a job starts, Torii takes a permit
+its cryptography, sidecar reads and writes, and the encoding of proof-sized
+responses on Tokio's blocking pool through `spawn_blocking_recoverable`. So
+does the committed-state request policy of the share, leg-upload, vote and
+certificate routes. Before such a job starts, Torii takes a permit
 from one of three node-local pools. Each pool has `max_inflight_requests`
 permits:
 - canonical-account routes;
@@ -1119,8 +1120,10 @@ The permits bound admitted jobs, not all work a request causes. Before a
 permit is taken:
 - the transport, the authentication middleware and the body extractor run,
   including signature verification and the JSON decoding of the bounded body;
-- handlers run checks that read no committed state, such as the sponsor
-  match, digest parsing and the share route's committee-membership check.
+- handlers sample the committed height and run checks that need no
+  committed-state policy: the sponsor match, digest parsing, the share and
+  upload routes' committee-membership check, and on the authenticated read
+  routes the active-configuration check.
 
 Admitted jobs of all three pools share Tokio's blocking pool and the store
 mutex. A permit therefore isolates how many jobs each class runs, not their
@@ -1130,9 +1133,10 @@ A committee-proof read refuses a key outside the leg's four validators from
 the in-memory index before reading the record. Bundle status reads only that
 bundle's local legs, found by a range of the leg index.
 
-The share, Prepare-vote, Commit-vote and certificate routes admit two jobs in
-sequence: the request-policy or deadline check before test-network route
-control, then the signing job after it. A request held by route control
+The share, leg-upload, Prepare-vote, Commit-vote and certificate routes admit
+two jobs in sequence: the request policy (with the phase deadline on the vote
+and certificate routes) before test-network route control, then the signing
+or promotion job after it. A request held by route control
 therefore holds no permit, and the second admission can still shed it.
 
 Bodies are bounded before they are buffered:

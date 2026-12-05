@@ -1983,16 +1983,23 @@ fn validate_phase_deadline(
     Ok(())
 }
 
-/// Run [`validate_phase_deadline`], which reads the durable record, on the
-/// blocking pool under the sponsor's in-flight share.
+/// Run the phase request policy and [`validate_phase_deadline`] as one
+/// admitted job of the sponsor's account pool.
 ///
-/// It keeps its place before test-network route control, and holds no permit
+/// The manifest policy reads committed state and the deadline reads the
+/// durable record, so neither runs on the executor before a permit. The job
+/// keeps its place before test-network route control and holds no permit
 /// while a controlled request is held; the signing job admits separately.
-async fn validate_phase_deadline_blocking_v1(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each argument is one independent input of the admitted phase check."
+)]
+async fn validate_phase_request_blocking_v1(
     app: &SharedAppState,
     runtime: &PrivateSettlementToriiRuntimeV1,
     store: &Arc<PrivateSettlementFileSidecarStoreV1>,
     sponsor: &AccountId,
+    manifest: iroha_data_model::nexus::AtomicPrivateSettlementV1,
     payload_digest: Hash,
     phase: PrivateSettlementPhaseV1,
     authoritative_height: u64,
@@ -2001,6 +2008,12 @@ async fn validate_phase_deadline_blocking_v1(
     let store = Arc::clone(store);
     runtime
         .run_blocking(PrivateSettlementPrincipalV1::Account(sponsor), move || {
+            validate_phase_manifest_policy(
+                &app,
+                &manifest,
+                authoritative_height,
+                PrivateSettlementManifestStageV1::Certified,
+            )?;
             validate_phase_deadline(&app, &store, payload_digest, phase, authoritative_height)
         })
         .await
@@ -2147,19 +2160,12 @@ pub async fn handler_prepare_vote(
     if authenticated.account != request.manifest.sponsor {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) = validate_phase_manifest_policy(
-        &app,
-        &request.manifest,
-        height,
-        PrivateSettlementManifestStageV1::Certified,
-    ) {
-        return response;
-    }
-    if let Err(response) = validate_phase_deadline_blocking_v1(
+    if let Err(response) = validate_phase_request_blocking_v1(
         &app,
         &runtime,
         &store,
         &authenticated.account,
+        request.manifest.clone(),
         request.payload_digest,
         PrivateSettlementPhaseV1::Prepare,
         height,
@@ -2235,19 +2241,12 @@ pub async fn handler_commit_vote(
     if request.barrier.validate_shape().is_err() {
         return map_phase_error(PrivateSettlementPhaseErrorV1);
     }
-    if let Err(response) = validate_phase_manifest_policy(
-        &app,
-        &request.barrier.manifest,
-        height,
-        PrivateSettlementManifestStageV1::Certified,
-    ) {
-        return response;
-    }
-    if let Err(response) = validate_phase_deadline_blocking_v1(
+    if let Err(response) = validate_phase_request_blocking_v1(
         &app,
         &runtime,
         &store,
         &authenticated.account,
+        request.barrier.manifest.clone(),
         request.payload_digest,
         PrivateSettlementPhaseV1::Commit,
         height,
@@ -2320,20 +2319,13 @@ pub async fn handler_phase_certificate(
     if authenticated.account != request.manifest.sponsor {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) = validate_phase_manifest_policy(
-        &app,
-        &request.manifest,
-        height,
-        PrivateSettlementManifestStageV1::Certified,
-    ) {
-        return response;
-    }
     let phase = request.certificate.body.phase;
-    if let Err(response) = validate_phase_deadline_blocking_v1(
+    if let Err(response) = validate_phase_request_blocking_v1(
         &app,
         &runtime,
         &store,
         &authenticated.account,
+        request.manifest.clone(),
         request.payload_digest,
         phase,
         height,
