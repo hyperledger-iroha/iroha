@@ -967,7 +967,7 @@ Fast keeps the store and signers absent until a Strict restart.
   these properties by losing a staged record on crash and by releasing a
   reservation before any terminal outcome. Exact signer sets are retained
   until certification;
-  a second temporal action property checks every new sidecar, Prepare QC, and
+  a third temporal action property checks every new sidecar, Prepare QC, and
   Commit QC against its authenticated pre-state quorum before that no-longer-
   observable vote history is discarded. Durable QCs are opaque markers rather
   than retained signer bitmaps, and recovered-state initialization would need
