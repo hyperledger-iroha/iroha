@@ -225,10 +225,15 @@ impl PreparedSdkFlow {
     pub(super) fn await_independent_audit(&self, runtime: &tokio::runtime::Runtime) -> Result<()> {
         let operation = self.open()?;
         let outcome = runtime.block_on(operation.run(&Self::options()));
-        // The SDK returns the original, unjournaled phase error; the journal below fixes the step.
+        // The SDK returns its typed phase quorum error without journaling it. It reports too
+        // few votes, not their cause; the journal below fixes the step.
         ensure!(
-            matches!(&outcome, Err(iroha::client::PrivateSettlementError::Protocol(error))
-                if error.to_string() == "private-settlement phase quorum is unavailable"),
+            matches!(
+                &outcome,
+                Err(iroha::client::PrivateSettlementError::Protocol(error)) if error
+                    .downcast_ref::<iroha::client::PrivateSettlementPhaseQuorumError>()
+                    .is_some()
+            ),
             "unaudited operation must stop specifically at Prepare: {outcome:?}"
         );
         let journal = self.journal()?;

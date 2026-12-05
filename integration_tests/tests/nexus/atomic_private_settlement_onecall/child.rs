@@ -736,9 +736,17 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
             );
             None
         } else if input.mode == Mode::Unaudited {
-            // The SDK returns the original, unjournaled phase error; the parent checks the step.
+            // The SDK returns its typed phase quorum error without journaling it. It reports
+            // too few votes, not their cause; the parent checks the step from the journal.
             ensure!(
-                matches!(&result, Err(iroha_private_settlement::OneCallPrivateSettlementError::Settlement(iroha::client::PrivateSettlementError::Protocol(error))) if error.to_string() == "private-settlement phase quorum is unavailable"),
+                matches!(
+                    &result,
+                    Err(iroha_private_settlement::OneCallPrivateSettlementError::Settlement(
+                        iroha::client::PrivateSettlementError::Protocol(error)
+                    )) if error
+                        .downcast_ref::<iroha::client::PrivateSettlementPhaseQuorumError>()
+                        .is_some()
+                ),
                 "unaudited original must stop at Prepare: {result:?}"
             );
             None
