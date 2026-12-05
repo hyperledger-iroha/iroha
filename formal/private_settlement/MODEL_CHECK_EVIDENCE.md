@@ -33,7 +33,8 @@ as uncommitted working-tree bytes on top of that revision:
 - Every TLC run used `-workers 4 -fp 0 -seed 20260829`, `-Xmx4g` and the
   parallel collector, at `nice` 15.
 - Host: a shared Apple M3 Max with 16 cores. Load was uncontrolled; the
-  one-minute load average was 489 to 518 during these runs.
+  one-minute load average recorded before and after these runs was 489 to
+  763.
 
 Every passing row below exited `0`, printed TLC's success marker, left zero
 queued states, and wrote an empty stderr. Wall times are TLC's own
@@ -49,11 +50,7 @@ queued states, and wrote an empty stderr. Wall times are TLC's own
 | `AtomicPrivateSettlementV1CommitteeFaults_expiry` | per leg | 25,768 | 8,093 | 35 | 14 s | pass |
 | `AtomicPrivateSettlementV1CommitteeFaults_2` | per leg | 732,483 | 120,215 | 30 | 2 min 24 s | pass |
 | `AtomicPrivateSettlementV1CommitteeFaults_terminal_recovery` | per leg | 943,963 | 158,779 | 41 | 5 min 33 s | pass |
-| `AtomicPrivateSettlementV1CommitteeFaults_3` | barrier | pending | pending | pending | pending | running |
-
-TODO: `AtomicPrivateSettlementV1CommitteeFaults_3` was still running when this
-file was committed. A follow-up commit replaces its row with the final TLC
-numbers and removes this note.
+| `AtomicPrivateSettlementV1CommitteeFaults_3` | barrier | 108,777,608 | 11,827,554 | 42 | 4 h 12 min | pass |
 
 `AtomicPrivateSettlementV1CommitteeFaults_2` was also run with the barrier
 ordering from the same module bytes: 456,711 states generated, 75,413
@@ -88,8 +85,11 @@ The machine-local run directory is
 `~/dev/iroha-bck26-run-20261206/formal/f1-runs/final/`. It holds the frozen
 inputs and their SHA-256 list, the SANY logs, and for every configuration the
 TLC stdout and stderr, exit status, command, recorded process priority, and
-`uptime` before and after. This path is a reproducibility note, not a DOI
-artifact.
+`uptime` before and after. It also holds the configuration schedule with each
+expected outcome, a declaration log that says when and from what that schedule
+was transcribed (after the outcomes of 19 configurations were known), and a
+per-configuration outcome record. This path is a reproducibility note, not a
+DOI artifact.
 
 ## Superseded runs
 
