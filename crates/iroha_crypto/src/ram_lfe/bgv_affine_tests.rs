@@ -347,6 +347,7 @@ fn prepared_mapping_retains_only_public_support_and_clears_its_memory_coefficien
         "[REDACTED RAM-LFE affine BGV program]"
     );
     assert_eq!(plan.routing.coefficient_count(), 64 * 64);
+    assert_eq!(plan.routing.coefficient_bytes(), 8_192);
     assert_eq!(
         plan.routing.preparation_scratch_bytes(),
         129 * size_of::<u32>()

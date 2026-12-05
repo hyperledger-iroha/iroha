@@ -86,6 +86,17 @@ pub struct FixedModulus {
     pub montgomery_r_squared: u64,
 }
 
+/// Multiplicative inverse of an odd word modulo 2^64.
+pub(crate) fn inverse_odd_u64(odd: u64) -> u64 {
+    // The seed is correct modulo 32. Each Newton step squares the error
+    // 1 - odd*inverse, so four steps give at least 80 correct low bits.
+    let mut inverse = odd.wrapping_mul(3) ^ 2;
+    for _ in 0..4 {
+        inverse = inverse.wrapping_mul(2_u64.wrapping_sub(odd.wrapping_mul(inverse)));
+    }
+    inverse
+}
+
 impl FixedModulus {
     /// Compute the Montgomery constants of an odd modulus in `[3, 2^63)`.
     #[must_use]
@@ -93,11 +104,7 @@ impl FixedModulus {
         if modulus < 3 || modulus.is_multiple_of(2) || modulus >= 1 << 63 {
             return None;
         }
-        // Newton iteration doubles the number of correct low bits: 5 -> 10 -> ... -> 160.
-        let mut inverse = modulus.wrapping_mul(3) ^ 2;
-        for _ in 0..5 {
-            inverse = inverse.wrapping_mul(2_u64.wrapping_sub(modulus.wrapping_mul(inverse)));
-        }
+        let inverse = inverse_odd_u64(modulus);
         let r_mod = u64::try_from((1_u128 << 64) % u128::from(modulus)).ok()?;
         let r_squared =
             u64::try_from(u128::from(r_mod) * u128::from(r_mod) % u128::from(modulus)).ok()?;
@@ -390,6 +397,15 @@ mod tests {
             .flatten()
             {
                 assert_eq!(reduce_once_u64(value, modulus), value % modulus);
+            }
+        }
+    }
+
+    #[test]
+    fn odd_word_inverse_satisfies_all_sixty_four_bits() {
+        for low in (1_u64..=u64::from(u16::MAX)).step_by(2) {
+            for odd in [low, low | 0x8123_fedc_abcd_0000, u64::MAX - low + 1] {
+                assert_eq!(odd.wrapping_mul(inverse_odd_u64(odd)), 1);
             }
         }
     }

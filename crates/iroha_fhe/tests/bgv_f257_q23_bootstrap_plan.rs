@@ -185,7 +185,7 @@ fn q23_output_lowering_before_square_forms_a_repeatable_current_arithmetic_cycle
         "this witness requires ordinary lowering before the next square"
     );
     let payload = plan.payload();
-    assert_eq!(payload.canonical_arithmetic_units, 11_423_263_096_832);
+    assert_eq!(payload.canonical_arithmetic_units, 10_462_012_506_112);
     assert_eq!(payload.scalar_word_operations, 539_348_762_624);
     let mut exact = budget();
     exact.stream_owned_residue_bytes = payload.stream_owned_residue_bytes;
@@ -288,7 +288,7 @@ fn q23_output_lowering_before_square_forms_a_repeatable_current_arithmetic_cycle
     assert_eq!(extra_work, 32_964_608);
     assert_eq!(
         payload.canonical_arithmetic_units + extra_work,
-        11_423_296_061_440
+        10_462_045_470_720
     );
     let repeated = BootstrapPlan::new(
         &profile,

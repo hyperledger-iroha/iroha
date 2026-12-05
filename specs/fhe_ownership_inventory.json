@@ -474,8 +474,6 @@
       "crates/iroha_core_privacy/src/privacy_engines/jindo/security.rs": ["check_prime_difference_classes_v1"],
       "crates/iroha_crypto/src/fhe_bfv.rs": ["packed_plaintext_evaluation_points"],
       "crates/iroha_fhe/src/accel/avx2.rs": ["cyclic_ntt"],
-      "crates/iroha_fhe/src/bgv/routing.rs": ["SlotLinearMap::fold_giants"],
-      "crates/iroha_fhe/src/bgv/routing/layout.rs": ["SlotLinearLayout::new"],
       "crates/iroha_fhe/src/modular.rs": ["is_prime_u64", "is_primitive_root_of_order", "mod_inv_prime_u64", "primitive_root_of_order_with_candidate_limit"],
       "crates/iroha_fhe/src/ntt.rs": ["root_for_length"],
       "crates/iroha_fhe/src/rns.rs": ["reconstruct_coefficient"],
@@ -1474,6 +1472,7 @@
      "add_mod_canonical_u64",
      "equal_bit_u64",
      "greater_than_bit_u64",
+     "inverse_odd_u64",
      "reduce_once_u64",
      "select_i64",
      "select_u64",
@@ -1491,7 +1490,7 @@
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
-      "crates/iroha_fhe/src/bgv/cipher.rs": ["Plaintext::centered_residues", "centered_magnitude"],
+      "crates/iroha_fhe/src/bgv/cipher.rs": ["centered_magnitude", "lift_centered_into"],
       "crates/iroha_fhe/src/bgv/encoding.rs": ["SlotEncoding::centered_magnitude", "SlotEncoding::slot_mask"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::canonicalize_i64", "add_mod_canonical_u64", "reduce_once_u64", "select_i64"],
       "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::digits_to_target"]
@@ -1524,7 +1523,7 @@
      "callers_exhaustive": true,
      "callers": {
       "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs": ["ApplicationPolynomialV1::centered_coefficient", "ProofPolynomialV1::centered_coefficient"],
-      "crates/iroha_fhe/src/bgv/cipher.rs": ["Plaintext::centered_residues", "centered_magnitude"],
+      "crates/iroha_fhe/src/bgv/cipher.rs": ["centered_magnitude", "lift_centered_into"],
       "crates/iroha_fhe/src/bgv/encoding.rs": ["SlotEncoding::centered_magnitude", "SlotEncoding::prefix_mask"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target"],
       "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::exceeds_half_bit"]
@@ -1537,7 +1536,7 @@
      "callers_exhaustive": true,
      "callers": {
       "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::reduce_once"],
-      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward", "NegacyclicPlan::inverse"]
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward_butterflies", "NegacyclicPlan::inverse"]
      }
     },
     {
@@ -1570,6 +1569,17 @@
     {"path": "crates/iroha_fhe/src/constant_time.rs", "symbol": "FixedModulus", "role": "canonical"},
     {
      "path": "crates/iroha_fhe/src/constant_time.rs",
+     "symbol": "inverse_odd_u64",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {
+      "crates/iroha_fhe/src/bgv/routing.rs": ["SlotLinearMap::fold_giants"],
+      "crates/iroha_fhe/src/bgv/routing/layout.rs": ["SlotLinearLayout::new"],
+      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::derive"]
+     }
+    },
+    {
+     "path": "crates/iroha_fhe/src/constant_time.rs",
      "symbol": "FixedModulus::derive",
      "role": "canonical",
      "callers_exhaustive": true,
@@ -1598,7 +1608,7 @@
      "callers": {
       "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs": ["multiply_negacyclic_crt_ntt_v1"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::montgomery_reduce_u128", "FixedModulus::reduce_u64"],
-      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward"]
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward_butterflies"]
      }
     },
     {
@@ -1635,7 +1645,7 @@
       "crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::add_assign"],
       "crates/iroha_fhe/src/bgv/threshold.rs": ["DealerKeyShares::take_share"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::add"],
-      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::pointwise_mul_add_assign"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::pointwise_mul_add_assign", "NegacyclicPlan::pointwise_subring_mul_add_assign"],
       "crates/iroha_fhe/src/prime_power.rs": ["PreparationArithmetic::add"],
       "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::digits_to_target"]
      }
@@ -1662,7 +1672,7 @@
      "callers_exhaustive": true,
      "callers": {
       "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::montgomery_reduce_u128"],
-      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward", "NegacyclicPlan::inverse"]
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward_butterflies", "NegacyclicPlan::inverse"]
      }
     },
     {
@@ -2364,19 +2374,25 @@
      "NegacyclicPlan::degree",
      "NegacyclicPlan::fixed",
      "NegacyclicPlan::forward",
+     "NegacyclicPlan::forward_butterflies",
+     "NegacyclicPlan::forward_subring",
      "NegacyclicPlan::inverse",
      "NegacyclicPlan::new",
      "NegacyclicPlan::pointwise_mul_add_assign",
      "NegacyclicPlan::pointwise_mul_assign",
+     "NegacyclicPlan::pointwise_subring_mul_add_assign",
+     "NegacyclicPlan::pointwise_subring_mul_assign",
      "NegacyclicPlan::prime",
      "NegacyclicPlan::psi",
+     "NegacyclicPlan::subring_stride",
      "mul_by_montgomery_constant",
      "to_montgomery"
     ]
    },
    "notes": [
     "Constant-time in coefficient values; the scalar path is the only path for 50 to 60-bit moduli (TODO in the file for accelerated kernels).",
-    "Tested against the generic transform of iroha_fhe::ntt in bit-reversed order and against the schoolbook product."
+    "Tested against the generic transform of iroha_fhe::ntt in bit-reversed order and against the schoolbook product.",
+    "The slot subring uses the full plan’s twiddle prefix. Each compact evaluation repeats over a contiguous block in bit-reversed order. Dense transforms and pointwise products check this embedding for subring degrees from one through the full degree."
    ],
    "implementations": [
     {
@@ -2385,7 +2401,14 @@
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
-      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward", "NegacyclicPlan::inverse", "NegacyclicPlan::pointwise_mul_add_assign", "NegacyclicPlan::pointwise_mul_assign"]
+      "crates/iroha_fhe/src/ntt_plan.rs": [
+       "NegacyclicPlan::forward",
+       "NegacyclicPlan::inverse",
+       "NegacyclicPlan::pointwise_mul_add_assign",
+       "NegacyclicPlan::pointwise_mul_assign",
+       "NegacyclicPlan::pointwise_subring_mul_add_assign",
+       "NegacyclicPlan::pointwise_subring_mul_assign"
+      ]
      }
     },
     {"path": "crates/iroha_fhe/src/ntt_plan.rs", "symbol": "NegacyclicPlan::degree", "role": "canonical", "callers_exhaustive": false, "callers": {}},
@@ -2407,6 +2430,20 @@
     },
     {
      "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "NegacyclicPlan::forward_butterflies",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward", "NegacyclicPlan::forward_subring"]}
+    },
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "NegacyclicPlan::forward_subring",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/bgv/routing.rs": ["NttCiphertext::accumulate_slot_product"]}
+    },
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
      "symbol": "NegacyclicPlan::inverse",
      "role": "canonical",
      "callers_exhaustive": false,
@@ -2424,36 +2461,70 @@
      "symbol": "NegacyclicPlan::pointwise_mul_add_assign",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {"crates/iroha_fhe/src/bgv/eval.rs": ["BgvProfile::key_switch"], "crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::add_evaluation_product"]}
+     "callers": {
+      "crates/iroha_fhe/src/bgv/eval.rs": ["BgvProfile::key_switch"],
+      "crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::add_evaluation_product"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::pointwise_subring_mul_add_assign"]
+     }
     },
     {
      "path": "crates/iroha_fhe/src/ntt_plan.rs",
      "symbol": "NegacyclicPlan::pointwise_mul_assign",
      "role": "canonical",
      "callers_exhaustive": false,
-     "callers": {"crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::pointwise_mul_assign"]}
+     "callers": {
+      "crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::pointwise_mul_assign"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::pointwise_subring_mul_assign"]
+     }
+    },
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "NegacyclicPlan::pointwise_subring_mul_add_assign",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/bgv/routing.rs": ["NttCiphertext::accumulate_slot_product"]}
+    },
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "NegacyclicPlan::pointwise_subring_mul_assign",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/bgv/routing.rs": ["NttCiphertext::accumulate_slot_product"]}
     },
     {
      "path": "crates/iroha_fhe/src/ntt_plan.rs",
      "symbol": "NegacyclicPlan::prime",
      "role": "canonical",
      "callers_exhaustive": false,
-     "callers": {"crates/iroha_fhe/src/bgv/keys.rs": ["decode_polys"]}
+     "callers": {"crates/iroha_fhe/src/bgv/keys.rs": ["decode_polys"], "crates/iroha_fhe/src/bgv/routing.rs": ["NttCiphertext::accumulate_slot_product"]}
     },
     {"path": "crates/iroha_fhe/src/ntt_plan.rs", "symbol": "NegacyclicPlan::psi", "role": "canonical", "callers_exhaustive": false, "callers": {}},
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "NegacyclicPlan::subring_stride",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward_subring", "NegacyclicPlan::pointwise_subring_mul_add_assign", "NegacyclicPlan::pointwise_subring_mul_assign"]
+     }
+    },
     {
      "path": "crates/iroha_fhe/src/ntt_plan.rs",
      "symbol": "mul_by_montgomery_constant",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {"crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::inverse"]}
+     "callers": {
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::inverse", "NegacyclicPlan::pointwise_subring_mul_add_assign", "NegacyclicPlan::pointwise_subring_mul_assign"]
+     }
     },
     {
      "path": "crates/iroha_fhe/src/ntt_plan.rs",
      "symbol": "to_montgomery",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {"crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::new"]}
+     "callers": {
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::new", "NegacyclicPlan::pointwise_subring_mul_add_assign", "NegacyclicPlan::pointwise_subring_mul_assign"]
+     }
     }
    ]
   },
@@ -3660,7 +3731,7 @@
    "component": "Scalar slot encodings, slot masks/movement/broadcast, and public-layout BSGS/Horner slot maps",
    "tasks": ["C.3", "C.4", "C.8", "C.9", "R.11", "R.8", "R.7"],
    "executes": ["evaluation"],
-   "note": "Subalgebra membership of a hidden plaintext needs a proof from whoever encrypted it; that proof is task R.11. `bgv::routing` plans and evaluates the matrix diagonals admitted by immutable public layout support under explicit coefficient, output and scratch budgets; its public split chooses Galois work within public noise capacity. Authentication, scalar-subalgebra membership, circuit privacy and whole-application budgeting remain external. Baby residue owners are transformed once per request; identical centered diagonal multipliers and leaf sums use the shared canonical NTT in place, with only completed leaves inverted. Arithmetic units use the existing CostModel and remain distinct from full application work accounting. Explicit public-prefix masks derive their exact centered coefficient norms for fixed public counts; the potentially hidden-count prefix API retains its count-independent vector bound. Routing plans/maps share one immutable public row-support layout; every supported zero remains stored and unsupported nonzeros are refused during clearing row preparation. The same canonical evaluator omits only publicly absent diagonals and empty Horner branches; supported private zero coefficients retain identical operations/read order. Each output has its exact canonical shape transfer, with no common-bound widening or noise decrease. The complete public baby cache and required-key preflight remain. Public odd-unit activity masks are shared with the immutable layout and charged as metadata. Metadata and preparation row payload have separate explicit ceilings; these storage and arithmetic optimizations add no runtime activation. Effective precision is bound by each encoding and prepared map before private reads; slot count depends on base p-1, with a compatible prime-power root tower and canonical unit inverses. u32 coefficients retain the p^E<2^31 bound. Neither encoding nor ordinary routing lowers precision.",
+   "note": "Subalgebra membership of a hidden plaintext needs a proof from whoever encrypted it; that proof is task R.11. `bgv::routing` plans and evaluates the matrix diagonals admitted by immutable public layout support under explicit coefficient, output and scratch budgets; its public split chooses Galois work within public noise capacity. Authentication, scalar-subalgebra membership, circuit privacy and whole-application budgeting remain external. Baby residue owners receive one full transform per request. Each diagonal uses a slot-length transform on one centered RNS limb at a time. The shared grouped pointwise kernels accumulate products into each leaf before its inverse transform. Arithmetic units use the existing CostModel and remain distinct from full application work accounting. Explicit public-prefix masks derive their exact centered coefficient norms for fixed public counts; the potentially hidden-count prefix API retains its count-independent vector bound. Routing plans/maps share one immutable public row-support layout; every supported zero remains stored and unsupported nonzeros are refused during clearing row preparation. The same canonical evaluator omits only publicly absent diagonals and empty Horner branches; supported private zero coefficients retain identical operations/read order. Each output has its exact canonical shape transfer, with no common-bound widening or noise decrease. The complete public baby cache and required-key preflight remain. Public odd-unit activity masks are shared with the immutable layout and charged as metadata. Metadata and preparation row payload have separate explicit ceilings; these storage and arithmetic optimizations add no runtime activation. Effective precision is bound by each encoding and prepared map before private reads; slot count depends on base p-1, with a compatible prime-power root tower and canonical unit inverses. u32 coefficients retain the p^E<2^31 bound. Neither encoding nor ordinary routing lowers precision.",
    "path": "crates/iroha_fhe/src/bgv/encoding.rs",
    "symbols": []
   },
@@ -6642,6 +6713,7 @@
      "Ciphertext::profile_identity",
      "Ciphertext::to_bytes",
      "Ciphertext::trivial",
+     "Ciphertext::trivial_subring",
      "Plaintext::bound",
      "Plaintext::centered_residues",
      "Plaintext::check_profile",
@@ -6662,8 +6734,10 @@
      "SecretKey::decrypt",
      "SecretKey::inner_product",
      "centered_magnitude",
+     "centered_subring_residues",
      "decode_inner_product",
      "frame_reserve",
+     "lift_centered_into",
      "pack_limb",
      "packed_limb_bytes",
      "residue_width",
@@ -6759,6 +6833,7 @@
      "CostModel::encryption_units",
      "CostModel::evaluation_key_bytes",
      "CostModel::forward_transform_units",
+     "CostModel::forward_units_for_degree",
      "CostModel::inverse_transform_units",
      "CostModel::key_switch_scratch_words",
      "CostModel::key_switch_units",
@@ -6801,6 +6876,7 @@
      "SlotEncoding::slot_count",
      "SlotEncoding::slot_mask",
      "SlotEncoding::slot_source",
+     "SlotEncoding::slot_sources",
      "SlotEncoding::slots",
      "SlotEncoding::slots_to_coefficients",
      "SlotEncoding::spread",
@@ -7141,12 +7217,16 @@
    "path": "crates/iroha_fhe/src/bgv/routing.rs",
    "production": {
     "rns_bgv.slot_encoding": [
-     "NttCiphertext::accumulate_plain_product",
+     "NttCiphertext::accumulate_slot_product",
      "NttCiphertext::from_ciphertext",
      "NttCiphertext::into_ciphertext",
+     "PackedCoefficients::drop",
+     "PackedCoefficients::drop::clear",
+     "PackedCoefficients::get",
+     "PackedCoefficients::new",
+     "PackedCoefficients::new::zeros",
      "PreparationRow::drop",
      "SlotLinearMap::coefficient",
-     "SlotLinearMap::drop",
      "SlotLinearMap::evaluate",
      "SlotLinearMap::fmt",
      "SlotLinearMap::fold_giants",
@@ -7173,7 +7253,9 @@
      "SlotLinearPlan::scratch_residue_bytes",
      "SlotLinearPlan::slots",
      "SlotLinearPlan::with_layout",
+     "coefficient_width",
      "group_element",
+     "pack_row",
      "plan_fold",
      "plan_split"
     ]
@@ -16043,7 +16125,7 @@
     {"path": "crates/iroha_fhe/src/bgv/poly.rs", "patterns": ["bgv", "fhe", "negacyclic", "ntt", "rns"]},
     {"path": "crates/iroha_fhe/src/bgv/profile.rs", "patterns": ["bgv", "fhe", "negacyclic", "ntt", "ram_lfe", "rns"]},
     {"path": "crates/iroha_fhe/src/bgv/relative_trace.rs", "patterns": ["bgv", "fhe", "ntt", "rns"]},
-    {"path": "crates/iroha_fhe/src/bgv/routing.rs", "patterns": ["bgv", "fhe", "ntt", "rns"]},
+    {"path": "crates/iroha_fhe/src/bgv/routing.rs", "patterns": ["bgv", "fhe", "negacyclic", "ntt", "rns"]},
     {"path": "crates/iroha_fhe/src/bgv/routing/layout.rs", "patterns": ["bgv", "fhe"]},
     {"path": "crates/iroha_fhe/src/bgv/threshold.rs", "patterns": ["bgv", "fhe", "rns"]},
     {"path": "crates/iroha_fhe/src/bgv/threshold/opening.rs", "patterns": ["bgv", "fhe", "ntt", "rns"]},

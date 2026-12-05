@@ -2467,7 +2467,7 @@ mod tests {
         let shape = starting_shape(&profile, 1);
         let plan = make_plan(&profile, &shape);
         let payload = plan.payload();
-        assert_eq!(payload.canonical_arithmetic_units, 318_128);
+        assert_eq!(payload.canonical_arithmetic_units, 314_656);
         assert_eq!(payload.scalar_word_operations, 13_776);
         assert!(matches!(
             aggregate_work(

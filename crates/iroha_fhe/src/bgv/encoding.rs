@@ -194,7 +194,14 @@ impl SlotEncoding {
         self.precision.check_profile(profile)
     }
 
-    fn slots_to_coefficients(&self, values: &mut [u64]) -> Result<(), BgvError> {
+    /// Interpolate a complete vector of canonical slot values in place.
+    pub(super) fn slots_to_coefficients(&self, values: &mut [u64]) -> Result<(), BgvError> {
+        if values.len() != self.slots {
+            return Err(BgvError::LengthMismatch {
+                expected: self.slots,
+                found: values.len(),
+            });
+        }
         inverse_negacyclic_ntt_with(
             values,
             &self.plaintext,
@@ -413,12 +420,24 @@ impl SlotEncoding {
                 slots: self.slots,
             });
         }
+        self.slot_sources(element)?
+            .nth(slot)
+            .ok_or(BgvError::Kernel)
+    }
+
+    /// Source indices under one odd Galois element, in destination-slot order.
+    pub(super) fn slot_sources(
+        &self,
+        element: u32,
+    ) -> Result<impl ExactSizeIterator<Item = usize> + use<>, BgvError> {
         if element.is_multiple_of(2) {
             return Err(BgvError::InvalidGaloisElement);
         }
-        let order = 2 * self.slots as u64;
-        let exponent = (u64::from(element) % order) * (2 * slot as u64 + 1) % order;
-        usize::try_from((exponent - 1) / 2).map_err(|_| BgvError::Kernel)
+        // (a*(2j+1)-1)/2 = a*j + (a-1)/2 modulo the power of two S.
+        let step = element as usize;
+        let start = step >> 1;
+        let mask = self.slots - 1;
+        Ok((0..self.slots).map(move |j| step.wrapping_mul(j).wrapping_add(start) & mask))
     }
 
     /// The Galois elements of the doubling broadcast, in application order.
@@ -610,6 +629,21 @@ mod tests {
     }
 
     #[test]
+    fn interpolation_refuses_a_different_slot_count_before_writing() {
+        let profile = split_profile();
+        let encoding = SlotEncoding::new(&profile, profile.master_plaintext()).unwrap();
+        let mut short = [3; 8];
+        assert_eq!(
+            encoding.slots_to_coefficients(&mut short),
+            Err(BgvError::LengthMismatch {
+                expected: 16,
+                found: 8
+            })
+        );
+        assert_eq!(short, [3; 8]);
+    }
+
+    #[test]
     fn every_direct_idempotent_matches_interpolation_at_each_precision() {
         for (log_degree, prime, exponent) in [(4, 5, 3), (4, 97, 2), (8, 257, 3)] {
             let profile = BgvProfile::new(
@@ -715,6 +749,29 @@ mod tests {
         let all = encoding.prefix_mask(&profile, 128).expect("mask");
         assert_eq!(all.coefficients()[0], 1);
         assert!(all.coefficients()[1..].iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn affine_slot_walk_matches_every_odd_exponent() {
+        let profile = sparse_profile();
+        let encoding = SlotEncoding::new(&profile, profile.master_plaintext()).unwrap();
+        let slots = encoding.slots() as u64;
+        for element in (1..2 * slots as u32)
+            .step_by(2)
+            .chain([u32::MAX, u32::MAX - 2])
+        {
+            let indices = encoding.slot_sources(element).unwrap();
+            assert_eq!(indices.len(), encoding.slots());
+            for (j, i) in indices.enumerate() {
+                let exponent = u64::from(element) * (2 * j as u64 + 1) % (2 * slots);
+                assert_eq!(i as u64, (exponent - 1) / 2);
+                assert_eq!(encoding.slot_source(element, j), Ok(i));
+            }
+        }
+        assert_eq!(
+            encoding.slot_sources(4).err(),
+            Some(BgvError::InvalidGaloisElement)
+        );
     }
 
     #[test]

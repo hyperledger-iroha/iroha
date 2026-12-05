@@ -68,7 +68,12 @@ impl<'profile> CostModel<'profile> {
     /// Units of one forward transform of one limb: `(n/2) * log2(n)`.
     #[must_use]
     pub fn forward_transform_units(self) -> u64 {
-        self.degree() / 2 * u64::from(self.profile.degree().ilog2())
+        Self::forward_units_for_degree(self.profile.degree())
+    }
+
+    /// Butterfly multiplications for a validated power-of-two transform length.
+    pub(super) fn forward_units_for_degree(degree: usize) -> u64 {
+        word(degree) / 2 * u64::from(degree.ilog2())
     }
 
     /// Units of one inverse transform of one limb: forward plus the scaling by `n^-1`.
@@ -296,6 +301,40 @@ mod tests {
         assert_eq!(model.scale_down_units(3, 2), 16 * (4 + 1 + 12));
         assert_eq!(model.scale_down_units(1, 1), 16 * (2 + 3));
         assert_eq!(word(7), 7);
+    }
+
+    #[test]
+    fn forward_units_for_degree_count_one_product_per_radix_two_butterfly() {
+        // Walk the stages of a length-n transform and count its butterflies.
+        let butterflies = |length: usize| {
+            let values = vec![0_u8; length];
+            let mut products = 0_u64;
+            let mut span = length;
+            while span > 1 {
+                span /= 2;
+                for chunk in values.chunks_exact(2 * span) {
+                    let (low, high) = chunk.split_at(span);
+                    products += word(low.iter().zip(high).count());
+                }
+            }
+            products
+        };
+        for bits in 0..=14 {
+            let length = 1_usize << bits;
+            assert_eq!(
+                CostModel::forward_units_for_degree(length),
+                butterflies(length),
+                "length {length}"
+            );
+        }
+        // The per-limb profile figure is the same count at N = 16 and N = 2^14.
+        let candidate = BgvProfile::candidate(BgvCandidate::AffineF257).expect("profile");
+        for profile in [toy(), candidate] {
+            assert_eq!(
+                CostModel::new(&profile).forward_transform_units(),
+                butterflies(profile.degree())
+            );
+        }
     }
 
     #[test]
