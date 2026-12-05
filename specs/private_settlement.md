@@ -776,7 +776,8 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    nullifiers and three output commitments; the native proof verifier runs last,
    so a stale or replayed leg is refused without its cost.
 4. The coordinator selects the canonical lowest exact three valid votes and
-   persists the resulting Prepare QC on every successfully staged responder.
+   hands the resulting Prepare QC to every successfully staged responder;
+   three exact durable acknowledgements complete the handoff.
    Once every leg has a Prepare QC, the complete Prepare barrier is immutable.
 5. The sponsor submits that complete barrier in one exact
    `RegisterAtomicPrivateSettlementPrepareV1` control carrier through the
@@ -805,8 +806,9 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    follows normal fee admission. Only settlement creates private reimbursement.
 6. Every validator verifies that the barrier's certified-body identity and its
    complete replicated WSV lock set are live before voting Commit. The canonical
-   Commit QC binds the exact complete-bundle digest and is persisted on every
-   successful responder. Commit certification does not mutate WSV.
+   Commit QC binds the exact complete-bundle digest and is handed to every
+   successful responder; three exact durable acknowledgements complete the
+   handoff. Commit certification does not mutate WSV.
 7. The sponsor signs and submits one carrier containing exactly one
    `FinalizeAtomicPrivateSettlementV1` instruction. The carrier binds the
    sponsor and exact public fee intent and carries the complete certified

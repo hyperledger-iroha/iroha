@@ -1021,6 +1021,30 @@ fn phase_certificate_acknowledgement_is_valid_v1(
     }
 }
 
+// One result per roster member: `Ok(false)` marks a member that was not asked
+// because it did not vote. Three exact acknowledgements from distinct members
+// make the QC durable on a quorum, so one failed handoff cannot veto. Below
+// that, a typed admission refusal or else the first failure in roster order is
+// returned.
+fn require_phase_certificate_handoff_quorum_v1(handoffs: Vec<Result<bool>>) -> Result<()> {
+    let acknowledged = handoffs
+        .iter()
+        .filter(|handoff| matches!(handoff, Ok(true)))
+        .count();
+    if acknowledged >= usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
+        return Ok(());
+    }
+    if let Some(cause) = committee_admission(&handoffs) {
+        return Err(cause.into());
+    }
+    Err(handoffs
+        .into_iter()
+        .find_map(Result::err)
+        .unwrap_or_else(|| {
+            eyre!("private-settlement phase certificate handoff quorum is unavailable")
+        }))
+}
+
 fn aggregate_phase_votes_v1(
     body: &PrivateSettlementPhaseBodyV1,
     authority_catalog_index: u8,
@@ -1860,7 +1884,8 @@ impl Client {
     }
 
     /// Fan out to all four validators, select exactly three votes canonically,
-    /// and durably hand the QC back to every successfully staged node.
+    /// and hand the QC back to every successfully staged node, requiring three
+    /// exact durable acknowledgements.
     ///
     /// Exactly four scoped requests run concurrently and all initiated requests
     /// finish before response selection or certificate handoff. Endpoint order
@@ -1874,7 +1899,7 @@ impl Client {
     ///
     /// Fails for a non-four-node roster, fewer than three valid roster-aligned
     /// votes ([`PrivateSettlementPhaseQuorumError`] unless an admission refusal
-    /// prevented quorum), or any failed durable certificate handoff.
+    /// prevented quorum), or fewer than three exact durable certificate handoffs.
     pub fn certify_private_settlement_prepare_v1(
         &self,
         committee_endpoints: &[Url],
@@ -1985,9 +2010,10 @@ impl Client {
         } else {
             aggregate_phase_votes_v1(&body, ordinal, authority, selected)?
         };
-        let persisted = collect_private_settlement_committee_responses_v1(|index| {
+        // Every staged responder is asked; three exact acknowledgements suffice.
+        let handoffs = collect_private_settlement_committee_responses_v1(|index| {
             if !responders.contains(&index) {
-                return Ok(());
+                return Ok(false);
             }
             self.persist_private_settlement_phase_certificate_v1(
                 &committee_endpoints[index],
@@ -1995,14 +2021,9 @@ impl Client {
                 payload_digest,
                 &certificate,
             )?;
-            Ok(())
+            Ok(true)
         })?;
-        if let Some(cause) = committee_admission(&persisted) {
-            return Err(cause.into());
-        }
-        for result in persisted {
-            result?;
-        }
+        require_phase_certificate_handoff_quorum_v1(handoffs)?;
         if verify_durable_handoff {
             let confirmed = self
                 .recover_private_settlement_prepare_certificate_v1(
@@ -2212,13 +2233,15 @@ impl Client {
     }
 
     /// Fan out to all four validators, select exactly three Commit votes
-    /// canonically, and durably hand the QC back to every successful responder.
+    /// canonically, and hand the QC back to every successful responder,
+    /// requiring three exact durable acknowledgements.
     ///
     /// # Errors
     ///
     /// Fails for incomplete local Prepare persistence, fewer than three exact
     /// roster-aligned votes ([`PrivateSettlementPhaseQuorumError`] unless an
-    /// admission refusal prevented quorum), or any failed Commit-QC handoff.
+    /// admission refusal prevented quorum), or fewer than three exact durable
+    /// Commit-QC handoffs.
     pub fn certify_private_settlement_commit_v1(
         &self,
         committee_endpoints: &[Url],
@@ -2320,9 +2343,10 @@ impl Client {
         } else {
             aggregate_phase_votes_v1(&body, ordinal, authority, selected)?
         };
-        let persisted = collect_private_settlement_committee_responses_v1(|index| {
+        // Every staged responder is asked; three exact acknowledgements suffice.
+        let handoffs = collect_private_settlement_committee_responses_v1(|index| {
             if !responders.contains(&index) {
-                return Ok(());
+                return Ok(false);
             }
             self.persist_private_settlement_phase_certificate_v1(
                 &committee_endpoints[index],
@@ -2330,14 +2354,9 @@ impl Client {
                 payload_digest,
                 &certificate,
             )?;
-            Ok(())
+            Ok(true)
         })?;
-        if let Some(cause) = committee_admission(&persisted) {
-            return Err(cause.into());
-        }
-        for result in persisted {
-            result?;
-        }
+        require_phase_certificate_handoff_quorum_v1(handoffs)?;
         if verify_durable_handoff {
             let confirmed = self
                 .recover_private_settlement_commit_certificate_v1(
@@ -4029,16 +4048,10 @@ mod tests {
                 expected_responders.into_iter().collect::<BTreeSet<_>>()
             );
             if case == 5 {
-                assert!(
-                    result
-                        .expect_err("failed durable handoff cannot succeed")
-                        .to_string()
-                        .contains("acknowledgement is substituted")
-                );
+                // One substituted acknowledgement of four leaves three exact durable handoffs.
                 assert_eq!(events.len(), 8, "all initiated QC handoffs are joined");
-                continue;
             }
-            let certificate = result.expect("complete exact quorum and handoff");
+            let certificate = result.expect("complete exact quorum and handoff quorum");
             assert_eq!(
                 certificate.signers_bitmap,
                 if case == 1 {
@@ -4080,7 +4093,8 @@ mod tests {
 
     #[test]
     fn commit_fanout_preserves_original_qc_and_joins_failed_handoffs() {
-        for reject_handoff in [false, true] {
+        // Refuse the first zero, one or two of four handoffs.
+        for rejected_handoffs in [0, 1, 2] {
             let client = client_with_base_url(base_url());
             let (barrier, certificates) = finalization_fixture_v1(&client);
             let (authority, keys) = finalization_authority_v1(barrier.manifest.legs[0].route, 0);
@@ -4116,7 +4130,7 @@ mod tests {
                             norito::json::from_slice(&snapshot.body)?;
                         assert_eq!(request.certificate, original);
                         recorded.lock().expect("persisted roster").insert(index);
-                        if reject_handoff && index == 0 {
+                        if index < rejected_handoffs {
                             return Err(eyre!("original handoff unavailable"));
                         }
                         norito::json::to_vec(&PrivateSettlementPhaseCertificateResponseV1 {
@@ -4152,13 +4166,17 @@ mod tests {
                 *persisted.lock().expect("all handoffs joined"),
                 BTreeSet::from([0, 1, 2, 3])
             );
-            if reject_handoff {
-                assert!(
-                    format!("{:#}", result.expect_err("handoff failure must refuse"))
-                        .contains("original handoff unavailable")
-                );
-            } else {
+            if rejected_handoffs < 2 {
+                // Three exact durable handoffs remain, and the reread confirms them.
                 assert_eq!(result.expect("exact original Commit QC"), expected);
+            } else {
+                assert!(
+                    format!(
+                        "{:#}",
+                        result.expect_err("two refused handoffs must refuse")
+                    )
+                    .contains("original handoff unavailable")
+                );
             }
         }
     }
@@ -4172,6 +4190,10 @@ mod tests {
         SignedBy(usize),
         /// The vote request fails.
         Unavailable,
+        /// Its own valid vote, then the certificate handoff request fails.
+        HandoffFails,
+        /// Its own valid vote, then an acknowledgement with a lifecycle the phase forbids.
+        HandoffSubstituted,
     }
 
     struct ScriptedPhaseRoundV1 {
@@ -4211,16 +4233,18 @@ mod tests {
         let (barrier, commit_certificates) = finalization_fixture_v1(&client);
         let payload_digest = barrier.manifest.legs[0].payload_digest;
         let (authority, keys) = finalization_authority_v1(barrier.manifest.legs[0].route, 0);
-        let (prepared_bundle_digest, recovered_commit, lifecycle) = match phase {
+        let (prepared_bundle_digest, recovered_commit, lifecycle, forbidden) = match phase {
             PrivateSettlementPhaseV1::Prepare => (
                 private_settlement_reserved_prepared_digest_v1(),
                 None,
                 PrivateSettlementLifecycleDtoV1::Prepared,
+                PrivateSettlementLifecycleDtoV1::Audited,
             ),
             PrivateSettlementPhaseV1::Commit => (
                 barrier.prepared_bundle_digest,
                 Some(commit_certificates[0].clone()),
                 PrivateSettlementLifecycleDtoV1::CommitCertified,
+                PrivateSettlementLifecycleDtoV1::Prepared,
             ),
         };
         let body = expected_phase_body_v1(
@@ -4261,7 +4285,9 @@ mod tests {
                             return Err(eyre!("scripted vote unavailable"));
                         }
                         ScriptedMemberV1::SignedBy(signer) => votes[signer].clone(),
-                        ScriptedMemberV1::Aligned => votes[index].clone(),
+                        ScriptedMemberV1::Aligned
+                        | ScriptedMemberV1::HandoffFails
+                        | ScriptedMemberV1::HandoffSubstituted => votes[index].clone(),
                     };
                     norito::json::to_vec(&PrivateSettlementPhaseVoteResponseV1 {
                         bundle_id: acknowledgement.bundle_id,
@@ -4271,7 +4297,15 @@ mod tests {
                     })?
                 } else if path.ends_with("/phases/certificates") {
                     observed.lock().expect("event log").push(("handoff", index));
-                    norito::json::to_vec(&acknowledgement)?
+                    let mut response = acknowledgement;
+                    match members[index] {
+                        ScriptedMemberV1::HandoffFails => {
+                            return Err(eyre!("scripted handoff unavailable"));
+                        }
+                        ScriptedMemberV1::HandoffSubstituted => response.lifecycle = forbidden,
+                        _ => {}
+                    }
+                    norito::json::to_vec(&response)?
                 } else {
                     assert!(path.ends_with("/phase-certificates"));
                     observed.lock().expect("event log").push(("recover", index));
@@ -4388,6 +4422,115 @@ mod tests {
     #[test]
     fn commit_collector_excludes_a_substituted_vote_and_still_requires_three_aligned() {
         assert_substituted_vote_is_excluded_and_never_counted_v1(PrivateSettlementPhaseV1::Commit);
+    }
+
+    // One leg collector's certificate-handoff threshold, with and without the reread.
+    fn assert_three_exact_handoffs_suffice_and_two_fail_closed_v1(phase: PrivateSettlementPhaseV1) {
+        use ScriptedMemberV1::{Aligned, HandoffFails, HandoffSubstituted, Unavailable};
+        for recover in [false, true] {
+            let reads = if recover { 4 } else { 0 };
+            // Four staged responders, one refused or substituted acknowledgement:
+            // three exact handoffs already make the QC durable on a quorum.
+            for failing in [HandoffFails, HandoffSubstituted] {
+                let round =
+                    scripted_phase_round_v1(phase, [Aligned, Aligned, failing, Aligned], recover);
+                let certificate = round.result.as_ref().unwrap_or_else(|error| {
+                    panic!("{phase:?}: one failed handoff vetoed the round: {error:#}")
+                });
+                validate_phase_certificate_v1(certificate, &round.body, 0, &round.authority)
+                    .expect("returned QC cryptographically validates");
+                assert_eq!(round.asked("handoff"), BTreeSet::from([0, 1, 2, 3]));
+                // The restart-safe variant still rereads the durable QC afterwards.
+                assert_eq!(round.count("recover"), 2 * reads);
+            }
+            // Two failed handoffs leave two durable copies: fail closed with the
+            // first failure in roster order.
+            let round = scripted_phase_round_v1(
+                phase,
+                [Aligned, HandoffFails, HandoffSubstituted, Aligned],
+                recover,
+            );
+            let error = round
+                .result
+                .as_ref()
+                .expect_err("two handoffs are not a quorum");
+            assert!(
+                format!("{error:#}").contains("scripted handoff unavailable"),
+                "{phase:?}: {error:#}"
+            );
+            assert_eq!(round.count("recover"), reads);
+            // Three voters: the fourth member is never asked and never counts, so a
+            // single failed handoff leaves only two acknowledgements.
+            let round = scripted_phase_round_v1(
+                phase,
+                [HandoffFails, Aligned, Aligned, Unavailable],
+                recover,
+            );
+            let error = round
+                .result
+                .as_ref()
+                .expect_err("two handoffs are not a quorum");
+            assert!(
+                format!("{error:#}").contains("scripted handoff unavailable"),
+                "{phase:?}: {error:#}"
+            );
+            assert_eq!(round.asked("handoff"), BTreeSet::from([0, 1, 2]));
+            assert_eq!(round.count("recover"), reads);
+        }
+    }
+
+    #[test]
+    fn prepare_handoff_needs_three_exact_acknowledgements_not_every_responder() {
+        assert_three_exact_handoffs_suffice_and_two_fail_closed_v1(
+            PrivateSettlementPhaseV1::Prepare,
+        );
+    }
+
+    #[test]
+    fn commit_handoff_needs_three_exact_acknowledgements_not_every_responder() {
+        assert_three_exact_handoffs_suffice_and_two_fail_closed_v1(
+            PrivateSettlementPhaseV1::Commit,
+        );
+    }
+
+    #[test]
+    fn phase_certificate_handoff_quorum_counts_only_exact_acknowledgements() {
+        let busy = PrivateSettlementAdmissionError::AccountBusy { retry_after: None };
+        // Three acknowledgements tolerate one unasked member or one refusal.
+        for fourth in [Ok(false), Err(eyre!("handoff refused")), Err(busy.into())] {
+            require_phase_certificate_handoff_quorum_v1(vec![Ok(true), Ok(true), fourth, Ok(true)])
+                .expect("three exact acknowledgements");
+        }
+        // An unasked member never counts as an acknowledgement.
+        let error = require_phase_certificate_handoff_quorum_v1(vec![
+            Ok(true),
+            Ok(false),
+            Ok(true),
+            Err(eyre!("handoff refused")),
+        ])
+        .expect_err("two acknowledgements are not a quorum");
+        assert_eq!(error.to_string(), "handoff refused");
+        // Below quorum a typed admission refusal is preferred, else the first failure.
+        let error = require_phase_certificate_handoff_quorum_v1(vec![
+            Err(eyre!("first refusal")),
+            Ok(true),
+            Err(busy.into()),
+            Ok(true),
+        ])
+        .expect_err("two acknowledgements are not a quorum");
+        assert_eq!(error.downcast_ref(), Some(&busy));
+        let error = require_phase_certificate_handoff_quorum_v1(vec![
+            Ok(true),
+            Err(eyre!("first refusal")),
+            Err(eyre!("second refusal")),
+            Ok(true),
+        ])
+        .expect_err("two acknowledgements are not a quorum");
+        assert_eq!(error.to_string(), "first refusal");
+        assert!(
+            require_phase_certificate_handoff_quorum_v1((0..4).map(|_| Ok(false)).collect())
+                .is_err()
+        );
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
