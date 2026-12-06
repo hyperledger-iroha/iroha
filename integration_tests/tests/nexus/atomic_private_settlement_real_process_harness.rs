@@ -2607,17 +2607,54 @@ fn leakage_block_wire(block: &iroha::data_model::block::SignedBlock) -> Result<V
     Ok(output)
 }
 
+/// Read the carrier block from the sponsor validator's own canonical block journal.
+///
+/// A block query fans out to every dataspace route, and Torii refuses it unless the
+/// signer holds `CanReadRestrictedDataspace` for each restricted dataspace; the leakage
+/// sponsor deliberately holds none. Every validator persists each canonical block as its
+/// exact `SignedBlock::encode_wire` bytes (`<kura store>/blocks/canonical`), so the
+/// read-only journal yields that block without widening any reader's grants.
 fn leakage_carrier_block(
-    client: &Client,
+    sponsor_peer: &NetworkPeer,
     entrypoint: HashOf<TransactionEntrypoint>,
 ) -> Result<iroha::data_model::block::SignedBlock> {
-    let mut matching = client
-        .client()
-        .query(FindBlocks)
-        .execute_all()?
-        .into_iter()
-        .filter(|block| block.network_input_hashes().any(|hash| hash == entrypoint))
-        .collect::<Vec<_>>();
+    let journal = sponsor_peer
+        .kura_store_dir()
+        .join("blocks")
+        .join("canonical");
+    let mut store = iroha_core::kura::BlockStore::open_read_only(&journal)
+        .wrap_err("open the sponsor validator's canonical block journal read-only")?;
+    let count = usize::try_from(store.read_index_count()?)?;
+    ensure!(
+        count > 0,
+        "the sponsor validator's canonical block journal is empty"
+    );
+    let mut slots = vec![iroha_core::kura::BlockIndex::default(); count];
+    store.read_block_indices(0, &mut slots)?;
+    let mut matching = Vec::new();
+    for (position, slot) in slots.into_iter().enumerate() {
+        let height = position + 1;
+        ensure!(
+            slot.length > 0,
+            "canonical block {height} has no stored body in the sponsor journal"
+        );
+        let mut wire = vec![0; usize::try_from(slot.length)?];
+        store
+            .read_block_data(slot.start, &mut wire)
+            .wrap_err_with(|| format!("read canonical block {height}"))?;
+        let block = iroha::data_model::block::decode_framed_signed_block(&wire)
+            .map_err(|error| eyre!("decode canonical block {height}: {error:?}"))?;
+        let canonical = block
+            .encode_wire()
+            .map_err(|error| eyre!("re-encode canonical block {height}: {error}"))?;
+        ensure!(
+            usize::try_from(block.header().height().get())? == height && canonical == wire,
+            "canonical block {height} is not its exact canonical wire at its journal height"
+        );
+        if block.network_input_hashes().any(|hash| hash == entrypoint) {
+            matching.push(block);
+        }
+    }
     ensure!(
         matching.len() == 1,
         "leakage carrier must occur in exactly one canonical block"
@@ -9678,7 +9715,8 @@ fn run_real_process_leakage_campaign(
         "signed RS16 leakage finality observations are incomplete"
     );
 
-    let carrier_block = leakage_carrier_block(&sponsor, entrypoint_hash)?;
+    // `network.client()` (the sponsor) is the first process's client.
+    let carrier_block = leakage_carrier_block(process_peer(&network, 0), entrypoint_hash)?;
     let block_wire = leakage_block_wire(&carrier_block)?;
     let (query_records, query_sources) =
         leakage_query_records(&network, final_manifest.bundle_id, &receipt)?;
