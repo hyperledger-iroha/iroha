@@ -1066,6 +1066,22 @@ fn validate_phase_vote_v1(
     Ok(index)
 }
 
+// A certificate kept from an earlier read of one leg is checked again against that leg's
+// exact expected statement and authority before it is reused.
+fn revalidate_carried_certificate_v1(
+    manifest: &AtomicPrivateSettlementV1,
+    payload_digest: Hash,
+    authority: &PrivateSettlementCommitteeAuthorityV1,
+    phase: PrivateSettlementPhaseV1,
+    prepared_bundle_digest: Hash,
+    certificate: &PrivateSettlementPhaseCertificateV1,
+) -> Result<()> {
+    let ordinal = private_settlement_leg_ordinal_for_payload_v1(manifest, payload_digest)?;
+    let expected =
+        expected_phase_body_v1(manifest, ordinal, authority, phase, prepared_bundle_digest)?;
+    validate_phase_certificate_v1(certificate, &expected, ordinal, authority)
+}
+
 fn validate_phase_certificate_v1(
     certificate: &PrivateSettlementPhaseCertificateV1,
     expected_body: &PrivateSettlementPhaseBodyV1,
@@ -6320,7 +6336,7 @@ mod tests {
             .collect()
     }
 
-    fn finalization_fixture_v1(
+    pub(super) fn finalization_fixture_v1(
         client: &Client,
     ) -> (
         PrivateSettlementPrepareBarrierV1,
@@ -6429,6 +6445,73 @@ mod tests {
             .header(http::header::CONTENT_TYPE, APPLICATION_JSON)
             .body(norito::json::to_vec(response).expect("encode recovery fixture"))
             .expect("response build")
+    }
+
+    #[test]
+    fn a_carried_certificate_is_reused_only_for_its_exact_leg_statement() {
+        let client = client_with_base_url(base_url());
+        let (barrier, commits) = finalization_fixture_v1(&client);
+        let manifest = &barrier.manifest;
+        assert!(manifest.legs.len() >= 2);
+        let leg = &manifest.legs[0];
+        let authority = barrier
+            .authority_catalog
+            .authority_for_leg(manifest, 0)
+            .expect("fixture authority");
+        let (other, _) = finalization_authority_v1(leg.route, 1);
+        let (prepare, commit) = (
+            PrivateSettlementPhaseV1::Prepare,
+            PrivateSettlementPhaseV1::Commit,
+        );
+        let reserved = private_settlement_reserved_prepared_digest_v1();
+        let barrier_digest = barrier.prepared_bundle_digest;
+        revalidate_carried_certificate_v1(
+            manifest,
+            leg.payload_digest,
+            &authority,
+            prepare,
+            reserved,
+            &barrier.prepare_certificates[0],
+        )
+        .expect("the leg's Prepare QC");
+        revalidate_carried_certificate_v1(
+            manifest,
+            leg.payload_digest,
+            &authority,
+            commit,
+            barrier_digest,
+            &commits[0],
+        )
+        .expect("the leg's Commit QC");
+        // Another barrier, leg, roster or phase refuses the same Commit QC.
+        for (payload, roster, phase, digest) in [
+            (
+                leg.payload_digest,
+                &authority,
+                commit,
+                Hash::new(b"another barrier"),
+            ),
+            (
+                manifest.legs[1].payload_digest,
+                &authority,
+                commit,
+                barrier_digest,
+            ),
+            (leg.payload_digest, &other, commit, barrier_digest),
+            (leg.payload_digest, &authority, prepare, reserved),
+        ] {
+            assert!(
+                revalidate_carried_certificate_v1(
+                    manifest,
+                    payload,
+                    roster,
+                    phase,
+                    digest,
+                    &commits[0]
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

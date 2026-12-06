@@ -1255,16 +1255,27 @@ A genuine Prepare QC proves certification, not custody: Commit needs three
 members that each hold it, so Prepare completes only when three distinct members
 report an equivalent QC. A leg that three members already report is complete:
 the restart-safe collector returns its QC from the recovery read without new
-votes, and active continuation carries it without promotion, vote or handoff and
-promotes and certifies only the legs still pending, so a closed Prepare window on
-a completed leg cannot block a sibling. A read-only resume reports a QC held by
-fewer members as pending; active continuation then promotes that leg, collects
-three votes and hands out the recovered QC rather than a new aggregate.
+votes. A read-only resume reports a QC held by fewer members as pending; active
+continuation then promotes that leg, collects three votes and hands out the
+recovered QC rather than a new aggregate.
 Commit is complete for a leg once three members answer and one reports a valid
 Commit QC. The restart-safe Commit collector returns a QC that three members
-already report without repair, vote or handoff, and active continuation carries
-every leg the read-only probe accepts, so a closed Commit window on a completed
-leg cannot block a sibling either.
+already report without repair, vote or handoff.
+Active continuation reuses, without reading it again, every leg that the
+read-only probe it follows verified while a sibling was pending. It first checks
+the retained certificate again against the leg's exact statement, then reads the
+other legs again and promotes and certifies only those still pending. A closed
+window on such a leg therefore cannot block a sibling, even when a member that
+reported the leg omits it later. The carry is kept in memory only, because the
+journal has no place for partial certificates. A stop between the probe and the
+continuation loses it, and the next resume's probe reads the leg again. If a
+member whose report completed the leg then withholds it (the third Prepare
+report, or the only Commit QC report), the leg is pending again. With its window
+closed the leg cannot be certified again, and the settlement stays incomplete
+until that member reports again or the bundle expires. This residual affects
+liveness only: no certificate is used without verification, and the Expired
+Abort described above and the block-start expiry described below remain
+available and safe.
 The finalized carrier and receipt still retain the exact certificate bytes the
 sponsor presented; an authenticated coordinator transcript is the evidence for
 historical signer-subset collection when a deployment requires that provenance.

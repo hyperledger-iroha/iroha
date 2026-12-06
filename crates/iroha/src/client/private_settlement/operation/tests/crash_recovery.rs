@@ -38,6 +38,10 @@ pub(super) struct Sidecars {
     closed: Mutex<BTreeSet<(&'static str, usize)>>,
     // Members retaining different material under this leg's identity.
     conflicting: Mutex<BTreeSet<usize>>,
+    // Members whose phase-certificate read of one leg reports what they store only once:
+    // every later read omits that phase's QC (and, for Prepare, the Commit QC that would
+    // need it). (leg, member) -> (phase, reads so far).
+    fickle: Mutex<BTreeMap<(usize, usize), (PrivateSettlementPhaseV1, usize)>>,
     // Every request a member was sent, delivered or not: (stage, leg, member).
     requests: Mutex<Vec<(&'static str, usize, usize)>>,
     // Signed retention has passed: every member refuses the sponsor as unavailable.
@@ -125,6 +129,7 @@ impl Sidecars {
             refusing: Mutex::new(BTreeMap::new()),
             closed: Mutex::new(BTreeSet::new()),
             conflicting: Mutex::new(BTreeSet::new()),
+            fickle: Mutex::new(BTreeMap::new()),
             requests: Mutex::new(Vec::new()),
             retired: AtomicBool::new(false),
             prepare_deadline: Mutex::new(None),
@@ -402,21 +407,31 @@ impl Sidecars {
                 let Some(manifest) = &record.manifest else {
                     return unavailable();
                 };
+                let (mut prepare, mut commit) = (record.prepare.clone(), record.commit.clone());
+                if let Some((phase, reads)) = self.fickle.lock().unwrap().get_mut(&(leg, member)) {
+                    *reads += 1;
+                    if *reads > 1 {
+                        if *phase == PrivateSettlementPhaseV1::Prepare {
+                            prepare = None;
+                        }
+                        commit = None;
+                    }
+                }
                 json(
                     StatusCode::OK,
                     &PrivateSettlementPhaseCertificatesResponseV1 {
                         bundle_id: manifest.bundle_id,
                         payload_digest,
                         leg_ordinal: material.statement.leg_ordinal,
-                        lifecycle: if record.commit.is_some() {
+                        lifecycle: if commit.is_some() {
                             PrivateSettlementLifecycleDtoV1::CommitCertified
                         } else if record.prepared {
                             PrivateSettlementLifecycleDtoV1::Prepared
                         } else {
                             PrivateSettlementLifecycleDtoV1::Audited
                         },
-                        prepare_certificate: record.prepare.clone(),
-                        commit_certificate: record.commit.clone(),
+                        prepare_certificate: prepare,
+                        commit_certificate: commit,
                     },
                 )
             }
@@ -1175,6 +1190,104 @@ async fn private_settlement_commit_resume_reuses_a_completed_leg_after_its_windo
                 (member < holders).then_some(&completed)
             );
             assert_eq!(records[&(1, member)].commit.as_ref(), Some(&certified));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_resume_keeps_a_leg_its_probe_verified_after_a_reporter_withholds() {
+    for phase in [
+        PrivateSettlementPhaseV1::Prepare,
+        PrivateSettlementPhaseV1::Commit,
+    ] {
+        let (step, vote, handoff) = match phase {
+            PrivateSettlementPhaseV1::Prepare => (PREPARE, "prepare-vote", "prepare-handoff"),
+            PrivateSettlementPhaseV1::Commit => (COMMIT, "commit-vote", "commit-handoff"),
+        };
+        let held = |record: &Record| match phase {
+            PrivateSettlementPhaseV1::Prepare => record.prepare.clone(),
+            PrivateSettlementPhaseV1::Commit => record.commit.clone(),
+        };
+        // Prepare: leg 0's QC reaches members 0 to 2, and member 2 will report it only once,
+        // so two honest holders remain. Commit: leg 0's orphaned QC reaches member 0 alone,
+        // which will report it only once. No leg-1 QC of the phase arrives before the stop.
+        let (holders, reporter) = match phase {
+            PrivateSettlementPhaseV1::Prepare => (3, 2),
+            PrivateSettlementPhaseV1::Commit => (1, 0),
+        };
+        let (open, transport, sidecars, _) = sidecar_fixture();
+        sidecars.cut_leg(handoff, 0, holders..4);
+        sidecars.cut_leg(handoff, 1, 0..4);
+        assert!(open().run(&interrupted_options()).await.is_err());
+        assert!(!open().load().unwrap().unwrap().steps[step].is_done());
+        let records = sidecars.records();
+        let completed = held(&records[&(0, 0)]).expect("leg 0 holds its QC");
+        for member in 0..4 {
+            assert_eq!(
+                held(&records[&(0, member)]).as_ref(),
+                (member < holders).then_some(&completed)
+            );
+            assert!(held(&records[&(1, member)]).is_none());
+        }
+        sidecars.restore();
+        // The resume's read-only probe finds leg 0 complete (three Prepare reports; three
+        // Commit answers with one QC) and leg 1 pending. Every later read of `reporter` omits
+        // leg 0's QC, and leg 0's window has closed: its members reject votes and handoffs.
+        sidecars
+            .fickle
+            .lock()
+            .unwrap()
+            .insert((0, reporter), (phase, 0));
+        sidecars
+            .closed
+            .lock()
+            .unwrap()
+            .extend([(vote, 0), (handoff, 0)]);
+        let before = sidecars.request_count();
+        let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+            Ok(settled) => settled,
+            Err(error) => panic!(
+                "{phase:?}: the leg the probe verified must survive its reporter withholding \
+                 it: {error:?}"
+            ),
+        };
+        assert_eq!(
+            settled
+                .outcome
+                .settled_receipt()
+                .expect("verified settlement")
+                .receipt()
+                .finalized_height,
+            3
+        );
+        assert_eq!(transport.0.lock().unwrap().submissions, 2);
+        let mut completed_committee = sidecars.leg_stages_from(before, 0);
+        match phase {
+            // Leg 0 is neither promoted nor asked for a Prepare vote again.
+            PrivateSettlementPhaseV1::Prepare => assert!(
+                completed_committee
+                    .iter()
+                    .all(|(stage, _)| !["promotion", "prepare-vote"].contains(stage)),
+                "{completed_committee:?}"
+            ),
+            // Leg 0 is read once, by the probe, and never again. The four reads are
+            // concurrent, so they arrive in any order.
+            PrivateSettlementPhaseV1::Commit => {
+                completed_committee.sort_unstable();
+                assert_eq!(
+                    completed_committee,
+                    (0..4).map(|member| ("recover", member)).collect::<Vec<_>>()
+                );
+            }
+        }
+        let records = sidecars.records();
+        let certified = held(&records[&(1, 0)]).expect("leg 1 completes the phase");
+        for member in 0..4 {
+            assert_eq!(
+                held(&records[&(0, member)]).as_ref(),
+                (member < holders).then_some(&completed)
+            );
+            assert_eq!(held(&records[&(1, member)]).as_ref(), Some(&certified));
         }
     }
 }
