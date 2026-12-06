@@ -7443,6 +7443,10 @@ fn run_fresh_route_fault_trial(
         &fee_after_registration,
         "fault-trial Prepare registration",
     )?;
+    // Sponsor Applied is local, and every Commit voter checks the registered lock
+    // in its own State: wait for the exact replicated registration map on every
+    // validator before any Commit request, as the smoke and leakage runs do.
+    wait_for_smoke_prepare_registration(network, &before, request.participants)?;
 
     match fault {
         FreshRouteFaultV1::Loss {
