@@ -2078,10 +2078,16 @@ Prepare, and a registered bundle that reaches its expiry height). Until they
 exist and pass, the matrix above is not met.
 
 At the measured revision `447cb721aa` neither real-process harness could
-produce a passing run. They had these defects; each except the last was fixed
-in the harness alone, and the last is open. No validator, SDK, Torii or core
-source changed, and no check, count, acknowledgement comparison, deadline or
-assertion was removed or loosened:
+produce a passing run. They had the defects below. Each except the last was
+repaired in harness code alone; the last is open. No validator, SDK, Torii or
+core source changed. The repairs corrected several expected outcomes and added
+checks, and three of them changed what the harness accepts or exercises: the
+repair of defect 6 deliberately waits for the replicated registration before
+requesting Commit votes, the repair of defect 9 replaced the mandatory refusal
+of an exact retry with the acknowledgement checks, and the repair of defect 10
+replaced one-shot startup readiness with a bounded retry of named transient
+responses. An independent review found no changed settlement predicate and no
+loosened quorum threshold:
 
 1. The parent created the coordinator runtime root below the default macOS
    TMPDIR, whose `/var` prefix is a symlink to `/private/var`, and the
@@ -2099,8 +2105,16 @@ assertion was removed or loosened:
 5. The restart trial required Commit signer bit 0 to be clear, which holds
    only when the stopped validator sits at position 0 of its committee roster.
 6. The fault trials requested Commit votes as soon as the sponsor saw its
-   Prepare registration `Applied`, before every voter held the replicated lock
-   that each Commit voter checks in its own State.
+   Prepare registration `Applied`. The first fault run returned zero verified
+   Commit votes after sponsor-side `Applied`. Later runs waited until every
+   validator held the replicated registration before requesting Commit.
+   Registration lag is only the suspected cause of that run's failure: its
+   error reports the quorum count without per-validator lock observations, and
+   State advancing between the authenticated height and the signing view also
+   produces a redacted rejection. As a consequence the fault trials no longer
+   exercise a Commit request made before every voter holds the registration.
+   How the production SDK behaves under registration lag is a separate product
+   item that these runs do not test.
 7. The restart trial's finalization fee window also contained the replacement
    coordinator's re-submitted Prepare registration, which pays its own carrier
    fee.
@@ -2128,6 +2142,25 @@ Defects 1-4 were found by earlier diagnostic runs and defect 5 by reading.
 Defects 6-8 were found by three fault runs and defects 9-13 by five `left`
 leakage runs of the partly repaired harness, each run stopping at one defect.
 
+The independent review of these repairs found that the repair of defect 3
+still accepted any HTTP 503 from the Prepare and Commit vote clients, which
+discard the response body. The route controller counts a drop before it
+publishes its acknowledgement, and an acknowledgement I/O failure returns
+`private_settlement_control_invalid`, also with HTTP 503, while the counts that
+later requests publish still match. The harness now sends each configured
+refusal request itself, with the sponsor's canonical request signature over the
+same body the SDK vote client sends, and keeps each refusal's HTTP status and
+public error code. Each route-loss trial must refuse exactly ordinals 1 through
+its configured count with HTTP 503 and `private_settlement_controlled_loss`,
+and every later request, sent by the SDK client, must succeed; the controller
+counts are still checked independently, and a test supplying the right counts
+with a wrong code fails. Following the same review, every fault trial's balance
+from before its registration to after finalization must fall by exactly its
+carrier fees (two, or three in the restart trial) in addition to the
+per-window checks, the leakage needles include the printable canonical
+hexadecimal account string, and each startup readiness status request is
+bounded by the remaining startup budget.
+
 Repaired-harness runs on 2026-12-06 (UTC). The test executable was rebuilt in
 release mode, with the measured build's features, from `447cb721aa` plus the
 harness fixes; it is not the measured test executable. Every validator ran the
@@ -2139,28 +2172,50 @@ without an override; every test network lived below it.
 
 - Fault harness, N=3: four fresh networks passed all thirteen trials, 52 trials
   in all: seed 0 with fixes 1-8, and seeds 1, 2 and 3 with fixes 1-12. In each
-  network every route-loss trial refused exactly its configured first 1, 2 or 4
-  of 20 sponsor requests to the armed validator with the controlled-loss
-  response, the other requests passed, and the controller acknowledged 20
-  matched requests with those dropped and passed counts; each hold acknowledged
-  one held request and its release. The restart trial made exact 3-of-4 Commit
-  progress, each signer bitmap naming exactly the three running validators of
-  its committee, and its recovery and finalization windows each charged exactly
-  one carrier fee. Each network reported 0 partial-visible, 0 partial-spendable
-  and 0 aborted private state changes over 34,800 to 36,790 continuous
-  atomicity checks, and an empty crash-recovery list. The three earlier failing
-  fault runs, which found defects 6-8, are not counted.
+  network every route-loss trial reported its configured first 1, 2 or 4 of 20
+  sponsor requests to the armed validator as refused and the other requests as
+  passed, and the controller acknowledged 20 matched requests with matching
+  dropped and passed counts; each hold acknowledged one held request and its
+  release. The share client identified the public loss code; the Prepare and
+  Commit vote clients identified only HTTP 503, so these four runs do not
+  establish which public code each vote refusal carried. The restart trial
+  made exact 3-of-4 Commit progress, each signer bitmap naming exactly the
+  three running validators of its committee, and its recovery and finalization
+  windows each charged exactly one carrier fee. Each network reported 0
+  partial-visible, 0 partial-spendable and 0 aborted private state changes over
+  34,800 to 36,790 continuous atomicity checks, and an empty crash-recovery
+  list. The three earlier failing fault runs, which found defects 6-8, are not
+  counted.
+
+- Fault harness, N=3, after the review repairs: two more fresh networks, seeds
+  4 and 5, passed all thirteen trials, 26 trials in all, with a test executable
+  rebuilt from `447cb721aa` plus every harness repair above. In each network
+  the share, Prepare-vote and Commit-vote route-loss trials refused exactly
+  ordinals 1 through 1, 2 or 4 of their 20 requests, each refusal with HTTP 503
+  and public code `private_settlement_controlled_loss` (21 refusals per
+  network), every later request succeeded, and the controller counts matched.
+  The restart bitmaps again named exactly the three running validators of each
+  committee, every trial's whole-trial carrier fee check passed, and the two
+  networks reported 0 partial-visible, 0 partial-spendable and 0 aborted
+  private state changes over 44,294 and 29,621 continuous atomicity checks,
+  with empty crash-recovery lists. Not counted: a seed-4 run that stopped on a
+  defect of the new refusal request (it built header names in a form that
+  panics on Torii's mixed-case names) before its first vote refusal, and a
+  seed-5 run during which the host slept.
 
 - Leakage harness, N=3: no run passed. The furthest `left` run scanned seven
   non-packet source classes (carrier block wire, carrier event, receipt
   queries, telemetry, continuous atomicity observations, coordinator logs and
   operator logs) and found no canary, then stopped at defect 13, before the
   Kura, confidential-DA and restricted audit-source scans and before writing
-  any artifact. No `right` run was made.
+  the nine non-packet evidence artifacts; it had written its port manifest. No
+  repaired `right` run started; earlier `right` diagnostics of the unrepaired
+  harness did run.
 
 These runs show route-loss, hold and restart behaviour on real processes for
-N=3 only. They include no persistence-cut, abort or expiry trial, no other N
-and no seed matrix, no packet capture and no left/right differential, and they
+N=3 only. They include no persistence-cut, abort or expiry trial, no Commit
+request under registration lag, no other N and no release seed matrix, no
+packet capture and no left/right differential, and they
 are not a release qualification: the release runner, the smoke-campaign gate
 and the fault reporter were not run, and the test executable is not the
 measured one.
