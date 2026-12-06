@@ -6,10 +6,10 @@
 use iroha::client::{
     AccountClient, AccountWorkflowContext, FilePrivateSettlementFinality,
     MAX_PRIVATE_SETTLEMENT_FINALITY_BYTES, NativeWorkerError,
-    PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1, PrivateSettlementError, PrivateSettlementOperation,
-    PrivateSettlementRecovery, PrivateSettlementRequest, PrivateSettlementResult,
-    PrivateSettlementRunOptions, VerifiedPrivateSettlementOutcome, run_native_worker,
-    validate_private_settlement_committee_endpoints_v1,
+    PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1, PrivateSettlementError, PrivateSettlementLegEvidence,
+    PrivateSettlementOperation, PrivateSettlementRecovery, PrivateSettlementRequest,
+    PrivateSettlementResult, PrivateSettlementRunOptions, VerifiedPrivateSettlementOutcome,
+    run_native_worker, validate_private_settlement_committee_endpoints_v1,
 };
 use iroha::workflow::{
     CommittedOutcome, Digest32, DispatchOutcome, DriverIdentityV1, RoundContext, RoundRecovery,
@@ -411,12 +411,15 @@ pub enum OneCallPrivateSettlementError {
 ///
 /// Reopen with the same request, durable stores and independently pinned verifier. Recovery
 /// reauthenticates the original selected cut and verifies stored proofs; decoded completion
-/// never creates a verified settlement receipt.
+/// never creates a verified settlement receipt. Every public call opens the prepared operation
+/// anew; all of them share this operation's [`PrivateSettlementLegEvidence`], so a call reuses
+/// the leg certificates an earlier call of this live operation verified for a current round.
 pub struct OneCallPrivateSettlementOperation {
     account: AccountClient,
     storage: Arc<dyn WorkflowStorage>,
     handle: WorkflowHandle,
     driver: Arc<PreparationDriver>,
+    evidence: PrivateSettlementLegEvidence,
     call: tokio::sync::Mutex<()>,
 }
 impl OneCallPrivateSettlementOperation {
@@ -488,6 +491,7 @@ impl OneCallPrivateSettlementOperation {
             storage,
             handle,
             driver,
+            evidence: PrivateSettlementLegEvidence::default(),
             call: tokio::sync::Mutex::new(()),
         })
     }
@@ -677,11 +681,12 @@ impl OneCallPrivateSettlementOperation {
         OneCallPrivateSettlementError,
     > {
         let (verifier, options) = self.driver.settlement_handoff(options)?;
-        let operation = self.account.private_settlement(
+        let operation = self.account.settlement_with_evidence(
             request.clone(),
             self.storage.clone(),
             self.driver.settlement_finality_custody()?,
             verifier,
+            &self.evidence,
         )?;
         Ok((operation, options))
     }

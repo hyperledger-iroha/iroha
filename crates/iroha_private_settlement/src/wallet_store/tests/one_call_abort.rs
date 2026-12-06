@@ -33,7 +33,8 @@ use iroha_data_model::{
         output_budget::ExecutionOutputLimits,
     },
     isi::private_settlement::{
-        AbortAtomicPrivateSettlementV1, RegisterAtomicPrivateSettlementPrepareV1,
+        AbortAtomicPrivateSettlementV1, FinalizeAtomicPrivateSettlementV1,
+        RegisterAtomicPrivateSettlementPrepareV1,
     },
     nexus::*,
     privacy::*,
@@ -52,6 +53,7 @@ use std::{
 };
 
 mod committee;
+mod leg_evidence;
 const EXPIRY: u64 = 5;
 
 fn open_wallet(path: &Path) -> FilePrivateSettlementWallet {
@@ -168,6 +170,7 @@ struct IncludedCarrier {
     hash: String,
     height: u64,
     reason: Option<PrivateSettlementAbortReasonV1>,
+    finalize: bool,
     rejected: bool,
 }
 
@@ -180,6 +183,8 @@ struct Ledger {
     reject_register: bool,
     committees: committee::Committees,
     queries: Vec<String>,
+    // The terminal receipt of an applied Finalize; `None` answers Pending.
+    receipt: Option<PrivateSettlementBundleReceiptResponseV1>,
 }
 struct Transport(Mutex<Ledger>);
 
@@ -201,16 +206,22 @@ impl Ledger {
         let Executable::Instructions(instructions) = transaction.instructions() else {
             panic!("direct carrier")
         };
+        let finalize = instructions[0]
+            .as_any()
+            .downcast_ref::<FinalizeAtomicPrivateSettlementV1>()
+            .cloned();
         let (manifest, reason) = if let Some(abort) = instructions[0]
             .as_any()
             .downcast_ref::<AbortAtomicPrivateSettlementV1>(
         ) {
             (&abort.manifest, Some(abort.reason))
+        } else if let Some(finalize) = &finalize {
+            (&finalize.commit_bundle.manifest, None)
         } else {
             let register = instructions[0]
                 .as_any()
                 .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
-                .expect("no Finalize is authorized");
+                .expect("a Register, Finalize or Abort carrier");
             (&register.barrier.manifest, None)
         };
         transaction.verify_signature()?;
@@ -241,7 +252,7 @@ impl Ledger {
         }
         let header = self.chain.next_header();
         let height = header.height().get();
-        let rejected = (reason.is_none() && self.reject_register)
+        let rejected = (reason.is_none() && finalize.is_none() && self.reject_register)
             || reason.is_some_and(|reason| {
                 (reason == PrivateSettlementAbortReasonV1::Expired)
                     != (height > manifest.expiry_height)
@@ -287,10 +298,16 @@ impl Ledger {
             },
         )?;
         self.proofs.insert(height, self.chain.certify(block));
+        if let (Some(finalize), false) = (&finalize, rejected) {
+            self.receipt = Some(PrivateSettlementBundleReceiptResponseV1::Finalized(
+                finalize.commit_bundle.clone().into_receipt(height),
+            ));
+        }
         self.carriers.push(IncludedCarrier {
             hash,
             height,
             reason,
+            finalize: finalize.is_some(),
             rejected,
         });
         Ok(())
@@ -320,6 +337,9 @@ impl Ledger {
             ));
         }
         if path.ends_with("/receipt") {
+            if let Some(receipt) = &self.receipt {
+                return json(receipt);
+            }
             return json(&PrivateSettlementBundleReceiptResponseV1::Pending {
                 bundle_id: path.split('/').rev().nth(1).unwrap().parse()?,
             });
@@ -443,6 +463,7 @@ async fn native_close_out(scenario: Scenario) {
         reject_register: scenario == Scenario::RejectedRegister,
         committees: Default::default(),
         queries: Vec::new(),
+        receipt: None,
     })));
     let client = client
         .to_builder()
