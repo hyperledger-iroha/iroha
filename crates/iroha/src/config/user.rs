@@ -231,7 +231,7 @@ fn resolve_account_private_key(
         &path,
         ConfigFileRequest {
             access: ConfigFileAccess::Private,
-            maximum: 4096,
+            maximum: iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES,
         },
     )
     .map_err(eyre::Report::from)

@@ -277,6 +277,9 @@ pub const ML_DSA_87_SECRET_KEY_BYTES: usize = 4_896;
 pub const AIGIS_SIG2_PUBLIC_KEY_BYTES: usize = iroha_aigis::PUBLIC_KEY_BYTES;
 /// Detached Aigis-Sig2-SM3 signature length.
 pub const AIGIS_SIG2_SIGNATURE_BYTES: usize = iroha_aigis::SIGNATURE_BYTES;
+/// Upper bound for a text key file, including its multihash header and line ending.
+/// Both ML-DSA-65 and ML-DSA-87 expanded private keys fit when hex encoded.
+pub const MAX_PRIVATE_KEY_FILE_BYTES: usize = 10 * 1024;
 /// Protocol-wide ceiling for the raw payload of any canonical public key.
 ///
 /// This excludes the one-byte algorithm tag stored by [`PublicKey`]. The
