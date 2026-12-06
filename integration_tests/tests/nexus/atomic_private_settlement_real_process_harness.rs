@@ -7000,6 +7000,54 @@ fn route_loss_probe_nonce() -> Result<String> {
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
+/// Build the vote probe's request headers: the client's configured headers except
+/// its own authentication and witness headers, then the four canonical V1
+/// authentication headers and JSON content negotiation. Torii spells its header
+/// names in mixed case, so each name is normalized rather than taken as a static
+/// lowercase name.
+fn route_loss_vote_probe_headers<'a>(
+    client_headers: impl IntoIterator<Item = (&'a String, &'a String)>,
+    auth: [(&str, String); 4],
+) -> Result<reqwest::header::HeaderMap> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in client_headers {
+        if auth
+            .iter()
+            .any(|(reserved, _)| name.eq_ignore_ascii_case(reserved))
+            || name.eq_ignore_ascii_case("x-iroha-witness")
+        {
+            continue;
+        }
+        headers.insert(
+            reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .wrap_err_with(|| format!("client header name {name:?} is invalid"))?,
+            reqwest::header::HeaderValue::from_str(value)
+                .wrap_err_with(|| format!("client header {name:?} has an invalid value"))?,
+        );
+    }
+    for (name, value) in auth {
+        let previous = headers.insert(
+            reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .wrap_err_with(|| format!("authentication header name {name:?} is invalid"))?,
+            reqwest::header::HeaderValue::from_str(&value)
+                .wrap_err_with(|| format!("authentication header {name:?} has an invalid value"))?,
+        );
+        ensure!(
+            previous.is_none(),
+            "authentication header {name:?} is named twice"
+        );
+    }
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    Ok(headers)
+}
+
 /// Send one vote request exactly as the SDK builds it (sponsor-signed canonical V1
 /// request headers, the same route and the same JSON body) and keep Torii's status
 /// and public code, which the SDK's vote clients discard.
@@ -7037,26 +7085,6 @@ fn send_route_loss_vote_probe(
     )?;
     let signature = iroha_crypto::Signature::try_new(client.key_pair().private_key(), &message)
         .wrap_err("sign the route-loss probe")?;
-    let reserved = [
-        HEADER_ACCOUNT,
-        HEADER_SIGNATURE,
-        HEADER_TIMESTAMP_MS,
-        HEADER_NONCE,
-    ];
-    let mut headers = reqwest::header::HeaderMap::new();
-    for (name, value) in client.headers() {
-        if reserved
-            .iter()
-            .any(|reserved| name.eq_ignore_ascii_case(reserved))
-            || name.eq_ignore_ascii_case("x-iroha-witness")
-        {
-            continue;
-        }
-        headers.insert(
-            reqwest::header::HeaderName::from_bytes(name.as_bytes())?,
-            reqwest::header::HeaderValue::from_str(value)?,
-        );
-    }
     let auth = [
         (
             HEADER_ACCOUNT,
@@ -7072,20 +7100,7 @@ fn send_route_loss_vote_probe(
         ),
         (HEADER_NONCE, nonce),
     ];
-    for (name, value) in auth {
-        headers.insert(
-            reqwest::header::HeaderName::from_static(name),
-            reqwest::header::HeaderValue::from_str(&value)?,
-        );
-    }
-    headers.insert(
-        reqwest::header::CONTENT_TYPE,
-        reqwest::header::HeaderValue::from_static("application/json"),
-    );
-    headers.insert(
-        reqwest::header::ACCEPT,
-        reqwest::header::HeaderValue::from_static("application/json"),
-    );
+    let headers = route_loss_vote_probe_headers(client.headers(), auth)?;
     let http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -12021,6 +12036,49 @@ fn route_loss_http_probe_keeps_status_and_public_code() {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     );
     assert_ne!(first, second);
+}
+
+#[test]
+fn route_loss_vote_probe_headers_accept_torii_header_names() {
+    use iroha_torii::{HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS};
+
+    let auth = || {
+        [
+            (HEADER_ACCOUNT, "account".to_owned()),
+            (HEADER_SIGNATURE, "signature".to_owned()),
+            (HEADER_TIMESTAMP_MS, "1".to_owned()),
+            (HEADER_NONCE, "nonce".to_owned()),
+        ]
+    };
+    let client_headers = std::collections::HashMap::from([
+        ("X-Iroha-Account".to_owned(), "stale-account".to_owned()),
+        ("x-iroha-signature".to_owned(), "stale-signature".to_owned()),
+        ("X-Iroha-Witness".to_owned(), "witness".to_owned()),
+        ("X-Operator-Note".to_owned(), "kept".to_owned()),
+    ]);
+    let headers = route_loss_vote_probe_headers(&client_headers, auth()).unwrap();
+    for (name, value) in auth() {
+        let values = headers
+            .get_all(name.to_ascii_lowercase().as_str())
+            .iter()
+            .collect::<Vec<_>>();
+        assert_eq!(values, [value.as_str()], "{name}");
+    }
+    assert!(headers.get("x-iroha-witness").is_none());
+    assert_eq!(headers.get("x-operator-note").unwrap(), "kept");
+    assert_eq!(
+        headers.get(reqwest::header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    assert_eq!(
+        headers.get(reqwest::header::ACCEPT).unwrap(),
+        "application/json"
+    );
+    assert_eq!(headers.len(), 7);
+
+    let mut repeated = auth();
+    repeated[3].0 = HEADER_ACCOUNT;
+    assert!(route_loss_vote_probe_headers(&std::collections::HashMap::new(), repeated).is_err());
 }
 
 #[test]
