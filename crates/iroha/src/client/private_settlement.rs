@@ -151,8 +151,10 @@ impl std::error::Error for PrivateSettlementAvailabilityQuorumFailureV1 {}
 /// Its display is exactly `private-settlement phase quorum is unavailable`;
 /// match this type rather than that text. The error source states the
 /// verified-vote count and names every endpoint that answered with another
-/// roster member's vote. A typed [`PrivateSettlementAdmissionError`] that
-/// prevented quorum is returned instead of this error.
+/// roster member's vote. When an endpoint of the failed pass answered with a
+/// typed [`PrivateSettlementAdmissionError`], the preferred such refusal is
+/// returned instead of this error: an observed refusal, not necessarily the one
+/// that decided the quorum.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivateSettlementPhaseQuorumError {
     detail: PrivateSettlementPhaseQuorumDetailV1,
@@ -1186,8 +1188,8 @@ impl PrivateSettlementPhaseCustodyV1 {
     /// provisional upload answers 404 until the journal-bound promotion is repeated, and
     /// only active continuation repeats it. A typed admission refusal is returned only
     /// when the members that did not refuse cannot form a quorum. While three can, the
-    /// probe is pending, and active continuation's promotion, vote or handoff quorum
-    /// returns any refusal that then prevents Prepare.
+    /// probe is pending; if active continuation's promotion, vote or handoff pass then
+    /// falls short, it returns an observed typed refusal from that pass, if any.
     /// A certificate held by fewer than three members is pending as well: active
     /// continuation redistributes it before Prepare completes.
     fn into_prepare_probe(self) -> Result<Option<PrivateSettlementPhaseCertificateV1>> {
@@ -2159,9 +2161,9 @@ impl Client {
     ///
     /// Fails before any request for a non-four-node roster or endpoints that are
     /// not four distinct valid base URLs. Fails for fewer than three valid
-    /// roster-aligned votes ([`PrivateSettlementPhaseQuorumError`] unless an
-    /// admission refusal prevented quorum), or fewer than three exact
-    /// certificate-handoff acknowledgements.
+    /// roster-aligned votes ([`PrivateSettlementPhaseQuorumError`], or an
+    /// observed typed admission refusal from that pass instead), or fewer than
+    /// three exact certificate-handoff acknowledgements.
     pub fn certify_private_settlement_prepare_v1(
         &self,
         committee_endpoints: &[Url],
@@ -2527,9 +2529,14 @@ impl Client {
     /// [`Self::recover_or_certify_private_settlement_commit_v1`], one custody
     /// read of the committee first selects every valid bound responder that
     /// reports no Prepare QC, and the registered barrier's certificate for this
-    /// leg is handed to it. Both steps are best effort: they add no read or
-    /// acknowledgement quorum, a failed read or repair only leaves that member
-    /// unable to vote, and the vote quorum alone decides.
+    /// leg is handed to it. Unlike that collector, this one sets no read
+    /// threshold: after a failed or inconclusive read it still asks every member
+    /// for a vote. The repair adds no acknowledgement threshold, and its failures
+    /// are not reported. A member whose read or repair failed still votes if it
+    /// already holds its Prepare QC, and a successful repair restores only that
+    /// prerequisite; Torii checks every other condition. Forming the QC still
+    /// takes three exact roster-aligned votes, and completing the handoff three
+    /// exact acknowledgements.
     ///
     /// # Errors
     ///
@@ -2538,9 +2545,9 @@ impl Client {
     /// one the barrier's catalog assigns to this leg, for a client that is not
     /// the manifest sponsor, or for endpoints that are not four distinct valid
     /// base URLs. Fails for incomplete local Prepare persistence, fewer than three
-    /// exact roster-aligned votes ([`PrivateSettlementPhaseQuorumError`] unless an
-    /// admission refusal prevented quorum), or fewer than three exact Commit-QC
-    /// handoff acknowledgements.
+    /// exact roster-aligned votes ([`PrivateSettlementPhaseQuorumError`], or an
+    /// observed typed admission refusal from that pass instead), or fewer than
+    /// three exact Commit-QC handoff acknowledgements.
     pub fn certify_private_settlement_commit_v1(
         &self,
         committee_endpoints: &[Url],
@@ -2574,13 +2581,17 @@ impl Client {
     /// leg's Commit deadline its members refuse new votes. A QC on fewer members
     /// is redistributed as in [`Self::recover_or_certify_private_settlement_prepare_v1`].
     ///
-    /// A Commit vote needs the member's own durable Prepare QC. Before asking for
+    /// A Commit vote needs the member's own durable Prepare QC. This collector
+    /// first requires three valid bound replies to its read. Before asking for
     /// votes, every answering member that reports no Prepare QC (for example one
     /// whose Prepare handoff was lost after three others acknowledged) is handed
-    /// the registered barrier's certificate for this leg. That repair is best
-    /// effort: the vote quorum alone decides, and Torii accepts it past the
-    /// Prepare deadline only inside the Commit window and only for the exact
-    /// registered certificate.
+    /// the registered barrier's certificate for this leg. The repair adds no
+    /// acknowledgement threshold, and its failures are not reported; a member
+    /// whose repair failed still votes if it already holds its Prepare QC.
+    /// Torii accepts the repair past the Prepare deadline only inside the Commit
+    /// window and only for the exact registered certificate. Forming a new QC
+    /// still takes three exact votes, and completing the handoff three exact
+    /// acknowledgements.
     ///
     /// # Errors
     ///
@@ -2623,8 +2634,9 @@ impl Client {
 
     // Hand the registered barrier's Prepare QC for this leg to each listed member: a valid
     // bound responder that reported none, such as a staged member whose Prepare handoff was
-    // lost. Best effort: a refused or lost repair only leaves that member unable to vote
-    // Commit, and the Commit vote quorum alone decides.
+    // lost. Best effort: a failed repair is not reported and sets no acknowledgement
+    // threshold. The member still votes if it already holds the QC (a lost acknowledgement
+    // can follow a successful write), and the vote and handoff quorums decide as without it.
     fn repair_missed_prepare_handoffs_v1(
         &self,
         committee_endpoints: &[Url],

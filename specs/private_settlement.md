@@ -1027,8 +1027,13 @@ material do not appear in the recovery read, so a read-only resume reports
 Prepare pending, not failed, when fewer than three members of a committee answer
 and the members that did not refuse admission can still form a quorum (at most
 one refuses); active continuation then repeats the journal-bound promotion before
-any vote, and returns a typed refusal only when it prevents the promotion, vote or
-handoff quorum there. With two refusals the read-only resume returns the refusal.
+any vote. When a promotion, vote or handoff pass then falls short of quorum, the
+call returns an observed typed refusal chosen from that failed pass, if any; it
+need not be the refusal that decided the quorum. A strict recovery read with
+fewer than three bound replies likewise returns an observed refusal, if there is
+one, before any vote is sent. The two-refusal rule belongs to the read-only
+Prepare probe alone: with two refusals and fewer than three bound replies it
+returns the preferred refusal.
 Recovery to a replica missing the original provisional material is still being
 qualified. The new SDK tests use
 synthetic outputs with real certificates; genuine localnet integration remains an
@@ -1180,21 +1185,30 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    Every SDK Commit call that takes a separately supplied committee authority
    first requires it to equal the authority the barrier's catalog assigns to the
    leg and otherwise sends no request: another valid roster for the same route
-   must neither receive the registered Prepare QC nor certify a Commit QC.
-   A member votes Commit only with its own durable Prepare QC. Before collecting
+   must neither receive the registered Prepare QC nor certify a Commit QC. A
+   member votes Commit only with its own durable Prepare QC. Before collecting
    Commit votes, both SDK Commit collectors, the fresh one and the restart-safe
-   one, read the leg's committee once and attempt to hand the registered
-   barrier's Prepare QC for the leg to every valid answering member that reports
-   none, such as a staged member whose Prepare handoff was lost. That read and
-   repair are best effort and add no read or acknowledgement quorum: a member
-   whose read or repair fails simply cannot vote, a successful write restores its
-   eligibility while the registration stays live, and the three-of-four vote
-   quorum alone decides. Past the Prepare deadline and until the Commit
-   deadline, Torii accepts a Prepare QC only as this repair: it must be
-   quorum-equivalent to the leg's certificate in the live registered barrier at
-   the authenticated height, and the member's store still requires its own
-   staged record, the expected body, a valid aggregate signature, a height at
-   most the expiry and no conflicting certificate. The repair creates no vote.
+   one, read the leg's committee in one logical pass (one read per member, apart
+   from request retries) and attempt to hand the registered barrier's Prepare QC
+   for the leg to every valid answering member that reports none, such as a
+   staged member whose Prepare handoff was lost. Their read thresholds differ.
+   The fresh collector sets none: after a failed or inconclusive read it still
+   asks every member for a vote. The restart-safe collector first requires three
+   valid bound replies, and it returns a Commit QC that three members already
+   report without repair or votes. The repair adds no acknowledgement threshold,
+   and the collectors do not report its failures. A failed read or repair does
+   not by itself exclude a member: one that already holds its Prepare QC still
+   votes, and a lost acknowledgement can follow a successful write. A successful
+   repair restores only that one prerequisite, subject to the member's current
+   eligibility and every other check, and makes no Prepare vote. Forming a
+   Commit QC still takes three exact roster-aligned votes, and completing the
+   handoff takes three exact acknowledgements, with or without a repair. Past
+   the Prepare deadline and until the Commit deadline, Torii accepts a Prepare
+   QC only as this repair: it must be quorum-equivalent to the leg's certificate
+   in the live registered barrier at the authenticated height, and the member's
+   store still requires its own staged record, the expected body, a valid
+   aggregate signature, a height at most the expiry and no conflicting
+   certificate. The repair creates no vote.
 7. The sponsor signs and submits one carrier containing exactly one
    `FinalizeAtomicPrivateSettlementV1` instruction. The carrier binds the
    sponsor and exact public fee intent and carries the complete certified
@@ -1250,17 +1264,25 @@ is still verified independently before the normalized digest is accepted.
 Participant nodes expose a sponsor-authenticated, leg-scoped recovery read for
 their locally durable Prepare and Commit QCs. Restart-safe clients query at
 least three committee members, canonically select any recovered equivalent QC,
-re-fan it out, and verify that the certified body remains durably recoverable.
+re-fan it out when fewer than three members report it, and verify that the
+certified body remains durably recoverable. A recovery report is one endpoint's
+observation under the authenticated roster mapping, not an independent proof
+of durable storage.
 A genuine Prepare QC proves certification, not custody: Commit needs three
 members that each hold it, so Prepare completes only when three distinct members
 report an equivalent QC. A leg that three members already report is complete:
 the restart-safe collector returns its QC from the recovery read without new
 votes. A read-only resume reports a QC held by fewer members as pending; active
 continuation then promotes that leg, collects three votes and hands out the
-recovered QC rather than a new aggregate.
-Commit is complete for a leg once three members answer and one reports a valid
-Commit QC. The restart-safe Commit collector returns a QC that three members
-already report without repair, vote or handoff.
+recovered QC if its certification pass still recovers it, and otherwise a new
+equivalent aggregate of those votes.
+In the wallet, Commit is complete for a leg once three members answer and one
+reports a valid Commit QC; that QC is the leg's Finalize evidence. The
+standalone restart-safe Commit collector, and the restart-safe bundle call that
+delegates each leg to it, return a QC without repair, vote or handoff only when
+three members report it. With one or two reports they request votes and
+redistribute, so once that leg's Commit window has closed a direct bundle call
+can fail where the wallet's continuation succeeds.
 Active continuation reuses, without reading it again, every leg that the
 read-only probe it follows verified while a sibling was pending. It first checks
 the retained certificate again against the leg's exact statement, then reads the
