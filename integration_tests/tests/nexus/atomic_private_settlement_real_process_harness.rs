@@ -9561,16 +9561,15 @@ fn run_real_process_leakage_campaign(
             "leakage receipt omitted, duplicated, or reordered a private leg"
         );
     }
-    ensure!(
-        sponsor
-            .client()
-            .submit_private_settlement_bundle_v1(&submit)
-            .is_err(),
-        "replaying the exact leakage carrier was accepted"
-    );
+    // Torii acknowledges an exact still-live signed carrier retry without queueing it,
+    // charging another fee or repeating its effects (specs/private_settlement.md, "Protocol
+    // state machine"). Require that acknowledgment, as the fault restart trial and the
+    // benchmark do: its exact bundle and carrier identity and live heights, the unchanged
+    // fee balance and receipt, and unchanged APS state on every validator.
+    observe_idempotent_finalized_retry(&sponsor, &network, &final_manifest, &submit, &receipt)?;
     ensure!(
         sponsor_nexus_fee_balance(&sponsor)? == fee_after_finalization,
-        "rejected leakage replay charged a third carrier fee"
+        "acknowledged leakage retry charged a third carrier fee"
     );
     ensure!(
         wait_for_identical_receipt(&network, final_manifest.bundle_id)? == receipt,
