@@ -2067,11 +2067,14 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails before any request unless the endpoints are four distinct valid
-    /// committee bases, checked locally; the caller supplies them in
-    /// authenticated roster order. Then fails with fewer than three valid
-    /// endpoint responses or without a cryptographically valid certificate
-    /// when one is returned.
+    /// Fails before any request for a client that is not the manifest sponsor
+    /// or unless the endpoints are four distinct valid committee bases, checked
+    /// locally; the caller supplies them in authenticated roster order. Then
+    /// fails only with fewer than three valid endpoint responses, with an
+    /// observed typed admission refusal when there is one. A reply for another
+    /// bundle or leg, or one carrying a certificate that fails validation, is
+    /// excluded rather than failing the read, so one malformed reply beside
+    /// three valid ones is tolerated.
     pub fn recover_private_settlement_prepare_certificate_v1(
         &self,
         committee_endpoints: &[Url],
@@ -2097,11 +2100,15 @@ impl Client {
     ///
     /// Fails before any request on an invalid barrier, with
     /// [`PrivateSettlementCommitAuthorityError`] for an authority other than the
-    /// one the barrier's catalog assigns to this leg, or unless the endpoints
-    /// are four distinct valid committee bases, checked locally; the caller
-    /// supplies them in authenticated roster order. Then fails with fewer than
-    /// three valid endpoint responses, malformed evidence, or a certified
-    /// statement mismatch with the barrier.
+    /// one the barrier's catalog assigns to this leg, for a client that is not
+    /// the manifest sponsor, or unless the endpoints are four distinct valid
+    /// committee bases, checked locally; the caller supplies them in
+    /// authenticated roster order. Then fails only with fewer than three valid
+    /// endpoint responses, with an observed typed admission refusal when there
+    /// is one. A reply with malformed evidence, a certificate that fails
+    /// validation, or a Prepare QC whose certified statement differs from the
+    /// barrier's is excluded rather than failing the read, so one such reply
+    /// beside three valid ones is tolerated.
     pub fn recover_private_settlement_commit_certificate_v1(
         &self,
         committee_endpoints: &[Url],

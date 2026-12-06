@@ -224,19 +224,22 @@ impl PrivateSettlementPhaseSignerV1 {
     ///
     /// Torii uses this for a Prepare QC handoff past the Prepare deadline and
     /// inside the Commit window: Commit votes are still collected there, and a
-    /// Commit vote needs the member's own durable Prepare QC. Only a certificate
-    /// quorum-equivalent to this leg's certificate in the live registered
-    /// all-Prepare barrier is accepted, while that barrier's complete lock set
-    /// is live at this exact authenticated height. [`Self::persist_certificate`]
-    /// then applies the ordinary checks: this member's own staged record and
-    /// manifest, the expected body, the aggregate signature, expiry, and no
-    /// conflicting certificate. No vote is produced.
+    /// Commit vote needs the member's own durable Prepare QC. A certificate is
+    /// accepted only with the same certified body and authority catalog index
+    /// as this leg's certificate in the live registered all-Prepare barrier,
+    /// from any genuine signer subset or valid alternate encoding, and only
+    /// while that barrier's complete lock set is live at this exact
+    /// authenticated height. [`Self::persist_certificate`] then applies the
+    /// ordinary checks: this member's own staged record and manifest, the
+    /// expected body, the aggregate signature, expiry, and no conflicting
+    /// certificate. No vote is produced.
     ///
     /// # Errors
     ///
     /// Returns the same redacted rejection as [`Self::persist_certificate`],
-    /// also for an unregistered bundle, a certificate other than the registered
-    /// one, or a height other than the State height.
+    /// also for an unregistered bundle, a manifest other than the registered
+    /// one, a certificate whose body or authority catalog index differs from
+    /// the registered certificate's, or a height other than the State height.
     pub fn persist_registered_prepare_certificate(
         &self,
         state: &StateView<'_>,

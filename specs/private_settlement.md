@@ -1013,10 +1013,14 @@ and Finalize carriers through the normal account context. A returned
 `VerifiedPrivateSettlementReceipt` requires successful original Finalize
 input/output under pinned-genesis finality; a query receipt alone is insufficient.
 Read-only resume reauthenticates that original block, including at the final tip.
-Without a local Prepare checkpoint, resume still recognizes a settlement of the
-same exact request by another coordinator: it verifies the Prepare QCs of the
-authenticated Finalize against the retained manifest, deltas and committee
-authorities, then applies the same receipt checks.
+Without a local Prepare checkpoint, resume still recognizes another
+coordinator's settlement of the same final manifest: it verifies the Prepare
+QCs of the authenticated Finalize against the retained manifest, deltas and
+committee authorities, then applies the same receipt checks. Identical
+provisional inputs alone do not give that manifest: it commits to the digest
+of each complete availability certificate, and another coordinator may certify
+availability with a different valid signer subset. Such a settlement is not
+recognized as this request's.
 No plaintext witness or restricted proof/capsule bytes enter its public journal.
 The caller still owns proving and retention of the prepared artifacts. Promotion
 retains the exact availability certificate and attempts every authorized replica;
@@ -1078,8 +1082,12 @@ With the original availability-complete manifest and either an unsigned
 Register or its authenticated rejection, finality must reach **strictly past**
 `h_e` before the sponsor can select Expired. A signed Register of unknown
 outcome also permits Expired strictly past `h_e`, where no Finalize can
-execute. The SDK signs no Register once its locally authenticated height leaves
-fewer than the two inclusion heights admission requires before `h_e`. Only
+execute. The SDK neither builds nor signs a Register once its locally
+authenticated height leaves fewer than the two inclusion heights admission
+requires before `h_e`. A Register built and journaled before then and resumed
+after it is checked again at signing, so it gains no identity. A stale local
+height can only under-report; a Register signed then stays subject to the
+unknown-outcome rule above. Only
 successful Abort execution verified under
 global finality releases the original reservations. A settled bundle returns
 its authenticated settlement. The block-start sweep, a height, a missing receipt
