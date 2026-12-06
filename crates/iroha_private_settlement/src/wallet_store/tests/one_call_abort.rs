@@ -54,6 +54,7 @@ use std::{
 
 mod committee;
 mod leg_evidence;
+mod register_limit;
 const EXPIRY: u64 = 5;
 
 fn open_wallet(path: &Path) -> FilePrivateSettlementWallet {
@@ -172,6 +173,8 @@ struct IncludedCarrier {
     reason: Option<PrivateSettlementAbortReasonV1>,
     finalize: bool,
     rejected: bool,
+    // The canonical signed frame admission measures.
+    frame_bytes: u64,
 }
 
 struct Ledger {
@@ -225,6 +228,11 @@ impl Ledger {
             (&register.barrier.manifest, None)
         };
         transaction.verify_signature()?;
+        let frame_bytes = SignedTransaction::canonical_frame_len_from_wire_len_v1(
+            transaction.encode_wire_v1()?.len(),
+        )
+        .and_then(|frame| u64::try_from(frame).ok())
+        .expect("the carrier frame length fits u64");
         assert_eq!(transaction.authority(), &manifest.sponsor);
         assert_eq!(
             transaction.fee_payment_intent(),
@@ -309,6 +317,7 @@ impl Ledger {
             reason,
             finalize: finalize.is_some(),
             rejected,
+            frame_bytes,
         });
         Ok(())
     }
