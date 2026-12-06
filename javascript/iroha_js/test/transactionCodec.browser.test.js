@@ -8,8 +8,10 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { AccountAddress } from "../src/address.js";
 import { blake2b256 } from "../src/blake2b.js";
 import { CRYPTO_ALGORITHMS } from "../src/cryptoAlgorithms.js";
+import { buildTransferAssetInstruction } from "../src/instructionBuilders.js";
 import { getNativeBinding } from "../src/native.js";
 import { NetworkId } from "../src/networkId.js";
+import { buildTransactionPayload } from "../src/transaction.js";
 import {
   BrowserTransactionCodecError,
   browserSignedTransactionHashHex,
@@ -503,7 +505,10 @@ for (const algorithm of Object.values(CRYPTO_ALGORITHMS)) {
     const authority = AccountAddress.fromAccount({ algorithm, publicKey }).toI105(753);
     const input = sampleInput({ authority, sourceAssetHoldingId: `${ASSET_DEFINITION}#${authority}` });
     const payloadBytes = buildBrowserTransferPayload(input);
-    const payload = nativeBuild(input);
+    const payload = buildTransactionPayload({
+      ...input,
+      instructions: [buildTransferAssetInstruction(input)],
+    });
     assert.deepEqual(payloadBytes, Buffer.from(payload.payloadBytes));
     const payloadHashHex = browserTransactionPayloadHashHex(payloadBytes, input.networkPrefix);
     assert.equal(payloadHashHex, Buffer.from(payload.payloadHash).toString("hex"));

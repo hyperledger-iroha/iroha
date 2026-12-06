@@ -2922,7 +2922,7 @@ function validateBrowserTransactionSignable(
   const signingPublicKey = bytes(
     signable.signingPublicKey,
     SIGNABLE_PUBLIC_KEY_CONTEXT,
-    { hex: true, maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
+    { hex: true, maxBytes: authority.publicKey.length },
   );
   if (signingPublicKey.length !== authority.publicKey.length) {
     fail(INVALID_PUBLIC_KEY, "signable.signingPublicKey length does not match its controller");
@@ -2967,7 +2967,7 @@ function validateBrowserTransactionSignable(
     const expectedPublicKey = bytes(
       constraints.signingPublicKey,
       "signable constraints.signingPublicKey",
-      { hex: true, maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
+      { hex: true, maxBytes: authority.publicKey.length },
     );
     if (expectedPublicKey.length !== authority.publicKey.length || !expectedPublicKey.equals(signingPublicKey)) {
       fail(
@@ -3051,7 +3051,7 @@ function finalizeBrowserTransaction(
   }
   const publicKey = bytes(signingPublicKey, FIELD_SIGNING_PUBLIC_KEY, {
     hex: true,
-    maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES,
+    maxBytes: authority.publicKey.length,
   });
   if (publicKey.length !== authority.publicKey.length) {
     fail(INVALID_PUBLIC_KEY, "signingPublicKey length does not match its controller");
@@ -3060,7 +3060,7 @@ function finalizeBrowserTransaction(
     const assertedPublicKey = bytes(
       signable.signingPublicKey,
       SIGNABLE_PUBLIC_KEY_CONTEXT,
-      { hex: true, maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
+      { hex: true, maxBytes: authority.publicKey.length },
     );
     if (assertedPublicKey.length !== authority.publicKey.length || !assertedPublicKey.equals(publicKey)) {
       fail(
@@ -3138,11 +3138,11 @@ export function finalizeBrowserExecutableBatchTransaction(
 }
 
 /**
- * Compute the canonical pipeline hash of a versioned SignedTransaction's intent.
+ * Read the signed envelope before interpreting its payload under a specific admission policy.
  * @param {ArrayBufferView | ArrayBuffer | Buffer} signedTransaction
- * @returns {string}
+ * @returns {{payload: Buffer, signatureLength: number}}
  */
-function signedTransactionPayload(signedTransaction, format = "versioned") {
+function signedTransactionParts(signedTransaction, format = "versioned") {
   const versioned = bytes(signedTransaction, "signedTransaction", {
     maxBytes: MAX_EXECUTION_SIGNED_TRANSACTION_BYTES,
   });
@@ -3180,19 +3180,20 @@ function signedTransactionPayload(signedTransaction, format = "versioned") {
       "signedTransaction is not a supported single-signature external transaction",
     );
   }
-  const fields = new Reader(payload, "transaction payload");
-  fields.readField("domain");
-  const controller = validateAccountArchive(fields.readField(FIELD_AUTHORITY), "transaction payload.authority");
-  if (rawSignature.length !== connectSignatureSuite(controller[0]).signatureLength) {
+  return { payload, signatureLength: rawSignature.length };
+}
+
+function requireSignedTransactionSignatureLength(signatureLength, authority) {
+  if (signatureLength !== connectSignatureLength(authority.algorithm)) {
     fail(MALFORMED_SIGNED_TRANSACTION, "signed transaction signature length does not match its controller");
   }
-  return payload;
 }
 
 /** @internal Exact Transfer::Asset hash for the transfer-only Nexus contract. */
 export function _browserSignedTransferTransactionHashHex(signedTransaction, networkPrefix) {
-  const payload = signedTransactionPayload(signedTransaction);
-  validateTransactionPayload(payload, null, null, networkPrefix);
+  const { payload, signatureLength } = signedTransactionParts(signedTransaction);
+  const authority = validateTransactionPayload(payload, null, null, networkPrefix);
+  requireSignedTransactionSignatureLength(signatureLength, authority);
   return transactionHashFromPayload(payload).toString(HEX_ENCODING);
 }
 
@@ -3205,10 +3206,11 @@ export function browserSignedTransactionHashHex(signedTransaction, networkPrefix
 }
 
 function signedTransactionHashHexWithLayout(signedTransaction, networkPrefix, format) {
-  const payload = signedTransactionPayload(signedTransaction, format);
+  const { payload, signatureLength } = signedTransactionParts(signedTransaction, format);
   let transferError;
+  let authority;
   try {
-    validateTransactionPayload(payload, null, null, networkPrefix);
+    authority = validateTransactionPayload(payload, null, null, networkPrefix);
   } catch (error) {
     transferError = error;
     if (getNoritoWireLayout() === "dense") {
@@ -3217,7 +3219,7 @@ function signedTransactionHashHexWithLayout(signedTransaction, networkPrefix, fo
       fail(MALFORMED_SIGNED_TRANSACTION, `dense signedTransaction must be a supported transfer (${error.message})`);
     }
     try {
-      validateInstructionTransactionPayload(payload, null, null, networkPrefix);
+      authority = validateInstructionTransactionPayload(payload, null, null, networkPrefix);
     } catch (instructionError) {
       const boundsError = [transferError, instructionError].find(
         (error) =>
@@ -3233,6 +3235,7 @@ function signedTransactionHashHexWithLayout(signedTransaction, networkPrefix, fo
       );
     }
   }
+  requireSignedTransactionSignatureLength(signatureLength, authority);
   return transactionHashFromPayload(payload).toString(HEX_ENCODING);
 }
 

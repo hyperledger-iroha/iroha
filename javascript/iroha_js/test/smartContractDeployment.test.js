@@ -246,14 +246,21 @@ test("deployment instruction transactions are locally signed and verified", asyn
     creationTimeMs: 123_456,
     nonce: 1,
   });
-  const signable = validateBrowserInstructionTransactionSignable({
+  const unsigned = {
     networkId: NETWORK_ID,
     networkPrefix: 753,
     payloadBytes,
     payloadHashHex: browserTransactionPayloadHashHex(payloadBytes, 753),
     authority: AUTHORITY,
     signingPublicKey: PUBLIC_KEY,
-    signatureAlgorithm: "0",
+  };
+  assert.throws(
+    () => validateBrowserInstructionTransactionSignable({ ...unsigned, signatureAlgorithm: "0" }),
+    { code: "unsupported_algorithm" },
+  );
+  const signable = validateBrowserInstructionTransactionSignable({
+    ...unsigned,
+    signatureAlgorithm: "ed25519",
   });
   assert.equal(signable.signatureAlgorithm, "ed25519");
   const signature = Buffer.from(
