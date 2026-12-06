@@ -4669,22 +4669,84 @@ impl Kura {
         )
     }
 
-    // Both physical owners use this sole stable no-follow read and metadata walk.
-    // The allocator supplies exactly one initialized fixed extent before body I/O.
-    fn read_regular_sidecar_snapshot_into<F, A, B>(
+    /// For a marker directly inside the store, a full canonical walk of the leaf
+    /// checks every parent component as well. Use that observation only when the
+    /// *bytes* of the entire absolute pathname match, including on case-folding
+    /// volumes. The caller handles other spellings with the general namespace walk.
+    #[cfg(unix)]
+    fn observe_canonical_marker(
+        directory: &Path,
+        path: &Path,
+    ) -> Result<Option<StableSidecarMetadata>> {
+        use std::os::unix::fs::MetadataExt as _;
+        let before = match secure_file_metadata::from_path(directory) {
+            Ok(metadata) if metadata.is_dir() => metadata,
+            Ok(_) => {
+                return Err(Error::IO(
+                    std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "sidecar directory is not a direct directory",
+                    ),
+                    directory.to_owned(),
+                ));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::IO(error, directory.to_owned())),
+        };
+        // Report a parent's resolution failure at the directory, as the general
+        // walk does. Even a transient leaf error still fails this observation.
+        let leaf_error = |error| match std::fs::canonicalize(directory) {
+            Err(parent_error) => Error::IO(parent_error, directory.to_owned()),
+            Ok(_) => Error::IO(error, path.to_owned()),
+        };
+        let file = match secure_file_metadata::from_path(path) {
+            Ok(metadata) if metadata.is_file() && Self::sidecar_is_single_link(&metadata) => {
+                metadata
+            }
+            Ok(_) => {
+                return Err(leaf_error(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "sidecar path is not a single-link regular file",
+                )));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(leaf_error(error)),
+        };
+        // A file mounted on a different volume can have its own canonical
+        // mount spelling. Only infer the parent's spelling on the same volume.
+        if before.dev() != file.dev() {
+            return Ok(None);
+        }
+        let canonical_path = std::fs::canonicalize(path).map_err(leaf_error)?;
+        if canonical_path.as_os_str() != path.as_os_str() {
+            return Ok(None);
+        }
+        let current = secure_file_metadata::from_path(directory)
+            .map_err(|error| Error::IO(error, directory.to_owned()))?;
+        if !current.is_dir()
+            || current.file_type().is_symlink()
+            || !Self::sidecar_directory_binding_unchanged(&before, &current)
+        {
+            return Err(Error::IO(
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "commit marker directory changed during observation",
+                ),
+                directory.to_owned(),
+            ));
+        }
+        Ok(Some(StableSidecarMetadata {
+            canonical_path,
+            file,
+            directory: current,
+        }))
+    }
+
+    fn admit_regular_sidecar_metadata(
         store_root: &Path,
         path: &Path,
         expected_directory: &Path,
-        byte_limit: usize,
-        original: &mut Option<StableSidecarMetadata>,
-        after_admission: F,
-        allocate: A,
-    ) -> Result<Option<StableSidecarRead<B>>>
-    where
-        F: FnOnce(),
-        A: FnOnce(usize) -> Result<B>,
-        B: AsRef<[u8]> + AsMut<[u8]>,
-    {
+    ) -> Result<Option<StableSidecarMetadata>> {
         let directory_before =
             Self::canonical_sidecar_directory_for(store_root, expected_directory)?;
         let Some(metadata) =
@@ -4710,6 +4772,49 @@ impl Kura {
                 path.to_path_buf(),
             ));
         }
+        Ok(Some(metadata))
+    }
+
+    // Both physical owners use this sole stable no-follow read and metadata walk.
+    // The allocator supplies exactly one initialized fixed extent before body I/O.
+    fn read_regular_sidecar_snapshot_into<F, A, B>(
+        store_root: &Path,
+        path: &Path,
+        expected_directory: &Path,
+        byte_limit: usize,
+        original: &mut Option<StableSidecarMetadata>,
+        after_admission: F,
+        allocate: A,
+    ) -> Result<Option<StableSidecarRead<B>>>
+    where
+        F: FnOnce(),
+        A: FnOnce(usize) -> Result<B>,
+        B: AsRef<[u8]> + AsMut<[u8]>,
+    {
+        let observe_marker = || {
+            #[cfg(unix)]
+            if store_root.as_os_str() == expected_directory.as_os_str()
+                && path
+                    .parent()
+                    .is_some_and(|parent| parent.as_os_str() == expected_directory.as_os_str())
+                && path.file_name() == Some(std::ffi::OsStr::new(COUNT_FILE_NAME))
+                && path.is_absolute()
+            {
+                return Self::observe_canonical_marker(expected_directory, path);
+            }
+            Ok::<Option<StableSidecarMetadata>, Error>(None)
+        };
+        let metadata = match observe_marker()? {
+            Some(metadata) => metadata,
+            None => {
+                let Some(metadata) =
+                    Self::admit_regular_sidecar_metadata(store_root, path, expected_directory)?
+                else {
+                    return Ok(None);
+                };
+                metadata
+            }
+        };
         if metadata.file.len() > u64::try_from(byte_limit)? {
             return Err(Error::IO(
                 std::io::Error::new(
@@ -4778,14 +4883,16 @@ impl Kura {
         }
         let opened_after = secure_file_metadata::from_file(&file)
             .map_err(|err| Error::IO(err, path.to_path_buf()))?;
-        let path_after = Self::regular_sidecar_metadata_for(store_root, path, expected_directory)?;
+        let path_after = match observe_marker()? {
+            Some(metadata) => Some(metadata),
+            None => Self::regular_sidecar_metadata_for(store_root, path, expected_directory)?,
+        };
         if bytes.as_ref().len() > byte_limit
             || u64::try_from(bytes.as_ref().len())? != metadata.file.len()
             || !Self::sidecar_file_metadata_unchanged(&metadata.file, &opened_after)
-            || !path_after.as_ref().is_some_and(|after| {
-                Self::stable_sidecar_file_binding_unchanged(metadata, after)
-                    && Self::sidecar_metadata_same_object(&directory_before, &after.directory)
-            })
+            || !path_after
+                .as_ref()
+                .is_some_and(|after| Self::stable_sidecar_file_binding_unchanged(metadata, after))
         {
             return Err(Error::IO(
                 std::io::Error::new(
