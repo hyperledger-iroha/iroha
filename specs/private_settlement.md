@@ -1166,7 +1166,18 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    before returning its Prepare vote. The gates that read only public state and
    the leg's own bytes run first, with keyed reads of exactly the leg's two
    nullifiers and three output commitments; the native proof verifier runs last,
-   so a stale or replayed leg is refused without its cost.
+   so a stale or replayed leg is refused without its cost. A native verifier
+   that stops on a local resource limit, such as a failed allocation, or on a
+   local invariant or profile fault has not judged the leg: the vote route
+   answers as the share route does, 503 `private_settlement_overloaded` with
+   `Retry-After: 1` or 503 `private_settlement_service_unavailable`. It signs
+   no vote and stages nothing, and the committee keeps no verdict, so a later
+   vote request for the same leg verifies again. Because the verifier runs
+   last, these two classes tell the authenticated sponsor only that its
+   request reached proof verification. Every other failure of these checks
+   answers the uniform 400 `private_settlement_phase_rejected`; that includes
+   a local persistence failure while the leg is read or staged, which this
+   release does not separate from a refusal.
 4. The coordinator selects the canonical lowest exact three valid votes and
    hands the resulting Prepare QC to every successfully staged responder;
    three exact acknowledgements from distinct configured members complete the
@@ -1443,8 +1454,9 @@ No request waits for a permit. A worker panic or cancellation answers 503
 `private_settlement_service_unavailable`. The share route gives the same 503
 `private_settlement_overloaded` answer and hint when its native proof
 verifier stops on a local resource limit (step 4 of
-`admit_private_settlement_provisional_upload_v1`), so the SDK retries it as
-it retries a shed request.
+`admit_private_settlement_provisional_upload_v1`), and so does the
+Prepare-vote route (step 3 of "Protocol state machine"), so the SDK retries it
+as it retries a shed request.
 
 The permits bound admitted jobs, not all work a request causes. Before a
 permit is taken:

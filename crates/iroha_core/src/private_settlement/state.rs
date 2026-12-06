@@ -14,7 +14,8 @@ use crate::private_settlement::global_state::PrivateSettlementPoolKeyExtV1 as _;
 use crate::{
     privacy_engines::{
         atomic_private_settlement::{
-            atomic_private_settlement_program_id_v1, verify_atomic_private_settlement_v1,
+            AtomicPrivateSettlementProofErrorV1, atomic_private_settlement_program_id_v1,
+            verify_atomic_private_settlement_v1,
         },
         proof_managed_accumulator::{
             append_proof_managed_commitments_v1, build_proof_managed_frontier_v1,
@@ -944,9 +945,35 @@ pub fn validate_private_settlement_leg_v1(
                 current_height,
                 &payload.proof,
             )
-            .map_err(|_| PrivateSettlementStateErrorV1::Proof)
         },
     )
+}
+
+/// Class of a native verifier failure on the committee path.
+///
+/// Classification only: every failure stays a failure. A public relation
+/// failure and a proof that does not verify are the proof refusal. A local
+/// resource limit and a local invariant or profile fault have not judged the
+/// proof and keep their own classes, as on the share-admission route, so the
+/// committee does not answer them as a refusal of the leg.
+fn private_settlement_proof_error_v1(
+    error: AtomicPrivateSettlementProofErrorV1,
+) -> PrivateSettlementStateErrorV1 {
+    match error {
+        AtomicPrivateSettlementProofErrorV1::Relation(_)
+        | AtomicPrivateSettlementProofErrorV1::InvalidProof => PrivateSettlementStateErrorV1::Proof,
+        AtomicPrivateSettlementProofErrorV1::ResourceLimit => {
+            PrivateSettlementStateErrorV1::ProofResourceLimit
+        }
+        // The verifier draws no entropy and never self-verifies; these come
+        // only from proving and would be local faults here.
+        AtomicPrivateSettlementProofErrorV1::ProverInvariant
+        | AtomicPrivateSettlementProofErrorV1::SelfVerification
+        | AtomicPrivateSettlementProofErrorV1::RandomnessUnavailable
+        | AtomicPrivateSettlementProofErrorV1::UnhealthyRandomness => {
+            PrivateSettlementStateErrorV1::ProofFault
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -964,7 +991,7 @@ fn validate_private_settlement_leg_with_proof_verifier_v1<F>(
     verify_proof: F,
 ) -> Result<ValidatedPrivateSettlementLegV1, PrivateSettlementStateErrorV1>
 where
-    F: FnOnce() -> Result<(), PrivateSettlementStateErrorV1>,
+    F: FnOnce() -> Result<(), AtomicPrivateSettlementProofErrorV1>,
 {
     pool_state.validate()?;
     pool_governance.validate_against_policy_at(policy, manifest.authority_context_height)?;
@@ -1016,7 +1043,7 @@ where
     // Every gate above reads only public state and the leg's own bytes. The native
     // proof verifier runs last, so a stale, replayed or misrouted leg is refused
     // without its cost. No verified leg is returned unless it has succeeded.
-    verify_proof()?;
+    verify_proof().map_err(private_settlement_proof_error_v1)?;
     let manifest_digest = manifest
         .manifest_digest()
         .map_err(|_| PrivateSettlementStateErrorV1::CanonicalEncoding)?;
@@ -1050,7 +1077,8 @@ where
 /// Run every committee state gate with a caller-observed stand-in for the STARK verifier.
 ///
 /// This test-only seam lets a test see whether, and how often, a leg reaches
-/// proof verification.
+/// proof verification. The stand-in returns what the native verifier returns,
+/// and its result takes the same classification as the real verifier's.
 pub fn validate_private_settlement_leg_with_proof_probe_for_test_v1<F>(
     manifest: &AtomicPrivateSettlementV1,
     payload: &PrivateSettlementLegPayloadV1,
@@ -1065,7 +1093,7 @@ pub fn validate_private_settlement_leg_with_proof_probe_for_test_v1<F>(
     verify_proof: F,
 ) -> Result<ValidatedPrivateSettlementLegV1, PrivateSettlementStateErrorV1>
 where
-    F: FnOnce() -> Result<(), PrivateSettlementStateErrorV1>,
+    F: FnOnce() -> Result<(), AtomicPrivateSettlementProofErrorV1>,
 {
     validate_private_settlement_leg_with_proof_verifier_v1(
         manifest,
@@ -1173,6 +1201,14 @@ pub enum PrivateSettlementStateErrorV1 {
     /// Settlement-only proof verification failed.
     #[error("private-settlement proof verification failed")]
     Proof,
+    /// The native proof verifier ran out of a local resource, such as a
+    /// failed allocation, before it judged the proof.
+    #[error("private-settlement proof verification ran out of a local resource")]
+    ProofResourceLimit,
+    /// The native proof verifier stopped on a local invariant or profile fault
+    /// before it judged the proof.
+    #[error("private-settlement proof verification stopped on a local fault")]
+    ProofFault,
     /// The supplied parent root or route differs from authoritative pool state.
     #[error("private-settlement parent pool head is stale")]
     ParentHeadMismatch,

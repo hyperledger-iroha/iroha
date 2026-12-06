@@ -25,12 +25,13 @@ use iroha_core::private_settlement::sidecar_store::{
 };
 use iroha_core::private_settlement::{
     PrivateSettlementAvailabilityErrorV1, PrivateSettlementAvailabilitySignerV1,
-    PrivateSettlementFileSidecarStoreV1, PrivateSettlementPhaseErrorV1,
-    PrivateSettlementPhaseSignerV1, PrivateSettlementReconciliationCandidateV1,
-    PrivateSettlementReconciliationOutcomeV1, PrivateSettlementRestrictedSidecarV1,
-    PrivateSettlementSidecarLifecycleV1, PrivateSettlementSidecarStoreConfigV1,
-    PrivateSettlementSidecarStoreErrorV1, PrivateSettlementSidecarStoreOutcomeV1,
-    fetch_private_settlement_auditor_view_v1, validate_private_settlement_committee_authority_v1,
+    PrivateSettlementCommitteeErrorV1, PrivateSettlementFileSidecarStoreV1,
+    PrivateSettlementPhaseErrorV1, PrivateSettlementPhaseSignerV1,
+    PrivateSettlementReconciliationCandidateV1, PrivateSettlementReconciliationOutcomeV1,
+    PrivateSettlementRestrictedSidecarV1, PrivateSettlementSidecarLifecycleV1,
+    PrivateSettlementSidecarStoreConfigV1, PrivateSettlementSidecarStoreErrorV1,
+    PrivateSettlementSidecarStoreOutcomeV1, fetch_private_settlement_auditor_view_v1,
+    validate_private_settlement_committee_authority_v1,
 };
 use iroha_core::state::{StateReadOnly as _, StorageReadOnly as _, WorldReadOnly as _};
 use iroha_crypto::{Hash, PublicKey};
@@ -1649,6 +1650,25 @@ fn map_phase_error(_: PrivateSettlementPhaseErrorV1) -> Response {
     error_response(StatusCode::BAD_REQUEST, "private_settlement_phase_rejected")
 }
 
+/// The Prepare-vote answer. A refusal is the uniform phase rejection. A
+/// native proof verifier that stopped before it judged the proof is answered
+/// as on the share route; no vote was signed and nothing was staged, so a
+/// later vote request for the same leg verifies again.
+fn map_prepare_vote_error(error: PrivateSettlementCommitteeErrorV1) -> Response {
+    match error {
+        PrivateSettlementCommitteeErrorV1::Rejected => {
+            map_phase_error(PrivateSettlementPhaseErrorV1)
+        }
+        PrivateSettlementCommitteeErrorV1::VerifierResourceLimit => {
+            PrivateSettlementSheddingV1::Overloaded.response()
+        }
+        PrivateSettlementCommitteeErrorV1::VerifierFault => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "private_settlement_service_unavailable",
+        ),
+    }
+}
+
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
@@ -2433,7 +2453,7 @@ pub async fn handler_prepare_vote(
                         payload_digest,
                         height,
                     )
-                    .map_err(map_phase_error)
+                    .map_err(map_prepare_vote_error)
             },
         )
         .await
@@ -4055,13 +4075,14 @@ mod tests {
     /// nested as in the router builder (the UTF-8 media-type normalization
     /// wraps the typed error contract), so status, headers and body reach the
     /// SDK as they leave Torii. It logs each response's status and
-    /// `Retry-After` header.
+    /// `Retry-After` header, and the `code` of each JSON error envelope.
     #[cfg(feature = "app_api")]
     #[derive(Debug)]
     struct MountedRouterTransportV1 {
         router: axum::Router,
         runtime: tokio::runtime::Runtime,
         served: std::sync::Mutex<Vec<(StatusCode, Option<String>)>>,
+        codes: std::sync::Mutex<Vec<Option<String>>>,
     }
 
     #[cfg(feature = "app_api")]
@@ -4081,6 +4102,7 @@ mod tests {
                     .build()
                     .expect("router runtime"),
                 served: std::sync::Mutex::new(Vec::new()),
+                codes: std::sync::Mutex::new(Vec::new()),
             })
         }
 
@@ -4111,11 +4133,19 @@ mod tests {
                 .lock()
                 .expect("served log")
                 .push((parts.status, retry_after));
+            self.codes.lock().expect("code log").push(
+                crate::decode_error_envelope(&body, crate::ResponseFormat::Json)
+                    .map(|envelope| envelope.code().to_owned()),
+            );
             Ok(axum::http::Response::from_parts(parts, body))
         }
 
         fn served(&self) -> Vec<(StatusCode, Option<String>)> {
             self.served.lock().expect("served log").clone()
+        }
+
+        fn codes(&self) -> Vec<Option<String>> {
+            self.codes.lock().expect("code log").clone()
         }
     }
 
@@ -4252,6 +4282,94 @@ mod tests {
             vec![(StatusCode::SERVICE_UNAVAILABLE, hint); 4],
             "the public layer's hint on a service error does not make it retryable"
         );
+    }
+
+    /// The Prepare-vote route's answer to one committee error, as one SDK
+    /// vote request sees it: the error, and each response's status, hint and
+    /// code.
+    #[cfg(feature = "app_api")]
+    fn mounted_prepare_vote_refusal_v1(
+        error: PrivateSettlementCommitteeErrorV1,
+    ) -> (
+        eyre::Report,
+        Vec<(StatusCode, Option<String>)>,
+        Vec<Option<String>>,
+    ) {
+        let transport = MountedRouterTransportV1::new(axum::Router::new().route(
+            "/v1/nexus/private-settlements/phases/prepare-votes",
+            axum::routing::post(move || async move { map_prepare_vote_error(error) }),
+        ));
+        let (client, network_id, account) = mounted_sdk_client_v1(&transport);
+        let (manifest, _) =
+            iroha_test_samples::private_settlement::finalization_manifest_v1(&network_id, &account);
+        let (authority, _) = iroha_test_samples::private_settlement::finalization_authority_v1(
+            manifest.legs[0].route,
+            0,
+        );
+        let failure = client
+            .request_private_settlement_prepare_vote_v1(
+                &mounted_committee_endpoints_v1()[0],
+                &manifest,
+                manifest.legs[0].payload_digest,
+                &authority,
+            )
+            .expect_err("the member refuses the vote");
+        (failure, transport.served(), transport.codes())
+    }
+
+    /// A Prepare verifier that stops on a local resource limit or a local
+    /// fault has not judged the leg, so the vote route answers as the share
+    /// route does: the overload refusal, which the SDK's vote request resends
+    /// twice on its one-second hint before it reports it typed, or the
+    /// service error, which it sends once. A refusal stays the uniform 400
+    /// `private_settlement_phase_rejected`, sent once. The committee errors
+    /// are the ones `prepare_vote` returns for those verifier results.
+    #[cfg(feature = "app_api")]
+    #[test]
+    fn prepare_vote_verifier_stops_are_answered_as_on_the_share_route() {
+        use iroha::client::PrivateSettlementAdmissionError;
+
+        let hint = Some("1".to_owned());
+        let code = |code: &str| Some(code.to_owned());
+        let (failure, served, codes) = mounted_prepare_vote_refusal_v1(
+            PrivateSettlementCommitteeErrorV1::VerifierResourceLimit,
+        );
+        assert_eq!(
+            failure.downcast_ref::<PrivateSettlementAdmissionError>(),
+            Some(&PrivateSettlementAdmissionError::Overloaded {
+                retry_after: Some(std::time::Duration::from_secs(1))
+            })
+        );
+        assert_eq!(
+            served,
+            vec![(StatusCode::SERVICE_UNAVAILABLE, hint.clone()); 3],
+            "one vote request and two resends on the hint"
+        );
+        assert_eq!(codes, vec![code("private_settlement_overloaded"); 3]);
+
+        let (failure, served, codes) =
+            mounted_prepare_vote_refusal_v1(PrivateSettlementCommitteeErrorV1::VerifierFault);
+        assert!(
+            failure
+                .downcast_ref::<PrivateSettlementAdmissionError>()
+                .is_none()
+        );
+        assert_eq!(
+            served,
+            vec![(StatusCode::SERVICE_UNAVAILABLE, hint)],
+            "the public layer's hint on a service error does not make it retryable"
+        );
+        assert_eq!(codes, vec![code("private_settlement_service_unavailable")]);
+
+        let (failure, served, codes) =
+            mounted_prepare_vote_refusal_v1(PrivateSettlementCommitteeErrorV1::Rejected);
+        assert!(
+            failure
+                .downcast_ref::<PrivateSettlementAdmissionError>()
+                .is_none()
+        );
+        assert_eq!(served, vec![(StatusCode::BAD_REQUEST, None)]);
+        assert_eq!(codes, vec![code("private_settlement_phase_rejected")]);
     }
 
     /// The handler-level refusal table is not the wire: the public response

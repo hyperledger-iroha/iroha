@@ -6,7 +6,7 @@
 //! a locally durable Prepare QC and never writes world state.
 
 use super::{
-    committee::prepare_private_settlement_leg_v1,
+    committee::{PrivateSettlementCommitteeErrorV1, prepare_private_settlement_leg_v1},
     global_state::{
         PrivateSettlementLockLookupV1, PrivateSettlementStagedLockKeyV1,
         PrivateSettlementStagedLockRecordV1,
@@ -29,6 +29,9 @@ use std::fmt;
 use thiserror::Error;
 
 /// Uniform redacted failure for operational participant-phase requests.
+///
+/// The Prepare vote returns [`PrivateSettlementCommitteeErrorV1`] instead,
+/// which keeps the class of a proof verifier that stopped before judging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 #[error("private-settlement phase request rejected")]
 pub struct PrivateSettlementPhaseErrorV1;
@@ -73,8 +76,15 @@ impl PrivateSettlementPhaseSignerV1 {
     ///
     /// # Errors
     ///
-    /// Returns one redacted rejection for any request, WSV, proof, audit,
-    /// availability, committee-membership, or persistence failure.
+    /// Returns [`PrivateSettlementCommitteeErrorV1::Rejected`], one redacted
+    /// rejection, for any request, WSV, proof, audit, availability,
+    /// committee-membership, or persistence failure. A native proof verifier
+    /// that stopped on a local resource limit or a local invariant or profile
+    /// fault before it judged the proof returns
+    /// [`PrivateSettlementCommitteeErrorV1::VerifierResourceLimit`] or
+    /// [`PrivateSettlementCommitteeErrorV1::VerifierFault`]. No vote is signed
+    /// on any error, and a verifier stop stages nothing, so a later request
+    /// for the same leg verifies again.
     pub fn prepare_vote(
         &self,
         state: &StateView<'_>,
@@ -82,18 +92,18 @@ impl PrivateSettlementPhaseSignerV1 {
         manifest: &AtomicPrivateSettlementV1,
         payload_digest: Hash,
         authoritative_height: u64,
-    ) -> Result<PrivateSettlementPhaseVoteV1, PrivateSettlementPhaseErrorV1> {
+    ) -> Result<PrivateSettlementPhaseVoteV1, PrivateSettlementCommitteeErrorV1> {
         manifest
             .validate()
-            .map_err(|_| PrivateSettlementPhaseErrorV1)?;
-        let state_height =
-            u64::try_from(state.height()).map_err(|_| PrivateSettlementPhaseErrorV1)?;
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
+        let state_height = u64::try_from(state.height())
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
         if state_height != authoritative_height
             || manifest.network_id != state.network_id
             || authoritative_height < manifest.authority_context_height
             || authoritative_height > manifest.expiry_height
         {
-            return Err(PrivateSettlementPhaseErrorV1);
+            return Err(PrivateSettlementCommitteeErrorV1::Rejected);
         }
         let (_, authority) = store
             .validate_phase_manifest(
@@ -102,13 +112,15 @@ impl PrivateSettlementPhaseSignerV1 {
                 manifest,
                 authoritative_height,
             )
-            .map_err(|_| PrivateSettlementPhaseErrorV1)?;
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
         validate_private_settlement_committee_authority_v1(
             state,
             manifest.authority_context_height,
             &authority,
         )
-        .map_err(|_| PrivateSettlementPhaseErrorV1)?;
+        .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
+        // The committee error passes through unchanged: its verifier classes
+        // say only that the request reached proof verification.
         let body = prepare_private_settlement_leg_v1(
             state,
             store,
@@ -116,18 +128,18 @@ impl PrivateSettlementPhaseSignerV1 {
             &self.peer_id,
             *state.network_id.as_bytes(),
             authoritative_height,
-        )
-        .map_err(|_| PrivateSettlementPhaseErrorV1)?;
+        )?;
         let manifest_digest = manifest
             .manifest_digest()
-            .map_err(|_| PrivateSettlementPhaseErrorV1)?;
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
         if body.phase != PrivateSettlementPhaseV1::Prepare
             || body.bundle_id != manifest.bundle_id
             || body.manifest_digest != manifest_digest
         {
-            return Err(PrivateSettlementPhaseErrorV1);
+            return Err(PrivateSettlementCommitteeErrorV1::Rejected);
         }
         self.sign(body)
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)
     }
 
     /// Verify the all-Prepare certified-body identity and local durable Prepare QC before Commit.

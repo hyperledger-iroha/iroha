@@ -9,10 +9,11 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PrivateSettlementAdmissionError {
     /// The replica is out of capacity for now. Either all permits for the
-    /// request class are occupied, or, on an availability-share upload that
-    /// already holds its permits, the native proof verifier ran out of a local
-    /// resource before judging the proof. Neither cause judges the request, and
-    /// not every such refusal means the permits were saturated.
+    /// request class are occupied, or, on an availability-share upload or a
+    /// Prepare-vote request that already holds its permits, the native proof
+    /// verifier ran out of a local resource before judging the proof. Neither
+    /// cause judges the request, and not every such refusal means the permits
+    /// were saturated.
     #[error("private_settlement_overloaded")]
     Overloaded {
         /// Unambiguous server delay, when supplied.
