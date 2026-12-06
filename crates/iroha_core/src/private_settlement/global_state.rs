@@ -643,6 +643,10 @@ pub(crate) fn pool_head_lock_range_v1(
 
 /// Derive owner cardinalities from actual rows, independently of the manifest's expected keys.
 /// A resource with a missing bundle row still contributes to its owner's count.
+#[expect(
+    clippy::zero_sized_map_values,
+    reason = "Current and undo generations rebuild the unit-valued expiry Storage through its map API"
+)]
 pub(crate) fn rebuild_private_settlement_lock_indexes_v1(
     staged_locks: &impl StorageReadOnly<
         PrivateSettlementStagedLockKeyV1,
