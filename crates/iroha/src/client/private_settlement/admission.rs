@@ -8,7 +8,7 @@ use std::time::Instant;
 /// A refusal gives no authority over a carrier or wallet reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PrivateSettlementAdmissionError {
-    /// The replica is temporarily out of capacity. Either all permits for the
+    /// The replica is out of capacity for now. Either all permits for the
     /// request class are occupied, or, on an availability-share upload that
     /// already holds its permits, the native proof verifier ran out of a local
     /// resource before judging the proof. Neither cause judges the request, and
