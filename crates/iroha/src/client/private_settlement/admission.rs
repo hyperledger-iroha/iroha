@@ -8,7 +8,11 @@ use std::time::Instant;
 /// A refusal gives no authority over a carrier or wallet reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PrivateSettlementAdmissionError {
-    /// All permits for the request class are occupied.
+    /// The replica is temporarily out of capacity. Either all permits for the
+    /// request class are occupied, or, on an availability-share upload that
+    /// already holds its permits, the native proof verifier ran out of a local
+    /// resource before judging the proof. Neither cause judges the request, and
+    /// not every such refusal means the permits were saturated.
     #[error("private_settlement_overloaded")]
     Overloaded {
         /// Unambiguous server delay, when supplied.

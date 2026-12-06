@@ -131,7 +131,9 @@ pub fn admit_private_settlement_provisional_upload_v1<'store>(
 /// seen: committed state is read without being ordered against block
 /// commit. Such a share is unusable, since registration and finalization
 /// refuse a bundle with a committed receipt or abort, and its record stays
-/// charged to its own sponsor until the record's signed retention passes.
+/// charged to its own sponsor until a committed receipt that binds its exact
+/// material releases the charge or the record is pruned after its signed
+/// retention height. An abort alone does not release it.
 ///
 /// # Errors
 ///
