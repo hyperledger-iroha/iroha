@@ -2731,6 +2731,41 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
     }
     result
 }
+/// Class of an opened-row residue failure, as the aggregate callback reports it.
+///
+/// Classification only: every failure stays a failure. `map_aggregate_error_v1`
+/// maps the returned value back, so a failed allocation stays `Resource`, a
+/// broken local invariant `Internal` and a broken profile `InvalidProfile`.
+/// In `all_constraint_residues_v1` and the compiled adapters these three come
+/// from allocation and from the compiled profile, never from opened values.
+/// Every other failure stays a constraint opening that the proof does not
+/// satisfy, as before.
+fn opened_row_residue_error_v1(
+    error: ProofManagedNoteStarkErrorV1,
+) -> aggregate::AggregateStarkErrorV1 {
+    match error {
+        ProofManagedNoteStarkErrorV1::Resource => {
+            aggregate::AggregateStarkErrorV1::AllocationFailure
+        }
+        ProofManagedNoteStarkErrorV1::Internal => {
+            aggregate::AggregateStarkErrorV1::InternalInvariant
+        }
+        ProofManagedNoteStarkErrorV1::InvalidProfile => {
+            aggregate::AggregateStarkErrorV1::InvalidLayout
+        }
+        ProofManagedNoteStarkErrorV1::InvalidTrace
+        | ProofManagedNoteStarkErrorV1::Copy
+        | ProofManagedNoteStarkErrorV1::Constraint
+        | ProofManagedNoteStarkErrorV1::ProofWire
+        | ProofManagedNoteStarkErrorV1::TraceOpening
+        | ProofManagedNoteStarkErrorV1::Composition
+        | ProofManagedNoteStarkErrorV1::Fri
+        | ProofManagedNoteStarkErrorV1::Transcript
+        | ProofManagedNoteStarkErrorV1::Randomness => {
+            aggregate::AggregateStarkErrorV1::ConstraintOpening
+        }
+    }
+}
 struct NoteOpenedRowEvaluatorV1<'a, A: ProofManagedNoteStarkAdapterV1> {
     adapter: &'a A,
     prepared: &'a PreparedNoteProfileV1,
@@ -2772,7 +2807,7 @@ impl<A: ProofManagedNoteStarkAdapterV1> AggregateOpenedRowEvaluatorV1
             self.copy_challenges,
             self.profile_challenges,
         )
-        .map_err(|_| aggregate::AggregateStarkErrorV1::ConstraintOpening)?;
+        .map_err(opened_row_residue_error_v1)?;
         let x = F(GOLDILOCKS_GENERATOR_V1).mul(self.lde_root.pow(query_index as u128));
         let inverse_vanishing = x
             .pow(self.prepared.trace_size as u128)
@@ -5820,6 +5855,16 @@ mod tests {
         }
     }
 
+    /// What a probe does to the one residue evaluation it faults.
+    #[derive(Clone, Copy, Debug)]
+    enum ResidueFaultV1 {
+        /// Return this error, as a failed allocation, a broken invariant or a
+        /// broken profile would.
+        Error(ProofManagedNoteStarkErrorV1),
+        /// Add one to the first profile residue, as an opened row that does not
+        /// satisfy the AIR would.
+        Mismatch,
+    }
     /// Fixture adapter that observes, and can change, the first residue evaluations.
     struct ResidueProbeV1<'a> {
         inner: &'a MockAdapterV1,
@@ -5828,6 +5873,8 @@ mod tests {
         changed_calls: usize,
         /// Power of base column one added to a changed residue; zero adds one.
         added_power: u128,
+        /// The evaluation, counted from zero, that is faulted, and how.
+        fault: Option<(usize, ResidueFaultV1)>,
     }
     impl<'a> ResidueProbeV1<'a> {
         fn new(inner: &'a MockAdapterV1, changed_calls: usize, added_power: u128) -> Self {
@@ -5836,7 +5883,12 @@ mod tests {
                 calls: std::sync::atomic::AtomicUsize::new(0),
                 changed_calls,
                 added_power,
+                fault: None,
             }
+        }
+        fn with_fault(mut self, call: usize, fault: ResidueFaultV1) -> Self {
+            self.fault = Some((call, fault));
+            self
         }
     }
     impl ProofManagedNoteStarkAdapterV1 for ResidueProbeV1<'_> {
@@ -5904,6 +5956,13 @@ mod tests {
             profile_challenges: &Self::ProfileChallenges,
         ) -> Result<Vec<F>, ProofManagedNoteStarkErrorV1> {
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let fault = self
+                .fault
+                .filter(|(faulted, _)| *faulted == call)
+                .map(|(_, fault)| fault);
+            if let Some(ResidueFaultV1::Error(error)) = fault {
+                return Err(error);
+            }
             let mut residues = self.inner.profile_constraint_residues_v1(
                 base_rows,
                 current_aux,
@@ -5914,6 +5973,9 @@ mod tests {
             )?;
             if call < self.changed_calls {
                 residues[0] = residues[0].add(base_rows.0[1].pow(self.added_power));
+            }
+            if let Some(ResidueFaultV1::Mismatch) = fault {
+                residues[0] = residues[0].add(F::ONE);
             }
             Ok(residues)
         }
@@ -5955,6 +6017,53 @@ mod tests {
             verify_proof_managed_note_stark_v1(&overdegree, proof),
             Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
         );
+    }
+    /// The opened-row callback keeps a local fault a local fault. Each fault is
+    /// injected into the adapter's residues of the first and of the last opened
+    /// row, after the DEEP-point relation has passed, so it goes through the
+    /// callback's conversion to an aggregate error and back. A failed
+    /// allocation, a broken invariant and a broken profile reach the caller as
+    /// `Resource`, `Internal` and `InvalidProfile`; the settlement facade maps
+    /// them to `ResourceLimit` and `ProverInvariant`, which sidecar admission
+    /// does not remember. An opened row that does not satisfy the AIR, and a
+    /// row of the wrong shape, stay `Composition`: an invalid proof. The
+    /// verifier keeps no state, so the identical proof verifies right after
+    /// every fault.
+    #[test]
+    fn opened_row_faults_keep_their_class_and_the_same_proof_verifies_after_them() {
+        use ProofManagedNoteStarkErrorV1::{
+            Composition, Internal, InvalidProfile, InvalidTrace, Resource,
+        };
+
+        let (adapter, _, proof) = proof_fixture_v1();
+        let first_row = mock_deep_point_evaluations_v1();
+        let last_row = first_row
+            + PROOF_MANAGED_NOTE_QUERY_COUNT_V1 * PROOF_MANAGED_NOTE_SECURITY_LANES_V1
+            - 1;
+        let cases = [
+            (ResidueFaultV1::Error(Resource), Resource),
+            (ResidueFaultV1::Error(Internal), Internal),
+            (ResidueFaultV1::Error(InvalidProfile), InvalidProfile),
+            (ResidueFaultV1::Error(InvalidTrace), Composition),
+            (ResidueFaultV1::Mismatch, Composition),
+        ];
+        for call in [first_row, last_row] {
+            for (fault, expected) in cases {
+                let faulted = ResidueProbeV1::new(adapter, 0, 0).with_fault(call, fault);
+                assert_eq!(
+                    verify_proof_managed_note_stark_v1(&faulted, proof),
+                    Err(expected),
+                    "{fault:?} at residue evaluation {call}"
+                );
+                assert_eq!(
+                    faulted.calls.load(std::sync::atomic::Ordering::SeqCst),
+                    call + 1,
+                    "verification stops at the faulted opened row"
+                );
+                verify_proof_managed_note_stark_v1(&ResidueProbeV1::new(adapter, 0, 0), proof)
+                    .expect("the identical proof verifies once the fault is gone");
+            }
+        }
     }
     #[test]
     fn deep_point_curve_interpolates_base_field_residues_at_extension_values() {

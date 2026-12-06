@@ -1059,7 +1059,11 @@ mod tests {
     /// From the native verifier's result to the store's error. An invalid
     /// proof is the remembered deterministic refusal; a resource limit and an
     /// invariant fault each keep their own error and are not remembered, so
-    /// the same verifier input verifies on a retry.
+    /// the same verifier input verifies on a retry. The settlement results
+    /// fed in here are those that `iroha_core_privacy`'s
+    /// `opened_row_faults_keep_their_class_and_the_same_proof_verifies_after_them`
+    /// and `opened_row_results_map_to_a_resource_limit_a_local_fault_or_an_invalid_proof`
+    /// produce from faults raised inside the verifier's opened-row callback.
     #[test]
     fn verifier_results_reach_the_store_as_refusal_resource_limit_or_fault() {
         let upload = aligned_upload();

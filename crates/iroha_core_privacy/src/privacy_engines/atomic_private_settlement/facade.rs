@@ -658,3 +658,38 @@ mod phase_diagnostic_tests {
         assert!(disabled_outer.events_v1().is_empty());
     }
 }
+
+#[cfg(test)]
+mod verifier_error_tests {
+    use super::{
+        AtomicPrivateSettlementProofErrorV1, ProofManagedNoteStarkErrorV1, map_verifier_error_v1,
+    };
+
+    /// The results the shared verifier's opened-row callback returns reach
+    /// sidecar admission as a resource limit, a local fault or an invalid
+    /// proof. Admission retries the first two without remembering them and
+    /// remembers only the invalid proof.
+    #[test]
+    fn opened_row_results_map_to_a_resource_limit_a_local_fault_or_an_invalid_proof() {
+        for (verifier, settlement) in [
+            (
+                ProofManagedNoteStarkErrorV1::Resource,
+                AtomicPrivateSettlementProofErrorV1::ResourceLimit,
+            ),
+            (
+                ProofManagedNoteStarkErrorV1::Internal,
+                AtomicPrivateSettlementProofErrorV1::ProverInvariant,
+            ),
+            (
+                ProofManagedNoteStarkErrorV1::InvalidProfile,
+                AtomicPrivateSettlementProofErrorV1::ProverInvariant,
+            ),
+            (
+                ProofManagedNoteStarkErrorV1::Composition,
+                AtomicPrivateSettlementProofErrorV1::InvalidProof,
+            ),
+        ] {
+            assert_eq!(map_verifier_error_v1(verifier), settlement, "{verifier:?}");
+        }
+    }
+}
