@@ -646,14 +646,20 @@ optional governed APS configuration remains disabled by default.
 Access views are least privilege:
 
 - the exact four-validator authority may fetch proof, approvals, and opaque
-  delta material;
-- a currently governed auditor may fetch the padded encrypted capsule through
-  the exact state-bound policy and stable-identity authorization described
-  above; decryption additionally requires the exact historical key retained by
-  that identity;
+  delta material of a promoted (certified) record while the current
+  private-settlement configuration is active;
+- a currently governed auditor may fetch the padded encrypted capsule of a
+  promoted record through the exact state-bound policy and stable-identity
+  authorization described above, under the same active configuration;
+  decryption additionally requires the exact historical key retained by that
+  identity;
 - public and authenticated client status views expose only lifecycle metadata;
-- missing, unauthorized, and retention-expired restricted reads share one
-  unavailable result class.
+- once a request passes authentication, configuration and request
+  admission, missing, unauthorized, and retention-expired restricted reads
+  share one unavailable result class. That is one response class, not timing
+  indistinguishability: a refusal from the in-memory index and one after a
+  record read take different time. Nor is it a promise of service until the
+  retention height (see the retention TODO below).
 
 Custody starts only at the availability-share route: `persist_and_sign` writes
 the sole new record, a provisional one. The leg-upload route promotes an
@@ -687,11 +693,13 @@ The share route runs these steps in order:
 3. A second admitted job of the same pool, after test-network route control,
    on a new committed view. If the height moved since step 2, the request
    policy runs again at the new height. Then
-   `admit_private_settlement_provisional_upload_v1` runs at that height; it
-   writes nothing.
+   `admit_private_settlement_provisional_upload_v1` runs at that height. It
+   writes no durable record; it may hold an in-memory reservation and leave
+   an in-memory proof verdict (below).
 4. In the same job, `persist_and_sign` takes the verified upload that step 3
-   returned, writes its provisional record and only then signs the share. It
-   accepts no other input. Its last step before the write takes a fresh
+   returned, writes its provisional record and only then signs the share. An
+   exact retry of material already durable here reuses the existing record
+   instead of writing a new one. It accepts no other input. Its last step before the write takes a fresh
    committed view and repeats the network check and committed-state
    entitlement of step 2 below
    (`recheck_private_settlement_provisional_upload_v1`), so a receipt or
@@ -711,13 +719,18 @@ The share route runs these steps in order:
    registration and finalization refuse a bundle with a committed receipt or
    abort. Its cost is the record: it stays charged to its own sponsor, the
    only account that may upload for that manifest, until its signed
-   retention passes.
+   retention passes, unless a committed receipt that binds its exact material
+   releases the charge earlier (see unbound records below). An abort alone
+   does not.
 
 `admit_private_settlement_provisional_upload_v1` runs these checks in order:
 
 1. The material passes its shape check (400
-   `private_settlement_invalid_request`) and names this node's network (403
-   `private_settlement_upload_not_admissible`).
+   `private_settlement_invalid_request`) and names this node's network
+   (`NotAdmissible`, which Torii maps to 403
+   `private_settlement_upload_not_admissible`). A share caller does not see
+   that network refusal: the share route's request policy refuses a foreign
+   network first, with 400 `private_settlement_phase_rejected`.
 2. The current committed World entitles the leg to custody. Otherwise Torii
    answers 403 `private_settlement_upload_not_admissible`. Entitlement means:
    - the bundle has no committed receipt and no committed abort or expiry
@@ -814,9 +827,11 @@ admission window and limits; a leg that passes the World gates and the proof
 check above; and room in that sponsor's per-validator quota and the
 validator's capacity. No on-chain sponsor permission exists.
 
-A record is **unbound** while it charges its sponsor's quota. Only certified
-evidence ends the charge: a verified Prepare certificate persisted for the
-record, or the committed global receipt that finalized it. A validator that
+A record is **unbound** while it charges its sponsor's quota. On a retained
+record only certified evidence ends the charge: a verified Prepare
+certificate persisted for the record, or the committed global receipt that
+finalized it, recorded as a `Finalized` lifecycle or as the release marker
+below. Pruning also ends the charge, by removing the record. A validator that
 signed a share but missed promotion keeps only the provisional record; when
 the committed receipt binds that record's exact material (the final manifest
 with its availability-certificate digests cleared equals the provisional
@@ -836,7 +851,8 @@ availability body, so the record's `retention_until_height` is not compared
 and the record keeps its own. The release is accounting-only, so it changes
 no custody duration. Other provisional records, `Collecting` and `Audited`
 records, `Prepared` records that hold only this node's own Prepare vote, and
-terminal records that never received a Prepare certificate are unbound. A local vote is not evidence: otherwise a
+`Aborted` or `Expired` records that never received a Prepare certificate and
+carry no release marker are unbound. A local vote is not evidence: otherwise a
 sponsor could free its quota with votes that never form a certificate. A
 record is **live** while it is provisional or nonterminal; only live records
 can still grow. The store keeps two counts:
@@ -859,7 +875,8 @@ checks run in this order:
 | 4 | Stored bytes + reserved bytes + the new record + 1 MiB × (live records + reserved records + 1) ≤ `sidecar_max_total_bytes` | `CapacityExceeded` |
 
 An exact retry is recognized before these checks, so material already durable
-here is never refused for capacity, even above the current bounds.
+here is never refused by this new-record budget, even above the current
+bounds.
 
 Independently of these bounds, the write of a new provisional record and every
 creation of a certified record, promotion included, first check that the
@@ -871,9 +888,10 @@ store is poisoned; on the share route no share is signed.
 The 1 MiB held per live record (`PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1`)
 reserves room for later growth: promotion, approvals, certificates and terminal
 evidence. Promotion and lifecycle transitions never check the record count or
-byte total. Nothing is evicted to make room. A later transition is refused
-only if the record would pass the 12 MiB readable bound, or, for promotion, by
-the inventory-slot check above.
+byte total. Nothing is evicted to make room. Of the capacity checks, a later
+transition of an otherwise valid record is refused only if the record would
+pass the 12 MiB readable bound, or, for promotion, by the inventory-slot
+check above.
 
 The reserve size comes from inspecting those additions for small approval
 sets, not from a bound or a measurement. Approvals repeat the auditor's
@@ -886,9 +904,13 @@ mixed store refuses new records sooner than the all-new arithmetic suggests.
 It counts canonical record bytes only: file replacement, staging and the
 inventory need additional disk space.
 
-Open refuses only a store above the hard maximum of 4,096 records. A store
-above a reduced `sidecar_max_records` or `sidecar_max_total_bytes` still opens,
-serves and drains, and admits nothing new until it is back within bounds.
+Of the capacity limits, open refuses only a store above the hard maximum of
+4,096 records. Open also refuses an invalid record format, a store another
+writer owns, a record that fails its integrity checks, and an inventory it
+cannot recover. A store above a reduced `sidecar_max_records` or
+`sidecar_max_total_bytes` still opens, serves its records under the ordinary
+read policy and drains, and admits nothing new until it is back within
+bounds.
 
 **Retention.** This validator signs an availability share only after the
 material is durable here, and the signature promises custody until the
@@ -906,7 +928,9 @@ are never pruned. No record is reclaimed at manifest expiry, whatever its
 lifecycle or certificates. Only material this validator never attested to
 could be reclaimed earlier, and the store cannot tell such material apart:
 `persist_and_sign` writes a record immediately before signing it. Committee
-and auditor reads of a record end at its retention height.
+and auditor reads of a record end at its retention height at the latest;
+until then they also need a promoted record and an active configuration (see
+the TODO below).
 
 TODO: retained custody is not yet fully servable through retention. Committee
 and auditor reads consult only certified (promoted) records, so a validator
@@ -928,13 +952,16 @@ transition releases the record's pool-head, nullifier and output reservations;
 the record, and its quota charge if it is unbound, remain until its retention
 passes.
 
-As a consequence, a failed attempt charges the sponsor's quota until its
-signed retention: by default `expiry_height` plus 1,000,000 blocks
-(`sidecar_retention_blocks`). A sponsor with
-`sidecar_max_unbound_records_per_sponsor` failed attempts at one validator
-cannot upload there again until the oldest of them reaches retention. This is
-the chosen policy: releasing the charge at expiry while keeping the bytes
-would let one sponsor fill the global store over successive expiry windows.
+As a consequence, a failed attempt, one that no Prepare certificate or
+committed receipt released, charges the sponsor's quota until pruning removes
+it at the first height strictly greater than its signed retention: by default
+`expiry_height` plus 1,000,000 blocks (`sidecar_retention_blocks`). A sponsor
+whose unbound records fill `sidecar_max_unbound_records_per_sponsor` at one
+validator cannot store new material there until one of them is pruned or
+released; an exact retry of material already durable there is not refused for
+capacity. This is the chosen policy: releasing the charge at expiry while
+keeping the bytes would let one sponsor fill the global store over successive
+expiry windows.
 
 After pruning, the leg-status route answers `private_settlement_unavailable`
 for that leg. Bundle status answers from any surviving local leg of the
@@ -948,11 +975,14 @@ different availability certificate for some leg, while the network settles
 the selected one. The production entry point `reconcile_committed_state_v1`
 first refuses a receipt and an abort for the same bundle together, whichever
 manifests they name, because committed state never holds both. It then sets
-aside a single row that names another manifest; that record follows its own
-expiry and retention. A provisional record that a verified receipt does not
-bind is set aside for good: one committed receipt resolves a bundle, so the
-index marks the record in memory, reconciliation pages skip it, and a repeated
-observation of that receipt reads nothing. The mark is not persisted: after
+aside a single row that names another manifest: the row does not change the
+record's lifecycle, and the record follows its own expiry and retention. A
+receipt for another final manifest can still release the record's charge
+when it binds the same projected material (see unbound records above). Only
+for a provisional record that a verified receipt does not bind is the
+set-aside remembered, as a reconciliation optimization: one committed receipt
+resolves a bundle, so the index marks the record in memory, reconciliation
+pages skip it, and a repeated observation of that receipt reads nothing. The mark is not persisted: after
 a restart the first page that reaches the record verifies the receipt once
 more and marks it again. Only a receipt whose projected manifest equals the
 record's makes that pass read the record; any other receipt is set aside
@@ -1246,10 +1276,12 @@ aggregates the node's validated local ordinal subset; advanced all-leg lifecycle
 states still require every manifest leg to be present locally.
 
 **Request admission.** Every route in the table except carrier submission runs
-its cryptography, sidecar reads and writes, and the encoding of proof-sized
-responses on Tokio's blocking pool through `spawn_blocking_recoverable`. So
-does the committed-state request policy of the share, leg-upload, vote and
-certificate routes. Before such a job starts, Torii takes a permit
+its admitted handler jobs on Tokio's blocking pool through
+`spawn_blocking_recoverable`: the handler's cryptography, sidecar reads and
+writes, and the encoding of proof-sized responses. So does the
+committed-state request policy of the share, leg-upload, vote and certificate
+routes. Work before admission does not run there (listed below). Before such
+a job starts, Torii takes a permit
 from one of three node-local pools. Each pool has `max_inflight_requests`
 permits:
 - canonical-account routes;
@@ -1258,7 +1290,9 @@ permits:
 
 One canonical account may hold at most `max_inflight_requests_per_account`
 permits of its pool. The permit moves into the worker and is released when
-the job ends, including when the client disconnects.
+the job ends, including when the client disconnects. A caller that
+disconnected receives nothing, although its job still holds the permit until
+it ends.
 
 A request that finds no permit is shed with `Retry-After: 1`:
 - 503 `private_settlement_overloaded` when the pool is full;
@@ -1277,8 +1311,9 @@ permit is taken:
   including signature verification and the JSON decoding of the bounded body;
 - handlers sample the committed height and run checks that need no
   committed-state policy: the sponsor match, digest parsing, the share and
-  upload routes' committee-membership check, and on the authenticated read
-  routes the active-configuration check.
+  upload routes' committee-membership check, the Commit-vote route's barrier
+  shape check, and on the authenticated read routes the active-configuration
+  check.
 
 Admitted jobs of all three pools share Tokio's blocking pool and the store
 mutex. A permit therefore isolates how many jobs each class runs, not their
@@ -1456,23 +1491,32 @@ admitted maximum plus their 1 MiB reserves need exactly 3 GiB, and 32 such
 records fit the 384 MiB sponsor byte quota. Grown live records can lower the
 number of new records that fit (see the growth reserve above).
 
-Request load per validator follows from the SDK fan-out: each phase sends one
-request per leg to each of the leg's four committee validators and runs at
-most four legs at once (`crates/iroha/src/client/private_settlement/leg_fanout.rs`).
-A validator therefore receives one request per leg of the bundle that it
-serves. With three legs on sixteen validators in four disjoint groups of four,
-as in the localnet harness, that is one request per bundle per phase; with
-overlapping committees it is at most four. One request's two jobs take
-permits one after the other, never both at once. The account cap of 8 thus
-covers at least two of one sponsor's bundles in the same phase at one
-validator, and eight with disjoint committees.
+Request load per validator follows from the SDK fan-out: one pass of a phase
+sends one request per leg to each of the leg's four committee validators and
+runs at most four legs at once (`crates/iroha/src/client/private_settlement/leg_fanout.rs`).
+A validator therefore receives one concurrent request per leg of the bundle
+that it serves in that pass. This bounds concurrency, not the requests of a
+phase: recovery, the vote, a certificate handoff and admission retries can
+each contact the same member again for the same leg. With three legs on
+sixteen validators in four disjoint groups of four, as in the localnet
+harness, that is one concurrent request per bundle per pass; with overlapping
+committees it is at most four. One request's two jobs take permits one after
+the other, never both at once. The account cap of 8 thus covers at least two
+of one sponsor's bundles in the same pass at one validator, and eight with
+disjoint committees, while no other request of that account holds a permit
+there; every account's requests also compete for the pool's
+`max_inflight_requests` permits.
 
 Records are counted separately from requests. A three-leg bundle leaves at
 most three unbound records for its sponsor on a validator that serves all
 three legs, so the 32-record quota holds ten such bundles at once, failed
-attempts included until their retention passes. These figures are
-arithmetic from the configured bounds, not measurements of throughput or
-latency.
+attempts included until they are pruned or released. Eight sponsors at the
+default quota can fill an empty store's 256 records. The quota is not a
+minimum number of sponsors needed to fill a store: retained records that no
+longer charge a quota still occupy it, so fewer sponsors can fill a store
+that holds them. Once the store is full, a bundle already started can be
+delayed where it still needs new custody. These figures are arithmetic from
+the configured bounds, not measurements of throughput or latency.
 
 Exhaustion refuses local custody or sheds the request without establishing a
 settlement outcome or releasing unresolved reservations. Retired semantic
