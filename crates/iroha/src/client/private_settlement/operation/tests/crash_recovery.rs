@@ -1424,3 +1424,135 @@ fn private_settlement_prepare_recovery_reports_a_certificate_only_with_quorum_cu
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_carried_prepare_leg_still_meets_the_register_window_at_signing() {
+    // Admission's continuation reservation for this fixture's Register, read from a settlement
+    // of the same request over an independent fixture: carrier sizes do not depend on the run.
+    let reserved = {
+        let (open, _, _, sponsor) = sidecar_fixture();
+        open()
+            .run(&PrivateSettlementRunOptions::default())
+            .await
+            .expect("a healthy committee settles");
+        let operation = open();
+        let barrier = operation
+            .driver
+            .request
+            .barrier(&operation.load().unwrap().unwrap())
+            .unwrap();
+        let register = sponsor
+            .build_private_settlement_prepare_registration_request_v1(
+                &barrier,
+                PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
+            )
+            .unwrap();
+        iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
+            &register.transaction,
+            &barrier,
+        )
+        .unwrap()
+    };
+    // One coordinator over the fixture's committees and chain, reopened from its own stores
+    // with a governed Register limit chosen at each open (zero: the request's own limit).
+    let (fixture, transport, sidecars, sponsor) = sidecar_fixture();
+    let request = fixture().driver.request.clone();
+    let verifier = transport.0.lock().unwrap().native.verifier();
+    let dir = tempfile::tempdir().unwrap();
+    let register_limit = std::sync::atomic::AtomicU64::new(0);
+    let open = || {
+        let request = match register_limit.load(Ordering::SeqCst) {
+            0 => request.clone(),
+            limit => PrivateSettlementRequest::with_register_limit(
+                request.materials().to_vec(),
+                request.0.endpoints.clone(),
+                request.0.max_carrier_bytes,
+                limit,
+            )
+            .unwrap(),
+        };
+        sponsor
+            .account_client()
+            .unwrap()
+            .private_settlement(
+                request,
+                Arc::new(FileWorkflowStorage::open_or_create(dir.path().join("journal")).unwrap()),
+                Arc::new(
+                    FilePrivateSettlementFinality::open(
+                        dir.path().join("finality"),
+                        &[57; 32],
+                        2 << 20,
+                    )
+                    .unwrap(),
+                ),
+                verifier.clone(),
+            )
+            .unwrap()
+    };
+    // The Expired walk reads every height up to the tip; allow all of them in one call.
+    let options = PrivateSettlementRunOptions {
+        max_finality_proof_reads: 512,
+        ..interrupted_options()
+    };
+    // As in the carried-leg resume test: leg 0's Prepare QC reaches members 0 to 2 and
+    // member 2 will report it only once; no leg-1 Prepare QC arrives before the stop.
+    sidecars.cut_leg("prepare-handoff", 0, 3..4);
+    sidecars.cut_leg("prepare-handoff", 1, 0..4);
+    assert!(open().run(&options).await.is_err());
+    assert!(!open().load().unwrap().unwrap().steps[PREPARE].is_done());
+    sidecars.restore();
+    sidecars
+        .fickle
+        .lock()
+        .unwrap()
+        .insert((0, 2), (PrivateSettlementPhaseV1::Prepare, 0));
+    sidecars
+        .closed
+        .lock()
+        .unwrap()
+        .extend([("prepare-vote", 0), ("prepare-handoff", 0)]);
+    // The resume's probe verifies leg 0 and carries it; only leg 1 is promoted and voted.
+    // Prepare completes and Register is built and journaled while the window is open, but
+    // one byte below the reservation its signed bytes are refused, so it stays ReadyToSign.
+    register_limit.store(reserved - 1, Ordering::SeqCst);
+    let before = sidecars.request_count();
+    assert!(open().run(&options).await.is_err());
+    let completed_committee = sidecars.leg_stages_from(before, 0);
+    assert!(
+        completed_committee
+            .iter()
+            .all(|(stage, _)| !["promotion", "prepare-vote"].contains(stage)),
+        "{completed_committee:?}"
+    );
+    let ready = || {
+        let journal = open().load().unwrap().unwrap();
+        assert!(journal.steps[PREPARE].is_done());
+        journal.steps[REGISTER].transaction.clone().unwrap()
+    };
+    let register = ready();
+    assert!(register.unsigned_payload.is_some());
+    assert!(register.current_identity().is_none());
+    assert!(register.signed_transaction.is_none());
+    let payload = register.unsigned_payload;
+    // The wallet authenticates `expiry - 1`; the size no longer refuses.
+    let expiry = request.manifest().expiry_height;
+    let expired = PrivateSettlementAbortReasonV1::Expired;
+    register_limit.store(0, Ordering::SeqCst);
+    advance_tip(&transport, expiry - 1);
+    assert!(open().abort(expired, &options).await.is_err());
+    assert!(open().active_abort().unwrap().is_none());
+    // Resuming the journaled Register signs nothing.
+    assert!(open().run(&options).await.is_err());
+    let register = ready();
+    assert_eq!(register.unsigned_payload, payload);
+    assert!(register.current_identity().is_none());
+    assert!(register.signed_transaction.is_none());
+    assert_eq!(transport.0.lock().unwrap().submissions, 0);
+    // Strictly past expiry the Expired close-out is signed, submitted once and verified.
+    advance_tip(&transport, expiry + 1);
+    let result = open().abort(expired, &options).await.unwrap();
+    let receipt = result.outcome.abort_receipt().unwrap();
+    assert_eq!(receipt.receipt().reason, expired);
+    assert_eq!(receipt.receipt().finalized_height, expiry + 2);
+    assert_eq!(transport.0.lock().unwrap().submissions, 1);
+}
