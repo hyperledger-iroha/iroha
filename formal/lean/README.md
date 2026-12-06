@@ -561,6 +561,13 @@ retry, successful primitive operations and delivery to a receptive Core.
   projection as measuring during append. The proof assumes attachment
   preserves that projection and a shared pointer identifies one immutable
   frame. Metered, ineligible and unrelated frames use the original projection.
+  `KuraAppend.appendOutputMerkle_exact` proves that the same eligibility test
+  permits reusing a checked output Merkle tree. Witness verification checks
+  every leaf and internal node, and attaching the certificate preserves the
+  checked tree. Append still validates proposal commitments and output
+  structure and compares the certified input and output commitments. Both
+  unmetered paths read the input commitment from the checked header root
+  and entrypoint count. Metered append runs the full Merkle validator.
   `NativeApply.Ready.checked` derives the frame checks from
   encoder consistency, the executed commitment and the original proposal.
   On a divergent local result, `NativeApply.divergence` preserves the previous

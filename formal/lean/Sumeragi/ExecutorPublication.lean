@@ -381,7 +381,7 @@ private def publicationControls : Prop :=
   let d : Decision := ⟨⟨101,41,3,8,9⟩,[4],⟨3,9,41,cfg⟩,qc⟩
   let c : KuraAppend.Certificate := ⟨some 1,[2],[3],[4],[5]⟩
   let f : KuraAppend.Frame :=
-    ⟨34,9,57,[6,7],some 1,true,some c,true,true,40,some (9,18),25,50,some [[8],[],[9,10]],false⟩
+    ⟨34,9,57,[6,7],some 1,true,some c,true,true,true,40,some (9,18),25,50,some [[8],[],[9,10]],false⟩
   let o : Owner := ⟨d,41,52,7,34,f,some 9,some 10,false⟩
   let r : Refusal := ⟨11,some 12⟩
   let a : Archive := ⟨some (9,57),false,none,some r,none⟩

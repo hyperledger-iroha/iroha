@@ -113,6 +113,7 @@ structure FrameInputs (x : Session) (job : CommitApply.Head) : Prop where
   height : x.frame.height = (x.bodyOf job.body).header.height
   results : x.frame.hasResults = true
   proposal : x.frame.proposalCommitmentsOk = true
+  outputStructure : x.frame.outputStructureOk = true
   merkle : x.frame.outputMerkleOk = true
   header : ∀ bytes, x.preparation.encoding.header = .ok bytes →
     x.store.canonicalHeader (x.bodyOf job.body).header = some bytes
@@ -155,7 +156,7 @@ theorem Ready.checked {x job} (ok : Ready x job) :
     ok.execution.pool.trans (congrArg some pool),parts,?_,?_,ok.inputs.payload⟩
   · rw [ok.execution.preimage,ok.inputs.digest,ok.execution.result]
   · apply (KuraAppend.validated_iff ..).mpr
-    exact ⟨x.certificate,rfl,ok.inputs.results,ok.inputs.proposal,ok.inputs.merkle,r,
+    exact ⟨x.certificate,rfl,ok.inputs.results,ok.inputs.proposal,ok.inputs.outputStructure,ok.inputs.merkle,r,
       ok.execution.preimage.symm ▸ decode,bounded,height,time,len,hash,wire,same,identity⟩
 
 theorem Ready.stage {x job} (ok : Ready x job) :

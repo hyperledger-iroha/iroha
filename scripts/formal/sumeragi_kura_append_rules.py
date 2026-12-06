@@ -15,6 +15,8 @@ WITNESSED = f"{NODE}/executor/witnessed_block.rs"
 SEAL = "crates/iroha_core/src/state/output_seal.rs"
 RESULT = "crates/iroha_data_model/src/sumeragi_finality/certified_result.rs"
 BLOCK = "crates/iroha_data_model/src/block/mod.rs"
+BLOCK_PAYLOAD = "crates/iroha_data_model/src/block/payload.rs"
+OUTPUT_STRUCTURE = "crates/iroha_data_model/src/block/native_results.rs"
 PROJECTION = "crates/iroha_data_model/src/block/proposal.rs"
 CUSTODY = f"{CORE}/availability/artifact/custody.rs"
 IMPL = "impl BlockStore for KuraBlockStore"
@@ -36,8 +38,13 @@ RULES = {
     "kuraMatchesPayload": (WRITE, None, "pub(super) fn matches_payload("),
     "kuraOriginalProposal": (BLOCK, "SignedBlock", "pub fn matches_original_proposal_wire("),
     "kuraCompareProposal": (BLOCK, "SignedBlock", "fn matches_preflighted_proposal("),
-    "kuraFinalityMerkle": ("crates/iroha_data_model/src/block/payload.rs", "SignedBlock", "pub fn validate_finality_merkle_commitments("),
-    "kuraAttachedOutputMerkle": ("crates/iroha_data_model/src/block/payload.rs", "SignedBlock", "fn validate_attached_output_merkle("),
+    "kuraFinalityMerkle": (BLOCK_PAYLOAD, "SignedBlock", "pub fn validate_finality_merkle_commitments("),
+    "kuraAttachedOutputMerkle": (BLOCK_PAYLOAD, "SignedBlock", "fn validate_attached_output_merkle("),
+    "kuraWitnessedOutputSeal": (SEAL, "StateBlock<'_>", "fn validated_output_seal("),
+    "kuraValidateExecutionOutputs": (BLOCK, "SignedBlock", "pub fn validate_execution_outputs("),
+    "kuraOutputMerkleCache": (BLOCK_PAYLOAD, "SignedBlock", "pub fn validate_output_merkle_cache("),
+    "kuraValidateOutputStructure": (OUTPUT_STRUCTURE, "SignedBlock", "pub fn validate_execution_result_structure("),
+    "kuraValidateProposalCommitments": (OUTPUT_STRUCTURE, "SignedBlock", "pub fn validate_proposal_commitments("),
     "kuraValidateExecuted": (EXECUTION, None, "pub(super) fn validate("),
     "kuraValidateAppend": (EXECUTION, None, "pub(super) fn validate_for_append("),
     "kuraValidateIdentity": (EXECUTION, None, "fn validate_with("),
@@ -71,6 +78,7 @@ BINDING_TOKENS = {
     "kuraWitnessedBlockModule": (f"{NODE}/executor.rs", "pub(super) mod witnessed_block;"),
     "kuraBlockModule": (LIB, "pub mod block;"),
     "kuraPayloadModule": (BLOCK, '#[doc = "Payload container types shared between block variants."] pub mod payload;'),
+    "kuraOutputStructureModule": (BLOCK, "mod native_results;"),
     "kuraProjectionModule": (BLOCK, "mod proposal;"),
     "kuraBlockStoreModule": (f"{NODE}/mod.rs", "pub mod block_store;"),
     "kuraPublicationModule": (STORE, '#[path = "block_store/publication.rs"] mod publication;'),
