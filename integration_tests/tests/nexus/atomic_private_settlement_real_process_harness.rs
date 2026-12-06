@@ -6441,11 +6441,48 @@ fn route_control_type(phase: PrivateSettlementRouteControlPhase) -> &'static str
     }
 }
 
+/// Process whose Torii route control every out-of-band route trial arms: the first
+/// process of committee 1 (participant leg 0). The release runner binds route-loss
+/// evidence to this process index.
+const FAULT_ROUTE_CONTROL_PEER_INDEX: usize = VALIDATORS_PER_LANE;
+
+/// The Torii endpoint that the route trial's out-of-band requests must use: the armed
+/// validator's own endpoint, which must be exactly one endpoint of its committee.
+///
+/// `committees_from_network` orders a committee's endpoints by `PeerId`, not by process
+/// index, so a committee position names a different validator in most networks.
+fn route_fault_request_endpoint(armed_torii_url: &str, committee_endpoints: &[Url]) -> Result<Url> {
+    let armed = Url::parse(armed_torii_url).wrap_err("parse the armed validator's Torii URL")?;
+    ensure!(
+        committee_endpoints
+            .iter()
+            .filter(|endpoint| **endpoint == armed)
+            .count()
+            == 1,
+        "APS route control is armed on {armed}, which is not exactly one endpoint of the requested committee"
+    );
+    Ok(armed)
+}
+
+/// Refuse a route trial whose requests would bypass the armed validator.
+fn ensure_route_fault_request_targets_armed_peer(
+    armed_torii_url: &str,
+    request_endpoint: &Url,
+) -> Result<()> {
+    let armed = Url::parse(armed_torii_url).wrap_err("parse the armed validator's Torii URL")?;
+    ensure!(
+        armed == *request_endpoint,
+        "APS route control is armed on {armed} but the trial requests {request_endpoint}"
+    );
+    Ok(())
+}
+
 fn exercise_route_loss<F>(
     network: &Network,
     runtime: &tokio::runtime::Runtime,
     observer: &mut FaultContinuousObserverV1,
     peer_index: usize,
+    endpoint: &Url,
     phase: PrivateSettlementRouteControlPhase,
     bundle_id: Hash,
     seed: u64,
@@ -6453,10 +6490,11 @@ fn exercise_route_loss<F>(
     mut request: F,
 ) -> Result<(Vec<FaultControlOccurrenceV1>, FaultStateSnapshotV1)>
 where
-    F: FnMut() -> Result<()>,
+    F: FnMut(&Url) -> Result<()>,
 {
     observer.begin_phase(&format!("{}_loss", route_control_type(phase)), &[], false)?;
     let peer = process_peer(network, peer_index);
+    ensure_route_fault_request_targets_armed_peer(&peer.torii_url(), endpoint)?;
     let control = peer
         .private_settlement_route_control()
         .ok_or_else(|| eyre!("fault peer lacks APS route control"))?;
@@ -6478,7 +6516,7 @@ where
     )?;
     let mut rejected = 0_u64;
     for _ in 0..FAULT_ROUTE_MATCHES {
-        if request().is_err() {
+        if request(endpoint).is_err() {
             rejected += 1;
         }
     }
@@ -6517,7 +6555,7 @@ where
         0,
         0,
     )?;
-    request().wrap_err("APS route healing request did not pass")?;
+    request(endpoint).wrap_err("APS route healing request did not pass")?;
     let (healing_ack_bytes, healing_ack) = runtime.block_on(
         control.wait_for_private_settlement_route_control(&healing, FAULT_CONTROL_TIMEOUT),
     )?;
@@ -6550,16 +6588,18 @@ fn exercise_route_hold<F>(
     runtime: &tokio::runtime::Runtime,
     observer: &mut FaultContinuousObserverV1,
     peer_index: usize,
+    endpoint: Url,
     phase: PrivateSettlementRouteControlPhase,
     bundle_id: Hash,
     seed: u64,
     request: F,
 ) -> Result<(Vec<FaultControlOccurrenceV1>, FaultStateSnapshotV1)>
 where
-    F: FnOnce() -> Result<()> + Send + 'static,
+    F: FnOnce(Url) -> Result<()> + Send + 'static,
 {
     observer.begin_phase(&format!("{}_hold", route_control_type(phase)), &[], false)?;
     let peer = process_peer(network, peer_index);
+    ensure_route_fault_request_targets_armed_peer(&peer.torii_url(), &endpoint)?;
     let control = peer
         .private_settlement_route_control()
         .ok_or_else(|| eyre!("fault peer lacks APS route control"))?;
@@ -6571,9 +6611,10 @@ where
         0,
         1,
     )?;
+    let request_endpoint = endpoint.clone();
     let request_thread = thread::Builder::new()
         .name(format!("aps-fault-{}-hold", route_control_type(phase)))
-        .spawn(request)?;
+        .spawn(move || request(request_endpoint))?;
     let (hold_ack_bytes, hold_ack) = runtime.block_on(
         control.wait_for_private_settlement_route_control(&hold, FAULT_CONTROL_TIMEOUT),
     )?;
@@ -7086,6 +7127,11 @@ fn run_fresh_route_fault_trial(
         &bundle.manifest.bundle_id,
         false,
     )?;
+    // Every out-of-band route request goes to the armed validator's own endpoint.
+    let route_endpoint = route_fault_request_endpoint(
+        &process_peer(network, FAULT_ROUTE_CONTROL_PEER_INDEX).torii_url(),
+        &committees[0].endpoints,
+    )?;
 
     match fault {
         FreshRouteFaultV1::Loss {
@@ -7097,16 +7143,17 @@ fn run_fresh_route_fault_trial(
                 network,
                 runtime,
                 &mut observer,
-                VALIDATORS_PER_LANE,
+                FAULT_ROUTE_CONTROL_PEER_INDEX,
+                &route_endpoint,
                 PrivateSettlementRouteControlPhase::RestrictedDa,
                 bundle.manifest.bundle_id,
                 request.seed,
                 percentage,
-                || {
+                |endpoint| {
                     sponsor
                         .client()
                         .request_private_settlement_availability_share_v1(
-                            &committees[0].endpoints[0],
+                            endpoint,
                             &bundle.materials[0],
                         )
                         .map(|_| ())
@@ -7120,17 +7167,17 @@ fn run_fresh_route_fault_trial(
             ..
         } => {
             let client = sponsor.clone();
-            let endpoint = committees[0].endpoints[0].clone();
             let material = bundle.materials[0].clone();
             let (observed, nonfinalized) = exercise_route_hold(
                 network,
                 runtime,
                 &mut observer,
-                VALIDATORS_PER_LANE,
+                FAULT_ROUTE_CONTROL_PEER_INDEX,
+                route_endpoint.clone(),
                 PrivateSettlementRouteControlPhase::RestrictedDa,
                 bundle.manifest.bundle_id,
                 request.seed,
-                move || {
+                move |endpoint| {
                     client
                         .client()
                         .request_private_settlement_availability_share_v1(&endpoint, &material)
@@ -7155,16 +7202,17 @@ fn run_fresh_route_fault_trial(
                 network,
                 runtime,
                 &mut observer,
-                VALIDATORS_PER_LANE,
+                FAULT_ROUTE_CONTROL_PEER_INDEX,
+                &route_endpoint,
                 PrivateSettlementRouteControlPhase::Prepare,
                 bundle.manifest.bundle_id,
                 request.seed,
                 percentage,
-                || {
+                |endpoint| {
                     sponsor
                         .client()
                         .request_private_settlement_prepare_vote_v1(
-                            &committees[0].endpoints[0],
+                            endpoint,
                             &bundle.manifest,
                             bundle.manifest.legs[0].payload_digest,
                             &committees[0].authority,
@@ -7180,7 +7228,6 @@ fn run_fresh_route_fault_trial(
             ..
         } => {
             let client = sponsor.clone();
-            let endpoint = committees[0].endpoints[0].clone();
             let manifest = bundle.manifest.clone();
             let authority = committees[0].authority.clone();
             let payload = bundle.manifest.legs[0].payload_digest;
@@ -7188,11 +7235,12 @@ fn run_fresh_route_fault_trial(
                 network,
                 runtime,
                 &mut observer,
-                VALIDATORS_PER_LANE,
+                FAULT_ROUTE_CONTROL_PEER_INDEX,
+                route_endpoint.clone(),
                 PrivateSettlementRouteControlPhase::Prepare,
                 bundle.manifest.bundle_id,
                 request.seed,
-                move || {
+                move |endpoint| {
                     client
                         .client()
                         .request_private_settlement_prepare_vote_v1(
@@ -7241,16 +7289,17 @@ fn run_fresh_route_fault_trial(
                 network,
                 runtime,
                 &mut observer,
-                VALIDATORS_PER_LANE,
+                FAULT_ROUTE_CONTROL_PEER_INDEX,
+                &route_endpoint,
                 PrivateSettlementRouteControlPhase::Commit,
                 bundle.manifest.bundle_id,
                 request.seed,
                 percentage,
-                || {
+                |endpoint| {
                     sponsor
                         .client()
                         .request_private_settlement_commit_vote_v1(
-                            &committees[0].endpoints[0],
+                            endpoint,
                             bundle.manifest.legs[0].payload_digest,
                             &barrier,
                             &committees[0].authority,
@@ -7266,7 +7315,6 @@ fn run_fresh_route_fault_trial(
             ..
         } => {
             let client = sponsor.clone();
-            let endpoint = committees[0].endpoints[0].clone();
             let hold_barrier = barrier.clone();
             let authority = committees[0].authority.clone();
             let payload = bundle.manifest.legs[0].payload_digest;
@@ -7274,11 +7322,12 @@ fn run_fresh_route_fault_trial(
                 network,
                 runtime,
                 &mut observer,
-                VALIDATORS_PER_LANE,
+                FAULT_ROUTE_CONTROL_PEER_INDEX,
+                route_endpoint.clone(),
                 PrivateSettlementRouteControlPhase::Commit,
                 bundle.manifest.bundle_id,
                 request.seed,
-                move || {
+                move |endpoint| {
                     client
                         .client()
                         .request_private_settlement_commit_vote_v1(
@@ -10661,6 +10710,36 @@ fn blocking_sdk_calls_from_async_harness_code_run_outside_the_runtime() {
         ))
         .unwrap_err();
     assert_eq!(failure.to_string(), "typed SDK failure");
+}
+
+#[test]
+fn route_trial_requests_the_armed_validator_endpoint() {
+    // `committees_from_network` orders endpoints by `PeerId`; the armed process need not be first.
+    let committee = ["30005", "30001", "30007", "30003"]
+        .map(|port| Url::parse(&format!("http://127.0.0.1:{port}")).unwrap());
+    let armed = "http://127.0.0.1:30007";
+    let endpoint = route_fault_request_endpoint(armed, &committee).unwrap();
+    assert_eq!(endpoint, committee[2]);
+    assert_ne!(endpoint, committee[0]);
+    ensure_route_fault_request_targets_armed_peer(armed, &endpoint).unwrap();
+
+    let mismatch = ensure_route_fault_request_targets_armed_peer(armed, &committee[0]).unwrap_err();
+    assert!(
+        mismatch
+            .to_string()
+            .contains("armed on http://127.0.0.1:30007/")
+            && mismatch
+                .to_string()
+                .contains("requests http://127.0.0.1:30005/"),
+        "{mismatch:#}"
+    );
+    let outside = route_fault_request_endpoint("http://127.0.0.1:30009", &committee).unwrap_err();
+    assert!(
+        outside
+            .to_string()
+            .contains("not exactly one endpoint of the requested committee"),
+        "{outside:#}"
+    );
 }
 
 #[test]
