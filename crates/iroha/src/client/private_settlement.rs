@@ -730,11 +730,12 @@ fn exact_private_settlement_carrier_v1(
 /// Admission measures the canonical signed frame, not the bare wire bytes,
 /// against `max_carrier_bytes`: the governed limit for a Register, which must
 /// also cover the Finalize/Abort continuation it reserves, and the fixed
-/// cleanup frame for Finalize and Abort. The Register builder and the durable
-/// workflow apply it to the actual signed bytes after the signer returns them,
-/// before returning or journaling them, and the workflow again before dispatch.
-/// These two paths therefore return, journal or send only carriers within this
-/// size rule, which says nothing about admission's other checks.
+/// cleanup frame for Finalize and Abort. The Register, Finalize and Abort
+/// builders and the durable workflow apply it to the actual signed bytes after
+/// the signer returns them, before returning or journaling them, and the
+/// workflow again before dispatch. These paths therefore return, journal or send
+/// only carriers within this size rule, which says nothing about admission's
+/// other checks.
 /// `Client::submit_private_settlement_bundle_v1` sends the carrier it is given
 /// without this check. A measurement failure is a refusal.
 fn carrier_within_admission_limit_v1(
@@ -764,6 +765,22 @@ fn carrier_within_admission_limit_v1(
                     .is_ok_and(|reserved| reserved <= max_carrier_bytes)
                 })
         })
+}
+
+/// Admission's canonical-frame limit for a Finalize or Abort within the caller's allowance.
+///
+/// Admission takes cleanup under the fixed cleanup frame, never the governed Register
+/// limit; the allowance, between one byte and the V1 receipt ceiling, can only tighten it.
+fn private_settlement_cleanup_carrier_limit_v1(max_carrier_bytes: u64) -> Result<u64> {
+    let hard_max = u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)
+        .expect("private-settlement V1 carrier ceiling fits u64");
+    if !(1..=hard_max).contains(&max_carrier_bytes) {
+        return Err(eyre!(
+            "private-settlement carrier byte allowance is invalid"
+        ));
+    }
+    Ok(max_carrier_bytes
+        .min(iroha_data_model::privacy::PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1))
 }
 
 // One validator for the final manifest over the exact retained all-leg snapshot.
@@ -2968,29 +2985,28 @@ impl Client {
     /// manifest expiry, while the other reason classes are admissible only
     /// through expiry.
     ///
-    /// `max_carrier_bytes` must be the active governed limit obtained for the
-    /// target deployment. Both the canonical boxed abort instruction and the
-    /// complete signed transaction wire are measured before the request is
-    /// returned.
+    /// `max_carrier_bytes` is the caller's local allowance for the carrier's
+    /// canonical signed frame, as for `PrivateSettlementRequest::new`. It is not
+    /// the governed Register limit: admission takes Finalize and Abort under the
+    /// fixed cleanup frame (`PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1`)
+    /// whatever that limit is, so passing it here could refuse a cleanup that
+    /// admission accepts. The canonical boxed abort instruction, and then the
+    /// canonical frame of the actual signed transaction, are held to the fixed
+    /// cleanup frame within the allowance before the request is returned.
     ///
     /// # Errors
     ///
-    /// Rejects an invalid governed limit or manifest, sponsor/network/fee
-    /// substitution, signing or canonical encoding failure, or a carrier that
-    /// exceeds the governed byte limit.
+    /// Rejects an allowance of zero or above the V1 receipt ceiling, an invalid
+    /// manifest, sponsor/network/fee substitution, signing or canonical encoding
+    /// failure, or a carrier whose instruction or signed frame exceeds the fixed
+    /// cleanup frame within the allowance.
     pub fn build_private_settlement_abort_request_v1(
         &self,
         manifest: &AtomicPrivateSettlementV1,
         reason: PrivateSettlementAbortReasonV1,
         max_carrier_bytes: u64,
     ) -> Result<PrivateSettlementBundleSubmitRequestV1> {
-        let hard_max = u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)
-            .expect("private-settlement V1 carrier ceiling fits u64");
-        if !(1..=hard_max).contains(&max_carrier_bytes) {
-            return Err(eyre!(
-                "private-settlement governed carrier byte limit is invalid"
-            ));
-        }
+        let limit = private_settlement_cleanup_carrier_limit_v1(max_carrier_bytes)?;
         manifest
             .validate()
             .map_err(|_| eyre!("private-settlement abort manifest is invalid"))?;
@@ -3009,9 +3025,9 @@ impl Client {
                 .len(),
         )
         .map_err(|_| eyre!("private-settlement abort carrier is too large"))?;
-        if instruction_bytes > max_carrier_bytes {
+        if instruction_bytes > limit {
             return Err(eyre!(
-                "private-settlement abort carrier exceeds the governed byte limit"
+                "private-settlement abort carrier exceeds the cleanup frame within the allowance"
             ));
         }
 
@@ -3036,16 +3052,13 @@ impl Client {
                 "private-settlement abort signed carrier binding is invalid"
             ));
         }
-        let signed_bytes = u64::try_from(
-            transaction
-                .encode_wire_v1()
-                .map_err(|_| eyre!("private-settlement abort transaction encoding failed"))?
-                .len(),
-        )
-        .map_err(|_| eyre!("private-settlement abort transaction is too large"))?;
-        if signed_bytes > max_carrier_bytes {
+        let wire_bytes = transaction
+            .encode_wire_v1()
+            .map_err(|_| eyre!("private-settlement abort transaction encoding failed"))?
+            .len();
+        if !carrier_within_admission_limit_v1(&transaction, wire_bytes, limit) {
             return Err(eyre!(
-                "private-settlement abort signed carrier exceeds the governed byte limit"
+                "private-settlement abort signed carrier exceeds the cleanup frame within the allowance"
             ));
         }
         Ok(PrivateSettlementBundleSubmitRequestV1 { transaction })
@@ -3053,31 +3066,29 @@ impl Client {
 
     /// Construct the exact sponsor-signed global finalization request for one complete barrier.
     ///
-    /// `max_carrier_bytes` must be the active governed limit obtained for the
-    /// target deployment. The client deliberately does not assume the V1 hard
-    /// ceiling because a deployment may govern a lower limit. Both the boxed
-    /// finalization instruction and the complete signed transaction wire are
-    /// measured before the request is returned.
+    /// `max_carrier_bytes` is the caller's local allowance for the carrier's
+    /// canonical signed frame, as for `PrivateSettlementRequest::new`. It is not
+    /// the governed Register limit: admission takes Finalize and Abort under the
+    /// fixed cleanup frame (`PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1`)
+    /// whatever that limit is, so passing it here could refuse a cleanup that
+    /// admission accepts. The boxed finalization instruction, and then the
+    /// canonical frame of the actual signed transaction, are held to the fixed
+    /// cleanup frame within the allowance before the request is returned.
     ///
     /// # Errors
     ///
-    /// Rejects an invalid governed limit, an incomplete or substituted barrier,
-    /// any missing, duplicated, reordered, mis-bound, or unauthenticated Commit
-    /// certificate, a sponsor/network/fee mismatch, signing or encoding failure,
-    /// or a carrier that exceeds the governed byte limit.
+    /// Rejects an allowance of zero or above the V1 receipt ceiling, an
+    /// incomplete or substituted barrier, any missing, duplicated, reordered,
+    /// mis-bound, or unauthenticated Commit certificate, a sponsor/network/fee
+    /// mismatch, signing or encoding failure, or a carrier whose instruction or
+    /// signed frame exceeds the fixed cleanup frame within the allowance.
     pub fn build_private_settlement_finalization_request_v1(
         &self,
         barrier: &PrivateSettlementPrepareBarrierV1,
         commit_certificates: &[PrivateSettlementPhaseCertificateV1],
         max_carrier_bytes: u64,
     ) -> Result<PrivateSettlementBundleSubmitRequestV1> {
-        let hard_max = u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)
-            .expect("private-settlement V1 carrier ceiling fits u64");
-        if !(1..=hard_max).contains(&max_carrier_bytes) {
-            return Err(eyre!(
-                "private-settlement governed carrier byte limit is invalid"
-            ));
-        }
+        let limit = private_settlement_cleanup_carrier_limit_v1(max_carrier_bytes)?;
         validate_prepare_barrier_v1(barrier)?;
         validate_private_settlement_sponsor_context_v1(
             &barrier.manifest,
@@ -3092,9 +3103,9 @@ impl Client {
                 .map_err(|_| eyre!("private-settlement finalization carrier encoding failed"))?,
         )
         .map_err(|_| eyre!("private-settlement finalization carrier is too large"))?;
-        if instruction_bytes > max_carrier_bytes {
+        if instruction_bytes > limit {
             return Err(eyre!(
-                "private-settlement finalization carrier exceeds the governed byte limit"
+                "private-settlement finalization carrier exceeds the cleanup frame within the allowance"
             ));
         }
 
@@ -3121,16 +3132,13 @@ impl Client {
                 "private-settlement finalization signed carrier binding is invalid"
             ));
         }
-        let signed_bytes = u64::try_from(
-            transaction
-                .encode_wire_v1()
-                .map_err(|_| eyre!("private-settlement finalization transaction encoding failed"))?
-                .len(),
-        )
-        .map_err(|_| eyre!("private-settlement finalization transaction is too large"))?;
-        if signed_bytes > max_carrier_bytes {
+        let wire_bytes = transaction
+            .encode_wire_v1()
+            .map_err(|_| eyre!("private-settlement finalization transaction encoding failed"))?
+            .len();
+        if !carrier_within_admission_limit_v1(&transaction, wire_bytes, limit) {
             return Err(eyre!(
-                "private-settlement finalization signed carrier exceeds the governed byte limit"
+                "private-settlement finalization signed carrier exceeds the cleanup frame within the allowance"
             ));
         }
         Ok(PrivateSettlementBundleSubmitRequestV1 { transaction })
@@ -7063,7 +7071,7 @@ mod tests {
     }
 
     #[test]
-    fn abort_builder_rejects_invalid_manifest_sponsor_and_wire_bounds() {
+    fn abort_builder_rejects_invalid_manifest_sponsor_and_frame_bounds() {
         let client = client_with_base_url(base_url());
         let (barrier, _) = finalization_fixture_v1(&client);
         let reason = PrivateSettlementAbortReasonV1::SidecarUnavailable;
@@ -7084,27 +7092,29 @@ mod tests {
         let request = client
             .build_private_settlement_abort_request_v1(&barrier.manifest, reason, hard_max)
             .expect("hard ceiling admits fixture");
-        let exact_signed_bytes = u64::try_from(
+        // Admission measures the canonical signed frame, not the bare wire.
+        let exact_signed_frame = SignedTransaction::canonical_frame_len_from_wire_len_v1(
             request
                 .transaction
                 .encode_wire_v1()
                 .expect("fixture signed abort transaction encodes")
                 .len(),
         )
-        .expect("fixture signed abort length fits u64");
+        .and_then(|frame| u64::try_from(frame).ok())
+        .expect("fixture signed abort frame length fits u64");
         client
             .build_private_settlement_abort_request_v1(
                 &barrier.manifest,
                 reason,
-                exact_signed_bytes,
+                exact_signed_frame,
             )
-            .expect("an exact signed-wire bound is inclusive");
+            .expect("an exact signed-frame bound is inclusive");
         assert!(
             client
                 .build_private_settlement_abort_request_v1(
                     &barrier.manifest,
                     reason,
-                    exact_signed_bytes - 1,
+                    exact_signed_frame - 1,
                 )
                 .is_err()
         );
@@ -7131,6 +7141,57 @@ mod tests {
                 .build_private_settlement_abort_request_v1(&substituted_sponsor, reason, hard_max,)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn cleanup_builders_hold_the_signed_frame_to_the_cleanup_frame_within_the_allowance() {
+        let client = client_with_base_url(base_url());
+        let (barrier, commits) = finalization_fixture_v1(&client);
+        let cleanup =
+            iroha_data_model::privacy::PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1;
+        let abort = |allowance| {
+            client.build_private_settlement_abort_request_v1(
+                &barrier.manifest,
+                PrivateSettlementAbortReasonV1::Expired,
+                allowance,
+            )
+        };
+        let finalize = |allowance| {
+            client.build_private_settlement_finalization_request_v1(&barrier, &commits, allowance)
+        };
+        let builders: [(
+            &str,
+            &dyn Fn(u64) -> Result<PrivateSettlementBundleSubmitRequestV1>,
+        ); 2] = [("abort", &abort), ("finalize", &finalize)];
+        for (name, build) in builders {
+            let request = build(cleanup).expect("the full cleanup allowance builds the fixture");
+            let wire = request
+                .transaction
+                .encode_wire_v1()
+                .expect("the fixture cleanup encodes")
+                .len();
+            assert!(
+                carrier_within_admission_limit_v1(&request.transaction, wire, cleanup),
+                "{name}: admission's fixed cleanup frame accepts the fixture cleanup"
+            );
+            let frame = SignedTransaction::canonical_frame_len_from_wire_len_v1(wire)
+                .and_then(|frame| u64::try_from(frame).ok())
+                .expect("the fixture frame length fits u64");
+            let wire = u64::try_from(wire).expect("the fixture wire length fits u64");
+            // Admission measures the canonical frame, which is larger than the bare wire.
+            assert!(frame > wire, "{name}: the canonical frame exceeds the wire");
+            build(frame).unwrap_or_else(|error| {
+                panic!("{name}: an allowance of exactly the canonical frame is inclusive: {error}")
+            });
+            assert!(
+                build(frame - 1).is_err(),
+                "{name}: an allowance one byte below the canonical frame is refused"
+            );
+            assert!(
+                build(wire).is_err(),
+                "{name}: an allowance of the bare wire length is below the frame and is refused"
+            );
+        }
     }
 
     #[test]
@@ -7288,7 +7349,7 @@ mod tests {
     }
 
     #[test]
-    fn finalization_builder_enforces_governed_and_exact_signed_wire_bounds() {
+    fn finalization_builder_enforces_allowance_and_exact_signed_frame_bounds() {
         let client = client_with_base_url(base_url());
         let (barrier, commits) = finalization_fixture_v1(&client);
         let hard_max = u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)
@@ -7307,27 +7368,29 @@ mod tests {
         let first = client
             .build_private_settlement_finalization_request_v1(&barrier, &commits, hard_max)
             .expect("hard ceiling admits fixture");
-        let exact_signed_bytes = u64::try_from(
+        // Admission measures the canonical signed frame, not the bare wire.
+        let exact_signed_frame = SignedTransaction::canonical_frame_len_from_wire_len_v1(
             first
                 .transaction
                 .encode_wire_v1()
                 .expect("fixture signed transaction encodes")
                 .len(),
         )
-        .expect("fixture signed length fits u64");
+        .and_then(|frame| u64::try_from(frame).ok())
+        .expect("fixture signed frame length fits u64");
         client
             .build_private_settlement_finalization_request_v1(
                 &barrier,
                 &commits,
-                exact_signed_bytes,
+                exact_signed_frame,
             )
-            .expect("an exact signed-wire bound is inclusive");
+            .expect("an exact signed-frame bound is inclusive");
         assert!(
             client
                 .build_private_settlement_finalization_request_v1(
                     &barrier,
                     &commits,
-                    exact_signed_bytes - 1,
+                    exact_signed_frame - 1,
                 )
                 .is_err()
         );

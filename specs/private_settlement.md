@@ -1552,10 +1552,14 @@ including original sponsor identity and roster, metadata, fee intent, instructio
 framing and signatures. Register reserves the larger of its own frame and the
 conservative complete Finalize/Abort envelope derived from its original manifest,
 account and fee context. The sole canonical writer supplies size counting; the
-V1 wire-to-frame conversion is applied once. The SDK Register builder and the
-durable workflow signer apply the same frame and reservation rule to the actual
-signed bytes, after the signer returns them and before they return or journal a
-signed carrier; a refusal there leaves no identity. The durable workflow keeps the
+V1 wire-to-frame conversion is applied once. The SDK Register, Finalize and
+Abort builders and the durable workflow signer apply the same frame rule, with
+Register's reservation, to the actual signed bytes, after the signer returns them
+and before they return or journal a signed carrier; a refusal there leaves no
+identity. The low-level Finalize and Abort builders take the caller's local
+allowance, not the governed Register limit, and hold the carrier to the fixed
+cleanup frame within it. The bundle submit call sends the carrier it is given
+without this check. The durable workflow keeps the
 caller's local allowance separate from the governed Register limit. Its phase
 limit is the smaller of the two for Register, and the fixed cleanup frame within
 the allowance for Finalize and Abort. When it builds a payload, and again before
