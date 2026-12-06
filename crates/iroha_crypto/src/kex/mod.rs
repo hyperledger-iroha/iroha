@@ -1,7 +1,7 @@
 //! A suite of Diffie-Hellman key exchange methods.
 //!
-//! [`X25519Sha256`] provides the Diffie-Hellman primitive used by Connect v1.
-//! The SoraNet peer handshake combines X25519 with ML-KEM-768 by default.
+//! [`X25519Sha256`] provides standalone X25519 key agreement. The SoraNet peer
+//! handshake combines X25519 with ML-KEM-768 by default. Connect v1 uses ML-KEM-768.
 mod x25519;
 use crate::{Error, KeyGenOption, SessionKey, error::ParseError};
 pub use x25519::X25519Sha256;
