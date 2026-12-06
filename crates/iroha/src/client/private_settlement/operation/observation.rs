@@ -318,7 +318,7 @@ impl WorkflowLedger for SettlementLedger {
                 }
             };
             let checked = (|| {
-                check_payload(
+                let phase = check_payload(
                     &self.request,
                     lock(&self.state)?.as_ref(),
                     transaction.payload(),
@@ -328,7 +328,11 @@ impl WorkflowLedger for SettlementLedger {
                     .verify_signature()
                     .map_err(|_| PrivateSettlementError::Binding)?;
                 if &super::identity(&transaction) != expected
-                    || bytes.len() as u64 > self.request.0.max_carrier_bytes
+                    || !carrier_within_admission_limit_v1(
+                        &transaction,
+                        bytes.len(),
+                        self.request.carrier_limit(phase),
+                    )
                 {
                     return Err(PrivateSettlementError::Binding);
                 }

@@ -339,7 +339,7 @@ struct Phases {
     availability_calls: AtomicUsize,
     promoted: AtomicBool,
     stop_before_promotion: AtomicBool,
-    // Governed carrier limit for the next opened handle; zero keeps the fixture's limit.
+    // Governed Register limit for the next opened handle; zero keeps the fixture's limit.
     carrier_cap: std::sync::atomic::AtomicU64,
 }
 impl SettlementPhases for Phases {
@@ -444,11 +444,14 @@ fn restart_fixture(
             )
             .unwrap(),
         );
+        // As native preparation does: the caller's allowance stays the fixture's, and the
+        // governed limit bounds Register only.
         let request = match phase_owner.carrier_cap.load(Ordering::SeqCst) {
             0 => request.clone(),
-            cap => PrivateSettlementRequest::new(
+            cap => PrivateSettlementRequest::with_register_limit(
                 request.0.materials.clone(),
                 request.0.endpoints.clone(),
+                request.0.max_carrier_bytes,
                 cap,
             )
             .unwrap(),
@@ -1052,6 +1055,83 @@ async fn private_settlement_journaled_register_payload_rechecks_the_window_befor
     );
     assert_eq!(transport.0.lock().unwrap().submissions, 1);
     assert_eq!(transport.0.lock().unwrap().carriers.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_expired_close_out_is_bounded_by_cleanup_not_the_register_limit() {
+    let expiry = 4;
+    let expired = PrivateSettlementAbortReasonV1::Expired;
+    let options = interrupted_options();
+    let (open, transport, phases) = restart_fixture(expiry, false, false);
+    // Availability and Prepare are complete; Register was never signed.
+    let operation = open();
+    let context = AccountWorkflowContext::new(operation.driver.account.clone()).unwrap();
+    let journal =
+        checkpoint_with_binding(&phases.request, &phases.certificates, &context.binding());
+    operation
+        .storage
+        .compare_and_store(&journal.id(), None, &journal.encode_record().unwrap())
+        .unwrap();
+    // The Expired Abort exactly as the workflow builds and signs it.
+    let manifest = phases.request.manifest_with(&phases.certificates).unwrap();
+    let abort = operation
+        .driver
+        .account
+        .prepare_transaction(AccountTransactionDraft::new(
+            [InstructionBox::from(AbortAtomicPrivateSettlementV1::new(
+                manifest.clone(),
+                expired,
+            ))],
+            manifest.public_fee_intent.clone(),
+            Metadata::default(),
+        ))
+        .unwrap();
+    let wire = context
+        .sign(&norito::encode_canonical(&abort).unwrap())
+        .await
+        .unwrap()
+        .signed_transaction
+        .len();
+    let frame =
+        iroha_data_model::transaction::SignedTransaction::canonical_frame_len_from_wire_len_v1(
+            wire,
+        )
+        .unwrap();
+    drop(operation);
+    // The caller allows the full cleanup envelope; governance limits Register to the
+    // Abort's wire length, which its canonical frame exceeds.
+    let register_limit = wire as u64;
+    assert!(frame as u64 > register_limit);
+    phases.carrier_cap.store(register_limit, Ordering::SeqCst);
+    // No Register fits that limit: nothing is signed or submitted.
+    assert!(open().run(&options).await.is_err());
+    let register = open().load().unwrap().unwrap().steps[REGISTER]
+        .transaction
+        .clone()
+        .unwrap();
+    assert!(register.current_identity().is_none());
+    assert!(register.signed_transaction.is_none());
+    assert_eq!(transport.0.lock().unwrap().submissions, 0);
+    // Strictly past expiry, admission takes the Abort under the fixed cleanup envelope,
+    // and so does the workflow: it is signed, submitted once and verified.
+    advance_tip(&transport, expiry + 1);
+    let result = open().abort(expired, &options).await.unwrap();
+    let receipt = result.outcome.abort_receipt().unwrap();
+    assert_eq!(receipt.receipt().reason, expired);
+    assert_eq!(receipt.receipt().finalized_height, expiry + 2);
+    assert_eq!(
+        open()
+            .recover(&options)
+            .await
+            .unwrap()
+            .outcome
+            .unwrap()
+            .abort_receipt()
+            .unwrap()
+            .transaction_hash(),
+        receipt.transaction_hash()
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

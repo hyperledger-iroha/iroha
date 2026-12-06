@@ -412,6 +412,49 @@ fn private_settlement_fixed_certificate_maximum_and_plan_fit_original_journal_ca
 }
 
 #[test]
+fn private_settlement_register_limit_bounds_register_but_not_cleanup() {
+    let client = client_with_base_url(base_url());
+    let (request, _) = prepared(&client);
+    let allowance = request.0.max_carrier_bytes;
+    let with = |allowance, register| {
+        PrivateSettlementRequest::with_register_limit(
+            request.0.materials.clone(),
+            request.0.endpoints.clone(),
+            allowance,
+            register,
+        )
+    };
+    // A small governed Register limit leaves Finalize and Abort at the cleanup frame.
+    let limited = with(allowance, 1024).unwrap();
+    assert_eq!(limited.carrier_limit(REGISTER), 1024);
+    for phase in [FINALIZE, ABORT] {
+        assert_eq!(
+            limited.carrier_limit(phase),
+            allowance.min(PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1)
+        );
+    }
+    // Neither limit changes the request identity.
+    assert_eq!(limited.0.digest, request.0.digest);
+    // Both stay within a smaller local allowance.
+    let small = with(4096, allowance).unwrap();
+    for phase in [REGISTER, FINALIZE, ABORT] {
+        assert_eq!(small.carrier_limit(phase), 4096);
+    }
+    // One limit for every carrier through `new`.
+    let single = PrivateSettlementRequest::new(
+        request.0.materials.clone(),
+        request.0.endpoints.clone(),
+        4096,
+    )
+    .unwrap();
+    for phase in [REGISTER, FINALIZE, ABORT] {
+        assert_eq!(single.carrier_limit(phase), 4096);
+    }
+    assert!(with(allowance, 0).is_err());
+    assert!(with(0, 1024).is_err());
+}
+
+#[test]
 fn private_settlement_verified_receipt_requires_successful_exact_final_tip_execution() {
     for rejected in [false, true] {
         let mut native = NativeFinalityFixture::start("private-settlement-sdk-receipt");

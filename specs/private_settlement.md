@@ -1515,8 +1515,15 @@ framing and signatures. Register reserves the larger of its own frame and the
 conservative complete Finalize/Abort envelope derived from its original manifest,
 account and fee context. The sole canonical writer supplies size counting; the
 V1 wire-to-frame conversion is applied once. The SDK Register builder and the
-durable workflow signer apply the same frame and reservation rule before they
-return or journal a signed carrier. Native carriers allow at most sixteen
+durable workflow signer apply the same frame and reservation rule to the actual
+signed bytes, after the signer returns them and before they return or journal a
+signed carrier; a refusal there leaves no identity. The durable workflow keeps the
+caller's local allowance separate from the governed Register limit: Register is
+held to the smaller of the two, reservation included, while Finalize and Abort
+are held to the fixed cleanup frame within the allowance, at payload checking,
+signing and dispatch. A small governed Register limit therefore cannot refuse the
+Expired Abort of a never-registered bundle. Native preparation supplies both
+limits. Native carriers allow at most sixteen
 actual signers, while retaining the complete original nonsigning account roster.
 Current signature authentication and revocation still apply. While the same
 authenticated World cut contains staged private-settlement locks, generic

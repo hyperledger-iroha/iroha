@@ -12,6 +12,7 @@ use crate::workflow::{
 };
 use iroha_data_model::{
     block::consensus::SumeragiRootScope,
+    privacy::PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1,
     sumeragi_finality::{FinalityError, FinalityReadError, SumeragiFinalityVerifier},
     transaction::FeeChargeKind,
 };
@@ -45,7 +46,10 @@ pub struct PrivateSettlementRequest(Arc<Prepared>);
 struct Prepared {
     materials: Vec<PrivateSettlementProvisionalLegMaterialV1>,
     endpoints: Vec<Vec<Url>>,
+    /// The caller's local allowance for any signed carrier's canonical frame.
     max_carrier_bytes: u64,
+    /// The Register limit: the governed limit within the caller's allowance.
+    max_register_carrier_bytes: u64,
     digest: Digest32,
 }
 impl std::fmt::Debug for PrivateSettlementRequest {
@@ -59,15 +63,38 @@ impl std::fmt::Debug for PrivateSettlementRequest {
 impl PrivateSettlementRequest {
     /// Validate exact provisional artifacts and their roster-aligned transport endpoints.
     ///
-    /// `max_carrier_bytes` is the active governed limit; no larger protocol ceiling
-    /// is silently substituted. Endpoints may be updated on resume; original authority
-    /// and all cryptographic/material bindings remain fixed.
+    /// `max_carrier_bytes` bounds the canonical signed frame of every carrier, Register
+    /// included; no larger protocol ceiling is silently substituted. When the active
+    /// governed Register limit is smaller than the local allowance, use
+    /// [`Self::with_register_limit`] so Finalize and Abort keep the allowance. Endpoints
+    /// may be updated on resume; original authority and all cryptographic/material
+    /// bindings remain fixed.
     /// # Errors
     /// Incomplete/substituted material, unsupported fees, endpoints or carrier bound.
     pub fn new(
         materials: Vec<PrivateSettlementProvisionalLegMaterialV1>,
         endpoints: Vec<Vec<Url>>,
         max_carrier_bytes: u64,
+    ) -> std::result::Result<Self, PrivateSettlementError> {
+        Self::with_register_limit(materials, endpoints, max_carrier_bytes, max_carrier_bytes)
+    }
+
+    /// Validate the request as [`Self::new`] with a separate governed Register limit.
+    ///
+    /// Admission bounds Register by the active governed limit, including the Finalize or
+    /// Abort continuation it reserves, but admits Finalize and Abort under the fixed
+    /// cleanup frame. `max_carrier_bytes` is the caller's local allowance for every
+    /// carrier; Register is held to the smaller of it and `max_register_carrier_bytes`,
+    /// and Finalize and Abort to the smaller of it and the fixed cleanup frame. A small
+    /// Register limit therefore cannot refuse the cleanup that still closes the bundle.
+    /// Neither limit enters the request digest or the workflow identity.
+    /// # Errors
+    /// As [`Self::new`], or for a zero Register limit.
+    pub fn with_register_limit(
+        materials: Vec<PrivateSettlementProvisionalLegMaterialV1>,
+        endpoints: Vec<Vec<Url>>,
+        max_carrier_bytes: u64,
+        max_register_carrier_bytes: u64,
     ) -> std::result::Result<Self, PrivateSettlementError> {
         let first = materials.first().ok_or(PrivateSettlementError::Binding)?;
         first
@@ -77,6 +104,7 @@ impl PrivateSettlementRequest {
         if materials.len() != first.manifest.legs.len()
             || endpoints.len() != materials.len()
             || !(1..=PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64).contains(&max_carrier_bytes)
+            || max_register_carrier_bytes == 0
             || first
                 .manifest
                 .public_fee_intent
@@ -106,8 +134,24 @@ impl PrivateSettlementRequest {
             materials,
             endpoints,
             max_carrier_bytes,
+            max_register_carrier_bytes: max_register_carrier_bytes.min(max_carrier_bytes),
             digest,
         })))
+    }
+
+    /// Admission's canonical-frame limit for this request's carrier of `phase`.
+    ///
+    /// Register gets the governed Register limit, which also bounds its continuation
+    /// reservation. Finalize and Abort get the fixed cleanup frame, never the Register
+    /// limit. Both stay within the caller's allowance.
+    fn carrier_limit(&self, phase: usize) -> u64 {
+        if phase == REGISTER {
+            self.0.max_register_carrier_bytes
+        } else {
+            self.0
+                .max_carrier_bytes
+                .min(PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1)
+        }
     }
     /// Borrow the exact original prepared artifacts for advanced audit and transport inspection.
     ///
@@ -900,7 +944,7 @@ fn check_payload(
     if signing && context.phase() != phase {
         return Err(PrivateSettlementError::Binding);
     }
-    if norito::encode_canonical(instruction)?.len() as u64 > request.0.max_carrier_bytes {
+    if norito::encode_canonical(instruction)?.len() as u64 > request.carrier_limit(phase) {
         return Err(PrivateSettlementError::Binding);
     }
     Ok(phase)
@@ -947,7 +991,7 @@ impl WorkflowAccount for SettlementAccount {
                 || !carrier_within_admission_limit_v1(
                     &transaction,
                     signed.signed_transaction.len(),
-                    self.request.0.max_carrier_bytes,
+                    self.request.carrier_limit(phase),
                 )
                 || self.identify(&signed.signed_transaction)? != signed.identity
             {
@@ -963,6 +1007,8 @@ impl WorkflowAccount for SettlementAccount {
         // independently require the fully verified exact request and current phase.
         verified::check_carrier_context(transaction.payload(), self.request.manifest())
             .map_err(|error| failure(&error.into()))?;
+        // Before the phase is known only the caller's allowance applies; signing and
+        // dispatch apply the phase's own admission limit.
         if bytes.len() as u64 > self.request.0.max_carrier_bytes {
             return Err(failure(&PrivateSettlementError::Binding));
         }

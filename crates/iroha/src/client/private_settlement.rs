@@ -726,11 +726,15 @@ fn exact_private_settlement_carrier_v1(
 
 /// Transaction admission's size rule for one signed direct carrier.
 ///
-/// Admission measures the canonical signed frame, not the bare wire bytes, and
-/// accepts a Register only while the Finalize/Abort continuation it reserves
-/// fits the same governed limit. The Register builder and the durable workflow
-/// signer both apply this rule, so the SDK signs only Registers admission can
-/// accept. A measurement failure is a refusal.
+/// Admission measures the canonical signed frame, not the bare wire bytes,
+/// against `max_carrier_bytes`: the governed limit for a Register, which must
+/// also cover the Finalize/Abort continuation it reserves, and the fixed
+/// cleanup frame for Finalize and Abort. The Register builder and the durable
+/// workflow apply it to the actual signed bytes after the signer returns them,
+/// before returning or journaling them, and the workflow again before dispatch.
+/// The SDK therefore returns, journals or sends only carriers within this size
+/// rule; it says nothing about admission's other checks. A measurement failure
+/// is a refusal.
 fn carrier_within_admission_limit_v1(
     transaction: &SignedTransaction,
     wire_bytes: usize,

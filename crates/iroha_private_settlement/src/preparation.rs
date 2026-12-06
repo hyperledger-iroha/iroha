@@ -112,8 +112,10 @@ impl VerifiedProofs {
 // and actual worker TLS cleanup finish. The canonical worker remains the sole lifecycle owner.
 struct OriginalArtifacts {
     artifacts: Vec<Artifact>,
-    // Derived from the same authenticated cut on every reopen; never node configuration.
-    max_carrier_bytes: u64,
+    // The Register limit: the caller's allowance capped by every selected cut's governed
+    // limit. Derived from the same authenticated cut on every reopen; never node
+    // configuration. Finalize and Abort keep the caller's allowance instead.
+    max_register_carrier_bytes: u64,
     lease: Box<dyn WorkflowRunnerLease>,
 }
 impl OriginalArtifacts {
@@ -130,7 +132,7 @@ impl OriginalArtifacts {
         let Self {
             artifacts,
             lease,
-            max_carrier_bytes: _,
+            max_register_carrier_bytes: _,
         } = self;
         let (result, original_lease) =
             run_native_worker(permit, lease, move || work(artifacts)).await?;
@@ -507,7 +509,7 @@ impl PreparationDriver {
                 )?;
                 // Public mismatches on any later leg must refuse before the first wallet
                 // opening or reservation. Reuse the producer's Model-owned exact join.
-                let mut max_carrier_bytes = request.0.max_carrier_bytes;
+                let mut max_register_carrier_bytes = request.0.max_carrier_bytes;
                 for (index, member) in proof.contexts.iter().enumerate() {
                     let selected = member.verify(
                         request.intent().network_id,
@@ -517,8 +519,8 @@ impl PreparationDriver {
                     )?;
                     selected
                         .verify_intent(request.intent(), request.intent().legs[index].ordinal)?;
-                    max_carrier_bytes =
-                        max_carrier_bytes.min(validate_selected_request(&request, &selected)?);
+                    max_register_carrier_bytes = max_register_carrier_bytes
+                        .min(validate_selected_request(&request, &selected)?);
                     if selected.pool_cut().block_time_ms() < request.0.minimum_context_time_ms {
                         return Err(OneCallPrivateSettlementError::Binding);
                     }
@@ -532,12 +534,12 @@ impl PreparationDriver {
                 if publish {
                     artifacts.publish_context(context_key, &proof, maximum)?;
                 }
-                Ok((Arc::new(proof), digest, max_carrier_bytes))
+                Ok((Arc::new(proof), digest, max_register_carrier_bytes))
             })()
         })
         .await?;
         lease = original_lease;
-        let (contexts, context_digest, max_carrier_bytes) = original?;
+        let (contexts, context_digest, max_register_carrier_bytes) = original?;
         // One admitted worker and the original round lease cover every leg. Wallet calls
         // and artifact publication stay on that worker in leg order; only the proofs of
         // already reserved legs overlap, and each window joins before it is published.
@@ -572,7 +574,7 @@ impl PreparationDriver {
         self.retained_bytes.store(bytes, Ordering::Relaxed);
         Ok(Some(OriginalArtifacts {
             artifacts: complete,
-            max_carrier_bytes,
+            max_register_carrier_bytes,
             lease,
         }))
     }
@@ -627,7 +629,7 @@ impl PreparationDriver {
             return Err(OneCallPrivateSettlementError::Pending);
         };
         let request = self.request.clone();
-        let max_carrier_bytes = artifacts.max_carrier_bytes;
+        let max_register_carrier_bytes = artifacts.max_register_carrier_bytes;
         artifacts
             .complete(self.worker.clone(), move |artifacts| {
                 let digests = artifacts
@@ -650,10 +652,13 @@ impl PreparationDriver {
                     inputs,
                 )
                 .map_err(AtomicPrivateSettlementPreparationErrorV1::Wallet)?;
-                Ok(PrivateSettlementRequest::new(
+                // Register is bounded by the governed limit; Finalize and Abort keep the
+                // fixed cleanup envelope within the caller's own, possibly larger, allowance.
+                Ok(PrivateSettlementRequest::with_register_limit(
                     bundle.materials,
                     request.0.endpoints.clone(),
-                    max_carrier_bytes,
+                    request.0.max_carrier_bytes,
+                    max_register_carrier_bytes,
                 )?)
             })
             .await
