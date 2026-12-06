@@ -1956,9 +1956,10 @@ impl Client {
     /// # Errors
     ///
     /// Fails before any request unless the endpoints are four distinct valid
-    /// committee bases aligned with the roster; then with fewer than three
-    /// valid endpoint responses or without a cryptographically valid
-    /// certificate when one is returned.
+    /// committee bases, checked locally; the caller supplies them in
+    /// authenticated roster order. Then fails with fewer than three valid
+    /// endpoint responses or without a cryptographically valid certificate
+    /// when one is returned.
     pub fn recover_private_settlement_prepare_certificate_v1(
         &self,
         committee_endpoints: &[Url],
@@ -1983,9 +1984,10 @@ impl Client {
     /// # Errors
     ///
     /// Fails before any request on an invalid barrier or unless the endpoints
-    /// are four distinct valid committee bases aligned with the roster; then
-    /// with fewer than three valid endpoint responses, malformed evidence, or a
-    /// certified statement mismatch with the barrier.
+    /// are four distinct valid committee bases, checked locally; the caller
+    /// supplies them in authenticated roster order. Then fails with fewer than
+    /// three valid endpoint responses, malformed evidence, or a certified
+    /// statement mismatch with the barrier.
     pub fn recover_private_settlement_commit_certificate_v1(
         &self,
         committee_endpoints: &[Url],
