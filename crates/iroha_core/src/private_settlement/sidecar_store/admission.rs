@@ -1058,6 +1058,58 @@ mod tests {
         assert_eq!(runs.get(), 6);
     }
 
+    /// A remembered verdict is looked up before the running limit: with every
+    /// verification slot busy, a remembered positive verdict still admits and
+    /// a remembered refusal still refuses, while only an input with no
+    /// remembered verdict is pending. Once a slot is free, that input is
+    /// verified afresh.
+    #[test]
+    fn remembered_verdicts_answer_while_every_verification_slot_is_busy() {
+        let upload = aligned_upload();
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let config = PrivateSettlementSidecarStoreConfigV1::new(2, 1 << 30)
+            .expect("two-record store configuration");
+        let store =
+            PrivateSettlementFileSidecarStoreV1::open(temp.path().join("busy-slots"), config)
+                .expect("store");
+        let input = |height: u64| {
+            provisional_proof_verifier_input_v1(&upload.material, [7; 32], height)
+                .expect("verifier input")
+        };
+        let runs = Cell::new(0_usize);
+        let verify = |height: u64, verdict: ProvisionalProofVerdictV1| {
+            store.verify_provisional_proof_once_v1(input(height), || {
+                runs.set(runs.get() + 1);
+                verdict
+            })
+        };
+        let refused = Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar);
+
+        assert_eq!(verify(11, ProvisionalProofVerdictV1::Verified), Ok(()));
+        assert_eq!(verify(12, ProvisionalProofVerdictV1::Refused), refused);
+        assert_eq!(runs.get(), 2);
+        // Heights 13 and 14 occupy both slots while the inner requests run.
+        let outer = store.verify_provisional_proof_once_v1(input(13), || {
+            let inner = store.verify_provisional_proof_once_v1(input(14), || {
+                // The stand-ins would answer the other way if they ran.
+                assert_eq!(verify(11, ProvisionalProofVerdictV1::Refused), Ok(()));
+                assert_eq!(verify(12, ProvisionalProofVerdictV1::Verified), refused);
+                assert_eq!(
+                    verify(15, ProvisionalProofVerdictV1::Verified),
+                    Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending)
+                );
+                ProvisionalProofVerdictV1::Verified
+            });
+            assert_eq!(inner, Ok(()));
+            ProvisionalProofVerdictV1::Verified
+        });
+        assert_eq!(outer, Ok(()));
+        assert_eq!(runs.get(), 2, "no stand-in ran while every slot was busy");
+        // The pending input was not remembered and now verifies afresh.
+        assert_eq!(verify(15, ProvisionalProofVerdictV1::Verified), Ok(()));
+        assert_eq!(runs.get(), 3);
+    }
+
     /// From the native verifier's result to the store's error. An invalid
     /// proof is the remembered deterministic refusal; a resource limit and an
     /// invariant fault each keep their own error and are not remembered, so
