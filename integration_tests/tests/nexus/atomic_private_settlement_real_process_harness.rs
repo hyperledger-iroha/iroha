@@ -7579,6 +7579,14 @@ fn run_fresh_route_fault_trial(
                 && unavailable_roster_positions.len() == request.participants,
             "Commit did not certify every leg with one validator unavailable per committee"
         );
+        eprintln!(
+            "aps-fault restart commit stopped_roster_positions={unavailable_roster_positions:?} \
+             signers_bitmaps={:?}",
+            commits
+                .iter()
+                .map(|certificate| format!("{:#06b}", certificate.signers_bitmap))
+                .collect::<Vec<_>>()
+        );
         for (certificate, unavailable_position) in commits.iter().zip(&unavailable_roster_positions)
         {
             ensure_commit_signers_exclude(certificate.signers_bitmap, *unavailable_position)?;
@@ -7596,7 +7604,7 @@ fn run_fresh_route_fault_trial(
         observer.complete_phase()?;
         controls.extend(recovery_controls);
     }
-    let fee_before_finalization = sponsor_nexus_fee_balance(sponsor)?;
+    let mut fee_before_finalization = sponsor_nexus_fee_balance(sponsor)?;
     let (nonfinalized, receipt) = if matches!(fault, FreshRouteFaultV1::RestartRecovery) {
         controls.push(restart_peer_with_evidence(
             network,
@@ -7623,6 +7631,16 @@ fn run_fresh_route_fault_trial(
         };
         let (before_pid, after_pid, command, acknowledgement, recovered) =
             coordinator.restart_with(coordinator_command)?;
+        // `recover_prepare_commit` re-submits the exact Prepare registration, which
+        // applies idempotently and pays its own carrier fee. Check that fee exactly,
+        // then start the finalization window after it.
+        let fee_after_recovery = sponsor_nexus_fee_balance(sponsor)?;
+        ensure_exact_private_settlement_carrier_fee(
+            &fee_before_finalization,
+            &fee_after_recovery,
+            "fault-trial coordinator recovery registration",
+        )?;
+        fee_before_finalization = fee_after_recovery;
         let recovered_barrier = recovered
             .barrier
             .ok_or_else(|| eyre!("coordinator restart did not recover Prepare"))?;
