@@ -1848,18 +1848,28 @@ sidecar, staged delta, Prepare QC, Commit QC, receipt publication, and both the
 Kura-append and WSV-application boundaries of the all-Prepare registration and
 finalization carriers. Continuously assert that no strict subset becomes
 visible or spendable and that every node converges after healing. Keep signed
-RS16 DA/RBC enabled.
+RS16 DA/RBC enabled. This revision does not yet meet this paragraph: no
+authenticated consensus message controller exists (the fault trials control
+authenticated Torii private-settlement routes instead), and no trial crashes a
+process at any of the listed persistence boundaries.
+[Real-process fault evidence at this revision](#real-process-fault-evidence-at-this-revision)
+lists what runs.
 
-The feature-isolated adversarial daemon exposes one-shot process cuts for the
-distinct durability boundaries above. Each command binds the exact public bundle
-id, is stored in the peer's owner-only control directory, and is acknowledged
-with an fsynced canonical record before the process aborts. The sidecar,
-staged-delta, and committee-certificate cuts occur only after the corresponding
-record and directory entry are durable; the Kura cut follows the block and V2
-finality append; the WSV cut follows atomic state publication; and the receipt
-cut follows durable committee reconciliation. Shipping binaries do not compile
-these abort hooks. Presence of a hook is not evidence: the release harness must
-retain its exact command/acknowledgement and demonstrate restart convergence.
+The matrix requires a feature-isolated adversarial daemon that exposes one-shot
+process cuts for the distinct durability boundaries above. Each command must
+bind the exact public bundle id, be stored in the peer's owner-only control
+directory, and be acknowledged with an fsynced canonical record before the
+process aborts. The sidecar, staged-delta, and committee-certificate cuts must
+occur only after the corresponding record and directory entry are durable; the
+Kura cut must follow the block and V2 finality append; the WSV cut must follow
+atomic state publication; and the receipt cut must follow durable committee
+reconciliation. Shipping binaries must not compile these abort hooks. Presence
+of a hook is not evidence: the release harness must retain its exact
+command/acknowledgement and demonstrate restart convergence. No such hook exists
+at this revision: the validator's private-settlement test feature,
+`test-network-private-settlement-route-control`, adds only the Torii route
+controller and a read-only state-commitment route, and the harness's
+crash-boundary list is empty.
 For every trial whose nonfinalized checkpoint is after Prepare registration
 (all route-loss/phase-cut trials, Commit-QC cuts, both registration cuts, and
 all finalization cuts), the retained snapshot must show the complete `1 + 9N`
@@ -1870,7 +1880,10 @@ head, two nullifiers, and three output reservations with an identical
 committee-local commitment. Sidecar, staged-delta, and Prepare-QC cuts occur
 before global registration and therefore retain the empty replicated plane.
 Every terminal snapshot must restore both lock planes to their exact empty
-commitments.
+commitments. At this revision only the route-loss and phase-cut trials exist:
+the harness requires both complete planes in each trial's nonfinalized snapshot
+and both empty planes, with zero lock rows, in each terminal snapshot. No cut
+trial, and therefore no cut snapshot, exists.
 
 Release execution first requires a completed
 `scripts/private_settlement_smoke_campaign.py` campaign: ten consecutive fresh
@@ -1913,11 +1926,14 @@ Each real-process fault run emits one strict JSONL record for
 `scripts/private_settlement_fault_report.py`. The reporter requires the exact
 N=2,3,4,8,16 matrix across at least ten seeds per N, one validator restart in
 every committee, coordinator/global restarts, acknowledged 5/10/20-percent
-loss for restricted DA, Prepare, and Commit, all phase cuts and persistence
-boundaries, convergence, byte-identical invalid-leg state, exactly-once success,
-`exact_retry_idempotent` evidence (the original acknowledgment, unchanged fees,
-receipt and complete financial state), and zero partial visibility or spendability
-observations.
+loss for restricted DA, Prepare, and Commit, the four named phase cuts (three
+route holds and the restart trial), convergence, byte-identical invalid-leg
+state, exactly-once success, `exact_retry_idempotent` evidence (the original
+acknowledgment, unchanged fees, receipt and complete financial state), and zero
+partial visibility or spendability observations. It requires every record's
+`crash_recoveries` collection to be empty and reports an empty
+`crash_boundaries` requirement, so a passing report does not show the
+persistence-boundary crashes the matrix above requires.
 Every run binds the same full source commit and archived hardware-description
 SHA-256, plus the archived N-specific configuration SHA-256. A canonical
 configuration manifest covers N=2,3,4,8,16 in order and binds every exact
@@ -1933,11 +1949,16 @@ with the recorded coordinator/prover width; the localnet builder must write the
 recorded validator width into every peer configuration; and the Rust harness
 must reject either mismatch before starting a validator. The execution record
 also fixes Cargo build jobs, release codegen units, and incremental compilation.
-The launcher removes caller-provided Rust flags, compiler wrappers, build
-targets, target-specific flags, and profile overrides before applying those
-canonical build settings. The summary binds
+The launcher removes caller-provided Rust flags, compiler and compiler wrappers,
+build targets and target directories, target-specific flags, Apple SDK
+selectors, and profile overrides before applying those canonical build settings
+to both its `cargo build` of the validator and its `cargo test` of the harness.
+The Rust harness rejects any other value of those settings, or any
+`RUSTFLAGS`, `RUSTC_WRAPPER` or `RUSTC_WORKSPACE_WRAPPER`, in its own process
+environment; it does not observe how an already built validator executable was
+compiled. The summary binds
 every raw JSONL file by length and SHA-256. Every individual loss, phase-cut,
-and crash row also identifies
+and crash row (this revision produces no crash rows) also identifies
 one globally non-reusable record reference inside a SHA-256-bound archived
 authenticated-controller transcript and one inside an archived atomicity
 observation capture. The final DOI verifier resolves both digests to unique
@@ -1952,6 +1973,90 @@ published as real-process evidence.
 
 N=17 through 255 are deterministic state-machine, codec, carrier-size, and TLC
 tests. They must not be labeled real-network latency measurements.
+
+#### Real-process fault evidence at this revision
+
+This subsection records what the tests exercise. It does not relax the matrix
+above, which this revision does not yet meet.
+
+The ignored, release-only test `atomic_private_settlement_real_process_fault_harness`
+runs one network of 4 + 4N validator processes and one coordinator child
+process and settles thirteen fresh bundles in order:
+
+- Nine loss trials, one for each phase (restricted DA, Prepare, Commit) and
+  rate (5, 10 and 20 percent). The route controller on the first validator of
+  the first participant committee refuses exactly 1, 2 or 4 of 20 repeated
+  sponsor requests to that validator, and its acknowledgement must match those
+  counts. The harness then heals the route with `Pass`, and the ordinary
+  fan-out runs without a fault.
+- Three hold trials (`da_before_availability_qc`,
+  `prepare_before_complete_barrier`, `commit_before_complete_barrier`) at the
+  same validator. The controller holds one request until a `Pass` command
+  releases it, and the trial is recorded as delayed delivery.
+- One restart trial (`restart_before_global_finality`). After the complete
+  Prepare barrier, the first validator of every participant committee is
+  stopped with SIGTERM and killed only if it has not exited after 18 seconds.
+  Prepare recovery returns the same barrier, and Commit makes exact 3-of-4
+  progress without those validators. They restart, and then the first global
+  validator restarts. The coordinator child is killed with SIGKILL, and its
+  replacement recovers the same barrier and all N Commit certificates. The
+  invalid-leg carrier leaves state byte-identical, the receipt is identical, and
+  an exact retry is idempotent.
+
+Every trial checks the ledger unchanged before finality, both complete lock
+planes in its nonfinalized snapshot, convergence, finalization exactly once with
+the exact carrier fee, the continuous atomicity observations, and signed RS16
+finality. The crash-boundary list must be empty, so every `crash_recoveries`
+collection is empty, and the release runner and
+`scripts/private_settlement_fault_report.py` both require it to be empty.
+
+The ignored, release-only test
+`atomic_private_settlement_real_process_leakage_harness` starts one N=3
+network for one `left` or `right` variant and settles one bundle. It scans the
+carrier block, carrier events, receipt queries, telemetry, continuous atomicity
+observations, coordinator and operator logs, Kura, the merge ledger, WSV
+checkpoints and confidential DA for canaries. It writes nine non-packet
+artifacts. It captures no packets and compares no variants: the one-shot driver
+owns the loopback packet capture, and the left/right differential belongs to
+`scripts/private_settlement_leakage_audit.py`.
+
+The N=3 smoke and cold one-call tests stop and restart every validator, one at a
+time, after finality; the cold one-call test runs each SDK continuation in a
+fresh child process that exits normally at a journal boundary, which is not a
+process crash. The happy-day test injects no fault.
+
+Crash, abort and expiry behaviour is otherwise tested only below the real
+network:
+
+- sidecar-store in-process I/O cuts that fail the k-th durable call and reopen
+  the store (`crates/iroha_core/src/private_settlement/sidecar_store/crash_tests.rs`,
+  including `abort_and_height_expiry_survive_each_terminal_write_cut`), and the
+  refusal of a missing obligated record
+  (`sidecar_store.rs::missing_prepared_record_refuses_restart`,
+  `sidecar_custody_tests.rs::sidecar_inventory_rejects_missing_or_truncated_evidence_with_a_live_record`);
+- coordinator crashes inside Prepare, resumed against stateful simulated sidecar
+  committees with real BLS votes but no real proofs, World execution or store
+  persistence (`crates/iroha/src/client/private_settlement/operation/tests/crash_recovery.rs`);
+- abort and height expiry on an in-memory State
+  (`crates/iroha_core/src/private_settlement/global_state.rs`,
+  `global_state/tests/max_legs.rs`, `global_state/tests/state_lock_indexes.rs`),
+  SDK abort receipts over synthetic outcomes
+  (`operation/tests/abort_receipt.rs`), and wallet abort cleanup over a
+  synthetic execution result
+  (`crates/iroha_private_settlement/src/wallet_store/tests/abort.rs`);
+- the TLA+ models in `formal/private_settlement/`, whose crashes, sponsor abort
+  and expiry are abstract transitions.
+
+No test covers, on a real network: a validator or sponsor crash at any listed
+persistence boundary; storage loss or corruption; expiry by block height; an
+abort after partial Prepare; loss or delay of the restricted-DA, Prepare or
+Commit fan-out itself, or of Sumeragi P2P traffic; or a Byzantine validator,
+since every peer must run the same validator executable.
+
+TODO: add the real-process persistence-cut, abort and expiry trials required
+above (process-cut hooks for validators and the sponsor, an abort after partial
+Prepare, and a registered bundle that reaches its expiry height). Until they
+exist and pass, the matrix above is not met.
 
 ### Leakage and performance
 
