@@ -45,7 +45,7 @@ so the dependency graph stays acyclic.
 | `accel` | accelerated slice kernels, their dispatch and scalar references |
 | `natural` | arbitrary-precision non-negative integers for public quantities |
 | `rns_chain` | exact mixed-radix basis conversion and congruence-preserving scale-down over chains of any length |
-| `ntt_plan` | precomputed constant-time negacyclic transform of one prime below `2^62` |
+| `ntt_plan` | precomputed constant-time negacyclic transform of one prime below `2^62`, with one-word Shoup twiddles |
 | `bgv` | the RNS-BGV scheme: profiles, keys, encryption, leveled operations, canonical encodings, noise bounds and shape planning, slot encodings, cost model |
 
 ## RNS-BGV
@@ -534,6 +534,8 @@ exact halves and range boundaries:
 
 Every function returns an exact integer result, so equal inputs give equal
 words on every target. The scalar implementation is the semantic reference.
+Montgomery reduction cancels equal low words and takes the biased difference
+of the high words.
 
 The `simd` feature adds NEON (AArch64) and AVX2 (x86-64, detected at run time)
 kernels for modular addition, subtraction, multiplication and the transform

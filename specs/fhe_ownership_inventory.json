@@ -362,6 +362,7 @@
       "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::montgomery_reduce_lazy"],
       "crates/iroha_fhe/src/modular.rs": ["add_mod_u64", "mul_mod_u64"],
       "crates/iroha_fhe/src/natural.rs": ["Natural::div_rem_u64", "Natural::from_u128", "Natural::mul", "Natural::mul_u64"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["root_from_quotient", "shoup_product_lazy"],
       "crates/iroha_fhe/src/rns.rs": ["modulus_product_bit_len"]
      }
     },
@@ -1671,8 +1672,7 @@
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
-      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::montgomery_reduce_u128"],
-      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward_butterflies", "NegacyclicPlan::inverse"]
+      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::montgomery_reduce_u128"]
      }
     },
     {
@@ -2365,7 +2365,7 @@
   {
    "id": "ntt.negacyclic_plan",
    "family": "ntt",
-   "summary": "Precomputed merged negacyclic transform (Longa-Naehrig) for one odd prime below 2^62 on the branch-free Montgomery kernels: natural-order coefficients to bit-reversed evaluations and back, with point-wise product and multiply-accumulate.",
+   "summary": "Precomputed merged negacyclic transform (Longa-Naehrig) for one odd prime below 2^62 using one-word Shoup twiddles: natural-order coefficients to bit-reversed evaluations and back, with point-wise product and multiply-accumulate.",
    "owner": {"crate": "iroha_fhe", "module": "iroha_fhe::ntt_plan"},
    "canonical_source": {
     "path": "crates/iroha_fhe/src/ntt_plan.rs",
@@ -2386,6 +2386,9 @@
      "NegacyclicPlan::psi",
      "NegacyclicPlan::subring_stride",
      "mul_by_montgomery_constant",
+     "root_from_quotient",
+     "shoup_product_lazy",
+     "shoup_quotient",
      "to_montgomery"
     ]
    },
@@ -2519,11 +2522,32 @@
     },
     {
      "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "root_from_quotient",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward_butterflies", "NegacyclicPlan::inverse"]}
+    },
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "shoup_product_lazy",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward_butterflies", "NegacyclicPlan::inverse"]}
+    },
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "shoup_quotient",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::new"]}
+    },
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
      "symbol": "to_montgomery",
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
-      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::new", "NegacyclicPlan::pointwise_subring_mul_add_assign", "NegacyclicPlan::pointwise_subring_mul_assign"]
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::new", "NegacyclicPlan::pointwise_subring_mul_add_assign", "NegacyclicPlan::pointwise_subring_mul_assign", "shoup_quotient"]
      }
     }
    ]

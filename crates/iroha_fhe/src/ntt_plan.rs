@@ -15,7 +15,7 @@
 //! - Point-wise products of two forward transforms are the transform of the
 //!   negacyclic product, whatever the evaluation order.
 //!
-//! Each butterfly uses a lazy Montgomery product by a pinned twiddle. Stored
+//! Each butterfly uses a lazy Shoup product by a pinned twiddle. Stored
 //! values stay below four times the modulus between forward stages and below
 //! twice the modulus between inverse stages. Reduction and indexing follow a
 //! fixed schedule independent of the coefficient values. The transform returns
@@ -64,10 +64,10 @@ pub struct NegacyclicPlan {
     fixed: FixedModulus,
     degree: usize,
     psi: u64,
-    /// `psi^bitrev(k)` in Montgomery form, index `k` in `0..n`.
-    forward_twiddles: Vec<u64>,
-    /// `psi^-bitrev(k)` in Montgomery form, index `k` in `0..n`.
-    inverse_twiddles: Vec<u64>,
+    /// Shoup quotients of `psi^bitrev(k)` for `k` in `0..n`.
+    forward_quotients: Vec<u64>,
+    /// Shoup quotients of `psi^-bitrev(k)` for `k` in `0..n`.
+    inverse_quotients: Vec<u64>,
     /// `n^-1` in Montgomery form.
     inverse_degree: u64,
 }
@@ -80,6 +80,26 @@ fn to_montgomery(fixed: FixedModulus, value: u64) -> u64 {
 /// `value * constant mod modulus` for any word and a Montgomery-form constant.
 fn mul_by_montgomery_constant(fixed: FixedModulus, value: u64, constant: u64) -> u64 {
     fixed.montgomery_reduce_u128(u128::from(value) * u128::from(constant))
+}
+
+/// With R = 2^64, wR = cq + r. Multiplying its low word by q^-1 gives
+/// c = r*(-q^-1) mod R. Since w < q, this word is the entire Shoup quotient.
+fn shoup_quotient(fixed: FixedModulus, root: u64) -> u64 {
+    to_montgomery(fixed, root).wrapping_mul(fixed.montgomery_negative_inverse)
+}
+
+/// Recover the root once per group. For odd q and 0 < w < q, wR-q < c*q < wR.
+fn root_from_quotient(quotient: u64, modulus: u64) -> u64 {
+    modular::low_u64_from_u128((u128::from(quotient) * u128::from(modulus)) >> 64) + 1
+}
+
+/// Since x < R, floor(x*c/R) underestimates floor(x*w/q) by at most one.
+/// The true difference is in [0, 2q), so its low word is exact.
+fn shoup_product_lazy(value: u64, root: u64, quotient: u64, modulus: u64) -> u64 {
+    let estimate = modular::low_u64_from_u128((u128::from(value) * u128::from(quotient)) >> 64);
+    value
+        .wrapping_mul(root)
+        .wrapping_sub(estimate.wrapping_mul(modulus))
 }
 
 impl NegacyclicPlan {
@@ -111,14 +131,14 @@ impl NegacyclicPlan {
         let inverse_degree = modular::mod_inv_prime_u64(order / 2, modulus)
             .ok_or(NttPlanError::UnsupportedDegree)?;
         let bits = degree.ilog2();
-        let mut forward_twiddles = vec![0_u64; degree];
-        let mut inverse_twiddles = vec![0_u64; degree];
+        let mut forward_quotients = vec![0_u64; degree];
+        let mut inverse_quotients = vec![0_u64; degree];
         let mut forward_power = 1_u64;
         let mut inverse_power = 1_u64;
         for exponent in 0..degree {
             let slot = exponent.reverse_bits() >> (usize::BITS - bits);
-            forward_twiddles[slot] = to_montgomery(fixed, forward_power);
-            inverse_twiddles[slot] = to_montgomery(fixed, inverse_power);
+            forward_quotients[slot] = shoup_quotient(fixed, forward_power);
+            inverse_quotients[slot] = shoup_quotient(fixed, inverse_power);
             forward_power = fixed.multiply(forward_power, psi);
             inverse_power = fixed.multiply(inverse_power, inverse_psi);
         }
@@ -126,8 +146,8 @@ impl NegacyclicPlan {
             fixed,
             degree,
             psi,
-            forward_twiddles,
-            inverse_twiddles,
+            forward_quotients,
+            inverse_quotients,
             inverse_degree: to_montgomery(fixed, inverse_degree),
         })
     }
@@ -211,13 +231,13 @@ impl NegacyclicPlan {
         while groups < values.len() {
             span /= 2;
             for (group, chunk) in values.chunks_exact_mut(2 * span).enumerate() {
-                let twiddle = self.forward_twiddles[groups + group];
+                let quotient = self.forward_quotients[groups + group];
+                let root = root_from_quotient(quotient, fixed.modulus);
                 let (low, high) = chunk.split_at_mut(span);
                 for (left, right) in low.iter_mut().zip(high.iter_mut()) {
                     // q < 2^62, so a value below 4q fits in a word. The
                     // twiddle is below q and the lazy product is below 2q.
-                    let product =
-                        fixed.montgomery_reduce_lazy(u128::from(*right) * u128::from(twiddle));
+                    let product = shoup_product_lazy(*right, root, quotient, fixed.modulus);
                     let left_value = reduce_once_u64(*left, twice_prime);
                     *left = left_value + product;
                     *right = left_value + twice_prime - product;
@@ -244,7 +264,8 @@ impl NegacyclicPlan {
         let mut groups = self.degree / 2;
         while groups >= 1 {
             for (group, chunk) in values.chunks_exact_mut(2 * span).enumerate() {
-                let twiddle = self.inverse_twiddles[groups + group];
+                let quotient = self.inverse_quotients[groups + group];
+                let root = root_from_quotient(quotient, fixed.modulus);
                 let (low, high) = chunk.split_at_mut(span);
                 for (left, right) in low.iter_mut().zip(high.iter_mut()) {
                     let left_value = *left;
@@ -253,8 +274,7 @@ impl NegacyclicPlan {
                     // biased difference are below 4q.
                     *left = reduce_once_u64(left_value + right_value, twice_prime);
                     let difference = left_value + twice_prime - right_value;
-                    *right =
-                        fixed.montgomery_reduce_lazy(u128::from(difference) * u128::from(twiddle));
+                    *right = shoup_product_lazy(difference, root, quotient, fixed.modulus);
                 }
             }
             span *= 2;
@@ -386,6 +406,28 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn one_word_twiddles_recover_the_root_and_keep_the_full_lazy_range() {
+        for modulus in [3, 257, PRIME_50, PRIME_60, PLAN_MODULUS_BOUND - 1] {
+            for root in [1, modulus / 2, modulus - 1] {
+                let quotient = shoup_quotient(FixedModulus::derive(modulus).unwrap(), root);
+                assert_eq!(
+                    u128::from(quotient),
+                    (u128::from(root) << 64) / u128::from(modulus)
+                );
+                assert_eq!(root_from_quotient(quotient, modulus), root);
+                for value in [0, 1, modulus - 1, 2 * modulus, 4 * modulus - 1, u64::MAX] {
+                    let result = shoup_product_lazy(value, root, quotient, modulus);
+                    assert!(result < 2 * modulus);
+                    assert_eq!(
+                        u128::from(result % modulus),
+                        u128::from(value) * u128::from(root) % u128::from(modulus)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

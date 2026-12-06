@@ -168,15 +168,17 @@ impl FixedModulus {
         self.reduce_once(self.montgomery_reduce_lazy(product))
     }
 
-    /// Montgomery reduction into `[0, 2q)` for `product < q * 2^64`.
+    /// Montgomery reduction into `[1, 2q)` for `product < q * 2^64`.
     ///
-    /// The correction is below `q * 2^64`. The corrected sum fits in a
-    /// `u128` because `q < 2^63`.
+    /// The input and the correction have the same low word. Their high-word
+    /// difference is the exact quotient of their difference by the radix.
     #[inline]
     pub(crate) fn montgomery_reduce_lazy(self, product: u128) -> u64 {
-        let correction = low_u64_from_u128(product).wrapping_mul(self.montgomery_negative_inverse);
-        let corrected_product = product + u128::from(correction) * u128::from(self.modulus);
-        low_u64_from_u128(corrected_product >> 64)
+        let multiplier = low_u64_from_u128(product)
+            .wrapping_mul(self.montgomery_negative_inverse.wrapping_neg());
+        let correction = u128::from(multiplier) * u128::from(self.modulus);
+        // Both high words are below q. Biasing their difference by q fits since 2q < 2^64.
+        (self.modulus + low_u64_from_u128(product >> 64)) - low_u64_from_u128(correction >> 64)
     }
 
     /// `(lhs * rhs) mod modulus` for `lhs, rhs < modulus`, in the ordinary domain.
@@ -442,11 +444,20 @@ mod tests {
 
     #[test]
     fn lazy_montgomery_reduction_preserves_the_residue_and_double_modulus_bound() {
-        for modulus in MODULI {
+        for modulus in MODULI.into_iter().chain([(1 << 63) - 1]) {
             let fixed = FixedModulus::derive(modulus).unwrap();
             let radix = 1_u128 << 64;
             let limit = u128::from(modulus) * radix;
-            for product in [0, 1, radix - 1, radix, limit - radix, limit - 1] {
+            for product in [
+                0,
+                1,
+                u128::from(modulus),
+                radix - 1,
+                radix,
+                limit - radix,
+                limit - u128::from(modulus),
+                limit - 1,
+            ] {
                 let reduced = fixed.montgomery_reduce_lazy(product);
                 assert!(reduced < 2 * modulus);
                 assert_eq!(
