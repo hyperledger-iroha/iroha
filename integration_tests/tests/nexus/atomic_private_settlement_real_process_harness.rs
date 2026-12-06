@@ -6477,6 +6477,74 @@ fn ensure_route_fault_request_targets_armed_peer(
     Ok(())
 }
 
+/// One out-of-band route-loss request, classified as narrowly as the SDK reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteLossRequestOutcomeV1 {
+    /// Admitted and answered.
+    Passed,
+    /// Refused with the route control's loss response, Torii's
+    /// `503 private_settlement_controlled_loss`.
+    ControlledLoss,
+}
+
+impl RouteLossRequestOutcomeV1 {
+    const fn symbol(self) -> char {
+        match self {
+            Self::Passed => 'P',
+            Self::ControlledLoss => 'L',
+        }
+    }
+}
+
+/// The SDK's whole report for Torii's controlled-loss refusal of one request in `phase`.
+///
+/// The availability-share client keeps the recognized public code. The Prepare and
+/// Commit vote clients report only the status; there `503` is the narrowest refusal
+/// they expose, and the acknowledgement counters must then attribute every such
+/// refusal to the route control.
+const fn route_controlled_loss_report(phase: PrivateSettlementRouteControlPhase) -> &'static str {
+    match phase {
+        PrivateSettlementRouteControlPhase::RestrictedDa => {
+            "http_status=503, public_code=Some(\"private_settlement_controlled_loss\")"
+        }
+        PrivateSettlementRouteControlPhase::Prepare => {
+            "private-settlement Prepare vote failed: unexpected HTTP status 503 Service Unavailable; expected 200 OK"
+        }
+        PrivateSettlementRouteControlPhase::Commit => {
+            "private-settlement Commit vote failed: unexpected HTTP status 503 Service Unavailable; expected 200 OK"
+        }
+    }
+}
+
+/// Count a failed request as route-control loss only when it is the route control's
+/// refusal. A typed admission refusal, a client deadline, a transport failure or any
+/// other response fails the trial with its own error.
+fn classify_route_loss_request(
+    phase: PrivateSettlementRouteControlPhase,
+    result: &Result<()>,
+) -> Result<RouteLossRequestOutcomeV1> {
+    let Err(error) = result else {
+        return Ok(RouteLossRequestOutcomeV1::Passed);
+    };
+    if let Some(refusal) = error.downcast_ref::<iroha::client::PrivateSettlementAdmissionError>() {
+        return Err(eyre!(
+            "{} route-loss request was refused by Torii admission ({refusal}), not by route control",
+            route_control_type(phase)
+        ));
+    }
+    if error.chain().count() == 1 && error.to_string() == route_controlled_loss_report(phase) {
+        return Ok(RouteLossRequestOutcomeV1::ControlledLoss);
+    }
+    Err(eyre!(
+        "{} route-loss request failed outside route control: {error:#}",
+        route_control_type(phase)
+    ))
+}
+
+fn route_loss_outcome_sequence(outcomes: &[RouteLossRequestOutcomeV1]) -> String {
+    outcomes.iter().map(|outcome| outcome.symbol()).collect()
+}
+
 fn exercise_route_loss<F>(
     network: &Network,
     runtime: &tokio::runtime::Runtime,
@@ -6514,19 +6582,61 @@ where
         drop_first,
         FAULT_ROUTE_MATCHES,
     )?;
-    let mut rejected = 0_u64;
-    for _ in 0..FAULT_ROUTE_MATCHES {
-        if request(endpoint).is_err() {
-            rejected += 1;
-        }
+    let mut outcomes = Vec::new();
+    for ordinal in 1..=FAULT_ROUTE_MATCHES {
+        let outcome =
+            classify_route_loss_request(phase, &request(endpoint)).wrap_err_with(|| {
+                format!(
+                    "{} route-loss request {ordinal} of {FAULT_ROUTE_MATCHES} to peer {peer_index} \
+                 (drop_first={drop_first}, outcomes before it={})",
+                    route_control_type(phase),
+                    route_loss_outcome_sequence(&outcomes)
+                )
+            })?;
+        outcomes.push(outcome);
     }
-    ensure!(
-        rejected == drop_first,
-        "APS route control did not reject the exact configured loss count"
+    let rejected = u64::try_from(
+        outcomes
+            .iter()
+            .filter(|outcome| **outcome == RouteLossRequestOutcomeV1::ControlledLoss)
+            .count(),
+    )?;
+    let sequence = route_loss_outcome_sequence(&outcomes);
+    eprintln!(
+        "aps-fault route-loss phase={} peer_index={peer_index} endpoint={endpoint} \
+         drop_first={drop_first} requests={FAULT_ROUTE_MATCHES} rejected={rejected} outcomes={sequence}",
+        route_control_type(phase)
     );
+    if rejected != drop_first {
+        let acknowledgement = match runtime.block_on(
+            control.wait_for_private_settlement_route_control(&command, FAULT_CONTROL_TIMEOUT),
+        ) {
+            Ok((_, ack)) => format!(
+                "matched={} dropped={} passed={} held={} released={}",
+                ack.matched, ack.dropped, ack.passed, ack.held, ack.released
+            ),
+            Err(error) => format!("unavailable ({error:#})"),
+        };
+        return Err(eyre!(
+            "APS route control did not reject the exact configured loss count: phase={} \
+             peer_index={peer_index} endpoint={endpoint} drop_first={drop_first} \
+             rejected={rejected} outcomes={sequence} acknowledgement={acknowledgement}",
+            route_control_type(phase)
+        ));
+    }
     let (loss_ack_bytes, loss_ack) = runtime.block_on(
         control.wait_for_private_settlement_route_control(&command, FAULT_CONTROL_TIMEOUT),
     )?;
+    eprintln!(
+        "aps-fault route-loss acknowledgement phase={} peer_index={peer_index} matched={} \
+         dropped={} passed={} held={} released={}",
+        route_control_type(phase),
+        loss_ack.matched,
+        loss_ack.dropped,
+        loss_ack.passed,
+        loss_ack.held,
+        loss_ack.released
+    );
     ensure!(
         loss_ack.matched == FAULT_ROUTE_MATCHES
             && loss_ack.dropped == drop_first
@@ -6618,6 +6728,16 @@ where
     let (hold_ack_bytes, hold_ack) = runtime.block_on(
         control.wait_for_private_settlement_route_control(&hold, FAULT_CONTROL_TIMEOUT),
     )?;
+    eprintln!(
+        "aps-fault route-hold acknowledgement phase={} peer_index={peer_index} endpoint={endpoint} \
+         matched={} held={} passed={} dropped={} released={}",
+        route_control_type(phase),
+        hold_ack.matched,
+        hold_ack.held,
+        hold_ack.passed,
+        hold_ack.dropped,
+        hold_ack.released
+    );
     ensure!(
         hold_ack.matched == 1
             && hold_ack.held == 1
@@ -6652,6 +6772,15 @@ where
     let (pass_ack_bytes, pass_ack) = runtime.block_on(
         control.wait_for_private_settlement_route_control(&pass, FAULT_CONTROL_TIMEOUT),
     )?;
+    eprintln!(
+        "aps-fault route-hold release acknowledgement phase={} peer_index={peer_index} \
+         matched={} held={} released={} predecessor_is_hold={}",
+        route_control_type(phase),
+        pass_ack.matched,
+        pass_ack.held,
+        pass_ack.released,
+        pass_ack.predecessor_command_sha256.as_deref() == Some(hold.sha256.as_str())
+    );
     ensure!(
         pass_ack.predecessor_command_sha256.as_deref() == Some(hold.sha256.as_str())
             && pass_ack.matched == 1
@@ -10710,6 +10839,100 @@ fn blocking_sdk_calls_from_async_harness_code_run_outside_the_runtime() {
         ))
         .unwrap_err();
     assert_eq!(failure.to_string(), "typed SDK failure");
+}
+
+#[test]
+fn route_loss_classifier_counts_only_the_route_control_refusal() {
+    let phases = [
+        PrivateSettlementRouteControlPhase::RestrictedDa,
+        PrivateSettlementRouteControlPhase::Prepare,
+        PrivateSettlementRouteControlPhase::Commit,
+    ];
+    for phase in phases {
+        assert_eq!(
+            classify_route_loss_request(phase, &Ok(())).unwrap(),
+            RouteLossRequestOutcomeV1::Passed
+        );
+        assert_eq!(
+            classify_route_loss_request(
+                phase,
+                &Err(eyre::Report::msg(route_controlled_loss_report(phase)))
+            )
+            .unwrap(),
+            RouteLossRequestOutcomeV1::ControlledLoss
+        );
+        let overloaded = classify_route_loss_request(
+            phase,
+            &Err(eyre::Report::new(
+                iroha::client::PrivateSettlementAdmissionError::Overloaded { retry_after: None },
+            )),
+        )
+        .unwrap_err();
+        assert!(
+            overloaded
+                .to_string()
+                .contains("refused by Torii admission"),
+            "{overloaded:#}"
+        );
+        let deadline = classify_route_loss_request(
+            phase,
+            &Err(eyre::Report::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP operation deadline elapsed",
+            ))),
+        )
+        .unwrap_err();
+        assert!(
+            deadline
+                .to_string()
+                .contains("failed outside route control")
+                && deadline.to_string().contains("deadline elapsed"),
+            "{deadline:#}"
+        );
+        let wrapped = classify_route_loss_request(
+            phase,
+            &Err(eyre::Report::msg(route_controlled_loss_report(phase)).wrap_err("context")),
+        )
+        .unwrap_err();
+        assert!(
+            wrapped.to_string().contains("failed outside route control"),
+            "{wrapped:#}"
+        );
+    }
+    let other_code = classify_route_loss_request(
+        PrivateSettlementRouteControlPhase::RestrictedDa,
+        &Err(eyre::Report::msg(
+            "http_status=503, public_code=Some(\"private_settlement_overloaded\")",
+        )),
+    )
+    .unwrap_err();
+    assert!(
+        other_code
+            .to_string()
+            .contains("failed outside route control"),
+        "{other_code:#}"
+    );
+    let other_phase = classify_route_loss_request(
+        PrivateSettlementRouteControlPhase::RestrictedDa,
+        &Err(eyre::Report::msg(route_controlled_loss_report(
+            PrivateSettlementRouteControlPhase::Commit,
+        ))),
+    )
+    .unwrap_err();
+    assert!(
+        other_phase
+            .to_string()
+            .contains("failed outside route control"),
+        "{other_phase:#}"
+    );
+    assert_eq!(
+        route_loss_outcome_sequence(&[
+            RouteLossRequestOutcomeV1::ControlledLoss,
+            RouteLossRequestOutcomeV1::Passed,
+            RouteLossRequestOutcomeV1::Passed,
+        ]),
+        "LPP"
+    );
 }
 
 #[test]
