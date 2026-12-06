@@ -2847,20 +2847,90 @@ fn leakage_operator_log_records(
     Ok((rows, sources))
 }
 
+/// Every peer must run its live route controller and answer status. With the network's
+/// original startup deadline, this is a startup observation: as for the startup inventory
+/// (`smoke_inventory_health_v1`), a typed transient status refusal such as
+/// `status_state_busy` while State is being published is retried until that deadline, and
+/// any other error fails at once. Without a deadline the single status read is final.
 fn verify_controller_readiness(
     network: &Network,
     _runtime: &tokio::runtime::Runtime,
+    startup_deadline: Option<Instant>,
 ) -> Result<()> {
-    for peer in network.all_peers() {
+    for (peer_index, peer) in network.all_peers().enumerate() {
         ensure!(
             peer.private_settlement_route_control().is_some() && peer.is_running(),
             "peer {} lacks the configured live HTTP route controller",
             peer.id()
         );
-        peer.client().status().get()?;
+        let client = peer.client();
+        controller_readiness_status_v1(peer_index, startup_deadline, || {
+            client.status().get().map(|_| ())
+        })?;
     }
     // Exact acknowledgements are required after each real route request by its scenario.
     Ok(())
+}
+
+fn controller_readiness_status_v1(
+    peer_index: usize,
+    startup_deadline: Option<Instant>,
+    mut status: impl FnMut() -> std::result::Result<(), iroha::Error>,
+) -> Result<()> {
+    let Some(deadline) = startup_deadline else {
+        return status().map_err(eyre::Report::from);
+    };
+    smoke_inventory_health_v1(
+        peer_index,
+        SmokeInventoryReadinessV1::StartupUntil(deadline),
+        |_| Ok(status()),
+    )
+}
+
+#[test]
+fn controller_readiness_retries_only_typed_transient_status_before_the_startup_deadline() {
+    let busy = || iroha::Error::StatusUnavailable {
+        reason: Some(iroha::StatusFailureReason::StateBusy),
+        retry_after: None,
+    };
+    let mut polls = 0;
+    controller_readiness_status_v1(4, Some(Instant::now() + Duration::from_secs(5)), || {
+        polls += 1;
+        if polls == 1 { Err(busy()) } else { Ok(()) }
+    })
+    .unwrap();
+    assert_eq!(polls, 2);
+
+    let mut polls = 0;
+    let error =
+        controller_readiness_status_v1(4, Some(Instant::now() + Duration::from_secs(5)), || {
+            polls += 1;
+            Err(iroha::Error::StatusUnavailable {
+                reason: Some(iroha::StatusFailureReason::JournalMismatch),
+                retry_after: None,
+            })
+        })
+        .unwrap_err();
+    assert_eq!(polls, 1);
+    assert!(format!("{error:?}").contains("startup status failed permanently"));
+
+    let error = controller_readiness_status_v1(
+        4,
+        Some(Instant::now() + Duration::from_millis(300)),
+        || Err(busy()),
+    )
+    .unwrap_err();
+    assert!(format!("{error:?}").contains("exceeded the original startup deadline"));
+
+    let mut polls = 0;
+    assert!(
+        controller_readiness_status_v1(4, None, || {
+            polls += 1;
+            Err(busy())
+        })
+        .is_err()
+    );
+    assert_eq!(polls, 1);
 }
 
 #[cfg(unix)]
@@ -7999,12 +8069,16 @@ fn run_real_process_fault_campaign(
             request.participants, request.seed, request.run
         ))
         .with_private_settlement_route_control();
+    let startup_started = Instant::now();
     let started = sandbox::start_network_blocking_or_skip(builder, &context)?;
     let Some((network, runtime)) = sandbox::enforce_network_start_requirement(started, &context)?
     else {
         return Err(eyre!("real-process fault network was skipped"));
     };
-    verify_controller_readiness(&network, &runtime)?;
+    let startup_deadline = startup_started
+        .checked_add(network.peer_startup_timeout())
+        .ok_or_else(|| eyre!("fault startup deadline exceeds the monotonic clock range"))?;
+    verify_controller_readiness(&network, &runtime, Some(startup_deadline))?;
     let sponsor = network.client();
     prepare_participant_assets(&network, shape)?;
     require_genesis_private_note_profile(&sponsor)?;
@@ -9273,13 +9347,17 @@ fn run_real_process_leakage_campaign(
             request.participants, request.seed, request.run
         ))
         .with_private_settlement_route_control();
+    let startup_started = Instant::now();
     let started = sandbox::start_network_blocking_or_skip(builder, &context)?;
     let Some((network, runtime)) = sandbox::enforce_network_start_requirement(started, &context)?
     else {
         return Err(eyre!("real-process leakage network was skipped"));
     };
+    let startup_deadline = startup_started
+        .checked_add(network.peer_startup_timeout())
+        .ok_or_else(|| eyre!("leakage startup deadline exceeds the monotonic clock range"))?;
     write_leakage_port_manifest(&network, shape)?;
-    verify_controller_readiness(&network, &runtime)?;
+    verify_controller_readiness(&network, &runtime, Some(startup_deadline))?;
     let mut coordinator = CoordinatorProcessV1::start(&network.client())?;
     let inventory =
         collect_process_inventory(&network, &runtime, shape, &request.commit, &coordinator)?;

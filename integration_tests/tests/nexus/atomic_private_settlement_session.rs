@@ -883,7 +883,7 @@ impl RetainedBenchmarkNetwork {
         let started = sandbox::start_network_blocking_or_skip(builder, &context)?;
         let (network, runtime) = sandbox::enforce_network_start_requirement(started, &context)?
             .ok_or_else(|| eyre!("retained release network was skipped"))?;
-        verify_controller_readiness(&network, &runtime)?;
+        verify_controller_readiness(&network, &runtime, None)?;
         let coordinator = CoordinatorProcessV1::start(&network.client())?;
         prepare_participant_assets(&network, shape)?;
         let activated_height = require_genesis_private_note_profile(&network.client())?;

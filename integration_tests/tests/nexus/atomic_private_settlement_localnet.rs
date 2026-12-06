@@ -3549,7 +3549,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
     // Finish peer monitors while their runtime is still alive, including error paths.
     // Network's background Drop cleanup cannot retain exits after this runtime drops.
     let result = (|| {
-        verify_controller_readiness(&network, &runtime)?;
+        verify_controller_readiness(&network, &runtime, None)?;
         let startup_deadline = startup_started
             .checked_add(network.peer_startup_timeout())
             .ok_or_else(|| eyre!("smoke startup deadline exceeds the monotonic clock range"))?;
