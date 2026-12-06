@@ -1721,6 +1721,14 @@ fn append_leakage_identity_needles(
         "canonical_account_bytes",
         leakage_canonical_account_bytes(&account)?,
     );
+    // The printable rendering JSON and text surfaces emit (`AccountAddress` serializes as
+    // this exact `0x`-prefixed lowercase hex string).
+    push_leakage_canary_needle(
+        needles,
+        account_canary,
+        "canonical_account_hex",
+        account.to_canonical_hex()?.into_bytes(),
+    );
     push_leakage_canary_needle(
         needles,
         account_canary,
@@ -1769,6 +1777,28 @@ fn leakage_identity_needles_derive_for_both_variants() {
             && needle.encoding == "canonical_account_bytes"
             && needle.bytes == expected));
         assert!(needles.iter().any(|needle| needle.name == "asset_id"));
+        // A buffer whose only account representation is the printable canonical hex
+        // string is caught by that needle alone.
+        let printable = format!(
+            "{{\"account\":\"{}\"}}",
+            account.to_canonical_hex().unwrap()
+        );
+        assert!(printable.contains(&format!("0x{}", hex::encode(&expected))));
+        let failure = ensure_leakage_sources_redacted(&needles, "probe", &[printable.as_bytes()])
+            .unwrap_err();
+        assert!(
+            failure
+                .to_string()
+                .contains("account_id (canonical_account_hex)"),
+            "{failure:#}"
+        );
+        let without_printable = needles
+            .iter()
+            .filter(|needle| needle.encoding != "canonical_account_hex")
+            .cloned()
+            .collect::<Vec<_>>();
+        ensure_leakage_sources_redacted(&without_printable, "probe", &[printable.as_bytes()])
+            .unwrap();
     }
 }
 

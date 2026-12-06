@@ -216,6 +216,15 @@ def _protocol_identifier_variants(name: str, value: str) -> list[EncodedCanary]:
                 f"account identifier canary {name!r} decoded to an empty payload"
             )
         variants.append(EncodedCanary(name, "canonical_account_bytes", canonical))
+        # JSON and text surfaces print the same bytes as `0x`-prefixed lowercase hex
+        # (`AccountAddress::canonical_hex`).
+        variants.append(
+            EncodedCanary(
+                name,
+                "canonical_account_hex",
+                b"0x" + canonical.hex().encode("ascii"),
+            )
+        )
     if name.startswith("asset_id"):
         try:
             payload = _decode_base58(value)

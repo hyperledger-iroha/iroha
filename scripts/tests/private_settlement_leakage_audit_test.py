@@ -9,6 +9,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -327,6 +328,46 @@ class PrivateSettlementLeakageAuditTests(unittest.TestCase):
                     and hit["encoding"] == "asset_uuid_bytes"
                     for hit in hits
                 )
+            )
+
+    def test_printable_canonical_account_hex_is_a_canary(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            account = (
+                "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+            )
+            manifest = root / "canaries.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "canaries": [
+                            {"name": "account_id", "kind": "text", "value": account}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # The canonical I105 decoder needs the native wheel; this test fixes its
+            # output so it checks only the derived printable form and the scan.
+            canonical = bytes.fromhex("0002" + "a5" * 32)
+            with mock.patch.object(
+                MODULE, "_account_id_decoder", return_value=lambda value: canonical
+            ):
+                canaries = MODULE.load_canaries(manifest)
+            by_encoding = {(item.name, item.encoding): item.value for item in canaries}
+            self.assertEqual(
+                by_encoding[("account_id", "canonical_account_bytes")], canonical
+            )
+            printable = by_encoding[("account_id", "canonical_account_hex")]
+            self.assertEqual(printable, b"0x" + canonical.hex().encode("ascii"))
+            # The printable hex string is the buffer's only account representation.
+            artifact = root / "receipt.json"
+            artifact.write_bytes(b'{"account":"' + printable + b'"}')
+            hits = MODULE.scan_file(artifact, canaries, chunk_bytes=7)
+            self.assertEqual(
+                {(hit["canary"], hit["encoding"]) for hit in hits},
+                {("account_id", "canonical_account_hex")},
             )
 
     def test_protocol_identifier_canaries_fail_closed_when_not_typed(self) -> None:
