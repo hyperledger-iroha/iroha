@@ -32,8 +32,8 @@ pub(super) struct Sidecars {
     cut: Mutex<BTreeSet<(&'static str, usize)>>,
     // As `cut`, for one leg only: (stage, leg, member).
     leg_cut: Mutex<BTreeSet<(&'static str, usize, usize)>>,
-    // Members whose Torii refuses every sponsor request with typed admission.
-    busy: Mutex<BTreeSet<usize>>,
+    // Members whose Torii refuses every sponsor request, and how.
+    refusing: Mutex<BTreeMap<usize, Refusing>>,
     // Routes whose window has passed for one leg: every member rejects (stage, leg).
     closed: Mutex<BTreeSet<(&'static str, usize)>>,
     // Members retaining different material under this leg's identity.
@@ -54,6 +54,45 @@ fn refusal(status: StatusCode, code: &str) -> eyre::Result<Response<Vec<u8>>> {
         status,
         &iroha_torii_shared::ErrorEnvelope::new(code, "simulated sidecar refusal"),
     )
+}
+
+/// How a member that refuses every sponsor request answers, as Torii's public layer does.
+#[derive(Clone, Copy, Debug)]
+enum Refusing {
+    /// 429 `private_settlement_account_busy`: typed admission without a delay.
+    AccountBusy,
+    /// 503 `private_settlement_overloaded` with `Retry-After: 1`, as for a verifier resource
+    /// limit: typed admission that the SDK retries twice before it surfaces.
+    Overloaded,
+    /// 503 `private_settlement_service_unavailable` with `Retry-After: 1`, as for a verifier
+    /// fault: not admission, so the SDK treats the member as unavailable.
+    ServiceUnavailable,
+}
+
+impl Refusing {
+    fn answer(self) -> eyre::Result<Response<Vec<u8>>> {
+        let (status, code) = match self {
+            Self::AccountBusy => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "private_settlement_account_busy",
+            ),
+            Self::Overloaded => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "private_settlement_overloaded",
+            ),
+            Self::ServiceUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "private_settlement_service_unavailable",
+            ),
+        };
+        let mut response = refusal(status, code)?;
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            response
+                .headers_mut()
+                .insert("retry-after", http::HeaderValue::from_static("1"));
+        }
+        Ok(response)
+    }
 }
 
 fn unavailable() -> eyre::Result<Response<Vec<u8>>> {
@@ -83,7 +122,7 @@ impl Sidecars {
             records: Mutex::new(BTreeMap::new()),
             cut: Mutex::new(BTreeSet::new()),
             leg_cut: Mutex::new(BTreeSet::new()),
-            busy: Mutex::new(BTreeSet::new()),
+            refusing: Mutex::new(BTreeMap::new()),
             closed: Mutex::new(BTreeSet::new()),
             conflicting: Mutex::new(BTreeSet::new()),
             requests: Mutex::new(Vec::new()),
@@ -265,11 +304,8 @@ impl Sidecars {
                 "simulated coordinator stop: the request never arrived"
             ));
         }
-        if self.busy.lock().unwrap().contains(&member) {
-            return refusal(
-                StatusCode::TOO_MANY_REQUESTS,
-                "private_settlement_account_busy",
-            );
+        if let Some(refusing) = self.refusing.lock().unwrap().get(&member).copied() {
+            return refusing.answer();
         }
         if self.retired.load(Ordering::Relaxed) {
             return unavailable();
@@ -777,56 +813,116 @@ async fn private_settlement_prepare_resume_fails_closed_on_conflicting_leg_custo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_prepare_resumes_while_one_member_keeps_refusing_admission() {
-    let (open, transport, sidecars, _) = sidecar_fixture();
-    // The stop follows the durable round intent before any promotion arrives, so every
-    // member holds only provisional material and answers the recovery read with 404.
-    sidecars.cut("promotion", 0..4);
-    assert!(open().run(&interrupted_options()).await.is_err());
-    sidecars.restore();
-    // From now on member 3 of both committees refuses every request with typed admission.
-    sidecars.busy.lock().unwrap().insert(3);
-    // The three members that did not refuse can still form a quorum: pending, not failed.
-    assert_read_only_recovery_keeps_prepare_pending(&open, &transport, &sidecars).await;
-    let before = sidecars.request_count();
-    let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
-        Ok(settled) => settled,
-        Err(error) => panic!("one refusing member must not block three healthy ones: {error:?}"),
-    };
-    assert_eq!(
-        settled
-            .outcome
-            .settled_receipt()
-            .expect("verified settlement")
-            .receipt()
-            .finalized_height,
-        3
-    );
-    assert_eq!(transport.0.lock().unwrap().submissions, 2);
-    let records = sidecars.records();
-    for leg in 0..2 {
-        let prepare = records[&(leg, 0)].prepare.clone().expect("Prepare QC");
-        for member in 0..3 {
-            let record = &records[&(leg, member)];
-            assert!(record.prepared && record.manifest.is_some());
-            assert_eq!(record.prepare.as_ref(), Some(&prepare));
-            assert!(record.commit.is_some());
-        }
-        // The refusing member kept only its provisional upload ...
-        let refusing = &records[&(leg, 3)];
-        assert!(refusing.provisional && refusing.manifest.is_none() && !refusing.prepared);
-        assert!(refusing.prepare.is_none() && refusing.commit.is_none());
-        // ... although it was asked at each stage that fans out to the whole committee.
-        let asked = sidecars
-            .leg_stages_from(before, leg)
-            .into_iter()
-            .filter_map(|(stage, member)| (member == 3).then_some(stage))
-            .collect::<BTreeSet<_>>();
-        assert!(
-            ["recover", "promotion", "prepare-vote", "commit-vote"]
-                .iter()
-                .all(|stage| asked.contains(stage)),
-            "leg {leg}: {asked:?}"
+    // Typed admission (429, and 503 overloaded after its retries) and a 503 service error alike.
+    for refusing in [
+        Refusing::AccountBusy,
+        Refusing::Overloaded,
+        Refusing::ServiceUnavailable,
+    ] {
+        let (open, transport, sidecars, _) = sidecar_fixture();
+        // The stop follows the durable round intent before any promotion arrives, so every
+        // member holds only provisional material and answers the recovery read with 404.
+        sidecars.cut("promotion", 0..4);
+        assert!(open().run(&interrupted_options()).await.is_err());
+        sidecars.restore();
+        // From now on member 3 of both committees refuses every request.
+        sidecars.refusing.lock().unwrap().insert(3, refusing);
+        // The three members that did not refuse can still form a quorum: pending, not failed.
+        assert_read_only_recovery_keeps_prepare_pending(&open, &transport, &sidecars).await;
+        let before = sidecars.request_count();
+        let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+            Ok(settled) => settled,
+            Err(error) => {
+                panic!(
+                    "one refusing member ({refusing:?}) must not block three healthy ones: {error:?}"
+                )
+            }
+        };
+        assert_eq!(
+            settled
+                .outcome
+                .settled_receipt()
+                .expect("verified settlement")
+                .receipt()
+                .finalized_height,
+            3
         );
+        assert_eq!(transport.0.lock().unwrap().submissions, 2);
+        let records = sidecars.records();
+        for leg in 0..2 {
+            let prepare = records[&(leg, 0)].prepare.clone().expect("Prepare QC");
+            for member in 0..3 {
+                let record = &records[&(leg, member)];
+                assert!(record.prepared && record.manifest.is_some());
+                assert_eq!(record.prepare.as_ref(), Some(&prepare));
+                assert!(record.commit.is_some());
+            }
+            // The refusing member kept only its provisional upload ...
+            let refusing = &records[&(leg, 3)];
+            assert!(refusing.provisional && refusing.manifest.is_none() && !refusing.prepared);
+            assert!(refusing.prepare.is_none() && refusing.commit.is_none());
+            // ... although it was asked at each stage that fans out to the whole committee.
+            let asked = sidecars
+                .leg_stages_from(before, leg)
+                .into_iter()
+                .filter_map(|(stage, member)| (member == 3).then_some(stage))
+                .collect::<BTreeSet<_>>();
+            assert!(
+                ["recover", "promotion", "prepare-vote", "commit-vote"]
+                    .iter()
+                    .all(|stage| asked.contains(stage)),
+                "{refusing:?}, leg {leg}: {asked:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_resumes_while_one_member_answers_503() {
+    for refusing in [Refusing::Overloaded, Refusing::ServiceUnavailable] {
+        let (open, transport, sidecars, _) = sidecar_fixture();
+        // Every Commit QC handoff is lost, so Commit is pending on both legs.
+        sidecars.cut("commit-handoff", 0..4);
+        assert!(open().run(&interrupted_options()).await.is_err());
+        let journal = open().load().unwrap().unwrap();
+        assert!(journal.steps[REGISTER].is_done());
+        assert!(!journal.steps[COMMIT].is_done());
+        sidecars.restore();
+        // From now on member 3 of both committees answers every request with this 503.
+        sidecars.refusing.lock().unwrap().insert(3, refusing);
+        let before = sidecars.request_count();
+        let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+            Ok(settled) => settled,
+            Err(error) => {
+                panic!("one member answering {refusing:?} ended the Commit resume: {error:?}")
+            }
+        };
+        assert_eq!(
+            settled
+                .outcome
+                .settled_receipt()
+                .expect("verified settlement")
+                .receipt()
+                .finalized_height,
+            3
+        );
+        assert_eq!(transport.0.lock().unwrap().submissions, 2);
+        let records = sidecars.records();
+        for leg in 0..2 {
+            let commit = records[&(leg, 0)].commit.clone().expect("Commit QC");
+            assert_eq!(commit.signers_bitmap, 0b0111);
+            for member in 0..3 {
+                assert_eq!(records[&(leg, member)].commit.as_ref(), Some(&commit));
+            }
+            assert!(records[&(leg, 3)].commit.is_none());
+            // Member 3 was still asked to vote: its answer only cost its own vote.
+            assert!(
+                sidecars
+                    .leg_stages_from(before, leg)
+                    .contains(&("commit-vote", 3)),
+                "{refusing:?}, leg {leg}"
+            );
+        }
     }
 }
 
