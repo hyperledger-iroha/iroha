@@ -569,6 +569,11 @@ buffers, which are cleared on return, on a rejected input and on unwind.
 `tests/clearing.rs` installs an allocator that inspects freed blocks and
 asserts this for each of those exits. A value a kernel returns belongs to the
 caller. `constant_time` is branch-free in operand values; `modular` is not.
+On x86-64 its masks pass through an empty inline-assembly value barrier,
+because LLVM otherwise rebuilds a mask-based select and the x86-64 backend
+lowers selects inside loops to conditional jumps. On aarch64 the select becomes
+`csel` without the barrier. Branch-freedom is checked on the generated x86-64
+and aarch64 release code, not guaranteed by the language.
 
 ## Tests
 

@@ -1477,14 +1477,25 @@
      "reduce_once_u64",
      "select_i64",
      "select_u64",
-     "sub_mod_canonical_u64"
+     "sub_mod_canonical_u64",
+     "value_barrier"
     ]
    },
    "notes": [
     "Moved from Bootle-Lantern with its Montgomery representation (R = 2^64, residues kept in the ordinary domain) and mask-based selects; Bootle-Lantern pins the constants and its `*_reference_u64` oracles check them.",
-    "The canonical add and subtract also serve the reduced-operand path of iroha_fhe::modular."
+    "The canonical add and subtract also serve the reduced-operand path of iroha_fhe::modular.",
+    "Every mask derived from operand values passes through `value_barrier`: an empty inline-assembly statement on x86_64, so LLVM cannot rebuild the select and lower it to a conditional jump inside a loop; the identity on aarch64, where the select becomes `csel`."
    ],
    "implementations": [
+    {
+     "path": "crates/iroha_fhe/src/constant_time.rs",
+     "symbol": "value_barrier",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {
+      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::canonicalize_i64", "select_u64", "sub_mod_canonical_u64"]
+     }
+    },
     {
      "path": "crates/iroha_fhe/src/constant_time.rs",
      "symbol": "select_u64",

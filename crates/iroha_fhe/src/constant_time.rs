@@ -1,9 +1,18 @@
 //! Branch-free selects and fixed-modulus Montgomery arithmetic.
 //!
-//! These kernels execute the same instruction sequence for every operand value:
-//! they contain no data-dependent branch, table index or division. They are the
-//! arithmetic for secret-dependent polynomials over a compiled modulus. The
-//! modulus itself, transform lengths and exponents are public.
+//! These kernels are the arithmetic for secret-dependent polynomials over a
+//! compiled modulus; the modulus itself, transform lengths and exponents are
+//! public. Their source has no data-dependent branch, table index or division.
+//!
+//! Source alone does not keep the machine code branch-free. LLVM recognises a
+//! mask built from a comparison, `(a & !mask) | (b & mask)` with
+//! `mask = 0 - bit`, as a select, and its x86-64 backend lowers a select inside
+//! a loop to a conditional jump. Every mask derived from operand values
+//! therefore passes through `value_barrier`, which on x86-64 hides it from
+//! the optimiser and emits no instruction. On aarch64 the select becomes a
+//! `csel`, so the mask is left visible there. The resulting branch-freedom is
+//! a property of the generated code, checked by inspecting x86-64 and aarch64
+//! release builds, not a language guarantee.
 //!
 //! [`FixedModulus`] keeps residues in the ordinary (non-Montgomery) domain:
 //! each product performs two Montgomery reductions, entering through
@@ -12,18 +21,61 @@
 use crate::modular::{ModularArithmetic, low_u64_from_u128};
 use zeroize::Zeroizing;
 
+/// Return `value` unchanged, hidden from the optimiser where it would otherwise branch.
+///
+/// On x86-64 this is an empty inline-assembly statement that takes and returns
+/// the value in one register: it emits no instruction, touches no memory and
+/// leaves the flags alone, but the compiler can no longer prove the result is
+/// `0` or `!0`, so a mask stays a mask instead of becoming a select and then a
+/// conditional jump.
+///
+/// On aarch64 the value passes through unchanged. LLVM lowers the select to
+/// `csel` there and converts no select into a branch, while the barrier would
+/// replace each `csel` with four instructions and slow the transforms by more
+/// than ten per cent. Other targets fall back to [`core::hint::black_box`],
+/// which may spill the value to the stack.
+#[inline]
+#[allow(unsafe_code)]
+fn value_barrier(value: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut value = value;
+        // SAFETY: the template is an assembler comment naming its operand, so it executes
+        // nothing; the operand is one general register, and `nomem`, `nostack` and
+        // `preserves_flags` state that memory, the stack and the flags are untouched.
+        unsafe {
+            core::arch::asm!(
+                "/* {0} */",
+                inout(reg) value,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        value
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        value
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        core::hint::black_box(value)
+    }
+}
+
 /// Return `rhs` when `select_rhs_bit` is one and `lhs` when it is zero.
 ///
-/// `select_rhs_bit` must be zero or one.
+/// `select_rhs_bit` must be zero or one. The mask passes through
+/// `value_barrier`, which uses inline assembly on x86-64, so this is not a
+/// `const fn`.
 #[must_use]
-pub const fn select_u64(lhs: u64, rhs: u64, select_rhs_bit: u64) -> u64 {
-    let mask = 0_u64.wrapping_sub(select_rhs_bit);
+pub fn select_u64(lhs: u64, rhs: u64, select_rhs_bit: u64) -> u64 {
+    let mask = value_barrier(0_u64.wrapping_sub(select_rhs_bit));
     (lhs & !mask) | (rhs & mask)
 }
 
 /// Signed form of [`select_u64`].
 #[must_use]
-pub const fn select_i64(lhs: i64, rhs: i64, select_rhs_bit: u64) -> i64 {
+pub fn select_i64(lhs: i64, rhs: i64, select_rhs_bit: u64) -> i64 {
     select_u64(lhs.cast_unsigned(), rhs.cast_unsigned(), select_rhs_bit).cast_signed()
 }
 
@@ -69,7 +121,7 @@ pub fn add_mod_canonical_u64(lhs: u64, rhs: u64, modulus: u64) -> u64 {
 #[must_use]
 pub fn sub_mod_canonical_u64(lhs: u64, rhs: u64, modulus: u64) -> u64 {
     let (difference, borrow) = lhs.overflowing_sub(rhs);
-    difference.wrapping_add(modulus & 0_u64.wrapping_sub(u64::from(borrow)))
+    difference.wrapping_add(modulus & value_barrier(0_u64.wrapping_sub(u64::from(borrow))))
 }
 
 /// One compiled odd modulus below `2^63` with its Montgomery constants for `R = 2^64`.
@@ -143,7 +195,7 @@ impl FixedModulus {
     pub fn canonicalize_i64(self, value: i64) -> u64 {
         let bits = value.cast_unsigned();
         let sign_bit = bits >> 63;
-        let sign_mask = 0_u64.wrapping_sub(sign_bit);
+        let sign_mask = value_barrier(0_u64.wrapping_sub(sign_bit));
         let magnitude = (bits ^ sign_mask).wrapping_add(sign_bit);
         let non_negative = self.reduce_u64(magnitude);
         let negative = self.sub_canonical(0, non_negative);
@@ -340,6 +392,18 @@ mod tests {
     }
     fn reference_signed(value: i128, modulus: u64) -> u64 {
         u64::try_from(value.rem_euclid(i128::from(modulus))).unwrap()
+    }
+
+    #[test]
+    fn value_barrier_returns_every_word_unchanged() {
+        let mut state = 0xB4_u64;
+        let boundaries = [0, 1, (1 << 63) - 1, 1 << 63, u64::MAX];
+        for value in boundaries
+            .into_iter()
+            .chain((0..64).map(|_| splitmix64(&mut state)))
+        {
+            assert_eq!(value_barrier(value), value);
+        }
     }
 
     #[test]
