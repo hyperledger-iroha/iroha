@@ -3779,11 +3779,48 @@ struct CoordinatorProcessV1 {
     revision: u64,
 }
 
+/// Create the coordinator helper's owner-only runtime root below `parent`.
+///
+/// The helper refuses a root that is not its own canonical path
+/// ([`ensure_coordinator_runtime_root`]). The default macOS temporary directory is
+/// reached through the `/var` symlink, so the parent is resolved first: the
+/// returned directory, every file written below it and the exported path are
+/// then canonical. The parent applies the helper's check before it exports the path.
+#[cfg(unix)]
+fn create_coordinator_runtime_root(parent: &Path) -> Result<tempfile::TempDir> {
+    let parent = parent
+        .canonicalize()
+        .wrap_err("resolve coordinator runtime parent")?;
+    let root = tempfile::tempdir_in(&parent).wrap_err("create coordinator runtime root")?;
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+    ensure_coordinator_runtime_root(root.path())?;
+    Ok(root)
+}
+
+/// The helper's check of its exported runtime root: canonical, a real directory, owner-only.
+#[cfg(unix)]
+fn ensure_coordinator_runtime_root(root: &Path) -> Result<()> {
+    let canonical = root
+        .canonicalize()
+        .wrap_err("resolve coordinator runtime root")?;
+    ensure!(
+        canonical == root,
+        "coordinator runtime root is not canonical"
+    );
+    let metadata = fs::symlink_metadata(root)?;
+    ensure!(
+        metadata.is_dir()
+            && !metadata.file_type().is_symlink()
+            && metadata.permissions().mode() & 0o777 == 0o700,
+        "coordinator runtime root is unsafe"
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 impl CoordinatorProcessV1 {
     fn start(client: &Client) -> Result<Self> {
-        let root = tempfile::tempdir().wrap_err("create coordinator runtime root")?;
-        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+        let root = create_coordinator_runtime_root(&std::env::temp_dir())?;
         write_owner_only_atomic(
             &root.path().join(COORDINATOR_CONFIG_FILE),
             &coordinator_client_config(client)?,
@@ -3958,20 +3995,7 @@ fn run_coordinator_helper_process() -> Result<()> {
     let root = PathBuf::from(
         std::env::var(COORDINATOR_ROOT_ENV).wrap_err("missing coordinator runtime root")?,
     );
-    let canonical = root
-        .canonicalize()
-        .wrap_err("resolve coordinator runtime root")?;
-    ensure!(
-        canonical == root,
-        "coordinator runtime root is not canonical"
-    );
-    let metadata = fs::symlink_metadata(&root)?;
-    ensure!(
-        metadata.is_dir()
-            && !metadata.file_type().is_symlink()
-            && metadata.permissions().mode() & 0o777 == 0o700,
-        "coordinator runtime root is unsafe"
-    );
+    ensure_coordinator_runtime_root(&root)?;
     let command_bytes = read_owner_only_bounded(&root.join(COORDINATOR_COMMAND_FILE))?;
     let command: CoordinatorCommandV1 = norito::json::from_slice(&command_bytes)?;
     ensure!(
@@ -10574,6 +10598,22 @@ fn fault_continuous_observer_normalizes_only_connect_or_timeout_errors() {
 fn fault_inventory_uses_http_routes_and_external_restarts() {
     assert!(PRIVATE_SETTLEMENT_CRASH_BOUNDARIES.is_empty());
     assert_eq!(FAULT_CAMPAIGN_TRIALS, 13);
+}
+
+#[cfg(unix)]
+#[test]
+fn coordinator_runtime_root_is_canonical_below_a_symlinked_parent() {
+    // The default macOS temporary directory is reached through the `/var` symlink.
+    let base = tempfile::tempdir().unwrap();
+    let real = base.path().canonicalize().unwrap().join("real");
+    fs::create_dir(&real).unwrap();
+    let link = base.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let root = create_coordinator_runtime_root(&link).unwrap();
+    // The helper child's own check of the exported path.
+    ensure_coordinator_runtime_root(root.path()).unwrap();
+    assert!(root.path().starts_with(&real));
 }
 
 #[test]
