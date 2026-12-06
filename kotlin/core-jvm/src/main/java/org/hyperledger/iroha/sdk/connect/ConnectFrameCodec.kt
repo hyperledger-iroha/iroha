@@ -227,13 +227,13 @@ object ConnectFrameCodec {
         appPublicKey: ByteArray,
         networkId: NetworkId,
     ): ByteArray {
-        val appPkField = encodeField(appPublicKey, FIXED_ARRAY_U8_32, "open.app_pk")
+        ConnectCrypto.parseAppPublicKey(appPublicKey)
         val appMetaField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "open.app_meta")
         val constraintsField = encodeField(Constraints(networkId), CONSTRAINTS_ADAPTER, "open.constraints")
         val permissionsField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "open.permissions")
 
         val body = ByteArrayOutputStream()
-        writeLengthPrefixed(body, appPkField)
+        writeLengthPrefixed(body, appPublicKey)
         writeLengthPrefixed(body, appMetaField)
         writeLengthPrefixed(body, constraintsField)
         writeLengthPrefixed(body, permissionsField)
@@ -291,22 +291,29 @@ object ConnectFrameCodec {
     fun encodeApproveFrame(
         sessionId: ByteArray,
         sequence: Long,
-        walletPublicKey: ByteArray,
+        walletCiphertext: ByteArray,
         accountId: String,
         walletSignature: ByteArray,
     ): ByteArray {
         if (accountId.isBlank()) {
             throw ConnectProtocolException("accountId must not be blank")
         }
-        val walletPkField = encodeField(walletPublicKey, FIXED_ARRAY_U8_32, "wallet_pk")
+        if (walletCiphertext.size != ConnectCrypto.WALLET_CT_BYTES || walletCiphertext.all { it == 0.toByte() }) {
+            throw ConnectProtocolException("Invalid ML-KEM-768 wallet ciphertext")
+        }
         val accountField = encodeField(accountId, STRING, "account_id")
         val permissionsField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "permissions")
         val proofField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "proof")
-        val signature = WalletSignature(0, walletSignature)
+        val controller = org.hyperledger.iroha.sdk.address.AccountAddress.fromI105(accountId, null)
+            .singleKeyPayload() ?: throw ConnectProtocolException("Approval requires a single-key account")
+        val algorithm = org.hyperledger.iroha.sdk.address.algorithmForCurveId(controller.curveId)
+        val suite = org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.entries.firstOrNull { it.wireName == algorithm }
+            ?: throw ConnectProtocolException("Unknown approval account algorithm")
+        val signature = WalletSignature(suite.bridgeCode, walletSignature)
         val signatureField = encodeField(signature, WALLET_SIGNATURE_ADAPTER, "wallet_signature")
 
         val body = ByteArrayOutputStream()
-        writeLengthPrefixed(body, walletPkField)
+        writeLengthPrefixed(body, walletCiphertext)
         writeLengthPrefixed(body, accountField)
         writeLengthPrefixed(body, permissionsField)
         writeLengthPrefixed(body, proofField)
@@ -361,7 +368,11 @@ object ConnectFrameCodec {
         controlBody: ByteArray,
     ): DecodedFrame {
         val cursor = Cursor(controlBody)
-        val appPk = decodeLengthPrefixedField(cursor, FIXED_ARRAY_U8_32, "open.app_pk")
+        if (cursor.readU64() != ConnectCrypto.APP_KEY_BYTES.toLong()) {
+            throw ConnectProtocolException("Invalid open.app_pk length")
+        }
+        val appPk = cursor.readBytes(ConnectCrypto.APP_KEY_BYTES)
+        ConnectCrypto.parseAppPublicKey(appPk)
         skipLengthPrefixedField(cursor, "open.app_meta")
         val constraints = decodeLengthPrefixedField(cursor, CONSTRAINTS_ADAPTER, "open.constraints")
         skipLengthPrefixedField(cursor, "open.permissions")

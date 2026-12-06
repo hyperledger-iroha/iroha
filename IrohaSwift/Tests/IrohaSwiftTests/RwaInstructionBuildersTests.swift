@@ -9,7 +9,7 @@ final class RwaInstructionBuildersTests: XCTestCase {
 
     private func i105(seed: UInt8) throws -> String {
         let keypair = try Keypair(privateKeyBytes: Data(repeating: seed, count: 32))
-        let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey)
+        let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
         return try address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
     }
 

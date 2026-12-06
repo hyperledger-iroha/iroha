@@ -1413,13 +1413,13 @@ class CryptoKeyPair:
         return verify(self.algorithm, self.public_key, message, signature)
 
     @classmethod
-    def generate(cls, algorithm: str) -> CryptoKeyPair:
+    def generate(cls, algorithm: str = ML_DSA_ALGORITHM) -> CryptoKeyPair:
         """Generate a random key pair for ``algorithm``."""
 
         return generate_keypair(algorithm)
 
     @classmethod
-    def from_seed(cls, seed: bytes, algorithm: str) -> CryptoKeyPair:
+    def from_seed(cls, seed: bytes, algorithm: str = ML_DSA_ALGORITHM) -> CryptoKeyPair:
         """Derive a key pair for ``algorithm`` from ``seed``."""
 
         return derive_keypair_from_seed(seed, algorithm)
@@ -1724,15 +1724,15 @@ def _generic_keypair(algorithm: str, private: bytes, public: bytes) -> CryptoKey
     return CryptoKeyPair._from_native_result(algorithm, private, public)
 
 
-def generate_keypair(algorithm: str) -> CryptoKeyPair:
-    """Generate a random key pair for any supported signature algorithm."""
+def generate_keypair(algorithm: str = ML_DSA_ALGORITHM) -> CryptoKeyPair:
+    """Generate a random signing key pair. The default is ML-DSA-65."""
 
     normalized = normalize_crypto_algorithm(algorithm)
     private, public = _crypto.generate_keypair(normalized)
     return _generic_keypair(normalized, private, public)
 
 
-def derive_keypair_from_seed(seed: bytes, algorithm: str) -> CryptoKeyPair:
+def derive_keypair_from_seed(seed: bytes, algorithm: str = ML_DSA_ALGORITHM) -> CryptoKeyPair:
     """Derive a key pair for any supported signature algorithm from ``seed``."""
 
     normalized = normalize_crypto_algorithm(algorithm)
@@ -1920,7 +1920,7 @@ def ed25519_public_key_account_id(
 ) -> str:
     """Return the canonical domainless I105 account id for ``public_key``."""
 
-    address = AccountAddress.from_account(public_key=public_key)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=public_key)
     return address.to_i105(discriminant)
 
 

@@ -362,7 +362,7 @@ export class IrohaConnectController extends EventTarget {
       const snapshot = Object.freeze({
         accountId: approval.accountId,
         signingPublicKey: Uint8Array.from(approval.signingPublicKey),
-        walletPublicKey: Uint8Array.from(approval.walletPublicKey),
+        walletCiphertext: Uint8Array.from(approval.walletCiphertext),
         sid: registration.sid,
         toriiUrl: config.toriiUrl,
       });

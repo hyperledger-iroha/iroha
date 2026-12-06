@@ -4,9 +4,8 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema};
 use iroha::nexus_app::{
-    NexusAppClient, NexusAppConfig, NexusAppError, NexusFinalizeOptions, NexusSignatureAlgorithm,
-    NexusToriiSubmitter, NexusTransferInput, NexusTransferReceipt, NexusWalletSignature,
-    UnsupportedConnectTransport,
+    NexusAppClient, NexusAppConfig, NexusAppError, NexusFinalizeOptions, NexusToriiSubmitter,
+    NexusTransferInput, NexusTransferReceipt, NexusWalletSignature, UnsupportedConnectTransport,
 };
 use iroha_crypto::{Algorithm, KeyPair, Signature};
 use iroha_data_model::{
@@ -291,7 +290,7 @@ fn build_nexus_connect_fixture() -> Result<Vec<u8>, Box<dyn Error>> {
     let receipt = client.finalize_and_submit(
         draft.signable,
         NexusWalletSignature {
-            algorithm: NexusSignatureAlgorithm::Ed25519,
+            algorithm: Algorithm::Ed25519,
             signature: wallet_signature.payload().to_vec(),
         },
         NexusFinalizeOptions::default(),

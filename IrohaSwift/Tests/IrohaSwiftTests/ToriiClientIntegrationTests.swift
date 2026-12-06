@@ -466,7 +466,7 @@ final class ToriiClientIntegrationTests: XCTestCase {
         let privateKeyBytes = Data(repeating: 0x11, count: 32)
         let privateKey = try Curve25519.Signing.PrivateKey(rawRepresentation: privateKeyBytes)
         let owner = try AccountAddress.fromAccount(
-            publicKey: privateKey.publicKey.rawRepresentation
+            publicKey: privateKey.publicKey.rawRepresentation, algorithm: "ed25519"
         ).toI105(networkPrefix: AccountId.defaultNetworkPrefix)
         var submission = ToriiDaBlobSubmission(
             networkId: TestNetworkIds.canonical,

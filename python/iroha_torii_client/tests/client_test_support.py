@@ -75,10 +75,10 @@ def connect_session_fixture(
 
     network_id = canonical_hash(network_seed)
     network_bytes = bytes.fromhex(network_id[5:69])
-    app_pk_bytes = bytes([app_seed]) * 32
+    app_pk_bytes = bytes([app_seed]) * 1184
     nonce_bytes = bytes([nonce_seed]) * 16
     sid_bytes = hashlib.blake2b(
-        b"iroha-connect|sid|" + network_bytes + app_pk_bytes + nonce_bytes,
+        b"iroha-connect|sid|ml-kem-768|" + network_bytes + app_pk_bytes + nonce_bytes,
         digest_size=32,
     ).digest()
     sid = connect_base64url(sid_bytes)

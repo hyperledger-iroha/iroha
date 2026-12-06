@@ -156,20 +156,20 @@ public struct ConnectOpen: Codable, Equatable, Sendable {
 }
 
 public struct ConnectApprove: Codable, Equatable, Sendable {
-    public var walletPublicKey: Data
+    public var walletCiphertext: Data
     public var accountID: String
     public var permissions: ConnectPermissions?
     public var proof: ConnectSignInProof?
     public var walletSignature: ConnectWalletSignature
     public var walletMetadata: ConnectWalletMetadata?
 
-    public init(walletPublicKey: Data,
+    public init(walletCiphertext: Data,
                 accountID: String,
                 permissions: ConnectPermissions? = nil,
                 proof: ConnectSignInProof? = nil,
                 walletSignature: ConnectWalletSignature,
                 walletMetadata: ConnectWalletMetadata? = nil) {
-        self.walletPublicKey = walletPublicKey
+        self.walletCiphertext = walletCiphertext
         self.accountID = accountID
         self.permissions = permissions
         self.proof = proof
@@ -309,6 +309,6 @@ enum ConnectWalletSignatureAlgorithm {
         }) else {
             return nil
         }
-        return algorithm == "ed25519" ? "ed25519" : nil
+        return SigningAlgorithm.allCases.first { $0.wireName == algorithm }?.wireName
     }
 }

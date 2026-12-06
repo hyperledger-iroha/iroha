@@ -23,7 +23,7 @@ const CLIENT_BLOB_ID = "11".repeat(32);
 const PAYLOAD = Buffer.from("payload-for-da");
 const NETWORK_ID = NetworkId.fromBytes(Buffer.alloc(32, 0xA5));
 const OWNER = AccountAddress.fromAccount({
-  publicKey: Buffer.from(ed25519.getPublicKey(PRIVATE_KEY)),
+  algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(PRIVATE_KEY)),
 }).toI105();
 
 function generateProofSummaryWithBinding(
@@ -186,7 +186,7 @@ test("DA intent digest and signature match the shared Rust protocol vectors", as
     new URL("../../../fixtures/da/ingest/request_signing_v1.json", import.meta.url), "utf8",
   ));
   const privateKey = Buffer.alloc(32, 0x19);
-  const owner = AccountAddress.fromAccount({ publicKey: Buffer.from(ed25519.getPublicKey(privateKey)) }).toI105();
+  const owner = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(privateKey)) }).toI105();
   const input = {
     networkId: NETWORK_ID, owner, privateKey, payload: Buffer.from("hello data availability"),
     clientBlobId: Buffer.from(Array.from({ length: 32 }, (_, index) => 0x11 + index)),

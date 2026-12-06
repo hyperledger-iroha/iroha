@@ -1,7 +1,7 @@
 //! A suite of Diffie-Hellman key exchange methods.
 //!
-//! [`crate::kex::X25519Sha256`] is the only key exchange scheme currently supported,
-//! as it is the only one used by the Iroha p2p transport protocol.
+//! [`X25519Sha256`] provides the Diffie-Hellman primitive used by Connect v1.
+//! The SoraNet peer handshake combines X25519 with ML-KEM-768 by default.
 mod x25519;
 use crate::{Error, KeyGenOption, SessionKey, error::ParseError};
 pub use x25519::X25519Sha256;

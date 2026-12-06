@@ -528,6 +528,7 @@ function resolveSignature(options, signingDigest) {
     ? canonicalPublicKeyMultihashHex(options.signerPublicKey, "signerPublicKey")
     : null;
 
+  const ed25519 = { algorithm: "ed25519" };
   if (options.signatureHex) {
     const signatureHex = canonicalizeHex(options.signatureHex, "signatureHex");
     if (!signer && !options.privateKey && !options.privateKeyHex) {
@@ -536,14 +537,14 @@ function resolveSignature(options, signingDigest) {
     return {
       signatureHex,
       signerPublicKey:
-        signer ?? publicKeyMultihash(publicKeyFromPrivate(normalizePrivateKey(options)), { algorithm: "ed25519" }),
+        signer ?? publicKeyMultihash(publicKeyFromPrivate(normalizePrivateKey(options), ed25519), ed25519),
     };
   }
 
   const privateKey = normalizePrivateKey(options);
   const signature = signEd25519(signingDigest, privateKey);
   const signatureHex = bufferToHex(signature);
-  const signerPublicKey = publicKeyMultihash(publicKeyFromPrivate(privateKey), { algorithm: "ed25519" });
+  const signerPublicKey = publicKeyMultihash(publicKeyFromPrivate(privateKey, ed25519), ed25519);
   if (signer !== null && signer !== signerPublicKey) {
     throw new TypeError("signerPublicKey must match the signing private key");
   }

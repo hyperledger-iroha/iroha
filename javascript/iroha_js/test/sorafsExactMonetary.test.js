@@ -19,7 +19,7 @@ import { makeNativeTest } from "./helpers/native.js";
 const BASE_URL = "https://localhost:8080";
 const PRIVATE_KEY = Buffer.alloc(32, 0xb7);
 const DA_NETWORK_ID = NetworkId.fromBytes(Buffer.alloc(32, 0xa5));
-const DA_OWNER = AccountAddress.fromAccount({ publicKey: publicKeyFromPrivate(PRIVATE_KEY) }).toI105(753);
+const DA_OWNER = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: publicKeyFromPrivate(PRIVATE_KEY, { algorithm: "ed25519" }) }).toI105(753);
 const OWNER_ACCOUNT = Buffer.from("merchant@paynet", "utf8");
 const SIGNED_512_MAX = (1n << 511n) - 1n;
 const SIGNED_512_OVERFLOW = (1n << 511n).toString();

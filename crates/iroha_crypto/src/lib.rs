@@ -1125,6 +1125,21 @@ fn retain_mldsa_signature(payload: &[u8]) -> Result<Signature, Error> {
         .map_err(|_| Error::Parse(ParseError::Invalid("invalid ML-DSA signature".to_owned())))
 }
 
+/// Parse a detached account signature using its controller's canonical wire size and encoding.
+///
+/// # Errors
+/// Returns a signature or parse error for bytes that cannot represent a signature of this algorithm.
+pub fn parse_account_signature(algorithm: Algorithm, bytes: &[u8]) -> Result<Signature, Error> {
+    if bytes.len() != algorithm.signature_payload_len() {
+        return Err(Error::BadSignature);
+    }
+    match algorithm {
+        Algorithm::Ed25519 => ed25519_parse_signature(bytes),
+        Algorithm::MlDsa | Algorithm::MlDsa87 => mldsa_parse_signature(algorithm, bytes),
+        _ => Signature::try_from_bytes(bytes).map_err(Error::Parse),
+    }
+}
+
 /// Verify an externally admitted signature without consulting persistent key
 /// or success caches for every admitted signature algorithm.
 ///

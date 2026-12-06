@@ -1251,6 +1251,19 @@ fn streaming_invalid_kyber_suite_rejected() {
     );
 }
 #[test]
+fn omitted_key_exchange_suites_select_mlkem768() {
+    let config = load_config_from_fixtures("minimal_with_trusted_peers.toml")
+        .expect("config should be valid with default key exchange");
+    assert_eq!(
+        config.network.soranet_handshake.kem_id,
+        MlKemSuite::MlKem768.kem_id()
+    );
+    assert_eq!(
+        config.streaming.key_material.kem_suite(),
+        MlKemSuite::MlKem768
+    );
+}
+#[test]
 fn soranet_handshake_kem_suite_override() {
     let config = load_config_from_fixtures("soranet_handshake_kem_suite_override.toml")
         .expect("config should load with handshake override");

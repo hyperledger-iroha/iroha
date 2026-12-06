@@ -7543,7 +7543,7 @@ impl RelayRuntime {
         key: PrivateKeyDer<'static>,
     ) -> Result<rustls::ServerConfig, RelayError> {
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| RelayError::Tls(error.to_string()))?

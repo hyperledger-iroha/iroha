@@ -52,7 +52,7 @@ final class ToriiKagemushaWalletLoadIssuanceV1Tests: XCTestCase {
         let message = try ToriiCanonicalRequest.signatureMessage(networkId: network, method: "GET",
             url: XCTUnwrap(request.url), timestampMs: timestamp, nonce: nonce)
         let publicKey = try Curve25519.Signing.PrivateKey(rawRepresentation: seed).publicKey
-        XCTAssertEqual(accountHeader, try AccountAddress.fromAccount(publicKey: publicKey.rawRepresentation).canonicalHex())
+        XCTAssertEqual(accountHeader, try AccountAddress.fromAccount(publicKey: publicKey.rawRepresentation, algorithm: "ed25519").canonicalHex())
         XCTAssertTrue(publicKey.isValidSignature(signature, for: message))
         var other = network.bytes; other[0] ^= 1
         let substituted = try ToriiCanonicalRequest.signatureMessage(networkId: .init(bytes: other), method: "GET",

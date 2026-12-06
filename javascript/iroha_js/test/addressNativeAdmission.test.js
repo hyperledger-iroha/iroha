@@ -183,7 +183,7 @@ test("account admission fails closed without a verified native binding", () => {
       const publicKey = Buffer.from('${VALID_KEY_HEX}', 'hex');
       const canonical = Buffer.concat([Buffer.from([2,0,1,32]),publicKey]);
       for (const call of [
-        () => AccountAddress.fromAccount({publicKey}),
+        () => AccountAddress.fromAccount({algorithm: "ed25519", publicKey}),
         () => AccountAddress.fromCanonicalBytes(canonical),
         () => new AccountAddress(${JSON.stringify(HEADER)}, {tag:0,curve:1,publicKey}),
       ]) assert.throws(call, {code:'ERR_IROHA_NATIVE_BINDING',nativeStatus:'missing_file'});
@@ -220,7 +220,7 @@ test("browser account admission has no structural validation fallback", async ()
 });
 
 nativeTest("controller snapshots cannot mutate canonical single-key or multisig ownership", () => {
-  const single = AccountAddress.fromAccount({ publicKey: Buffer.from(VALID_KEY_HEX, "hex") });
+  const single = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: Buffer.from(VALID_KEY_HEX, "hex") });
   const member = single.controllerInfo();
   const multi = new AccountAddress(
     { version: 0, classId: 1, normVersion: 1, extFlag: false },

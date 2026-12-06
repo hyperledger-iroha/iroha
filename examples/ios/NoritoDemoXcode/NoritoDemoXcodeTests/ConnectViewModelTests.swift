@@ -12,8 +12,6 @@ final class ConnectViewModelTests: XCTestCase {
     "CONNECT_TOKEN_RELAY",
     "CONNECT_NETWORK_ID",
     "CONNECT_ROLE",
-    "CONNECT_PEER_PUB_B64",
-    "CONNECT_SHARED_KEY_B64",
     "CONNECT_APPROVE_ACCOUNT_ID",
     "CONNECT_APPROVE_PRIVATE_KEY_B64",
     "CONNECT_APPROVE_SIGNATURE_B64"
@@ -41,8 +39,6 @@ final class ConnectViewModelTests: XCTestCase {
       "CONNECT_TOKEN_RELAY": "relay-token",
       "CONNECT_NETWORK_ID": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
       "CONNECT_ROLE": "wallet",
-      "CONNECT_PEER_PUB_B64": "cGVlci1wdWI=",
-      "CONNECT_SHARED_KEY_B64": "c2hhcmVkLWtleQ==",
       "CONNECT_APPROVE_ACCOUNT_ID": "sorauﾛ1QG1ｼﾀ3vN7ﾋzﾄﾍcﾐLKDCAｲ5ｸｴjﾔﾘ2uﾄﾕmｷﾕﾙeJBJW7X2N7",
       "CONNECT_APPROVE_PRIVATE_KEY_B64": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=",
       "CONNECT_APPROVE_SIGNATURE_B64": "JCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJA=="
@@ -65,8 +61,6 @@ final class ConnectViewModelTests: XCTestCase {
     XCTAssertEqual(viewModel.tokenRelay, "relay-token")
     XCTAssertEqual(viewModel.networkId, "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0")
     XCTAssertEqual(viewModel.role, .wallet)
-    XCTAssertEqual(viewModel.peerPubB64, "cGVlci1wdWI=")
-    XCTAssertEqual(viewModel.aeadKeyB64, "c2hhcmVkLWtleQ==")
     XCTAssertEqual(
       viewModel.approveAccountId,
       "sorauﾛ1QG1ｼﾀ3vN7ﾋzﾄﾍcﾐLKDCAｲ5ｸｴjﾔﾘ2uﾄﾕmｷﾕﾙeJBJW7X2N7"
@@ -91,7 +85,7 @@ final class ConnectViewModelTests: XCTestCase {
 
   func testCurrentBridgeOpenBindsExactLaunchInputs() throws {
     let network = try NetworkId(literal: "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0")
-    let appKey = Data(repeating: 0x31, count: 32)
+    let appKey = try ConnectCrypto.generateKeyPair().publicKey
     let nonce = Data(repeating: 0x42, count: 16)
     let sid = try ConnectCrypto.deriveSessionID(networkID: network, appPublicKey: appKey, nonce: nonce)
     let bridge = NoritoBridgeKit()
@@ -204,45 +198,11 @@ final class ConnectViewModelTests: XCTestCase {
     XCTAssertFalse(viewModel.logs.contains { $0.contains("POST /v1/connect/session") })
   }
 
-  func testCanonicalDirectionKeysAgreeAndRejectChangedLowOrderPeer() throws {
-    let app = ConnectViewModel()
-    let wallet = ConnectViewModel()
-    app.role = .app
-    wallet.role = .wallet
-    let sessionID = Data(repeating: 0x39, count: 32).base64EncodedString()
-    app.sid = sessionID
-    wallet.sid = sessionID
-    app.generateEphemeral()
-    wallet.generateEphemeral()
-    app.peerPubB64 = wallet.localPubB64
-    wallet.peerPubB64 = app.localPubB64
-    app.deriveKeys()
-    wallet.deriveKeys()
-    XCTAssertEqual(try XCTUnwrap(Data(base64Encoded: app.sendKeyB64)).count, 32)
-    XCTAssertEqual(try XCTUnwrap(Data(base64Encoded: app.recvKeyB64)).count, 32)
-    XCTAssertEqual(app.sendKeyB64, wallet.recvKeyB64)
-    XCTAssertEqual(app.recvKeyB64, wallet.sendKeyB64)
-    XCTAssertNotEqual(app.sendKeyB64, app.recvKeyB64)
-    XCTAssertTrue(app.saltIsBlake2b)
-    XCTAssertTrue(wallet.saltIsBlake2b)
-    let manualKey = Data(repeating: 0x55, count: 32).base64EncodedString()
-    app.aeadKeyB64 = manualKey
-    for rejected in [Data(repeating: 0, count: 32), Data(repeating: 1, count: 31)] {
-      app.peerPubB64 = wallet.localPubB64
-      app.deriveKeys()
-      XCTAssertFalse(app.sendKeyB64.isEmpty)
-      app.peerPubB64 = rejected.base64EncodedString()
-      app.deriveKeys()
-      let drained = expectation(description: "failed derivation status")
-      DispatchQueue.main.async { drained.fulfill() }
-      wait(for: [drained], timeout: 2)
-      XCTAssertTrue(app.sendKeyB64.isEmpty)
-      XCTAssertTrue(app.recvKeyB64.isEmpty)
-      XCTAssertFalse(app.saltIsBlake2b)
-      XCTAssertEqual(app.handshakeStatus, "Keys unavailable")
-      XCTAssertEqual(app.aeadKeyB64, manualKey, "explicit manual key configuration is independent")
+  func testEncapsulationRejectsMalformedApplicationKeys() throws {
+    let sid = Data(repeating: 0x39, count: 32)
+    for invalid in [Data(repeating: 0, count: 1184), Data(repeating: 0xff, count: 1184), Data(repeating: 1, count: 32)] {
+      XCTAssertThrowsError(try ConnectCrypto.encapsulate(appPublicKey: invalid, sessionID: sid))
     }
-    XCTAssertTrue(app.logs.contains { $0.contains("Key agreement failed") })
   }
 
   private func approvalFixture() throws -> (ConnectViewModel, ConnectFrame, Data) {
@@ -269,20 +229,19 @@ final class ConnectViewModelTests: XCTestCase {
     }
     XCTAssertEqual(original.appPublicKey, appPublicKey)
     XCTAssertEqual(original.constraints.networkID, network)
-    let wallet = Curve25519.KeyAgreement.PrivateKey()
+    let wallet = try ConnectCrypto.encapsulate(appPublicKey: appPublicKey, sessionID: sid)
     let signingKey = try SigningKey.ed25519(privateKey: Data(repeating: 0x42, count: 32))
-    let account = try AccountId.makeI105(publicKey: signingKey.publicKey())
+    let account = try AccountId.makeI105(publicKey: signingKey.publicKey(), algorithm: signingKey.algorithm.wireName)
     let relay = try ConnectCrypto.relayAuthHash(sessionID: sid, relayToken: vm.tokenRelay)
     let preimage = try ConnectCrypto.buildApprovalPreimage(networkID: network,
-      sessionID: sid, appPublicKey: appPublicKey, walletPublicKey: wallet.publicKey.rawRepresentation,
+      sessionID: sid, appPublicKey: appPublicKey, walletCiphertext: wallet.walletCiphertext,
       accountID: account, permissions: nil, proof: nil, relayAuthHash: relay)
-    let approval = ConnectApprove(walletPublicKey: wallet.publicKey.rawRepresentation,
+    let approval = ConnectApprove(walletCiphertext: wallet.walletCiphertext,
       accountID: account, walletSignature: ConnectWalletSignature(algorithm: "ed25519",
       signature: try signingKey.sign(preimage)))
     let frame = ConnectFrame(sessionID: sid, direction: .walletToApp, sequence: 1,
       kind: .control(.approve(approval)))
-    let walletKeys = try ConnectCrypto.deriveDirectionKeys(localPrivateKey: wallet.rawRepresentation,
-      peerPublicKey: appPublicKey, sessionID: sid)
+    let walletKeys = wallet.keys
     return (vm, frame, walletKeys.appToWallet)
   }
 
@@ -300,8 +259,6 @@ final class ConnectViewModelTests: XCTestCase {
       XCTAssertTrue(vm.saltIsBlake2b, attack)
       XCTAssertEqual(vm.handshakeStatus, "Approved; keys ready", attack)
       XCTAssertFalse(vm.verifiedAccount.isEmpty, attack)
-      let manual = Data(repeating: 0x77, count: 32).base64EncodedString()
-      vm.aeadKeyB64 = manual
       var changed = frame
       let invalid: Data
       switch attack {
@@ -335,7 +292,6 @@ final class ConnectViewModelTests: XCTestCase {
       XCTAssertEqual(vm.handshakeStatus, "Keys unavailable", attack)
       XCTAssertTrue(vm.verifiedAccount.isEmpty, attack)
       XCTAssertTrue(vm.lastApproveAccount.isEmpty, attack)
-      XCTAssertEqual(vm.aeadKeyB64, manual, "manual configuration remains explicit")
       vm.handleIncomingFrame(valid)
       XCTAssertTrue(vm.sendKeyB64.isEmpty, "rejection must not reopen the approval: \(attack)")
     }
@@ -387,17 +343,12 @@ final class ConnectViewModelTests: XCTestCase {
       appPublicKey: pub, nonce: Data(repeating: 0x10, count: 16))
     vm.sid = firstSID.base64EncodedString()
     XCTAssertEqual(try ConnectCodec.decode(vm.prepareControlOpenFrame()).sequence, 1)
-    vm.peerPubB64 = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
-    vm.deriveKeys()
-    XCTAssertFalse(vm.sendKeyB64.isEmpty)
-    let manual = Data(repeating: 0x71, count: 32).base64EncodedString()
-    vm.aeadKeyB64 = manual
+    XCTAssertTrue(vm.sendKeyB64.isEmpty, "Outstanding Open awaits an authenticated approval")
     vm.createSession()
     XCTAssertTrue(vm.sendKeyB64.isEmpty)
     XCTAssertTrue(vm.recvKeyB64.isEmpty)
     XCTAssertFalse(vm.saltIsBlake2b)
     XCTAssertNil(vm.approveSigValid)
-    XCTAssertEqual(vm.aeadKeyB64, manual)
     let nextSID = try ConnectCrypto.deriveSessionID(networkID: network,
       appPublicKey: pub, nonce: Data(repeating: 0x11, count: 16))
     XCTAssertNotEqual(firstSID, nextSID)
@@ -512,9 +463,10 @@ final class ConnectViewModelTests: XCTestCase {
     XCTAssertThrowsError(try wallet.prepareControlApproveFrame(), "Open and signing are mandatory")
     wallet.handleIncomingFrame(open)
     XCTAssertEqual(wallet.handshakeStatus, "Open accepted; keys ready")
-    let signer = try SigningKey.ed25519(privateKey: Data(repeating: 0x42, count: 32))
-    wallet.approveAccountId = try AccountId.makeI105(publicKey: signer.publicKey())
-    wallet.approvePrivKeyB64 = Data(repeating: 0x42, count: 32).base64EncodedString()
+    let pair = try MlDsaKeypair.generate(suite: .mlDsa65)
+    let signer = try SigningKey.mlDsa(privateKey: pair.secretKey)
+    wallet.approveAccountId = try AccountId.makeI105(publicKey: signer.publicKey(), algorithm: signer.algorithm.wireName)
+    wallet.approvePrivKeyB64 = (Data([0x8b, 0x26, 0xc0, 0x1f]) + pair.secretKey).base64EncodedString()
     wallet.reqPermSignRaw = true
     wallet.reqPermSignTx = false
     wallet.reqEventDisplay = true
@@ -526,6 +478,9 @@ final class ConnectViewModelTests: XCTestCase {
     XCTAssertEqual(frame.sequence, 1)
     XCTAssertEqual(frame.sessionID, try ConnectCodec.decode(open).sessionID)
     guard case .control(.approve(let value)) = frame.kind else { return XCTFail("Approve") }
+    XCTAssertEqual(value.walletCiphertext.count, 1088)
+    XCTAssertEqual(value.walletSignature.algorithm, "ml-dsa")
+    XCTAssertEqual(value.walletSignature.signature.count, 3309)
     XCTAssertEqual(value.permissions?.methods, ["SIGN_REQUEST_RAW"])
     XCTAssertEqual(value.permissions?.events, ["DISPLAY_REQUEST"])
     app.handleIncomingFrame(approval)

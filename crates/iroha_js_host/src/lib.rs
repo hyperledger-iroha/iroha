@@ -1067,15 +1067,27 @@ pub fn ed25519_keypair(seed: Option<Uint8Array>) -> napi::Result<JsKeyPair> {
         distid: None,
     })
 }
-/// Parse an exact canonical `iroha_crypto` algorithm label; `None` selects Ed25519.
+/// Parse an exact canonical `iroha_crypto` algorithm label; `None` selects the default signing algorithm.
 fn parse_crypto_algorithm(value: Option<&str>) -> napi::Result<Algorithm> {
-    let value = value.unwrap_or(iroha_crypto::ED_25519);
+    let value = value.unwrap_or(Algorithm::default().as_static_str());
     value.parse::<Algorithm>().map_err(|_| {
         napi::Error::new(
             napi::Status::InvalidArg,
             format!("unsupported crypto algorithm: {value}"),
         )
     })
+}
+/// A single-key authority already identifies its signing algorithm on the wire.
+fn transaction_signing_algorithm(
+    authority: &AccountId,
+    requested: Option<&str>,
+) -> napi::Result<Algorithm> {
+    if requested.is_none()
+        && let Some(key) = authority.try_signatory()
+    {
+        return key.try_algorithm().map_err(norito_to_napi);
+    }
+    parse_crypto_algorithm(requested)
 }
 fn checked_public_key_payload(public_key: &PublicKey) -> napi::Result<&[u8]> {
     public_key
@@ -1173,21 +1185,8 @@ pub fn crypto_verify(
     let algorithm = parse_crypto_algorithm(Some(&algorithm))?;
     let public_key =
         PublicKey::from_bytes(algorithm, public_key.as_ref()).map_err(norito_to_napi)?;
-    let signature = match algorithm {
-        Algorithm::Ed25519 => match iroha_crypto::ed25519_parse_signature(signature.as_ref()) {
-            Ok(signature) => signature,
-            Err(_) => return Ok(false),
-        },
-        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => {
-            match iroha_crypto::mldsa_parse_signature(suite, signature.as_ref()) {
-                Ok(signature) => signature,
-                Err(_) => return Ok(false),
-            }
-        }
-        _ => match Signature::try_from_bytes(signature.as_ref()) {
-            Ok(signature) => signature,
-            Err(_) => return Ok(false),
-        },
+    let Ok(signature) = iroha_crypto::parse_account_signature(algorithm, signature.as_ref()) else {
+        return Ok(false);
     };
     Ok(signature.verify(&public_key, message.as_ref()).is_ok())
 }
@@ -6290,7 +6289,8 @@ fn assemble_executable_transaction(
         ttl_ms,
         nonce,
     )?;
-    let algorithm = parse_crypto_algorithm(algorithm.as_deref())?;
+    let algorithm =
+        transaction_signing_algorithm(&builder.payload().authority, algorithm.as_deref())?;
     let private_key = PrivateKey::from_bytes(algorithm, secret).map_err(norito_to_napi)?;
     let signed = transaction_codec::sign(builder, &private_key, codec_options.layout)?;
     transaction_codec::signed_result(&signed, codec_options)
@@ -6453,8 +6453,7 @@ pub fn encode_transaction_payload_batch(payloads: Vec<Buffer>) -> napi::Result<B
     let encoded = norito::to_bytes(&payloads).map_err(norito_to_napi)?;
     Ok(Buffer::from(encoded))
 }
-/// Re-sign an explicitly selected signed archive with the provided Ed25519 private key
-/// and return the updated signed transaction bytes.
+/// Re-sign an explicitly selected signed archive with the private key of its single-key authority.
 ///
 /// The caller must provide the exact expected genesis-derived network identity;
 /// foreign-network and genesis-domain payloads are rejected before signing.
@@ -6476,8 +6475,8 @@ pub fn sign_transaction(
         "JavaScript transaction re-signer",
     )?;
     let builder = TransactionBuilder::from_payload(tx.payload().clone()).map_err(norito_to_napi)?;
-    let private_key =
-        PrivateKey::from_bytes(Algorithm::Ed25519, secret.as_ref()).map_err(norito_to_napi)?;
+    let algorithm = transaction_signing_algorithm(&builder.payload().authority, None)?;
+    let private_key = PrivateKey::from_bytes(algorithm, secret.as_ref()).map_err(norito_to_napi)?;
     let signed = transaction_codec::sign(builder, &private_key, options.layout)?;
     Ok(Buffer::from(transaction_codec::encode_signed(
         &signed, options,
@@ -7184,17 +7183,22 @@ pub fn finalize_signed_transaction(
             ));
         }
     }
-    let public_key = PublicKey::from_bytes(Algorithm::Ed25519, input.public_key.as_ref())
-        .map_err(norito_to_napi)?;
-    let signature =
-        iroha_crypto::ed25519_parse_signature(input.signature.as_ref()).map_err(norito_to_napi)?;
-    let tx = builder.build_with_signature(signature);
-    if tx.authority().try_signatory() != Some(&public_key) {
+    let public_key = expected_authority.try_signatory().ok_or_else(|| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            "expected a single-key transaction authority",
+        )
+    })?;
+    let (algorithm, controller_bytes) = public_key.try_to_bytes().map_err(norito_to_napi)?;
+    if controller_bytes != input.public_key.as_ref() {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
             "publicKey does not control the transaction authority",
         ));
     }
+    let signature = iroha_crypto::parse_account_signature(algorithm, input.signature.as_ref())
+        .map_err(norito_to_napi)?;
+    let tx = builder.build_with_signature(signature);
     if tx.authority() != &expected_authority {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
@@ -7203,7 +7207,7 @@ pub fn finalize_signed_transaction(
     }
     tx.signature()
         .payload()
-        .verify(&public_key, &payload_hash)
+        .verify(public_key, &payload_hash)
         .map_err(norito_to_napi)?;
     transaction_codec::signed_result(&tx, codec_options)
 }
@@ -7488,7 +7492,10 @@ pub fn sign_quoted_transaction_payload(
     }
     payload.fee_payment = quoted_fee_payment;
     let builder = TransactionBuilder::from_payload(payload).map_err(norito_to_napi)?;
-    let algorithm = parse_crypto_algorithm(private_key_algorithm.as_deref())?;
+    let algorithm = transaction_signing_algorithm(
+        &builder.payload().authority,
+        private_key_algorithm.as_deref(),
+    )?;
     let private_key = PrivateKey::from_bytes(algorithm, secret.as_ref()).map_err(norito_to_napi)?;
     let signed = transaction_codec::sign(builder, &private_key, codec_options.layout)?;
     transaction_codec::signed_result(&signed, codec_options)
@@ -7546,7 +7553,10 @@ pub fn sign_quoted_ivm_proved_transaction_payload(
         .map_err(norito_to_napi)?
         .with_attachment_plan(ivm_proved_execution_plan(&attachment)?)
         .map_err(norito_to_napi)?;
-    let algorithm = parse_crypto_algorithm(private_key_algorithm.as_deref())?;
+    let algorithm = transaction_signing_algorithm(
+        &builder.payload().authority,
+        private_key_algorithm.as_deref(),
+    )?;
     let private_key = PrivateKey::from_bytes(algorithm, secret.as_ref()).map_err(norito_to_napi)?;
     let signed = transaction_codec::sign(builder, &private_key, codec_options.layout)?;
     transaction_codec::signed_result(&signed, codec_options)
@@ -7832,7 +7842,7 @@ mod tests {
     fn crypto_algorithm_parser_accepts_exact_canonical_labels() {
         assert_eq!(
             parse_crypto_algorithm(None).expect("default crypto algorithm"),
-            Algorithm::Ed25519
+            Algorithm::MlDsa
         );
         for expected in SUPPORTED_CRYPTO_ALGORITHMS {
             let label = expected.as_static_str();
@@ -9287,6 +9297,18 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         }
     }
     #[test]
+    fn single_key_transaction_uses_the_authoritys_algorithm_when_omitted() {
+        for algorithm in [Algorithm::Ed25519, Algorithm::MlDsa] {
+            let pair = KeyPair::try_from_seed(vec![0x41; 32], algorithm).unwrap();
+            let authority = AccountId::new(pair.public_key().clone());
+            assert_eq!(
+                transaction_signing_algorithm(&authority, None).unwrap(),
+                algorithm
+            );
+            assert!(transaction_signing_algorithm(&authority, Some("invalid")).is_err());
+        }
+    }
+    #[test]
     fn crypto_keypair_exports_checked_public_key_payload() {
         let seed = vec![0xA5; 32];
         let expected =
@@ -9328,10 +9350,12 @@ seiyaku Privacy { permission CanCommitPrivateInput;
     }
     #[test]
     fn crypto_keypair_random_path_uses_checked_generation() {
-        let keypair = crypto_keypair(Some("ed25519".to_owned()), None)
-            .expect("checked random keypair generation");
-        assert_eq!(keypair.algorithm, Algorithm::Ed25519.as_static_str());
-        assert_eq!(keypair.public_key.len(), 32);
+        let keypair = crypto_keypair(None, None).expect("checked random keypair generation");
+        assert_eq!(keypair.algorithm, Algorithm::MlDsa.as_static_str());
+        assert_eq!(
+            keypair.public_key.len(),
+            iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES
+        );
     }
     #[test]
     fn crypto_public_key_from_private_exports_checked_payload() {

@@ -104,7 +104,7 @@ function acceptedAuthorityFeeQuote(payload, intent = payload.fee_payment) {
 
 function i105FromEd25519PublicKeyHex(publicKeyHex) {
   const publicKey = Buffer.from(publicKeyHex.trim(), "hex");
-  return AccountAddress.fromAccount({ publicKey }).toI105();
+  return AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
 }
 
 function encodeAssetIdForKnownAccount(assetDefinitionId, accountId) {

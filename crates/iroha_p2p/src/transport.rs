@@ -13,7 +13,7 @@ use rustls::{
 static SELF_SIGNED_SIGNATURE_ALGORITHMS: std::sync::LazyLock<
     rustls::crypto::WebPkiSupportedAlgorithms,
 > = std::sync::LazyLock::new(|| {
-    rustls::crypto::ring::default_provider().signature_verification_algorithms
+    rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms
 });
 const MAX_CONNECT_RESPONSE_HEADER_BYTES: usize = 8_192;
 /// Exact ALPN negotiated by Iroha's raw TLS and QUIC P2P transports.
@@ -438,7 +438,7 @@ pub mod quic {
             let verifier: Arc<dyn ServerCertVerifier> =
                 Arc::new(super::CertificateKeyProofVerifier::unpinned());
             let mut tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?
@@ -809,7 +809,7 @@ pub mod tls {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let mut config = ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(std::io::Error::other)?
@@ -2541,7 +2541,7 @@ mod tests {
             rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()),
         );
         let mut server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("test TLS 1.3 provider")
@@ -2589,10 +2589,15 @@ mod tests {
                 );
             }
             if let Ok(tls) = result {
-                assert_eq!(tls.get_ref().1.alpn_protocol(), Some(P2P_ALPN));
+                let (_, session) = tls.get_ref();
+                assert_eq!(session.alpn_protocol(), Some(P2P_ALPN));
                 assert_eq!(
-                    tls.get_ref().1.protocol_version(),
-                    Some(rustls::ProtocolVersion::TLSv1_3),
+                    session.protocol_version(),
+                    Some(rustls::ProtocolVersion::TLSv1_3)
+                );
+                assert_eq!(
+                    session.negotiated_key_exchange_group().unwrap().name(),
+                    rustls::NamedGroup::X25519MLKEM768
                 );
             }
             server.await.expect("test TLS server task");
@@ -2625,12 +2630,12 @@ mod tests {
         let unrelated_key = rustls::pki_types::PrivateKeyDer::from(
             rustls::pki_types::PrivatePkcs8KeyDer::from(unrelated_key.serialize_der()),
         );
-        let unrelated_key = rustls::crypto::ring::sign::any_supported_type(&unrelated_key)
+        let unrelated_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&unrelated_key)
             .expect("parse unrelated signing key");
         let advertised_cert = rustls::pki_types::CertificateDer::from(cert.der().as_ref().to_vec());
         let certified_key = CertifiedKey::new(vec![advertised_cert], unrelated_key);
         let mut server_cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("test TLS 1.3 provider")
@@ -2679,7 +2684,7 @@ mod tests {
         let pinned: Arc<[u8]> = Arc::from(cert.der().as_ref());
         let expected_binding = certificate_fingerprint(pinned.as_ref());
         let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("test TLS 1.3 provider")

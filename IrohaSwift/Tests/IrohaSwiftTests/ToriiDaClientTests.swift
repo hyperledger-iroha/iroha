@@ -65,7 +65,7 @@ final class ToriiDaClientTests: XCTestCase {
         let privateKeyBytes = Data(repeating: 0x32, count: 32)
         let privateKey = try Curve25519.Signing.PrivateKey(rawRepresentation: privateKeyBytes)
         let owner = try AccountAddress.fromAccount(
-            publicKey: privateKey.publicKey.rawRepresentation
+            publicKey: privateKey.publicKey.rawRepresentation, algorithm: "ed25519"
         ).toI105(networkPrefix: AccountId.defaultNetworkPrefix)
         let submission = ToriiDaBlobSubmission(
             networkId: TestNetworkIds.canonical,
@@ -599,7 +599,7 @@ final class ToriiDaClientTests: XCTestCase {
         configuration.protocolClasses = [ToriiDaStubURLProtocol.self]
         let session = URLSession(configuration: configuration)
         let key = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 0x19, count: 32))
-        let account = try AccountAddress.fromAccount(publicKey: key.publicKey.rawRepresentation).toI105(networkPrefix: 753)
+        let account = try AccountAddress.fromAccount(publicKey: key.publicKey.rawRepresentation, algorithm: "ed25519").toI105(networkPrefix: 753)
         return ToriiClient(baseURL: URL(string: "https://example.com")!, session: session,
             localSigningContext: ToriiLocalSigningContext(networkId: TestNetworkIds.canonical),
             canonicalRequestAuth: ToriiCanonicalRequestAuth(accountId: account, privateKey: key.rawRepresentation))

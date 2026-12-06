@@ -4,8 +4,9 @@ use super::*;
 use iroha_crypto::{Hash, KeyPair};
 use std::{collections::BTreeMap, num::NonZeroU64};
 use tokio::time::{Duration, timeout};
-fn test_session_identity(seed: u8) -> (Sid, [u8; 32], [u8; 16]) {
-    let app_pk = [seed.max(1); 32];
+fn test_session_identity(seed: u8) -> (Sid, proto::AppPublicKey, [u8; 16]) {
+    let mut app_pk = [1; 1184];
+    app_pk[1183] = seed;
     let nonce = [seed.wrapping_add(1).max(1); 16];
     let sid = connect_sdk::derive_session_id(&test_network_id(), &app_pk, &nonce);
     (sid, app_pk, nonce)
@@ -147,8 +148,8 @@ fn signed_approval_control(
     key_pair: &KeyPair,
     constraints: &proto::Constraints,
     sid: &Sid,
-    app_pk: &[u8; 32],
-    wallet_pk: [u8; 32],
+    app_pk: &proto::AppPublicKey,
+    wallet_ct: proto::WalletCiphertext,
     relay_token: &str,
 ) -> proto::ConnectControlV1 {
     let account_id = AccountId::new(key_pair.public_key().clone()).to_string();
@@ -157,18 +158,18 @@ fn signed_approval_control(
         constraints,
         sid,
         app_pk,
-        &wallet_pk,
+        &wallet_ct,
         &account_id,
         None,
         None,
         &relay_auth,
     );
     let sig_wallet = proto::WalletSignatureV1::new(
-        Algorithm::Ed25519,
+        key_pair.public_key().try_algorithm().unwrap(),
         Signature::try_new(key_pair.private_key(), &preimage).expect("approval fixture signs"),
     );
     proto::ConnectControlV1::Approve {
-        wallet_pk,
+        wallet_ct,
         account_id,
         permissions: None,
         proof: None,
@@ -2167,8 +2168,8 @@ async fn execution_transport_config_relays_complete_large_frames_after_signed_ap
         .await;
         wallet_inbox.recv().await.expect("wallet receives Open");
         let key_pair =
-            KeyPair::try_from_seed(vec![0x77; 32], Algorithm::Ed25519).expect("approval keypair");
-        bus.relay(proto::ConnectFrameV1 {
+            KeyPair::try_from_seed(vec![0x77; 32], Algorithm::MlDsa87).expect("approval keypair");
+        let approval = proto::ConnectFrameV1 {
             sid,
             dir: proto::Dir::WalletToApp,
             seq: 1,
@@ -2177,11 +2178,14 @@ async fn execution_transport_config_relays_complete_large_frames_after_signed_ap
                 &constraints,
                 &sid,
                 &app_pk,
-                [0x78; 32],
+                [0x78; 1088],
                 "relay-token",
             )),
-        })
-        .await;
+        };
+        let wire = proto::encode_connect_frame_bare(&approval).expect("encode ML-DSA-87 approval");
+        assert!(wire.len() < 64_000);
+        bus.relay(proto::decode_connect_frame_bare(&wire).expect("exact approval"))
+            .await;
         assert!(matches!(
             app_inbox.recv().await.expect("verified approval").kind,
             proto::FrameKind::Control(proto::ConnectControlV1::Approve { .. })
@@ -2318,13 +2322,13 @@ async fn drops_plaintext_control_after_approve() {
     let key_pair = KeyPair::try_from_seed(vec![0x42; 32], Algorithm::Ed25519)
         .expect("approval fixture keypair");
     let account_id = AccountId::new(key_pair.public_key().clone()).to_string();
-    let wallet_pk = [1u8; 32];
+    let wallet_ct = [1u8; 1088];
     let relay_auth = connect_sdk::relay_auth_hash(&sid, "relay-token");
     let preimage = connect_sdk::build_approve_preimage(
         &constraints,
         &sid,
         &app_pk,
-        &wallet_pk,
+        &wallet_ct,
         &account_id,
         None,
         None,
@@ -2340,7 +2344,7 @@ async fn drops_plaintext_control_after_approve() {
         dir: proto::Dir::WalletToApp,
         seq: 1,
         kind: proto::FrameKind::Control(proto::ConnectControlV1::Approve {
-            wallet_pk,
+            wallet_ct,
             account_id,
             permissions: None,
             proof: None,
@@ -2481,13 +2485,13 @@ async fn substituted_wallet_approval_is_rejected_before_app_delivery() {
         &constraints,
         &sid,
         &app_pk,
-        [0x74; 32],
+        [0x74; 1088],
         "relay-token",
     );
-    let proto::ConnectControlV1::Approve { wallet_pk, .. } = &mut approve else {
+    let proto::ConnectControlV1::Approve { wallet_ct, .. } = &mut approve else {
         unreachable!("approval helper must return Approve")
     };
-    *wallet_pk = [0x75; 32];
+    *wallet_ct = [0x75; 1088];
     bus.relay(proto::ConnectFrameV1 {
         sid,
         dir: proto::Dir::WalletToApp,
@@ -2543,7 +2547,7 @@ async fn noncanonical_wallet_account_id_is_rejected_before_app_delivery() {
     wallet_inbox.recv().await.expect("wallet receives Open");
     let key_pair = KeyPair::try_from_seed(vec![0xA3; 32], Algorithm::Ed25519)
         .expect("noncanonical-account fixture keypair");
-    let wallet_pk = [0xA4; 32];
+    let wallet_ct = [0xA4; 1088];
     let canonical = AccountId::new(key_pair.public_key().clone()).to_string();
     let account_id = format!(" {canonical}\t");
     let relay_auth = connect_sdk::relay_auth_hash(&sid, "relay-token");
@@ -2551,7 +2555,7 @@ async fn noncanonical_wallet_account_id_is_rejected_before_app_delivery() {
         &constraints,
         &sid,
         &app_pk,
-        &wallet_pk,
+        &wallet_ct,
         &account_id,
         None,
         None,
@@ -2567,7 +2571,7 @@ async fn noncanonical_wallet_account_id_is_rejected_before_app_delivery() {
         dir: proto::Dir::WalletToApp,
         seq: 1,
         kind: proto::FrameKind::Control(proto::ConnectControlV1::Approve {
-            wallet_pk,
+            wallet_ct,
             account_id,
             permissions: None,
             proof: None,
@@ -2628,7 +2632,7 @@ async fn repeated_valid_wallet_approval_terminates_the_session() {
         &constraints,
         &sid,
         &app_pk,
-        [0x78; 32],
+        [0x78; 1088],
         "relay-token",
     );
     bus.relay(proto::ConnectFrameV1 {
@@ -2706,7 +2710,7 @@ async fn concurrent_wallet_approvals_cannot_both_reach_the_app() {
         &constraints,
         &sid,
         &app_pk,
-        [0x7B; 32],
+        [0x7B; 1088],
         "relay-token",
     );
     let first = bus.relay(proto::ConnectFrameV1 {

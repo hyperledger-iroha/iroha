@@ -109,8 +109,8 @@
      },
      "app_pk": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{43}$",
-      "description": "Canonical unpadded base64url X25519 application public key (32 bytes)."
+      "pattern": "^[A-Za-z0-9_-]{1579}$",
+      "description": "Canonical unpadded base64url ML-KEM-768 application encapsulation key (1184 bytes)."
      },
      "nonce": {
       "type": "string",

@@ -124,7 +124,7 @@ final class MusubiInstructionsV1Tests: XCTestCase {
         let instructions = try cases.map { try instruction(for: $0) }
         let frames = try instructions.map { try $0.transactionInstructionFrame() }
         let signingKey = try SigningKey.ed25519(privateKey: Data(repeating: 0x42, count: 32))
-        let authority = try AccountId.make(publicKey: try signingKey.publicKey())
+        let authority = try AccountId.make(publicKey: try signingKey.publicKey(), algorithm: signingKey.algorithm.wireName)
         let networkId = TestNetworkIds.canonical
         let sdk = IrohaSDK(
             baseURL: URL(string: "https://torii.example")!,
@@ -705,7 +705,7 @@ final class MusubiInstructionsV1Tests: XCTestCase {
         ))
         let authority = try AccountId.make(publicKey: try Keypair(
             privateKeyBytes: Data(repeating: 0x42, count: 32)
-        ).publicKey)
+        ).publicKey, algorithm: "ed25519")
         func row(
             version: UInt8 = 1, revision: UInt64 = 1, height: UInt64 = 1,
             session: [UInt8]? = nil, inventory: [UInt8]? = nil, transaction: [UInt8]? = nil,
@@ -734,7 +734,7 @@ final class MusubiInstructionsV1Tests: XCTestCase {
         let network = TestNetworkIds.canonical
         let authority = try AccountId.make(publicKey: try Keypair(
             privateKeyBytes: Data(repeating: 0x42, count: 32)
-        ).publicKey)
+        ).publicKey, algorithm: "ed25519")
         let digest = [UInt8](repeating: 3, count: 32)
         let otherDigest = [UInt8](repeating: 5, count: 32)
         let floor = try MusubiPinOutboxCheckFloorV1(
@@ -786,7 +786,7 @@ final class MusubiInstructionsV1Tests: XCTestCase {
         ))
         let stranger = try AccountId.make(publicKey: try Keypair(
             privateKeyBytes: Data(repeating: 0x43, count: 32)
-        ).publicKey)
+        ).publicKey, algorithm: "ed25519")
         XCTAssertThrowsError(try check(owner: stranger, expected: .present(row)))
         XCTAssertThrowsError(try check(session: otherDigest, expected: .present(row)))
         XCTAssertThrowsError(try check(inventory: otherDigest, expected: .present(row)))

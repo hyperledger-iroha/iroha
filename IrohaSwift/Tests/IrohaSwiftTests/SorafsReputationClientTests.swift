@@ -110,7 +110,7 @@ final class SorafsReputationClientTests: XCTestCase {
         configuration.protocolClasses = [ReputationStubURLProtocol.self]
         let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
         let account = try AccountAddress.fromAccount(
-            publicKey: signingKey.publicKey.rawRepresentation
+            publicKey: signingKey.publicKey.rawRepresentation, algorithm: "ed25519"
         ).toI105(networkPrefix: AccountId.defaultNetworkPrefix)
         let wrongPrivateKey = Data(repeating: 0x48, count: 32)
         let baseURL = try XCTUnwrap(URL(string: "https://reputation.example"))
@@ -457,7 +457,7 @@ final class SorafsReputationClientTests: XCTestCase {
         configuration.protocolClasses = [ReputationStubURLProtocol.self]
         let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
         let account = try AccountAddress.fromAccount(
-            publicKey: signingKey.publicKey.rawRepresentation
+            publicKey: signingKey.publicKey.rawRepresentation, algorithm: "ed25519"
         ).toI105(networkPrefix: AccountId.defaultNetworkPrefix)
         return try SorafsReputationClient(
             baseURL: URL(string: "https://reputation.example")!,

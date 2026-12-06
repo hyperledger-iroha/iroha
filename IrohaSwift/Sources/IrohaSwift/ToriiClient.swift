@@ -4773,7 +4773,7 @@ public struct ToriiConnectSessionResponse: Decodable, Sendable, Equatable {
         }
         appPublicKey = try decodeConnectBase64URL(
             ToriiConnectJSON.requireExactString(raw, key: "app_pk", field: "app_pk"),
-            byteCount: 32,
+            byteCount: 1184,
             field: "app_pk"
         )
         nonce = try decodeConnectBase64URL(
@@ -14805,7 +14805,7 @@ public struct ToriiAssetTransferDraft: Sendable, Equatable {
             expectedPrefix: nil
         ).chainDiscriminant,
               let derivedAuthority = try? AccountId.makeI105(
-                publicKey: publicKey,
+                publicKey: publicKey, algorithm: "ed25519",
                 networkPrefix: prefix
               ),
               derivedAuthority == authority else {
@@ -21599,7 +21599,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             expectedPrefix: nil
         ).chainDiscriminant,
               let derivedAuthority = try? AccountId.makeI105(
-                  publicKey: publicKey,
+                  publicKey: publicKey, algorithm: "ed25519",
                   networkPrefix: prefix
               ),
               derivedAuthority == draft.request.authority else {

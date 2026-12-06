@@ -83,7 +83,7 @@ def _nexus_connect_session(
     approved_account: str | None = None,
     signing_public_key: bytes | None = None,
 ) -> NexusConnectSession:
-    app_public_key = bytes([0x41]) * 32
+    app_public_key = bytes([0x41]) * 1184
     nonce = bytes([0x51]) * 16
     sid = generate_connect_sid(
         network_id=network_id,
@@ -143,7 +143,7 @@ class FakeConnect:
 
     def request_signature(self, _session, signable, _config):
         self.requested_payloads.append(signable.payload_bytes)
-        return NexusWalletSignature(self.signature)
+        return NexusWalletSignature(self.signature, "ed25519")
 
 
 class FakeCodec:
@@ -569,6 +569,72 @@ def test_nexus_app_rejects_wrong_chain_transfer_and_approval_accounts():
     assert approval_excinfo.value.code == "invalid_account_id"
 
 
+def test_default_connect_starts_encrypted_traffic_after_rust_approval():
+    from iroha_python import connect
+    from iroha_python.nexus_app import DefaultNexusConnectTransport, _DefaultConnectState
+
+    directory = Path(__file__).resolve().parents[3] / "fixtures/connect"
+    vector = json.loads((directory / "session_vectors.json").read_bytes())
+    relay = json.loads((directory / "relay_frames_v1.json").read_bytes())
+    network = NetworkId.parse(vector["network_id"])
+    pair = connect.ConnectKeyPair(
+        private_key=bytes.fromhex(vector["app_sk_hex"]), public_key=bytes.fromhex(vector["app_pk_hex"])
+    )
+    preview = connect.create_connect_session_preview(
+        network_id=network, nonce=bytes.fromhex(vector["nonce_hex"]), app_key_pair=pair
+    )
+
+    class Relay:
+        def send_binary(self, payload):
+            frame = connect.decode_connect_frame(payload)
+            assert frame.sid == preview.sid_bytes
+            assert frame.sequence == 1
+            assert frame.control.app_public_key == pair.public_key
+
+        def recv(self):
+            return bytes.fromhex(relay["approve"]["hex"])
+
+    state = _DefaultConnectState(preview=preview, torii_client=None, ws=Relay())
+    session = NexusConnectSession(
+        sid=preview.sid_base64url, network_id=network, app_public_key=pair.public_key,
+        nonce=preview.nonce, wallet_launch_uri=preview.wallet_uri, app_session=state,
+        token_relay=vector["tokens"]["relay"],
+    )
+    transport = DefaultNexusConnectTransport()
+    result = transport.await_approval(session, NexusAppConfig(network_id=network, account_chain_discriminant=753))
+    assert result["signing_public_key"].hex() == vector["approval"]["account_public_key_hex"]
+    payload = connect.ConnectSignRequestTxPayload(tx_bytes=b"transaction")
+    sent = state.connect_session.encrypt_app_to_wallet(payload)
+    assert sent.sequence == 2
+    assert connect.open_connect_payload(bytes.fromhex(vector["k_app_hex"]), sent).payload == payload
+    response = connect.ConnectSignResultErrPayload(code="denied", message="denied")
+    received = connect.seal_connect_payload(
+        bytes.fromhex(vector["k_wallet_hex"]), preview.sid_bytes,
+        direction=connect.ConnectDirection.WALLET_TO_APP, sequence=2, payload=response,
+    )
+    assert state.connect_session.decrypt(received).payload == response
+    with pytest.raises(ValueError):
+        state.connect_session.decrypt(received)
+
+
+@pytest.mark.parametrize("algorithm", ["ml-dsa", "ml-dsa-87", "ed25519", "sm2", "gost3410-2012-256-paramset-a"])
+def test_account_algorithm_drives_wallet_signature_verification(algorithm):
+    from iroha_python import crypto
+    from iroha_python.nexus_app import _account_controller, _normalize_signature, _validate_signature_for_payload
+
+    key = crypto.derive_keypair_from_seed(bytes([0x68]) * 32, algorithm)
+    account = AccountAddress.from_account(public_key=key.public_key, algorithm=algorithm).to_i105(FIXTURE_CHAIN_DISCRIMINANT)
+    actual_algorithm, public_key = _account_controller(account, FIXTURE_CHAIN_DISCRIMINANT)
+    assert actual_algorithm == algorithm
+    assert public_key == key.public_key
+    message = b"wallet transaction payload"
+    raw = crypto.sign(algorithm, key.private_key, crypto.hash_blake2b_32(message))
+    sig = _normalize_signature({"signature": raw, "algorithm": algorithm}, actual_algorithm)
+    _validate_signature_for_payload(public_key, message, sig)
+    with pytest.raises(NexusAppError, match="algorithm"):
+        _normalize_signature({"signature": raw, "algorithm": "ml-dsa" if algorithm == "ed25519" else "ed25519"}, actual_algorithm)
+
+
 def test_nexus_app_runs_wallet_transfer_flow():
     payload = FIXTURE_PAYLOAD
     signed = b"signed-transaction"
@@ -820,7 +886,7 @@ def test_nexus_app_rejects_retired_transaction_wait_options_before_submission(
     with pytest.raises(NexusAppError) as excinfo:
         client.finalize_and_submit(
             draft.signable,
-            NexusWalletSignature(FIXTURE_SIGNATURE),
+            NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
             wait_options={retired_option: "local"},
         )
 
@@ -845,7 +911,7 @@ def test_nexus_app_forwards_only_current_transaction_wait_options():
 
     client.finalize_and_submit(
         draft.signable,
-        NexusWalletSignature(FIXTURE_SIGNATURE),
+        NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
         wait_options=options,
     )
 
@@ -867,7 +933,7 @@ def test_nexus_app_requires_custom_finalizer_transaction_hash(finalized):
     with pytest.raises(NexusAppError) as excinfo:
         client.finalize_and_submit(
             draft.signable,
-            NexusWalletSignature(FIXTURE_SIGNATURE),
+            NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
             wait=False,
         )
 
@@ -906,7 +972,7 @@ def test_nexus_app_rejects_noncanonical_custom_finalizer_hash(hash_hex):
     with pytest.raises(NexusAppError) as excinfo:
         client.finalize_and_submit(
             draft.signable,
-            NexusWalletSignature(FIXTURE_SIGNATURE),
+            NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
             wait=False,
         )
 
@@ -923,7 +989,7 @@ def test_nexus_app_rejects_retired_custom_finalizer_camel_case_fields():
     with pytest.raises(NexusAppError) as excinfo:
         client.finalize_and_submit(
             draft.signable,
-            NexusWalletSignature(FIXTURE_SIGNATURE),
+            NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
             wait=False,
         )
 
@@ -947,7 +1013,7 @@ def test_nexus_app_separates_canonical_and_signed_wire_submission_hashes():
 
     receipt = client.finalize_and_submit(
         draft.signable,
-        NexusWalletSignature(FIXTURE_SIGNATURE),
+        NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
     )
 
     assert receipt.submission is submission
@@ -971,7 +1037,7 @@ def test_nexus_app_rejects_retired_submission_hash_aliases(entrypoint_alias):
     with pytest.raises(NexusAppError) as excinfo:
         client.finalize_and_submit(
             draft.signable,
-            NexusWalletSignature(FIXTURE_SIGNATURE),
+            NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
         )
 
     assert excinfo.value.code == "invalid_transaction_hash"
@@ -989,7 +1055,7 @@ def test_nexus_app_ignores_signed_wire_only_submission_hash_and_uses_local_hash(
 
     receipt = client.finalize_and_submit(
         draft.signable,
-        NexusWalletSignature(FIXTURE_SIGNATURE),
+        NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
     )
 
     assert receipt.submission is submission
@@ -1008,7 +1074,7 @@ def test_nexus_app_rejects_noncanonical_signed_wire_receipt_hash():
     with pytest.raises(NexusAppError) as excinfo:
         client.finalize_and_submit(
             draft.signable,
-            NexusWalletSignature(FIXTURE_SIGNATURE),
+            NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
         )
 
     assert excinfo.value.code == "invalid_transaction_hash"
@@ -1027,7 +1093,7 @@ def test_nexus_app_rejects_conflicting_custom_finalizer_hash_aliases():
     with pytest.raises(NexusAppError) as excinfo:
         client.finalize_and_submit(
             draft.signable,
-            NexusWalletSignature(FIXTURE_SIGNATURE),
+            NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
             wait=False,
         )
 
@@ -1163,7 +1229,7 @@ def test_nexus_app_rejects_torii_hash_mismatch_and_maps_failures():
     )
 
     with pytest.raises(NexusAppError) as mismatch_exc:
-        client.finalize_and_submit(draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE), wait=False)
+        client.finalize_and_submit(draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"), wait=False)
     assert mismatch_exc.value.code == "transaction_hash_mismatch"
 
     submit_failure = NexusAppClient(
@@ -1192,7 +1258,7 @@ def test_nexus_app_rejects_torii_hash_mismatch_and_maps_failures():
         )
     )
     with pytest.raises(NexusAppError) as submit_exc:
-        submit_failure.finalize_and_submit(draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE), wait=False)
+        submit_failure.finalize_and_submit(draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"), wait=False)
     assert submit_exc.value.code == "submit_failed"
 
     status_failure = NexusAppClient(
@@ -1221,7 +1287,7 @@ def test_nexus_app_rejects_torii_hash_mismatch_and_maps_failures():
         )
     )
     with pytest.raises(NexusAppError) as status_exc:
-        status_failure.finalize_and_submit(draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE))
+        status_failure.finalize_and_submit(draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"))
     assert status_exc.value.code == "status_wait_failed"
 
 

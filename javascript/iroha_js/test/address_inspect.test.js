@@ -19,7 +19,7 @@ const SAMPLE_CANONICAL_I105 =
 
 function buildAccount() {
   const address = AccountAddress.fromAccount({
-    publicKey: SAMPLE_KEY,
+    algorithm: "ed25519", publicKey: SAMPLE_KEY,
   });
   return {
     address,

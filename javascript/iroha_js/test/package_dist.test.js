@@ -289,7 +289,7 @@ test("package dist quantity builders reject numbers and noncanonical strings", (
   assert.equal(typeof packageExports.NumericV1?.decodeQuantityJson, "function");
   assert.equal(typeof packageExports.KotodamaQuantity, "function");
   const account = packageExports.AccountAddress.fromAccount({
-    publicKey: Buffer.from(
+    algorithm: "ed25519", publicKey: Buffer.from(
       "5866666666666666666666666666666666666666666666666666666666666666",
       "hex",
     ),

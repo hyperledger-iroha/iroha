@@ -15,14 +15,14 @@ function testNetworkId(fill = 0x41) {
 
 test("generateConnectSid derives deterministic sid", () => {
   const networkId = testNetworkId();
-  const appPublicKey = Buffer.alloc(32, 0x01);
+  const appPublicKey = Buffer.alloc(1184, 0x01);
   const nonce = Buffer.alloc(16, 0x02);
 
   const result = generateConnectSid({ networkId, appPublicKey, nonce });
 
   assert.equal(
     result.sidBase64Url,
-    "NYWJG9y5e88ugmF2QZQP7dTCwL6UbSG2A8YNvPpX9LI",
+    "an_9_X59OKnreaacL7IYG0dIupQu_EgKKlPJYNga01s",
   );
   assert.equal(result.sidBytes.length, 32);
   assert.equal(result.nonce.toString("hex"), nonce.toString("hex"));
@@ -32,10 +32,7 @@ test("createConnectSessionPreview builds URIs and reuses supplied keypair", () =
   const networkId = testNetworkId(0x43);
   const node = "torii.devnet.example";
   const nonce = Buffer.from("aabbccddeeff00998877665544332211", "hex");
-  const appKeyPair = {
-    publicKey: Buffer.from("d8".repeat(32), "hex"),
-    privateKey: Buffer.from("44".repeat(32), "hex"),
-  };
+  const { appKeyPair } = createConnectSessionPreview({ networkId });
 
   const preview = createConnectSessionPreview({ networkId, node, nonce, appKeyPair });
 
@@ -57,8 +54,8 @@ test("createConnectSessionPreview builds URIs and reuses supplied keypair", () =
 test("createConnectSessionPreview generates keypair when omitted", () => {
   const preview = createConnectSessionPreview({ networkId: testNetworkId() });
 
-  assert.equal(preview.appKeyPair.publicKey.length, 32);
-  assert.equal(preview.appKeyPair.privateKey.length, 32);
+  assert.equal(preview.appKeyPair.publicKey.length, 1184);
+  assert.equal(preview.appKeyPair.privateKey.length, 2400);
   assert.equal(preview.nonce.length, 16);
   assert.equal(preview.sidBytes.length, 32);
 });
@@ -71,7 +68,7 @@ test("generateConnectSid accepts base64url inputs", () => {
       .replace(/\+/g, "-")
       .replace(/\//g, "_")
       .replace(/=+$/g, "");
-  const appPublicKey = Buffer.alloc(32, 0x01);
+  const appPublicKey = Buffer.alloc(1184, 0x01);
   const nonce = Buffer.alloc(16, 0x02);
 
   const result = generateConnectSid({
@@ -124,7 +121,7 @@ test("generateConnectSid rejects coercible non-byte array entries", () => {
 });
 
 test("generateConnectSid separates same-label deployments by exact genesis", () => {
-  const appPublicKey = Buffer.alloc(32, 0x01);
+  const appPublicKey = Buffer.alloc(1184, 0x01);
   const nonce = Buffer.alloc(16, 0x02);
   const left = generateConnectSid({
     networkId: testNetworkId(0x45),

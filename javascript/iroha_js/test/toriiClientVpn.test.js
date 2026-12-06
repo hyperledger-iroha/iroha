@@ -26,7 +26,7 @@ const CANONICAL_AUTH_ALIAS = "alice-1@wonderland";
 
 function sampleAccountId() {
   const address = AccountAddress.fromAccount({
-    publicKey: Buffer.from(SAMPLE_ACCOUNT_SIGNATORY.slice(6), "hex"),
+    algorithm: "ed25519", publicKey: Buffer.from(SAMPLE_ACCOUNT_SIGNATORY.slice(6), "hex"),
   });
   return normalizeAccountId(
     address.toI105(SORA_I105_DISCRIMINANT),

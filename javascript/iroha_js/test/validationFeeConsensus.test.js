@@ -27,7 +27,7 @@ const binding = Object.freeze({
   }),
 });
 const proposalOperator = AccountAddress.fromAccount({
-  publicKey: Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x31))),
+  algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x31))),
 }).toI105();
 
 function id(byte) {

@@ -420,7 +420,7 @@ fn real_generated_tls_accepts_exact_root_name_key_and_refuses_other_identities()
     assert!(tls_identity::validate_key(&first_public.leaf, &other_key).is_err());
     tls_identity::validate_key(&first_public.leaf, &key).unwrap();
     // Exercise real Rustls TLS records without a TCP listener or machine trust-store mutation.
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(rustls::pki_types::CertificateDer::from(first_public.root))

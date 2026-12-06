@@ -4042,7 +4042,7 @@ function randomAccountId() {
     .createHash("sha256")
     .update(`account:${label}`)
     .digest();
-  return AccountAddress.fromAccount({ publicKey }).toI105();
+  return AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
 }
 
 function randomAssetDefinitionId() {

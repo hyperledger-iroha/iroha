@@ -1,6 +1,6 @@
 //! Re-sign a Norito-framed genesis block with the configured genesis key.
 use eyre::{Result, eyre};
-use iroha_crypto::{Algorithm, KeyPair, PrivateKey, SignatureOf};
+use iroha_crypto::{Algorithm, KeyPair, MAX_PRIVATE_KEY_FILE_BYTES, PrivateKey, SignatureOf};
 use iroha_data_model::block::{BlockSignature, SignedBlock};
 use std::{
     env,
@@ -8,7 +8,6 @@ use std::{
     io::Read as _,
     path::{Path, PathBuf},
 };
-const MAX_GENESIS_PRIVATE_KEY_FILE_BYTES: usize = 4 * 1024;
 fn main() -> Result<()> {
     iroha_genesis::init_instruction_registry();
     let args = Args::parse()?;
@@ -116,12 +115,12 @@ impl Args {
 }
 fn read_genesis_private_key_file(path: &Path) -> Result<String> {
     let max_bytes_u64 =
-        u64::try_from(MAX_GENESIS_PRIVATE_KEY_FILE_BYTES).expect("private-key file limit fits u64");
+        u64::try_from(MAX_PRIVATE_KEY_FILE_BYTES).expect("private-key file limit fits u64");
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| eyre!("inspect genesis private key file: {error}"))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > max_bytes_u64 {
         return Err(eyre!(
-            "genesis private key must be a direct regular file of at most {MAX_GENESIS_PRIVATE_KEY_FILE_BYTES} bytes"
+            "genesis private key must be a direct regular file of at most {MAX_PRIVATE_KEY_FILE_BYTES} bytes"
         ));
     }
     let mut file =
@@ -133,9 +132,9 @@ fn read_genesis_private_key_file(path: &Path) -> Result<String> {
         .take(metadata.len().saturating_add(1))
         .read_to_string(&mut hex)
         .map_err(|error| eyre!("read genesis private key file: {error}"))?;
-    if hex.len() > MAX_GENESIS_PRIVATE_KEY_FILE_BYTES {
+    if hex.len() > MAX_PRIVATE_KEY_FILE_BYTES {
         return Err(eyre!(
-            "genesis private key file exceeds the {MAX_GENESIS_PRIVATE_KEY_FILE_BYTES}-byte limit"
+            "genesis private key file exceeds the {MAX_PRIVATE_KEY_FILE_BYTES}-byte limit"
         ));
     }
     Ok(hex)
@@ -154,7 +153,8 @@ fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
 fn print_help() {
     println!(
         "Usage: genesis_resign --input genesis.signed.nrt --output fixed.nrt \\
-         (--seed SEED | --private-key HEX | --private-key-file PATH) [--algorithm ed25519]"
+         (--seed SEED | --private-key HEX | --private-key-file PATH) [--algorithm ALGO] (default: {})",
+        Algorithm::default()
     );
 }
 fn validate_resignable_genesis(block: &SignedBlock) -> Result<()> {
@@ -204,7 +204,7 @@ fn resign_block(block: &SignedBlock, key_pair: &KeyPair) -> Result<SignedBlock> 
 }
 #[cfg(test)]
 mod tests {
-    use super::{MAX_GENESIS_PRIVATE_KEY_FILE_BYTES, read_genesis_private_key_file, resign_block};
+    use super::{MAX_PRIVATE_KEY_FILE_BYTES, read_genesis_private_key_file, resign_block};
     use iroha_crypto::KeyPair;
     use iroha_data_model::{
         account::AccountId,
@@ -254,7 +254,7 @@ mod tests {
     fn private_key_reader_rejects_first_byte_over_limit() {
         let directory = tempfile::tempdir().expect("create private-key reader directory");
         let path = directory.path().join("genesis.private_key");
-        std::fs::write(&path, vec![b'a'; MAX_GENESIS_PRIVATE_KEY_FILE_BYTES + 1])
+        std::fs::write(&path, vec![b'a'; MAX_PRIVATE_KEY_FILE_BYTES + 1])
             .expect("write oversized private-key file");
         let error = read_genesis_private_key_file(&path)
             .expect_err("oversized private-key file must fail closed");

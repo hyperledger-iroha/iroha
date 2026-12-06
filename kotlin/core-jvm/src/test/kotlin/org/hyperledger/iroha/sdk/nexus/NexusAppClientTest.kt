@@ -32,6 +32,8 @@ import org.hyperledger.iroha.sdk.client.ToriiCanonicalRequestAuth
 import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.numeric.KotodamaQuantity
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
@@ -135,7 +137,28 @@ class NexusAppClientTest {
 
     @Test
     fun `buildTransferDraft matches shared fixture payload`() {
-        val fixture = loadNexusFixture()
+        checkSharedTransfer(loadNexusFixture(), "ed25519")
+        checkSharedTransfer(loadNexusFixture("fixtures/sdk/nexus_connect_transfer_ml_dsa_v1.json"), "ml-dsa")
+    }
+
+    @Test
+    fun `transfer finalization verifies registered SM2 and GOST controllers`() {
+        val chain = AccountAddress.DEFAULT_I105_DISCRIMINANT
+        for (algorithm in listOf(SigningAlgorithm.SM2, SigningAlgorithm.GOST_2012_256_A)) {
+            val (privateKey, publicKey) = NativeSignerBridge.keypairFromSeed(algorithm, ByteArray(32) { 0x51 })
+            val authority = AccountAddress.fromAccount(publicKey, algorithm.wireName).toI105(chain)
+            val config = NexusAppConfig(TEST_NETWORK_ID, "test-chain", chain, authority = authority, signingPublicKey = publicKey)
+            val client = NexusAppClient(config, toriiClient = FakeToriiClient())
+            val input = NexusTransferInput("$ASSET_DEFINITION_ID#$authority", "1", DESTINATION_ACCOUNT_ID, TEST_FEE_PAYMENT, ttlMs = 30_000)
+            val signable = client.buildTransferDraft(input).signable
+            assertEquals(algorithm.wireName, signable.signatureAlgorithm)
+            val signature = NativeSignerBridge.signDetached(algorithm, privateKey, IrohaHash.prehash(signable.payloadBytes))
+            val receipt = client.finalizeAndSubmit(signable, NexusWalletSignature(signature, algorithm.wireName), NexusFinalizeOptions(false))
+            assertContentEquals(signature, receipt.signedTransaction.signature())
+        }
+    }
+
+    private fun checkSharedTransfer(fixture: Map<String, Any?>, algorithm: String) {
         val transfer = obj(fixture, "transfer_input")
         val expected = obj(fixture, "expected")
         val approval = obj(obj(fixture, "connect"), "approval_frame")
@@ -166,6 +189,8 @@ class NexusAppClientTest {
                 authority = authority,
                 signingPublicKey = signingPublicKey,
             ),
+            connectTransport = SignatureConnect(hexToBytes(string(expected, "wallet_signature_hex")), algorithm),
+            toriiClient = FakeToriiClient(),
             codecAdapter = NoritoJavaCodecAdapter(chainDiscriminant),
         )
 
@@ -180,9 +205,27 @@ class NexusAppClientTest {
 
         assertEquals(string(expected, "payload_hash_hex"), draft.signable.payloadHashHex)
         assertContentEquals(hexToBytes(string(expected, "payload_bytes_hex")), draft.signable.payloadBytes)
-        assertTrue(verifyPayloadSignature(signingPublicKey, draft.signable.payloadBytes, fixtureSignature))
+        assertEquals(algorithm, draft.signable.signatureAlgorithm)
+        val session = NexusConnectSession("session-1", "sora://wallet/connect")
+        val signature = client.requestSignature(session, draft.signable)
+        val receipt = client.finalizeAndSubmit(draft.signable, signature, NexusFinalizeOptions(false))
         assertEquals(string(expected, "signed_transaction_hash_hex"), SignedTransactionHasher.hashHex(signed))
-        assertEquals(listOf("Submitted", "Applied"), expected["status_sequence"])
+        assertEquals(receipt.transactionHashHex, SignedTransactionHasher.hashHex(signed))
+        if (algorithm == "ml-dsa") {
+            val otherPayload = hexToBytes(string(obj(loadNexusFixture(), "expected"), "payload_bytes_hex"))
+            val substituted = NexusSignableTransaction(otherPayload, authority, signingPublicKey, algorithm)
+            assertEquals("approval_account_mismatch", assertFailsWith<NexusAppError> {
+                client.requestSignature(session, substituted)
+            }.code)
+            assertContentEquals(hexToBytes(string(expected, "signed_transaction_versioned_hex")),
+                org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder.encodeVersioned(receipt.signedTransaction))
+            assertEquals("unsupported_signature_algorithm", assertFailsWith<NexusAppError> {
+                client.finalizeAndSubmit(draft.signable, NexusWalletSignature(fixtureSignature, "ed25519"))
+            }.code)
+        } else {
+            assertTrue(verifyPayloadSignature(signingPublicKey, draft.signable.payloadBytes, fixtureSignature))
+            assertEquals(listOf("Submitted", "Applied"), expected["status_sequence"])
+        }
     }
 
     @Test
@@ -273,7 +316,7 @@ class NexusAppClientTest {
 
         val receipt = client.finalizeAndSubmit(
             signable,
-            NexusWalletSignature(walletSignature),
+            NexusWalletSignature(walletSignature, "ed25519"),
             NexusFinalizeOptions(waitForFinalStatus = false),
         )
 
@@ -359,7 +402,7 @@ class NexusAppClientTest {
                         draft.signable.signingPublicKey,
                         algorithm,
                     ),
-                    NexusWalletSignature(WALLET_SIGNATURE),
+                    NexusWalletSignature(WALLET_SIGNATURE, "ed25519"),
                 )
             }
             assertEquals("unsupported_signature_algorithm", signableError.code, algorithm)
@@ -374,11 +417,10 @@ class NexusAppClientTest {
             approvedAccount = ACCOUNT_ID,
             signingPublicKey = PUBLIC_KEY,
         )
-        val signable = NexusSignableTransaction(
-            payloadBytes = byteArrayOf(0x01, 0x02, 0x03),
-            authority = ACCOUNT_ID,
-            signingPublicKey = PUBLIC_KEY,
-        )
+        val signable = NexusAppClient(
+            NexusAppConfig(networkId = TEST_NETWORK_ID, chainId = "test-chain", chainDiscriminant = AccountAddress.DEFAULT_I105_DISCRIMINANT,
+                authority = ACCOUNT_ID, signingPublicKey = PUBLIC_KEY)
+        ).buildTransferDraft(sampleInput()).signable
 
         for (algorithm in listOf("", "0", "ed25519 ", " 0", "ED25519", "ed\u200B25519")) {
             val connect = SignatureConnect(WALLET_SIGNATURE)
@@ -427,6 +469,31 @@ class NexusAppClientTest {
             assertEquals("unsupported_signature_algorithm", error.code, algorithm)
             assertNotNull(connect.lastSignable)
         }
+    }
+
+    @Test
+    fun `awaitApproval binds each single controller to its supplied key`() {
+        val fixture = loadNexusFixture("fixtures/account/multisig_wire_v1.json")
+        @Suppress("UNCHECKED_CAST")
+        val accounts = fixture["positive"] as List<Map<String, Any?>>
+        val session = NexusConnectSession("session-1", "sora://wallet/connect?session=session-1")
+        val config = NexusAppConfig(networkId = TEST_NETWORK_ID, chainId = "test-chain", chainDiscriminant = 753)
+        for (entry in accounts.filter { it["policy"] == null }) {
+            val account = string(entry, "i105")
+            val canonical = hexToBytes(string(entry, "canonical_address_hex"))
+            val key = canonical.copyOfRange(if (canonical[1].toInt() == 2) 5 else 4, canonical.size)
+            fun client(keyBytes: ByteArray) = NexusAppClient(config, ApprovalConnect(NexusApprovedAccount(account, keyBytes)))
+            assertContentEquals(key, client(key).awaitApproval(session).signingPublicKey, string(entry, "name"))
+            if (entry["name"] == "ml-dsa") {
+                val replacement = key.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() }
+                assertEquals("approval_account_mismatch", assertFailsWith<NexusAppError> {
+                    client(replacement).awaitApproval(session)
+                }.code)
+            }
+        }
+        val multisig = accounts.first { it["name"] == "weighted-two" }
+        val client = NexusAppClient(config, ApprovalConnect(NexusApprovedAccount(string(multisig, "i105"), ByteArray(32))))
+        assertEquals("missing_signing_public_key", assertFailsWith<NexusAppError> { client.awaitApproval(session) }.code)
     }
 
     @Test
@@ -602,7 +669,7 @@ class NexusAppClientTest {
         val error = assertFailsWith<NexusAppError> {
             client.finalizeAndSubmit(
                 draft.signable,
-                NexusWalletSignature(ByteArray(63) { 0x07 }),
+                NexusWalletSignature(ByteArray(63) { 0x07 }, "ed25519"),
             )
         }
 
@@ -643,7 +710,7 @@ class NexusAppClientTest {
             toriiClient = FakeToriiClient(responseHash = "f".repeat(64)),
         )
         val mismatchError = assertFailsWith<NexusAppError> {
-            mismatchClient.finalizeAndSubmit(draft.signable, NexusWalletSignature(walletSignature))
+            mismatchClient.finalizeAndSubmit(draft.signable, NexusWalletSignature(walletSignature, "ed25519"))
         }
         assertEquals("transaction_hash_mismatch", mismatchError.code)
 
@@ -657,7 +724,7 @@ class NexusAppClientTest {
             toriiClient = FakeToriiClient(submitFailure = RuntimeException("down")),
         )
         val submitError = assertFailsWith<NexusAppError> {
-            submitFailureClient.finalizeAndSubmit(draft.signable, NexusWalletSignature(walletSignature))
+            submitFailureClient.finalizeAndSubmit(draft.signable, NexusWalletSignature(walletSignature, "ed25519"))
         }
         assertEquals("submit_failed", submitError.code)
 
@@ -671,7 +738,7 @@ class NexusAppClientTest {
             toriiClient = FakeToriiClient(responseHash = localHash, statusFailure = RuntimeException("timeout")),
         )
         val statusError = assertFailsWith<NexusAppError> {
-            statusFailureClient.finalizeAndSubmit(draft.signable, NexusWalletSignature(walletSignature))
+            statusFailureClient.finalizeAndSubmit(draft.signable, NexusWalletSignature(walletSignature, "ed25519"))
         }
         assertEquals("status_wait_failed", statusError.code)
 
@@ -687,7 +754,7 @@ class NexusAppClientTest {
         val committedOnlyError = assertFailsWith<NexusAppError> {
             committedOnlyClient.finalizeAndSubmit(
                 draft.signable,
-                NexusWalletSignature(walletSignature),
+                NexusWalletSignature(walletSignature, "ed25519"),
             )
         }
         assertEquals("status_wait_non_applied", committedOnlyError.code)
@@ -718,9 +785,9 @@ class NexusAppClientTest {
                 NexusSignableTransaction(
                     tamperedPayload,
                     draft.signable.authority,
-                    draft.signable.signingPublicKey,
+                    draft.signable.signingPublicKey, "ed25519",
                 ),
-                NexusWalletSignature(signature),
+                NexusWalletSignature(signature, "ed25519"),
             )
         }
 
@@ -746,7 +813,7 @@ class NexusAppClientTest {
         val error = assertFailsWith<NexusAppError> {
             client.finalizeAndSubmit(
                 draft.signable,
-                NexusWalletSignature(ByteArray(64) { 0x07 }),
+                NexusWalletSignature(ByteArray(64) { 0x07 }, "ed25519"),
             )
         }
 
@@ -784,7 +851,7 @@ class NexusAppClientTest {
             lastSignable = signable
             assertEquals(NEXUS_SIGNATURE_ALGORITHM_ED25519, signable.signatureAlgorithm)
             signature = signPayload(signable.payloadBytes)
-            return NexusWalletSignature(signature)
+            return NexusWalletSignature(signature, "ed25519")
         }
     }
 
@@ -967,10 +1034,10 @@ class NexusAppClientTest {
             metadata = mapOf("purpose" to "nexus-app-fixture"),
         )
 
-        private fun loadNexusFixture(): Map<String, Any?> {
+        private fun loadNexusFixture(path: String = "fixtures/sdk/nexus_connect_transfer_v1.json"): Map<String, Any?> {
             var cursor: Path? = Paths.get("").toAbsolutePath()
             while (cursor != null) {
-                val candidate = cursor.resolve("fixtures/sdk/nexus_connect_transfer_v1.json")
+                val candidate = cursor.resolve(path)
                 if (Files.isRegularFile(candidate)) {
                     val parsed = JsonParser.parse(candidate.toFile().readText())
                     @Suppress("UNCHECKED_CAST")
@@ -978,7 +1045,7 @@ class NexusAppClientTest {
                 }
                 cursor = cursor.parent
             }
-            error("fixtures/sdk/nexus_connect_transfer_v1.json was not found")
+            error("$path was not found")
         }
 
         private fun obj(map: Map<String, Any?>, key: String): Map<String, Any?> {

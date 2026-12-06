@@ -34,7 +34,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         chainDiscriminant: UInt16 = AccountId.defaultNetworkPrefix
     ) throws -> String {
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 1, count: 32))
-        let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey)
+        let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
         return try address.toI105(networkPrefix: chainDiscriminant)
     }
 
@@ -207,7 +207,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
     ) throws -> ToriiAccountOnboardingPlanReceipt {
         let authorityKey = try SigningKey.ed25519(privateKey: Data(repeating: 0x51, count: 32))
         let authority = try AccountId.makeI105(
-            publicKey: authorityKey.publicKey(),
+            publicKey: authorityKey.publicKey(), algorithm: authorityKey.algorithm.wireName,
             networkPrefix: chainDiscriminant
         )
         let alias = try ResolvedAccountAliasV1(
@@ -426,7 +426,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         binding: ToriiPreparedOperationBindingV1
     ) throws -> ToriiAccountFaucetPreparedTransactionV1 {
         let signer = try SigningKey.ed25519(privateKey: Data(repeating: 0x61, count: 32))
-        let authority = try AccountId.makeI105(publicKey: signer.publicKey())
+        let authority = try AccountId.makeI105(publicKey: signer.publicKey(), algorithm: signer.algorithm.wireName)
         let semanticHash = try ToriiPreparedAccountProtocolV1.faucetSemanticHash(claim)
         let feePayment = testFeePayment()
         let payload = try preparedTransactionPayload(
@@ -480,7 +480,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
             privateKey: Data(repeating: 0x61, count: 32)
         )
         return try ToriiAccountFaucetPolicyV1(
-            faucetAuthority: AccountId.makeI105(publicKey: signer.publicKey()),
+            faucetAuthority: AccountId.makeI105(publicKey: signer.publicKey(), algorithm: signer.algorithm.wireName),
             assetDefinitionId: prepared.assetDefinitionId,
             amount: KotodamaQuantity(prepared.amount)
         )
@@ -580,7 +580,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         }
 
         let wrongAuthority = try AccountId.makeI105(
-            publicKey: SigningKey.ed25519(privateKey: Data(repeating: 0x52, count: 32)).publicKey()
+            publicKey: SigningKey.ed25519(privateKey: Data(repeating: 0x52, count: 32)).publicKey(), algorithm: "ed25519"
         )
         XCTAssertThrowsError(
             try ToriiAccountOnboardingReceiptVerifier.verify(
@@ -1232,7 +1232,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         let signer = try SigningKey.ed25519(
             privateKey: Data(repeating: 0x61, count: 32)
         )
-        let authority = try AccountId.makeI105(publicKey: signer.publicKey())
+        let authority = try AccountId.makeI105(publicKey: signer.publicKey(), algorithm: signer.algorithm.wireName)
         let assetDefinitionId = "4rPeAP6jAjiLVZThZYwwPRBuQagt"
         XCTAssertThrowsError(
             try ToriiAccountFaucetPolicyV1(
@@ -1408,7 +1408,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         )
         let substitutedAuthority = try ToriiAccountFaucetPolicyV1(
             faucetAuthority: AccountId.makeI105(
-                publicKey: substitutedAuthoritySigner.publicKey()
+                publicKey: substitutedAuthoritySigner.publicKey(), algorithm: substitutedAuthoritySigner.algorithm.wireName
             ),
             assetDefinitionId: faucet.assetDefinitionId,
             amount: KotodamaQuantity(faucet.amount)
@@ -1502,7 +1502,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         )
         let binding = try preparedAccountBinding(claim: claim, requestByte: "33")
         let signer = try SigningKey.ed25519(privateKey: Data(repeating: 0x61, count: 32))
-        let authority = try AccountId.makeI105(publicKey: signer.publicKey())
+        let authority = try AccountId.makeI105(publicKey: signer.publicKey(), algorithm: signer.algorithm.wireName)
         let feePayment = testFeePayment()
         for marker: ToriiJSONValue? in [.number(1), nil, .number(2), .string("1"), .bool(true)] {
             let payload = try preparedTransactionPayload(

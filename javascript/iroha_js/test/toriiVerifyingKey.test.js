@@ -42,7 +42,7 @@ function expectedProductionBackendRejectionPattern(backend) {
 
 function sampleAccountId() {
   const publicKey = Buffer.from(SAMPLE_ACCOUNT_SIGNATORY.slice(6), "hex");
-  const address = AccountAddress.fromAccount({ publicKey });
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey });
   return normalizeAccountId(
     address.toI105(SORA_I105_DISCRIMINANT),
     "toriiVerifyingKey.sampleAccountId",
@@ -59,7 +59,7 @@ function fixtureAccountId(label) {
       .update(`fixture:${label}@fixture-domain:${attempt}`)
       .digest();
     try {
-      return AccountAddress.fromAccount({ publicKey }).toI105(
+      return AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105(
         SORA_I105_DISCRIMINANT,
       );
     } catch {

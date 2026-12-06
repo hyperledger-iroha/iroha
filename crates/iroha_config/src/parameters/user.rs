@@ -76,7 +76,6 @@ type KyberKeyInputs = (Vec<u8>, ParameterOrigin, Vec<u8>, ParameterOrigin);
 const MAX_TELEMETRY_RETRY_DELAY_EXPONENT: u8 = 16;
 const MAX_TELEMETRY_SIGNING_KEY_ID_LENGTH: usize = 128;
 const MAX_TELEGRAM_CREDENTIAL_LENGTH: usize = 256;
-const MAX_PRIVATE_KEY_FILE_BYTES: usize = 4 * 1024;
 const MAX_PUBLIC_IDENTITY_FILE_BYTES: usize = 512;
 
 enum ConfigFiles<'a> {
@@ -193,7 +192,8 @@ enum KyberKeyConfig {
 }
 use hex::FromHex;
 use iroha_crypto::{
-    Algorithm, Hash, HashOf, KeyPair, PrivateKey, PublicKey, RamLfeSecret,
+    Algorithm, Hash, HashOf, KeyPair, MAX_PRIVATE_KEY_FILE_BYTES, PrivateKey, PublicKey,
+    RamLfeSecret,
     soranet::handshake::{
         DEFAULT_CLIENT_CAPABILITIES, DEFAULT_DESCRIPTOR_COMMIT, DEFAULT_RELAY_CAPABILITIES,
     },
@@ -6307,7 +6307,7 @@ pub struct SoranetHandshake {
 }
 impl SoranetHandshake {
     const fn default_kem_id() -> u8 {
-        1
+        MlKemSuite::DEFAULT.kem_id()
     }
     const fn default_sig_id() -> u8 {
         1
@@ -6370,7 +6370,7 @@ impl SoranetHandshake {
                             "network.soranet_handshake.kem_id {kem_id} is unsupported"
                         )),
                     );
-                    STREAMING_DEFAULT_KEM_SUITE
+                    MlKemSuite::DEFAULT
                 })
             },
             |with_origin| with_origin.into_value().into_suite(),

@@ -1,23 +1,25 @@
 package org.hyperledger.iroha.android.nexus;
 
 import java.util.Arrays;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletionException;
 import java.util.function.Supplier;
-import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters;
-import org.bouncycastle.crypto.signers.Ed25519Signer;
-import org.hyperledger.iroha.android.address.AccountAddress;
+import org.hyperledger.iroha.sdk.address.PublicKeyCodecKt;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge;
+import org.hyperledger.iroha.sdk.address.AccountAddress;
+import org.hyperledger.iroha.sdk.address.AccountAddressException;
+import org.hyperledger.iroha.sdk.address.SingleKeyPayload;
 import org.hyperledger.iroha.android.client.ClientResponse;
 import org.hyperledger.iroha.android.client.IrohaClient;
 import org.hyperledger.iroha.android.client.TransactionFinality;
 import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission;
 import org.hyperledger.iroha.android.crypto.IrohaHash;
-import org.hyperledger.iroha.android.model.TransactionPayload;
-import org.hyperledger.iroha.android.model.instructions.TransferWirePayloadEncoder;
-import org.hyperledger.iroha.android.norito.NoritoCodecAdapter;
-import org.hyperledger.iroha.android.norito.NoritoException;
-import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
+import org.hyperledger.iroha.sdk.core.model.TransactionPayload;
+import org.hyperledger.iroha.sdk.core.model.NetworkId;
+import org.hyperledger.iroha.sdk.tx.norito.NoritoCodecAdapter;
+import org.hyperledger.iroha.sdk.tx.norito.NoritoException;
+import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter;
 import org.hyperledger.iroha.android.tx.SignedTransaction;
 import org.hyperledger.iroha.android.tx.SignedTransactionHasher;
 
@@ -108,66 +110,35 @@ public final class NexusAppClient {
             "wallet approval account",
             approved.signingPublicKey(),
             session.signingPublicKey(),
-            config.signingPublicKey());
+            config.signingPublicKey()).getPublicKey();
     final NexusConnectSession approvedSession = session.withApproval(accountId, publicKey);
     return approved.withSessionAndKey(approvedSession, publicKey);
   }
 
   public NexusTransferDraft buildTransferDraft(final NexusTransferInput input) {
-    if (config.authority() != null) {
-      requireCanonicalAccountId(config.authority(), "configured authority");
-    }
-    final String authority = input.authority() != null ? input.authority() : config.authority();
-    if (authority == null || authority.isBlank()) {
-      throw new NexusAppError("missing_authority", "transfer authority is required");
-    }
-    requireCanonicalAccountId(authority, "transfer authority");
-    requireCanonicalAccountId(
-        input.destinationAccountId(), "transfer destination account");
-    requireCanonicalAccountId(
-        sourceAssetOwner(input.sourceAssetId()), "transfer source asset owner");
-    final byte[] signingPublicKey =
-        requireAccountSigningKey(
-            authority,
-            "transfer authority",
-            input.signingPublicKey(),
-            config.signingPublicKey());
-    final NexusTransferInput normalized = input.toBuilder()
-        .authority(authority)
-        .signingPublicKey(signingPublicKey)
-        .build();
-    final TransactionPayload payload = TransactionPayload.builder()
-        .setNetworkId(config.networkId())
-        .setAuthority(authority)
-        .setCreationTimeMs(
-            normalized.creationTimeMs() == null
-                ? System.currentTimeMillis()
-                : normalized.creationTimeMs())
-        .setInstructions(
-            List.of(
-                TransferWirePayloadEncoder.encodeAssetTransfer(
-                    normalized.sourceAssetId(),
-                    normalized.quantity(),
-                    normalized.destinationAccountId())))
-        .setTimeToLiveMs(normalized.ttlMs())
-        .setNonce(normalized.nonce())
-        .setFeePayment(normalized.feePayment())
-        .setMetadata(normalized.metadata())
-        .build();
-    final byte[] payloadBytes;
+    final org.hyperledger.iroha.sdk.nexus.NexusAppConfig sdkConfig =
+        new org.hyperledger.iroha.sdk.nexus.NexusAppConfig(
+            NetworkId.fromBytes(config.networkId().bytes()), config.chainId(), config.chainDiscriminant(),
+            config.appId(), config.relayUrl(), config.node(), config.authority(),
+            config.signingPublicKey(), config.appMetadata());
+    final org.hyperledger.iroha.sdk.nexus.NexusTransferInput sdkInput =
+        new org.hyperledger.iroha.sdk.nexus.NexusTransferInput(
+            input.sourceAssetId(), input.quantity(), input.destinationAccountId(),
+            org.hyperledger.iroha.android.crypto.NativeSignerBridge.kotlinFeePayment(input.feePayment()),
+            input.authority(), input.signingPublicKey(), input.creationTimeMs(), input.ttlMs(),
+            input.nonce(), input.metadata());
+    final org.hyperledger.iroha.sdk.nexus.NexusSignableTransaction draft;
     try {
-      payloadBytes = codecAdapter.encodeTransaction(payload);
-    } catch (final NoritoException ex) {
-      throw new NexusAppError("transaction_encode", "failed to encode Nexus transfer payload", ex);
+      draft = new org.hyperledger.iroha.sdk.nexus.NexusAppClient(sdkConfig, null, codecAdapter)
+          .buildTransferDraft(sdkInput).signable;
+    } catch (final org.hyperledger.iroha.sdk.nexus.NexusAppError error) {
+      throw new NexusAppError(error.code, error.getMessage(), error);
     }
-    final NexusSignableTransaction signable =
-        new NexusSignableTransaction(
-            payloadBytes,
-            toHex(IrohaHash.prehash(payloadBytes)),
-            authority,
-            signingPublicKey,
-            SIGNATURE_ALGORITHM_ED25519);
-    return new NexusTransferDraft(normalized, signable);
+    final NexusTransferInput normalized = input.toBuilder().authority(draft.authority)
+        .signingPublicKey(draft.getSigningPublicKey()).build();
+    return new NexusTransferDraft(normalized, new NexusSignableTransaction(
+        draft.getPayloadBytes(), draft.payloadHashHex, draft.authority, draft.getSigningPublicKey(),
+        draft.signatureAlgorithm));
   }
 
   public NexusWalletSignature requestSignature(
@@ -196,18 +167,17 @@ public final class NexusAppClient {
             assertedContexts[i] + " does not match the signable authority");
       }
     }
-    requireAccountSigningKey(
+    final SingleKeyPayload controller = requireAccountSigningKey(
         signable.authority(),
         "signable authority",
         signable.signingPublicKey(),
         session.signingPublicKey(),
         config.signingPublicKey());
-    ensureEd25519(signable.signatureAlgorithm());
+    final SigningAlgorithm algorithm = requireTransactionSigner(controller, signable);
     final NexusWalletSignature signature =
         connectTransport.requestSignature(session, signable, config);
-    ensureEd25519(signature.algorithm());
-    validateEd25519Signature(signature.signature());
-    return new NexusWalletSignature(signature.signature(), SIGNATURE_ALGORITHM_ED25519);
+    verifyWalletSignature(algorithm, signable, signature);
+    return signature;
   }
 
   public NexusTransferReceipt finalizeAndSubmit(
@@ -219,17 +189,13 @@ public final class NexusAppClient {
       final NexusSignableTransaction signable,
       final NexusWalletSignature signature,
       final NexusFinalizeOptions options) {
-    requireAccountSigningKey(
+    final SingleKeyPayload controller = requireAccountSigningKey(
         signable.authority(),
         "signable authority",
         signable.signingPublicKey(),
         config.signingPublicKey());
-    ensureEd25519(signable.signatureAlgorithm());
-    ensureEd25519(signature.algorithm());
-    validateEd25519PublicKey(signable.signingPublicKey());
-    validateEd25519Signature(signature.signature());
-    validateEd25519SignatureForPayload(
-        signable.signingPublicKey(), signable.payloadBytes(), signature.signature());
+    final SigningAlgorithm algorithm = requireTransactionSigner(controller, signable);
+    verifyWalletSignature(algorithm, signable, signature);
     final SignedTransaction signed = SignedTransaction.builder()
         .setEncodedPayload(signable.payloadBytes())
         .setSignature(signature.signature())
@@ -314,7 +280,7 @@ public final class NexusAppClient {
           "approval_account_mismatch",
           "transfer authority does not match the approved wallet account");
     }
-    final byte[] signingPublicKey =
+    final SingleKeyPayload controller =
         requireAccountSigningKey(
             authority,
             "transfer authority",
@@ -322,7 +288,7 @@ public final class NexusAppClient {
             session.signingPublicKey(),
             config.signingPublicKey());
     final NexusTransferDraft draft =
-        buildTransferDraft(input.toBuilder().authority(authority).signingPublicKey(signingPublicKey).build());
+        buildTransferDraft(input.toBuilder().authority(authority).signingPublicKey(controller.getPublicKey()).build());
     final NexusWalletSignature walletSignature = requestSignature(session, draft.signable());
     return finalizeAndSubmit(draft.signable(), walletSignature, options);
   }
@@ -338,9 +304,9 @@ public final class NexusAppClient {
     final AccountAddress address;
     try {
       address =
-          AccountAddress.parseEncodedIgnoringCurveSupport(
+          AccountAddress.parseEncoded(
               value, config.chainDiscriminant());
-    } catch (final AccountAddress.AccountAddressException error) {
+    } catch (final AccountAddressException error) {
       throw new NexusAppError(
           "invalid_account_id",
           context
@@ -351,7 +317,7 @@ public final class NexusAppClient {
     final String canonical;
     try {
       canonical = address.toI105(config.chainDiscriminant());
-    } catch (final AccountAddress.AccountAddressException error) {
+    } catch (final AccountAddressException error) {
       throw new NexusAppError(
           "invalid_account_id",
           context
@@ -366,39 +332,40 @@ public final class NexusAppClient {
     return value;
   }
 
-  private byte[] requireAccountSigningKey(
+  private SingleKeyPayload requireAccountSigningKey(
       final String accountId, final String context, final byte[]... sources) {
     final AccountAddress address;
     try {
       address =
-          AccountAddress.parseEncodedIgnoringCurveSupport(
+          AccountAddress.parseEncoded(
               requireCanonicalAccountId(accountId, context), config.chainDiscriminant());
     } catch (final NexusAppError error) {
       throw error;
-    } catch (final AccountAddress.AccountAddressException error) {
+    } catch (final AccountAddressException error) {
       throw new NexusAppError(
-          "missing_signing_public_key", context + " must encode one Ed25519 controller", error);
+          "missing_signing_public_key", context + " must encode one signing-key controller", error);
     }
-    final AccountAddress.SingleKeyPayload controller;
+    final SingleKeyPayload controller;
     try {
-      controller = address.singleKeyPayloadIgnoringCurveSupport().orElse(null);
-    } catch (final AccountAddress.AccountAddressException error) {
+      controller = address.singleKeyPayload();
+    } catch (final AccountAddressException error) {
       throw new NexusAppError(
-          "missing_signing_public_key", context + " must encode one Ed25519 controller", error);
+          "missing_signing_public_key", context + " must encode one signing-key controller", error);
     }
-    if (controller == null || controller.curveId() != 0x01) {
+    if (controller == null) {
       throw new NexusAppError(
-          "missing_signing_public_key", context + " must encode one Ed25519 controller");
+          "missing_signing_public_key", context + " must encode one signing-key controller");
     }
-    final byte[] controllerKey = controller.publicKey();
-    validateEd25519PublicKey(controllerKey);
+    final byte[] controllerKey = controller.getPublicKey();
     boolean supplied = false;
     for (final byte[] source : sources) {
       if (source == null) {
         continue;
       }
       supplied = true;
-      validateEd25519PublicKey(source);
+      if (controller.curveId == 0x01) {
+        validateEd25519PublicKey(source);
+      }
       if (!Arrays.equals(source, controllerKey)) {
         throw new NexusAppError(
             "approval_account_mismatch", "signing public key does not control " + context);
@@ -408,64 +375,33 @@ public final class NexusAppClient {
       throw new NexusAppError(
           "missing_signing_public_key", context + " did not provide a signing public key");
     }
-    return Arrays.copyOf(controllerKey, controllerKey.length);
+    return controller;
   }
 
-  private static String sourceAssetOwner(final String sourceAssetId) {
-    final String[] parts = sourceAssetId.split("#", -1);
-    if (parts.length < 2 || parts.length > 3 || parts[1].isEmpty()) {
-      throw new NexusAppError(
-          "invalid_account_id",
-          "transfer source asset must contain one canonical owner account");
+  private SigningAlgorithm requireTransactionSigner(
+      final SingleKeyPayload controller, final NexusSignableTransaction signable) {
+    final String label = PublicKeyCodecKt.algorithmForCurveId(controller.curveId);
+    if (!signable.signatureAlgorithm().equals(label)) {
+      throw new NexusAppError("unsupported_signature_algorithm", "Transaction algorithm does not match its authority");
     }
-    if (parts.length == 3 && !isCanonicalDataspaceScope(parts[2])) {
-      throw new NexusAppError(
-          "invalid_account_id",
-          "transfer source asset scope must be a canonical dataspace:<u64> suffix");
+    if (!signable.payloadHashHex().equals(toHex(IrohaHash.prehash(signable.payloadBytes())))) {
+      throw new NexusAppError("invalid_signature", "Transaction payload hash does not match its bytes");
     }
-    return parts[1];
-  }
-
-  private static boolean isCanonicalDataspaceScope(final String scope) {
-    final String prefix = "dataspace:";
-    if (!scope.startsWith(prefix)) {
-      return false;
-    }
-    final String value = scope.substring(prefix.length());
-    if (value.isEmpty() || (value.length() > 1 && value.charAt(0) == '0')) {
-      return false;
-    }
-    for (int i = 0; i < value.length(); i++) {
-      final char ch = value.charAt(i);
-      if (ch < '0' || ch > '9') {
-        return false;
+    final TransactionPayload payload;
+    try {
+      final byte[] bytes = signable.payloadBytes();
+      payload = codecAdapter.decodeTransaction(bytes);
+      if (!Arrays.equals(codecAdapter.encodeTransaction(payload), bytes)) {
+        throw new NexusAppError("invalid_signature", "Wallet transaction payload is not canonical");
       }
+    } catch (final NoritoException error) {
+      throw new NexusAppError("invalid_signature", "Wallet transaction payload is malformed", error);
     }
-    final String maxU64 = "18446744073709551615";
-    return value.length() < maxU64.length()
-        || (value.length() == maxU64.length() && value.compareTo(maxU64) <= 0);
-  }
-
-  private static void ensureEd25519(final String algorithm) {
-    if (!isPrintableAscii(algorithm)
-        || !(SIGNATURE_ALGORITHM_ED25519.equals(algorithm) || "0".equals(algorithm))) {
-      throw new NexusAppError(
-          "unsupported_signature_algorithm",
-          "Nexus App Facade V1 supports Ed25519 signatures only");
+    if (!payload.getAuthority().equals(signable.authority()) || !payload.getNetworkId().equals(NetworkId.fromBytes(config.networkId().bytes()))
+        || (config.authority() != null && !config.authority().equals(payload.getAuthority()))) {
+      throw new NexusAppError("approval_account_mismatch", "Transaction payload does not match the authorized account and network");
     }
-  }
-
-  private static boolean isPrintableAscii(final String value) {
-    if (value == null) {
-      return false;
-    }
-    for (int i = 0; i < value.length(); i++) {
-      final char ch = value.charAt(i);
-      if (ch < 0x20 || ch > 0x7E) {
-        return false;
-      }
-    }
-    return true;
+    return SigningAlgorithm.fromAlgorithmName(label);
   }
 
   private static void validateEd25519PublicKey(final byte[] publicKey) {
@@ -476,30 +412,15 @@ public final class NexusAppClient {
     }
   }
 
-  private static void validateEd25519Signature(final byte[] signature) {
-    if (signature == null || signature.length != 64) {
-      throw new NexusAppError("invalid_signature", "Ed25519 signature must be 64 bytes");
+  private static void verifyWalletSignature(
+      final SigningAlgorithm algorithm, final NexusSignableTransaction signable,
+      final NexusWalletSignature signature) {
+    if (!algorithm.getWireName().equals(signature.algorithm())) {
+      throw new NexusAppError("unsupported_signature_algorithm", "Wallet signature algorithm does not match the transaction authority");
     }
-  }
-
-  private static void validateEd25519SignatureForPayload(
-      final byte[] publicKey, final byte[] payloadBytes, final byte[] signature) {
-    final byte[] message = IrohaHash.prehash(payloadBytes);
-    final boolean verified;
-    try {
-      final Ed25519Signer verifier = new Ed25519Signer();
-      verifier.init(false, new Ed25519PublicKeyParameters(publicKey, 0));
-      verifier.update(message, 0, message.length);
-      verified = verifier.verifySignature(signature);
-    } catch (final RuntimeException ex) {
-      throw new NexusAppError(
-          "invalid_signature",
-          "Ed25519 signature does not verify for the signable payload",
-          ex);
-    }
-    if (!verified) {
-      throw new NexusAppError(
-          "invalid_signature", "Ed25519 signature does not verify for the signable payload");
+    if (signature.signature().length == 0 || !NativeSignerBridge.verifyDetached(
+        algorithm, signable.signingPublicKey(), IrohaHash.prehash(signable.payloadBytes()), signature.signature())) {
+      throw new NexusAppError("invalid_signature", "Wallet signature does not verify for this transaction payload and authority");
     }
   }
 

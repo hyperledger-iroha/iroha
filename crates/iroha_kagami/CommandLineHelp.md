@@ -853,7 +853,7 @@ Generate cryptographic key pairs and optional validator Proofs-of-Possession
 
 * `-a`, `--algorithm <ALGORITHM>` — An algorithm to use for the key-pair generation
 
-  Default value: `ed25519`
+  Default value: `ml-dsa`
 
   Possible values: `ed25519`, `secp256k1`, `ml-dsa`, `ml-dsa-87`, `aigis-sig2-sm3`, `gost3410-2012-256-paramset-a`, `gost3410-2012-256-paramset-b`, `gost3410-2012-256-paramset-c`, `gost3410-2012-512-paramset-a`, `gost3410-2012-512-paramset-b`, `bls_normal`, `bls_small`
 

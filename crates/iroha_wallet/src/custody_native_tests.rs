@@ -15,11 +15,21 @@ fn network() -> WalletNetwork {
 }
 
 #[test]
+fn native_wallet_reopens_explicit_ml_dsa_87_key() {
+    let temporary = tempfile::tempdir().unwrap();
+    let store = WalletStore::open(&temporary.path().join("wallets"), None).unwrap();
+    let pair = KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::MlDsa87).unwrap();
+    store.import_key_pair("pq87", &network(), &pair).unwrap();
+    assert_eq!(store.load_config("pq87").unwrap().key_pair, pair);
+}
+
+#[test]
 fn native_wallet_publication_and_reopen_preserve_one_owner() {
     let temporary = tempfile::tempdir().unwrap();
     let store = WalletStore::open(&temporary.path().join("wallets"), None).unwrap();
     let info = store.create("owner", &network()).unwrap();
     let config = store.load_config("owner").unwrap();
+    assert_eq!(config.key_pair.algorithm(), iroha_crypto::Algorithm::MlDsa);
     let secret = ExposedPrivateKey(config.key_pair.private_key().clone()).to_string();
     assert_eq!(info.public_key, config.key_pair.public_key().to_string());
     assert!(!json::to_json(&info).unwrap().contains(&secret));

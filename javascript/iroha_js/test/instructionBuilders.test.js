@@ -279,7 +279,7 @@ const ACCOUNT_SIGNATORY =
 const SEED_11_ED25519_PUBLIC_KEY_HEX =
   "D04AB232742BB4AB3A1368BD4615E4E6D0224AB71A016BAF8520A332C9778737";
 const ACCOUNT_PUBLIC_KEY = hexToBytes(ACCOUNT_SIGNATORY.slice(6));
-const ACCOUNT_ADDRESS = AccountAddress.fromAccount({ publicKey: ACCOUNT_PUBLIC_KEY,
+const ACCOUNT_ADDRESS = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ACCOUNT_PUBLIC_KEY,
 });
 const ACCOUNT_ID = ACCOUNT_ADDRESS.toI105(SORA_I105_DISCRIMINANT);
 const ACCOUNT_ID_INPUT = ACCOUNT_ID;
@@ -300,7 +300,7 @@ const RWA_ID_INPUT =
 const SAMPLE_PUBLIC_KEY = hexToBytes(
   "641297079357229F295938A4B5A333DE35069BF47B9D0704E45805713D13C201",
 );
-const SAMPLE_ACCOUNT_ADDRESS = AccountAddress.fromAccount({ publicKey: SAMPLE_PUBLIC_KEY,
+const SAMPLE_ACCOUNT_ADDRESS = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: SAMPLE_PUBLIC_KEY,
 });
 const SAMPLE_ACCOUNT_I105_LITERAL = SAMPLE_ACCOUNT_ADDRESS.toI105(SORA_I105_DISCRIMINANT);
 const SAMPLE_ACCOUNT_COMPRESSED_LITERAL = SAMPLE_ACCOUNT_ADDRESS.toI105(SORA_I105_DISCRIMINANT);
@@ -1312,7 +1312,7 @@ test("buildSetAssetDefinitionAliasInstruction supports clearing aliases", () => 
 const RELAY_ACCOUNT_ID = ACCOUNT_ID_CANONICAL;
 const THIRD_RELAY_ACCOUNT_ID = exportedNormalizeAccountId(
   AccountAddress.fromAccount({
-    publicKey: hexToBytes(SEED_11_ED25519_PUBLIC_KEY_HEX),
+    algorithm: "ed25519", publicKey: hexToBytes(SEED_11_ED25519_PUBLIC_KEY_HEX),
   }).toI105(SORA_I105_DISCRIMINANT),
 );
 const KAIGI_RELAY_PUBLIC_KEYS_HEX = Object.freeze([
@@ -1357,7 +1357,7 @@ function normalizedKaigiRelayHops() {
 function maximumKaigiRelayHops() {
   return KAIGI_RELAY_PUBLIC_KEYS_HEX.map((publicKey, index) => ({
     relayId: exportedNormalizeAccountId(
-      AccountAddress.fromAccount({ publicKey: hexToBytes(publicKey) }).toI105(
+      AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: hexToBytes(publicKey) }).toI105(
         SORA_I105_DISCRIMINANT,
       ),
     ),

@@ -2,7 +2,7 @@
 fn connect_open_rejects_identity_substitution_and_replayed_sequence() {
     let network_hash = Hash::new(b"connect-open-exact-network");
     let network_id = network_id_from_raw_bytes(network_hash.as_ref()).expect("network id");
-    let app_pk = [0x41u8; 32];
+    let app_pk = [0x41u8; 1184];
     let nonce = [0x51u8; 16];
     let sid = connect_sdk::derive_session_id(&network_id, &app_pk, &nonce);
     let mut out_ptr: *mut c_uchar = ptr::null_mut();
@@ -10,7 +10,7 @@ fn connect_open_rejects_identity_substitution_and_replayed_sequence() {
     {
         let mut call = |candidate_sid: &[u8; 32],
                         candidate_network: &[u8],
-                        candidate_app_pk: &[u8; 32],
+                        candidate_app_pk: &[u8; 1184],
                         candidate_nonce: &[u8; 16],
                         sequence: u64| unsafe {
             connect_norito_encode_control_open_ext(
@@ -112,10 +112,10 @@ fn connect_open_rejects_identity_substitution_and_replayed_sequence() {
 fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
     let network_hash = Hash::new(b"connect-approval-exact-network");
     let network_id = network_id_from_raw_bytes(network_hash.as_ref()).expect("network id");
-    let app_pk = [0x61u8; 32];
+    let app_pk = [0x61u8; 1184];
     let nonce = [0x62u8; 16];
     let sid = connect_sdk::derive_session_id(&network_id, &app_pk, &nonce);
-    let wallet_pk = [0x63u8; 32];
+    let wallet_ct = [0x63u8; 1088];
     let keypair =
         KeyPair::try_from_seed(vec![0x64u8; 32], Algorithm::Ed25519).expect("approval signer");
     let account = CString::new(AccountId::new(keypair.public_key().clone()).to_string())
@@ -133,8 +133,8 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             app_pk.len() as c_ulong,
             nonce.as_ptr(),
             nonce.len() as c_ulong,
-            wallet_pk.as_ptr(),
-            wallet_pk.len() as c_ulong,
+            wallet_ct.as_ptr(),
+            wallet_ct.len() as c_ulong,
             account.as_ptr(),
             account.as_bytes().len() as c_ulong,
             ptr::null(),
@@ -153,9 +153,9 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
     let algorithm = b"ed25519";
     let verify = |candidate_network: &[u8],
                   candidate_sid: &[u8; 32],
-                  candidate_app: &[u8; 32],
+                  candidate_app: &[u8; 1184],
                   candidate_nonce: &[u8; 16],
-                  candidate_wallet: &[u8; 32],
+                  candidate_wallet: &[u8; 1088],
                   candidate_account: &CString,
                   permissions: Option<&[u8]>,
                   relay: &[u8]| unsafe {
@@ -190,7 +190,7 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &sid,
             &app_pk,
             &nonce,
-            &wallet_pk,
+            &wallet_ct,
             &account,
             None,
             relay_token,
@@ -205,7 +205,7 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &sid,
             &app_pk,
             &substituted_nonce,
-            &wallet_pk,
+            &wallet_ct,
             &account,
             None,
             relay_token,
@@ -219,7 +219,7 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &sid,
             &app_pk,
             &nonce,
-            &wallet_pk,
+            &wallet_ct,
             &account,
             None,
             relay_token,
@@ -232,14 +232,14 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &sid,
             &app_pk,
             &nonce,
-            &wallet_pk,
+            &wallet_ct,
             &account,
             None,
             b"substituted-relay-token",
         ),
         ERR_CONNECT_APPROVAL
     );
-    let substituted_app = [0x71u8; 32];
+    let substituted_app = [0x71u8; 1184];
     let substituted_sid = connect_sdk::derive_session_id(&network_id, &substituted_app, &nonce);
     assert_eq!(
         verify(
@@ -247,14 +247,14 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &substituted_sid,
             &substituted_app,
             &nonce,
-            &wallet_pk,
+            &wallet_ct,
             &account,
             None,
             relay_token,
         ),
         ERR_CONNECT_APPROVAL
     );
-    let substituted_wallet = [0x72u8; 32];
+    let substituted_wallet = [0x72u8; 1088];
     assert_eq!(
         verify(
             network_hash.as_ref(),
@@ -279,7 +279,7 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &sid,
             &app_pk,
             &nonce,
-            &wallet_pk,
+            &wallet_ct,
             &substituted_account,
             None,
             relay_token,
@@ -293,7 +293,7 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &sid,
             &app_pk,
             &nonce,
-            &wallet_pk,
+            &wallet_ct,
             &account,
             Some(substituted_permissions),
             relay_token,

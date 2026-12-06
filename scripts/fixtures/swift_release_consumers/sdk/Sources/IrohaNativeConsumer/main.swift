@@ -61,15 +61,14 @@ func runNativeSmoke() throws {
     // Round-trip a real native Connect envelope, ciphertext frame and AEAD tag.
     let sessionID = Data(repeating: 0x3E, count: 32)
     let appKeys = try ConnectCrypto.generateKeyPair()
-    let walletKeys = try ConnectCrypto.generateKeyPair()
-    try require(appKeys.privateKey.count == 32 && appKeys.publicKey.count == 32,
+    try require(appKeys.privateKey.count == 2400 && appKeys.publicKey.count == 1184,
                 "Native Connect key generation returned invalid lengths.")
     try require(try ConnectCrypto.publicKey(fromPrivateKey: appKeys.privateKey) == appKeys.publicKey,
                 "Native Connect public-key derivation disagreed with key generation.")
-    let appDirections = try ConnectCrypto.deriveDirectionKeys(
-        localPrivateKey: appKeys.privateKey, peerPublicKey: walletKeys.publicKey, sessionID: sessionID)
-    let walletDirections = try ConnectCrypto.deriveDirectionKeys(
-        localPrivateKey: walletKeys.privateKey, peerPublicKey: appKeys.publicKey, sessionID: sessionID)
+    let wallet = try ConnectCrypto.encapsulate(appPublicKey: appKeys.publicKey, sessionID: sessionID)
+    let walletDirections = wallet.keys
+    let appDirections = try ConnectCrypto.decapsulate(privateKey: appKeys.privateKey,
+                                                      walletCiphertext: wallet.walletCiphertext, sessionID: sessionID)
     try require(appDirections.appToWallet == walletDirections.appToWallet
                 && appDirections.walletToApp == walletDirections.walletToApp
                 && appDirections.appToWallet != appDirections.walletToApp
@@ -77,8 +76,7 @@ func runNativeSmoke() throws {
                 "Native Connect peers did not agree on distinct directional keys.")
     let zeroPeerRejected: Bool
     do {
-        _ = try ConnectCrypto.deriveDirectionKeys(localPrivateKey: appKeys.privateKey,
-            peerPublicKey: Data(repeating: 0, count: 32), sessionID: sessionID)
+        _ = try ConnectCrypto.encapsulate(appPublicKey: Data(repeating: 0, count: 1184), sessionID: sessionID)
         zeroPeerRejected = false
     } catch {
         zeroPeerRejected = true

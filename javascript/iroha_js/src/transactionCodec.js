@@ -1,7 +1,11 @@
+import {
+  connectSignatureLength, connectSignatureSuite, connectSignatureTag, verifyConnectSignature,
+  MAX_ACCOUNT_PUBLIC_KEY_BYTES, MAX_ACCOUNT_SIGNATURE_BYTES, MAX_SIGNED_ENVELOPE_OVERHEAD,
+} from "./connectApproval.js";
+import { getCurveEntryById, getCurveEntryByAlgorithm } from "./curveRegistry.js";
 import { Buffer } from "buffer";
 import {
   BASE58_ALPHABET_TEXT,
-  ED25519_ALGORITHM,
   HEX_ENCODING,
   JS_TYPE_BIGINT,
   JS_TYPE_NUMBER,
@@ -10,9 +14,9 @@ import {
   UTF8_ENCODING,
 } from "./commonLiterals.js";
 import { blake3 } from "@noble/hashes/blake3.js";
-import { AccountAddress } from "./address.js";
+import { AccountAddress, validatePublicKeyForCurve } from "./address.js";
 import { blake2b256 } from "./blake2b.js";
-import { assertValidEd25519PublicKey, verifyEd25519Strict as verifyEd25519 } from "./ed25519Strict.js";
+import { assertValidEd25519PublicKey } from "./ed25519Strict.js";
 import { crc64Xz } from "./crc64Xz.js";
 import { getNoritoWireLayout, withNoritoWireLayout } from "./noritoValueCodecs.js";
 import { parseCanonicalContractAddress } from "./contractAddress.js";
@@ -99,7 +103,7 @@ const INVALID_BYTES = "invalid_bytes";
 const INVALID_INTEGER = "invalid_integer";
 const INVALID_ACCOUNT = "invalid_account";
 const SIGNABLE_PAYLOAD_HASH_MISMATCH_MESSAGE = ("signable.payloadHashHex " + TEXT_DOES_NOT_MATCH + "payloadBytes");
-const SIGNABLE_ALGORITHM_MESSAGE = "signable.signatureAlgorithm must be ed25519";
+const SIGNABLE_ALGORITHM_MESSAGE = "signable.signatureAlgorithm must match its authority";
 const SIGNABLE_NETWORK_ID_CONTEXT = "signable.networkId";
 const SIGNABLE_PUBLIC_KEY_CONTEXT = "signable.signingPublicKey";
 const PROOF_ATTACHMENT_UNSUPPORTED_MESSAGE = (TEXT_TRANSACTION_PAYLOAD_2 + "proof attachments are not supported by the browser codec");
@@ -107,11 +111,10 @@ const APPROVED_SIGNER_MISMATCH_MESSAGE = (TEXT_SIGNABLE_SIGNING_PUBLIC_KEY + TEX
 const SIGNABLE_PAYLOAD_HASH_CONTEXT = "signable.payloadHashHex";
 const SIGNABLE_PAYLOAD_BYTES_CONTEXT = "signable.payloadBytes";
 const APPROVED_AUTHORITY_MISMATCH_MESSAGE = ("signable.authority " + TEXT_DOES_NOT_MATCH + "the expected approved authority");
-const SIGNATURE_VERIFY_MESSAGE = "Ed25519 signature does not verify over the Iroha payload hash";
+const SIGNATURE_VERIFY_MESSAGE = "signature does not verify over the Iroha payload hash";
 const SIGNABLE_CONTROLLER_MISMATCH_MESSAGE = (TEXT_SIGNABLE_SIGNING_PUBLIC_KEY + "does not control " + TEXT_SIGNABLE_AUTHORITY);
 const PUBLIC_KEY_ARGUMENT_MISMATCH_MESSAGE = (TEXT_SIGNABLE_SIGNING_PUBLIC_KEY + TEXT_DOES_NOT_MATCH + "signingPublicKey");
 const ARGUMENT_CONTROLLER_MISMATCH_MESSAGE = ("signingPublicKey does not control " + TEXT_SIGNABLE_AUTHORITY);
-const SIGNABLE_PUBLIC_KEY_LENGTH_MESSAGE = (TEXT_SIGNABLE_SIGNING_PUBLIC_KEY + TEXT_MUST_BE_EXACTLY_32_BYTES);
 const SIGNABLE_AUTHORITY_PAYLOAD_MISMATCH_MESSAGE = ("signable.authority " + TEXT_DOES_NOT_MATCH + "payloadBytes");
 const UINT32_MAX = 0xffff_ffffn;
 const UINT64_MAX = 0xffff_ffff_ffff_ffffn;
@@ -122,14 +125,14 @@ const MAX_METADATA_NODES = 4096;
 const MAX_METADATA_KEY_BYTES = 255;
 const MAX_PAYLOAD_BYTES = 1024 * 1024;
 const MAX_EXECUTION_PAYLOAD_BYTES = EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1;
-const MAX_EXECUTION_SIGNED_TRANSACTION_BYTES = MAX_EXECUTION_PAYLOAD_BYTES + 4096;
+const MAX_EXECUTION_SIGNED_TRANSACTION_BYTES = MAX_EXECUTION_PAYLOAD_BYTES + MAX_SIGNED_ENVELOPE_OVERHEAD;
 const LARGE_EXECUTION_WIRE_IDS = new Set([
   "iroha.instruction.v1::game::SettleGameSessionV1",
   "iroha.instruction.v1::game::VerifyExecutionProofV1",
 ]);
 const MAX_VERIFYING_KEY_DRAFT_PAYLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_VERIFYING_KEY_DRAFT_INSTRUCTION_FIELDS = 256;
-const MAX_SIGNED_TRANSACTION_BYTES = MAX_PAYLOAD_BYTES + 4096;
+const MAX_SIGNED_TRANSACTION_BYTES = MAX_PAYLOAD_BYTES + MAX_SIGNED_ENVELOPE_OVERHEAD;
 const MAX_NUMERIC_SCALE = 28;
 // Rust BigInt permits at most 64 signed two's-complement bytes. Transfers are
 // positive, so the interoperable upper bound is 2^511 - 1, not 2^512 - 1.
@@ -482,7 +485,7 @@ function normalizeNetworkPrefix(value, context) {
 }
 
 function accountInfo(value, context, expectedDiscriminant) {
-  const literal = exactString(value, context, { maxBytes: 512 });
+  const literal = exactString(value, context, { maxBytes: 32 * 1024 });
   let parsed;
   try {
     parsed = AccountAddress.parseEncoded(literal, expectedDiscriminant);
@@ -503,18 +506,12 @@ function accountInfo(value, context, expectedDiscriminant) {
     fail(INVALID_ACCOUNT, `${context} must use its exact${TEXT_CANONICAL}I105 form`);
   }
   const controller = parsed.address.controllerInfo();
-  if (
-    !controller ||
-    controller.tag !== 0 ||
-    controller.curve !== 1 ||
-    controller.publicKey?.length !== 32
-  ) {
-    fail(
-      UNSUPPORTED_AUTHORITY,
-      `${context} must be a single-key Ed25519 I105 account`,
-    );
+  const algorithm = getCurveEntryById(controller?.curve)?.algorithm;
+  if (controller?.tag !== 0 || !algorithm) {
+    fail(UNSUPPORTED_AUTHORITY, `${context} must be a registered single-key I105 account`);
   }
   return {
+    algorithm,
     literal,
     discriminant,
     publicKey: Buffer.from(controller.publicKey),
@@ -605,7 +602,7 @@ function normalizeFeeProgramName(value, context) {
 }
 
 function normalizeFeeProgramId(value, authority, context) {
-  const literal = exactString(value, context, { maxBytes: 1024 });
+  const literal = exactString(value, context, { maxBytes: 33 * 1024 });
   const separator = literal.indexOf("/");
   if (separator <= 0 || separator === literal.length - 1) {
     fail(
@@ -1070,7 +1067,7 @@ function constVecBytes(bytes) {
 function accountArchive(info) {
   return Buffer.concat([
     enumTag(0),
-    field(constVecBytes(Buffer.concat([Buffer.of(0), info.publicKey]))),
+    field(constVecBytes(Buffer.concat([Buffer.of(connectSignatureTag(info.algorithm)), info.publicKey]))),
   ]);
 }
 
@@ -1302,7 +1299,7 @@ function normalizeTransferInput(input) {
   const sourceLiteral = exactString(
     input.sourceAssetHoldingId ?? input.sourceAssetId,
     "sourceAssetHoldingId",
-    { maxBytes: 1024 },
+    { maxBytes: 33 * 1024 },
   );
   const sourceParts = sourceLiteral.split("#");
   if (sourceParts.length < 2 || sourceParts.length > 3) {
@@ -1694,12 +1691,13 @@ function validateNetworkTransactionDomainArchive(payload, context) {
   return networkId;
 }
 
-function validateConstVecBytes(payload, context, expectedLength) {
+function validateConstVecBytes(payload, context, maximum) {
   const reader = new Reader(payload, context);
   const count = reader.readCount("count");
-  if (count !== BigInt(expectedLength)) {
-    fail(MALFORMED_PAYLOAD, `${context}${TEXT_MUST_CONTAIN}${expectedLength} bytes`);
+  if (count === 0n || count > BigInt(maximum)) {
+    fail(MALFORMED_PAYLOAD, `${context} must contain between 1 and ${maximum} bytes`);
   }
+  const expectedLength = Number(count);
   if (getNoritoWireLayout() === "dense") {
     const output = reader.readBytes(expectedLength, "bytes");
     reader.assertEof();
@@ -1725,21 +1723,27 @@ function validateAccountArchive(payload, context) {
   const controller = validateConstVecBytes(
     reader.readField("controller"),
     `${context}.controller`,
-    33,
+    MAX_ACCOUNT_PUBLIC_KEY_BYTES + 1,
   );
   reader.assertEof();
-  if (controller[0] !== 0) {
-    fail(UNSUPPORTED_ALGORITHM, `${context} must use Ed25519 algorithm tag 0`);
+  let algorithm;
+  try {
+    algorithm = connectSignatureSuite(controller[0]).algorithm;
+  } catch {
+    fail(UNSUPPORTED_ALGORITHM, `${context} has an unknown account algorithm tag`);
   }
   const publicKey = controller.subarray(1);
-  // Same acceptance set as Iroha's Ed25519 key admission (canonical, prime-order,
-  // not small-order), in pure JavaScript so browsers can admit signed originals.
   try {
-    assertValidEd25519PublicKey(publicKey);
+    if (algorithm === "ed25519") {
+      assertValidEd25519PublicKey(publicKey);
+    } else {
+      if (algorithm === "sm2" && publicKey.length === 65) throw new Error("missing SM2 distinguished ID");
+      validatePublicKeyForCurve(getCurveEntryByAlgorithm(algorithm).id, publicKey, context);
+    }
   } catch (error) {
-    fail(INVALID_PUBLIC_KEY, `${context} contains an invalid Ed25519 key: ${error.message}`);
+    fail(INVALID_PUBLIC_KEY, `${context} contains an invalid ${algorithm} key: ${error.message}`);
   }
-  return Buffer.from(publicKey);
+  return controller;
 }
 
 function validateFixedByteArchive(payload, length, context) {
@@ -2403,7 +2407,7 @@ function validateTransactionPayloadEnvelope(
     );
   }
   reader.assertEof();
-  return assertedAuthority ?? { publicKey: authorityPublicKey };
+  return assertedAuthority ?? { algorithm: connectSignatureSuite(authorityPublicKey[0]).algorithm, publicKey: authorityPublicKey.subarray(1) };
 }
 
 /**
@@ -2698,13 +2702,14 @@ export function decodeCanonicalVerifyingKeyTransactionPayload(
   return verifyingKeys[variant];
 }
 
-function normalizeSignature(signature) {
+function normalizeSignature(signature, expectedAlgorithm) {
+  const maxBytes = connectSignatureLength(expectedAlgorithm);
   if (
     Buffer.isBuffer(signature) ||
     ArrayBuffer.isView(signature) ||
     signature instanceof ArrayBuffer
   ) {
-    return bytes(signature, FIELD_SIGNATURE, { maxBytes: 64 });
+    return bytes(signature, FIELD_SIGNATURE, { maxBytes });
   }
   signature = snapshotAllowedFields(signature, SIGNATURE_FIELDS, FIELD_SIGNATURE);
   if (signature.algorithm !== undefined && signature.alg !== undefined) {
@@ -2719,14 +2724,14 @@ function normalizeSignature(signature) {
       "signature must provide exactly one of signature, bytes, or payload",
     );
   }
-  const algorithm = signature.algorithm ?? signature.alg ?? ED25519_ALGORITHM;
-  if (algorithm !== ED25519_ALGORITHM && algorithm !== 0) {
-    fail(UNSUPPORTED_ALGORITHM, "only Ed25519 transaction signatures are supported");
+  const algorithm = signature.algorithm ?? signature.alg ?? expectedAlgorithm;
+  if (algorithm !== expectedAlgorithm) {
+    fail(UNSUPPORTED_ALGORITHM, "signature algorithm must match the transaction authority");
   }
   return bytes(
     signature.signature ?? signature.bytes ?? signature.payload,
     "signature.signature",
-    { hex: true, maxBytes: 64 },
+    { hex: true, maxBytes },
   );
 }
 
@@ -2746,7 +2751,7 @@ function transactionHashFromPayload(payload) {
  * Build one canonical transparent `Transfer::Asset` transaction payload.
  *
  * The returned bare adaptive-Norito bytes are the bytes hashed and presented
- * to an external Ed25519 signer. Delegated, multisig, and non-Ed25519 transfers
+ * to the single-key account controller. Delegated and multisig transfers
  * are intentionally outside this narrow browser surface.
  *
  * @param {object} input
@@ -2866,7 +2871,7 @@ function transactionPayloadHashHexWithLayout(payloadBytes, networkPrefix) {
  * @param {object} signable
  * @param {{networkId?: import("./networkId.js").NetworkId | null, authority?: string | null, signingPublicKey?: ArrayBufferView | ArrayBuffer | Buffer | string | null}} constraints
  * @param {{layout?: "current" | "dense"}} [options] Declared bare payload layout.
- * @returns {{networkId: import("./networkId.js").NetworkId, payloadBytes: Buffer, payloadHashHex: string, authority: string, signingPublicKey: Buffer, signatureAlgorithm: ED25519_ALGORITHM}}
+ * @returns {{networkId: import("./networkId.js").NetworkId, payloadBytes: Buffer, payloadHashHex: string, authority: string, signingPublicKey: Buffer, signatureAlgorithm: string}}
  */
 export function validateBrowserTransferSignable(signable, constraints = {}, options = {}) {
   return withBrowserWireOptions(options, false, () => validateBrowserTransactionSignable(
@@ -2887,14 +2892,6 @@ function validateBrowserTransactionSignable(
     SIGNABLE_CONSTRAINT_FIELDS,
     "signable constraints",
   );
-  if (
-    signable.signatureAlgorithm !== undefined &&
-    signable.signatureAlgorithm !== ED25519_ALGORITHM &&
-    signable.signatureAlgorithm !== "0" &&
-    signable.signatureAlgorithm !== 0
-  ) {
-    fail(UNSUPPORTED_ALGORITHM, SIGNABLE_ALGORITHM_MESSAGE);
-  }
   const payload = bytes(signable.payloadBytes, SIGNABLE_PAYLOAD_BYTES_CONTEXT, {
     maxBytes: MAX_EXECUTION_PAYLOAD_BYTES,
   });
@@ -2903,7 +2900,7 @@ function validateBrowserTransactionSignable(
     SIGNABLE_NETWORK_ID_CONTEXT,
   );
   const authorityLiteral = exactString(signable.authority, TEXT_SIGNABLE_AUTHORITY, {
-    maxBytes: 512,
+    maxBytes: 32 * 1024,
   });
   const authority = validatePayload(
     payload,
@@ -2911,6 +2908,9 @@ function validateBrowserTransactionSignable(
     expectedNetworkId,
     signable.networkPrefix,
   );
+  if (signable.signatureAlgorithm !== undefined && signable.signatureAlgorithm !== authority.algorithm) {
+    fail(UNSUPPORTED_ALGORITHM, SIGNABLE_ALGORITHM_MESSAGE);
+  }
   const payloadHashHex = irohaHash(payload).toString(HEX_ENCODING);
   const assertedPayloadHashHex = exactHashHex(
     signable.payloadHashHex,
@@ -2922,10 +2922,10 @@ function validateBrowserTransactionSignable(
   const signingPublicKey = bytes(
     signable.signingPublicKey,
     SIGNABLE_PUBLIC_KEY_CONTEXT,
-    { hex: true, maxBytes: 32 },
+    { hex: true, maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
   );
-  if (signingPublicKey.length !== 32) {
-    fail(INVALID_PUBLIC_KEY, SIGNABLE_PUBLIC_KEY_LENGTH_MESSAGE);
+  if (signingPublicKey.length !== authority.publicKey.length) {
+    fail(INVALID_PUBLIC_KEY, "signable.signingPublicKey length does not match its controller");
   }
   if (!signingPublicKey.equals(authority.publicKey)) {
     fail(
@@ -2967,9 +2967,9 @@ function validateBrowserTransactionSignable(
     const expectedPublicKey = bytes(
       constraints.signingPublicKey,
       "signable constraints.signingPublicKey",
-      { hex: true, maxBytes: 32 },
+      { hex: true, maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
     );
-    if (expectedPublicKey.length !== 32 || !expectedPublicKey.equals(signingPublicKey)) {
+    if (expectedPublicKey.length !== authority.publicKey.length || !expectedPublicKey.equals(signingPublicKey)) {
       fail(
         AUTHORITY_MISMATCH,
         APPROVED_SIGNER_MISMATCH_MESSAGE,
@@ -2983,7 +2983,7 @@ function validateBrowserTransactionSignable(
     payloadHashHex,
     authority: authorityLiteral,
     signingPublicKey,
-    signatureAlgorithm: ED25519_ALGORITHM,
+    signatureAlgorithm: authority.algorithm,
   });
 }
 
@@ -3033,13 +3033,6 @@ function finalizeBrowserTransaction(
   format = "versioned",
 ) {
   signable = snapshotAllowedFields(signable, SIGNABLE_FIELDS, "signable");
-  if (
-    signable.signatureAlgorithm !== undefined &&
-    signable.signatureAlgorithm !== ED25519_ALGORITHM &&
-    signable.signatureAlgorithm !== 0
-  ) {
-    fail(UNSUPPORTED_ALGORITHM, SIGNABLE_ALGORITHM_MESSAGE);
-  }
   const payload = bytes(signable.payloadBytes, SIGNABLE_PAYLOAD_BYTES_CONTEXT, {
     maxBytes: MAX_EXECUTION_PAYLOAD_BYTES,
   });
@@ -3053,20 +3046,23 @@ function finalizeBrowserTransaction(
     expectedNetworkId,
     signable.networkPrefix,
   );
+  if (signable.signatureAlgorithm !== undefined && signable.signatureAlgorithm !== authority.algorithm) {
+    fail(UNSUPPORTED_ALGORITHM, SIGNABLE_ALGORITHM_MESSAGE);
+  }
   const publicKey = bytes(signingPublicKey, FIELD_SIGNING_PUBLIC_KEY, {
     hex: true,
-    maxBytes: 32,
+    maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES,
   });
-  if (publicKey.length !== 32) {
-    fail(INVALID_PUBLIC_KEY, ("signingPublicKey " + TEXT_MUST_BE_EXACTLY_32_BYTES));
+  if (publicKey.length !== authority.publicKey.length) {
+    fail(INVALID_PUBLIC_KEY, "signingPublicKey length does not match its controller");
   }
   if (signable.signingPublicKey != null) {
     const assertedPublicKey = bytes(
       signable.signingPublicKey,
       SIGNABLE_PUBLIC_KEY_CONTEXT,
-      { hex: true, maxBytes: 32 },
+      { hex: true, maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
     );
-    if (assertedPublicKey.length !== 32 || !assertedPublicKey.equals(publicKey)) {
+    if (assertedPublicKey.length !== authority.publicKey.length || !assertedPublicKey.equals(publicKey)) {
       fail(
         AUTHORITY_MISMATCH,
         PUBLIC_KEY_ARGUMENT_MISMATCH_MESSAGE,
@@ -3083,13 +3079,13 @@ function finalizeBrowserTransaction(
       fail(PAYLOAD_HASH_MISMATCH, SIGNABLE_PAYLOAD_HASH_MISMATCH_MESSAGE);
     }
   }
-  const signatureBytes = normalizeSignature(signature);
-  if (signatureBytes.length !== 64) {
-    fail(INVALID_SIGNATURE, "Ed25519 signature must be exactly 64 bytes");
+  const signatureBytes = normalizeSignature(signature, authority.algorithm);
+  if (signatureBytes.length !== connectSignatureLength(authority.algorithm)) {
+    fail(INVALID_SIGNATURE, "signature length does not match the authority algorithm");
   }
   let verified = false;
   try {
-    verified = verifyEd25519(payloadHash, signatureBytes, publicKey);
+    verified = verifyConnectSignature(connectSignatureTag(authority.algorithm), signatureBytes, payloadHash, publicKey);
   } catch {
     verified = false;
   }
@@ -3168,14 +3164,13 @@ function signedTransactionPayload(signedTransaction, format = "versioned") {
   const rawSignature = validateConstVecBytes(
     signatureValue.readField("payload"),
     "signed transaction.signature.payload",
-    64,
+    MAX_ACCOUNT_SIGNATURE_BYTES,
   );
   signatureValue.assertEof();
   const payload = reader.readField("payload");
   const multisig = reader.readField("multisigSignatures");
   reader.assertEof();
   if (
-    rawSignature.length !== 64 ||
     !multisig.equals(Buffer.of(0)) ||
     payload.length === 0 ||
     payload.length > MAX_EXECUTION_PAYLOAD_BYTES
@@ -3184,6 +3179,12 @@ function signedTransactionPayload(signedTransaction, format = "versioned") {
       MALFORMED_SIGNED_TRANSACTION,
       "signedTransaction is not a supported single-signature external transaction",
     );
+  }
+  const fields = new Reader(payload, "transaction payload");
+  fields.readField("domain");
+  const controller = validateAccountArchive(fields.readField(FIELD_AUTHORITY), "transaction payload.authority");
+  if (rawSignature.length !== connectSignatureSuite(controller[0]).signatureLength) {
+    fail(MALFORMED_SIGNED_TRANSACTION, "signed transaction signature length does not match its controller");
   }
   return payload;
 }

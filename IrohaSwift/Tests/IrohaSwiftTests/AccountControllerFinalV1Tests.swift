@@ -25,9 +25,9 @@ final class AccountControllerFinalV1Tests: XCTestCase {
   func testPublicAccountConstructionRequiresNativeAdmission() throws {
     let key = try keys(1)[0]
     if NoritoNativeBridge.shared.isAccountAddressCodecAvailable {
-      XCTAssertNoThrow(try AccountAddress.fromAccount(publicKey: key))
+      XCTAssertNoThrow(try AccountAddress.fromAccount(publicKey: key, algorithm: "ed25519"))
     } else {
-      XCTAssertThrowsError(try AccountAddress.fromAccount(publicKey: key)) { error in
+      XCTAssertThrowsError(try AccountAddress.fromAccount(publicKey: key, algorithm: "ed25519")) { error in
         XCTAssertEqual(error as? AccountAddressError, .nativeBridgeUnavailable)
       }
       XCTAssertThrowsError(try MultisigPolicyBuilder().setThreshold(1)
@@ -108,7 +108,7 @@ final class AccountControllerFinalV1Tests: XCTestCase {
   }
 
   func testAccountEncodingAlwaysRequiresCanonicalController() throws {
-    let address = try AccountAddress.fromAccount(publicKey: keys(1)[0])
+    let address = try AccountAddress.fromAccount(publicKey: keys(1)[0], algorithm: "ed25519")
     let literal = try address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
     XCTAssertEqual(try CanonicalNorito.encodeAccountId(literal), try address.noritoAccountControllerPayload())
     for invalid in ["alice", "alice@wonderland.sora", "0x1234", literal + " ", " " + literal] {

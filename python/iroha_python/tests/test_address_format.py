@@ -581,7 +581,7 @@ def test_asset_holders_query_percent_encodes_the_definition_selector() -> None:
 
 
 def test_i105_roundtrip_uses_halfwidth_iroha_poem_alphabet() -> None:
-    address = AccountAddress.from_account(public_key=CANONICAL_ED25519_PUBLIC_KEY)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=CANONICAL_ED25519_PUBLIC_KEY)
     literal = address.to_i105(0x02F1)
 
     parsed = AccountAddress.parse_encoded(literal, expected_discriminant=0x02F1)
@@ -650,6 +650,7 @@ def test_account_address_rejects_confusable_signing_algorithm_aliases(algorithm:
 
 def test_mldsa_account_address_uses_extended_protocol_key_encoding() -> None:
     public_key = bytes([0xA5]) * 1_952
+    assert AccountAddress.from_account(public_key=public_key) == AccountAddress.from_account(public_key=public_key, algorithm="ml-dsa")
     for algorithm in ("mldsa", "ML-DSA-65", "ML_DSA_65", "ML_DSA-65"):
         address = AccountAddress.from_account(
             public_key=public_key,
@@ -687,7 +688,7 @@ def test_aigis_account_address_roundtrip_and_rounded_key_bounds() -> None:
 
 def test_account_address_rejects_reserved_headers_and_class_mismatches() -> None:
     compact_single = AccountAddress.from_account(
-        public_key=bytes.fromhex(
+        algorithm="ed25519", public_key=bytes.fromhex(
             "0b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d"
         )
     ).canonical_bytes()
@@ -723,7 +724,7 @@ def test_account_address_rejects_reserved_headers_and_class_mismatches() -> None
                 norm_version=1,
             ),
             controller=AccountAddress.from_account(
-                public_key=CANONICAL_ED25519_PUBLIC_KEY
+                algorithm="ed25519", public_key=CANONICAL_ED25519_PUBLIC_KEY
             ).controller,
         )
 
@@ -757,7 +758,7 @@ def test_account_address_rejects_noncanonical_short_extended_controller() -> Non
 def test_account_identity_constructors_expose_only_the_domainless_api() -> None:
     key_pair = derive_ed25519_keypair_from_seed(b"domainless account identity")
     public_key = key_pair.public_key
-    address = AccountAddress.from_account(public_key=public_key)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=public_key)
     expected = address.to_i105(0x0171)
 
     assert ed25519_public_key_account_id(public_key, discriminant=0x0171) == expected
@@ -767,7 +768,7 @@ def test_account_identity_constructors_expose_only_the_domainless_api() -> None:
     assert not hasattr(address, "domain")
 
     with pytest.raises(TypeError):
-        AccountAddress.from_account(  # type: ignore[call-arg]
+        AccountAddress.from_account(  algorithm="ed25519", # type: ignore[call-arg]
             domain="wonderland",
             public_key=public_key,
         )
@@ -782,7 +783,7 @@ def test_account_identity_constructors_expose_only_the_domainless_api() -> None:
 
 
 def test_i105_parse_without_expected_discriminant_accepts_literal_prefix() -> None:
-    address = AccountAddress.from_account(public_key=CANONICAL_ED25519_PUBLIC_KEY)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=CANONICAL_ED25519_PUBLIC_KEY)
     literal = address.to_i105(0x0171)
 
     parsed = AccountAddress.parse_encoded(literal)
@@ -795,7 +796,7 @@ def test_i105_parse_without_expected_discriminant_accepts_literal_prefix() -> No
 
 
 def test_i105_numeric_discriminant_must_fit_u16() -> None:
-    address = AccountAddress.from_account(public_key=CANONICAL_ED25519_PUBLIC_KEY)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=CANONICAL_ED25519_PUBLIC_KEY)
     valid = address.to_i105(0xFFFF)
     payload = address.to_i105(0x02F1).removeprefix("sora")
 
@@ -810,7 +811,7 @@ def test_i105_numeric_discriminant_must_fit_u16() -> None:
 
 
 def test_i105_rejects_fullwidth_sentinel_literal() -> None:
-    address = AccountAddress.from_account(public_key=CANONICAL_ED25519_PUBLIC_KEY)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=CANONICAL_ED25519_PUBLIC_KEY)
     literal = address.to_i105(0x02F1)
     noncanonical = literal.replace("sora", "ｓｏｒａ", 1)
 
@@ -819,7 +820,7 @@ def test_i105_rejects_fullwidth_sentinel_literal() -> None:
 
 
 def test_i105_rejects_noncanonical_fullwidth_kana_payload() -> None:
-    address = AccountAddress.from_account(public_key=CANONICAL_ED25519_PUBLIC_KEY)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=CANONICAL_ED25519_PUBLIC_KEY)
     literal = address.to_i105(0x02F1)
     noncanonical = literal
     for halfwidth, fullwidth in (("ﾛ", "ロ"), ("ﾊ", "ハ"), ("ﾆ", "ニ"), ("ﾎ", "ホ")):

@@ -12273,7 +12273,7 @@ export function encodeSignedTransaction(
   networkPrefix: number,
   options?: SignedTransactionCodecOptions,
 ): Buffer;
-/** Sign a payload for the pinned network, preserving the selected bare/framed format. */
+/** Sign a payload with its single-key authority’s private key, preserving the pinned network and selected format. */
 export function signTransactionPayload(
   networkId: NetworkId,
   payloadBytes: Buffer | ArrayBuffer | ArrayBufferView,
@@ -12315,6 +12315,7 @@ export function hashInstructionBatch(
   options?: { encoding?: BufferEncoding | "buffer" },
 ): string | Buffer;
 
+/** Re-sign a transaction with its single-key authority’s private key. */
 export function resignSignedTransaction(
   networkId: NetworkId,
   signedTransaction: Buffer | ArrayBuffer | ArrayBufferView,
@@ -12372,7 +12373,7 @@ export function quoteAndSignTransaction(
 >;
 
 /**
- * Exact 32 bytes an external wallet Ed25519-signs for one canonical payload
+ * Exact 32 bytes an external wallet signs for one canonical payload
  * (`HashOf<TransactionPayload>`).
  */
 export function transactionPayloadSigningHash(
@@ -12380,7 +12381,7 @@ export function transactionPayloadSigningHash(
   options?: TransactionPayloadCodecOptions,
 ): Buffer;
 
-/** Attach an external Ed25519 signature to bare payload bytes; options select signed output framing. */
+/** Attach an external account signature to bare payload bytes; options select signed output framing. */
 export function finalizeSignedTransaction(input: {
   networkId: NetworkId;
   payloadBytes: Buffer | ArrayBuffer | ArrayBufferView;

@@ -44,7 +44,7 @@ clap = { version = "4.5.51", features = ["derive"] }
 hex = { workspace = true, features = ["alloc"] }
 norito = { workspace = true, default-features = false, features = ["node-codec"] }
 base64 = { workspace = true }
-quinn = "0.11.12"
+quinn = { workspace = true, features = ["bloom", "log", "platform-verifier"] }
 rustls = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "net", "io-util", "sync"] }

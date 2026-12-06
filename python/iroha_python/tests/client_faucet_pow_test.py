@@ -13,7 +13,7 @@ NETWORK_ID = NetworkId.from_bytes(bytes([0xA5]) * 32)
 
 def _faucet_account_id(chain_discriminant: int = 753) -> str:
     return AccountAddress.from_account(
-        public_key=Ed25519KeyPair.from_private_key(bytes(range(32))).public_key,
+        algorithm="ed25519", public_key=Ed25519KeyPair.from_private_key(bytes(range(32))).public_key,
     ).to_i105(chain_discriminant)
 
 

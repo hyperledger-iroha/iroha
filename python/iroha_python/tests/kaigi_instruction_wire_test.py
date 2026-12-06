@@ -449,7 +449,7 @@ def test_relay_manifest_and_hpke_key_v1_boundaries() -> None:
     assert KAIGI_RELAY_MANIFEST_MAX_HOPS_V1 == 8
     assert KAIGI_RELAY_HPKE_PUBLIC_KEY_MAX_BYTES_V1 == 4_096
     accounts = tuple(
-        AccountAddress.from_account(public_key=bytes.fromhex(public_key)).to_i105()
+        AccountAddress.from_account(algorithm="ed25519", public_key=bytes.fromhex(public_key)).to_i105()
         for public_key in _RELAY_PUBLIC_KEYS_HEX
     )
     hops = tuple(

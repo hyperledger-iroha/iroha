@@ -320,23 +320,8 @@ public final class ConnectFrameCodec {
   public static byte[] encodeOpenFrame(
       final byte[] sessionId, final byte[] appPublicKey, final NetworkId networkId)
       throws ConnectProtocolException {
-    final byte[] appPkField = encodeField(appPublicKey, FIXED_ARRAY_U8_32, "open.app_pk");
-    final byte[] appMetaField =
-        encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "open.app_meta");
-    final byte[] constraintsField =
-        encodeField(new Constraints(networkId), CONSTRAINTS_ADAPTER, "open.constraints");
-    final byte[] permissionsField =
-        encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "open.permissions");
-
-    final ByteArrayOutputStream body = new ByteArrayOutputStream();
-    writeLengthPrefixed(body, appPkField);
-    writeLengthPrefixed(body, appMetaField);
-    writeLengthPrefixed(body, constraintsField);
-    writeLengthPrefixed(body, permissionsField);
-
-    final byte[] controlPayload = wrapTaggedPayload(CONTROL_OPEN, body.toByteArray());
-    final byte[] kindPayload = wrapTaggedPayload(FRAME_KIND_CONTROL, controlPayload);
-    return encodeFrame(sessionId, ConnectDirection.APP_TO_WALLET, 1L, kindPayload);
+    return ConnectCrypto.checked(() -> org.hyperledger.iroha.sdk.connect.ConnectFrameCodec.encodeOpenFrame(
+        sessionId, appPublicKey, org.hyperledger.iroha.sdk.core.model.NetworkId.fromBytes(networkId.bytes())));
   }
 
   private static final TypeAdapter<WalletSignature> WALLET_SIGNATURE_ADAPTER =
@@ -491,30 +476,12 @@ public final class ConnectFrameCodec {
   public static byte[] encodeApproveFrame(
       final byte[] sessionId,
       final long sequence,
-      final byte[] walletPublicKey,
+      final byte[] walletCiphertext,
       final String accountId,
       final byte[] walletSignature)
       throws ConnectProtocolException {
-    if (accountId == null || accountId.trim().isEmpty()) {
-      throw new ConnectProtocolException("accountId must not be blank");
-    }
-    final byte[] walletPkField = encodeField(walletPublicKey, FIXED_ARRAY_U8_32, "wallet_pk");
-    final byte[] accountField = encodeField(accountId, STRING, "account_id");
-    final byte[] permissionsField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "permissions");
-    final byte[] proofField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "proof");
-    final WalletSignature signature = new WalletSignature(0, walletSignature);
-    final byte[] signatureField = encodeField(signature, WALLET_SIGNATURE_ADAPTER, "wallet_signature");
-
-    final ByteArrayOutputStream body = new ByteArrayOutputStream();
-    writeLengthPrefixed(body, walletPkField);
-    writeLengthPrefixed(body, accountField);
-    writeLengthPrefixed(body, permissionsField);
-    writeLengthPrefixed(body, proofField);
-    writeLengthPrefixed(body, signatureField);
-
-    final byte[] controlPayload = wrapTaggedPayload(CONTROL_APPROVE, body.toByteArray());
-    final byte[] kindPayload = wrapTaggedPayload(FRAME_KIND_CONTROL, controlPayload);
-    return encodeFrame(sessionId, ConnectDirection.WALLET_TO_APP, sequence, kindPayload);
+    return ConnectCrypto.checked(() -> org.hyperledger.iroha.sdk.connect.ConnectFrameCodec.encodeApproveFrame(
+        sessionId, sequence, walletCiphertext, accountId, walletSignature));
   }
 
   public static byte[] encodeRejectFrame(
@@ -557,7 +524,8 @@ public final class ConnectFrameCodec {
       final byte[] controlBody)
       throws ConnectProtocolException {
     final Cursor cursor = new Cursor(controlBody);
-    final byte[] appPk = decodeLengthPrefixedField(cursor, FIXED_ARRAY_U8_32, "open.app_pk");
+    if (cursor.readU64() != 1184) throw new ConnectProtocolException("invalid ML-KEM-768 app_pk length");
+    final byte[] appPk = cursor.readBytes(1184);
     skipLengthPrefixedField(cursor, "open.app_meta");
     final Constraints constraints = decodeLengthPrefixedField(cursor, CONSTRAINTS_ADAPTER, "open.constraints");
     skipLengthPrefixedField(cursor, "open.permissions");

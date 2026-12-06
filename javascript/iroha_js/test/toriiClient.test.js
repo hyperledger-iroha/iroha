@@ -194,10 +194,10 @@ const CANONICAL_ALIAS_MANIFEST_CID_HEX = `01711f20${"aa".repeat(32)}`;
 const SAMPLE_ACCOUNT_DOMAIN = "wonderland";
 const SORA_I105_DISCRIMINANT = 0x2f1;
 const SAMPLE_ACCOUNT_OWNER = AccountAddress.fromAccount({
-  publicKey: Buffer.from(SAMPLE_ACCOUNT_SIGNATORY.slice(6), "hex"),
+  algorithm: "ed25519", publicKey: Buffer.from(SAMPLE_ACCOUNT_SIGNATORY.slice(6), "hex"),
 }).toI105(SORA_I105_DISCRIMINANT);
 const SEED_11_OWNER = AccountAddress.fromAccount({
-  publicKey: Buffer.from(SEED_11_ED25519_PUBLIC_KEY_HEX, "hex"),
+  algorithm: "ed25519", publicKey: Buffer.from(SEED_11_ED25519_PUBLIC_KEY_HEX, "hex"),
 }).toI105(SORA_I105_DISCRIMINANT);
 const toriiFixtures = JSON.parse(
   readFileSync(new URL("./fixtures/torii_responses.json", import.meta.url), "utf8"),
@@ -379,7 +379,7 @@ function sampleAccountForms() {
   const publicKeyHex = SAMPLE_ACCOUNT_SIGNATORY.slice(6);
   const publicKey = Buffer.from(publicKeyHex, "hex");
   const address = AccountAddress.fromAccount({
-    publicKey,
+    algorithm: "ed25519", publicKey,
   });
   const i105Literal = address.toI105(SORA_I105_DISCRIMINANT);
   const malformedI105 = i105Literal.replace(/^sora/u, "ｓｏｒａ");
@@ -429,7 +429,7 @@ function fixtureAccountAddress(label, variant = "fixture") {
       .update(`fixture:${label}:${variant}:${attempt}`)
       .digest();
     try {
-      return AccountAddress.fromAccount({ publicKey: hash,
+      return AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: hash,
       });
     } catch (error) {
       if (

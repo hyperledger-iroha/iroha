@@ -32,7 +32,7 @@ FEE_PAYMENT = {
 class DemoConnectTransport:
     def start_connect(self, options, config):
         _ = options
-        app_public_key = bytes([0x41]) * 32
+        app_public_key = bytes([0x41]) * 1184
         nonce = bytes([0x51]) * 16
         sid = generate_connect_sid(
             network_id=config.network_id,
@@ -64,7 +64,7 @@ class DemoConnectTransport:
 
     def request_signature(self, session, signable, config):
         print("payload hash:", signable.payload_hash_hex)
-        return NexusWalletSignature(WALLET_SIGNATURE)
+        return NexusWalletSignature(WALLET_SIGNATURE, "ed25519")
 
 
 class DemoTransactionCodec:

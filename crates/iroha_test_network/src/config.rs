@@ -251,6 +251,7 @@ pub(crate) fn test_network_crypto_admission_policy() -> CryptoAdmissionPolicyV1 
         Algorithm::Ed25519,
         Algorithm::Secp256k1,
         Algorithm::BlsNormal,
+        Algorithm::MlDsa,
     ])
     .expect("the test-network profile authors a canonical algorithm list")
 }
@@ -3539,6 +3540,10 @@ mod tests {
             registered, expected,
             "every committee member must be registered exactly once with its authenticated PoP"
         );
+    }
+    #[test]
+    fn built_in_genesis_admits_the_default_signing_algorithm() {
+        assert!(test_network_crypto_admission_policy().allows(Algorithm::default()));
     }
     #[test]
     fn genesis_with_explicit_policy_embeds_exactly_one_authenticated_parameter() {

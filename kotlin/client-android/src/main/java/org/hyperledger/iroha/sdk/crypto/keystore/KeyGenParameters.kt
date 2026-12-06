@@ -6,9 +6,8 @@ import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 /**
  * Specification for key generation requests made through `KeystoreBackend`.
  *
- * The parameters map closely to Android's `KeyGenParameterSpec` but avoid a direct
- * dependency so the desktop JVM build can compile. Android-specific builders will translate these
- * fields into platform constructs in follow-up revisions.
+ * Android Keystore requests default to Ed25519, the SDK's hardware-backed signing algorithm.
+ * App-level signing through the default key manager uses software ML-DSA-65.
  */
 class KeyGenParameters(
     @JvmField val requireStrongBox: Boolean = false,

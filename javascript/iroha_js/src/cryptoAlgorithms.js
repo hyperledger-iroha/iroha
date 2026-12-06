@@ -19,7 +19,7 @@ export const CRYPTO_ALGORITHMS = Object.freeze({
 const KNOWN_CRYPTO_ALGORITHM_SET = new Set(Object.values(CRYPTO_ALGORITHMS));
 
 export function normalizeCryptoAlgorithm(
-  algorithm = CRYPTO_ALGORITHMS.ED25519,
+  algorithm = CRYPTO_ALGORITHMS.ML_DSA,
 ) {
   if (
     typeof algorithm !== "string" ||

@@ -65,7 +65,6 @@ pub const SM2: &str = "sm2";
 #[repr(u8)]
 pub enum Algorithm {
     /// Ed25519 digital signature scheme
-    #[default]
     Ed25519 = 0,
     /// ECDSA over secp256k1
     Secp256k1 = 1,
@@ -75,7 +74,8 @@ pub enum Algorithm {
 
     /// BLS12-381 (small) scheme
     BlsSmall = 3,
-    /// FIPS 204 ML-DSA-65 signature scheme
+    /// FIPS 204 ML-DSA-65, the default signature scheme for new signing keys.
+    #[default]
     MlDsa = 4,
 
     /// GOST R 34.10-2012 with the `CryptoPro` 256-bit parameter set A (RFC 4357).

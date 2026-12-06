@@ -43,7 +43,7 @@ const MAX_LOSS_PERCENT_X100: u16 = 10_000;
 const FEEDBACK_MAX_LOSS_Q16: u32 = 1u32 << FEEDBACK_FP_SHIFT;
 const GROUP_CONTENT_KEY_LEN: usize = 32;
 /// Default ML-KEM suite used for streaming key material when no explicit override is configured.
-pub const STREAMING_DEFAULT_KEM_SUITE: MlKemSuite = MlKemSuite::MlKem768;
+pub const STREAMING_DEFAULT_KEM_SUITE: MlKemSuite = MlKemSuite::DEFAULT;
 fn mlkem_suite_to_id(suite: MlKemSuite) -> u8 {
     match suite {
         MlKemSuite::MlKem512 => 0,

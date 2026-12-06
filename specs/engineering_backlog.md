@@ -3052,10 +3052,8 @@ evidence.
   `Result` paths instead of panic-only assertions, and ML-KEM 12-bit
   coefficient validators now reject partial byte groups as `BadEncoding`
   instead of relying on debug-only divisibility assertions;
-  Kotlin/Java Connect X25519 direction-key derivation now maps provider
-  low-order agreement failures into `ConnectProtocolException`, while the
-  native Connect bridge FFI rejects the same low-order peer key without touching
-  output buffers;
+  Kotlin/Java Connect and the native Connect bridge validate ML-KEM-768
+  inputs before deriving directional session keys.
   Kotlin/Java Connect nonce, frame/envelope codec, and queue journal paths now
   reject negative signed sequence values before nonce/AAD construction,
   encoding, decode handoff, or journal persistence, high-bit `uint64` frame

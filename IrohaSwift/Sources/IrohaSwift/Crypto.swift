@@ -803,7 +803,7 @@ public struct Keypair {
     /// - Throws: `AccountAddressError` if conversion fails
     @available(macOS 10.15, iOS 13.0, *)
     public func accountId(networkPrefix: UInt16 = AccountId.defaultNetworkPrefix) throws -> String {
-        try AccountId.makeI105(publicKey: publicKey, networkPrefix: networkPrefix)
+        try AccountId.makeI105(publicKey: publicKey, algorithm: "ed25519", networkPrefix: networkPrefix)
     }
 }
 
@@ -811,14 +811,14 @@ public enum AccountId {
     /// Default network prefix for i105 encoding (Iroha mainnet).
     public static let defaultNetworkPrefix: UInt16 = 0x02F1
 
-    /// Build the I105 account id literal of an Ed25519 `publicKey` on the
+    /// Build the I105 account id literal of a single-key `publicKey` on the
     /// default network prefix.
     ///
-    /// - Throws: `AccountAddressError` when the key is not a valid Ed25519
+    /// - Throws: `AccountAddressError` when the key is not a valid
     ///   public key. Use `makeI105(publicKey:algorithm:distid:networkPrefix:)`
     ///   for other algorithms or networks.
-    public static func make(publicKey: Data) throws -> String {
-        try makeI105(publicKey: publicKey)
+    public static func make(publicKey: Data, algorithm: String = SigningAlgorithm.mlDsa.wireName) throws -> String {
+        try makeI105(publicKey: publicKey, algorithm: algorithm)
     }
 
     /// Build i105 format account ID string required by Torii API.
@@ -828,14 +828,14 @@ public enum AccountId {
     ///
     /// - Parameters:
     ///   - publicKey: Public key bytes (32 bytes for ed25519, 33 for secp256k1, 65-byte SEC1 for SM2)
-    ///   - algorithm: Signing algorithm, defaults to "ed25519"
+    ///   - algorithm: Signing algorithm, defaults to ML-DSA-65
     ///   - distid: SM2 distinguishing identifier. Defaults to the bridge's SM2 default when omitted.
     ///   - networkPrefix: Network prefix for i105 encoding (defaults to Iroha mainnet)
     /// - Returns: Account ID in format `<i105>`
     /// - Throws: `AccountAddressError` if conversion fails
     public static func makeI105(
         publicKey: Data,
-        algorithm: String = "ed25519",
+        algorithm: String = SigningAlgorithm.mlDsa.wireName,
         distid: String? = nil,
         networkPrefix: UInt16 = defaultNetworkPrefix
     ) throws -> String {

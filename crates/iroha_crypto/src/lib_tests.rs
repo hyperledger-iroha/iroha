@@ -102,6 +102,26 @@ mod tests {
             MlDsaSecretKey::from_bytes(MlDsaParameters::Dsa65, &raw_secret).unwrap(),
         )
     }
+    #[test]
+    fn account_signature_admission_uses_the_controller_suite() {
+        let message = b"Nexus wallet transaction";
+        for algorithm in [
+            Algorithm::Ed25519,
+            Algorithm::MlDsa,
+            Algorithm::MlDsa87,
+            Algorithm::AigisSig2Sm3,
+        ] {
+            let key = checked_seed_keypair(&[0x51; 32], algorithm);
+            let signature = Signature::try_new(key.private_key(), message).expect("sign");
+            let admitted = parse_account_signature(algorithm, signature.payload()).expect("admit");
+            admitted.verify(key.public_key(), message).expect("verify");
+            assert!(parse_account_signature(algorithm, &signature.payload()[1..]).is_err());
+            assert!(
+                parse_account_signature(algorithm, &vec![0; algorithm.signature_payload_len()])
+                    .is_err()
+            );
+        }
+    }
     fn checked_seed_keypair(seed: &[u8], algorithm: Algorithm) -> KeyPair {
         KeyPair::try_from_seed(seed.to_vec(), algorithm).expect("generate checked seeded keypair")
     }
@@ -1237,7 +1257,7 @@ mod tests {
     fn private_key_format_or_serialize_redacted() {
         let key_pair = checked_seed_keypair(
             b"iroha:test:private_key_format_or_serialize_redacted:1",
-            Algorithm::default(),
+            Algorithm::Ed25519,
         );
         let (_, private_key) = key_pair.into_parts();
         assert_eq!(
@@ -1944,7 +1964,11 @@ mod tests {
     #[test]
     #[cfg(feature = "rand")]
     fn public_key_from_bytes_roundtrip() {
-        let key_pair = checked_random_keypair(Algorithm::default());
+        let key_pair = KeyPair::try_random().expect("generate a default key pair");
+        assert_eq!(key_pair.algorithm(), Algorithm::MlDsa);
+        let message = b"default ML-DSA-65 signing";
+        let signature = Signature::try_new(key_pair.private_key(), message).unwrap();
+        signature.verify(key_pair.public_key(), message).unwrap();
         let (public_key, _) = key_pair.into_parts();
         let (alg, bytes) = public_key
             .try_to_bytes()

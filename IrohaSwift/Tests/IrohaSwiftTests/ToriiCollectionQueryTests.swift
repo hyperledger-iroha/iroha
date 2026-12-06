@@ -1710,12 +1710,12 @@ final class ToriiEventDecodingTests: XCTestCase {
 
 final class ToriiSDKFootgunTests: XCTestCase {
     func testAccountIdMakeThrowsForInvalidKeys() {
-        XCTAssertThrowsError(try AccountId.make(publicKey: Data([1, 2, 3])))
+        XCTAssertThrowsError(try AccountId.make(publicKey: Data([1, 2, 3]), algorithm: "ed25519"))
     }
 
     func testTransferDescriptionsArePreservedInSignedMetadata() throws {
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 0x2A, count: 32))
-        let authority = try AccountId.make(publicKey: keypair.publicKey)
+        let authority = try AccountId.make(publicKey: keypair.publicKey, algorithm: "ed25519")
         let transfer = TransferRequest(networkId: TestNetworkIds.canonical,
                                        authority: authority,
                                        assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",

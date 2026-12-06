@@ -143,8 +143,8 @@ export interface BrowserConnectApproval {
   readonly nativeIdentity?: NativeAccountIdentity;
   /** Ed25519 key cryptographically bound to `accountId` by wallet approval. */
   readonly signingPublicKey: Uint8Array;
-  /** Ephemeral X25519 key used only for the encrypted Connect transport. */
-  readonly walletPublicKey: Uint8Array;
+  /** ML-KEM-768 ciphertext used only for the encrypted Connect transport. */
+  readonly walletCiphertext: Uint8Array;
   readonly signature: Uint8Array;
 }
 
