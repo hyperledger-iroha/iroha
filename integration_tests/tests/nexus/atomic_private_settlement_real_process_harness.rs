@@ -7674,6 +7674,13 @@ fn run_fresh_route_fault_trial(
         let nonfinalized = capture_fault_state_snapshot(network, "nonfinalized")?;
         ensure_fault_ledger_unchanged_before_finality(&before, &nonfinalized)?;
         observer.begin_phase("post_recovery", &[], true)?;
+        // As in the route trials, bind the phase to the control that opened it: the
+        // coordinator restart. Coverage counts only observations after this checkpoint.
+        observer.checkpoint_active_phase(&[fault_checkpoint_acknowledgement_binding(
+            controls
+                .last()
+                .ok_or_else(|| eyre!("restart trial lacks its coordinator restart control"))?,
+        )])?;
         sponsor
             .client()
             .submit_private_settlement_bundle_v1(&submit)?;
