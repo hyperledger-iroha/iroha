@@ -70,7 +70,7 @@ test("fromAccount rejects small-order ed25519 public keys", () => {
 test("fromAccount rejects mixed-torsion ed25519 public keys in src and dist", () => {
   for (const Address of [AccountAddress, DistAccountAddress]) {
     assert.throws(
-      () => Address.fromAccount({ publicKey: MIXED_TORSION_KEY }),
+      () => Address.fromAccount({ algorithm: "ed25519", publicKey: MIXED_TORSION_KEY }),
       (error) =>
         error?.code === AccountAddressErrorCode.INVALID_PUBLIC_KEY &&
         /prime-order ed25519 subgroup/i.test(error.message),

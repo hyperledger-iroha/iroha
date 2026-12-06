@@ -213,7 +213,7 @@ test("browser account admission has no structural validation fallback", async ()
   );
   const publicKey = Buffer.from(VALID_KEY_HEX, "hex");
   for (const call of [
-    () => BrowserAddress.fromAccount({ publicKey }),
+    () => BrowserAddress.fromAccount({ algorithm: "ed25519", publicKey }),
     () => BrowserAddress.fromCanonicalBytes(canonicalKey(1, publicKey)),
     () => new BrowserAddress(HEADER, { tag: 0, curve: 1, publicKey }),
   ]) assert.throws(call, { code: "ERR_IROHA_NATIVE_BINDING", nativeStatus: "browser_unavailable" });
