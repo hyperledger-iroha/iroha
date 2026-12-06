@@ -1,4 +1,4 @@
-//! Bounded retries of explicit, pre-work Torii admission refusals.
+//! Bounded retries of explicit Torii admission refusals.
 
 use super::*;
 use crate::workflow::WorkflowErrorCode;

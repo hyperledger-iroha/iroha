@@ -667,8 +667,8 @@ mod verifier_error_tests {
 
     /// The results the shared verifier's opened-row callback returns reach
     /// sidecar admission as a resource limit, a local fault or an invalid
-    /// proof. Admission retries the first two without remembering them and
-    /// remembers only the invalid proof.
+    /// proof. Admission remembers neither stop; it remembers only the invalid
+    /// proof.
     #[test]
     fn opened_row_results_map_to_a_resource_limit_a_local_fault_or_an_invalid_proof() {
         for (verifier, settlement) in [
