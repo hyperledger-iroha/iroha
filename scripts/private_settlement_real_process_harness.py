@@ -374,6 +374,12 @@ def _configuration_file_bytes(value: Mapping[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
+def _same_json(actual: Any, expected: Any) -> bool:
+    """Compare decoded JSON with its types, so ``true`` never equals ``1`` or ``1.0``."""
+
+    return runner.canonical_bytes(actual) == runner.canonical_bytes(expected)
+
+
 def validate_request(value: Any) -> dict[str, Any]:
     """Validate and canonically bind one supported release request."""
 
@@ -383,7 +389,13 @@ def validate_request(value: Any) -> dict[str, Any]:
         request = runner.exact_fields(value, REQUEST_FIELDS, "harness request")
     except runner.RunnerError as error:
         raise HarnessError(str(error)) from error
-    if request["version"] != runner.VERSION or request["protocol"] != runner.PROTOCOL:
+    version = request["version"]
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version != runner.VERSION
+        or request["protocol"] != runner.PROTOCOL
+    ):
         raise HarnessError("request protocol header is invalid")
     if request["kind"] not in {"fault", "leakage"}:
         raise HarnessError(
@@ -463,7 +475,7 @@ def validate_request(value: Any) -> dict[str, Any]:
                 "reject_changed_certified_body": True,
             },
         }
-        if payload != expected_fault:
+        if not _same_json(payload, expected_fault):
             raise HarnessError("fault request differs from the canonical release matrix")
     else:
         if (
@@ -505,7 +517,7 @@ def validate_request(value: Any) -> dict[str, Any]:
         )
     except (KeyError, TypeError, runner.RunnerError) as error:
         raise HarnessError(f"embedded configuration is invalid: {error}") from error
-    if configuration != expected_configuration:
+    if not _same_json(configuration, expected_configuration):
         raise HarnessError("embedded configuration is not the canonical release profile")
     actual_configuration_sha = hashlib.sha256(
         _configuration_file_bytes(configuration)

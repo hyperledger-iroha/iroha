@@ -941,6 +941,50 @@ class RustHarnessWireContractTests(unittest.TestCase):
         ):
             self.assertEqual(set(python_fields), set(rust_struct(self.rust, struct)[0]), struct)
 
+    def test_request_version_must_be_the_json_integer_one(self) -> None:
+        # Norito decodes `version` as an integer, so JSON `true` or `1.0` is not version 1.
+        self.assertEqual(MODULE.validate_request(fault_request())["version"], 1)
+        for wrong in (True, 1.0):
+            with self.subTest(version=wrong):
+                request = fault_request()
+                request["version"] = wrong
+                with self.assertRaisesRegex(MODULE.HarnessError, "protocol header"):
+                    MODULE.validate_request(request)
+
+    def test_fault_payload_scalars_keep_their_json_types(self) -> None:
+        # Norito decodes these as a boolean and an integer: `1` is not `true`, `true` is not `1`.
+        for field, wrong in (
+            ("restart_coordinator", 1),
+            ("maximum_simultaneously_unavailable_per_committee", True),
+        ):
+            with self.subTest(field=field):
+                request = fault_request()
+                request["payload"][field] = wrong
+                with self.assertRaisesRegex(MODULE.HarnessError, "canonical release matrix"):
+                    MODULE.validate_request(request)
+
+    def test_embedded_configuration_scalars_keep_their_json_types(self) -> None:
+        # The Rust check reads `cargo_build_jobs` as an unsigned integer; a JSON
+        # `true` must fail here even when the digest and job binding are recomputed.
+        request = fault_request()
+        request["configuration"]["execution"]["cargo_build_jobs"] = True
+        configuration_bytes = (
+            json.dumps(request["configuration"], ensure_ascii=False, indent=2, sort_keys=True)
+            + "\n"
+        ).encode()
+        request["configuration_sha256"] = hashlib.sha256(configuration_bytes).hexdigest()
+        request["request_id"] = MODULE.runner.object_digest(
+            {
+                "kind": "fault",
+                "participants": request["participants"],
+                "seed": request["seed"],
+                "run": request["run"],
+                "configuration_sha256": request["configuration_sha256"],
+            }
+        )
+        with self.assertRaisesRegex(MODULE.HarnessError, "not the canonical release profile"):
+            MODULE.validate_request(request)
+
 
 if __name__ == "__main__":
     unittest.main()
