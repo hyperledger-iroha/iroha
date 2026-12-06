@@ -982,3 +982,17 @@ async fn conflicting_applied_terminal_or_substituted_terminal_kind_is_refused() 
         "corrupt other-kind pin must not fallback to prefix"
     );
 }
+
+#[test]
+fn inclusion_window_closes_exactly_where_torii_stops_admitting_the_carrier() {
+    // Register: admitted while `height + 2 <= expiry`.
+    assert!(!inclusion_window_closed_at(Some(8), 2, 10));
+    assert!(inclusion_window_closed_at(Some(9), 2, 10));
+    // Finalize: admitted while `height + 1 <= expiry`.
+    assert!(!inclusion_window_closed_at(Some(9), 1, 10));
+    assert!(inclusion_window_closed_at(Some(10), 1, 10));
+    assert!(inclusion_window_closed_at(Some(11), 1, 10));
+    // No authenticated height closes nothing; an overflowing height closes everything.
+    assert!(!inclusion_window_closed_at(None, 1, 10));
+    assert!(inclusion_window_closed_at(Some(u64::MAX), 1, u64::MAX));
+}

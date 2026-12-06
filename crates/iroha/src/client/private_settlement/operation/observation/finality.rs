@@ -415,14 +415,23 @@ impl Walk {
     }
 }
 
+// Whether a carrier that Torii admits only while `heights` inclusion heights remain
+// (`height + heights <= expiry`) can no longer be admitted above the authenticated `known`
+// height. An unknown height closes nothing.
+fn inclusion_window_closed_at(known: Option<u64>, heights: u64, expiry: u64) -> bool {
+    known.is_some_and(|height| height.checked_add(heights).is_none_or(|last| last > expiry))
+}
+
 impl SettlementLedger {
-    /// Whether the locally known authenticated height already closes the Register window.
+    /// Whether the locally known authenticated height already closes the window of a carrier
+    /// that Torii admits only while `heights` inclusion heights remain.
     ///
-    /// Torii admits Register only while two inclusion heights remain (`height + 2 <=
-    /// expiry`). This reads no proof: a stale local cursor can only under-report, and an
-    /// identity created then is covered by the Expired close-out strictly past expiry.
-    pub(in super::super) async fn registration_window_closed(
+    /// Register needs two (`height + 2 <= expiry`) and Finalize one (`height + 1 <= expiry`).
+    /// This reads no proof: a stale local cursor can only under-report. A Register identity
+    /// created then is covered by the Expired close-out strictly past expiry.
+    pub(in super::super) async fn inclusion_window_closed(
         &self,
+        heights: u64,
     ) -> Result<bool, PrivateSettlementError> {
         let expiry = self.request.manifest().expiry_height;
         let lease = self
@@ -447,7 +456,7 @@ impl SettlementLedger {
         })
         .await?;
         drop(lease);
-        Ok(known?.is_some_and(|height| height.checked_add(2).is_none_or(|last| last > expiry)))
+        Ok(inclusion_window_closed_at(known?, heights, expiry))
     }
 
     pub(super) async fn finality_located(

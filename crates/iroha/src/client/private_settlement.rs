@@ -151,8 +151,9 @@ impl std::error::Error for PrivateSettlementAvailabilityQuorumFailureV1 {}
 ///
 /// Its display is exactly `private-settlement phase quorum is unavailable`;
 /// match this type rather than that text. The error source states the
-/// verified-vote count and names every endpoint that answered with another
-/// roster member's vote. When an endpoint of the failed pass answered with a
+/// verified-vote count, names every endpoint that answered with another
+/// roster member's vote and, for Commit, every endpoint that answered with the
+/// uniform phase rejection. When an endpoint of the failed pass answered with a
 /// typed [`PrivateSettlementAdmissionError`], the preferred such refusal is
 /// returned instead of this error: an observed refusal, not necessarily the one
 /// that decided the quorum.
@@ -174,6 +175,26 @@ impl PrivateSettlementPhaseQuorumError {
     pub fn substituted_roster_indices(&self) -> &[usize] {
         &self.detail.substituted_roster
     }
+
+    /// Zero-based roster indices whose endpoint refused its Commit vote with
+    /// the uniform `400 private_settlement_phase_rejected`. Torii gives every
+    /// refused Commit vote that answer, so it names no cause: a member whose
+    /// State has not yet applied the Register answers it, and so does a member
+    /// past its Commit deadline or one refusing the barrier for another reason.
+    /// A refusal is never counted as a vote. Always empty for Prepare.
+    #[must_use]
+    pub fn phase_rejected_roster_indices(&self) -> &[usize] {
+        &self.detail.phase_rejected_roster
+    }
+
+    // Whether the members that refused with the uniform phase rejection could, had they
+    // voted, complete the quorum with the votes already verified.
+    pub(in crate::client) fn refusals_could_complete_quorum(&self) -> bool {
+        self.detail
+            .verified_votes
+            .saturating_add(self.detail.phase_rejected_roster.len())
+            >= usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1)
+    }
 }
 
 impl std::fmt::Display for PrivateSettlementPhaseQuorumError {
@@ -193,6 +214,8 @@ struct PrivateSettlementPhaseQuorumDetailV1 {
     verified_votes: usize,
     // Bounded to the four roster positions by the collectors.
     substituted_roster: Vec<usize>,
+    // Commit only, bounded likewise.
+    phase_rejected_roster: Vec<usize>,
 }
 
 impl std::fmt::Display for PrivateSettlementPhaseQuorumDetailV1 {
@@ -205,11 +228,38 @@ impl std::fmt::Display for PrivateSettlementPhaseQuorumDetailV1 {
         for index in &self.substituted_roster {
             write!(formatter, "; roster[{index}]=substituted_endpoint_identity")?;
         }
+        for index in &self.phase_rejected_roster {
+            write!(formatter, "; roster[{index}]=phase_rejected")?;
+        }
         Ok(())
     }
 }
 
 impl std::error::Error for PrivateSettlementPhaseQuorumDetailV1 {}
+
+/// One Commit voter's uniform `400 private_settlement_phase_rejected` answer.
+///
+/// Torii answers every refused Commit vote alike, so this names no cause. It is
+/// never counted as a vote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrivateSettlementCommitVoteRejectedV1;
+
+impl std::fmt::Display for PrivateSettlementCommitVoteRejectedV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .write_str("private-settlement Commit vote failed: private_settlement_phase_rejected")
+    }
+}
+
+impl std::error::Error for PrivateSettlementCommitVoteRejectedV1 {}
+
+// Whether `response` is the uniform phase rejection: status 400 with the recognized public
+// code `private_settlement_phase_rejected`.
+fn private_settlement_phase_rejected_v1(response: &Response<Vec<u8>>) -> bool {
+    response.status() == StatusCode::BAD_REQUEST
+        && private_settlement_availability_public_code_v1(response)
+            == Some("private_settlement_phase_rejected")
+}
 
 /// The committee authority supplied for one Commit leg is not the authority that
 /// the Prepare barrier's catalog assigns to that leg.
@@ -1316,11 +1366,12 @@ fn aggregate_phase_votes_v1(
     Ok(certificate)
 }
 
-// `votes` are distinct and roster-aligned; `substituted_roster` only names the
-// excluded endpoints in the diagnostic.
+// `votes` are distinct and roster-aligned; `substituted_roster` and `phase_rejected_roster`
+// only name the excluded or refusing endpoints in the error.
 fn canonical_phase_vote_quorum_v1<'votes>(
     votes: &'votes [PrivateSettlementPhaseVoteV1],
     substituted_roster: &[usize],
+    phase_rejected_roster: &[usize],
 ) -> Result<&'votes [PrivateSettlementPhaseVoteV1]> {
     votes
         .get(..usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1))
@@ -1329,6 +1380,7 @@ fn canonical_phase_vote_quorum_v1<'votes>(
                 detail: PrivateSettlementPhaseQuorumDetailV1 {
                     verified_votes: votes.len(),
                     substituted_roster: substituted_roster.to_vec(),
+                    phase_rejected_roster: phase_rejected_roster.to_vec(),
                 },
             })
         })
@@ -2314,7 +2366,8 @@ impl Client {
             votes.push(response.vote);
             responders.push(index);
         }
-        let selected = canonical_phase_vote_quorum_v1(&votes, &substituted)
+        // Prepare refusals are not classified: they name no member.
+        let selected = canonical_phase_vote_quorum_v1(&votes, &substituted, &[])
             .map_err(|error| admission.map_or(error, eyre::Report::new))?;
         let certificate = if let Some(certificate) = recovered {
             validate_phase_certificate_v1(&certificate, &body, ordinal, authority)?;
@@ -2500,6 +2553,9 @@ impl Client {
     /// material, an authority other than the one the barrier's catalog assigns
     /// to this leg ([`PrivateSettlementCommitAuthorityError`], before any
     /// request), transport rejection, or a malformed or substituted node vote.
+    /// The member's uniform `400 private_settlement_phase_rejected` refusal
+    /// displays as `private-settlement Commit vote failed:
+    /// private_settlement_phase_rejected`.
     pub fn request_private_settlement_commit_vote_v1(
         &self,
         endpoint: &Url,
@@ -2537,6 +2593,9 @@ impl Client {
                 .header("Content-Type", APPLICATION_JSON)
                 .header("Accept", APPLICATION_JSON))
         })?;
+        if private_settlement_phase_rejected_v1(&response) {
+            return Err(eyre::Report::new(PrivateSettlementCommitVoteRejectedV1));
+        }
         let decoded: PrivateSettlementPhaseVoteResponseV1 =
             Self::decode_private_settlement_response_v1(
                 &response,
@@ -2735,9 +2794,17 @@ impl Client {
             )
         })?;
         let admission = committee_admission(&responses);
+        let mut rejected = Vec::new();
         for (index, response) in responses.into_iter().enumerate() {
-            let Ok(response) = response else {
-                continue;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    // Named in the error only; a refusal never counts as a vote.
+                    if error.is::<PrivateSettlementCommitVoteRejectedV1>() {
+                        rejected.push(index);
+                    }
+                    continue;
+                }
             };
             // As for Prepare: another member's vote is excluded, never counted.
             if response.vote.signer != authority.validators[index] {
@@ -2747,7 +2814,7 @@ impl Client {
             votes.push(response.vote);
             responders.push(index);
         }
-        let selected = canonical_phase_vote_quorum_v1(&votes, &substituted)
+        let selected = canonical_phase_vote_quorum_v1(&votes, &substituted, &rejected)
             .map_err(|error| admission.map_or(error, eyre::Report::new))?;
         let certificate = if let Some(certificate) = recovered {
             validate_phase_certificate_v1(&certificate, &body, ordinal, authority)?;
@@ -6795,7 +6862,7 @@ mod tests {
         assert!(aggregate_phase_votes_v1(&body, 0, &authority, &malformed).is_err());
 
         let all_four = phase_votes_v1(&authority, &keys, &body, &[0, 1, 2, 3]);
-        let selected = canonical_phase_vote_quorum_v1(&all_four, &[])
+        let selected = canonical_phase_vote_quorum_v1(&all_four, &[], &[])
             .expect("four-endpoint fanout deterministically selects a quorum");
         assert_eq!(selected.len(), 3);
         assert_eq!(selected[0].signer, authority.validators[0]);
@@ -6804,6 +6871,7 @@ mod tests {
         assert!(
             canonical_phase_vote_quorum_v1(
                 &phase_votes_v1(&authority, &keys, &body, &[0, 1],),
+                &[],
                 &[]
             )
             .is_err()
@@ -6813,9 +6881,12 @@ mod tests {
     #[test]
     fn phase_quorum_unavailable_is_a_typed_error_with_a_stable_display() {
         let (authority, keys, body) = phase_fixture_v1();
-        let error =
-            canonical_phase_vote_quorum_v1(&phase_votes_v1(&authority, &keys, &body, &[0, 1]), &[])
-                .expect_err("two votes are not a quorum");
+        let error = canonical_phase_vote_quorum_v1(
+            &phase_votes_v1(&authority, &keys, &body, &[0, 1]),
+            &[],
+            &[],
+        )
+        .expect_err("two votes are not a quorum");
         assert_eq!(
             error.to_string(),
             "private-settlement phase quorum is unavailable"
@@ -6839,6 +6910,66 @@ mod tests {
                 if cause.downcast_ref::<PrivateSettlementPhaseQuorumError>().is_some()
                     && cause.to_string() == "private-settlement phase quorum is unavailable"
         ));
+    }
+
+    #[test]
+    fn commit_phase_rejections_are_named_and_never_counted_as_votes() {
+        let (authority, keys, body) = phase_fixture_v1();
+        let votes = phase_votes_v1(&authority, &keys, &body, &[0, 1]);
+        let error = canonical_phase_vote_quorum_v1(&votes, &[], &[2, 3])
+            .expect_err("two votes and two refusals are not a quorum");
+        let typed = error
+            .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+            .expect("typed phase quorum error");
+        assert_eq!(typed.verified_votes(), 2);
+        assert_eq!(typed.phase_rejected_roster_indices(), &[2, 3]);
+        assert!(typed.refusals_could_complete_quorum());
+        assert!(format!("{error:#}").contains(
+            "verified_votes=2, required_quorum=3; roster[2]=phase_rejected; roster[3]=phase_rejected"
+        ));
+        assert_eq!(
+            error.to_string(),
+            "private-settlement phase quorum is unavailable"
+        );
+        // One vote and one refusal could not complete a quorum of three, nor could votes alone.
+        for (voted, refused) in [(1, &[3][..]), (2, &[][..]), (0, &[1, 2][..])] {
+            let short = canonical_phase_vote_quorum_v1(&votes[..voted], &[], refused)
+                .expect_err("not a quorum");
+            assert!(
+                !short
+                    .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                    .unwrap()
+                    .refusals_could_complete_quorum(),
+                "{voted} votes, refusals {refused:?}"
+            );
+        }
+        // Only status 400 with the recognized public code is the uniform phase rejection.
+        let reply = |status: u16, code: &str| {
+            Response::builder()
+                .status(status)
+                .header("Content-Type", APPLICATION_JSON)
+                .body(norito::json::to_vec(&ErrorEnvelope::new(code, "redacted")).unwrap())
+                .unwrap()
+        };
+        assert!(private_settlement_phase_rejected_v1(&reply(
+            400,
+            "private_settlement_phase_rejected"
+        )));
+        for (status, code) in [
+            (404, "private_settlement_phase_rejected"),
+            (400, "private_settlement_invalid_request"),
+            (404, "private_settlement_unavailable"),
+            (503, "private_settlement_overloaded"),
+        ] {
+            assert!(
+                !private_settlement_phase_rejected_v1(&reply(status, code)),
+                "{status} {code}"
+            );
+        }
+        assert_eq!(
+            PrivateSettlementCommitVoteRejectedV1.to_string(),
+            "private-settlement Commit vote failed: private_settlement_phase_rejected"
+        );
     }
 
     #[test]

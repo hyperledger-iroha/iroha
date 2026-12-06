@@ -5,10 +5,10 @@ use crate::workflow::{
     BuiltStepPayload, CommittedOutcome, Digest32, DispatchOutcome, DriverIdentityV1, RoundContext,
     RoundRecovery, RoundReport, RoundStatusReport, SignedStepTransaction, StepContext,
     StepDescriptorV1, StepFailure, SystemWorkflowClock, TransactionIdentityV1, WorkflowAccount,
-    WorkflowBindingV1, WorkflowDriver, WorkflowEngine, WorkflowError, WorkflowErrorCode,
-    WorkflowFuture, WorkflowHandle, WorkflowId, WorkflowIdentityV1, WorkflowJournalV1,
-    WorkflowLedger, WorkflowPlanV1, WorkflowProgressV1, WorkflowRunOptions, WorkflowStorage,
-    WorkflowStorageDurability, domain_digest,
+    WorkflowBindingV1, WorkflowClock, WorkflowDriver, WorkflowEngine, WorkflowError,
+    WorkflowErrorCode, WorkflowFuture, WorkflowHandle, WorkflowId, WorkflowIdentityV1,
+    WorkflowJournalV1, WorkflowLedger, WorkflowPlanV1, WorkflowProgressV1, WorkflowRunOptions,
+    WorkflowStorage, WorkflowStorageDurability, domain_digest,
 };
 use iroha_data_model::{
     block::consensus::SumeragiRootScope,
@@ -34,6 +34,13 @@ const ABORT: usize = 5;
 // 255 fixed-shape BLS certificates fit well below this original transcript ceiling.
 // The exact maximum-size fixture is the contract; restricted materials never enter it.
 const CERTIFICATE_TRANSCRIPT_BYTES: u32 = 1_048_576;
+// Torii admits a Register only while two inclusion heights remain (`height + 2 <= expiry`)
+// and a Finalize only while one remains (`height + 1 <= expiry`).
+const REGISTER_INCLUSION_HEIGHTS: u64 = 2;
+const FINALIZE_INCLUSION_HEIGHTS: u64 = 1;
+// Repeats of one call's Commit collection never exceed this, whatever the caller's
+// observation timeout and poll interval.
+const MAX_COMMIT_COLLECTION_REPEATS: u32 = 64;
 
 /// Original restricted prepared artifacts retained by the caller across restart.
 ///
@@ -254,6 +261,18 @@ impl PrivateSettlementRequest {
 #[derive(Clone, Copy, Debug)]
 pub struct PrivateSettlementRunOptions {
     /// Existing durable workflow observation and exact-byte retransmission policy.
+    ///
+    /// Its `observation_timeout` and `poll_interval` also bound the wait for Commit voters
+    /// whose State has not yet applied the Register. When a call's Commit collection leaves
+    /// a leg with fewer than three verified votes but those votes and the members that
+    /// answered `400 private_settlement_phase_rejected` together reach three, the call
+    /// collects again after one `poll_interval`, reusing every leg already verified. No repeat
+    /// starts later than `observation_timeout` after the first collection started, a call
+    /// repeats at most 64 times, and it stops once the locally authenticated height leaves no
+    /// Finalize inclusion height. When a bound ends the wait, the call returns the last
+    /// collection's [`PrivateSettlementPhaseQuorumError`]; a collection that fails otherwise
+    /// ends it with its own error. Either way nothing is journaled for the failure, no Abort is
+    /// sent, and a later call resumes the Commit round.
     pub workflow: WorkflowRunOptions,
     /// Maximum new finality HTTP reads, including authenticated-prefix catch-up.
     /// Zero permits authenticated cached recovery without acquiring another proof.
@@ -494,12 +513,15 @@ impl AccountClient {
             storage.clone(),
             finality,
         ));
+        let clock: Arc<dyn WorkflowClock> = Arc::new(SystemWorkflowClock::new());
         let driver = Arc::new(SettlementDriver {
             account: self.clone(),
             request: request.clone(),
             phases,
             state: state.clone(),
             ledger: ledger.clone(),
+            clock: clock.clone(),
+            wait: Mutex::new(None),
         });
         let account = Arc::new(SettlementAccount {
             account: context,
@@ -507,12 +529,7 @@ impl AccountClient {
             state,
             ledger: ledger.clone(),
         });
-        let engine = WorkflowEngine::new(
-            storage.clone(),
-            account,
-            ledger.clone(),
-            Arc::new(SystemWorkflowClock::new()),
-        );
+        let engine = WorkflowEngine::new(storage.clone(), account, ledger.clone(), clock);
         Ok(PrivateSettlementOperation {
             aborts: abort::workflows(&engine, &plan)?,
             action_lease: WorkflowId::from_bytes(domain_digest(
@@ -578,6 +595,7 @@ impl PrivateSettlementOperation {
             .map_err(PrivateSettlementError::Custody)?;
         self.ledger
             .begin_call(usize::from(options.max_finality_proof_reads))?;
+        *lock(&self.driver.wait)? = Some(options.workflow);
         let active = self.active_abort()?;
         let selected = if let Some(journal) = self.load()? {
             let observed = self.recover_business(&journal, active).await;
@@ -742,6 +760,10 @@ struct SettlementDriver {
     phases: Arc<dyn SettlementPhases>,
     state: Arc<Mutex<Option<PublicContext>>>,
     ledger: Arc<SettlementLedger>,
+    // The engine's clock: times and paces the repeated Commit collection.
+    clock: Arc<dyn WorkflowClock>,
+    // The current `run` or `abort` call's workflow options; `None` before the first.
+    wait: Mutex<Option<WorkflowRunOptions>>,
 }
 impl SettlementDriver {
     fn load(&self, journal: &WorkflowJournalV1) -> std::result::Result<(), PrivateSettlementError> {
@@ -790,12 +812,7 @@ impl SettlementDriver {
                 .map_err(|error| self.ledger.remember_error(error))?;
         }
         let transcript = self
-            .phases
-            .run(
-                context.step_index as usize,
-                context.journal.clone(),
-                read_only,
-            )
+            .collect(context.step_index as usize, context.journal, read_only)
             .await
             .map_err(|error| self.ledger.remember_error(error))?;
         let status = RoundStatusReport {
@@ -812,7 +829,79 @@ impl SettlementDriver {
             None => RoundReport::Waiting(status),
         })
     }
+    // Run one round phase once, except that a Commit collection that started a round or
+    // continues a waiting one is repeated while its error is a refused shortfall
+    // (`commit_shortfall_is_refused`). Before each repeat it waits one `poll_interval` of the
+    // call's options. It waits only while all of these hold: one more `poll_interval` fits in
+    // `observation_timeout` measured from the first collection's start, fewer than
+    // `MAX_COMMIT_COLLECTION_REPEATS` repeats have run, and the locally authenticated height
+    // still leaves the Finalize inclusion height (a failed check counts as closed). After the
+    // wait it repeats only if `observation_timeout` has still not passed, so no repeat starts
+    // later. Each repeat reuses every leg already verified and kept in this round. Otherwise
+    // the last collection's result is returned unchanged: the error of a refused shortfall is
+    // the typed phase quorum error, nothing is journaled, and no Abort is sent.
+    async fn collect(
+        &self,
+        step: usize,
+        journal: &WorkflowJournalV1,
+        read_only: bool,
+    ) -> std::result::Result<Option<Vec<u8>>, PrivateSettlementError> {
+        let options = if step == COMMIT && !read_only {
+            *lock(&self.wait)?
+        } else {
+            None
+        };
+        let started = self.clock.now_unix_ms();
+        let mut result = self.phases.run(step, journal.clone(), read_only).await;
+        let Some(options) = options else {
+            return result;
+        };
+        let timeout = u64::try_from(options.observation_timeout.as_millis()).unwrap_or(u64::MAX);
+        let interval = u64::try_from(options.poll_interval.as_millis()).unwrap_or(u64::MAX);
+        let mut repeats = 0;
+        while let Err(error) = &result
+            && commit_shortfall_is_refused(error)
+            && repeats < MAX_COMMIT_COLLECTION_REPEATS
+            && self
+                .clock
+                .now_unix_ms()
+                .saturating_sub(started)
+                .saturating_add(interval)
+                <= timeout
+            && !self
+                .ledger
+                .inclusion_window_closed(FINALIZE_INCLUSION_HEIGHTS)
+                .await
+                .unwrap_or(true)
+        {
+            self.clock.sleep(options.poll_interval).await;
+            // A late timer never starts a repeat past the budget.
+            if self.clock.now_unix_ms().saturating_sub(started) > timeout {
+                break;
+            }
+            repeats += 1;
+            result = self.phases.run(step, journal.clone(), read_only).await;
+        }
+        result
+    }
 }
+
+// A Commit collection that fell short of three verified votes on some leg only by members
+// that answered the uniform phase rejection: the typed phase quorum error (never a typed
+// admission refusal, which the collector reports instead when one was observed) whose
+// verified votes and phase rejections together reach three. Torii's rejection names no
+// cause, so this also matches a leg whose members refuse for good; the bounds of `collect`
+// end that wait.
+fn commit_shortfall_is_refused(error: &PrivateSettlementError) -> bool {
+    matches!(
+        error,
+        PrivateSettlementError::Protocol(report)
+            if report
+                .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                .is_some_and(PrivateSettlementPhaseQuorumError::refusals_could_complete_quorum)
+    )
+}
+
 impl WorkflowDriver for SettlementDriver {
     fn supports_round_continuation(&self) -> bool {
         true
@@ -857,7 +946,7 @@ impl WorkflowDriver for SettlementDriver {
                     // never-registered Expired close-out remains available.
                     if self
                         .ledger
-                        .registration_window_closed()
+                        .inclusion_window_closed(REGISTER_INCLUSION_HEIGHTS)
                         .await
                         .map_err(|error| failure(&error))?
                     {
@@ -1008,7 +1097,7 @@ impl WorkflowAccount for SettlementAccount {
             if phase == REGISTER
                 && self
                     .ledger
-                    .registration_window_closed()
+                    .inclusion_window_closed(REGISTER_INCLUSION_HEIGHTS)
                     .await
                     .map_err(|error| failure(&error))?
             {

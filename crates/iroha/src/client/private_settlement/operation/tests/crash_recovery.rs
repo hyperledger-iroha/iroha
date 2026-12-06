@@ -1026,6 +1026,214 @@ async fn private_settlement_commit_waits_for_two_voters_that_do_not_yet_see_the_
     }
 }
 
+/// A 5 s observation timeout and a 500 ms poll interval: a Commit wait starts at most ten
+/// repeats, none later than 4.5 s after the call's first Commit collection started.
+fn short_wait_options() -> PrivateSettlementRunOptions {
+    let mut options = lag_options(Duration::from_secs(5));
+    options.workflow.poll_interval = Duration::from_millis(500);
+    options
+}
+
+/// The typed phase quorum error of a run, its verified votes and its phase-rejected members.
+fn quorum_shortfall(
+    result: &std::result::Result<PrivateSettlementResult, PrivateSettlementError>,
+) -> (usize, Vec<usize>) {
+    match result {
+        Err(PrivateSettlementError::Protocol(error)) => {
+            let typed = error
+                .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                .unwrap_or_else(|| panic!("typed phase quorum error, not {error:?}"));
+            (
+                typed.verified_votes(),
+                typed.phase_rejected_roster_indices().to_vec(),
+            )
+        }
+        other => panic!("typed phase quorum error, not {other:?}"),
+    }
+}
+
+/// The run stopped in Commit: Register applied once, no Finalize or Abort, the Commit round
+/// started and still resumable.
+fn assert_stopped_in_commit(open: &impl Fn() -> PrivateSettlementOperation, transport: &Transport) {
+    assert_eq!(transport.0.lock().unwrap().submissions, 1);
+    let journal = open().load().unwrap().unwrap();
+    assert!(journal.steps[REGISTER].is_done());
+    assert!(!journal.steps[COMMIT].is_done());
+    assert_eq!(
+        journal.steps[COMMIT]
+            .round
+            .as_ref()
+            .expect("the Commit round identity is durable")
+            .state,
+        crate::workflow::RoundStateV1::RoundStarted
+    );
+    assert!(
+        journal.steps[FINALIZE]
+            .transaction
+            .as_ref()
+            .is_none_or(|transaction| transaction.attempts.is_empty())
+    );
+}
+
+/// The index of the first Commit vote request sent to any member.
+fn first_commit_vote(sidecars: &Sidecars) -> usize {
+    sidecars
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .position(|(stage, _, _)| *stage == "commit-vote")
+        .expect("a Commit vote was requested")
+}
+
+/// Two voters of leg 0 never see the Register within the call's budget. The call repeats the
+/// Commit collection only within its observation timeout and then returns the typed phase
+/// quorum error; a later call resumes the journaled round and settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_ends_with_the_typed_shortfall_and_a_later_call_resumes() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    sidecars.lag(0, 2..4, usize::MAX);
+    let options = short_wait_options();
+    let started = std::time::Instant::now();
+    let result = open().run(&options).await;
+    let elapsed = started.elapsed();
+    let (verified, rejected) = quorum_shortfall(&result);
+    assert_eq!((verified, rejected.as_slice()), (2, &[2, 3][..]));
+    // Only a repeat that would start later than 4.5 s after the first collection stops it.
+    assert!(elapsed >= Duration::from_millis(4500), "{elapsed:?}");
+    eprintln!(
+        "persistent two-member shortfall ended after {elapsed:?} with {:?} Commit votes per member",
+        (0..4)
+            .map(|member| sidecars.commit_votes_from(0, 0, member))
+            .collect::<Vec<_>>()
+    );
+    for member in 0..4 {
+        let votes = sidecars.commit_votes_from(0, 0, member);
+        // At most one first collection and one repeat per poll interval of the budget.
+        assert!((2..=11).contains(&votes), "member {member}: {votes}");
+        assert_eq!(sidecars.commit_votes_from(0, 1, member), 1);
+    }
+    assert_stopped_in_commit(&open, &transport);
+    let records = sidecars.records();
+    for member in 0..4 {
+        assert!(records[&(0, member)].commit.is_none());
+    }
+    // Each lagging member refuses once more, then votes: the resumed round waits again.
+    sidecars.lag(0, 2..4, 1);
+    let before = sidecars.request_count();
+    let settled = match open().run(&lag_options(Duration::from_secs(20))).await {
+        Ok(settled) => settled,
+        Err(error) => panic!("the journaled Commit round must resume: {error:?}"),
+    };
+    settled
+        .outcome
+        .settled_receipt()
+        .expect("verified settlement");
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    let records = sidecars.records();
+    for leg in 0..2 {
+        let commit = records[&(leg, 0)].commit.clone().expect("Commit QC");
+        for member in 0..4 {
+            assert_eq!(records[&(leg, member)].commit.as_ref(), Some(&commit));
+        }
+    }
+    for member in 0..4 {
+        // One refused pass and the one that formed the QC.
+        assert_eq!(sidecars.commit_votes_from(before, 0, member), 2);
+        // Leg 1's QC was already held by its whole committee: read, never voted again.
+        assert_eq!(sidecars.commit_votes_from(before, 1, member), 0);
+    }
+}
+
+/// Every member of leg 0 refuses its Commit vote for good. The uniform refusal names no cause,
+/// so the call waits within its budget as for lagging members, then returns the typed phase
+/// quorum error. It sends no QC handoff or other write for that leg, no Finalize and no Abort.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_never_outlasts_its_budget_for_an_invalid_leg() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    sidecars.closed.lock().unwrap().insert(("commit-vote", 0));
+    let started = std::time::Instant::now();
+    let (verified, rejected) = quorum_shortfall(&open().run(&short_wait_options()).await);
+    let elapsed = started.elapsed();
+    assert_eq!((verified, rejected.as_slice()), (0, &[0, 1, 2, 3][..]));
+    assert!(elapsed >= Duration::from_millis(4500), "{elapsed:?}");
+    eprintln!(
+        "refused leg ended after {elapsed:?} with {:?} Commit votes per member",
+        (0..4)
+            .map(|member| sidecars.commit_votes_from(0, 0, member))
+            .collect::<Vec<_>>()
+    );
+    for member in 0..4 {
+        let votes = sidecars.commit_votes_from(0, 0, member);
+        assert!((2..=11).contains(&votes), "member {member}: {votes}");
+    }
+    let stages = sidecars.leg_stages_from(first_commit_vote(&sidecars), 0);
+    assert!(
+        stages
+            .iter()
+            .all(|(stage, _)| ["commit-vote", "recover"].contains(stage)),
+        "a refused leg is only read and asked to vote: {stages:?}"
+    );
+    assert_stopped_in_commit(&open, &transport);
+    assert!(
+        sidecars
+            .records()
+            .iter()
+            .all(|((leg, _), record)| *leg != 0 || record.commit.is_none())
+    );
+}
+
+/// A shortfall that refusals do not explain ends the call after one collection: here two
+/// Commit votes of leg 0 never arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_does_not_repeat_a_shortfall_of_lost_votes() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    sidecars.cut_leg("commit-vote", 0, 2..4);
+    let (verified, rejected) =
+        quorum_shortfall(&open().run(&lag_options(Duration::from_secs(20))).await);
+    assert_eq!((verified, rejected.as_slice()), (2, &[][..]));
+    for member in 0..4 {
+        assert_eq!(
+            sidecars.commit_votes_from(0, 0, member),
+            1,
+            "member {member}"
+        );
+    }
+    assert_stopped_in_commit(&open, &transport);
+}
+
+/// An observed typed admission refusal is returned as before and never repeated, even beside
+/// a phase rejection that the votes and refusals together could have outweighed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_does_not_repeat_a_typed_admission_refusal() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    // Availability completes first; every promotion is lost.
+    sidecars.cut("promotion", 0..4);
+    assert!(open().run(&interrupted_options()).await.is_err());
+    sidecars.restore();
+    sidecars
+        .refusing
+        .lock()
+        .unwrap()
+        .insert(3, Refusing::AccountBusy);
+    sidecars.lag(0, 2..3, usize::MAX);
+    let before = sidecars.request_count();
+    match open().run(&lag_options(Duration::from_secs(20))).await {
+        Err(PrivateSettlementError::Admission(PrivateSettlementAdmissionError::AccountBusy {
+            ..
+        })) => {}
+        other => panic!("the observed typed admission refusal, not {other:?}"),
+    }
+    for member in 0..4 {
+        assert_eq!(
+            sidecars.commit_votes_from(before, 0, member),
+            1,
+            "member {member}"
+        );
+    }
+    assert_stopped_in_commit(&open, &transport);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_prepare_resume_reuses_a_completed_leg_after_its_window_closed() {
     let (open, transport, sidecars, _) = sidecar_fixture();
