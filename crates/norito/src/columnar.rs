@@ -4211,17 +4211,6 @@ fn write_str_columns(
     Some(bytes)
 }
 
-#[inline]
-#[cfg(test)]
-fn write_var_u64(buf: &mut Vec<u8>, v: u64) {
-    let mut vv = v;
-    while vv >= 0x80 {
-        buf.push((vv as u8) | 0x80);
-        vv >>= 7;
-    }
-    buf.push(vv as u8);
-}
-
 struct DeltaSizeTracker {
     previous: i128,
     encoded_bytes: usize,
