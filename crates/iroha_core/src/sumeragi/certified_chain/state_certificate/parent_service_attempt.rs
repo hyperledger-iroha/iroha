@@ -215,6 +215,18 @@ impl ParentServicePreparation {
         Some((&parent.carrier.acquisition, parent.carrier.body.as_ref()?))
     }
 
+    /// Whether no original cut has been captured yet: no read, authority or copy is retained.
+    pub(crate) fn is_unprepared(&self) -> bool {
+        self.original.is_none()
+    }
+
+    /// Whether another attempt for the same parent may continue this preparation in place of a
+    /// fresh one: its complete reads and authority recheck against `view` exactly as a retry of
+    /// this preparation would (`require_complete`). Reads and decodes nothing new.
+    pub(crate) fn serves(&self, view: &(impl StateReadOnly + ?Sized), parent_height: u64) -> bool {
+        self.require_complete(view, parent_height).is_ok()
+    }
+
     /// Retain original source and complete authority before the worker allocates a disposable
     /// execution overlay or selected-input lease. This method returns no execution authority.
     pub(crate) fn prepare(

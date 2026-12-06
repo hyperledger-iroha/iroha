@@ -5,7 +5,7 @@ import Iroha.Isi.Runtime.ChildAttest
 
 /-! Success witnesses of the change-set instructions: the support attestation of a universal change
 set, the child-administrator actions (schedule, cancel, rotate), the child support attestation and the
-three Taira activations. Signatures, digests and the selection projection are the constant `true` or
+Taira activations. Signatures, digests and the selection projection are the constant `true` or
 the length function. -/
 
 namespace Iroha.Isi.Witness.RuntimeChangeSet
@@ -109,5 +109,20 @@ theorem bootstrap_succeeds :
     (scheduleBootstrap crypto [] ⟨1⟩ certificate).succeeds bootstrapWorld = true := by decide +kernel
 
 witness "iroha.runtime.taira_parliament_bootstrap.schedule.v1" := bootstrap_succeeds
+
+/-- Each keyed step is certified in a fresh, universal-scope signed overlay. -/
+def keyedWorld (step : KeyedStep) : World State :=
+  let s := { baseState with identity := none, globalScope := true }
+  ⟨emptyLedger, emptyAuthz, arm crypto step.slot certificate s⟩
+
+theorem keyedKernel_succeeds :
+    (scheduleKeyed crypto [] .kernel ⟨1⟩ certificate).succeeds (keyedWorld .kernel) = true := by
+  decide +kernel
+
+theorem keyedProfile_succeeds :
+    (scheduleKeyed crypto [] .profile ⟨1⟩ certificate).succeeds (keyedWorld .profile) = true := by
+  decide +kernel
+
+witness "iroha.runtime.taira_keyed_state.schedule.v1" := keyedKernel_succeeds
 
 end Iroha.Isi.Witness.RuntimeChangeSet

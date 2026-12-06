@@ -6003,13 +6003,24 @@ mod state {
             confidential: build_confidential_meta(confidential),
             crypto: build_crypto_meta(crypto),
             trust: build_trust_meta(trust_gossip, scion_supported),
-        }.encode()
+        }
+        .encode()
     }
 
     #[test]
     fn identity_profile_tail_matches_signed_hello_fields() {
-        let addr = "127.0.0.1:1337".parse::<iroha_primitives::addr::SocketAddr>().unwrap();
-        let tail = identity_profile_tail(addr.clone(), RelayRole::Disabled, None, None, None, true, false);
+        let addr = "127.0.0.1:1337"
+            .parse::<iroha_primitives::addr::SocketAddr>()
+            .unwrap();
+        let tail = identity_profile_tail(
+            addr.clone(),
+            RelayRole::Disabled,
+            None,
+            None,
+            None,
+            true,
+            false,
+        );
         let hello = HandshakeHello {
             network_id: super::test_network_id("identity-profile"),
             public_key: vec![19; 48],
@@ -7649,9 +7660,9 @@ mod handshake_flow {
 }
 #[cfg(test)]
 pub(crate) use run::data_message_wire_len;
+pub(crate) use run::{checked_data_message_wire_len, data_message_wire_len_from_payload_len};
 #[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) use run::{materialized_data_message_wire_len, receive_credit_encode};
-pub(crate) use run::{checked_data_message_wire_len, data_message_wire_len_from_payload_len};
 pub mod message {
     //! Module for peer messages
     use super::*;

@@ -18089,7 +18089,10 @@ pub mod isi {
             if let Parameter::Custom(custom) = parameter {
                 use iroha_data_model::parameter::{GovernanceClockParametersV1, sccp_operator};
                 if custom.id().name().as_ref() == sccp_operator::PARAMETER_ID_STR {
-                    super::sccp::governance::admit_test_network_operator(state_transaction, custom)?;
+                    super::sccp::governance::admit_test_network_operator(
+                        state_transaction,
+                        custom,
+                    )?;
                 }
                 if custom.id() == GovernanceClockParametersV1::parameter_id() {
                     let current = state_transaction.world.parameters.get().sumeragi();

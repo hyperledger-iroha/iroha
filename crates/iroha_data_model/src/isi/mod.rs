@@ -107,6 +107,7 @@ pub mod runtime_carrier;
 /// Typed one-time SoraFS successor repair instruction.
 pub mod sorafs_repair;
 pub mod taira_activation;
+pub mod taira_keyed_state;
 pub mod taira_parliament_bootstrap;
 pub mod taira_read_scope;
 /// Canonical registered instruction storage.
@@ -449,6 +450,7 @@ impl_direct_instruction_box!(crate::isi::runtime_upgrade::AttestRuntimeSupportV1
 impl_direct_instruction_box!(crate::isi::runtime_upgrade::ContainRuntimeV1);
 impl_direct_instruction_box!(crate::isi::sorafs_repair::ApplySorafsRepairV1);
 impl_direct_instruction_box!(crate::isi::taira_activation::ScheduleTairaTimeIronwoodV1);
+impl_direct_instruction_box!(crate::isi::taira_keyed_state::ScheduleTairaKeyedStateV1);
 impl_direct_instruction_box!(crate::isi::taira_read_scope::ScheduleTairaReadScopeV1);
 impl_direct_instruction_box!(
     crate::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1

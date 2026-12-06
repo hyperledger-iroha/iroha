@@ -134,6 +134,34 @@ fn original_parent_service_context_retains_signed_dataspace_scope() {
 }
 
 #[test]
+fn a_parent_service_preparation_serves_only_the_parent_cut_it_prepared() {
+    let mut chain = chain(SumeragiRootScope::Global);
+    let mut preparation = ParentServicePreparation::default();
+    {
+        let view = chain.state().view();
+        assert!(preparation.is_unprepared());
+        assert!(!preparation.serves(&view, 3), "nothing prepared");
+        preparation.prepare(&view, 3).unwrap();
+        assert!(!preparation.is_unprepared());
+        assert!(preparation.serves(&view, 3));
+        assert!(!preparation.serves(&view, 2), "another parent height");
+    }
+    chain.commit_at(4_000, Vec::new());
+    let view = chain.state().view();
+    assert!(
+        !preparation.serves(&view, 3),
+        "the cut moved past its parent"
+    );
+    assert!(
+        !preparation.serves(&view, 4),
+        "its reads belong to the old parent"
+    );
+    let mut fresh = ParentServicePreparation::default();
+    fresh.prepare(&view, 4).unwrap();
+    assert!(fresh.serves(&view, 4));
+}
+
+#[test]
 fn original_native_successor_authority_retains_its_actual_source_pool() {
     // Pin before fixture publication so its retired State generations cannot be
     // refunded by another test while this original pool is measured or exhausted.

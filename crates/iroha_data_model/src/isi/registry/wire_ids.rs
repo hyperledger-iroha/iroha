@@ -344,6 +344,7 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(consensus_keys::ApplyThresholdKeyLifecycleCertificateV1 => "iroha.consensus.threshold-key-lifecycle.apply.v1"),
     built_in_wire_id!(crate::isi::sorafs_repair::ApplySorafsRepairV1 => "iroha.sorafs.bootstrap.repair.apply.v1", register, tolerant),
     built_in_wire_id!(crate::isi::taira_activation::ScheduleTairaTimeIronwoodV1 => "iroha.runtime.taira_time_ironwood.schedule.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::taira_keyed_state::ScheduleTairaKeyedStateV1 => "iroha.runtime.taira_keyed_state.schedule.v1", register, tolerant),
     built_in_wire_id!(crate::isi::taira_read_scope::ScheduleTairaReadScopeV1 => "iroha.runtime.taira_read_scope.schedule.v1", register, tolerant),
     built_in_wire_id!(crate::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1 => "iroha.runtime.taira_parliament_bootstrap.schedule.v1", register, tolerant),
     built_in_wire_id!(crate::isi::child_runtime::AuthorizeChildRuntimeActionV1 => "iroha.runtime.child_admin.authorize.v1", register, tolerant),

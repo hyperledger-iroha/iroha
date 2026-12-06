@@ -226,6 +226,7 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
             SubmitPrivacyIronwoodProofV1,
         },
         taira_activation::ScheduleTairaTimeIronwoodV1,
+        taira_keyed_state::ScheduleTairaKeyedStateV1,
         taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
         taira_read_scope::ScheduleTairaReadScopeV1,
     };
@@ -235,6 +236,7 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
             | SubmitPrivacyIronwoodProofV1::WIRE_ID
             | SchedulePrivacyIronwoodLimitsUpdateV1::WIRE_ID
             | ScheduleTairaTimeIronwoodV1::WIRE_ID
+            | ScheduleTairaKeyedStateV1::WIRE_ID
             | ScheduleTairaReadScopeV1::WIRE_ID
             | ScheduleTairaParliamentBootstrapV1::WIRE_ID
     )

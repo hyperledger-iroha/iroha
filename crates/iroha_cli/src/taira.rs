@@ -193,6 +193,8 @@ pub enum Command {
     RetireValidatorConfig(crate::taira_public_reset::RetireValidatorConfig),
     /// Prepare, sign or assemble the local one-time Time and Ironwood activation certificate.
     TimeIronwood(crate::taira_time_ironwood::TimeIronwood),
+    /// Prepare, sign or assemble the local certificate of one keyed State step.
+    KeyedState(crate::taira_keyed_state::KeyedState),
     /// Prepare, sign and assemble the scoped-read permission activation on Taira.
     ReadScope(crate::taira_read_scope::ReadScope),
     /// Prepare, sign and assemble the one anonymous Parliament activation on Taira.
@@ -228,6 +230,9 @@ impl Run for Command {
             ),
             Self::TimeIronwood(_) => {
                 eyre::bail!("`taira time-ironwood` must run before client configuration is loaded")
+            }
+            Self::KeyedState(_) => {
+                eyre::bail!("`taira keyed-state` must run before client configuration is loaded")
             }
             Self::ReadScope(_) => {
                 eyre::bail!("`taira read-scope` must run before client configuration is loaded")

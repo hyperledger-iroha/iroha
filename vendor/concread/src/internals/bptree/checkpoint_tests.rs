@@ -580,7 +580,8 @@ fn deferred_checkpoint_refuses_the_same_final_generation_and_opens_at_first_edit
     let parent_tag = cursor.txid;
     let root = cursor.root;
     let length = cursor.length;
-    let mut checkpoint = without_allocations(|| CursorCheckpoint::new_deferred(&mut cursor)).unwrap();
+    let mut checkpoint =
+        without_allocations(|| CursorCheckpoint::new_deferred(&mut cursor)).unwrap();
     assert!(checkpoint.is_deferred());
     assert_eq!(checkpoint.as_ref().txid, parent_tag);
     assert_eq!(checkpoint.get_before(&0), Some(&100));

@@ -16,8 +16,6 @@ mod axt_envelope_fixture;
 mod axt_proof_envelope;
 #[path = "../ballot_proof_json.rs"]
 mod ballot_proof_json;
-#[path = "../fastpq_amx_formal.rs"]
-mod fastpq_amx_formal;
 #[path = "../ballot_proof_roundtrip.rs"]
 mod ballot_proof_roundtrip;
 #[path = "../blockheader_roundtrip.rs"]
@@ -30,6 +28,8 @@ mod consensus_roundtrip;
 mod da_ingest_roundtrip;
 #[path = "../data_model.rs"]
 mod data_model;
+#[path = "../fastpq_amx_formal.rs"]
+mod fastpq_amx_formal;
 #[path = "../find_roles_by_account_id.rs"]
 mod find_roles_by_account_id;
 #[path = "../id_json.rs"]

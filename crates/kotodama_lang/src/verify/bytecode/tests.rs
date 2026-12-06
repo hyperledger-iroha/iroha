@@ -1369,7 +1369,10 @@ fn lists_in_events_json_and_maps_are_compared() {
     };
     differs(
         COLLECTIONS,
-        &replaced("emit Batch { items: items,", "emit Batch { items: [total, total],"),
+        &replaced(
+            "emit Batch { items: items,",
+            "emit Batch { items: [total, total],",
+        ),
         "announce",
         "the queued ledger effects are those of the source",
     );

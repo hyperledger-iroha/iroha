@@ -202,6 +202,7 @@ fn validate_boundary(
     )
 }
 
+/// Whether this is the one deployment the owner's Taira authorizations name.
 pub(super) fn is_taira(chain_id: &ChainId, network: NetworkId) -> bool {
     #[cfg(test)]
     if fixture_deployment::accepts(chain_id, network) {
@@ -539,4 +540,4 @@ pub(crate) fn validate_fixture_boundary(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

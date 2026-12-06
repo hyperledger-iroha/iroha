@@ -2134,6 +2134,28 @@ impl<'s> Worker<'s> {
             .lane_merge()
             .is_some_and(|section| !section.merges.is_empty());
         if height > 2 {
+            // A leader executing at the height its own assembly prepared continues that
+            // assembly's parent-service custody: the same complete parent and predecessor
+            // reads and authority, rechecked against this cut, instead of reading and decoding
+            // both frames again. Otherwise the attempt prepares its own.
+            let attempt = self
+                .signature_decode
+                .as_mut()
+                .expect("original signed proposal");
+            if attempt.parent_service.is_unprepared()
+                && self
+                    .assembly_parent_service
+                    .as_ref()
+                    .is_some_and(|(scope, assembly)| {
+                        scope.height == height && assembly.serves(&original_view, height - 1)
+                    })
+            {
+                attempt.parent_service = self
+                    .assembly_parent_service
+                    .take()
+                    .expect("checked assembly preparation")
+                    .1;
+            }
             let prepared = self
                 .signature_decode
                 .as_mut()
