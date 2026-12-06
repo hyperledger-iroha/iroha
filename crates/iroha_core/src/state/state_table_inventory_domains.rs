@@ -1649,6 +1649,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::LocalArtifact,
+        reason: "In-process key of the sidecar store's provisional-admission verdict memory: one digest of a native verification's exact input (canonical proof intent, statement and proof bytes, genesis hash and authoritative height). It lives only in bounded process memory and is never persisted, signed, carried or committed; it is not a commitment over State and grants no admission by itself",
+        literals: &[r"iroha:private-settlement:provisional-proof-verification:v1"],
+    },
+    OtherDomains {
         usage: Use::Record,
         reason: "SoraFS, SoraNet, Soracloud and Taikai custody, gateway, token, moderation, repair, order-book, reputation-journal and topology records, identifiers and signing preimages",
         literals: &[
