@@ -1684,49 +1684,92 @@ fn leakage_canary_needles(
     ] {
         push_leakage_canary_needle(&mut needles, &capsule_canary.name, encoding, bytes);
     }
-    let account = leakage_canary_account_id(&request.payload.variant)?;
-    let asset = leakage_canary_asset_definition_id(&request.payload.variant)?;
-    push_leakage_canary_needle(
+    append_leakage_identity_needles(
         &mut needles,
         &leakage_canary(request, "account_id")?.name,
-        "canonical_account_bytes",
-        hex::decode(account.to_canonical_hex()?)?,
-    );
-    push_leakage_canary_needle(
-        &mut needles,
-        &leakage_canary(request, "account_id")?.name,
-        "account_public_key_bytes",
-        account.expect_single_signatory().to_bytes().1.to_vec(),
-    );
-    push_leakage_canary_needle(
-        &mut needles,
-        &leakage_canary(request, "account_id")?.name,
-        "norito_account_id",
-        norito::encode_canonical(&account)?,
-    );
-    push_leakage_canary_needle(
-        &mut needles,
         &leakage_canary(request, "asset_id")?.name,
-        "asset_address_payload",
-        leakage_asset_address_payload(&asset).to_vec(),
-    );
-    push_leakage_canary_needle(
-        &mut needles,
-        &leakage_canary(request, "asset_id")?.name,
-        "norito_asset_definition_id",
-        norito::encode_canonical(&asset)?,
-    );
-    push_leakage_canary_needle(
-        &mut needles,
-        &leakage_canary(request, "asset_id")?.name,
-        "asset_uuid_bytes",
-        asset.aid_bytes().to_vec(),
-    );
+        &request.payload.variant,
+    )?;
     ensure!(
         !needles.is_empty(),
         "leakage canary scan inventory is empty"
     );
     Ok(needles)
+}
+
+/// The canonical account bytes. `to_canonical_hex` renders them as lowercase hex with a
+/// `0x` prefix, which is required and removed before decoding.
+fn leakage_canonical_account_bytes(account: &AccountId) -> Result<Vec<u8>> {
+    let canonical_hex = account.to_canonical_hex()?;
+    let digits = canonical_hex
+        .strip_prefix("0x")
+        .ok_or_else(|| eyre!("canonical account hex {canonical_hex} lacks its 0x prefix"))?;
+    Ok(hex::decode(digits)?)
+}
+
+fn append_leakage_identity_needles(
+    needles: &mut Vec<LeakageCanaryNeedleV1>,
+    account_canary: &str,
+    asset_canary: &str,
+    variant: &str,
+) -> Result<()> {
+    let account = leakage_canary_account_id(variant)?;
+    let asset = leakage_canary_asset_definition_id(variant)?;
+    push_leakage_canary_needle(
+        needles,
+        account_canary,
+        "canonical_account_bytes",
+        leakage_canonical_account_bytes(&account)?,
+    );
+    push_leakage_canary_needle(
+        needles,
+        account_canary,
+        "account_public_key_bytes",
+        account.expect_single_signatory().to_bytes().1.to_vec(),
+    );
+    push_leakage_canary_needle(
+        needles,
+        account_canary,
+        "norito_account_id",
+        norito::encode_canonical(&account)?,
+    );
+    push_leakage_canary_needle(
+        needles,
+        asset_canary,
+        "asset_address_payload",
+        leakage_asset_address_payload(&asset).to_vec(),
+    );
+    push_leakage_canary_needle(
+        needles,
+        asset_canary,
+        "norito_asset_definition_id",
+        norito::encode_canonical(&asset)?,
+    );
+    push_leakage_canary_needle(
+        needles,
+        asset_canary,
+        "asset_uuid_bytes",
+        asset.aid_bytes().to_vec(),
+    );
+    Ok(())
+}
+
+#[test]
+fn leakage_identity_needles_derive_for_both_variants() {
+    for variant in ["left", "right"] {
+        let account = leakage_canary_account_id(variant).unwrap();
+        let expected = iroha::data_model::account::AccountAddress::from_account_id(&account)
+            .unwrap()
+            .canonical_bytes()
+            .unwrap();
+        assert_eq!(leakage_canonical_account_bytes(&account).unwrap(), expected);
+        let mut needles = Vec::new();
+        append_leakage_identity_needles(&mut needles, "account_id", "asset_id", variant).unwrap();
+        assert!(needles.iter().any(|needle| needle.name == "account_id"
+            && needle.encoding == "canonical_account_bytes"
+            && needle.bytes == expected));
+        assert!(needles.iter().any(|needle| needle.name == "asset_id"));
+    }
 }
 
 fn ensure_leakage_sources_redacted(
