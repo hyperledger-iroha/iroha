@@ -775,10 +775,12 @@ The share route runs these steps in order:
    itself does not run for every upload. A relation failure or a proof that
    does not verify is refused with 400 `private_settlement_invalid_request`.
    A verifier that stops on a local resource limit, such as a failed
-   allocation, has not judged the upload: Torii answers with the overload
+   allocation, including one while it checks an opened proof row, has not
+   judged the upload: Torii answers with the overload
    refusal, 503 `private_settlement_overloaded` and `Retry-After: 1`, which
    the SDK retries like a shed request. A verifier that stops on a local
-   invariant fault answers 503 `private_settlement_service_unavailable`. Every
+   invariant or profile fault, again including one in an opened-row check,
+   answers 503 `private_settlement_service_unavailable`. Every
    refusal drops the admission, which releases the reservation. Only a
    successful verification mints the
    `PrivateSettlementVerifiedProvisionalUploadV1` that step 4 of the share
@@ -789,19 +791,23 @@ The share route runs these steps in order:
    The store bounds this work per exact verifier input: one digest over the
    canonical proof intent, statement and proof bytes, the genesis hash and
    the authoritative height, which are everything the verifier reads. At most
-   one verification of an input runs concurrently on this node; an identical
-   request that arrives meanwhile is refused with 503
-   `private_settlement_admission_pending` and `Retry-After: 1` and waits for
-   nothing. The same refusal answers any request while as many verifications
-   run as `sidecar_max_records`, whatever their inputs. A definitive verdict
-   (verified, or refused by the relation or the proof) is remembered for later
-   identical requests; a resource limit or invariant fault refuses the request
-   and is not remembered, so the next identical request runs the verifier
-   again. The memory holds at most `sidecar_max_records` verdicts, forgetting
-   the oldest first. It is kept only in memory and keyed only by the verifier
-   input: it is never derived from a record's existence and never persisted,
-   so after a restart, at each new height and once a verdict is forgotten the
-   verifier runs again.
+   one verification of an input runs concurrently on this node. A request
+   that reaches this step is first looked up among the remembered verdicts: a
+   remembered verdict decides this step at once, passing or refusing the
+   upload, even while every verification slot is busy. Only an input with no remembered verdict meets
+   the running limit: it is refused with 503
+   `private_settlement_admission_pending` and `Retry-After: 1`, and waits for
+   nothing, while the same input is being verified or while as many
+   verifications run as `sidecar_max_records`, whatever their inputs. A
+   definitive verdict (verified, or refused by the relation or the proof) is
+   remembered for later identical requests; a resource limit or invariant
+   fault refuses the request and is not remembered. The memory holds at most
+   `sidecar_max_records` verdicts, forgetting the oldest first. It is kept
+   only in memory and keyed only by the verifier input: it is never derived
+   from a record's existence and never persisted. So a retry after a fault,
+   after its verdict was forgotten, after a restart or at a new height is
+   eligible for a fresh verification, if it passes the steps before this one
+   and finds a free slot.
 
 An uploader therefore cannot choose a longer custody period, and two
 concurrent requests for one new digest or bundle leg cannot both reach the
@@ -849,10 +855,14 @@ match; its lifecycle is unchanged, so it still expires after its manifest
 height. The match is by payload: the receipt does not carry the winning
 availability body, so the record's `retention_until_height` is not compared
 and the record keeps its own. The release is accounting-only, so it changes
-no custody duration. Other provisional records, `Collecting` and `Audited`
-records, `Prepared` records that hold only this node's own Prepare vote, and
-`Aborted` or `Expired` records that never received a Prepare certificate and
-carry no release marker are unbound. A local vote is not evidence: otherwise a
+no custody duration. A record is unbound exactly when it has no persisted
+Prepare certificate, its lifecycle is not `Finalized` and it carries no
+release marker: provisional records, `Collecting` and `Audited` records,
+`Prepared` records that hold only this node's own Prepare vote, and `Aborted`
+or `Expired` records, each of them only while it has neither that
+certificate nor a release marker. A receipt that binds the exact material
+can release a record in any of these lifecycles, a still `Collecting` one
+included. A local vote is not evidence: otherwise a
 sponsor could free its quota with votes that never form a certificate. A
 record is **live** while it is provisional or nonterminal; only live records
 can still grow. The store keeps two counts:
@@ -916,12 +926,18 @@ bounds.
 material is durable here, and the signature promises custody until the
 signed `retention_until_height`. The store does not record whether a signed
 share left the node, so it treats every record as covered by that promise:
-certified and self-attested material keeps its signed retention. Pruning
-removes:
-- a terminal certified record, once the authoritative height passes the
-  `retention_until_height` of its signed availability body;
-- a provisional record, once the height passes the same signed retention
-  height.
+certified and self-attested material keeps its signed retention. These
+records become eligible for pruning:
+- a terminal certified record, once the observed authoritative height
+  exceeds the `retention_until_height` of its signed availability body;
+- a provisional record, once the observed height exceeds the same signed
+  retention height.
+
+The reconciliation worker removes eligible records when it runs: it pages
+through the store on a timer and prunes each page at the height it observes,
+so removal can come later than the first eligible height. The signed
+retention bounds how long custody is promised, not how soon the disk is
+reclaimed.
 
 Nonterminal `Collecting`, `Audited`, `Prepared`, and `CommitCertified` records
 are never pruned. No record is reclaimed at manifest expiry, whatever its
@@ -949,13 +965,15 @@ a legitimate refusal.
 Reconciliation moves an unresolved `Collecting`, `Audited`, `Prepared` or
 `CommitCertified` record to `Expired` once the height passes its expiry. The
 transition releases the record's pool-head, nullifier and output reservations;
-the record, and its quota charge if it is unbound, remain until its retention
-passes.
+the record, and its quota charge if it is unbound, remain until pruning
+removes the record.
 
 As a consequence, a failed attempt, one that no Prepare certificate or
 committed receipt released, charges the sponsor's quota until pruning removes
-it at the first height strictly greater than its signed retention: by default
-`expiry_height` plus 1,000,000 blocks (`sidecar_retention_blocks`). A sponsor
+it. It is eligible for pruning once the observed height exceeds its signed
+retention, by default `expiry_height` plus 1,000,000 blocks
+(`sidecar_retention_blocks`), and is removed when reconciliation next runs
+over it. A sponsor
 whose unbound records fill `sidecar_max_unbound_records_per_sponsor` at one
 validator cannot store new material there until one of them is pruned or
 released; an exact retry of material already durable there is not refused for
@@ -1627,20 +1645,22 @@ records fit the 384 MiB sponsor byte quota. Grown live records can lower the
 number of new records that fit (see the growth reserve above).
 
 Request load per validator follows from the SDK fan-out: one pass of a phase
-sends one request per leg to each of the leg's four committee validators and
-runs at most four legs at once (`crates/iroha/src/client/private_settlement/leg_fanout.rs`).
-A validator therefore receives one concurrent request per leg of the bundle
-that it serves in that pass. This bounds concurrency, not the requests of a
-phase: recovery, the vote, a certificate handoff and admission retries can
-each contact the same member again for the same leg. With three legs on
-sixteen validators in four disjoint groups of four, as in the localnet
-harness, that is one concurrent request per bundle per pass; with overlapping
-committees it is at most four. One request's two jobs take permits one after
-the other, never both at once. The account cap of 8 thus covers at least two
-of one sponsor's bundles in the same pass at one validator, and eight with
-disjoint committees, while no other request of that account holds a permit
-there; every account's requests also compete for the pool's
-`max_inflight_requests` permits.
+sends at most one request per leg to each of the leg's four committee
+validators and runs at most four legs at once
+(`crates/iroha/src/client/private_settlement/leg_fanout.rs`); a pass need not
+reach every member, since a certificate handoff can skip a member that has
+not responded. A validator therefore receives at most one concurrent request
+per active leg and member in a pass. This bounds concurrency, not the
+requests of a phase: recovery, the vote, a certificate handoff and admission
+retries are separate sends and can each contact the same member again for
+the same leg. With three legs on sixteen validators in four disjoint groups
+of four, as in the localnet harness, that is at most one concurrent request
+per bundle per pass; with overlapping committees it is at most four. One
+request's two jobs take permits one after the other, never both at once. The
+account cap of 8 thus covers at least two of one sponsor's bundles in the
+same pass at one validator, and eight with disjoint committees, while no
+other request of that account holds a permit there; every account's requests
+also compete for the pool's `max_inflight_requests` permits.
 
 Records are counted separately from requests. A three-leg bundle leaves at
 most three unbound records for its sponsor on a validator that serves all
