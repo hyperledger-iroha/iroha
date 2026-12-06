@@ -262,13 +262,8 @@ impl PrivateSettlementPhaseSignerV1 {
         else {
             return Err(PrivateSettlementPhaseErrorV1);
         };
-        validate_private_settlement_prepare_lock_registration_v1(
-            &state.world.private_settlement_staged_locks,
-            &state.world.private_settlement_lock_counts,
-            barrier,
-            authoritative_height,
-        )
-        .map_err(|_| PrivateSettlementPhaseErrorV1)?;
+        // The request's own fields are compared with the typed row first, so a
+        // mismatching submission costs no registration walk over the lock set.
         let registered = manifest
             .legs
             .iter()
@@ -283,6 +278,13 @@ impl PrivateSettlementPhaseSignerV1 {
         {
             return Err(PrivateSettlementPhaseErrorV1);
         }
+        validate_private_settlement_prepare_lock_registration_v1(
+            &state.world.private_settlement_staged_locks,
+            &state.world.private_settlement_lock_counts,
+            barrier,
+            authoritative_height,
+        )
+        .map_err(|_| PrivateSettlementPhaseErrorV1)?;
         self.persist_certificate(
             store,
             manifest,
