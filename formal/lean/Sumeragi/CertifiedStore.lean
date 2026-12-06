@@ -209,7 +209,7 @@ variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
 /-- A formed QC, its original protected queue item and this Kura provenance
 reach the live Core in applied order. The body projection preserves the worker
 job's actual native handle, header and height. -/
-theorem applied {f : VoteAuthentication.Formation h d} {s : Site f} (a : Available s) (n : Delivery a)
+theorem applied {f : VoteOrigin.Formation h d} {s : Site f} (a : Available s) (n : Delivery a)
     (driver : DriverPipeline.State) (objects : Actions) (seq : Nat) (prior : List CommitApply.Head)
     (invariant : DriverBarrier.Invariant driver.barrier) (covered : Covered driver seq)
     (backoff : DriverPersistence.Backoff) (previous : UInt64) (priorConfig : CommitApply.Head → Nat)
@@ -219,7 +219,7 @@ theorem applied {f : VoteAuthentication.Formation h d} {s : Site f} (a : Availab
     (prepared : app.prepare (head a.item) = .ok (some f.qc.fields.value.result))
     (admitted : Admitted env disk (bodyOf a.body.bodyId) f.qc)
     (published : app.publish (head a.item) = .ok n.configId) :
-    Certified h (.commit f.qc.fields.view.toNat s.installed.tip.value) ∧
+    HonestCommitQC h f.qc.fields.view.toNat s.installed.tip.value ∧
     s.installed.result.emitted[a.older.length]? = some a.item ∧
     ServicePrefix backoff [head a.item] previous (enqueue objects false false prior (returned driver (objects.offer a.item) seq))
       n.live.applied ∧
@@ -286,7 +286,7 @@ theorem Waiting.retained {b previous job tail bodyOf app cursor}
 /-- After any finite refusal history, a serviced ready append with storage
 evidence and a successful publish reach the original certified Core notice.
 The successor queue survives every refusal and the final publication. -/
-theorem appliedAfterRetries {f : VoteAuthentication.Formation h d} {s : Site f}
+theorem appliedAfterRetries {f : VoteOrigin.Formation h d} {s : Site f}
     (a : Available s) (n : Delivery a) {b tail bodyOf app cursor}
     (waiting : Waiting b n.live.applied (head a.item) tail bodyOf app cursor)
     (prepared : app.prepare (head a.item) = .ok (some f.qc.fields.value.result))

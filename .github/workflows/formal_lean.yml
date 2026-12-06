@@ -27,11 +27,13 @@ on:
       - "scripts/formal/sumeragi_commit_route_ir.py"
       - "scripts/formal/sumeragi_commit_height_ir.py"
       - "scripts/formal/sumeragi_input_ir.py"
+      - "scripts/formal/sumeragi_profile_sites.py"
       - "pytests/scripts/sumeragi_*_mir_test.py"
       - "pytests/scripts/sumeragi_commit_route_ir_test.py"
       - "pytests/scripts/conftest.py"
       - "pytests/scripts/sumeragi_commit_height_ir_test.py"
       - "pytests/scripts/sumeragi_input_ir_test.py"
+      - "pytests/scripts/sumeragi_profile_sites_test.py"
       - "scripts/formal/sumeragi_kura_*_rules.py"
       - "scripts/formal/sumeragi_driver_replay.py"
       - "pytests/scripts/sumeragi_driver_refinement_test.py"
@@ -166,11 +168,15 @@ jobs:
           shared-key: sumeragi-formal-replay
       - name: Rebuild SORA Parliament and runtime upgrade Rust refinement evidence
         run: python3 -B scripts/formal/parliament_rust_refinement.py --check
-      - name: Check compiled Sumeragi reducer, commit routing and driver input handling
+      - name: Check compiled Sumeragi reducer, node driver programs and release-build sites
         run: |
           python3 -B scripts/formal/sumeragi_reducer_refinement.py --check
           python3 -B scripts/formal/sumeragi_input_ir.py --check
-          python3 -B scripts/formal/sumeragi_commit_route_ir.py --check
+          python3 -B scripts/formal/sumeragi_reducer_mir.py --emit iroha_sumeragi "$RUNNER_TEMP/reducer.mir"
+          python3 -B scripts/formal/sumeragi_reducer_mir.py --emit iroha_core "$RUNNER_TEMP/iroha_core.mir"
+          python3 -B scripts/formal/sumeragi_commit_route_ir.py --check --mir "$RUNNER_TEMP/iroha_core.mir"
+          python3 -B scripts/formal/sumeragi_exec_queue_mir.py --check --mir-core "$RUNNER_TEMP/iroha_core.mir"
+          python3 -B scripts/formal/sumeragi_profile_sites.py --check --mir "$RUNNER_TEMP/reducer.mir" --core-mir "$RUNNER_TEMP/iroha_core.mir"
       - name: Match the proved signing rules to the Rust methods
         run: python3 -B scripts/formal/sumeragi_signing_refinement.py --check
       - name: Match the proved timeout table and Tick decisions to Rust
@@ -238,6 +244,7 @@ jobs:
           python3 -B -m pytest -q pytests/scripts/sumeragi_signing_refinement_test.py pytests/scripts/sumeragi_arithmetic_ir_test.py pytests/scripts/sumeragi_pacemaker_ir_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_timeout_refinement_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_*_mir_test.py pytests/scripts/sumeragi_commit_height_ir_test.py pytests/scripts/sumeragi_input_ir_test.py pytests/scripts/sumeragi_commit_route_ir_test.py
+          SUMERAGI_REDUCER_MIR="$RUNNER_TEMP/reducer.mir" SUMERAGI_CORE_MIR="$RUNNER_TEMP/iroha_core.mir" python3 -B -m pytest -q pytests/scripts/sumeragi_profile_sites_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_driver_refinement_test.py pytests/scripts/sumeragi_driver_replay_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_availability_replay_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_daemon_replay_test.py

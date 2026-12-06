@@ -1092,10 +1092,10 @@ fn immutable_stream_keeps_exact_bounds_and_original_metered_charges() {
 
 #[test]
 fn immutable_field_scratch_backpatches_after_the_preorder_table_is_full() {
-    struct FieldRows<'a>(&'a [Vec<u8>]);
-    impl SerializePayload for FieldRows<'_> {
+    struct FieldRows(Vec<Vec<u8>>);
+    impl SerializePayload for FieldRows {
         fn serialize(&self, encoder: &mut Encoder<'_>) -> Result<(), Error> {
-            write_fixed_len_prefixed(encoder, &self.0.to_vec())
+            write_fixed_len_prefixed(encoder, &self.0)
         }
     }
 
@@ -1103,9 +1103,9 @@ fn immutable_field_scratch_backpatches_after_the_preorder_table_is_full() {
     // compact prefix. Its final width must fit in the already measured field.
     let mut rows = vec![Vec::new(); 140];
     rows.push(vec![0x5f; 150]);
+    let value = FieldRows(rows);
     for flags in [0, header_flags::COMPACT_LEN] {
         let _layout = DecodeFlagsGuard::enter(flags);
-        let value = FieldRows(&rows);
         let mut expected = Vec::new();
         serialize_to_buffer(&value, &mut expected).unwrap();
         let mut actual = Vec::new();

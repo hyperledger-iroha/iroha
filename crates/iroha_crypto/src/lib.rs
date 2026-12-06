@@ -1035,7 +1035,7 @@ impl Zeroize for PublicKeyCompact {
         self.algorithm_and_payload = ConstVec::from(bytes);
     }
 }
-pub use signature::ed25519::Ed25519ParsedPublicKey;
+pub use signature::ed25519::{Ed25519EquationEvidence, Ed25519ParsedPublicKey};
 /// Reusable scratch storage for Ed25519 batch verification.
 #[derive(Debug, Default)]
 pub struct Ed25519BatchScratch<'a> {
@@ -1198,11 +1198,47 @@ pub fn ed25519_verify_batch_preparsed_deterministic_with_scratch<'a>(
         scratch,
     )
 }
+/// Check the original complete batch using any individual strict equations established locally.
+/// A complete, exactly matching set may elide arithmetic. A partial or foreign set runs the
+/// original verifier over the same ordered chunk. Both paths retain the original scratch
+/// reservations and local success-cache state transitions.
+///
+/// # Errors
+/// Returns the same result as [`ed25519_verify_batch_preparsed_deterministic_with_scratch`].
+pub fn ed25519_verify_batch_with_equation_evidence<'a>(
+    messages: &[&'a [u8]],
+    signatures: &[&[u8]],
+    public_keys: &[Ed25519ParsedPublicKey],
+    evidence: &[Option<Ed25519EquationEvidence>],
+    scratch: &mut Ed25519BatchScratch<'a>,
+) -> Result<(), Error> {
+    let all_proven = evidence.len() == messages.len()
+        && evidence
+            .iter()
+            .zip(messages)
+            .zip(signatures)
+            .zip(public_keys)
+            .all(|(((proof, message), signature), key)| {
+                proof
+                    .as_ref()
+                    .is_some_and(|p| p.matches(message, signature, key))
+            });
+    ed25519_verify_batch_inner(messages, signatures, public_keys, scratch, all_proven)
+}
 fn ed25519_verify_batch_preparsed_deterministic_with_scratch_inner<'a>(
     messages: &[&'a [u8]],
     signatures: &[&[u8]],
     public_keys: &[Ed25519ParsedPublicKey],
     scratch: &mut Ed25519BatchScratch<'a>,
+) -> Result<(), Error> {
+    ed25519_verify_batch_inner(messages, signatures, public_keys, scratch, false)
+}
+fn ed25519_verify_batch_inner<'a>(
+    messages: &[&'a [u8]],
+    signatures: &[&[u8]],
+    public_keys: &[Ed25519ParsedPublicKey],
+    scratch: &mut Ed25519BatchScratch<'a>,
+    all_proven: bool,
 ) -> Result<(), Error> {
     if messages.is_empty()
         || !(messages.len() == signatures.len() && signatures.len() == public_keys.len())
@@ -1223,11 +1259,20 @@ fn ed25519_verify_batch_preparsed_deterministic_with_scratch_inner<'a>(
     };
     let Some(second) = misses.next() else {
         let ((message, signature), key) = first;
+        if all_proven {
+            signature::ed25519::remember_verify_ok(key.as_dalek(), message, signature);
+            return Ok(());
+        }
         return key.verify_batch_singleton(message, signature);
     };
 
     for ((message, signature), key) in [first, second].into_iter().chain(misses) {
-        let parsed = signature::ed25519::Ed25519Sha512::parse_signature(signature)?;
+        let parsed = if all_proven {
+            // The strict equation established canonical nonidentity prime-order R and scalar S.
+            ed25519_dalek::Signature::try_from(signature).map_err(|_| Error::BadSignature)?
+        } else {
+            signature::ed25519::Ed25519Sha512::parse_signature(signature)?
+        };
         scratch
             .signatures
             .try_reserve(1)
@@ -1243,6 +1288,17 @@ fn ed25519_verify_batch_preparsed_deterministic_with_scratch_inner<'a>(
         scratch.signatures.push(parsed);
         scratch.public_keys.push(*key.as_dalek());
         scratch.miss_messages.push(message);
+    }
+    if all_proven {
+        for ((message, signature), key) in scratch
+            .miss_messages
+            .iter()
+            .zip(&scratch.signatures)
+            .zip(&scratch.public_keys)
+        {
+            signature::ed25519::remember_verify_ok(key, message, &signature.to_bytes());
+        }
+        return Ok(());
     }
     signature::ed25519::Ed25519Sha512::verify_batch_preparsed_signatures_uncached(
         &scratch.miss_messages,
@@ -1799,6 +1855,35 @@ impl BlsNormalPopVerifiedKey {
         }
     }
 
+    /// [`Self::from_owned_uncached`], reusing an exact relation it already verified here.
+    ///
+    /// The retained point is used only for a BLS-normal key whose complete compressed
+    /// key bytes and complete proof bytes equal a relation that passed the uncached
+    /// verifier in this process; the verifier is a pure function of those bytes, so the
+    /// outcome and point are the ones it would compute again. Every other input runs
+    /// the uncached verifier unchanged, with its original rejection, and a success is
+    /// retained. Both paths move the same key backing and allocate no Rust heap backing.
+    ///
+    /// # Errors
+    /// Exactly those of [`Self::from_owned_uncached`].
+    pub fn from_owned_retained(
+        public_key: PublicKey,
+        pop: &[u8],
+    ) -> Result<Self, (PublicKey, SignatureVerificationError)> {
+        if let Some(point) = RetainedBlsNormalRelations::point(&public_key, pop)
+            && let Ok(proof_of_possession) = pop.try_into()
+        {
+            return Ok(Self {
+                public_key,
+                point,
+                proof_of_possession,
+            });
+        }
+        let verified = Self::from_owned_uncached(public_key, pop)?;
+        RetainedBlsNormalRelations::retain(&verified);
+        Ok(verified)
+    }
+
     /// Whether `pop` is the exact canonical proof retained by this credential.
     ///
     /// This comparison allocates no backing and performs no new verification.
@@ -1821,6 +1906,88 @@ impl BlsNormalPopVerifiedKey {
             .map_or(&[][..], |(_, payload)| payload)
     }
 }
+/// Capacity of the retained BLS-normal relations: two complete maximal committees.
+#[cfg(feature = "bls")]
+const BLS_NORMAL_RETAINED_RELATIONS: usize = 64;
+
+/// One BLS-normal `PoP` relation that passed the uncached verifier, with its parsed point.
+#[cfg(feature = "bls")]
+#[derive(Clone, Copy)]
+struct RetainedBlsNormalRelation {
+    key: [u8; 48],
+    proof: [u8; 96],
+    point: blstrs::G1Affine,
+}
+
+/// Fixed inline FIFO of exact verified relations; lookup and retention never allocate.
+#[cfg(feature = "bls")]
+struct RetainedBlsNormalRelations {
+    entries: [Option<RetainedBlsNormalRelation>; BLS_NORMAL_RETAINED_RELATIONS],
+    next: usize,
+}
+
+#[cfg(feature = "bls")]
+static RETAINED_BLS_NORMAL_RELATIONS: Mutex<RetainedBlsNormalRelations> =
+    Mutex::new(RetainedBlsNormalRelations {
+        entries: [None; BLS_NORMAL_RETAINED_RELATIONS],
+        next: 0,
+    });
+
+#[cfg(feature = "bls")]
+impl RetainedBlsNormalRelations {
+    /// The point of an exact retained relation for this complete key and proof, if any.
+    /// A poisoned store is a miss: the caller then runs the uncached verifier.
+    fn point(public_key: &PublicKey, proof: &[u8]) -> Option<blstrs::G1Affine> {
+        let Ok((Algorithm::BlsNormal, key)) = public_key.borrowed_parts() else {
+            return None;
+        };
+        let store = RETAINED_BLS_NORMAL_RELATIONS.lock().ok()?;
+        store
+            .entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.key.as_slice() == key && entry.proof.as_slice() == proof)
+            .map(|entry| entry.point)
+    }
+
+    /// Retain the relation of a credential the uncached verifier just admitted.
+    fn retain(verified: &BlsNormalPopVerifiedKey) {
+        let Ok((Algorithm::BlsNormal, key)) = verified.public_key.borrowed_parts() else {
+            return;
+        };
+        let Ok(key) = <[u8; 48]>::try_from(key) else {
+            return;
+        };
+        let Ok(mut store) = RETAINED_BLS_NORMAL_RELATIONS.lock() else {
+            return;
+        };
+        let proof = verified.proof_of_possession;
+        if store
+            .entries
+            .iter()
+            .flatten()
+            .any(|entry| entry.key == key && entry.proof == proof)
+        {
+            return;
+        }
+        let slot = store.next;
+        store.entries[slot] = Some(RetainedBlsNormalRelation {
+            key,
+            proof,
+            point: verified.point,
+        });
+        store.next = (slot + 1) % BLS_NORMAL_RETAINED_RELATIONS;
+    }
+
+    #[cfg(test)]
+    fn clear() {
+        if let Ok(mut store) = RETAINED_BLS_NORMAL_RELATIONS.lock() {
+            store.entries = [None; BLS_NORMAL_RETAINED_RELATIONS];
+            store.next = 0;
+        }
+    }
+}
+
 #[cfg(feature = "bls")]
 impl fmt::Debug for BlsNormalPopVerifiedKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1837,6 +2004,80 @@ impl PartialEq for BlsNormalPopVerifiedKey {
 }
 #[cfg(feature = "bls")]
 impl Eq for BlsNormalPopVerifiedKey {}
+#[cfg(all(test, feature = "bls"))]
+mod bls_retained_relation_tests {
+    use super::*;
+    use crate::test_allocations::without_allocations;
+
+    fn rejection(
+        result: Result<BlsNormalPopVerifiedKey, (PublicKey, SignatureVerificationError)>,
+    ) -> String {
+        result
+            .map(|_| ())
+            .map_err(|(_, error)| error.into_error().to_string())
+            .unwrap_err()
+    }
+
+    #[test]
+    fn retained_relation_reuses_only_an_exact_verified_key_and_proof() {
+        RetainedBlsNormalRelations::clear();
+        let pair = KeyPair::from_seed(b"retained-pop-relation".to_vec(), Algorithm::BlsNormal);
+        let proof = bls_normal_pop_prove(pair.private_key()).unwrap();
+        assert!(RetainedBlsNormalRelations::point(pair.public_key(), &proof).is_none());
+        let uncached =
+            BlsNormalPopVerifiedKey::from_owned_uncached(pair.public_key().clone(), &proof)
+                .unwrap();
+        assert!(
+            RetainedBlsNormalRelations::point(pair.public_key(), &proof).is_none(),
+            "the uncached verifier retains nothing"
+        );
+
+        // A miss verifies, moves the original backing and retains the relation.
+        let owned = pair.public_key().clone();
+        let backing = owned.borrowed_parts().unwrap().1.as_ptr();
+        let first =
+            without_allocations(|| BlsNormalPopVerifiedKey::from_owned_retained(owned, &proof))
+                .unwrap();
+        assert_eq!(first.payload().as_ptr(), backing);
+        assert_eq!(first.point, uncached.point);
+        assert!(first.proof_of_possession_matches(&proof));
+        let next = RETAINED_BLS_NORMAL_RELATIONS.lock().unwrap().next;
+        assert_eq!(next, 1);
+
+        // An exact hit imports the same point without allocating; it is retained once.
+        let owned = pair.public_key().clone();
+        let hit =
+            without_allocations(|| BlsNormalPopVerifiedKey::from_owned_retained(owned, &proof))
+                .unwrap();
+        assert_eq!(hit.point, uncached.point);
+        assert_eq!(hit, uncached);
+        assert_eq!(RETAINED_BLS_NORMAL_RELATIONS.lock().unwrap().next, next);
+
+        // Any other proof or key runs the uncached verifier with its original error.
+        let mut changed = proof.clone();
+        changed[17] ^= 1;
+        let foreign = KeyPair::from_seed(b"retained-pop-foreign".to_vec(), Algorithm::BlsNormal);
+        let small = KeyPair::from_seed(b"retained-pop-small".to_vec(), Algorithm::BlsSmall);
+        for (key, offered) in [
+            (pair.public_key(), changed.as_slice()),
+            (pair.public_key(), &proof[..95]),
+            (pair.public_key(), &[][..]),
+            (foreign.public_key(), proof.as_slice()),
+            (small.public_key(), proof.as_slice()),
+        ] {
+            let expected = rejection(BlsNormalPopVerifiedKey::from_owned_uncached(
+                key.clone(),
+                offered,
+            ));
+            let owned = key.clone();
+            let observed = rejection(without_allocations(|| {
+                BlsNormalPopVerifiedKey::from_owned_retained(owned, offered)
+            }));
+            assert_eq!(observed, expected);
+        }
+        assert_eq!(RETAINED_BLS_NORMAL_RELATIONS.lock().unwrap().next, next);
+    }
+}
 /// Verify ONE pre-aggregated BLS-normal signature over MULTIPLE distinct messages, where the
 /// message of each group was signed by every key of that group (e.g. a Sumeragi timeout
 /// certificate: its signers grouped by the view of the certificate they carried).

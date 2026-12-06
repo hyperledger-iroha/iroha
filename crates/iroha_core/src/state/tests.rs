@@ -377,6 +377,19 @@ fn account_role_ranges_borrow_state_without_retaining_lookup_accounts() {
     verify(&world.view());
 }
 
+state_test! { sync current_block_hash_is_captured_once_and_follows_a_replaced_header
+    let state = blank_test_state();
+    let header = BlockHeader::new(nonzero!(1_u64), None, None, 5, 0);
+    let mut block = state.block(header);
+    let mut transaction = block.transaction();
+    assert_eq!(transaction.curr_block_hash(), header.hash());
+    assert_eq!(transaction.curr_block_hash(), transaction._curr_block.hash());
+    let replaced = BlockHeader::new(nonzero!(1_u64), None, None, 9, 0);
+    assert_ne!(replaced.hash(), header.hash());
+    transaction._curr_block = replaced;
+    assert_eq!(transaction.curr_block_hash(), replaced.hash());
+}
+
 state_test! { sync internal_event_publication_preserves_internal_order_without_external_retention
     let state = blank_test_state();
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);

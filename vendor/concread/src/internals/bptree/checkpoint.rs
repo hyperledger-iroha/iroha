@@ -73,6 +73,11 @@ pub(crate) struct CursorCheckpoint<
 > {
     cursor: &'a mut CursorWrite<K, V, M>,
     parent: Option<&'a mut CheckpointBuffers<K, V, M>>,
+    // `None` while a live checkpoint is deferred: it saves the parent root and
+    // advances the generation at its first edit. Until then its exclusive borrow
+    // keeps the cursor equal to the parent, so reads see the parent and apply or
+    // rollback have nothing to move. Applying consumes the guard, so no resolved
+    // checkpoint is ever observed through this state.
     saved: Option<Saved<K, V, M>>,
 }
 
@@ -88,7 +93,39 @@ impl<'a, K: Clone + Ord + Debug, V: Clone, M: MapMode + NodeCloning<K, V>>
         cursor.assert_operable();
         cursor.funding.assert_funding_idle();
         let next = checked_next_generation(cursor.txid)?;
-        let saved = Saved {
+        let saved = Self::save(cursor);
+        cursor.txid = next;
+        Some(Self {
+            cursor,
+            parent,
+            saved: Some(saved),
+        })
+    }
+
+    /// Begin a top-level checkpoint that opens at its first edit.
+    ///
+    /// Generation exhaustion refuses here, exactly as [`Self::new`] does. The
+    /// exclusive borrow keeps the cursor unchanged until the first edit, so that
+    /// check still holds when the checkpoint opens. Only unfunded cursors may defer:
+    /// prepaid planning observes the cursor generation before any edit.
+    pub(crate) fn new_deferred(cursor: &'a mut CursorWrite<K, V, M>) -> Option<Self> {
+        cursor.assert_operable();
+        cursor.funding.assert_funding_idle();
+        checked_next_generation(cursor.txid)?;
+        Some(Self {
+            cursor,
+            parent: None,
+            saved: None,
+        })
+    }
+
+    /// Whether this checkpoint is still deferred: no edit has opened it yet.
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.saved.is_none()
+    }
+
+    fn save(cursor: &CursorWrite<K, V, M>) -> Saved<K, V, M> {
+        Saved {
             root: NonNull::new(cursor.root).expect("original non-null cursor root"),
             txid: cursor.txid,
             length: cursor.length,
@@ -103,13 +140,19 @@ impl<'a, K: Clone + Ord + Debug, V: Clone, M: MapMode + NodeCloning<K, V>>
                 first: M::empty_retained_buffer(),
                 last: M::empty_retained_buffer(),
             },
-        };
-        cursor.txid = next;
-        Some(Self {
-            cursor,
-            parent,
-            saved: Some(saved),
-        })
+        }
+    }
+
+    // Open a deferred checkpoint exactly as an eager one would have opened at
+    // construction: the cursor has not changed since then.
+    fn open_deferred(&mut self) {
+        if self.saved.is_some() {
+            return;
+        }
+        let next = checked_next_generation(self.cursor.txid)
+            .expect("deferred checkpoint generation was checked at construction");
+        self.saved = Some(Self::save(self.cursor));
+        self.cursor.txid = next;
     }
 
     pub(crate) fn as_ref(&self) -> &CursorWrite<K, V, M> {
@@ -123,7 +166,11 @@ impl<'a, K: Clone + Ord + Debug, V: Clone, M: MapMode + NodeCloning<K, V>>
         Q: Ord + ?Sized,
     {
         self.cursor.assert_operable();
-        self.saved.as_ref().expect("live checkpoint").search(key)
+        match self.saved.as_ref() {
+            Some(saved) => saved.search(key),
+            // Deferred: no edit has happened, so the parent root is the current root.
+            None => self.cursor.search(key),
+        }
     }
 
     pub(crate) fn edit_parts(
@@ -139,6 +186,7 @@ impl<'a, K: Clone + Ord + Debug, V: Clone, M: MapMode + NodeCloning<K, V>>
     pub(crate) fn joined_edit_parts(
         &mut self,
     ) -> (&mut CursorWrite<K, V, M>, &mut CheckpointBuffers<K, V, M>) {
+        self.open_deferred();
         (
             self.cursor,
             &mut self.saved.as_mut().expect("live checkpoint").buffers,
@@ -146,6 +194,7 @@ impl<'a, K: Clone + Ord + Debug, V: Clone, M: MapMode + NodeCloning<K, V>>
     }
 
     pub(crate) fn checkpoint(&mut self) -> Option<CursorCheckpoint<'_, K, V, M>> {
+        self.open_deferred();
         CursorCheckpoint::new(
             self.cursor,
             Some(&mut self.saved.as_mut().expect("live checkpoint").buffers),
@@ -155,7 +204,14 @@ impl<'a, K: Clone + Ord + Debug, V: Clone, M: MapMode + NodeCloning<K, V>>
     // The sealed mode hooks move custody only. No charge or payload destructor
     // runs while resolving this checkpoint or transferring ancestor originals.
     fn take_applied_buffers(&mut self) -> CheckpointBuffers<K, V, M> {
-        let saved = self.saved.take().expect("live checkpoint");
+        let Some(saved) = self.saved.take() else {
+            // Deferred and never opened: no original was displaced, the cursor is
+            // still the parent, and a deferred checkpoint has no parent slot.
+            return CheckpointBuffers {
+                first: M::empty_retained_buffer(),
+                last: M::empty_retained_buffer(),
+            };
+        };
         if let Some(parent) = self.parent.take() {
             parent.absorb(saved.buffers)
         } else {

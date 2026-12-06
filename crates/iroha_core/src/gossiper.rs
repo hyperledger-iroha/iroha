@@ -50,7 +50,52 @@ use tokio::sync::mpsc;
 mod restricted;
 mod signature_batches;
 mod worker;
+/// Check configured Ed25519 chunks on the node's existing pipeline worker pool.
+/// Returns one verdict per chunk in input order. The first failing index is relative
+/// to that chunk so each ingress surface can preserve its own per-entry outcomes.
+/// With no worker pool, the caller completes all chunks in order on its own thread.
+/// An optional issuer takes the original tuple index and may return an independently
+/// established equation. Incomplete evidence uses the original complete chunk verifier.
+///
+/// # Panics
+///
+/// The message, signature and key columns must contain the same number of entries.
+#[doc(hidden)]
+pub fn verify_ingress_ed25519_batches(
+    state: Option<&State>,
+    messages: &[&[u8]],
+    signatures: &[&[u8]],
+    public_keys: &[iroha_crypto::Ed25519ParsedPublicKey],
+    batch_cap: NonZeroUsize,
+    issue: Option<&(dyn Fn(usize) -> Option<iroha_crypto::Ed25519EquationEvidence> + Sync)>,
+) -> Vec<Result<(), (usize, String)>> {
+    assert_eq!(messages.len(), signatures.len());
+    assert_eq!(messages.len(), public_keys.len());
+    let pool = state
+        .filter(|_| messages.len() > batch_cap.get())
+        .and_then(|state| state.pipeline_parallelism().pool());
+    signature_batches::verify(
+        messages,
+        signatures,
+        public_keys,
+        batch_cap,
+        pool.as_deref(),
+        issue,
+    )
+}
+
 type EntrypointHash = HashOf<TransactionEntrypoint>;
+/// Inbound gossip inputs admitted under one lifecycle fence and committed view.
+///
+/// A chunk bounds how long one inbound batch holds the fence that Torii admission and lane
+/// lifecycle publication also take, while still replacing per-input views with one.
+const GOSSIP_ADMISSION_CHUNK: usize = 64;
+/// Gossip metadata of one accepted input, kept for its outcome after queue admission.
+struct AcceptedGossipInput {
+    route: GossipRoute,
+    advertised_plan: RoutingPlan,
+    entrypoint_hash: EntrypointHash,
+}
 const DROP_REASON_NO_RESTRICTED_TARGETS: &str = "no_restricted_targets";
 const DROP_REASON_ROUTE_MISMATCH: &str = "route_mismatch";
 const DROP_REASON_NONCANONICAL_ROUTING_PLAN: &str = "noncanonical_routing_plan";
@@ -1866,13 +1911,13 @@ impl TransactionGossiper {
                 signatures.push(signature);
                 public_keys.push(public_key);
             }
-            let pool = self.state.pipeline_parallelism().pool();
-            let results = signature_batches::verify(
+            let results = verify_ingress_ed25519_batches(
+                Some(&self.state),
                 &messages,
                 &signatures,
                 &public_keys,
                 batch_cap,
-                pool.as_deref(),
+                None,
             );
             for (indices, result) in batch_items.chunks(batch_cap.get()).zip(results) {
                 match result {
@@ -1890,10 +1935,12 @@ impl TransactionGossiper {
                 }
             }
         }
+        // Acceptance is a stateless check of each input. Stop at the first local refusal:
+        // the inputs before it are still admitted, in order, before it is returned. A
+        // completed rejection is reported at its position among the admission outcomes.
+        let mut accepted_inputs = Vec::with_capacity(materialized.len());
+        let mut accept_deferred = None;
         for mut candidate in materialized {
-            let route = candidate.route;
-            let advertised_plan = candidate.plan;
-            let entrypoint_hash = candidate.entrypoint_hash;
             let accepted = if let Some(err) = candidate.precheck_rejection.take() {
                 Err(err)
             } else {
@@ -1910,16 +1957,57 @@ impl TransactionGossiper {
                 )
             };
             match accepted {
-                Ok(tx) => {
+                Ok(tx) => accepted_inputs.push(Ok((
+                    tx,
+                    AcceptedGossipInput {
+                        route: candidate.route,
+                        advertised_plan: candidate.plan,
+                        entrypoint_hash: candidate.entrypoint_hash,
+                    },
+                ))),
+                Err(err) => match err.into_execution_deferred() {
+                    Ok(original) => {
+                        accept_deferred = Some(original);
+                        break;
+                    }
+                    Err(completed) => accepted_inputs.push(Err(completed)),
+                },
+            }
+        }
+        let mut accepted_inputs = accepted_inputs.into_iter().peekable();
+        while accepted_inputs.peek().is_some() {
+            let mut chunk = Vec::with_capacity(GOSSIP_ADMISSION_CHUNK);
+            let mut rejected = None;
+            while chunk.len() < GOSSIP_ADMISSION_CHUNK {
+                match accepted_inputs.next_if(Result::is_ok) {
+                    Some(admit) => chunk.push(admit.expect("matched accepted input")),
+                    None => match accepted_inputs.next_if(Result::is_err) {
+                        // A rejection ends the chunk; it is reported after the chunk's outcomes.
+                        Some(completed) => {
+                            rejected = completed.err();
+                            break;
+                        }
+                        None => break,
+                    },
+                }
+            }
+            let outcomes = if chunk.is_empty() {
+                Vec::new()
+            } else {
+                self.admit_gossip_chunk(state, chunk)
+            };
+            for (input, admission) in outcomes {
+                let AcceptedGossipInput {
+                    route,
+                    advertised_plan,
+                    entrypoint_hash,
+                } = input;
+                {
                     let advertised_route = RoutingDecision::new(route.lane_id, route.dataspace_id);
                     // Acceptance already retains the original canonical frame in `tx`. The
-                    // queue routes it and, only on an exact advertised-plan match, admits that
-                    // same owner, all under one lifecycle fence and one committed view.
-                    let push_result = match self.queue.admit_gossip_with_state(
-                        tx,
-                        state,
-                        &advertised_plan,
-                    ) {
+                    // queue routed it and, only on an exact advertised-plan match, admitted
+                    // that same owner under its chunk's one lifecycle fence and committed view.
+                    let push_result = match admission {
                         GossipAdmission::Pushed(push_result) => push_result,
                         GossipAdmission::Unrouted(crate::queue::RoutingResolveError::Deferred(
                             original,
@@ -2070,13 +2158,63 @@ impl TransactionGossiper {
                         }
                     }
                 }
-                Err(err) => match err.into_execution_deferred() {
-                    Ok(original) => return Err(original),
-                    Err(completed) => iroha_logger::error!(%completed, "Transaction rejected"),
-                },
+            }
+            if let Some(completed) = rejected {
+                iroha_logger::error!(%completed, "Transaction rejected");
             }
         }
-        Ok(())
+        accept_deferred.map_or(Ok(()), Err)
+    }
+    /// Admit one chunk of accepted gossip inputs in order under one lifecycle fence and
+    /// committed view, stopping after the first local refusal.
+    ///
+    /// Each input's outcome is exactly [`Queue::admit_gossip_with_state`]'s. If the shared
+    /// admission cannot start, every input takes that separate operation instead.
+    fn admit_gossip_chunk(
+        &self,
+        state: &State,
+        chunk: Vec<(AcceptedTransaction<'static>, AcceptedGossipInput)>,
+    ) -> Vec<(AcceptedGossipInput, GossipAdmission)> {
+        fn deferred(admission: &GossipAdmission) -> bool {
+            matches!(
+                admission,
+                GossipAdmission::Unrouted(crate::queue::RoutingResolveError::Deferred(_))
+                    | GossipAdmission::Pushed(Err(crate::queue::Failure {
+                        err: crate::queue::Error::Deferred(_),
+                        ..
+                    }))
+            )
+        }
+        let mut outcomes = Vec::with_capacity(chunk.len());
+        let operations = chunk.len().saturating_mul(2);
+        let mut pending = chunk.into_iter();
+        let mut stopped = false;
+        // The caller republishes the TEU backlog gauges once per gossip batch.
+        let shared =
+            self.queue
+                .with_unpublished_ingress_admission(state, operations, |admission| {
+                    for (tx, input) in pending.by_ref() {
+                        let outcome = admission.admit_gossip(tx, &input.advertised_plan);
+                        stopped = deferred(&outcome);
+                        outcomes.push((input, outcome));
+                        if stopped {
+                            return;
+                        }
+                    }
+                });
+        if shared.is_err() && !stopped {
+            for (tx, input) in pending {
+                let outcome = self
+                    .queue
+                    .admit_gossip_with_state(tx, state, &input.advertised_plan);
+                let stop = deferred(&outcome);
+                outcomes.push((input, outcome));
+                if stop {
+                    break;
+                }
+            }
+        }
+        outcomes
     }
 }
 impl worker::Handler for TransactionGossiper {
@@ -4137,6 +4275,60 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             gossiper.queue.queued_len(),
             1,
             "missing suffix route metadata must not suppress aligned valid entries"
+        );
+    }
+    #[test]
+    fn gossip_admission_chunks_keep_every_input_outcome() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        let foreign = GossipRoute {
+            lane_id: LaneId::new(9),
+            dataspace_id: DataSpaceId::new(9),
+        };
+        let count = GOSSIP_ADMISSION_CHUNK * 2 + 3;
+        let (mut txs, mut routes, mut plans) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut admitted, mut refused) = (Vec::new(), Vec::new());
+        for index in 0..count {
+            let (mut signed, _) = build_transaction(&format!("chunked gossip {index}"));
+            let entry_route = match index % 7 {
+                // A completed signature rejection splits the accepted inputs around it.
+                3 => {
+                    corrupt_signature(&mut signed);
+                    route
+                }
+                // A route that the local plan does not select is not admitted.
+                5 => foreign,
+                _ => route,
+            };
+            let hash = TransactionEntrypoint::External(signed.clone()).hash();
+            if matches!(index % 7, 3 | 5) {
+                refused.push(hash);
+            } else {
+                admitted.push(hash);
+            }
+            routes.push(entry_route);
+            plans.push(plan_for_route(entry_route));
+            txs.push(signed.into());
+        }
+        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+            txs,
+            routes,
+            plans,
+            plane: GossipPlane::Public,
+        }));
+        assert_eq!(gossiper.queue.queued_len(), admitted.len());
+        assert!(
+            admitted
+                .iter()
+                .all(|hash| gossiper.queue.contains_entrypoint_hash(*hash))
+        );
+        assert!(
+            refused
+                .iter()
+                .all(|hash| !gossiper.queue.contains_entrypoint_hash(*hash))
         );
     }
     #[test]

@@ -20,7 +20,7 @@ variable {c : Committee} {h : History c} {d : Domain}
 to be a successful reply or even to emit an event. The body can also be the
 resumed available item of DelayedApply.Late. -/
 structure Step (h : History c) (d : Domain) where
-  formation : VoteAuthentication.Formation h d
+  formation : VoteOrigin.Formation h d
   site : Site formation
   available : Available site
   backoff : DriverPersistence.Backoff
@@ -109,7 +109,7 @@ structure Bound (a : Seen h d) (w : Step h d) : Prop where
   installed : w.site.installed.tip.commitQC = some w.formation.qc
   offered : w.site.installed.result.emitted[w.available.older.length]? = some w.available.item
   domain : d.matches w.job.qc.fields
-  certified : Certified h (.commit w.job.qc.fields.view.toNat w.job.qc.fields.value)
+  certified : HonestCommitQC h w.job.qc.fields.view.toNat w.job.qc.fields.value
   authenticated : w.available.authenticated w.available.body
   parent : w.available.body.parent = w.site.state.tip.value
   height : a.event.height = w.job.height
@@ -194,14 +194,14 @@ theorem accepted (a : Application h d) : ∃ w, Applied a w := by
 /-- Equality holds for every pair of supporting jobs, even when an event
 has multiple possible origins. This is agreement on both certified digests.
 It makes no identification of configuration objects or signature sets. -/
-theorem sameValue (rules : HonestRules h) {a b : Seen h d} {x y : Step h d}
+theorem sameValue (rules : HonestMemberRules h) {a b : Seen h d} {x y : Step h d}
     (left : Bound a x) (right : Bound b y) :
     a.event.blockHash = b.event.blockHash ∧ x.job.qc.fields.value = y.job.qc.fields.value := by
   have eq : x.job.qc.fields.value = y.job.qc.fields.value :=
-    VoteAuthentication.commitAgreement rules x.formation y.formation x.site.kind y.site.kind
+    VoteOrigin.commitAgreement rules x.formation y.formation x.site.kind y.site.kind
   exact ⟨by rw [left.hash,right.hash,eq],eq⟩
 
-theorem agreement (rules : HonestRules h) (a b : Application h d) :
+theorem agreement (rules : HonestMemberRules h) (a b : Application h d) :
     ∃ x y, Applied a x ∧ Applied b y ∧ a.event.blockHash = b.event.blockHash ∧
       x.job.qc.fields.value.result = y.job.qc.fields.value.result := by
   obtain ⟨x,left⟩ := accepted a

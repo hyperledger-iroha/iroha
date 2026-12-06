@@ -3,15 +3,13 @@
 use super::PublicationPhase;
 use crate::{
     block::{CommittedBlock, ValidBlock},
-    state::StateBlock,
+    state::{CapturedExecWitness, StateBlock},
     sumeragi::block_store::can_reuse_publication_wire,
 };
 use iroha_allocation::ChargedBuffer;
 use iroha_crypto::Hash;
 use iroha_data_model::{
-    block::{
-        CommitCertificate, ReservedSharedSignedBlock, SharedSignedBlock, consensus::ExecWitness,
-    },
+    block::{CommitCertificate, ReservedSharedSignedBlock, SharedSignedBlock},
     events::EventBox,
 };
 
@@ -27,12 +25,12 @@ impl WitnessedBlock {
     pub(super) fn verify(
         phase: &mut PublicationPhase,
         overlay: &StateBlock<'_>,
-        witness: &ExecWitness,
+        witness: &CapturedExecWitness,
     ) -> Result<(Self, ChargedBuffer<u8>), String> {
         let PublicationPhase::Executed { valid, .. } = phase else {
             unreachable!("original executed phase")
         };
-        let identity = overlay.verify_sumeragi_execution_witness(valid.as_ref(), witness)?;
+        let identity = overlay.verify_captured_execution_witness(valid.as_ref(), witness)?;
         let PublicationPhase::Executed { valid, preimage } =
             std::mem::replace(phase, PublicationPhase::Consuming)
         else {

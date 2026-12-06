@@ -16,7 +16,9 @@ def choose (tip applied : UInt64) (next later : Config) : UInt64 × Config :=
   if tip = applied then (nextHeight applied,next) else (laterHeight applied,later)
 
 /-- The next round receives actual frames and an original signature log for
-the epoch of the selected configuration. The QC is computed by the receiver. -/
+the epoch of the selected configuration. Honest committee keys are
+unforgeable over the verification events the receiver reached, and every
+burst vote was reached. The QC is computed by the receiver. -/
 structure Round (tip target : UInt64) (cfg : Config) where
   base : ReceivedQuorum.Receiver
   awake : base.halted = false
@@ -29,8 +31,10 @@ structure Round (tip target : UInt64) (cfg : Config) where
   backend : Backend
   log : Log
   uses : base.config.verify = verify backend
-  auth : Original backend log
+  reached : VoteOrigin.Reached
+  origin : VoteOrigin.HonestOrigin committee (domain (receiver base tip target 0 cfg context)) backend log reached
   recorded : Recorded history (domain (receiver base tip target 0 cfg context)) log
+  arrivals : ∀ y ∈ burst.first :: burst.more, VoteOrigin.Seen reached (receiver base tip target 0 cfg context) y
   height : burst.first.fields.height = target
   view : burst.first.fields.view = 0
   kind : burst.first.fields.kind = .commit
@@ -51,7 +55,7 @@ private theorem signedFields {rx : ReceivedQuorum.Receiver} (b : Burst rx) {queu
   have stored := Option.some.inj (admitted.symm.trans frames)
   rw [IngressQuorum.noEviction _ _ _ _ room,b.emptyQueue,List.nil_append] at stored
   have perm := VoteIngress.drain_perm queued b.every (quorum rx.config.committee.length)
-    (by simp [stored,← b.fit.1]) (by simpa [stored] using b.room)
+    (by simp [stored,← b.fit.1])
   rw [drain] at perm
   have stable := (ReceivedQuorum.stableRun b.eligible b.aggregate (fun p s => (p,s)) b.raiseStage
     b.peer order empty 0).trans formed
@@ -81,7 +85,7 @@ structure Installed {cfg : Config} (st : CommitInstall.State) {target}
   view : qc.fields.view = 0
   kind : qc.fields.kind = .commit
   epoch : qc.fields.epoch = epochBytes cfg.epoch.id r.context
-  certified : Certified r.history (.commit qc.fields.view.toNat qc.fields.value)
+  certified : HonestCommitQC r.history qc.fields.view.toNat qc.fields.value
   accepted : CommitInstall.commitHeight env st false target .formed false qc =
     some (CommitInstall.install env st qc)
   retained : (CommitInstall.install env st qc).tip.commitQC = some qc ∧
@@ -89,7 +93,7 @@ structure Installed {cfg : Config} (st : CommitInstall.State) {target}
     (CommitInstall.install env st qc).tip.prevQC = st.tip.commitQC
 
 variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
-  {f : Formation h d} {site : Site f} {a : Available site}
+  {f : VoteOrigin.Formation h d} {site : Site f} {a : Available site}
   {p : AtSite site} {x : NativeApply.Session} {w : WorkInputs a x} {l ts}
   {next later : Config}
 
@@ -112,7 +116,7 @@ def Cycle (timing : Schedule w l ts) (v : Projection a x.config p.live)
       (completion run cursor).event = some (CommitApply.appliedEvent (head a.item) x.config) ∧
       readNotice v.decode (selected run cursor i) = some (event a p v) ∧
       ((readNotice v.decode (selected run cursor i)).bind
-        (fun e => (HeightResume.callback v.headers v.valid p.live e genesis round true).map (·.action))) =
+        (fun e => (HeightResume.callback v.headers CompiledValidateHeight.valid p.live e genesis round true).map (·.action))) =
         some (.enter choice.1 0 choice.2) ∧
       Installed st r env qc ∧
       TipWindow.Run (boot p) [] (TipWindow.afterCommit (updated a p v) st.tip qc
@@ -135,12 +139,12 @@ private theorem finish (timing : Schedule w l ts) (v : Projection a x.config p.l
     by_cases eq : p.live.tip.height = a.body.height <;> simp [choose,eq]
   obtain ⟨queued,order,qc,admitted,drained,formed,accepted,certified,_,past⟩ :=
     successor done entry st env same r.base r.awake r.context r.projected r.burst r.members
-      r.uses r.auth r.recorded r.height r.view r.kind
+      r.uses r.origin r.recorded r.arrivals r.height r.view r.kind
   have fields := signedFields r.burst admitted drained formed
   have installed := CommitInstall.installedTip env st qc
   refine ⟨run,cursor,i,qc,sameWork,done,turns,within,bound,position,picked,emitted,read,?_,?_,past⟩
   · rw [read,Option.bind_some]
-    have callback : HeightResume.callback v.headers v.valid p.live (event a p v) genesis round true =
+    have callback : HeightResume.callback v.headers CompiledValidateHeight.valid p.live (event a p v) genesis round true =
         some (HeightResume.resume (updated a p v) genesis round true) :=
       HeightResume.callback_iff.mpr ⟨_,done.accepted,rfl⟩
     simp [callback,entry]

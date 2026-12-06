@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import subprocess
@@ -105,3 +106,18 @@ def fields(mir: str, typ: str) -> dict[str, int]:
     if len(layouts) != 1:
         raise Unsupported(f"no unique MIR aggregate layout for {typ}")
     return {name: index for index, name in enumerate(layouts.pop())}
+
+
+def main() -> None:
+    """Emit one production library's MIR to a named file for the checks that accept one."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--emit", nargs=2, metavar=("PACKAGE", "OUT"), required=True,
+                        help="write the MIR of iroha_sumeragi or iroha_core to OUT")
+    package, output = parser.parse_args().emit
+    if package not in ("iroha_sumeragi", "iroha_core"):
+        raise SystemExit(f"unsupported package {package}")
+    compile_library(package, Path(output).resolve())
+
+
+if __name__ == "__main__":
+    main()

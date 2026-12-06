@@ -470,3 +470,48 @@ fn native_counter_actual_physical_refusal_retains_source_and_maps_original_typed
     drop(acquisition);
     assert_eq!(pool.reserved_bytes(), 0);
 }
+
+#[test]
+fn delivered_owned_acquisition_lends_its_original_slot_without_bytes_or_decoding() {
+    let _state_retirement = crossbeam_epoch::pin();
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    chain.commit_at(2_000, Vec::new());
+    let view = chain.state().view();
+    let budget = view.execution_budget();
+    let index = NonZeroUsize::new(2).unwrap();
+    let expected = *view.block_hashes().get(1).unwrap();
+    let mut donor = NativeCarrierAcquisition::new_owned(
+        view.kura_handle(),
+        index,
+        expected,
+        budget.clone(),
+        usize::MAX,
+    );
+    assert!(
+        donor.adopt_delivered(usize::MAX).is_none(),
+        "an undelivered acquisition lends nothing"
+    );
+    let body = donor.complete().unwrap();
+    let adopted = donor.adopt_delivered(usize::MAX).unwrap();
+    assert!(adopted.delivered, "the adopter owns a delivered body");
+    assert!(
+        adopted.bytes.is_none() && adopted.decoded.is_none() && adopted.decoder.is_none(),
+        "the adopter neither reads nor decodes the frame"
+    );
+    assert!(adopted.matches_owner(chain.kura(), 2, expected, &budget));
+    adopted.recheck_original_source().unwrap();
+    assert!(
+        adopted.adopt_delivered(usize::MAX).is_some(),
+        "an adopter selects the same original slot"
+    );
+
+    let mut borrowed =
+        NativeCarrierAcquisition::new(chain.kura(), index, expected, budget.clone(), usize::MAX);
+    let borrowed_body = borrowed.complete().unwrap();
+    assert_eq!(borrowed_body.hash(), expected);
+    assert!(
+        borrowed.adopt_delivered(usize::MAX).is_none(),
+        "a borrowed storage owner cannot back an owned adopter"
+    );
+    drop((adopted, donor, body, borrowed, borrowed_body));
+}

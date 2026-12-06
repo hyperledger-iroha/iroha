@@ -336,7 +336,7 @@ theorem custodyOfStaged (env : KuraAppend.Env) (body : KuraAppend.Body) (qc : Vo
 /-- The exact staged frame with a Kura receipt supplies the shared execution
 that State publishes. Successful primitive effects now determine the worker
 reply used by the arbitrary finite append-refusal theorem. -/
-theorem appliedAfterRetries {f : VoteAuthentication.Formation h d} {s : Site f}
+theorem appliedAfterRetries {f : VoteOrigin.Formation h d} {s : Site f}
     (a : Available s) (n : Delivery a) {b tail bodyOf app cursor}
     (o : Owner) (i : Inputs) (already : Bool)
     (waiting : Waiting b n.live.applied (head a.item) tail bodyOf
@@ -381,7 +381,7 @@ private def publicationControls : Prop :=
   let d : Decision := ⟨⟨101,41,3,8,9⟩,[4],⟨3,9,41,cfg⟩,qc⟩
   let c : KuraAppend.Certificate := ⟨some 1,[2],[3],[4],[5]⟩
   let f : KuraAppend.Frame :=
-    ⟨34,9,57,[6,7],some 1,true,some c,true,true,40,some (9,18),25,50,some [[8],[],[9,10]],false⟩
+    ⟨34,9,57,[6,7],some 1,true,some c,true,true,true,40,some (9,18),25,50,some [[8],[],[9,10]],false⟩
   let o : Owner := ⟨d,41,52,7,34,f,some 9,some 10,false⟩
   let r : Refusal := ⟨11,some 12⟩
   let a : Archive := ⟨some (9,57),false,none,some r,none⟩
@@ -567,16 +567,13 @@ def rustRules : List (String × String) := [
                 },
                 parent: Some((live.header.parent_hash, live.header.parent_result)),
             };
-            overlay.authorize_sumeragi_output_publication(
+            overlay.authorize_captured_output_publication(
                 committed,
-                live.witness
-                    .as_ref()
-                    .ok_or_else(|| {
-                        PublicationError::RecoveryRequired(
-                            "original witness disappeared before publication".into(),
-                        )
-                    })?
-                    .wire(),
+                live.witness.as_ref().ok_or_else(|| {
+                    PublicationError::RecoveryRequired(
+                        "original witness disappeared before publication".into(),
+                    )
+                })?,
                 certificate,
                 native_execution,
                 self.context.staging.appended_identity(staged),

@@ -90,15 +90,14 @@ theorem delivered (decode : List UInt8 → Option Vote) (v : Vote) {bytes : List
     (a : VoteIngress.Admission) (peer : Nat) (q : VoteIngress.Queue Vote) (every : Nat)
     (openGates : a.gateOpen = true ∧ a.alive = true ∧ a.lockAcquired = true ∧
       a.stillOpen = true ∧ a.stillAlive = true)
-    (instanceId : v.fields.instanceId = a.instanceId) (remote : peer ∉ a.own)
-    (room : q.sinceBulk + (VoteIngress.pushVote q a.cap peer v).rows.length < 2^32) :
+    (instanceId : v.fields.instanceId = a.instanceId) (remote : peer ∉ a.own) :
     let queued := VoteIngress.pushVote q a.cap peer v
     VoteIngress.admitFrame decode (fun v => v.fields.instanceId) true a peer bytes q = some queued ∧
       VoteIngress.Envelope peer v ∈ VoteIngress.drain every queued queued.rows.length := by
   have ok := (VoteIngress.admission_iff (instanceOf := fun v : Vote => v.fields.instanceId)
     (wireGateOpen := true) (q := q)).mpr ⟨rfl,v,decoded,openGates.1,
     openGates.2.1,instanceId,remote,openGates.2.2.1,openGates.2.2.2.1,openGates.2.2.2.2,rfl⟩
-  exact ⟨ok,(VoteIngress.drain_perm _ every _ rfl room).mem_iff.mpr (by simp [VoteIngress.pushVote])⟩
+  exact ⟨ok,(VoteIngress.drain_perm _ every _ rfl).mem_iff.mpr (by simp [VoteIngress.pushVote])⟩
 
 /-- A stable serviced sequence of network votes. Proxy replies and reports are
 observations of on_vote. Neither inserts a share in the certificate pool. -/

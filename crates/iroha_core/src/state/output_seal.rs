@@ -90,6 +90,35 @@ impl Drop for SealOwner<'_, '_> {
     }
 }
 
+/// The witness a publication check compares with the hash bound at sealing.
+///
+/// The captured owner supplies the hash it computed once from its own immutable original
+/// (offered test bytes are hashed afresh there). Any other borrowed witness is hashed
+/// afresh at the comparison, so its verdict and refusal stay where they were.
+#[derive(Clone, Copy)]
+enum PublicationWitness<'a> {
+    /// The retained original owner.
+    Captured(&'a crate::state::CapturedExecWitness),
+    /// Any other witness value.
+    Borrowed(&'a iroha_data_model::block::consensus::ExecWitness),
+}
+
+impl PublicationWitness<'_> {
+    fn hash(self) -> HashOf<iroha_data_model::block::consensus::ExecWitness> {
+        match self {
+            Self::Captured(captured) => captured.hash(),
+            Self::Borrowed(witness) => HashOf::new(witness),
+        }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Complete `validate_execution_outputs` runs inside `validated_output_seal_with`.
+    pub(in crate::state) static COMPLETE_OUTPUT_VALIDATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The certificate-free wire measurement and the immutable attachment that produced it.
 struct MeasuredOutputAttachment<'block> {
     block: &'block SignedBlock,
@@ -176,6 +205,9 @@ impl StateBlock<'_> {
         &self,
         block: &'block SignedBlock,
     ) -> Result<VerifiedExecutionOutput<'block>, String> {
+        if let Some(verified) = self.seal_bound_execution_output(block) {
+            return verified;
+        }
         let sealed = self.validated_output_seal(block)?;
         let attachment = MeasuredOutputAttachment::measure(block)?;
         self.verify_measured_output_seal(sealed, &attachment)?;
@@ -183,6 +215,56 @@ impl StateBlock<'_> {
             attachment,
             header: sealed.sccp_finality_header,
         })
+    }
+
+    /// The seal's identity was measured on the attachment that the complete
+    /// `set_execution_outputs` validation had just accepted under these same frozen
+    /// limits, and nothing else mints a seal. An unmetered measurement with the same
+    /// length and hash is the same canonical certificate-free wire (outputs, cached
+    /// output nodes, proposal bodies and policy), and the measurement applied the
+    /// current archive cap, so the complete `validate_execution_outputs` verdict is
+    /// Ok and the original order would reach the same remaining seal checks. Every
+    /// other case returns None: the caller runs the original order and its first error.
+    pub(in crate::state) fn seal_bound_execution_output<'block>(
+        &self,
+        block: &'block SignedBlock,
+    ) -> Option<Result<VerifiedExecutionOutput<'block>, String>> {
+        if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
+            return None;
+        }
+        let attachment = MeasuredOutputAttachment::measure(block).ok()?;
+        let sealed = self.bound_seal(&attachment)?;
+        Some(
+            self.verify_measured_output_seal(sealed, &attachment)
+                .map(|()| VerifiedExecutionOutput {
+                    attachment,
+                    header: sealed.sccp_finality_header,
+                }),
+        )
+    }
+
+    /// The completed seal when the unmetered `attachment` binds to it (proposal, length
+    /// and hash of the certificate-free wire) within the frozen executed-wire limit: the
+    /// seal-bound predicate of [`Self::seal_bound_execution_output`]. None under any codec
+    /// meter, without a completed seal or frozen limits, or on any difference.
+    fn bound_seal(
+        &self,
+        attachment: &MeasuredOutputAttachment<'_>,
+    ) -> Option<&SealedExecutionOutputs> {
+        if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
+            return None;
+        }
+        let Some(ExecutionOutputPlanState::Sealed(sealed)) = self.execution_output_plan.as_ref()
+        else {
+            return None;
+        };
+        let limits = self.frozen_output_capacity().ok()?.policy.limits();
+        (attachment.verify_binding(sealed).is_ok()
+            && attachment.wire_bytes
+                <= limits
+                    .max_executed_wire_bytes
+                    .min(iroha_data_model::block::consensus::MAX_EXECUTED_BLOCK_WIRE_BYTES))
+        .then_some(sealed)
     }
 
     /// Bind the recorder's actual complete witness before extraction. A second
@@ -233,22 +315,86 @@ impl StateBlock<'_> {
         block: &SignedBlock,
         witness: &iroha_data_model::block::consensus::ExecWitness,
     ) -> Result<(u64, Hash), String> {
-        self.verify_publication_witness(block, witness, || MeasuredOutputAttachment::measure(block))
+        self.verify_publication_witness(block, PublicationWitness::Borrowed(witness), || {
+            MeasuredOutputAttachment::measure(block)
+        })
+    }
+
+    /// [`Self::verify_sumeragi_execution_witness`] for the retained original owner,
+    /// comparing the hash it computed once from its own immutable original.
+    pub(crate) fn verify_captured_execution_witness(
+        &self,
+        block: &SignedBlock,
+        witness: &crate::state::CapturedExecWitness,
+    ) -> Result<(u64, Hash), String> {
+        self.verify_publication_witness(block, PublicationWitness::Captured(witness), || {
+            MeasuredOutputAttachment::measure(block)
+        })
     }
 
     fn verify_publication_witness<'block>(
         &self,
         block: &'block SignedBlock,
-        witness: &iroha_data_model::block::consensus::ExecWitness,
+        witness: PublicationWitness<'_>,
         measure: impl FnOnce() -> Result<MeasuredOutputAttachment<'block>, String>,
     ) -> Result<(u64, Hash), String> {
-        let sealed = self.validated_output_seal(block)?;
-        let measured = measure()?;
+        self.verify_publication_witness_with(block, witness, None, measure)
+    }
+
+    /// `appended_wire_bytes` is the certificate-free length that a durable append receipt
+    /// measured on this exact graph, admitted by `can_reuse_publication_wire`.
+    fn verify_publication_witness_with<'block>(
+        &self,
+        block: &'block SignedBlock,
+        witness: PublicationWitness<'_>,
+        appended_wire_bytes: Option<u64>,
+        measure: impl FnOnce() -> Result<MeasuredOutputAttachment<'block>, String>,
+    ) -> Result<(u64, Hash), String> {
+        let (sealed, measured) = if norito::core::decode_limits_active()
+            || norito::core::encode_work_accounting_active()
+        {
+            let sealed = self.validated_output_seal_with(block, appended_wire_bytes)?;
+            (sealed, measure()?)
+        } else {
+            // Unmetered, the measurement is a pure function of this immutable graph, so
+            // taking it first changes no verdict: every refusal still comes from the
+            // original order below, with the same first error.
+            let measured = measure();
+            let sealed = match measured
+                .as_ref()
+                .ok()
+                .and_then(|measured| self.seal_bound_measurement(block, measured))
+            {
+                Some(sealed) => sealed,
+                None => self.validated_output_seal_with(block, appended_wire_bytes)?,
+            };
+            (sealed, measured?)
+        };
         self.verify_measured_output_seal(sealed, &measured)?;
-        if sealed.witness_hash != Some(HashOf::new(witness)) {
+        if sealed.witness_hash != Some(witness.hash()) {
             return Err("publication witness differs from the actual captured witness".into());
         }
         Ok((measured.wire_bytes, measured.wire_hash))
+    }
+
+    /// The completed seal, when an unmetered measurement of this very `block` binds to it
+    /// within the frozen executed-wire limit: the shared seal-bound predicate
+    /// [`Self::bound_seal`], applied only to the graph being verified. The seal's identity
+    /// was measured right after `set_execution_outputs` accepted that attachment under the
+    /// same write-once frozen limits, and nothing else mints a seal. Equal length and hash of
+    /// the canonical certificate-free wire are the same signatures, proposal, outputs,
+    /// leaves and policy; encoding it rechecked every cached output node against those
+    /// leaves and applied the current archive cap. The complete `validate_execution_outputs`
+    /// verdict is therefore Ok. Any other case returns None and the caller runs the complete
+    /// validation.
+    fn seal_bound_measurement(
+        &self,
+        block: &SignedBlock,
+        measured: &MeasuredOutputAttachment<'_>,
+    ) -> Option<&SealedExecutionOutputs> {
+        std::ptr::eq(measured.block, block)
+            .then(|| self.bound_seal(measured))
+            .flatten()
     }
 
     /// Authorize this exact execution of a block the Sumeragi core committed: its witness
@@ -262,7 +408,57 @@ impl StateBlock<'_> {
         native_execution: crate::sumeragi::executor::NativeExecutionAuthorization,
         appended: Option<AppendedWireIdentity<'_>>,
     ) -> Result<(), ExecutionAttemptError<String>> {
-        self.verify_publication_witness(block.as_ref(), witness, || {
+        self.authorize_output_publication(
+            block,
+            PublicationWitness::Borrowed(witness),
+            certificate,
+            native_execution,
+            appended,
+        )
+    }
+
+    /// [`Self::authorize_sumeragi_output_publication`] for the retained original owner,
+    /// comparing the hash it computed once from its own immutable original.
+    pub(crate) fn authorize_captured_output_publication(
+        &mut self,
+        block: &crate::block::CommittedBlock,
+        witness: &crate::state::CapturedExecWitness,
+        certificate: &iroha_data_model::block::CommitCertificate,
+        native_execution: crate::sumeragi::executor::NativeExecutionAuthorization,
+        appended: Option<AppendedWireIdentity<'_>>,
+    ) -> Result<(), ExecutionAttemptError<String>> {
+        self.authorize_output_publication(
+            block,
+            PublicationWitness::Captured(witness),
+            certificate,
+            native_execution,
+            appended,
+        )
+    }
+
+    fn authorize_output_publication(
+        &mut self,
+        block: &crate::block::CommittedBlock,
+        witness: PublicationWitness<'_>,
+        certificate: &iroha_data_model::block::CommitCertificate,
+        native_execution: crate::sumeragi::executor::NativeExecutionAuthorization,
+        appended: Option<AppendedWireIdentity<'_>>,
+    ) -> Result<(), ExecutionAttemptError<String>> {
+        // A successful append receipt for this same immutable graph means its output leaves
+        // and nodes were already checked: by the witness check that minted the prepared
+        // identity, or by append's own complete validation. Any other graph or an active
+        // codec meter or lowered archive cap keeps the complete original validation.
+        let appended_wire_bytes = appended.as_ref().and_then(|appended| {
+            let (measured, (wire_bytes, _)) = appended.measurement();
+            can_reuse_publication_wire(
+                measured,
+                block.shared(),
+                wire_bytes,
+                norito::core::max_archive_len(),
+            )
+            .then_some(wire_bytes)
+        });
+        self.verify_publication_witness_with(block.as_ref(), witness, appended_wire_bytes, || {
             MeasuredOutputAttachment::after_append(block.shared(), appended)
         })?;
         self.validate_native_execution_authorization(&native_execution, block, certificate)?;
@@ -493,7 +689,12 @@ impl StateBlock<'_> {
             }
         }
         let attachment = self.attach_execution_outputs(block, finalize)?;
-        let sealed = self.validated_output_seal(attachment.block)?;
+        // The seal was just minted from this very attachment, under the same immutable
+        // borrow, after `set_execution_outputs` accepted it (`bound_seal`).
+        let sealed = match self.bound_seal(&attachment) {
+            Some(sealed) => sealed,
+            None => self.validated_output_seal(attachment.block)?,
+        };
         self.verify_measured_output_seal(sealed, &attachment)?;
         Ok(())
     }
@@ -678,8 +879,8 @@ impl StateBlock<'_> {
                     rows = leading;
                 }
             }
-            block
-                .set_execution_outputs(
+            let installed = block
+                .set_execution_outputs_measured(
                     rows,
                     fragments,
                     transcripts,
@@ -700,7 +901,14 @@ impl StateBlock<'_> {
                     );
                 }
             }
-            let attachment = MeasuredOutputAttachment::measure(block)?;
+            let attachment = match installed {
+                Some((wire_bytes, wire_hash)) => MeasuredOutputAttachment {
+                    block: &*block,
+                    wire_bytes,
+                    wire_hash,
+                },
+                None => MeasuredOutputAttachment::measure(block)?,
+            };
             let sealed = SealedExecutionOutputs {
                 sccp_finality_header: metadata.sccp_finality_header,
                 witness_hash: None,
@@ -746,14 +954,28 @@ impl StateBlock<'_> {
         &self,
         block: &SignedBlock,
     ) -> Result<&SealedExecutionOutputs, String> {
+        self.validated_output_seal_with(block, None)
+    }
+
+    fn validated_output_seal_with(
+        &self,
+        block: &SignedBlock,
+        appended_wire_bytes: Option<u64>,
+    ) -> Result<&SealedExecutionOutputs, String> {
         let Some(ExecutionOutputPlanState::Sealed(sealed)) = self.execution_output_plan.as_ref()
         else {
             return Err("execution outputs do not have a completed seal".into());
         };
         let limits = self.frozen_output_capacity()?.policy.limits();
-        block
-            .validate_execution_outputs(&limits)
-            .map_err(|error| error.to_string())?;
+        if !appended_wire_bytes
+            .is_some_and(|wire_bytes| appended_outputs_revalidate(block, &limits, wire_bytes))
+        {
+            #[cfg(test)]
+            COMPLETE_OUTPUT_VALIDATIONS.with(|count| count.set(count.get() + 1));
+            block
+                .validate_execution_outputs(&limits)
+                .map_err(|error| error.to_string())?;
+        }
         Ok(sealed)
     }
 
@@ -837,6 +1059,89 @@ impl StateBlock<'_> {
             }
         }
     }
+}
+
+/// Whether `validate_execution_outputs(limits)` must accept `block`, given a durable append
+/// receipt for this exact immutable graph whose certificate-free wire is `wire_bytes` long
+/// and was admitted by `can_reuse_publication_wire` (so `wire_bytes <= max_archive_len`).
+///
+/// The receipt proves the output leaves and cached nodes were checked: the prepared identity
+/// is minted only after the witness check ran the complete validation on this graph, and
+/// otherwise append ran `validate_finality_merkle_commitments` itself. The executed wire is
+/// the version byte followed by the canonical certificate-free frame, so `wire_bytes` is the
+/// `actual` length the original compares, and the payload is shorter than the archive cap.
+/// Everything else is checked here exactly as the original does. Any `false` sends the
+/// caller to the complete original validation, so every refusal keeps its error and order.
+fn appended_outputs_revalidate(
+    block: &SignedBlock,
+    limits: &iroha_data_model::block::output_budget::ExecutionOutputLimits,
+    wire_bytes: u64,
+) -> bool {
+    block.has_results()
+        && block.validate_execution_result_structure().is_ok()
+        && limits.validate_outputs(block.execution_outputs()).is_ok()
+        && wire_bytes
+            <= limits
+                .max_executed_wire_bytes
+                .min(iroha_data_model::block::consensus::MAX_EXECUTED_BLOCK_WIRE_BYTES)
+}
+
+#[test]
+fn appended_output_revalidation_accepts_only_what_the_complete_validation_accepts() {
+    use iroha_data_model::{
+        block::{decode_framed_signed_block, output_budget::ExecutionOutputLimits},
+        sumeragi_finality::test_fixtures::NativeFinalityFixture,
+    };
+
+    let fixture = NativeFinalityFixture::new();
+    let block = decode_framed_signed_block(&fixture.latest().block_wire).unwrap();
+    let (wire_bytes, _) = block.executed_block_wire_identity().unwrap();
+    let generous = ExecutionOutputLimits {
+        max_outputs: u32::MAX,
+        max_output_bytes: wire_bytes,
+        max_total_output_bytes: wire_bytes,
+        max_executed_wire_bytes: wire_bytes,
+    };
+    // The fixture's cached output tree is valid, so skipping its leaves changes no verdict.
+    let verdict = |limits: &ExecutionOutputLimits, block: &SignedBlock| {
+        let complete = block.validate_execution_outputs(limits).is_ok();
+        assert_eq!(
+            appended_outputs_revalidate(block, limits, wire_bytes),
+            complete
+        );
+        complete
+    };
+
+    assert!(verdict(&generous, &block));
+    // The receipt's length is exactly the length the complete validation measures.
+    let tight = ExecutionOutputLimits {
+        max_executed_wire_bytes: wire_bytes - 1,
+        max_total_output_bytes: wire_bytes - 1,
+        max_output_bytes: wire_bytes - 1,
+        ..generous
+    };
+    assert!(matches!(
+        block.validate_execution_outputs(&tight),
+        Err(iroha_data_model::block::SetExecutionOutputsError::ExecutedWireTooLarge {
+            actual,
+            ..
+        }) if actual == wire_bytes
+    ));
+    assert!(!verdict(&tight, &block));
+    let small_rows = ExecutionOutputLimits {
+        max_output_bytes: 1,
+        ..generous
+    };
+    verdict(&small_rows, &block);
+    let invalid_policy = ExecutionOutputLimits {
+        max_outputs: 0,
+        ..generous
+    };
+    assert!(!verdict(&invalid_policy, &block));
+
+    // A block without results is refused.
+    let resultless = block.clone().into_resultless_proposal().unwrap();
+    assert!(!verdict(&generous, &resultless));
 }
 
 #[test]

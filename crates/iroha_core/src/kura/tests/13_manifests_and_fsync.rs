@@ -1098,3 +1098,41 @@ fn fast_init_keeps_history_sparse_and_rejects_canonical_mutation() {
         0
     );
 }
+#[test]
+fn fresh_commit_marker_reuses_its_synced_temporary_and_a_retry_resyncs() {
+    let file_syncs = || COMMIT_MARKER_FILE_SYNCS.with(std::cell::Cell::get);
+    let temp_dir = TempDir::new().unwrap();
+    let blocks_dir = primary_blocks_dir(&temp_dir);
+    let mut store = BlockStore::new(&blocks_dir);
+    store.create_files_if_they_do_not_exist().unwrap();
+    let mut blocks = NativeBlocks::new();
+    store.append_block_to_chain(&blocks.next()).unwrap();
+    store.append_block_to_chain(&blocks.next()).unwrap();
+    // The temporary this writer created and synced is the published object: on Unix the
+    // second file barrier is redundant; the directory barrier and readback still run.
+    let before = file_syncs();
+    store.write_commit_marker(1).unwrap();
+    assert_eq!(file_syncs() - before, usize::from(!cfg!(unix)));
+    assert_eq!(
+        store.read_commit_marker().unwrap().expect("marker").count,
+        1
+    );
+    // A temporary left by an earlier attempt has unknown durability: the published file
+    // is synced again.
+    let marker = store.commit_marker_for_count(2).unwrap();
+    let temporary = store.commit_marker_path().with_extension("norito.tmp");
+    fs::write(&temporary, norito::encode_canonical(&marker).unwrap()).unwrap();
+    let before = file_syncs();
+    store.write_commit_marker_value(&marker).unwrap();
+    assert_eq!(file_syncs() - before, 1);
+    assert_eq!(store.read_commit_marker().unwrap(), Some(marker.clone()));
+    assert!(!temporary.exists());
+    // Confirming a visible marker (the restart path) always repeats the file barrier.
+    let before = file_syncs();
+    store.confirm_commit_marker(&marker).unwrap();
+    assert_eq!(file_syncs() - before, 1);
+    // A failed directory barrier on the fresh path still refuses, as before.
+    FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| remaining.set(1));
+    assert!(store.write_commit_marker(1).is_err());
+    FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| remaining.set(0));
+}

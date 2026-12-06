@@ -1,5 +1,6 @@
 import Sumeragi.RouteCertificate
 import Sumeragi.TipWindow
+import Sumeragi.RouteOrigin
 
 /-! Certificate inputs at the commit and recovery calls. Peer delivery starts
 after the intake handler has dispatched a QC. Sync starts at the current
@@ -8,7 +9,8 @@ verified round attachments, body custody and cache projection are inputs. -/
 namespace Sumeragi.RouteInstall
 
 open CommitInstall (State Tip Env Installed Applied)
-open RouteCertificate (Packet Validator Trust Authenticated Binds)
+open RouteCertificate (Packet Validator Binds)
+open RouteOrigin (Trust Authenticated Reached)
 open VotePool (QC)
 open VotePoolAgreement (Domain)
 
@@ -70,43 +72,48 @@ def restart (env : Env) (s : State) (v : Validator c d) (nextConfig : Bool)
 and R5 supply their own independent authentication before bypassing the
 ordinary peer-cache gate. -/
 inductive Route (h : History c) (d : Domain) (env : Env) (s : State) : QC → Installed → Prop where
-  | formed (f : VoteAuthentication.Formation h d) (site : CertifiedApply.Site f)
+  | formed (f : VoteOrigin.Formation h d) (site : CertifiedApply.Site f)
       (state : site.state = s) (owner : site.env = env) : Route h d env s f.qc site.installed
-  | received (v : Validator c d) (trust : Trust v h) (source : Peer) (awaiting active : Bool)
-      (p : Packet) (binds : Binds v.cache p) {result}
+  | received (v : Validator c d) (reached : Reached) (trust : Trust v h reached) (source : Peer)
+      (awaiting active : Bool) (p : Packet) (binds : Binds v.cache p)
+      (seen : RouteCertificate.hit v.cache p = false →
+        reached (RouteCertificate.keys c p) (VotePreimage.encode p.fields) p.signature) {result}
       (installed : peer env s v source awaiting active p = some result) : Route h d env s p.qc result
-  | buffered (v : Validator c d) (trust : Trust v h) (awaiting halted : Bool) (e : SyncEntry)
-      (binds : Binds v.cache e.packet) {result}
-      (installed : sync env s v awaiting halted e = some result) : Route h d env s e.packet.qc result
-  | restored (v : Validator c d) (trust : Trust v h) (nextConfig : Bool)
+  | buffered (v : Validator c d) (reached : Reached) (trust : Trust v h reached) (awaiting halted : Bool)
+      (e : SyncEntry) (binds : Binds v.cache e.packet)
+      (seen : RouteCertificate.hit v.cache e.packet = false →
+        reached (RouteCertificate.keys c e.packet) (VotePreimage.encode e.packet.fields) e.packet.signature)
+      {result} (installed : sync env s v awaiting halted e = some result) : Route h d env s e.packet.qc result
+  | restored (v : Validator c d) (reached : Reached) (trust : Trust v h reached) (nextConfig : Bool)
       (next : d.height.toNat = s.tip.height.toNat + 1) (records : List (Option Record)) {p result}
+      (seen : reached (RouteCertificate.keys c p) (VotePreimage.encode p.fields) p.signature)
       (installed : restart env s v nextConfig records = some (p,result)) : Route h d env s p.qc result
 
 theorem Route.provenance {env s q result} (r : Route h d env s q result) :
-    d.matches q.fields ∧ q.fields.kind = .commit ∧ CommitQC h q.fields.view.toNat q.fields.value ∧
+    d.matches q.fields ∧ q.fields.kind = .commit ∧ HonestCommitQC h q.fields.view.toNat q.fields.value ∧
     result = CommitInstall.install env s q := by
   have finish {q : QC} (auth : Authenticated h d q) (kind : q.fields.kind = .commit) :
-      d.matches q.fields ∧ q.fields.kind = .commit ∧ CommitQC h q.fields.view.toNat q.fields.value := by
-    exact ⟨auth.1,kind,by simpa [VotePoolAgreement.event,kind,CommitQC] using auth.2⟩
+      d.matches q.fields ∧ q.fields.kind = .commit ∧ HonestCommitQC h q.fields.view.toNat q.fields.value := by
+    exact ⟨auth.1,kind,by simpa [VotePoolAgreement.event,kind,HonestCommitQC] using auth.2⟩
   cases r with
   | formed f site same owner =>
-    obtain ⟨dom,kind,cert⟩ := finish (RouteCertificate.formed f) site.kind
+    obtain ⟨dom,kind,cert⟩ := finish (RouteOrigin.formed f) site.kind
     exact ⟨dom,kind,cert,by rw [← same,← owner]; rfl⟩
-  | received v trust source awaiting active p binds installed =>
+  | received v reached trust source awaiting active p binds seen installed =>
     obtain ⟨_,kind,height,passed,eq⟩ := CommitInstall.commits_iff.mp installed
     rw [source.untrusted] at passed
-    have auth := trust.fromCache binds height (passed.resolve_left (by decide))
+    have auth := trust.fromCache binds height seen (passed.resolve_left (by decide))
     exact ⟨auth.1,kind,(finish auth kind).2.2,eq⟩
-  | buffered v trust awaiting halted e binds installed =>
+  | buffered v reached trust awaiting halted e binds seen installed =>
     simp only [sync,guard] at installed
     split at installed <;> try contradiction
     split at installed <;> try contradiction
     rename_i link
     split at installed <;> try contradiction
     obtain ⟨_,kind,height,_,eq⟩ := CommitInstall.commits_iff.mp installed
-    have auth := trust.accepted binds height (Bool.and_eq_true_iff.mp link).2
+    have auth := trust.accepted binds height seen (Bool.and_eq_true_iff.mp link).2
     exact ⟨auth.1,kind,(finish auth kind).2.2,eq⟩
-  | restored v trust cfg next records installed =>
+  | restored v reached trust cfg next records seen installed =>
     cases rec : candidate records s.tip.height with
     | none => simp [restart,rec] at installed
     | some record =>
@@ -125,15 +132,15 @@ theorem Route.provenance {env s q result} (r : Route h d env s q result) :
           obtain ⟨rfl,rfl⟩ := installed
           obtain ⟨qc,eq,kind,height,_,valid,same⟩ := CommitInstall.recommit_iff.mp out
           cases eq
-          have auth := trust.direct (UInt64.toNat_inj.mp (height.trans next.symm)) valid
+          have auth := trust.direct (UInt64.toNat_inj.mp (height.trans next.symm)) seen valid
           exact ⟨auth.1,kind,(finish auth kind).2.2,same⟩
 
-theorem agreement {env₁ env₂ s₁ s₂ q₁ q₂ a b} (rules : HonestRules h)
+theorem agreement {env₁ env₂ s₁ s₂ q₁ q₂ a b} (rules : HonestMemberRules h)
     (left : Route h d env₁ s₁ q₁ a) (right : Route h d env₂ s₂ q₂ b) :
     a.tip.value = b.tip.value := by
   obtain ⟨_,_,cert₁,rfl⟩ := left.provenance
   obtain ⟨_,_,cert₂,rfl⟩ := right.provenance
-  exact Sumeragi.agreement rules cert₁ cert₂
+  exact honestAgreement rules cert₁ cert₂
 
 /-- One authenticated authority prefix fixes the committee, epoch and signing
 history at each height. Its native reconstruction is an external interface. -/
@@ -239,7 +246,7 @@ theorem Run.bodyBound {a s qs jobs} (r : Run a s qs jobs) {job : Applied} (out :
 
 theorem Run.certificates {a s qs jobs} (r : Run a s qs jobs) :
     ∀ q ∈ qs, (a.domain q.fields.height).matches q.fields ∧ q.fields.kind = .commit ∧
-      CommitQC (a.history q.fields.height) q.fields.view.toNat q.fields.value := by
+      HonestCommitQC (a.history q.fields.height) q.fields.view.toNat q.fields.value := by
   induction r with
   | boot => simp
   | install prior custody k via ih =>
@@ -255,7 +262,7 @@ theorem Run.certificates {a s qs jobs} (r : Run a s qs jobs) :
 
 theorem Run.emitted {a s qs jobs} (r : Run a s qs jobs) {job : Applied} (out : job ∈ jobs) :
     (a.domain job.qc.fields.height).matches job.qc.fields ∧ job.qc.fields.kind = .commit ∧
-    CommitQC (a.history job.qc.fields.height) job.qc.fields.view.toNat job.qc.fields.value := by
+    HonestCommitQC (a.history job.qc.fields.height) job.qc.fields.view.toNat job.qc.fields.value := by
   apply r.certificates
   rw [r.fifo]
   exact List.mem_append_left _ (List.mem_map.mpr ⟨job,out,rfl⟩)
@@ -263,10 +270,10 @@ theorem Run.emitted {a s qs jobs} (r : Run a s qs jobs) {job : Applied} (out : j
 theorem emittedAgreement {a s₁ s₂ qs₁ qs₂ jobs₁ jobs₂} (left : Run a s₁ qs₁ jobs₁) (right : Run a s₂ qs₂ jobs₂)
     {x y : Applied} (emitsX : x ∈ jobs₁) (emitsY : y ∈ jobs₂)
     (same : x.qc.fields.height = y.qc.fields.height)
-    (rules : HonestRules (a.history y.qc.fields.height)) : x.qc.fields.value = y.qc.fields.value := by
+    (rules : HonestMemberRules (a.history y.qc.fields.height)) : x.qc.fields.value = y.qc.fields.value := by
   have cert := (left.emitted emitsX).2.2
   rw [same] at cert
-  exact Sumeragi.agreement rules cert (right.emitted emitsY).2.2
+  exact honestAgreement rules cert (right.emitted emitsY).2.2
 
 def rustRules : List (String × String) := [
   ("routeSyncCheck", r#"let linked = cfg!(sumeragi_mutation = "MS22")

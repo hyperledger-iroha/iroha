@@ -112,7 +112,7 @@ where
 
 impl<T: SerializePayload> SerializePayload for ConstVec<T> {
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), ncore::Error> {
-        ncore::write_element_sequence::<T, _>(writer, self.0.iter())
+        ncore::write_element_slice::<T>(writer, &self.0)
     }
 
     fn encoded_len_hint(&self) -> Option<usize> {

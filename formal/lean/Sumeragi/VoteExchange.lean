@@ -98,8 +98,7 @@ theorem exchanged (s : Cast P) (tx : Dispatch) (link : Link) (nodes : Nat → En
     (openGates : let a := (nodes dest).admission
       a.gateOpen = true ∧ a.alive = true ∧ a.lockAcquired = true ∧ a.stillOpen = true ∧ a.stillAlive = true)
     (context : (s.project packet).fields.instanceId = (nodes dest).admission.instanceId)
-    (remote : sender ∉ (nodes dest).admission.own)
-    (room : (nodes dest).queue.sinceBulk + (queued (nodes dest) sender (s.project packet)).rows.length < 2^32) :
+    (remote : sender ∉ (nodes dest).admission.own) :
     ∃ turn, Passage tx link nodes dest sender (s.project packet) bytes turn := by
   let f := wireFrame (s.project packet) bytes
   have framed : frame (s.source.wire encode) id = some f := by
@@ -111,7 +110,7 @@ theorem exchanged (s : Cast P) (tx : Dispatch) (link : Link) (nodes : Nat → En
   have called : tx.call = some (dest,f) := by
     simpa [Dispatch.call,polledAt,dispatchSend,entered,framed] using callAt
   obtain ⟨accepted,member⟩ := delivered (nodes dest).decode (s.project packet) decoded
-    (nodes dest).admission sender (nodes dest).queue (nodes dest).every openGates context remote room
+    (nodes dest).admission sender (nodes dest).queue (nodes dest).every openGates context remote
   -- The new envelope was appended behind any equal retained copies in this
   -- peer's FIFO. Select the last equal envelope in the quiet drain.
   obtain ⟨pre,post,cut,last⟩ := latest member
@@ -119,7 +118,7 @@ theorem exchanged (s : Cast P) (tx : Dispatch) (link : Link) (nodes : Nat → En
   let lane := fromLane (P := Vote) .control sender
   have endOfLane : ((drain (nodes dest).every q q.rows.length).filter lane).getLast? =
       some (Envelope sender (s.project packet)) := by
-    rw [drainFIFO q _ _ _ _ rfl room]
+    rw [drainFIFO q _ _ _ _ rfl]
     simp [q,queued,pushVote,fromLane,Envelope]
   have laneCut : drain (nodes dest).every q q.rows.length = pre ++ Envelope sender (s.project packet) :: post := cut
   rw [laneCut] at endOfLane

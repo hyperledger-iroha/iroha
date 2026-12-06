@@ -122,16 +122,14 @@ example : run sample 528451 = .error .transport := by rfl
 /-- Exact scan of ready and pending writes with the compiled validator. -/
 theorem planRun (w : AppliedNotice.Window) (hh : UInt64)
     (xs : Option (List (UInt64 × AppliedNotice.Slot))) :
-    CompiledPlanValidation.validate validateHeight (· == ·) w hh xs =
-      CompiledPlanValidation.run valid w hh xs := by
-  rw [CompiledPlanValidation.validate_eq valid atMax (fun _ _ => rfl),
-      CompiledPlanValidation.run_eq]
+    CompiledPlanValidation.validate (· == ·) w hh xs =
+      CompiledPlanValidation.run w hh xs := rfl
 
 /-- Both directions of the window scheduling criterion, using the native
 maximum-budget check on every candidate that carries a ready configuration. -/
 theorem windowPlan (w : AppliedNotice.Window) (h : UInt64) (e : AppliedNotice.EpochId)
     (u : AppliedNotice.Update) (xs : List (UInt64 × AppliedNotice.Slot)) :
-    CompiledPlanValidation.validate validateHeight (· == ·) w h (AppliedNotice.proposed w h e u) = some xs ↔
+    CompiledPlanValidation.validate (· == ·) w h (AppliedNotice.proposed w h e u) = some xs ↔
       AppliedWindow.Plan valid w h e u ∧ xs = AppliedWindow.writes h u := by
   rw [planRun,CompiledPlanValidation.run_eq]
   exact AppliedWindow.updates_iff

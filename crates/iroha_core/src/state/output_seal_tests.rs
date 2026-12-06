@@ -834,3 +834,196 @@ fn the_seal_commits_governance_start_rows_ahead_of_every_execution_row() {
     assert!(block.governance_start_rows().is_none());
     block.verify_execution_output_seal(&source).unwrap();
 }
+
+#[test]
+fn seal_bound_verification_requires_an_unmetered_identity_match() {
+    use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+    let (state, mut source) = seal_fixture();
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    block
+        .execute_and_seal_ordinary_outputs(&mut source, None, metadata)
+        .unwrap();
+    // The same unmetered attachment binds without the repeated complete validation and
+    // yields what the original order yields.
+    let bound = block
+        .seal_bound_execution_output(&source)
+        .expect("the sealed identity matches")
+        .unwrap();
+    assert!(std::ptr::eq(bound.block(), &source));
+    assert_eq!(
+        bound.reusable_wire_identity(),
+        Some(source.canonical_wire_identity().unwrap())
+    );
+    let original = norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        || {
+            assert!(block.seal_bound_execution_output(&source).is_none());
+            block.verified_execution_output(&source).unwrap().header()
+        },
+    );
+    assert_eq!(bound.header(), original);
+    assert_eq!(
+        block.verified_execution_output(&source).unwrap().header(),
+        original
+    );
+    // Bounded encode work keeps the original order and its charges.
+    with_bounded_encode_work(
+        EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        },
+        || {
+            assert!(block.seal_bound_execution_output(&source).is_none());
+            Ok::<_, norito::Error>(())
+        },
+    )
+    .unwrap();
+    // A later signature changes the identity: no bound result, the original error.
+    let mut changed = source.clone();
+    changed.sign(iroha_test_samples::BOB_KEYPAIR.private_key(), 5);
+    assert!(block.seal_bound_execution_output(&changed).is_none());
+    assert!(
+        block
+            .verified_execution_output(&changed)
+            .err()
+            .expect("a changed attachment is refused")
+            .contains("attachment changed")
+    );
+}
+
+#[test]
+fn witness_verification_skips_complete_validation_only_for_the_seal_bound_graph() {
+    use crate::state::output_capacity::producer::seal::COMPLETE_OUTPUT_VALIDATIONS;
+    use norito::core::{
+        BoundedEncodeWorkError, EncodeWorkLimits, EncodeWorkRefusal, with_bounded_encode_work,
+    };
+    fn validations<T>(check: impl FnOnce() -> T) -> (T, usize) {
+        let before = COMPLETE_OUTPUT_VALIDATIONS.with(std::cell::Cell::get);
+        let result = check();
+        (
+            result,
+            COMPLETE_OUTPUT_VALIDATIONS.with(std::cell::Cell::get) - before,
+        )
+    }
+    let limits = || norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
+    let (state, mut source) = seal_fixture();
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    run(&mut block, &source);
+    block.seal_execution_outputs(&mut source, metadata).unwrap();
+    block.capture_exec_witness().unwrap();
+    let witness = block
+        .take_exec_witness()
+        .expect("original captured witness remains");
+    let identity = source.executed_block_wire_identity().unwrap();
+
+    // The unmetered seal-bound original skips the repeated complete validation, for the
+    // retained owner and for a borrowed witness alike.
+    let (fast, complete) =
+        validations(|| block.verify_captured_execution_witness(&source, &witness));
+    assert_eq!((fast.unwrap(), complete), (identity, 0));
+    let (fast, complete) =
+        validations(|| block.verify_sumeragi_execution_witness(&source, &witness));
+    assert_eq!((fast.unwrap(), complete), (identity, 0));
+    // A decode-limit scope or bounded encode work keeps the original order and verdict.
+    let (original, complete) = validations(|| {
+        norito::with_decode_limits_scope(limits(), || {
+            block.verify_sumeragi_execution_witness(&source, &witness)
+        })
+    });
+    assert_eq!((original.unwrap(), complete), (identity, 1));
+    // Bounded encode work keeps the original order as well: the complete validation runs, and
+    // the ordinary streaming source, which carries no static frame identity, is refused by
+    // the bounded scope exactly as before.
+    let (bounded, complete) = validations(|| {
+        with_bounded_encode_work(
+            EncodeWorkLimits {
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: usize::MAX,
+                max_operations: usize::MAX,
+                max_depth: 256,
+            },
+            || Ok(block.verify_sumeragi_execution_witness(&source, &witness)),
+        )
+    });
+    assert_eq!(complete, 1);
+    assert!(matches!(
+        bounded,
+        Err(BoundedEncodeWorkError::Refused(EncodeWorkRefusal::Source))
+    ));
+    // An equal copy at another address has the same certificate-free wire, so its own
+    // unmetered measurement binds to the seal and it skips the complete validation as well.
+    // Under a decode-limit scope the copy keeps the original order and verdict.
+    let copy = source.clone();
+    let (copied, complete) =
+        validations(|| block.verify_sumeragi_execution_witness(&copy, &witness));
+    assert_eq!((copied.unwrap(), complete), (identity, 0));
+    let (copied, complete) = validations(|| {
+        norito::with_decode_limits_scope(limits(), || {
+            block.verify_sumeragi_execution_witness(&copy, &witness)
+        })
+    });
+    assert_eq!((copied.unwrap(), complete), (identity, 1));
+    // A later signature changes the identity: complete validation, then the original error.
+    let mut changed = source.clone();
+    changed.sign(iroha_test_samples::BOB_KEYPAIR.private_key(), 5);
+    let (refused, complete) =
+        validations(|| block.verify_sumeragi_execution_witness(&changed, &witness));
+    let refused = refused.unwrap_err();
+    assert_eq!(complete, 1);
+    assert!(refused.contains("attachment changed"));
+    let metered = norito::with_decode_limits_scope(limits(), || {
+        block.verify_sumeragi_execution_witness(&changed, &witness)
+    });
+    assert_eq!(metered.unwrap_err(), refused);
+    // A different witness on the seal-bound graph keeps the original witness refusal.
+    let other = iroha_data_model::block::consensus::ExecWitness::default();
+    assert_ne!(witness.wire(), &other);
+    let (refused, complete) =
+        validations(|| block.verify_sumeragi_execution_witness(&source, &other));
+    let refused = refused.unwrap_err();
+    assert_eq!(complete, 0);
+    assert!(refused.contains("differs from the actual captured witness"));
+    let metered = norito::with_decode_limits_scope(limits(), || {
+        block.verify_sumeragi_execution_witness(&source, &other)
+    });
+    assert_eq!(metered.unwrap_err(), refused);
+}
+
+#[test]
+fn attachment_seal_check_reuses_the_minting_attachment_only_unmetered() {
+    use crate::state::output_capacity::producer::seal::COMPLETE_OUTPUT_VALIDATIONS;
+    let validations = || COMPLETE_OUTPUT_VALIDATIONS.with(std::cell::Cell::get);
+    // Unmetered: neither the attachment check nor the later Finishing check repeats the
+    // complete output validation, and the seal still verifies the same attachment.
+    // The first block and its recorder end before the second fixture acquires its State.
+    {
+        let (state, mut source) = seal_fixture();
+        let (mut block, _recording) = recorded_network_block(&state, &source);
+        let before = validations();
+        block
+            .execute_and_seal_ordinary_outputs(&mut source, None, metadata)
+            .unwrap();
+        assert_eq!(validations() - before, 0);
+        let before = validations();
+        let verified = block.verified_execution_output(&source).unwrap();
+        assert_eq!(validations() - before, 0);
+        assert_eq!(
+            verified.reusable_wire_identity(),
+            Some(source.executed_block_wire_identity().unwrap())
+        );
+    }
+    // Under a decode-limit scope both keep the original complete validation and verdict.
+    let (state, mut metered) = seal_fixture();
+    let (mut original, _recording) = recorded_network_block(&state, &metered);
+    let limits = || norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
+    let before = validations();
+    norito::with_decode_limits_scope(limits(), || {
+        original
+            .execute_and_seal_ordinary_outputs(&mut metered, None, metadata)
+            .unwrap();
+        original.verified_execution_output(&metered).unwrap();
+    });
+    assert_eq!(validations() - before, 2);
+}

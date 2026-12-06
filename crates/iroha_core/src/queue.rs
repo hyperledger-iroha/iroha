@@ -15,6 +15,8 @@ use sumeragi_wake::SumeragiQueueWake;
 mod forgery_ingress;
 pub use forgery_ingress::ForgeryIngressError;
 use forgery_ingress::SubmissionOrigin;
+mod ingress_admission;
+pub use ingress_admission::{IngressAdmission, IngressAdmissionUnavailable};
 mod resident_owner;
 pub(crate) use resident_owner::QueuedTransaction;
 use resident_owner::{QueueResidentLedger, ResidentCounters, ResidentPartition};
@@ -489,6 +491,10 @@ pub struct Queue {
     /// One-shot notification immediately before a pending lookup acquires its State view.
     #[cfg(test)]
     pending_hash_state_view_handoff: parking_lot::Mutex<Option<mpsc::SyncSender<()>>>,
+    /// One-shot handoff while the bounded selector has released the mutation fence between
+    /// candidate chunks: it reports the release and waits for the reply before relocking.
+    #[cfg(test)]
+    selection_fence_handoff: parking_lot::Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
     /// The maximum number of transactions in the queue
     capacity: NonZeroUsize,
     /// The maximum number of transactions in the queue per user. Used to apply throttling
@@ -565,6 +571,12 @@ impl fmt::Debug for Queue {
             .finish_non_exhaustive()
     }
 }
+/// Candidates the bounded selector checks per hold of the queue mutation fence.
+///
+/// Each candidate is still checked, and its shell shared, under the fence; between chunks
+/// admission and removal may run, so one selection window never stalls them for its whole
+/// scan.
+const SELECTION_FENCE_CHUNK: usize = 256;
 const QUEUE_PRESSURE_MIN_AGE_BUDGET_MS: u64 = 2_000;
 const QUEUE_PRESSURE_MAX_AGE_BUDGET_MS: u64 = 5_000;
 /// Fixed queue/index overhead charged to every retained transaction.
@@ -805,11 +817,11 @@ fn relay_lease_reservation_maps(
     Ok((relay_lease_charges, relay_lease_remaining))
 }
 #[cfg(test)]
-#[path = "queue/fee_total_tests.rs"]
-mod fee_total_tests;
-#[cfg(test)]
 #[path = "queue/fee_hold_storage_tests.rs"]
 mod fee_hold_storage_tests;
+#[cfg(test)]
+#[path = "queue/fee_total_tests.rs"]
+mod fee_total_tests;
 
 /// Per-resource sum of live positive charges. An unusually wide sum keeps the original
 /// hash-ordered checked fold, including any intermediate decimal range error.
@@ -1056,8 +1068,12 @@ impl FeeAdmissionReservationStore {
     }
     fn release(&mut self, hash: &EntrypointHash) {
         if let Some(reservation) = self.live_by_entrypoint.remove(hash) {
-            self.assets
-                .release(reservation.asset_charges.iter().map(|(key, amount)| (key, amount)));
+            self.assets.release(
+                reservation
+                    .asset_charges
+                    .iter()
+                    .map(|(key, amount)| (key, amount)),
+            );
             self.windows.release(&reservation.window_charges);
             self.leases.release(&reservation.relay_lease_charges);
         }
@@ -3147,6 +3163,8 @@ impl Queue {
                 nexus_revalidation_lock: parking_lot::Mutex::new(()),
                 #[cfg(test)]
                 pending_hash_state_view_handoff: parking_lot::Mutex::new(None),
+                #[cfg(test)]
+                selection_fence_handoff: parking_lot::Mutex::new(None),
                 capacity,
                 capacity_per_user,
                 max_retained_bytes,
@@ -3685,7 +3703,7 @@ impl Queue {
         if self.admission_faulted() {
             return None;
         }
-        let queue_guard = self.push_remove_lock.lock();
+        let mut queue_guard = self.push_remove_lock.lock();
         if self.admission_faulted() {
             return None;
         }
@@ -3696,7 +3714,22 @@ impl Queue {
             self.time_source.get_unix_time(),
         ));
         let mut pending = Vec::with_capacity(window.len());
-        for (incarnation, hash) in window {
+        for (index, (incarnation, hash)) in window.into_iter().enumerate() {
+            if index != 0 && index % SELECTION_FENCE_CHUNK == 0 {
+                // Each check below reads only this candidate under the fence. Entries removed
+                // or readmitted meanwhile fail their lookup or incarnation; later admissions
+                // are outside this window.
+                drop(queue_guard);
+                #[cfg(test)]
+                if let Some((released, resume)) = self.selection_fence_handoff.lock().take() {
+                    let _ = released.send(());
+                    let _ = resume.recv();
+                }
+                queue_guard = self.push_remove_lock.lock();
+                if self.admission_faulted() {
+                    return None;
+                }
+            }
             let Some(tx) = self.txs.get(&hash) else {
                 continue;
             };
@@ -11113,6 +11146,7 @@ pub mod tests {
     include!("queue/instruction_and_state_routing_tests.rs");
     include!("queue/routing_batch_admission_tests.rs");
     include!("queue/gossip_admission_tests.rs");
+    include!("queue/ingress_admission_tests.rs");
     include!("queue/config_factory_test_support.rs");
     /// Author the exact four zero rates selected by routing-only component fixtures.
     fn zero_rate_routing_fees() -> iroha_data_model::block::consensus::RootFeePolicy {

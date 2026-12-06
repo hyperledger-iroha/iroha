@@ -20,7 +20,7 @@ private def prep : ExecutorPrepare.Inputs :=
     verifiedWitness := true, encoding := ⟨.ok [2],.ok [3],.ok [4]⟩
     reserveError := none, certificateError := none
     attach := fun id c =>
-      ⟨id,2,57,[1,6,7],some 1,true,some c,true,true,40,some (9,18),25,50,some [[8],[],[9,10]],false⟩ }
+      ⟨id,2,57,[1,6,7],some 1,true,some c,true,true,true,40,some (9,18),25,50,some [[8],[],[9,10]],false⟩ }
 private def env : Env :=
   { pool := 1, instanceId := 3, rootScope := 0, tip := 1, config := fun _ => .ok (some cfg)
     bitmapOk := fun _ q => q.signers == qc.signers, verifyAggregate := fun _ q => q == qc

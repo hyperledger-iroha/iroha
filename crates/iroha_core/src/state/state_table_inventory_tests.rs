@@ -1993,22 +1993,6 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         ),
     },
     ConstructionUse {
-        path: "crates/iroha_core/src/state/output_seal.rs",
-        uses: &[("MerkleTree", 1)],
-        owner: UseOwner::Other(
-            Use::BlockContent,
-            "Merkle commitment of a block's network inputs: block content bound by R's input commitment, not State content",
-        ),
-    },
-    ConstructionUse {
-        path: "crates/iroha_core/src/state/output_source.rs",
-        uses: &[("MerkleTree", 1)],
-        owner: UseOwner::Other(
-            Use::BlockContent,
-            "Merkle commitment of a block's network inputs: block content bound by R's input commitment, not State content",
-        ),
-    },
-    ConstructionUse {
         path: "crates/iroha_core/src/state/repair_rehearsal.rs",
         uses: &[("MerkleTree", 1)],
         owner: UseOwner::Other(
@@ -2048,6 +2032,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         path: "crates/iroha_core/src/state/zk_asset_state.rs",
         uses: &[("ConfidentialTree", 7)],
         owner: UseOwner::Accumulator("confidential_note_tree"),
+    },
+    ConstructionUse {
+        path: "crates/iroha_core/src/sumeragi/block_store/execution.rs",
+        uses: &[("MerkleTree", 2)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "Rebuilds the transaction input commitment from the checked block header root and network entrypoint count for comparison with the certified result",
+        ),
     },
     ConstructionUse {
         path: "crates/iroha_core/src/sumeragi/commitment.rs",
@@ -3013,6 +3005,40 @@ fn test_only_control_end(code: &[u8], from: usize) -> Option<usize> {
     }
 }
 
+/// The end of the macro invocation with a braced body that starts at `from`
+/// (`path::name! { .. }`), or `None` when the code at `from` is anything else. An
+/// invocation with parentheses or square brackets ends at its own separator, like any
+/// other expression.
+fn braced_macro_end(code: &[u8], from: usize) -> Option<usize> {
+    let is_identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut at = from;
+    if code[at..].starts_with(b"::") {
+        at += 2;
+    }
+    loop {
+        let segment = at;
+        while at < code.len() && is_identifier(code[at]) {
+            at += 1;
+        }
+        if at == segment {
+            return None;
+        }
+        if code[at..].starts_with(b"::") {
+            at += 2;
+        } else {
+            break;
+        }
+    }
+    if code.get(at) != Some(&b'!') {
+        return None;
+    }
+    at += 1;
+    while at < code.len() && code[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    (code.get(at) == Some(&b'{')).then(|| closing(code, at))
+}
+
 /// The end of an attributed item, argument, field, statement or expression. Only a
 /// literal item keyword uses the item-header scan: non-items stop at their own separator
 /// or enclosing close, so an attribute on a call argument cannot consume a later item.
@@ -3066,6 +3092,12 @@ fn test_only_target_end(code: &[u8], from: usize) -> usize {
     // Rust permits a following local item without a semicolon after this block.
     if code.get(at) == Some(&b'{') {
         return closing(code, at);
+    }
+    // A macro invocation with a braced body is complete at its closing brace: Rust takes no
+    // separator after it in item or statement position, so the separator scan below would
+    // run on into the items that follow it.
+    if let Some(end) = braced_macro_end(code, at) {
+        return end;
     }
     // Keep nested groups inside the same target. At this level a close belongs to its
     // enclosing owner; it must never be crossed in search of the next item's body.
@@ -10238,6 +10270,37 @@ fn state_hash_scan_cfg_nonitems_preserve_later_production_functions() {
         test_only_ranges("#[cfg(test)] probe} fn visible() {}"),
         [(0, 18)]
     );
+}
+
+/// A test-only macro invocation with a braced body ends at its closing brace, so the
+/// production functions after it stay in the scan.
+#[test]
+fn state_hash_scan_cfg_braced_macros_preserve_later_production_functions() {
+    for text in [
+        "#[cfg(test)] std::thread_local! { static PROBE: Cell<usize> = const { Cell::new(0) }; } struct Held<'a> { a: &'a A } impl State { fn visible(&self) -> Hash { todo!() } }",
+        "#[cfg(test)] thread_local! { static PROBE: Cell<usize> = const { Cell::new(0) }; } fn visible(s: &State) -> Hash { todo!() }",
+        "#[cfg(test)] ::std::thread_local! { static PROBE: Cell<usize> = const { Cell::new(0) }; } fn visible(s: &State) -> Hash { todo!() }",
+        "#[cfg(test)] define! { fn hidden(s: &State) -> Hash { todo!() } } impl World { fn visible(&self) -> Hash { todo!() } }",
+        "fn outer() { #[cfg(test)] probe! { fn hidden(s: &State) -> Hash { todo!() } } fn visible(s: &State) -> Hash { todo!() } }",
+        "#[cfg(test)] probe!(fn hidden(s: &State) -> Hash { todo!() }); fn visible(s: &State) -> Hash { todo!() }",
+        "#[cfg(test)] macro_rules! probe { () => { fn hidden(s: &State) -> Hash { todo!() } }; } fn visible(s: &State) -> Hash { todo!() }",
+    ] {
+        let (_, code) = split_source(text);
+        let matched: Vec<_> = fn_signatures(&code)
+            .into_iter()
+            .filter(|signature| signature.reads_state && signature.returns_hash)
+            .map(|signature| signature.name)
+            .collect();
+        assert_eq!(
+            matched,
+            ["visible"],
+            "test-only macro swallowed a later owner: {text}"
+        );
+    }
+    assert_eq!(braced_macro_end(b"std::probe! { a } b", 0), Some(17));
+    assert_eq!(braced_macro_end(b"probe!(a); b", 0), None);
+    assert_eq!(braced_macro_end(b"probe != { a }", 0), None);
+    assert_eq!(braced_macro_end(b"{ a }", 0), None);
 }
 
 /// Real test-only items remain excluded, including associated items and generic headers.

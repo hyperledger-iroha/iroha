@@ -105,3 +105,18 @@ def test_unrelated_match_arms_cannot_skip_the_next_occurrence(bad):
     graph["bb5"] = bad
     with pytest.raises(gate.Unsupported):
         gate.check_loop(graph)
+
+
+def test_a_retained_emission_is_read_without_compiling(tmp_path, monkeypatch):
+    retained = tmp_path / "node.mir"
+    monkeypatch.setattr(gate, "compile_library", lambda *_: pytest.fail("compiled despite --mir"))
+    monkeypatch.setattr(gate, "program", lambda path: f"program of {path}")
+    assert gate.current_program(retained) == f"program of {retained}"
+
+
+def test_without_a_retained_emission_the_node_library_is_compiled(monkeypatch):
+    compiled = []
+    monkeypatch.setattr(gate, "compile_library", lambda package, output: compiled.append(package))
+    monkeypatch.setattr(gate, "program", lambda path: "fresh")
+    assert gate.current_program(None) == "fresh"
+    assert compiled == ["iroha_core"]

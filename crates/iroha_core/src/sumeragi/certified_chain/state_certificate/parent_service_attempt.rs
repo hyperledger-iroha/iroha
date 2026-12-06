@@ -205,6 +205,16 @@ impl ParentServicePreparation {
         Ok(Some(parent.clone()))
     }
 
+    /// The native parent body this preparation read, decoded and initialized, with the
+    /// acquisition of its original slot, for the successor-context preparation of the same
+    /// attempt (`SuccessorContextPreparation::adopt_parent`). `None` until that read completed.
+    pub(crate) fn completed_parent(
+        &self,
+    ) -> Option<(&NativeCarrierAcquisition<'static>, &SharedSignedBlock)> {
+        let parent = self.parent.as_ref().filter(|parent| parent.complete)?;
+        Some((&parent.carrier.acquisition, parent.carrier.body.as_ref()?))
+    }
+
     /// Retain original source and complete authority before the worker allocates a disposable
     /// execution overlay or selected-input lease. This method returns no execution authority.
     pub(crate) fn prepare(

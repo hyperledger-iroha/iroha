@@ -38,8 +38,11 @@ private theorem recorded : VoteAuthentication.Recorded history d log := by
   split at found <;> cases found
   rfl
 
-private theorem cacheOrigin : CacheHistory history d [.qc packet.qc packet.digest] :=
-  .checked .start packet backend log original recorded (by decide)
+/-- The test verifier admits exactly one signing, so `Original` is proved for it
+and every aggregate verification counts as reached. -/
+private theorem cacheOrigin : RouteOrigin.CacheHistory history d [.qc packet.qc packet.digest] :=
+  .checked .start packet backend log (fun _ _ _ => True)
+    (RouteOrigin.honestOrigin_of_original _ original) recorded trivial (by decide)
 
 private theorem routesAgree :
     let remote := peer env live plain .parent false true packet
@@ -47,8 +50,8 @@ private theorem routesAgree :
     (remote.map (·.tip.value)) = (recovered.map (·.2.tip.value)) ∧
     (remote.map (·.result.emitted)) = some [⟨body,packet.qc⟩] := by decide
 
-example : Authenticated history d packet.qc :=
-  hitSound cacheOrigin.sound rfl (by intro e member _; simpa using member) (by decide)
+example : RouteOrigin.Authenticated history d packet.qc :=
+  RouteOrigin.hitSound cacheOrigin.sound rfl (by intro e member _; simpa using member) (by decide)
 
 example : keys committee packet = [2,8,16] ∧ verify committee d backend packet = true ∧
     verify committee d backend {packet with signers := [0,2]} = false ∧

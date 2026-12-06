@@ -77,9 +77,9 @@ private theorem restoreEntries (peer : Vote → Nat) (batch : List (Entry Vote))
 /-- Order the votes by actual pop service. The witness equality retains the
 peer as well as the signed vote in every position, including repeated peers. -/
 theorem drainOrder (peer : Vote → Nat) (q : Queue Vote) (xs : List Vote) (every : Nat)
-    (rows : q.rows = xs.map (envelope peer)) (room : q.sinceBulk + xs.length < 2^32) :
+    (rows : q.rows = xs.map (envelope peer)) :
     ∃ served : List Vote, served.Perm xs ∧ drain every q xs.length = served.map (envelope peer) := by
-  have perm := drain_perm q every xs.length (by simp [rows]) room
+  have perm := drain_perm q every xs.length (by simp [rows])
   rw [rows] at perm
   let actual := drain every q xs.length
   refine ⟨actual.filterMap getVote, ?_, ?_⟩
@@ -101,8 +101,7 @@ theorem queuedQuorum (r : Receiver) (agg : Aggregate) (raise : Raise) (peer : Vo
       r.awaiting = false ∧ ReceiveVote.near r.core.view x.fields.view = true)
     (stage : 2 ≤ r.stage ∨ r.core.myIndex = some (r.core.proxy r.core.view)) (active : blocked r.site.high x = false)
     (available : CanAggregate agg (x::xs))
-    (initial : q.rows = []) (capacity : quorum r.config.committee.length ≤ cap)
-    (room : q.sinceBulk + quorum r.config.committee.length < 2^32) :
+    (initial : q.rows = []) (capacity : quorum r.config.committee.length ≤ cap) :
     let n := quorum r.config.committee.length
     let queued := pushBurst cap peer q (x :: xs)
     ∃ ordered qc, ordered.Perm (x :: xs) ∧ drain every queued n = ordered.map (envelope peer) ∧
@@ -110,8 +109,7 @@ theorem queuedQuorum (r : Receiver) (agg : Aggregate) (raise : Raise) (peer : Vo
   let queued := pushBurst cap peer q (x :: xs)
   have full := noEviction cap peer q (x :: xs) (by simpa [initial,fit.1] using capacity)
   have rows : queued.rows = (x :: xs).map (envelope peer) := by simp [queued,full,initial]
-  have space : queued.sinceBulk + (x :: xs).length < 2^32 := by simpa only [queued,full,fit.1] using room
-  obtain ⟨ordered,perm,drained⟩ := drainOrder peer queued (x :: xs) every rows space
+  obtain ⟨ordered,perm,drained⟩ := drainOrder peer queued (x :: xs) every rows
   cases ordered with
   | nil => simp at perm
   | cons y ys =>

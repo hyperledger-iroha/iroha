@@ -96,7 +96,8 @@ structure Frame where
   hasResults : Bool
   cert : Option Certificate
   proposalCommitmentsOk : Bool
-  outputMerkleOk : Bool
+  outputStructureOk : Bool
+  outputNodesOk : Bool
   timestampMs : Nat
   wireIdentity : Option (Nat × Nat)
   inputRoot : Nat
@@ -105,20 +106,27 @@ structure Frame where
   fastComparison : Bool
   deriving DecidableEq, Repr
 
-/-- A measurement obtained during successful witness verification. The executor
-retains the allocation that received the certificate. Its certificate-free
-projection is the one measured before attachment. -/
+/-- The complete output verdict checks actual row structure and all cached output nodes. -/
+def Frame.outputMerkleOk (f : Frame) := f.outputStructureOk && f.outputNodesOk
+
+/-- A measurement obtained during successful witness verification, by the complete
+validation or the seal-bound route (`SealBound.verifyWitness_nodes` supplies `nodes`).
+The executor retains the allocation that received the certificate. Its
+certificate-free projection is the one measured before attachment. -/
 structure PreparedIdentity where
   owner : Frame
   measured : Nat × Nat
   exact : owner.wireIdentity = some measured
+  nodes : owner.outputNodesOk = true
 
 /-- Attaching only the certificate transfers the witness measurement to the
 certified owner under the certificate-free projection equality. -/
 def PreparedIdentity.afterCertificate (before certified : Frame) (value : Nat × Nat)
     (measured : before.wireIdentity = some value)
-    (preserved : certified.wireIdentity = before.wireIdentity) : PreparedIdentity :=
-  ⟨certified, value, preserved.trans measured⟩
+    (preserved : certified.wireIdentity = before.wireIdentity)
+    (nodes : before.outputNodesOk = true) (nodesPreserved : certified.outputNodesOk = before.outputNodesOk) :
+    PreparedIdentity :=
+  ⟨certified, value, preserved.trans measured, nodesPreserved.trans nodes⟩
 
 /-- Frame equality here includes the shared allocation identity. The native
 pointer comparison identifies the same immutable value without traversing it.
@@ -132,9 +140,10 @@ def appendIdentity (f : Frame) (prepared : Option PreparedIdentity) (eligible : 
 when its only transformation was certificate attachment. -/
 theorem appendIdentity_afterCertificate (before certified : Frame) (value : Nat × Nat)
     (measured : before.wireIdentity = some value)
-    (preserved : certified.wireIdentity = before.wireIdentity) :
+    (preserved : certified.wireIdentity = before.wireIdentity)
+    (nodes : before.outputNodesOk = true) (nodesPreserved : certified.outputNodesOk = before.outputNodesOk) :
     appendIdentity certified
-      (some (PreparedIdentity.afterCertificate before certified value measured preserved)) true =
+      (some (PreparedIdentity.afterCertificate before certified value measured preserved nodes nodesPreserved)) true =
         some value := by
   simp [appendIdentity, PreparedIdentity.afterCertificate]
 
@@ -147,6 +156,23 @@ theorem appendIdentity_afterCertificate (before certified : Frame) (value : Nat 
     · subst f
       cases eligible <;> simp [appendIdentity,p.exact]
     · simp [appendIdentity,h]
+
+/-- Structure runs in the current call. Only an eligible receipt for this very
+allocation can discharge the already checked output tree traversal. -/
+def appendOutputMerkle (f : Frame) (prepared : Option PreparedIdentity) (eligible : Bool) : Bool :=
+  f.outputStructureOk && (match prepared with
+    | some p => if eligible && p.owner == f then true else f.outputNodesOk
+    | none => f.outputNodesOk)
+
+@[simp] theorem appendOutputMerkle_exact (f : Frame) (prepared : Option PreparedIdentity)
+    (eligible : Bool) : appendOutputMerkle f prepared eligible = f.outputMerkleOk := by
+  cases prepared with
+  | none => rfl
+  | some p =>
+    by_cases h : p.owner = f
+    · subst f
+      cases eligible <;> simp [appendOutputMerkle, Frame.outputMerkleOk, p.nodes]
+    · simp [appendOutputMerkle, Frame.outputMerkleOk, h]
 
 structure Env where
   pool : Nat
@@ -214,9 +240,14 @@ theorem streamMatches_iff (expected : Bytes) (chunks : List Bytes) :
 def wireVersion : UInt8 := 1
 
 /-- On unmetered inputs the native exact-frame verifier may establish equality
-early. Its successful result is interpreted as exact canonical byte equality.
-A mismatch still passes through the streaming comparison. Encoding errors in
-either path are represented by the absent chunk projection. -/
+early. `norito::verify_exact_canonical_frame` streams the canonical encoding into a
+comparison with the offered bytes without a complete encoded buffer; its successful
+result is exact canonical byte equality.
+After such a complete match the verified header supplies the payload length for
+the same archive ceiling the counting preflight applies, so the preflight verdict
+is unchanged. A mismatch runs the counting preflight first, then the streaming
+comparison. Encoding errors in either path are represented by the absent chunk
+projection. -/
 def matchesProposal (fast : Bool) (wire : Bytes) (chunks : List Bytes) : Bool :=
   match wire with
   | [] => false
@@ -255,7 +286,7 @@ def validate (env : Env) (f : Frame) : Attempt Unit := do
   let cert ← get f.cert
   require (f.hasResults = true)
   require (f.proposalCommitmentsOk = true)
-  require (f.outputMerkleOk = true)
+  require (appendOutputMerkle f env.preparedIdentity env.reuseEligible = true)
   let r ← env.decodeResult env.rootScope cert.resultPreimage
   require (f.timestampMs < 2^64)
   require (r.headerHeight = f.height ∧ r.timestamp.toNat = f.timestampMs)
@@ -449,7 +480,7 @@ private def publicationControls : Prop :=
   let hdr : Header := ⟨101,41,3,8,9⟩
   let b : Body := ⟨⟨⟨3,9,41,config⟩,hdr,[12],[1,8,9,10]⟩,202,some 1,some 1⟩
   let c : Certificate := ⟨some 1,[2],[3],[4],[5]⟩
-  let f : Frame := ⟨34,9,57,[6,7],some 1,true,some c,true,true,40,some (9,18),25,50,some [[8],[],[9,10]],false⟩
+  let f : Frame := ⟨34,9,57,[6,7],some 1,true,some c,true,true,true,40,some (9,18),25,50,some [[8],[],[9,10]],false⟩
   let commitment : ResultCommitment := ⟨9,40,9,⟨9,18,25,50⟩⟩
   let env : Env := {
     pool := 1, instanceId := 3, rootScope := 24, tip := 8, config := fun _ => .ok (some config),
@@ -537,6 +568,410 @@ private def writeRust := "pub(super) fn write(&self, body: &AvailableBody, qc: &
         Ok(())
     }"
 
+/-! ## Seal-bound output verification
+
+`StateBlock::bound_seal` lets `verified_execution_output` (Finishing),
+`verify_publication_witness_with` (prepare's witness check and commit authorization) and
+the attachment check of `execute_and_seal_ordinary_outputs_with_amx` skip the complete
+`SignedBlock::validate_execution_outputs`. It requires an unmetered measurement of the
+very block whose proposal and certificate-free identity equal the locally minted seal's,
+within the frozen executed-wire limit. `bound_complete` shows that the complete verdict
+then holds. The `*_exact` theorems show that each Rust order returns exactly what the
+original order returns, including every refusal and its first error. The laws, as
+discharged in Rust:
+
+* `Seal`: only `attach_execution_outputs` mints one, right after `set_execution_outputs`
+  accepted the value under the frozen write-once limits (it builds the output tree from
+  the actual leaves and checks rows, structure, proposal commitments and the frame
+  limit). The identity is measured on that value before any other change.
+* `structure_canonical`, `rows_canonical`, `leaves_canonical`: those checks read only
+  values that the canonical certificate-free wire carries. The cached internal nodes
+  are not on the wire; `parentsOk` checks them.
+* `Measures`: an unmetered `executed_block_wire_identity` encodes the frame (the Merkle
+  view rechecks every cached internal node) and refuses a payload above the current
+  archive cap. An admitted append receipt (`Receipt`) gives the same facts.
+* `Binds`: equal length and Blake2b-256 of the executed wire mean the same wire, the
+  collision-resistance assumption finalize already makes for its binding. -/
+
+namespace SealBound
+
+/-- The executed block as the complete output validation reads it. `wire` is the
+canonical certificate-free executed wire: the version byte and the canonical frame
+of signatures, payload and result. It omits the cached internal output nodes, which
+`nodesOk` checks, and the non-wire lifecycle custody, which no check reads. -/
+structure Model (P L : Type) where
+  wire : P → Bytes
+  /-- Blake2b-256 of the executed wire, as `executed_block_wire_identity` returns it. -/
+  digest : Bytes → Nat
+  /-- `SignedBlock::hash`, the header hash. -/
+  proposal : P → Nat
+  /-- Results present, proposal commitments, AXT policy snapshot and output rows. -/
+  structureOk : P → Bool
+  /-- `limits.validate_outputs(outputs)`. -/
+  rowsWithin : L → P → Bool
+  /-- `limits.max_executed_wire_bytes.min(MAX_EXECUTED_BLOCK_WIRE_BYTES)`. -/
+  wireLimit : L → Nat
+  /-- The canonical frame encodes: no codec refusal, `wire` is its image. -/
+  encodes : P → Bool
+  /-- The cached leaf level and layout equal the hashes of the actual output rows. -/
+  leavesOk : P → Bool
+  /-- Every cached internal output node is the hash of its children. -/
+  parentsOk : P → Bool
+  /-- These checks read canonical values only: the wire carries the rows, the leaf
+  level and the layout, but not the cached internal nodes. -/
+  structure_canonical : ∀ p q, encodes p = true → encodes q = true → wire p = wire q →
+    structureOk p = structureOk q
+  rows_canonical : ∀ lim p q, encodes p = true → encodes q = true → wire p = wire q →
+    rowsWithin lim p = rowsWithin lim q
+  leaves_canonical : ∀ p q, encodes p = true → encodes q = true → wire p = wire q →
+    leavesOk p = leavesOk q
+
+variable {P L : Type} {m : Model P L}
+
+/-- `validate_leaves` over the actual output rows: every cached output node. -/
+def Model.nodesOk (m : Model P L) (p : P) : Bool := m.leavesOk p && m.parentsOk p
+
+/-- The frame payload: the executed wire minus its version byte and the 40-byte
+Norito header (the output candidate has no alignment padding). -/
+def Model.payloadLen (m : Model P L) (p : P) : Nat := (m.wire p).length - 41
+
+/-- The certificate-free identity `(wire_bytes, wire_hash)`. -/
+def Model.identity (m : Model P L) (p : P) : Nat × Nat :=
+  ((m.wire p).length, m.digest (m.wire p))
+
+/-- The complete `validate_execution_outputs(limits)` verdict under archive cap `cap`. -/
+def Model.complete (m : Model P L) (lim : L) (cap : Nat) (p : P) : Bool :=
+  m.encodes p && m.structureOk p && m.rowsWithin lim p && m.nodesOk p &&
+    decide ((m.wire p).length ≤ m.wireLimit lim) && decide (m.payloadLen p ≤ cap)
+
+/-- A successful unmetered measurement `x` of `p` under archive cap `cap`: the
+canonical encoding succeeded, rechecked every cached internal node and kept the
+payload within the cap. -/
+def Model.Measures (m : Model P L) (cap : Nat) (p : P) (x : Nat × Nat) : Prop :=
+  x = m.identity p ∧ m.encodes p = true ∧ m.parentsOk p = true ∧ m.payloadLen p ≤ cap
+
+/-- A locally minted seal under the frozen limits `lim`. `minted` is the ghost
+value that `set_execution_outputs` accepted just before the measurement. -/
+structure Seal (m : Model P L) (lim : L) where
+  minted : P
+  proposal : Nat
+  identity : Nat × Nat
+  witness : Option Nat
+  encodes : m.encodes minted = true
+  structureOk : m.structureOk minted = true
+  leavesOk : m.leavesOk minted = true
+  rowsWithin : m.rowsWithin lim minted = true
+  withinLimit : (m.wire minted).length ≤ m.wireLimit lim
+  proposalEq : proposal = m.proposal minted
+  identityEq : identity = m.identity minted
+
+/-- `bound_seal`'s comparison: `verify_binding` and the frozen wire limit. -/
+def bound {lim : L} (s : Seal m lim) (p : P) (x : Nat × Nat) : Bool :=
+  m.proposal p == s.proposal && x == s.identity && decide (x.1 ≤ m.wireLimit lim)
+
+/-- Seal-bound identity equality implies the complete verdict. -/
+theorem bound_complete {lim : L} {cap : Nat} (s : Seal m lim) {p : P} {x : Nat × Nat}
+    (measured : m.Measures cap p x)
+    (binds : m.identity p = m.identity s.minted → m.wire p = m.wire s.minted)
+    (h : bound s p x = true) : m.complete lim cap p = true := by
+  obtain ⟨hx, enc, parents, archive⟩ := measured
+  simp only [bound, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  obtain ⟨⟨_, ident⟩, limit⟩ := h
+  have wire : m.wire p = m.wire s.minted := binds (hx.symm.trans (ident.trans s.identityEq))
+  have len : (m.wire p).length = x.1 := by rw [hx]; rfl
+  simp only [Model.complete, Model.nodesOk, Bool.and_eq_true, decide_eq_true_eq]
+  refine ⟨⟨⟨⟨⟨enc, ?_⟩, ?_⟩, ?_, parents⟩, by omega⟩, archive⟩
+  · rw [m.structure_canonical _ _ enc s.encodes wire]; exact s.structureOk
+  · rw [m.rows_canonical _ _ _ enc s.encodes wire]; exact s.rowsWithin
+  · rw [m.leaves_canonical _ _ enc s.encodes wire]; exact s.leavesOk
+
+/-- A durable append receipt for this exact graph: its length is the actual
+executed wire, Kura's append validated every cached output node, and
+`can_reuse_publication_wire` admitted it under the current archive cap. -/
+def Model.Receipt (m : Model P L) (cap : Nat) (p : P) (x : Nat × Nat) : Prop :=
+  x = m.identity p ∧ m.encodes p = true ∧ m.nodesOk p = true ∧ x.1 ≤ cap
+
+/-- `MeasuredOutputAttachment::after_append` reuses an admitted receipt as the measurement. -/
+theorem Model.Receipt.measures {cap : Nat} {p : P} {x : Nat × Nat} (r : m.Receipt cap p x) :
+    m.Measures cap p x := by
+  obtain ⟨hx, enc, nodes, capped⟩ := r
+  simp only [Model.nodesOk, Bool.and_eq_true] at nodes
+  refine ⟨hx, enc, nodes.2, ?_⟩
+  have : x.1 = (m.wire p).length := by rw [hx]; rfl
+  simp only [Model.payloadLen]; omega
+
+/-- `appended_outputs_revalidate`. -/
+def revalidate (m : Model P L) (lim : L) (p : P) (n : Nat) : Bool :=
+  m.structureOk p && m.rowsWithin lim p && decide (n ≤ m.wireLimit lim)
+
+theorem revalidate_complete {lim : L} {cap : Nat} {p : P} {x : Nat × Nat}
+    (receipt : m.Receipt cap p x) (h : revalidate m lim p x.1 = true) :
+    m.complete lim cap p = true := by
+  obtain ⟨hx, enc, nodes, capped⟩ := receipt
+  have len : x.1 = (m.wire p).length := by rw [hx]; rfl
+  simp only [revalidate, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨st, rows⟩, limit⟩ := h
+  simp only [Model.complete, Model.payloadLen, Bool.and_eq_true, decide_eq_true_eq]
+  exact ⟨⟨⟨⟨⟨enc, st⟩, rows⟩, nodes⟩, by omega⟩, by omega⟩
+
+inductive SealError where
+  | notSealed | capacity | witness
+  | invalid (code : Nat) | measure (code : Nat) | seal (code : Nat)
+  deriving DecidableEq, Repr
+
+theorem ok_bind {α β : Type} (a : α) (f : α → Except SealError β) :
+    (Except.ok a >>= f) = f a := rfl
+theorem error_bind {α β : Type} (e : SealError) (f : α → Except SealError β) :
+    (Except.error e >>= f) = Except.error e := rfl
+theorem map_ok {α β : Type} (f : α → β) (a : α) :
+    Except.map f (Except.ok a : Except SealError α) = Except.ok (f a) := rfl
+theorem map_error {α β : Type} (f : α → β) (e : SealError) :
+    Except.map f (Except.error e : Except SealError α) = Except.error e := rfl
+
+attribute [local simp] ok_bind error_bind map_ok map_error
+
+/-- One call on a `StateBlock` whose frozen output limits are `lim`. -/
+structure Call (m : Model P L) (lim : L) where
+  /-- `ExecutionOutputPlanState::Sealed`. -/
+  plan : Option (Seal m lim)
+  /-- `frozen_output_capacity()` succeeds (write-once: it then returns `lim`). -/
+  frozen : Bool
+  /-- `max_archive_len()` during this call. -/
+  cap : Nat
+  /-- A decode-limit scope or bounded encode work is active. -/
+  metered : Bool
+  /-- `validate_execution_outputs(lim)`, with its first error. -/
+  validate : P → Except SealError Unit
+  /-- The measurement used by this call, of the graph under verification. -/
+  measure : P → Except SealError (Nat × Nat)
+  /-- `verify_measured_output_seal`: binding, header, World delta, surface, FASTPQ. -/
+  verifyMeasured : Seal m lim → P → Nat × Nat → Except SealError Unit
+  validate_ok : metered = false → ∀ p, validate p = .ok () ↔ m.complete lim cap p = true
+  measure_sound : metered = false → ∀ p x, measure p = .ok x → m.Measures cap p x
+
+variable {lim : L}
+
+/-- `validated_output_seal_with`. -/
+def validatedSealWith (c : Call m lim) (p : P) (appended : Option Nat) :
+    Except SealError (Seal m lim) :=
+  match c.plan with
+  | none => .error .notSealed
+  | some s =>
+    if !c.frozen then .error .capacity
+    else if appended.any (revalidate m lim p) then .ok s
+    else (c.validate p).map fun _ => s
+
+/-- `bound_seal`. -/
+def boundSeal (c : Call m lim) (p : P) (x : Nat × Nat) : Option (Seal m lim) :=
+  if c.metered then none
+  else match c.plan with
+    | none => none
+    | some s => if c.frozen && bound s p x then some s else none
+
+/-- The binding assumption: the current graph does not collide with the sealed one. -/
+def Binds (c : Call m lim) (p : P) : Prop :=
+  ∀ s, c.plan = some s → m.identity p = m.identity s.minted → m.wire p = m.wire s.minted
+
+theorem boundSeal_validated {c : Call m lim} {p : P} {x : Nat × Nat} {s : Seal m lim}
+    (measured : c.metered = false → m.Measures c.cap p x) (binds : Binds c p)
+    (h : boundSeal c p x = some s) (appended : Option Nat) :
+    validatedSealWith c p appended = .ok s := by
+  unfold boundSeal at h
+  cases hm : c.metered with
+  | true => simp [hm] at h
+  | false =>
+    simp only [hm] at h
+    cases hp : c.plan with
+    | none => simp [hp] at h
+    | some s' =>
+      simp only [hp] at h
+      cases hf : c.frozen <;> cases hb : bound s' p x <;> simp [hf, hb] at h
+      subst h
+      have complete := bound_complete s' (measured hm) (binds s' hp) hb
+      have ok := (c.validate_ok hm p).2 complete
+      cases ha : appended.any (revalidate m lim p) <;>
+        simp [validatedSealWith, hp, hf, ha, ok, Except.map]
+
+/-- Original order of `verified_execution_output`. -/
+def verifiedOriginal (c : Call m lim) (p : P) : Except SealError (Seal m lim × (Nat × Nat)) := do
+  let s ← validatedSealWith c p none
+  let x ← c.measure p
+  c.verifyMeasured s p x
+  pure (s, x)
+
+/-- `seal_bound_execution_output`. -/
+def sealBoundOutput (c : Call m lim) (p : P) : Option (Except SealError (Seal m lim × (Nat × Nat))) :=
+  if c.metered then none
+  else match c.measure p with
+    | .error _ => none
+    | .ok x => (boundSeal c p x).map fun s => (fun _ => (s, x)) <$> c.verifyMeasured s p x
+
+/-- `verified_execution_output`. -/
+def verified (c : Call m lim) (p : P) : Except SealError (Seal m lim × (Nat × Nat)) :=
+  (sealBoundOutput c p).getD (verifiedOriginal c p)
+
+theorem verified_exact (c : Call m lim) (p : P) (binds : Binds c p) :
+    verified c p = verifiedOriginal c p := by
+  unfold verified sealBoundOutput
+  cases hm : c.metered with
+  | true => rfl
+  | false =>
+    cases hx : c.measure p with
+    | error e => rfl
+    | ok x =>
+      cases hs : boundSeal c p x with
+      | none => simp [hs]
+      | some s =>
+        have v := boundSeal_validated (fun _ => c.measure_sound hm p x hx) binds hs none
+        simp [verifiedOriginal, v, hx, hs]
+
+/-- The attachment-time check in `execute_and_seal_ordinary_outputs_with_amx`, given the
+attachment `x` that `attach_execution_outputs` measured on `p` and returned. -/
+def sealAfterAttach (c : Call m lim) (p : P) (x : Nat × Nat) : Except SealError Unit := do
+  let s ← match boundSeal c p x with
+    | some s => pure s
+    | none => validatedSealWith c p none
+  c.verifyMeasured s p x
+
+def sealAfterAttachOriginal (c : Call m lim) (p : P) (x : Nat × Nat) : Except SealError Unit := do
+  let s ← validatedSealWith c p none
+  c.verifyMeasured s p x
+
+theorem sealAfterAttach_exact (c : Call m lim) (p : P) (x : Nat × Nat)
+    (measured : c.metered = false → m.Measures c.cap p x) (binds : Binds c p) :
+    sealAfterAttach c p x = sealAfterAttachOriginal c p x := by
+  unfold sealAfterAttach sealAfterAttachOriginal
+  cases hs : boundSeal c p x with
+  | none => rfl
+  | some s => simp [boundSeal_validated measured binds hs none]
+
+/-- Original order of `verify_publication_witness_with`. -/
+def verifyWitnessOriginal (c : Call m lim) (p : P) (appended : Option Nat) (w : Nat) :
+    Except SealError (Nat × Nat) := do
+  let s ← validatedSealWith c p appended
+  let x ← c.measure p
+  c.verifyMeasured s p x
+  if s.witness != some w then throw .witness
+  pure x
+
+/-- `verify_publication_witness_with`. `same` is the pointer comparison of the measured
+attachment with the graph under verification (`seal_bound_measurement`). -/
+def verifyWitness (c : Call m lim) (p : P) (appended : Option Nat) (same : Bool) (w : Nat) :
+    Except SealError (Nat × Nat) :=
+  if c.metered then verifyWitnessOriginal c p appended w
+  else do
+    let measured := c.measure p
+    let s ← match measured with
+      | .ok x => match (if same then boundSeal c p x else none) with
+        | some s => pure s
+        | none => validatedSealWith c p appended
+      | .error _ => validatedSealWith c p appended
+    let x ← measured
+    c.verifyMeasured s p x
+    if s.witness != some w then throw .witness
+    pure x
+
+theorem verifyWitness_exact (c : Call m lim) (p : P) (appended : Option Nat) (same : Bool)
+    (w : Nat) (binds : Binds c p) :
+    verifyWitness c p appended same w = verifyWitnessOriginal c p appended w := by
+  unfold verifyWitness
+  cases hm : c.metered with
+  | true => rfl
+  | false =>
+    simp only [Bool.false_eq_true, if_false]
+    unfold verifyWitnessOriginal
+    cases hx : c.measure p with
+    | error e => simp only
+    | ok x =>
+      simp only
+      cases same with
+      | false => simp only [Bool.false_eq_true, if_false]
+      | true =>
+        cases hs : boundSeal c p x with
+        | none => simp only [if_true]
+        | some s =>
+          have v := boundSeal_validated (fun _ => c.measure_sound hm p x hx) binds hs appended
+          simp [v]
+
+/-- An admitted append receipt changes no verdict of `validated_output_seal_with`. -/
+theorem validatedSealWith_receipt (c : Call m lim) (p : P) (x : Nat × Nat)
+    (unmetered : c.metered = false) (receipt : m.Receipt c.cap p x) :
+    validatedSealWith c p (some x.1) = validatedSealWith c p none := by
+  unfold validatedSealWith
+  cases c.plan with
+  | none => rfl
+  | some s =>
+    cases c.frozen with
+    | false => rfl
+    | true =>
+      cases hr : revalidate m lim p x.1 with
+      | false => simp [hr]
+      | true =>
+        have ok := (c.validate_ok unmetered p).2 (revalidate_complete receipt hr)
+        simp [hr, ok]
+
+/-- The pre-effort witness check: complete validation, then measurement. -/
+theorem verifyWitness_original (c : Call m lim) (p : P) (appended : Option Nat) (same : Bool)
+    (w : Nat) (binds : Binds c p)
+    (receipt : ∀ n, appended = some n →
+      c.metered = false ∧ ∃ x : Nat × Nat, x.1 = n ∧ m.Receipt c.cap p x) :
+    verifyWitness c p appended same w = verifyWitnessOriginal c p none w := by
+  rw [verifyWitness_exact c p appended same w binds]
+  cases appended with
+  | none => rfl
+  | some n =>
+    obtain ⟨unmetered, x, hn, r⟩ := receipt n rfl
+    subst hn
+    unfold verifyWitnessOriginal
+    rw [validatedSealWith_receipt c p x unmetered r]
+
+/-- A successful `verified_execution_output` establishes the complete verdict. -/
+theorem verified_complete (c : Call m lim) (p : P) (r : Seal m lim × (Nat × Nat))
+    (unmetered : c.metered = false) (binds : Binds c p) (ok : verified c p = .ok r) :
+    m.complete lim c.cap p = true := by
+  rw [verified_exact c p binds] at ok
+  unfold verifiedOriginal validatedSealWith at ok
+  cases hp : c.plan with
+  | none => simp [hp] at ok
+  | some s =>
+    cases hf : c.frozen with
+    | false => simp [hp, hf] at ok
+    | true =>
+      cases hv : c.validate p with
+      | error e => simp [hp, hf, hv] at ok
+      | ok u => exact (c.validate_ok unmetered p).1 hv
+
+/-- A successful unmetered witness check, by either route, establishes the complete
+verdict and so every cached output node (`PreparedIdentity.nodes`). -/
+theorem verifyWitness_complete (c : Call m lim) (p : P) (appended : Option Nat) (same : Bool)
+    (w : Nat) (x : Nat × Nat) (unmetered : c.metered = false) (binds : Binds c p)
+    (receipt : ∀ n, appended = some n → ∃ y : Nat × Nat, y.1 = n ∧ m.Receipt c.cap p y)
+    (ok : verifyWitness c p appended same w = .ok x) : m.complete lim c.cap p = true := by
+  rw [verifyWitness_original c p appended same w binds
+    (fun n h => ⟨unmetered, receipt n h⟩)] at ok
+  unfold verifyWitnessOriginal validatedSealWith at ok
+  cases hp : c.plan with
+  | none => simp [hp] at ok
+  | some s =>
+    cases hf : c.frozen with
+    | false => simp [hp, hf] at ok
+    | true =>
+      cases hv : c.validate p with
+      | error e => simp [hp, hf, hv] at ok
+      | ok u => exact (c.validate_ok unmetered p).1 hv
+
+/-- The cached output nodes that `PreparedIdentity.nodes` records, after a successful
+unmetered witness check by either route. -/
+theorem verifyWitness_nodes (c : Call m lim) (p : P) (appended : Option Nat) (same : Bool)
+    (w : Nat) (x : Nat × Nat) (unmetered : c.metered = false) (binds : Binds c p)
+    (receipt : ∀ n, appended = some n → ∃ y : Nat × Nat, y.1 = n ∧ m.Receipt c.cap p y)
+    (ok : verifyWitness c p appended same w = .ok x) : m.nodesOk p = true := by
+  have h := verifyWitness_complete c p appended same w x unmetered binds receipt ok
+  simp only [Model.complete, Bool.and_eq_true] at h
+  exact h.1.1.2
+
+end SealBound
+
 /-- Token-checked complete methods from the global Kura publication path. -/
 def rustRules : List (String × String) := [
   ("kuraWrite", writeRust),
@@ -606,12 +1041,12 @@ def rustRules : List (String × String) := [
 }"),
   ("kuraOriginalProposal", "pub fn matches_original_proposal_wire(&self, wire: &[u8]) -> Result<bool, NoritoFrameError> {
         let proposal = proposal::Proposal::new(self)?;
-        proposal.checked_payload_len()?;
-        Self::matches_preflighted_proposal(&proposal, wire)
+        Self::matches_proposal_wire(&proposal, wire, || proposal.checked_payload_len())
     }"),
-  ("kuraCompareProposal", "fn matches_preflighted_proposal(
+  ("kuraCompareProposal", "fn matches_proposal_wire(
         proposal: &impl norito::NoritoSerialize,
         wire: &[u8],
+        preflight: impl FnOnce() -> Result<usize, NoritoFrameError>,
     ) -> Result<bool, NoritoFrameError> {
         struct Compare<'a> {
             expected: &'a [u8],
@@ -634,18 +1069,26 @@ def rustRules : List (String × String) := [
         }
         let version_matches = wire.first() == Some(&Self::WIRE_VERSION);
         let expected = wire.get(1..).unwrap_or_default();
-        // A matching frame supplies each nested length as we check its actual bytes.
-        // On a mismatch the comparison may stop early, so finish the original writer
-        // below to surface any later serialization error. Metered callers retain all passes.
-        if version_matches
+        let compare_exact = version_matches
             && !norito::core::decode_limits_active()
-            && !norito::core::encode_work_accounting_active()
+            && !norito::core::encode_work_accounting_active();
+        let exact = compare_exact.then(|| norito::verify_exact_canonical_frame(proposal, expected));
+        if let Some(Ok(())) = exact {
+            // Every field, the header, padding, checksum and end of frame matched. The
+            // verified header therefore gives the actual payload size, even for a padded type.
+            let len = norito::core::Header::read(expected)?.length;
+            enforce_payload_len_limit(
+                usize::try_from(len).map_err(|_| NoritoFrameError::LengthMismatch)?,
+            )?;
+            return Ok(true);
+        }
+        // An early mismatch cannot vouch for later fields or the size. Preserve the
+        // original counting error and its priority; metered callers perform every pass.
+        preflight()?;
+        if let Some(Err(error)) = exact
+            && !matches!(error, NoritoFrameError::NonCanonicalEncoding)
         {
-            match norito::verify_exact_canonical_frame(proposal, expected) {
-                Ok(()) => return Ok(true),
-                Err(NoritoFrameError::NonCanonicalEncoding) => {}
-                Err(error) => return Err(error),
-            }
+            return Err(error);
         }
         let mut compare = Compare {
             expected,
@@ -690,17 +1133,17 @@ def rustRules : List (String × String) := [
             .map_err(MerkleError::InvalidLayout)?;
         result
             .output_merkle
-            .validate_leaves(result.outputs.iter().map(HashOf::new))
+            .validate_leaves(result.outputs.iter().map(output_leaf_hash))
     }"),
   ("kuraWitnessedFrame", r#"pub(super) fn verify(
         phase: &mut PublicationPhase,
         overlay: &StateBlock<'_>,
-        witness: &ExecWitness,
+        witness: &CapturedExecWitness,
     ) -> Result<(Self, ChargedBuffer<u8>), String> {
         let PublicationPhase::Executed { valid, .. } = phase else {
             unreachable!("original executed phase")
         };
-        let identity = overlay.verify_sumeragi_execution_witness(valid.as_ref(), witness)?;
+        let identity = overlay.verify_captured_execution_witness(valid.as_ref(), witness)?;
         let PublicationPhase::Executed { valid, preimage } =
             std::mem::replace(phase, PublicationPhase::Consuming)
         else {
@@ -771,7 +1214,7 @@ def rustRules : List (String × String) := [
     block: &SignedBlock,
     root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
 ) -> Result<(u64, iroha_crypto::Hash), Attempt<io::Error>> {
-    validate_with(block, root_scope, || block.executed_block_wire_identity())
+    validate_with(block, root_scope, || None)
 }"#),
   ("kuraValidateAppend", r#"pub(super) fn validate_for_append(
     block: &iroha_data_model::block::SharedSignedBlock,
@@ -779,16 +1222,13 @@ def rustRules : List (String × String) := [
     prepared: Option<&super::PreparedWireIdentity>,
 ) -> Result<(u64, iroha_crypto::Hash), Attempt<io::Error>> {
     validate_with(block, root_scope, || {
-        match prepared.and_then(|p| p.for_block(block)) {
-            Some(identity) => Ok(identity),
-            None => block.executed_block_wire_identity(),
-        }
+        prepared.and_then(|owner| owner.for_block(block))
     })
 }"#),
   ("kuraValidateIdentity", r#"fn validate_with(
     block: &SignedBlock,
     root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
-    wire_identity: impl FnOnce() -> Result<(u64, iroha_crypto::Hash), norito::Error>,
+    prepared_identity: impl Fn() -> Option<(u64, Hash)>,
 ) -> Result<(u64, iroha_crypto::Hash), Attempt<io::Error>> {
     let invalid = |message: &'static str| io::Error::new(io::ErrorKind::InvalidData, message);
     let certificate = block
@@ -797,9 +1237,28 @@ def rustRules : List (String × String) := [
     if !block.has_results() {
         return Err(invalid("certified block has no execution results").into());
     }
-    let checked_inputs = block
-        .validate_finality_merkle_commitments()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let checked_inputs = if prepared_identity().is_some() {
+        // The witness checked every output leaf and internal node before its sole
+        // certificate-only move. Recheck the proposal and all row/policy/fee
+        // structure, including their original fallible codecs. On this exact
+        // graph the proposal commitments are unchanged, so a structural error
+        // has the same InvalidLayout owner as validate_attached_output_merkle.
+        block
+            .validate_execution_result_structure()
+            .map_err(|reason| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    MerkleError::InvalidLayout(reason),
+                )
+            })?;
+        None
+    } else {
+        Some(
+            block
+                .validate_finality_merkle_commitments()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        )
+    };
     // The owning decoder enforces the finite result-preimage ceiling and input-derived
     // cumulative decode budgets. No schedule decoded here selects availability authority.
     let result = CertifiedResultV1::decode(certificate.result_preimage(), root_scope.into())
@@ -837,12 +1296,27 @@ def rustRules : List (String × String) := [
         .check_block(block.header().height().get(), timestamp_ms)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let result = result.commitment();
-    let (len, hash) =
-        wire_identity().map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let (len, hash) = match prepared_identity() {
+        Some(identity) => identity,
+        None => block
+            .executed_block_wire_identity()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+    };
+    let input_commitment = || {
+        if let Some(read) = checked_inputs {
+            return read();
+        }
+        // The structural check above recomputed this header root from all actual inputs.
+        let count = NonZeroU64::new(u64::try_from(block.network_entrypoint_count()).ok()?)?;
+        Some(MerkleTreeCommitment::new(
+            block.header().merkle_root()?,
+            count,
+        ))
+    };
     if result.height != block.header().height().get()
         || result.execution.executed_block_wire_len != len
         || result.execution.executed_block_wire_hash != hash
-        || result.execution.transaction_input_commitment != checked_inputs()
+        || result.execution.transaction_input_commitment != input_commitment()
         || result.execution.transaction_output_commitment != block.output_merkle_commitment()
     {
         return Err(invalid("executed block differs from its certified result commitment").into());

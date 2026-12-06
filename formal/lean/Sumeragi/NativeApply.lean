@@ -218,7 +218,7 @@ variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
 /-- From a formed CommitQC and a covered persistence barrier, service of the
 older queue and of this ready job produces the certified applied height. Each
 of the three worker replies follows from its native decision and IO inputs. -/
-theorem applied {f : VoteAuthentication.Formation h d} {s : Site f}
+theorem applied {f : VoteOrigin.Formation h d} {s : Site f}
     (a : Available s) (n : Delivery a) (x : Session)
     (driver : DriverPipeline.State) (objects : Actions) (seq : Nat) (prior : List CommitApply.Head)
     (invariant : DriverBarrier.Invariant driver.barrier) (covered : Covered driver seq)
@@ -230,7 +230,7 @@ theorem applied {f : VoteAuthentication.Formation h d} {s : Site f}
     (config : x.config = n.configId) (cursor : CommitApply.Cursor)
     (retries : RetryHistory x b n.live.applied (head a.item) cursor)
     (now : UInt64) (release : Nat → Bool) (due : CommitApply.ready cursor now release = true) :
-    Certified h (.commit f.qc.fields.view.toNat s.installed.tip.value) ∧
+    HonestCommitQC h f.qc.fields.view.toNat s.installed.tip.value ∧
     s.installed.result.emitted[a.older.length]? = some a.item ∧
     ServicePrefix b [head a.item] previous (enqueue objects false false prior (returned driver (objects.offer a.item) seq))
       n.live.applied ∧

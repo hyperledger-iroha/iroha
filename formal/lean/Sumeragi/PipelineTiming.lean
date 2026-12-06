@@ -115,7 +115,7 @@ def Limits.beforePoll (l : Limits) (older refusals captures : Nat) : Nat :=
     captures*l.archive + l.publish + l.collect
 
 variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
-  {f : VoteAuthentication.Formation h d} {s : Site f} {a : Available s}
+  {f : VoteOrigin.Formation h d} {s : Site f} {a : Available s}
   {p : AtSite s} {x : NativeApply.Session}
 
 /-- External body, file and OS observations share a clock with worker replies.

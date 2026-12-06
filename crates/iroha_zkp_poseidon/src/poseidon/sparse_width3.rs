@@ -5,10 +5,11 @@
 //! al., Supplementary Material B (<https://eprint.iacr.org/2019/458>). Each
 //! partial round uses five field multiplications for mixing. A final two-by-two
 //! change of coordinates returns all three outputs to the canonical basis.
+//! The sparse constants are derived once in the field crate's arithmetic and
+//! evaluated in the limb representation of [`super::bn254_limbs`].
 
-use super::{FULL_ROUNDS_HALF, Fr, WIDTH3_PARTIAL_ROUNDS, poseidon3_params, sbox};
+use super::{FULL_ROUNDS_HALF, Fe, Fr, WIDTH3_PARTIAL_ROUNDS, poseidon3_params};
 use halo2curves::ff::Field;
-use std::sync::OnceLock;
 
 type Pair = [Fr; 2];
 type Matrix = [Pair; 2];
@@ -23,20 +24,20 @@ fn transform(matrix: Matrix, column: Pair) -> Pair {
 }
 
 struct SparseRound {
-    constant: Fr,
-    top: Pair,
-    left: Pair,
+    constant: Fe,
+    top: [Fe; 2],
+    left: [Fe; 2],
 }
 
-struct PartialRounds {
-    diagonal: Fr,
+pub(super) struct PartialRounds {
+    diagonal: Fe,
     rounds: [SparseRound; WIDTH3_PARTIAL_ROUNDS],
-    tail_matrix: Matrix,
-    final_offset: [Fr; 3],
+    tail_matrix: [[Fe; 2]; 2],
+    final_offset: [Fe; 3],
 }
 
 impl PartialRounds {
-    fn from_dense() -> Self {
+    pub(super) fn from_dense() -> Self {
         let (constants, mds) = poseidon3_params();
         let tail = [[mds[1][1], mds[1][2]], [mds[2][1], mds[2][2]]];
         let [[a, b], [c, d]] = tail;
@@ -60,12 +61,13 @@ impl PartialRounds {
             let rc = constants[FULL_ROUNDS_HALF + i];
             left = transform(inverse, left);
             let round = SparseRound {
-                constant: rc[0] + offset[0],
+                constant: Fe::from_fr(rc[0] + offset[0]),
                 top: [
                     power[0][0] * top[0] + power[1][0] * top[1],
                     power[0][1] * top[0] + power[1][1] * top[1],
-                ],
-                left,
+                ]
+                .map(Fe::from_fr),
+                left: left.map(Fe::from_fr),
             };
             let shifted = [rc[1] + offset[1], rc[2] + offset[2]];
             let next = transform(tail, shifted);
@@ -74,47 +76,45 @@ impl PartialRounds {
             round
         });
         Self {
-            diagonal: mds[0][0],
+            diagonal: Fe::from_fr(mds[0][0]),
             rounds,
-            tail_matrix: power,
-            final_offset: offset,
+            tail_matrix: power.map(|row| row.map(Fe::from_fr)),
+            final_offset: offset.map(Fe::from_fr),
         }
     }
 
-    #[inline]
-    fn permute(&self, state: &mut [Fr; 3]) {
+    /// Apply all partial rounds. Each mixing sum is reduced once.
+    #[inline(always)]
+    pub(super) fn permute(&self, state: &mut [Fe; 3]) {
         let [mut x, mut y, mut z] = *state;
         for round in &self.rounds {
-            let nonlinear = sbox(x + round.constant);
-            x = self.diagonal * nonlinear + dot(round.top, [y, z]);
-            y += round.left[0] * nonlinear;
-            z += round.left[1] * nonlinear;
+            let nonlinear = x.add(round.constant).pow5();
+            x = Fe::dot3(
+                [self.diagonal, round.top[0], round.top[1]],
+                [nonlinear, y, z],
+            );
+            y = y.add(round.left[0].mul(nonlinear));
+            z = z.add(round.left[1].mul(nonlinear));
         }
-        let tail = transform(self.tail_matrix, [y, z]);
+        let pair = [y, z];
         *state = [
-            x + self.final_offset[0],
-            tail[0] + self.final_offset[1],
-            tail[1] + self.final_offset[2],
+            x.add(self.final_offset[0]),
+            Fe::dot2(self.tail_matrix[0], pair).add(self.final_offset[1]),
+            Fe::dot2(self.tail_matrix[1], pair).add(self.final_offset[2]),
         ];
     }
 }
 
-pub(super) fn permute_partial_rounds(state: &mut [Fr; 3]) {
-    static PARTIAL: OnceLock<PartialRounds> = OnceLock::new();
-    PARTIAL
-        .get_or_init(PartialRounds::from_dense)
-        .permute(state);
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::{apply_mds3, sbox};
     use super::*;
 
     #[test]
     fn sparse_partial_rounds_match_all_three_dense_outputs() {
-        use super::super::apply_mds3;
         let (constants, mds) = poseidon3_params();
         let partial = &constants[FULL_ROUNDS_HALF..FULL_ROUNDS_HALF + WIDTH3_PARTIAL_ROUNDS];
+        let sparse_rounds = PartialRounds::from_dense();
         let mut seed = 0x9424_ec35_21a1_f386_u64;
         let mut next = || {
             seed ^= seed << 13;
@@ -133,13 +133,13 @@ mod tests {
                 }
                 _ => std::array::from_fn(|_| Fr::from_raw(std::array::from_fn(|_| next()))),
             };
-            let mut sparse = dense;
-            permute_partial_rounds(&mut sparse);
+            let mut sparse = dense.map(Fe::from_fr);
+            sparse_rounds.permute(&mut sparse);
             for rc in partial {
                 dense = [sbox(dense[0] + rc[0]), dense[1] + rc[1], dense[2] + rc[2]];
                 apply_mds3(&mut dense, mds);
             }
-            assert_eq!(sparse, dense, "partial-round state {index}");
+            assert_eq!(sparse.map(Fe::to_fr), dense, "partial-round state {index}");
         }
     }
 }

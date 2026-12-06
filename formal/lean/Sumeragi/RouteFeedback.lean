@@ -62,7 +62,7 @@ structure Origin (v : Dispatch a) (w : Worker a) : Prop where
   header : v.header = w.job.body.headerId
   body : RouteInstall.BodyBound w.job
   domain : (a.domain v.height).matches w.job.qc.fields
-  certified : CommitQC (a.history v.height) w.job.qc.fields.view.toNat w.job.qc.fields.value
+  certified : HonestCommitQC (a.history v.height) w.job.qc.fields.view.toNat w.job.qc.fields.value
   durable : let head := CertifiedApply.head w.job
     [Mark.checked head,.durable head,.applied v.raw].Sublist (w.log ++ w.completion.edge.marks head)
 
@@ -118,14 +118,14 @@ theorem Application.bound (v : Application a) :
     origin.header ▸ hash.trans origin.block⟩
 
 theorem agreement (left right : Application a) (same : left.height = right.height)
-    (rules : HonestRules (a.history right.height)) :
+    (rules : HonestMemberRules (a.history right.height)) :
     ∃ x y, Origin left.toDispatch x ∧ Origin right.toDispatch y ∧ left.hash = right.hash ∧
       x.job.qc.fields.value.result = y.job.qc.fields.value.result := by
   obtain ⟨x,first,_,_,_⟩ := left.bound
   obtain ⟨y,second,_,_,_⟩ := right.bound
   have cert := first.certified
   rw [same] at cert
-  have value := Sumeragi.agreement rules cert second.certified
+  have value := honestAgreement rules cert second.certified
   exact ⟨x,y,first,second,by rw [first.block,second.block,value],congrArg Value.result value⟩
 
 end Sumeragi.RouteFeedback

@@ -13,9 +13,8 @@ variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
 structure Receipt (h : History c) (d : VotePoolAgreement.Domain) extends Seen h d where
   prior : State
   headers : Headers
-  valid : Config → Bool
   after : State
-  observed : CompiledWindow.applyNotice prior headers valid event = some (after,event.header)
+  observed : CompiledWindow.applyNotice prior headers event = some (after,event.header)
 
 /-- Recover the certificate from the observed FIFO occurrence, even when
 other entries or earlier worker notices compare equal. -/
@@ -31,7 +30,7 @@ theorem source (r : Receipt h d) : ∃ step, Source r step := by
   obtain ⟨step,b⟩ := dispatched r.toSeen
   have seen := r.observed
   rw [CompiledWindow.consume_eq] at seen
-  cases consumed : consume r.headers r.valid r.prior r.event with
+  cases consumed : consume r.headers CompiledValidateHeight.valid r.prior r.event with
   | none => simp [consumed] at seen
   | some xs =>
     simp only [consumed, Option.map_some, Option.some.injEq, Prod.mk.injEq] at seen
@@ -48,7 +47,7 @@ theorem source (r : Receipt h d) : ∃ step, Source r step := by
 /-- Both published heights come from the same certified block hash and
 execution result. The full QC, header and ordered durable/application marks
 remain attached to each independent source witness. -/
-theorem agreement (rules : HonestRules h) (a b : Receipt h d) :
+theorem agreement (rules : HonestMemberRules h) (a b : Receipt h d) :
     ∃ x y, Source a x ∧ Source b y ∧ a.after.applied = b.after.applied ∧
       a.event.blockHash = b.event.blockHash ∧ x.job.qc.fields.value = y.job.qc.fields.value := by
   obtain ⟨x,left⟩ := source a

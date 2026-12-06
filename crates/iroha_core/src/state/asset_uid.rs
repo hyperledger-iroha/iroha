@@ -222,8 +222,8 @@ fn reject(message: impl Into<String>) -> Error {
     Error::InvariantViolation(message.into().into())
 }
 
-fn digest(value: impl std::fmt::Display) -> String {
-    hex::encode(Hash::new(value.to_string().as_bytes()).as_ref())
+fn digest(definition: &AssetDefinitionId) -> String {
+    hex::encode(super::canonical_text_digest::definition(definition).as_ref())
 }
 
 fn path(value: &str) -> StatePath {
@@ -234,7 +234,30 @@ pub fn policy_key(definition: &AssetDefinitionId, uid: &[u8; 32]) -> StatePath {
     super::asset_context_keys::uid_policy_native(definition, uid)
 }
 pub fn binding_key(definition: &AssetDefinitionId, account: &AccountId) -> StatePath {
-    super::asset_context_keys::uid_binding_native(definition, &account.to_string())
+    super::asset_context_keys::uid_binding_native(definition, account)
+}
+
+#[cfg(test)]
+#[test]
+fn uid_keys_keep_the_original_identifier_text_digest_spelling() {
+    use iroha_test_samples::ALICE_ID;
+    let definition = AssetDefinitionId::derive_from_components(
+        iroha_model_base::domain::DomainId::try_new("retail", "bpng").expect("test domain"),
+        "kina".parse().expect("asset name"),
+    );
+    let text_digest = |text: String| hex::encode(Hash::new(text.as_bytes()).as_ref());
+    let d = text_digest(definition.to_string());
+    let a = text_digest(ALICE_ID.to_string());
+    for _repeat in 0..2 {
+        assert_eq!(
+            usage_key(&definition, &[3; 32], 11),
+            path(&format!("{USAGE_ROOT}{d}/{}/11", hex::encode([3_u8; 32])))
+        );
+        assert_eq!(
+            binding_key(&definition, &ALICE_ID),
+            path(&format!("{BINDING_ROOT}{d}/{a}"))
+        );
+    }
 }
 
 pub fn usage_key(definition: &AssetDefinitionId, uid: &[u8; 32], day: u64) -> StatePath {

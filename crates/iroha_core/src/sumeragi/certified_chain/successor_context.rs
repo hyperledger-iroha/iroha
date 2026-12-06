@@ -28,6 +28,9 @@ pub struct SuccessorContextPreparation {
     authenticated: Option<(Hash32, SumeragiRootScope)>,
     original: Option<Original>,
     continuation: schedule::continuation::ContinuationPreparation,
+    /// A parent carrier adopted from this attempt's parent-service preparation, consumed when
+    /// the parent acquisition is created (`adopt_parent`).
+    adopted_parent: Option<Carrier>,
 }
 
 struct Original {
@@ -153,6 +156,30 @@ impl Carrier {
 }
 
 impl SuccessorContextPreparation {
+    /// Adopt the parent body that the same attempt's parent-service preparation already read and
+    /// decoded from the parent's original slot, instead of reading and decoding that frame again.
+    ///
+    /// Only the carrier is adopted. `prepare` still captures and checks the original State cut,
+    /// uses the carrier only when its storage owner, height, hash and pool are those of this
+    /// preparation's own parent, initializes and links the parent frame itself, and rechecks the
+    /// slot on every later lend. Nothing changes once the parent acquisition exists, and a
+    /// portable cut discards the adopted carrier.
+    pub(crate) fn adopt_parent(&mut self, donor: &super::ParentServicePreparation) {
+        if self.parent.is_some() || self.adopted_parent.is_some() {
+            return;
+        }
+        let Some((acquisition, body)) = donor.completed_parent() else {
+            return;
+        };
+        let Some(acquisition) = acquisition.adopt_delivered(usize::MAX) else {
+            return;
+        };
+        self.adopted_parent = Some(Carrier {
+            body: Some(body.clone()),
+            acquisition,
+        });
+    }
+
     /// Complete original parent and signed-genesis work, then check the current proposal context.
     /// Every local refusal leaves successful physical stages attached to this same attempt.
     pub(crate) fn authenticate(
@@ -180,6 +207,7 @@ impl SuccessorContextPreparation {
         original.require_view(state)?;
         let height = original.tip.height();
         if original.kura.checkpoint_prefix_height() == Some(height) {
+            self.adopted_parent = None;
             if self.parent.is_some() {
                 return Err(unavailable(height));
             }
@@ -196,10 +224,22 @@ impl SuccessorContextPreparation {
             return Err(unavailable(height));
         }
         if self.parent.is_none() {
+            let adopted = self.adopted_parent.take().filter(|carrier| {
+                carrier.acquisition.matches_owner(
+                    &original.kura,
+                    height,
+                    original.tip.iroha_hash(),
+                    &original.budget,
+                )
+            });
+            let carrier = match adopted {
+                Some(carrier) => carrier,
+                None => Carrier::new(original, height, original.tip.iroha_hash())?,
+            };
             self.parent = Some(Parent {
                 frame: AdmittedFrameRead::default(),
                 complete: false,
-                carrier: Carrier::new(original, height, original.tip.iroha_hash())?,
+                carrier,
             });
         }
         let parent = self.parent.as_mut().expect("original parent acquisition");

@@ -105,7 +105,7 @@ impl Write for BoundedByteCount {
 
 impl RootEffects {
     fn matches(&self, state: &StateTransaction<'_, '_>) -> bool {
-        self.proposal == state._curr_block.hash()
+        self.proposal == state.curr_block_hash()
             && self.network == state.network_id
             && self.lane == state.current_lane_id
             && self.dataspace == state.current_dataspace_id
@@ -207,7 +207,7 @@ impl StateTransaction<'_, '_> {
         let root = RootEffects {
             source: signed.hash(),
             call: iroha_crypto::Hash::from(signed.hash_as_entrypoint()),
-            proposal: self._curr_block.hash(),
+            proposal: self.curr_block_hash(),
             network: self.network_id,
             lane: self.current_lane_id,
             dataspace: self.current_dataspace_id,

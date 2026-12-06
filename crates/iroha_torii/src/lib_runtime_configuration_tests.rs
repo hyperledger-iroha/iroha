@@ -360,7 +360,7 @@ mod transaction_ingress_decode_tests {
             versioned_signed_transaction(&tx2),
         ])
         .expect("valid batch decodes");
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
+        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
         assert_eq!(prechecks.len(), 2);
         assert!(prechecks.iter().all(|precheck| {
             precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none()
@@ -374,7 +374,7 @@ mod transaction_ingress_decode_tests {
             versioned_signed_transaction(&tx),
         ])
         .expect("valid duplicate batch decodes");
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
+        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
         assert_eq!(prechecks.len(), 2);
         assert!(prechecks.iter().all(|precheck| {
             precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none()
@@ -388,7 +388,7 @@ mod transaction_ingress_decode_tests {
             versioned_signed_transaction(&tx),
         ])
         .expect("well-formed duplicate invalid-signature batch decodes");
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
+        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
         assert_eq!(prechecks.len(), 2);
         assert!(prechecks.iter().all(|precheck| {
             !precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_some()
@@ -407,7 +407,7 @@ mod transaction_ingress_decode_tests {
             let decoded =
                 decode_transaction_batch_payloads(vec![versioned_signed_transaction(&tx)])
                     .expect("well-formed malformed-signature transaction decodes");
-            let mut prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
+            let mut prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
             assert_eq!(prechecks.len(), 1);
             assert!(
                 !prechecks[0].single_ed25519_prechecked,
@@ -449,7 +449,7 @@ mod transaction_ingress_decode_tests {
             versioned_signed_transaction(&tx2),
         ])
         .expect("valid repeated-authority batch decodes");
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
+        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
         assert_eq!(prechecks.len(), 2);
         assert!(prechecks.iter().all(|precheck| {
             precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none()
@@ -464,7 +464,7 @@ mod transaction_ingress_decode_tests {
             versioned_signed_transaction(&invalid),
         ])
         .expect("well-formed invalid-signature batch decodes");
-        let mut prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
+        let mut prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
         assert_eq!(prechecks.len(), 2);
         assert!(!prechecks[0].single_ed25519_prechecked);
         assert!(prechecks[0].precheck_rejection.is_none());
@@ -488,13 +488,52 @@ mod transaction_ingress_decode_tests {
                 decode_transaction_batch_payloads(vec![versioned_signed_transaction(&signed)])
                     .expect("singleton transaction decodes");
             let single_ok = decoded[0].signed().verify_signature().is_ok();
-            let prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
+            let prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
             let precheck_ok =
                 prechecks[0].single_ed25519_prechecked && prechecks[0].precheck_rejection.is_none();
             assert_eq!(precheck_ok, single_ok);
             assert_eq!(prechecks[0].precheck_rejection.is_some(), !single_ok);
         }
     }
+
+    #[tokio::test]
+    async fn transaction_batch_precheck_preserves_duplicate_and_failure_positions_across_chunks() {
+        use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+
+        let chain = CertifiedTestChain::start(TestChainConfig::new(Default::default(), 1_000))
+            .expect("certified fixture publishes the original crypto policy");
+        let key = checked_transaction_batch_test_keypair(0xa1, iroha_crypto::Algorithm::Ed25519);
+        let sign =
+            |message| signed_transaction_for_test_with_keypair(chain.network_id(), &key, message);
+        let a = sign("chunk-a");
+        let b = sign("chunk-b");
+        let c = sign("chunk-c");
+        let d = sign("chunk-d");
+        let mut bad = sign("chunk-bad");
+        bad.set_signature(a.signature().clone());
+        let decoded = decode_transaction_batch_payloads(
+            [&a, &a, &b, &bad, &bad, &a, &bad, &c, &d]
+                .into_iter()
+                .map(versioned_signed_transaction)
+                .collect(),
+        )
+        .unwrap();
+        let serial = precheck_transaction_batch_ed25519(&decoded, 2, None);
+        let pooled = precheck_transaction_batch_ed25519(&decoded, 2, Some(chain.state()));
+        for (index, (serial, pooled)) in serial.into_iter().zip(pooled).enumerate() {
+            assert_eq!(pooled.single_ed25519_prechecked, matches!(index, 0..=2 | 8));
+            assert_eq!(
+                pooled.precheck_rejection.is_some(),
+                matches!(index, 3 | 4 | 6)
+            );
+            assert_eq!(
+                serial.single_ed25519_prechecked,
+                pooled.single_ed25519_prechecked
+            );
+            assert_eq!(serial.precheck_rejection, pooled.precheck_rejection);
+        }
+    }
+
     #[test]
     fn transaction_batch_non_ed25519_bypasses_ed25519_precheck() {
         let keypair =
@@ -510,7 +549,7 @@ mod transaction_ingress_decode_tests {
         let decoded =
             decode_transaction_batch_payloads(vec![versioned_signed_transaction(&signed)])
                 .expect("non-Ed25519 signed transaction decodes");
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
+        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
         assert_eq!(prechecks.len(), 1);
         assert!(!prechecks[0].single_ed25519_prechecked);
         assert!(prechecks[0].precheck_rejection.is_none());

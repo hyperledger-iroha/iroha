@@ -2294,7 +2294,7 @@
   "crates/iroha_core_privacy/src/privacy_state.rs::pub fn plan_privacy_root_history_update_v1": "746c95eb53b2ba85efe2ea97848a11d16bf6412cc23e8035297f2b1722dec793",
   "crates/iroha_core_privacy/src/privacy_state.rs::pub fn plan_privacy_root_history_update_v1(": "746c95eb53b2ba85efe2ea97848a11d16bf6412cc23e8035297f2b1722dec793",
   "crates/iroha_core_privacy/src/privacy_state.rs::pub fn privacy_bootle_lantern_issuer_policy_count_v1(": "d2e2a5a8866b68d1b7fd08e13575d11b93fbb27c96f2adad490b380fbbefef6f",
-  "crates/iroha_core_privacy/src/privacy_state.rs::pub fn privacy_public_reserve_owner_v1": "7c7c4fa456b7165943e675d2cfb089013030a4b6756f09a010869bdb81b6d1cb",
+  "crates/iroha_core_privacy/src/privacy_state.rs::pub fn privacy_public_reserve_owner_v1": "3c33e598dfc9b89ad108e5a6bda221c878023fb9af165dd847b6dbe05157c898",
   "crates/iroha_core_privacy/src/privacy_state.rs::pub fn proof_managed_pool_bootstrap_commitment(": "b98727fa679b287a56f582751e518ca3db65aa435ebd163d06818809597a6cfc",
   "crates/iroha_core_privacy/src/privacy_state.rs::pub fn proof_managed_pool_state(": "4f9751eccbc21785782e16be7e5ec2883f21447c19f0ac74762d20a146e4766c",
   "crates/iroha_core_privacy/src/privacy_state.rs::pub fn validate_privacy_zk_x509_policy_revocation_dependencies_v1(": "66a380c58974e534d21aa1e6a1e419934478135956eae20e14e42fe558dae35d",

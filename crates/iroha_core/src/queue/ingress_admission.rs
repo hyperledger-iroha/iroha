@@ -1,0 +1,283 @@
+//! Ordered ingress admission of several inputs under one lane-lifecycle fence and one
+//! committed view.
+//!
+//! Torii batches and inbound gossip batches used to acquire the lane-lifecycle fence and a
+//! complete `StateView` for every routing decision, retry check, authority lookup and push.
+//! An [`IngressAdmission`] acquires both once and evaluates each input's original
+//! single-input operation against that view, in caller order.
+
+use super::{
+    Failure, GossipAdmission, LocalRoutingPlan, Queue, QueuePrivacyRetirements, RoutingDecision,
+    RoutingPlan, RoutingResolveError, SubmissionOrigin, TeuBacklogPublication,
+};
+use crate::{
+    execution_attempt::ExecutionDeferred,
+    state::{LaneAuthorityCommittee, LaneAuthorityError, LaneAuthorityRoute, State, StateView},
+    tx::AcceptedTransaction,
+};
+
+/// Why an ordered ingress admission did not start.
+///
+/// Nothing was evaluated or mutated. The caller admits each input through its separate
+/// single-input operation instead, which reaches the same local refusal one input at a time.
+#[derive(Debug)]
+pub enum IngressAdmissionUnavailable {
+    /// Retirement custody for the declared operations could not be reserved.
+    Reservation(ExecutionDeferred),
+    /// Queue routing could not be aligned with the committed view.
+    Routing(RoutingResolveError),
+}
+
+/// Several ingress operations evaluated against one committed view under one fence.
+///
+/// Each method is the single-input operation it names. The separate operations each take
+/// the lane-lifecycle fence and a fresh view; when no State or lifecycle publication falls
+/// between them they observe exactly this view. An admission is therefore one schedule the
+/// separate calls already allowed: per-input refusals, their order, fee holds, capacity
+/// decisions and the queue indexes they leave are unchanged.
+pub struct IngressAdmission<'op, 'state> {
+    queue: &'op Queue,
+    view: &'op StateView<'state>,
+    retired: &'op mut [QueuePrivacyRetirements],
+    used: usize,
+    operations: usize,
+    authorities: Vec<(
+        LaneAuthorityRoute,
+        Result<LaneAuthorityCommittee, LaneAuthorityError>,
+    )>,
+    enqueued: bool,
+}
+
+impl QueuePrivacyRetirements {
+    /// Whether an operation retained a detached owner in this slot.
+    fn is_occupied(&self) -> bool {
+        self.published.is_some() || self.admission.is_some()
+    }
+}
+
+impl Queue {
+    /// Evaluate up to `operations` ingress operations under one lane-lifecycle fence and one
+    /// committed view.
+    ///
+    /// Routing is aligned with State and then with the acquired view exactly as
+    /// [`Self::route_plan_with_state`] aligns it. Retirement custody for every declared
+    /// operation is reserved before the fence, as
+    /// [`Self::push_batch_with_lane_with_state_and_routing_plans`] reserves it, and released
+    /// after the fence. The TEU backlog gauges are republished once after an admission that
+    /// enqueued anything.
+    ///
+    /// # Errors
+    /// Returns [`IngressAdmissionUnavailable`] without calling `admit` when retirement
+    /// custody cannot be reserved or routing cannot be aligned with the view.
+    ///
+    /// # Panics
+    /// `admit` performs at most `operations` operations.
+    pub fn with_ingress_admission<T>(
+        &self,
+        state: &State,
+        operations: usize,
+        admit: impl FnOnce(&mut IngressAdmission<'_, '_>) -> T,
+    ) -> Result<T, IngressAdmissionUnavailable> {
+        let (value, enqueued) =
+            self.with_unpublished_ingress_admission(state, operations, admit)?;
+        if enqueued {
+            self.publish_teu_backlog_with_state(state);
+        }
+        Ok(value)
+    }
+
+    /// [`Self::with_ingress_admission`] that leaves the TEU backlog gauges to the caller.
+    ///
+    /// Returns whether anything was enqueued, for a caller that republishes the gauges once
+    /// per larger batch through [`Self::publish_teu_backlog_with_state`].
+    ///
+    /// # Errors
+    /// As [`Self::with_ingress_admission`].
+    pub(crate) fn with_unpublished_ingress_admission<T>(
+        &self,
+        state: &State,
+        operations: usize,
+        admit: impl FnOnce(&mut IngressAdmission<'_, '_>) -> T,
+    ) -> Result<(T, bool), IngressAdmissionUnavailable> {
+        state
+            .ivm_execution_budget()
+            .with_deferred_refund_notifications(|_| {
+                // Two slots align routing; each declared operation owns at most one more.
+                let slots = operations.saturating_add(2);
+                let mut retired =
+                    iroha_allocation::ChargedBuffer::new(slots, &state.ivm_execution_budget())
+                        .map_err(|error| {
+                            IngressAdmissionUnavailable::Reservation(match error {
+                                iroha_allocation::ChargedBufferError::Admission(original) => {
+                                    original.into()
+                                }
+                                original @ iroha_allocation::ChargedBufferError::Allocator {
+                                    ..
+                                } => iroha_allocation::AllocatorRefusal::try_from(original)
+                                    .expect("matched original allocator refusal")
+                                    .into(),
+                            })
+                        })?;
+                for _ in 0..slots {
+                    retired.push_reserved(QueuePrivacyRetirements::default());
+                }
+                let (alignment, retired) = retired.as_mut_slice().split_at_mut(2);
+                let [retired_state, retired_view] = alignment else {
+                    unreachable!("two alignment slots were reserved");
+                };
+                let _lifecycle = state.lock_lane_lifecycle_work_admission();
+                let view = self
+                    .synced_routing_view(state, retired_state, retired_view)
+                    .map_err(IngressAdmissionUnavailable::Routing)?;
+                let mut admission = IngressAdmission {
+                    queue: self,
+                    view: &view,
+                    retired,
+                    used: 0,
+                    operations,
+                    authorities: Vec::new(),
+                    enqueued: false,
+                };
+                let value = admit(&mut admission);
+                Ok((value, admission.enqueued))
+            })
+    }
+}
+
+impl<'state> IngressAdmission<'_, 'state> {
+    /// The committed view every operation of this admission evaluates against.
+    pub fn view(&self) -> &StateView<'state> {
+        self.view
+    }
+
+    /// Run one operation with a retirement slot that no earlier operation occupied.
+    fn with_retirement<R>(
+        &mut self,
+        operation: impl FnOnce(&Queue, &StateView<'state>, &mut QueuePrivacyRetirements) -> R,
+    ) -> R {
+        assert!(
+            self.operations > 0,
+            "ingress admission performs at most its declared operations"
+        );
+        self.operations -= 1;
+        // Occupied slots never exceed performed operations, so this slot exists.
+        let slot = &mut self.retired[self.used];
+        let result = operation(self.queue, self.view, slot);
+        if slot.is_occupied() {
+            self.used += 1;
+        }
+        result
+    }
+
+    /// [`Queue::route_plan_with_state`] for `tx`.
+    ///
+    /// # Errors
+    /// As [`Queue::route_plan_with_state`].
+    pub fn route_plan(
+        &mut self,
+        tx: &AcceptedTransaction<'_>,
+    ) -> Result<RoutingPlan, RoutingResolveError> {
+        self.with_retirement(|queue, view, retired| {
+            queue.sync_nexus_routing_with_view(view, retired)?;
+            queue
+                .local_routing_plan_in_view(tx, view)
+                .map(|local| local.plan)
+        })
+    }
+
+    /// [`Queue::contains_exact_pending_input`] for `transaction`.
+    pub fn contains_exact_pending_input(&self, transaction: &AcceptedTransaction<'_>) -> bool {
+        let queue = self.queue;
+        let hash = transaction.hash_as_entrypoint();
+        if !queue.contains_entrypoint_hash(hash) {
+            return false;
+        }
+        let _guard = queue.push_remove_lock.lock();
+        !queue.admission_faulted()
+            && queue.txs.get(&hash).is_some_and(|tracked| {
+                tracked.as_accepted().entrypoint_bytes() == transaction.entrypoint_bytes()
+                    && !tracked.is_in_blockchain(self.view)
+                    && !queue.is_expired(tracked.as_accepted())
+                    && !queue.anonymous_ballot_decided(&hash, self.view)
+            })
+    }
+
+    /// [`State::resolve_route_authority`] for `route`, resolved once per admission.
+    ///
+    /// # Errors
+    /// As [`State::resolve_route_authority`].
+    pub fn route_authority(
+        &mut self,
+        route: LaneAuthorityRoute,
+    ) -> Result<&LaneAuthorityCommittee, LaneAuthorityError> {
+        let index = match self
+            .authorities
+            .iter()
+            .position(|(resolved, _)| *resolved == route)
+        {
+            Some(index) => index,
+            None => {
+                let committee = State::resolve_route_authority_in_view(self.view, route);
+                self.authorities.push((route, committee));
+                self.authorities.len() - 1
+            }
+        };
+        self.authorities[index].1.as_ref().map_err(|error| *error)
+    }
+
+    /// [`Queue::push_with_lane_with_state_and_routing_plan`] for `tx`.
+    ///
+    /// # Errors
+    /// As [`Queue::push_with_lane_with_state_and_routing_plan`].
+    pub fn push(
+        &mut self,
+        tx: AcceptedTransaction<'static>,
+        routing_plan: RoutingPlan,
+    ) -> Result<RoutingDecision, Failure> {
+        let result = self.with_retirement(|queue, view, retired| {
+            queue.push_in_fenced_view(
+                tx,
+                view,
+                Some(LocalRoutingPlan {
+                    plan: routing_plan,
+                    view_router: None,
+                }),
+                retired,
+                SubmissionOrigin::Remote,
+                TeuBacklogPublication::AfterBatch,
+            )
+        });
+        self.enqueued |= result.is_ok();
+        result
+    }
+
+    /// [`Queue::admit_gossip_with_state`] for `tx` and its advertised plan.
+    pub(crate) fn admit_gossip(
+        &mut self,
+        tx: AcceptedTransaction<'static>,
+        advertised: &RoutingPlan,
+    ) -> GossipAdmission {
+        let local = match self.with_retirement(|queue, view, retired| {
+            queue.sync_nexus_routing_with_view(view, retired)?;
+            queue.local_routing_plan_in_view(&tx, view)
+        }) {
+            Ok(local) => local,
+            Err(error) => return GossipAdmission::Unrouted(error),
+        };
+        if local.plan != *advertised {
+            return GossipAdmission::PlanMismatch(local.plan);
+        }
+        let pushed = self.with_retirement(|queue, view, retired| {
+            queue.push_in_fenced_view(
+                tx,
+                view,
+                Some(local),
+                retired,
+                SubmissionOrigin::Remote,
+                TeuBacklogPublication::AfterBatch,
+            )
+        });
+        self.enqueued |= pushed.is_ok();
+        GossipAdmission::Pushed(pushed)
+    }
+}

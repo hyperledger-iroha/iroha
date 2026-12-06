@@ -381,3 +381,100 @@ fn successor_context_incomplete_or_wrong_header_precedes_history_admission() {
     assert!(original.original.is_none() && original.parent.is_none());
     drop(held);
 }
+
+fn chain_at_height_three() -> CertifiedTestChain {
+    let mut chain = chain();
+    chain.commit_at(2_000, Vec::new());
+    chain.commit_at(3_000, Vec::new());
+    chain
+}
+
+#[test]
+fn successor_context_adopts_the_parent_service_body_without_a_second_read() {
+    let _retirement = crossbeam_epoch::pin();
+    let chain = chain_at_height_three();
+    let (header, expected) = context(&chain, 4_000);
+    let view = chain.state().view();
+    let mut donor = crate::sumeragi::certified_chain::ParentServicePreparation::default();
+    donor.prepare(&view, 3).unwrap();
+    let donated = donor.completed_parent().unwrap().1.clone();
+
+    let mut adopting = SuccessorContextPreparation::default();
+    adopting.adopt_parent(&donor);
+    assert!(adopting.adopted_parent.is_some());
+    adopting.authenticate(&view, &header, &expected).unwrap();
+    assert!(
+        adopting.adopted_parent.is_none(),
+        "prepare consumes the adoption"
+    );
+    let parent = adopting.parent.as_ref().unwrap();
+    assert!(
+        SharedSignedBlock::ptr_eq(parent.carrier.body.as_ref().unwrap(), &donated),
+        "successor authentication must use the body the parent service decoded"
+    );
+    assert!(
+        parent.carrier.acquisition.bytes_for_test().is_none(),
+        "an adopted parent frame is not read again"
+    );
+    adopting.recheck(&view, &header, &expected).unwrap();
+    adopting.authenticate(&view, &header, &expected).unwrap();
+    adopting.adopt_parent(&donor);
+    assert!(
+        adopting.adopted_parent.is_none(),
+        "nothing is adopted once the parent acquisition exists"
+    );
+
+    // Adopting and reading preparations reach the same verdicts.
+    let mut reading = SuccessorContextPreparation::default();
+    reading.authenticate(&view, &header, &expected).unwrap();
+    assert!(
+        reading
+            .parent
+            .as_ref()
+            .unwrap()
+            .carrier
+            .acquisition
+            .bytes_for_test()
+            .is_some()
+    );
+    let mut changed = expected;
+    changed.parent_result[0] ^= 1;
+    assert!(adopting.recheck(&view, &header, &changed).is_err());
+    assert!(reading.recheck(&view, &header, &changed).is_err());
+    let wrong = chain.committed(1).block().header();
+    assert_eq!(
+        adopting
+            .recheck(&view, &wrong, &expected)
+            .unwrap_err()
+            .to_string(),
+        reading
+            .recheck(&view, &wrong, &expected)
+            .unwrap_err()
+            .to_string()
+    );
+}
+
+#[test]
+fn successor_context_reads_its_own_parent_when_the_donor_owns_another_chain() {
+    let _retirement = crossbeam_epoch::pin();
+    let foreign = chain_at_height_three();
+    let foreign_view = foreign.state().view();
+    let mut donor = crate::sumeragi::certified_chain::ParentServicePreparation::default();
+    donor.prepare(&foreign_view, 3).unwrap();
+    let chain = chain_at_height_three();
+    let (header, expected) = context(&chain, 4_000);
+    let view = chain.state().view();
+    let mut owner = SuccessorContextPreparation::default();
+    owner.adopt_parent(&donor);
+    owner.authenticate(&view, &header, &expected).unwrap();
+    assert!(owner.adopted_parent.is_none());
+    let parent = owner.parent.as_ref().unwrap();
+    assert!(!SharedSignedBlock::ptr_eq(
+        parent.carrier.body.as_ref().unwrap(),
+        donor.completed_parent().unwrap().1
+    ));
+    assert!(
+        parent.carrier.acquisition.bytes_for_test().is_some(),
+        "a foreign carrier is discarded and the own parent frame is read"
+    );
+}

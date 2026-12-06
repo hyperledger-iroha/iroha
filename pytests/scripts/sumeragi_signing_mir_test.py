@@ -19,7 +19,7 @@ def signing_mir(request):
 
 
 def test_compiled_program(signing_mir):
-    signing.check_signing(signing_mir, signing.SIGNING_OUTPUT.read_text())
+    signing.check_signing(signing_mir, signing.OUTPUT.read_text())
 
 
 def mutate_item(mir, method, old, new):

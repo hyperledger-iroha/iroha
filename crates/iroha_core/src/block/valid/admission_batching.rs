@@ -108,14 +108,31 @@ fn validate_admission(
     state: &State,
     authority: &AccountId,
 ) -> Result<(), BlockValidationError> {
+    validate_admission_using(block, state, authority, true)
+}
+#[expect(
+    clippy::result_large_err,
+    reason = "Compare original typed block refusals"
+)]
+fn validate_admission_using(
+    block: &SignedBlock,
+    state: &State,
+    authority: &AccountId,
+    use_local_evidence: bool,
+) -> Result<(), BlockValidationError> {
     assert!(
         !block.header().is_genesis(),
         "batching requires ordinary transactions"
     );
     let view = state.view();
-    let prepared = ValidBlock::prepare_external_transactions(block);
     let parameters = view.world().transaction_admission_parameters();
-    let pipeline = view.pipeline().clone();
+    let mut pipeline = view.pipeline().clone();
+    let parallelism = if use_local_evidence {
+        state.pipeline_parallelism().clone()
+    } else {
+        pipeline.workers = 1;
+        crate::state::PipelineParallelism::new(&pipeline)
+    };
     let snapshot = super::StaticValidationData {
         expected_block_height: block.header().height().get().try_into().unwrap(),
         max_clock_drift: parameters.sumeragi().max_clock_drift(),
@@ -125,10 +142,19 @@ fn validate_admission(
                 .require_crypto_policy()
                 .expect("original batching policy"),
         ),
-        pipeline_parallelism: state.pipeline_parallelism().clone(),
+        pipeline_parallelism: parallelism,
         pipeline_cfg: pipeline,
         aggregate_lane: view.nexus().routing_policy.default_lane,
     };
+    let prepared = ValidBlock::prepare_external_transactions(
+        block,
+        snapshot
+            .crypto_policy
+            .filter(|_| use_local_evidence)
+            .map(|policy| crate::tx::Ed25519EvidenceContext::new(state, policy)),
+        snapshot.pipeline_parallelism.pool().as_deref(),
+        Vec::new(),
+    );
     #[cfg(feature = "telemetry")]
     let metrics = Some(view.metrics());
     #[cfg(not(feature = "telemetry"))]
@@ -552,6 +578,349 @@ fn ed25519_batch_bisection_finds_bad_sig() {
     let result = validate_admission(&block, &state, &authority);
     assert_invalid_signature(&(result));
 }
+/// A fresh State whose pipeline verifies Ed25519 inputs in groups of three on three workers,
+/// and seven distinct inputs signed by its authority.
+fn evidence_fixture() -> (Arc<State>, AccountId, KeyPair, Vec<SignedTransaction>) {
+    let (mut state, authority, network, signer) = setup_world_with_account(Algorithm::Ed25519);
+    state.edit_pipeline_for_testing(|pipeline| {
+        pipeline.workers = 3;
+        pipeline.signature_batch_max_ed25519 = 3;
+    });
+    let txs = (0..7)
+        .map(|idx| {
+            TransactionBuilder::new(
+                network,
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, format!("signed input {idx}"))])
+            .sign(signer.private_key())
+        })
+        .collect();
+    (Arc::new(state), authority, signer, txs)
+}
+
+/// Record admission evidence for each input, as Torii does after verifying its canonical bytes.
+fn record_local_evidence(state: &Arc<State>, txs: &[SignedTransaction]) {
+    use iroha_version::codec::EncodeVersioned as _;
+    let parameters = state.transaction_admission_parameters();
+    let policy = parameters.require_crypto_policy().unwrap();
+    for tx in txs {
+        let decoded =
+            crate::tx::DecodedVersionedSignedTransaction::decode_versioned(&tx.encode_versioned())
+                .unwrap();
+        assert!(decoded.record_verified_ed25519(state, policy).is_some());
+    }
+}
+
+/// Validate once by the replaced path (one worker, no local evidence) and once with workers and
+/// local evidence, each on a fresh thread so both start with an empty verifier success cache,
+/// and require the same verdict and refusal identity.
+fn assert_same_verdict(state: &Arc<State>, authority: &AccountId, block: &SignedBlock) {
+    let run = |reuse| {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| validate_admission_using(block, state, authority, reuse))
+                .join()
+                .unwrap()
+        })
+    };
+    match (run(false), run(true)) {
+        (Ok(()), Ok(())) => {}
+        (
+            Err(BlockValidationError::TransactionAccept(
+                AcceptTransactionFail::SignatureVerification(old),
+            )),
+            Err(BlockValidationError::TransactionAccept(
+                AcceptTransactionFail::SignatureVerification(new),
+            )),
+        ) => {
+            assert_eq!(old.signature, new.signature);
+            assert_eq!(old.code, new.code);
+            assert_eq!(old.detail, new.detail);
+        }
+        (
+            Err(BlockValidationError::DuplicateTransactions),
+            Err(BlockValidationError::DuplicateTransactions),
+        ) => {}
+        (old, new) => panic!("unexpected validation outcomes: {old:?}, {new:?}"),
+    }
+}
+
+/// Every input's prepared metadata is identical with and without local evidence, and exactly
+/// the inputs marked in `hits` carry an equation proof.
+fn assert_same_metadata_and_hits(state: &Arc<State>, block: &SignedBlock, hits: &[bool]) {
+    let parameters = state.transaction_admission_parameters();
+    let policy = parameters.require_crypto_policy().unwrap();
+    let workers = state.pipeline_parallelism().pool();
+    let cold = ValidBlock::prepare_external_transactions(block, None, None, Vec::new());
+    let warm = ValidBlock::prepare_external_transactions(
+        block,
+        Some(crate::tx::Ed25519EvidenceContext::new(state, policy)),
+        workers.as_deref(),
+        Vec::new(),
+    );
+    assert_eq!(warm.len(), hits.len());
+    assert_eq!(cold.len(), hits.len());
+    for ((warm, cold), hit) in warm.iter().zip(&cold).zip(hits) {
+        warm.metadata.assert_same_derivation(&cold.metadata);
+        assert_eq!(warm.metadata.signed_bytes, cold.metadata.signed_bytes);
+        assert_eq!(
+            warm.metadata.entrypoint_bytes,
+            cold.metadata.entrypoint_bytes
+        );
+        assert!(cold.equation.is_none());
+        assert_eq!(warm.equation.is_some(), *hit);
+    }
+}
+
+#[test]
+fn warm_mixed_and_parallel_cold_preserve_signature_and_first_refusal() {
+    let _cache = crate::tx::isolate_ed25519_evidence();
+    let wrong = checked_random_keypair();
+    // Ed25519 groups are {0, 1, 2}, {3, 4, 5} and {6}; bit i records input i. The patterns
+    // cover none, all, whole groups, alternating members and all but one per group.
+    for mask in [
+        0b000_0000_u8,
+        0b111_1111,
+        0b000_0111,
+        0b011_1111,
+        0b100_0000,
+        0b101_0101,
+        0b011_0110,
+        0b111_1110,
+    ] {
+        // Records belong to one State allocation, so each pattern starts from a fresh State.
+        let (state, authority, signer, txs) = evidence_fixture();
+        let recorded: Vec<bool> = (0..txs.len()).map(|idx| mask & (1 << idx) != 0).collect();
+        let selected: Vec<_> = txs
+            .iter()
+            .zip(&recorded)
+            .filter_map(|(tx, recorded)| recorded.then(|| tx.clone()))
+            .collect();
+        record_local_evidence(&state, &selected);
+        let check = |inputs: Vec<SignedTransaction>, hits: &[bool]| {
+            let block = presigned_block_with_creation_after_txs(&signer, inputs);
+            assert_same_metadata_and_hits(&state, &block, hits);
+            assert_same_verdict(&state, &authority, &block);
+        };
+        check(txs.clone(), &recorded);
+        for index in 0..txs.len() {
+            // An envelope differing from a recorded one only in its (invalid) signature, and
+            // a second failure in the last group: the earlier refusal's bytes are reported.
+            let mut changed = txs.clone();
+            let mut hits = recorded.clone();
+            for i in [index, txs.len() - 1] {
+                let sig = checked_signature_of(wrong.private_key(), changed[i].payload());
+                changed[i].set_signature(TransactionSignature(sig));
+                hits[i] = false;
+            }
+            check(changed, &hits);
+            // Another input's signature on this intent finds that input's record by
+            // signature and must miss on the intent hash.
+            let mut transplanted = txs.clone();
+            transplanted[index].set_signature(txs[(index + 1) % txs.len()].signature().clone());
+            let mut hits = recorded.clone();
+            hits[index] = false;
+            check(transplanted, &hits);
+        }
+        let mut duplicate = txs.clone();
+        duplicate.push(txs[0].clone());
+        let mut hits = recorded.clone();
+        hits.push(recorded[0]);
+        check(duplicate, &hits);
+    }
+
+    let (state, authority, signer, txs) = evidence_fixture();
+    record_local_evidence(&state, &txs);
+    // Advancing committed time alone still rejects the first expired recorded input.
+    let current = presigned_block_with_creation_after_txs(&signer, txs.clone());
+    let mut header = current.header();
+    let expiry = txs[0].creation_time() + txs[0].time_to_live().unwrap();
+    header.creation_time_ms = u64::try_from(expiry.as_millis()).unwrap() + 1;
+    let expired = SignedBlock::presigned(
+        BlockSignature::new(
+            0,
+            checked_signature_from_hash(signer.private_key(), header.hash()),
+        ),
+        header,
+        txs.clone(),
+    );
+    for reuse in [false, true] {
+        assert!(
+            matches!(validate_admission_using(&expired, &state, &authority, reuse),
+                Err(BlockValidationError::TransactionAccept(AcceptTransactionFail::TransactionExpired {
+                    expires_at_ms, now_ms
+                })) if expires_at_ms == expiry.as_millis() && now_ms == expiry.as_millis() + 1
+            )
+        );
+    }
+    // A changed algorithm set that still permits Ed25519 retires every record.
+    install_fixture_policy(&state, vec![Algorithm::Ed25519]);
+    assert_same_metadata_and_hits(&state, &current, &[false; 7]);
+    assert_same_verdict(&state, &authority, &current);
+    assert!(validate_admission_using(&current, &state, &authority, true).is_ok());
+    // A policy without Ed25519 refuses every input on either path.
+    install_fixture_policy(&state, vec![Algorithm::Secp256k1]);
+    for reuse in [false, true] {
+        assert!(
+            matches!(validate_admission_using(&current, &state, &authority, reuse),
+                Err(BlockValidationError::TransactionAccept(AcceptTransactionFail::SignatureVerification(ref failure)))
+                    if failure.code == SignatureRejectionCode::AlgorithmNotPermitted
+            )
+        );
+    }
+}
+
+#[test]
+fn context_alignment_custody_matches_clone_hashing_and_first_mismatch() {
+    use iroha_data_model::block::{
+        BlockExecutionContextBundle, BlockSignatures, ExternalExecutionContext,
+        PreparedSignedBlockSignaturesDecode, builder::BlockBuilder,
+    };
+    use iroha_model_base::topology::{DataSpaceId, LaneId};
+    let (state, authority, network, signer) = setup_world_with_account(Algorithm::Ed25519);
+    drop(state);
+    let txs: Vec<SignedTransaction> = (0..9)
+        .map(|idx| {
+            TransactionBuilder::new(
+                network,
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, format!("aligned input {idx}"))])
+            .sign(signer.private_key())
+        })
+        .collect();
+    // Hash clones, as the replaced alignment did, leaving every fixture memo cold.
+    let honest: Vec<_> = txs
+        .iter()
+        .map(|tx| tx.clone().hash_as_entrypoint())
+        .collect();
+    let backing = iroha_allocation::AllocationBudget::new(256 << 20);
+    // Decode every block from its wire form so each intent memo starts cold, as on a follower.
+    let decode = |hashes: &[HashOf<TransactionEntrypoint>]| {
+        let mut builder =
+            BlockBuilder::new(BlockHeader::new(nonzero!(2_u64), None, None, 1_001, 0));
+        for tx in &txs {
+            builder.push_transaction(tx.clone());
+        }
+        builder.set_execution_context(Some(BlockExecutionContextBundle::new(
+            hashes
+                .iter()
+                .map(|hash| {
+                    ExternalExecutionContext::new(*hash, LaneId::SINGLE, DataSpaceId::UNIVERSAL)
+                })
+                .collect(),
+        )));
+        let mut wire = Vec::new();
+        builder
+            .build(BlockSignatures::default())
+            .write_resultless_proposal_wire(&mut wire)
+            .unwrap();
+        let mut source = iroha_allocation::ChargedBuffer::new(wire.len(), &backing).unwrap();
+        source.append(&wire).unwrap();
+        let mut decoder = PreparedSignedBlockSignaturesDecode::new(&backing).unwrap();
+        decoder
+            .decode(
+                &source,
+                norito::core::SequenceSpan {
+                    start: 0,
+                    end: wire.len(),
+                },
+                norito::canonical_decode_limits(wire.len()),
+            )
+            .unwrap()
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    let block = decode(&honest);
+    let bundle = ValidBlock::checked_execution_context_header(&block)
+        .unwrap()
+        .unwrap();
+    let serial = ValidBlock::validate_execution_context_alignment(&block, bundle, None).unwrap();
+    let parallel =
+        ValidBlock::validate_execution_context_alignment(&block, bundle, Some(&pool)).unwrap();
+    assert_eq!(serial.len(), txs.len());
+    assert_eq!(parallel.len(), txs.len());
+    for ((serial, parallel), expected) in serial.iter().zip(&parallel).zip(&honest) {
+        assert_eq!(
+            serial.as_ref().map(|identity| identity.hash()),
+            Some(*expected)
+        );
+        assert_eq!(
+            parallel.as_ref().map(|identity| identity.hash()),
+            Some(*expected)
+        );
+    }
+    drop(serial);
+    // Installing the aligned identities yields the original preparation of a cold block.
+    let reference_block = decode(&honest);
+    let reference =
+        ValidBlock::prepare_external_transactions(&reference_block, None, None, Vec::new());
+    let prepared = ValidBlock::prepare_external_transactions(&block, None, Some(&pool), parallel);
+    assert_eq!(prepared.len(), reference.len());
+    for (custody, original) in prepared.iter().zip(&reference) {
+        custody.metadata.assert_same_derivation(&original.metadata);
+        assert_eq!(
+            custody.metadata.entrypoint_hash,
+            original.metadata.entrypoint_hash
+        );
+    }
+    // Identities of another block are never installed, and a metered caller discards them;
+    // both still produce the original preparation.
+    let foreign_block = decode(&honest);
+    let foreign_bundle = ValidBlock::checked_execution_context_header(&foreign_block)
+        .unwrap()
+        .unwrap();
+    let foreign =
+        ValidBlock::validate_execution_context_alignment(&foreign_block, foreign_bundle, None)
+            .unwrap();
+    let other_block = decode(&honest);
+    for (prepared, original) in
+        ValidBlock::prepare_external_transactions(&other_block, None, Some(&pool), foreign)
+            .iter()
+            .zip(&reference)
+    {
+        prepared.metadata.assert_same_derivation(&original.metadata);
+    }
+    let metered_block = decode(&honest);
+    let metered_bundle = ValidBlock::checked_execution_context_header(&metered_block)
+        .unwrap()
+        .unwrap();
+    let metered =
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            let identities = ValidBlock::validate_execution_context_alignment(
+                &metered_block,
+                metered_bundle,
+                Some(&pool),
+            )
+            .unwrap();
+            ValidBlock::prepare_external_transactions(&metered_block, None, Some(&pool), identities)
+        });
+    for (prepared, original) in metered.iter().zip(&reference) {
+        prepared.metadata.assert_same_derivation(&original.metadata);
+    }
+    // Two recorded identities exchanged: both paths report the first index in input order.
+    let mut forged = honest.clone();
+    forged.swap(4, 7);
+    let block = decode(&forged);
+    let bundle = ValidBlock::checked_execution_context_header(&block)
+        .unwrap()
+        .unwrap();
+    let serial =
+        ValidBlock::validate_execution_context_alignment(&block, bundle, None).unwrap_err();
+    let parallel =
+        ValidBlock::validate_execution_context_alignment(&block, bundle, Some(&pool)).unwrap_err();
+    assert_eq!(format!("{serial:?}"), format!("{parallel:?}"));
+    assert!(
+        format!("{serial:?}").contains("entrypoint hash mismatch at index 4"),
+        "{serial:?}"
+    );
+}
+
 #[test]
 fn secp256k1_batch_bisection_finds_bad_sig() {
     let (state, authority, network_id, good) = setup_world_with_account(Algorithm::Secp256k1);
@@ -716,3 +1085,7 @@ fn accepts_transaction_with_valid_ttl() {
     )
     .expect("transaction with unexpired TTL should be accepted");
 }
+
+#[cfg(target_os = "macos")]
+#[path = "validation_cpu.rs"]
+mod validation_cpu;

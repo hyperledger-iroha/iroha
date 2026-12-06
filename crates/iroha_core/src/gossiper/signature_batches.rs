@@ -1,6 +1,6 @@
 //! Verify independent ingress signature chunks and return their verdicts in input order.
 
-use iroha_crypto::{Ed25519BatchScratch, Ed25519ParsedPublicKey};
+use iroha_crypto::{Ed25519BatchScratch, Ed25519EquationEvidence, Ed25519ParsedPublicKey};
 use rayon::prelude::*;
 use std::num::NonZeroUsize;
 
@@ -11,22 +11,43 @@ pub(super) fn verify<'a>(
     public_keys: &[Ed25519ParsedPublicKey],
     batch_cap: NonZeroUsize,
     pool: Option<&rayon::ThreadPool>,
+    issue: Option<&(dyn Fn(usize) -> Option<Ed25519EquationEvidence> + Sync)>,
 ) -> Vec<Result<(), (usize, String)>> {
     let cap = batch_cap.get();
     let chunks = messages.len().div_ceil(cap);
-    let check = |scratch: &mut Ed25519BatchScratch<'a>, index: usize| {
+    // Caller-local accounting scopes cannot cross a thread handoff. They use
+    // the original verification path and never publish optional local evidence.
+    let issue = issue.filter(|_| {
+        !norito::core::decode_limits_active() && !norito::core::encode_work_accounting_active()
+    });
+    let new_scratch = || (Ed25519BatchScratch::default(), Vec::new());
+    let check = |(scratch, proofs): &mut (Ed25519BatchScratch<'a>, Vec<_>), index: usize| {
         let start = index * cap;
         let end = start.saturating_add(cap).min(messages.len());
         let messages = &messages[start..end];
         let signatures = &signatures[start..end];
         let public_keys = &public_keys[start..end];
-        iroha_crypto::ed25519_verify_batch_preparsed_deterministic_with_scratch(
-            messages,
-            signatures,
-            public_keys,
-            scratch,
-        )
-        .map_err(|err| {
+        proofs.clear();
+        let verified = if let Some(issue) = issue
+            && proofs.try_reserve_exact(messages.len()).is_ok()
+        {
+            proofs.extend((start..end).map(issue));
+            iroha_crypto::ed25519_verify_batch_with_equation_evidence(
+                messages,
+                signatures,
+                public_keys,
+                proofs,
+                scratch,
+            )
+        } else {
+            iroha_crypto::ed25519_verify_batch_preparsed_deterministic_with_scratch(
+                messages,
+                signatures,
+                public_keys,
+                scratch,
+            )
+        };
+        verified.map_err(|err| {
             iroha_crypto::ed25519_first_bad_preparsed_deterministic_with_scratch(
                 messages,
                 signatures,
@@ -41,11 +62,11 @@ pub(super) fn verify<'a>(
         return pool.install(|| {
             (0..chunks)
                 .into_par_iter()
-                .map_init(Ed25519BatchScratch::default, check)
+                .map_init(new_scratch, check)
                 .collect()
         });
     }
-    let mut scratch = Ed25519BatchScratch::default();
+    let mut scratch = new_scratch();
     (0..chunks)
         .map(|index| check(&mut scratch, index))
         .collect()
@@ -76,16 +97,50 @@ mod tests {
         let mut sigs = signed.iter().map(Signature::payload).collect::<Vec<_>>();
         let cap = NonZeroUsize::new(4).unwrap();
         for n in [0, 1, 4, 5, 11] {
-            let results = verify(&messages[..n], &sigs[..n], &keys[..n], cap, Some(&pool));
+            let results = verify(
+                &messages[..n],
+                &sigs[..n],
+                &keys[..n],
+                cap,
+                Some(&pool),
+                None,
+            );
             assert_eq!(results, vec![Ok(()); n.div_ceil(cap.get())]);
         }
+        let strict =
+            |index: usize| keys[index].verify_equation_for_evidence(&values[index], sigs[index]);
+        let results = verify(&messages, &sigs, &keys, cap, Some(&pool), Some(&strict));
+        assert_eq!(results, vec![Ok(()); 3]);
+        norito::core::with_decode_limits_scope(
+            norito::core::DecodeLimits::new(1024, 1024, 1024, 1024, 16),
+            || {
+                let never_issue = |_| panic!("metered caller exported signature evidence");
+                assert_eq!(
+                    verify(
+                        &messages,
+                        &sigs,
+                        &keys,
+                        cap,
+                        Some(&pool),
+                        Some(&never_issue)
+                    ),
+                    results
+                );
+            },
+        );
         // Distinct failures in two complete chunks and the short tail.
         for index in [2, 3, 4, 10] {
             sigs[index] = sigs[0];
         }
-        let sequential = verify(&messages, &sigs, &keys, cap, None);
-        let parallel = verify(&messages, &sigs, &keys, cap, Some(&pool));
+        let sequential = verify(&messages, &sigs, &keys, cap, None, None);
+        let parallel = verify(&messages, &sigs, &keys, cap, Some(&pool), None);
         assert_eq!(parallel, sequential);
+        let mixed =
+            |index: usize| keys[index].verify_equation_for_evidence(&values[index], sigs[index]);
+        assert_eq!(
+            verify(&messages, &sigs, &keys, cap, Some(&pool), Some(&mixed)),
+            sequential
+        );
         assert_eq!(
             parallel
                 .into_iter()

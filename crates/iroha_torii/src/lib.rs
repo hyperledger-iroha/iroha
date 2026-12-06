@@ -29711,6 +29711,19 @@ async fn reserve_verified_transaction_authority(
     let authorities = authority.map_or(&[][..], std::slice::from_ref);
     reserve_verified_transaction_authorities(limiter, authorities).await
 }
+/// [`reserve_verified_transaction_authority`] on a synchronous admission worker.
+fn reserve_verified_transaction_authority_now(
+    limiter: &limits::RateLimiter,
+    authority: Option<&AccountId>,
+) -> Result<limits::RateLimitReservation, Error> {
+    limiter
+        .reserve_many_repeated_now(
+            authority
+                .map(|authority| (transaction_verified_authority_key(authority), 1))
+                .into_iter(),
+        )
+        .ok_or_else(transaction_rate_limit_error)
+}
 fn try_acquire_transaction_ingress_compute(
     limiter: &Arc<tokio::sync::Semaphore>,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, Error> {
@@ -29765,11 +29778,6 @@ pub(crate) async fn submit_signed_transaction_for_ingress(
 ) -> Result<Response, Error> {
     admit_signed_transaction_for_ingress(app, headers, accept, transaction).await
 }
-/// Physical ingress work retains the original authenticated transaction after fresh policy checks.
-enum PreparedTransactionIngress {
-    Fresh(iroha_core::tx::AcceptedTransaction<'static>),
-}
-
 fn unsupported_transaction_admission(message: &str) -> Error {
     Error::AppQueryValidation {
         code: "unsupported_transaction_admission",
@@ -29865,17 +29873,35 @@ fn prepare_fresh_transaction_ingress(
         .queue
         .route_plan_with_state(&transaction, app.state.as_ref())
         .map_err(|error| routing_resolve_error_to_torii_error(app, error))?;
+    finish_fresh_transaction_preflight(
+        app,
+        transaction,
+        routing_plan,
+        |entrypoint| {
+            ordinary_transaction_ingress::contains_exact_committed_input(&app.state, entrypoint)
+        },
+        |transaction| {
+            app.queue
+                .contains_exact_pending_input(transaction, &app.state)
+        },
+    )
+}
+
+/// Finish [`prepare_fresh_transaction_ingress`] once the input's routing plan is resolved.
+///
+/// `committed` and `pending` are the exact committed-history and pending-custody
+/// observations the caller's State access provides.
+fn finish_fresh_transaction_preflight(
+    app: &SharedAppState,
+    transaction: iroha_core::tx::AcceptedTransaction<'static>,
+    routing_plan: RoutingPlan,
+    committed: impl FnOnce(&TransactionEntrypoint) -> Result<bool, Error>,
+    pending: impl FnOnce(&iroha_core::tx::AcceptedTransaction<'static>) -> bool,
+) -> Result<PreparedFreshTransactionIngress, Error> {
     require_current_transaction_route(&routing_plan)?;
-    let committed_replay = !app.queue.is_expired(&transaction)
-        && ordinary_transaction_ingress::contains_exact_committed_input(
-            &app.state,
-            transaction.entrypoint(),
-        )?;
-    if !committed_replay
-        && !app
-            .queue
-            .contains_exact_pending_input(&transaction, &app.state)
-    {
+    let committed_replay =
+        !app.queue.is_expired(&transaction) && committed(transaction.entrypoint())?;
+    if !committed_replay && !pending(&transaction) {
         routing::reject_ingress_if_queue_capacity_saturated(
             app.queue.as_ref(),
             app.state.as_ref(),
@@ -29951,6 +29977,118 @@ async fn submit_prepared_transaction_ingress(
         reservation.commit();
     }
     Ok(response)
+}
+
+/// What one entry of a shared local batch dispatch produced.
+enum SharedTransactionDispatch {
+    /// The entry's complete response and its rate reservation, if one was taken.
+    Complete(Response, Option<limits::RateLimitReservation>),
+    /// Another validator executes the entry's route. Its original proxy dispatch continues
+    /// with the reservation already taken.
+    #[cfg(feature = "connect")]
+    Remote(
+        PreparedFreshTransactionIngress,
+        limits::RateLimitReservation,
+    ),
+}
+
+/// [`submit_prepared_transaction_ingress`] for one entry evaluated in a shared admission.
+///
+/// The caller observed `!`[`ordinary_transaction_ingress::may_replay_committed_input`] for
+/// this entry in this admission. Every check runs in the original order against the
+/// admission's single committed view: route support, lifecycle authentication, exact retry
+/// custody, rate reservation, local authority and the physical queue push. The caller
+/// commits the returned reservation after an accepted response that it reports, exactly as
+/// the separate dispatch commits it.
+fn submit_prepared_transaction_in_admission(
+    app: &SharedAppState,
+    admission: &mut queue::IngressAdmission<'_, '_>,
+    prepared: PreparedFreshTransactionIngress,
+    minimal_response: bool,
+    format: ResponseFormat,
+) -> SharedTransactionDispatch {
+    let PreparedFreshTransactionIngress {
+        transaction,
+        routing_plan,
+        committed_replay,
+    } = prepared;
+    let complete = |response| SharedTransactionDispatch::Complete(response, None);
+    if let Err(error) = require_current_transaction_route(&routing_plan) {
+        return complete(error.into_response());
+    }
+    if let Err(message) = ordinary_transaction_ingress::authenticate_lifecycle_certificate(
+        app,
+        transaction.entrypoint(),
+        &routing_plan,
+    ) {
+        return complete(
+            Error::Query(iroha_data_model::ValidationFail::NotPermitted(message)).into_response(),
+        );
+    }
+    if (committed_replay && !app.queue.is_expired(&transaction))
+        || admission.contains_exact_pending_input(&transaction)
+    {
+        return complete(
+            match ordinary_transaction_ingress::validate_retry_route_in_admission(
+                app,
+                admission,
+                &transaction,
+                &routing_plan,
+            ) {
+                Ok(route) => transaction_submission_response(
+                    app,
+                    transaction.hash_as_entrypoint(),
+                    signed_transaction_hash_for_entrypoint(transaction.entrypoint()),
+                    route,
+                    "local",
+                    minimal_response,
+                    format,
+                ),
+                Err(error) => error.into_response(),
+            },
+        );
+    }
+    let reservation = match reserve_verified_transaction_authority_now(
+        &app.tx_rate_limiter,
+        transaction.authority_opt(),
+    ) {
+        Ok(reservation) => reservation,
+        Err(error) => return complete(error.into_response()),
+    };
+    #[cfg(feature = "connect")]
+    if !admission
+        .route_authority(lane_authority_route(routing_plan.coordinator_route()))
+        .is_ok_and(|committee| is_local_authoritative_for_peers(app, committee.validators()))
+    {
+        return SharedTransactionDispatch::Remote(
+            PreparedFreshTransactionIngress {
+                transaction,
+                routing_plan,
+                committed_replay,
+            },
+            reservation,
+        );
+    }
+    let entrypoint_hash = transaction.entrypoint().hash();
+    let signed_hash = signed_transaction_hash_for_entrypoint(transaction.entrypoint());
+    let response = match ordinary_transaction_ingress::admit_in_admission(
+        app,
+        admission,
+        transaction,
+        routing_plan,
+    ) {
+        Ok(route) => transaction_submission_response(
+            app,
+            entrypoint_hash,
+            signed_hash,
+            route,
+            "local",
+            minimal_response,
+            format,
+        ),
+        Err(error) => error.into_response(),
+    };
+    SharedTransactionDispatch::Complete(response, Some(reservation))
 }
 async fn handler_post_transaction_entrypoint(
     State(app): State<SharedAppState>,
@@ -30397,145 +30535,82 @@ impl Ed25519PrecheckKey {
 fn precheck_transaction_batch_ed25519(
     transactions: &[DecodedVersionedSignedTransaction],
     batch_cap: usize,
+    state: Option<&Arc<CoreState>>,
 ) -> Vec<TransactionBatchPrecheck> {
-    fn verify_ed25519_batch_slices<'a>(
-        messages: &[&'a [u8]],
-        signatures: &[&'a [u8]],
-        public_keys: &[iroha_crypto::Ed25519ParsedPublicKey],
-        scratch: &mut iroha_crypto::Ed25519BatchScratch<'a>,
-    ) -> Result<(), iroha_crypto::Error> {
-        iroha_crypto::ed25519_verify_batch_preparsed_deterministic_with_scratch(
-            messages,
-            signatures,
-            public_keys,
-            scratch,
-        )
-    }
-    fn signature_error(
-        tx: &DecodedVersionedSignedTransaction,
-        detail: String,
-    ) -> AcceptTransactionFail {
-        AcceptTransactionFail::SignatureVerification(SignatureVerificationFail::new(
-            tx.signed().signature().clone(),
-            SignatureRejectionCode::InvalidSignature,
-            detail,
-        ))
-    }
-    fn flush_ed25519_precheck_batch<'a>(
-        transactions: &[DecodedVersionedSignedTransaction],
-        prechecks: &mut [TransactionBatchPrecheck],
-        indices: &[usize],
-        duplicate_groups: &[Vec<usize>],
-        (messages, signatures, public_keys): (
-            &[&'a [u8]],
-            &[&'a [u8]],
-            &[iroha_crypto::Ed25519ParsedPublicKey],
-        ),
-        scratch: &mut iroha_crypto::Ed25519BatchScratch<'a>,
-    ) {
-        if indices.is_empty() {
-            return;
-        }
-        let batch_result = {
-            verify_ed25519_batch_slices(messages, signatures, public_keys, scratch).map_err(|err| {
-                iroha_crypto::ed25519_first_bad_preparsed_deterministic_with_scratch(
-                    messages,
-                    signatures,
-                    public_keys,
-                    scratch,
-                )
-                .unwrap_or_else(|| (0, err.to_string()))
-            })
-        };
-        match batch_result {
-            Ok(()) => {
-                for (&idx, duplicates) in indices.iter().zip(duplicate_groups.iter()) {
-                    prechecks[idx].single_ed25519_prechecked = true;
-                    for &duplicate_idx in duplicates {
-                        prechecks[duplicate_idx].single_ed25519_prechecked = true;
-                    }
-                }
-            }
-            Err((relative_idx, detail)) => {
-                if let Some(&idx) = indices.get(relative_idx) {
-                    prechecks[idx].precheck_rejection =
-                        Some(signature_error(&transactions[idx], detail.clone()));
-                    if let Some(duplicates) = duplicate_groups.get(relative_idx) {
-                        for &duplicate_idx in duplicates {
-                            prechecks[duplicate_idx].precheck_rejection = Some(signature_error(
-                                &transactions[duplicate_idx],
-                                detail.clone(),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     let mut prechecks = (0..transactions.len())
         .map(|_| TransactionBatchPrecheck {
             single_ed25519_prechecked: false,
             precheck_rejection: None,
         })
         .collect::<Vec<_>>();
-    if batch_cap == 0 {
+    let Some(batch_cap) = NonZeroUsize::new(batch_cap) else {
         return prechecks;
-    }
+    };
 
-    let mut scratch = iroha_crypto::Ed25519BatchScratch::default();
-    let scratch_cap = batch_cap.min(transactions.len());
-    let mut indices = Vec::with_capacity(scratch_cap);
-    let mut duplicate_groups: Vec<Vec<usize>> = Vec::with_capacity(scratch_cap);
+    // Each distinct tuple occupies one position in its original deterministic
+    // signature chunk. Repeated tuples before that chunk fills share its verdict.
+    let mut positions = Vec::with_capacity(transactions.len());
+    let mut unique_inputs = Vec::new();
     let mut unique_positions = std::collections::HashMap::<Ed25519PrecheckKey, usize>::new();
-    let mut messages = Vec::with_capacity(scratch_cap);
-    let mut signatures = Vec::with_capacity(scratch_cap);
-    let mut public_keys = Vec::with_capacity(scratch_cap);
-
-    for (idx, tx) in transactions.iter().enumerate() {
+    let mut messages = Vec::new();
+    let mut signatures = Vec::new();
+    let mut public_keys = Vec::new();
+    for (input, tx) in transactions.iter().enumerate() {
         let Some((message, signature, public_key)) = tx.single_ed25519_precheck_parts() else {
             continue;
         };
         let Some(key) = Ed25519PrecheckKey::new(message, signature, public_key) else {
             continue;
         };
-        if let Some(&unique_pos) = unique_positions.get(&key) {
-            if let Some(duplicates) = duplicate_groups.get_mut(unique_pos) {
-                duplicates.push(idx);
-            }
+        if let Some(&position) = unique_positions.get(&key) {
+            positions.push((input, position));
             continue;
         }
-        unique_positions.insert(key, indices.len());
-        indices.push(idx);
-        duplicate_groups.push(Vec::new());
+        let position = messages.len();
+        unique_inputs.push(input);
+        positions.push((input, position));
+        unique_positions.insert(key, position);
         messages.push(message);
         signatures.push(signature);
         public_keys.push(public_key);
-        if indices.len() == batch_cap {
-            flush_ed25519_precheck_batch(
-                transactions,
-                &mut prechecks,
-                &indices,
-                &duplicate_groups,
-                (&messages, &signatures, &public_keys),
-                &mut scratch,
-            );
-            indices.clear();
-            duplicate_groups.clear();
+        if unique_positions.len() == batch_cap.get() {
             unique_positions.clear();
-            messages.clear();
-            signatures.clear();
-            public_keys.clear();
         }
     }
-    flush_ed25519_precheck_batch(
-        transactions,
-        &mut prechecks,
-        &indices,
-        &duplicate_groups,
-        (&messages, &signatures, &public_keys),
-        &mut scratch,
+
+    // Capture one narrow committed policy for optional local evidence. Ordinary
+    // ingress still reads and enforces its live policy for each input below.
+    let policy = state.and_then(|state| {
+        let parameters = state.transaction_admission_parameters();
+        parameters.require_crypto_policy().ok().cloned()
+    });
+    let issue = |position: usize| {
+        transactions[unique_inputs[position]].record_verified_ed25519(state?, policy.as_ref()?)
+    };
+    let issue: &(dyn Fn(usize) -> Option<iroha_crypto::Ed25519EquationEvidence> + Sync) = &issue;
+    let results = iroha_core::gossiper::verify_ingress_ed25519_batches(
+        state.map(Arc::as_ref),
+        &messages,
+        &signatures,
+        &public_keys,
+        batch_cap,
+        policy.as_ref().map(|_| issue),
     );
+    for (input, position) in positions {
+        match &results[position / batch_cap.get()] {
+            Ok(()) => prechecks[input].single_ed25519_prechecked = true,
+            Err((first_bad, detail)) if position % batch_cap.get() == *first_bad => {
+                let failure = SignatureVerificationFail::new(
+                    transactions[input].signed().signature().clone(),
+                    SignatureRejectionCode::InvalidSignature,
+                    detail.clone(),
+                );
+                prechecks[input].precheck_rejection =
+                    Some(AcceptTransactionFail::SignatureVerification(failure));
+            }
+            Err(_) => {}
+        }
+    }
     prechecks
 }
 include!("lib_pipeline_handlers.rs");

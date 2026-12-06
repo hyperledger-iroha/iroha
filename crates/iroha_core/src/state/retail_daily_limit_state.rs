@@ -24,11 +24,11 @@ pub const MONETARY_OPERATION_ROOT: &str = "retail_day_monetary_operation_v1/";
 const DAY_MS: u64 = 86_400_000;
 
 fn definition_digest(definition: &AssetDefinitionId) -> String {
-    hex::encode(Hash::new(definition.to_string().as_bytes()).as_ref())
+    hex::encode(super::canonical_text_digest::definition(definition).as_ref())
 }
 
 fn account_digest(account: &AccountId) -> String {
-    hex::encode(Hash::new(account.to_string().as_bytes()).as_ref())
+    hex::encode(super::canonical_text_digest::account(account).as_ref())
 }
 
 fn fixed_path(value: &str) -> StatePath {
@@ -44,7 +44,10 @@ pub fn policy_key(definition: &AssetDefinitionId, dataspace: DataSpaceId) -> Sta
 /// The immutable per-definition marker is also the exact governed-asset index.
 /// Native admission can find it without scanning every installed policy.
 pub fn activation_key(definition: &AssetDefinitionId) -> StatePath {
-    retail_activation_state_path_v1(definition)
+    super::canonical_text_digest::retail_activation_path(
+        definition,
+        retail_activation_state_path_v1,
+    )
 }
 
 fn policy_digest(policy: &RetailDailyLimitPolicyV1) -> Result<[u8; 32], String> {
@@ -836,6 +839,26 @@ pub fn validate_persistence(world: &mut World) -> Result<(), String> {
 mod tests {
     use super::*;
     use iroha_crypto::{Algorithm, KeyPair};
+
+    #[test]
+    fn retail_day_keys_keep_the_original_identifier_text_digests() {
+        let definition = AssetDefinitionId::derive_from_components(
+            iroha_model_base::domain::DomainId::try_new("retail", "bpng").expect("test domain"),
+            "kina".parse().expect("asset name"),
+        );
+        let text_digest = |text: String| hex::encode(Hash::new(text.as_bytes()).as_ref());
+        for _repeat in 0..2 {
+            assert_eq!(
+                definition_digest(&definition),
+                text_digest(definition.to_string())
+            );
+            assert_eq!(account_digest(&ALICE_ID), text_digest(ALICE_ID.to_string()));
+            assert_eq!(
+                activation_key(&definition),
+                retail_activation_state_path_v1(&definition)
+            );
+        }
+    }
     use iroha_data_model::{account::Account, asset::AssetDefinition, domain::Domain};
     use iroha_model_base::domain::DomainId;
     use iroha_primitives::numeric::NumericSpec;

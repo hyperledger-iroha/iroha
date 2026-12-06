@@ -4,6 +4,7 @@ Requires Python 3.11+, the repository's pinned Rust compiler and Cargo. The
 ordinary worktree target is reused. Only normal paths are interpreted. The
 O1/O2 barrier, durable watermark, iterator and allocator retain their separate
 specifications. Use --refresh after reviewing changed routing behavior.
+Pass --mir FILE to read one emission shared with the other node checks.
 """
 
 from __future__ import annotations
@@ -468,16 +469,25 @@ def program(path):
     return generate(graphs, layouts, tags)
 
 
+def current_program(retained: Path | None) -> str:
+    """Translate a retained node MIR emission, or compile one for this run."""
+    if retained is not None:
+        return program(retained)
+    with tempfile.TemporaryDirectory(prefix="sumeragi-commit-route-") as temp:
+        mir = Path(temp) / "node.mir"
+        compile_library("iroha_core", mir)
+        return program(mir)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--refresh", action="store_true")
+    parser.add_argument("--mir", type=Path,
+                        help="iroha_core library MIR already emitted by sumeragi_reducer_mir.py --emit (default: compile)")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="sumeragi-commit-route-") as temp:
-        mir = Path(temp) / "node.mir"
-        compile_library("iroha_core", mir)
-        current = program(mir)
+    current = current_program(args.mir)
     if args.refresh:
         OUTPUT.write_text(current, encoding="utf-8")
     elif not OUTPUT.is_file() or OUTPUT.read_text(encoding="utf-8") != current:

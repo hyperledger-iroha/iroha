@@ -1,3 +1,4 @@
+import Sumeragi.CompiledValidateHeightProgram
 import Sumeragi.DelayedApply
 import Sumeragi.DriverFeedback
 import Sumeragi.HeightResume
@@ -14,7 +15,7 @@ open CertifiedApply AppliedNotice AppliedWindow TipWindow NativeApply
 open CommitApply (Head appliedEvent)
 
 variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
-  {f : VoteAuthentication.Formation h d} {s : Site f}
+  {f : VoteOrigin.Formation h d} {s : Site f}
 
 /-- Start before restart recommit. Install this QC at a configured consecutive
 height, then process as many older notices as were outstanding at installation.
@@ -50,8 +51,7 @@ structure Projection (a : Available s) (config : Nat) (live : State) where
   headers : Headers
   height : headers.height a.body.headerId = a.body.height
   hash : headers.hash a.body.headerId = a.body.hash
-  valid : Config → Bool
-  plan : Plan valid live.slots a.body.height (headers.epoch a.body.headerId) update
+  plan : Plan CompiledValidateHeight.valid live.slots a.body.height (headers.epoch a.body.headerId) update
 
 abbrev boot (p : AtSite s) : State := ⟨p.tip.height,p.tip,p.slots⟩
 
@@ -66,18 +66,18 @@ for the next application. The induction supplies both live-tip tests. -/
 theorem accept (a : Available s) (p : AtSite s) {config} (v : Projection a config p.live) :
     p.older.length ≤ 1 ∧
     notice v.decode (appliedEvent (head a.item) config) = some (event a p v) ∧
-    consume v.headers v.valid p.live (event a p v) = some (writes a.body.height v.update) ∧
+    consume v.headers CompiledValidateHeight.valid p.live (event a p v) = some (writes a.body.height v.update) ∧
     (∃ tail, p.outstanding = f.qc :: tail ∧
       Run (boot p) [] (updated a p v) tail (p.acceptedBefore + p.older.length + 1)) ∧
     Bounded (updated a p v) ∧
-    consume v.headers v.valid (updated a p v) (event a p v) = none := by
+    consume v.headers CompiledValidateHeight.valid (updated a p v) (event a p v) = none := by
   have b := checkedInitial p.domain p.checked
   obtain ⟨small,step,anchor,⟨tail,eq⟩,past⟩ :=
     p.past.headAfter rfl b _ _ p.cfg p.same s.kind p.consecutive p.ready rfl p.intervening
   have height := a.output.2.2.1
-  have n := (delivery a config v.decode v.update v.decoded v.headers v.height v.hash v.valid
+  have n := (delivery a config v.decode v.update v.decoded v.headers v.height v.hash CompiledValidateHeight.valid
     p.live anchor (height.symm ▸ step) v.plan).consumed
-  have ok : consume v.headers v.valid p.live (event a p v) = some (writes a.body.height v.update) := n.2.1
+  have ok : consume v.headers CompiledValidateHeight.valid p.live (event a p v) = some (writes a.body.height v.update) := n.2.1
   rw [eq] at past
   have next := past.applyNotice _ _ _ _ height rfl ok
   have again := duplicate ok
@@ -156,7 +156,7 @@ def selected (w : Service a p x) (cursor : CommitApply.Cursor) (i : Nat) :=
 The cursor witnesses the actual final worker transition. The dispatch index
 counts FIFO opportunities, so an equal message elsewhere cannot suffice. -/
 structure Completed (w : Service a p x) (v : Projection a x.config p.live) : Prop where
-  certified : Certified h (.commit f.qc.fields.view.toNat s.installed.tip.value)
+  certified : HonestCommitQC h f.qc.fields.view.toNat s.installed.tip.value
   released : Drains w.b (head a.item :: w.tail) w.previous (releasedQueue w) p.live.applied
   original : (x.bodyOf a.body.bodyId).head f.qc = head a.item
   aligned : x.store.tip = p.live.applied
@@ -172,15 +172,15 @@ structure Completed (w : Service a p x) (v : Projection a x.config p.live) : Pro
     readNotice v.decode (selected w cursor i) = some (event a p v) ∧
     ∀ genesis height awaiting,
       (readNotice v.decode (selected w cursor i)).bind
-        (fun e => HeightResume.callback v.headers v.valid p.live e genesis height awaiting) =
+        (fun e => HeightResume.callback v.headers CompiledValidateHeight.valid p.live e genesis height awaiting) =
       some (HeightResume.resume (updated a p v) genesis height awaiting)
-  accepted : consume v.headers v.valid p.live (event a p v) = some (writes a.body.height v.update)
+  accepted : consume v.headers CompiledValidateHeight.valid p.live (event a p v) = some (writes a.body.height v.update)
   advanced : (updated a p v).applied = f.qc.fields.height
   earlierBound : p.older.length ≤ 1
   continued : ∃ tail, p.outstanding = f.qc :: tail ∧
     Run (boot p) [] (updated a p v) tail (p.acceptedBefore + p.older.length + 1)
   bounded : Bounded (updated a p v)
-  duplicateRefused : consume v.headers v.valid (updated a p v) (event a p v) = none
+  duplicateRefused : consume v.headers CompiledValidateHeight.valid (updated a p v) (event a p v) = none
 
 /-- The worker and the receiving Core need not share a clock. Their previous
 heights coincide because each is the checked predecessor of the same QC. -/
@@ -236,7 +236,7 @@ the job passed to the same worker and feedback proof, without reinstalling. -/
 theorem delayed (l : DelayedApply.Late s) (cut : AtSite s)
     (w : Service l.available cut x) (v : Projection l.available x.config cut.live)
     (original : x.bodyOf l.body.bodyId = l.native) :
-    Certified h (.commit f.qc.fields.view.toNat s.installed.tip.value) ∧
+    HonestCommitQC h f.qc.fields.view.toNat s.installed.tip.value ∧
     s.installed.want = some (DelayedApply.Late.requestFor s) ∧
     s.installed.result.pending = [CommitInstall.Entry.forQC s.state.tip f.qc] ∧
     (∃ r, l.receive = some r ∧ r.stored = some l.body ∧
@@ -269,7 +269,7 @@ cut inherits startup, the remaining FIFO, and the ready consecutive slot.
 Only service *after* this new installation needs a further run witness. -/
 def Completed.nextCut {w : Service a p x} {v : Projection a x.config p.live}
     (done : Completed w v) {c' : Committee} {h' : History c'} {d' : VotePoolAgreement.Domain}
-    {next : VoteAuthentication.Formation h' d'} (site : Site next)
+    {next : VoteOrigin.Formation h' d'} (site : Site next)
     (same : noticeTip site.state.tip = (updated a p v).tip)
     {g r target view cfg}
     (entry : (HeightResume.resume (updated a p v) g r true).action = .enter target view cfg)

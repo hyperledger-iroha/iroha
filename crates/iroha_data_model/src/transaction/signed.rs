@@ -1625,6 +1625,50 @@ impl EntrypointHashMemo {
         Ok(*self.0.get_or_init(|| hash))
     }
 }
+/// The canonical intent hash of one transaction's payload, computed without initializing
+/// that transaction's identity memo (see [`SignedTransaction::prepare_entrypoint_identity`]).
+///
+/// It borrows the exact transaction it was computed from, so that payload cannot change while
+/// it exists, and it can initialize only that transaction's memo. A caller that must leave a
+/// cold memo cold across an intermediate refusal computes the identity early and installs it
+/// only where its original computation would have initialized the memo.
+#[derive(Debug, Clone, Copy)]
+#[must_use]
+pub struct PreparedEntrypointIdentity<'tx> {
+    transaction: &'tx SignedTransaction,
+    hash: HashOf<TransactionEntrypoint>,
+}
+impl PreparedEntrypointIdentity<'_> {
+    /// The canonical intent hash, equal to [`SignedTransaction::hash_as_entrypoint`].
+    #[must_use]
+    pub fn hash(&self) -> HashOf<TransactionEntrypoint> {
+        self.hash
+    }
+    /// Whether this identity was computed from exactly `transaction` (the same object).
+    #[must_use]
+    pub fn is_of(&self, transaction: &SignedTransaction) -> bool {
+        core::ptr::eq(self.transaction, transaction)
+    }
+    /// Initialize the identity memo of the transaction this identity was computed from.
+    /// An initialized memo keeps its value, which is necessarily equal.
+    pub fn install(self) {
+        let _ = self.transaction.entrypoint_hash.0.set(self.hash);
+    }
+}
+/// Fixed V1 canonical identities of one signed transaction, derived from a single bare
+/// serialization of its payload by [`SignedTransaction::canonical_identities`].
+#[derive(Debug, Clone, Copy)]
+#[must_use]
+pub struct SignedTransactionIdentities<'tx> {
+    /// Equal to `HashOf::new(transaction.payload())`, the signing message.
+    pub payload_hash: HashOf<TransactionPayload>,
+    /// Equal to `HashOf::new(transaction)`, the digest of the complete signed envelope.
+    pub envelope_hash: HashOf<SignedTransaction>,
+    /// Length of the complete signed envelope's bare fixed V1 encoding.
+    pub envelope_len: usize,
+    /// The intent identity, bound to the transaction and not yet installed in its memo.
+    pub entrypoint: PreparedEntrypointIdentity<'tx>,
+}
 impl Clone for EntrypointHashMemo {
     fn clone(&self) -> Self {
         let memo = Self::default();
@@ -1857,9 +1901,91 @@ impl SignedTransaction {
     /// # Errors
     /// Returns the original codec failure without producing a partial transaction identity.
     pub fn try_hash_as_entrypoint(&self) -> Result<HashOf<TransactionEntrypoint>, norito::Error> {
-        self.entrypoint_hash.get_or_try_compute(|| {
-            let entry_hash = HashOf::try_new(&ExternalEntrypointRef(self.payload()))?;
-            Ok(HashOf::from_untyped_unchecked(Hash::from(entry_hash)))
+        self.entrypoint_hash
+            .get_or_try_compute(|| self.compute_entrypoint_hash())
+    }
+    /// Compute the canonical intent hash without initializing this transaction's memo.
+    ///
+    /// An initialized memo is read without serialization, exactly as by
+    /// [`Self::try_hash_as_entrypoint`]. Otherwise the same borrowed payload projection and
+    /// fixed V1 hash domain are serialized under the caller's active work accounting, and
+    /// the memo stays uninitialized until [`PreparedEntrypointIdentity::install`].
+    ///
+    /// # Errors
+    /// Returns the original codec failure without producing a partial transaction identity.
+    pub fn prepare_entrypoint_identity(
+        &self,
+    ) -> Result<PreparedEntrypointIdentity<'_>, norito::Error> {
+        let hash = match self.entrypoint_hash.0.get() {
+            Some(hash) => *hash,
+            None => self.compute_entrypoint_hash()?,
+        };
+        Ok(PreparedEntrypointIdentity {
+            transaction: self,
+            hash,
+        })
+    }
+    fn compute_entrypoint_hash(&self) -> Result<HashOf<TransactionEntrypoint>, norito::Error> {
+        let entry_hash = HashOf::try_new(&ExternalEntrypointRef(self.payload()))?;
+        Ok(HashOf::from_untyped_unchecked(Hash::from(entry_hash)))
+    }
+    /// Derive the payload hash, the envelope digest and length, and the intent identity from
+    /// one bare fixed V1 serialization of the payload.
+    ///
+    /// Each value equals its independent derivation. A derived struct encodes every field, in
+    /// order, as the field's length prefix followed by that field's own bare encoding, and the
+    /// external entrypoint projection is enum tag 0 followed by the length-prefixed payload.
+    /// The signature, payload and bundle are therefore encoded once each, and the envelope and
+    /// intent bytes are written by the same codec from those pre-encoded fields under the same
+    /// fixed flags. An initialized intent memo is read; otherwise the memo stays uninitialized
+    /// until [`PreparedEntrypointIdentity::install`].
+    ///
+    /// The codec work differs from the independent serializations, so a caller with active
+    /// Norito work accounting must use those instead.
+    ///
+    /// # Errors
+    /// Returns the original codec failure without producing a partial identity.
+    pub fn canonical_identities(&self) -> Result<SignedTransactionIdentities<'_>, norito::Error> {
+        let mut payload = Vec::new();
+        norito::codec::encode_adaptive_into(&self.payload, &mut payload)?;
+        let mut signature = Vec::new();
+        norito::codec::encode_adaptive_into(&self.signature, &mut signature)?;
+        let mut bundle = Vec::new();
+        norito::codec::encode_adaptive_into(&self.multisig_signatures, &mut bundle)?;
+        let mut envelope = Vec::with_capacity(
+            payload
+                .len()
+                .saturating_add(signature.len())
+                .saturating_add(bundle.len())
+                .saturating_add(64),
+        );
+        norito::codec::encode_adaptive_into(
+            &EncodedSignedEnvelope {
+                signature: &signature,
+                payload: &payload,
+                bundle: &bundle,
+            },
+            &mut envelope,
+        )?;
+        let entrypoint = match self.entrypoint_hash.0.get() {
+            Some(hash) => *hash,
+            None => {
+                let mut intent = Vec::with_capacity(payload.len().saturating_add(16));
+                norito::codec::encode_adaptive_into(
+                    &EncodedExternalEntrypoint(&payload),
+                    &mut intent,
+                )?;
+                HashOf::from_untyped_unchecked(Hash::new(&intent))
+            }
+        };
+        Ok(SignedTransactionIdentities {
+            payload_hash: HashOf::from_untyped_unchecked(Hash::new(&payload)),
+            envelope_hash: HashOf::from_untyped_unchecked(Hash::new(&envelope)),
+            envelope_len: envelope.len(),
+            entrypoint: PreparedEntrypointIdentity {
+                transaction: self,
+                hash: entrypoint,
+            },
         })
     }
     /// Injects a set of fictitious instructions into the transaction payload for testing.
@@ -2532,6 +2658,49 @@ impl norito::core::SerializePayload for ExternalEntrypointRef<'_> {
         )
     }
 }
+/// One field's bare fixed V1 encoding, written verbatim.
+struct EncodedField<'a>(&'a [u8]);
+
+impl norito::core::SerializePayload for EncodedField<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
+        writer.write_all(self.0)?;
+        Ok(())
+    }
+    fn encoded_len_hint(&self) -> Option<usize> {
+        Some(self.0.len())
+    }
+    fn encoded_len_exact(&self) -> Option<usize> {
+        Some(self.0.len())
+    }
+}
+
+/// The derived layout of [`SignedTransaction`] over its pre-encoded fields.
+struct EncodedSignedEnvelope<'a> {
+    signature: &'a [u8],
+    payload: &'a [u8],
+    bundle: &'a [u8],
+}
+
+impl norito::core::SerializePayload for EncodedSignedEnvelope<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
+        norito::core::write_len_prefixed(writer, &EncodedField(self.signature))?;
+        norito::core::write_len_prefixed(writer, &EncodedField(self.payload))?;
+        norito::core::write_len_prefixed(writer, &EncodedField(self.bundle))?;
+        Ok(())
+    }
+}
+
+/// [`ExternalEntrypointRef`] over a pre-encoded payload.
+struct EncodedExternalEntrypoint<'a>(&'a [u8]);
+
+impl norito::core::SerializePayload for EncodedExternalEntrypoint<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
+        norito::core::write_enum_tag(writer, 0)?;
+        norito::core::write_len_prefixed(writer, &EncodedField(self.0))?;
+        Ok(())
+    }
+}
+
 impl TransactionBuilder {
     fn new_with_time(
         domain: TransactionDomain,

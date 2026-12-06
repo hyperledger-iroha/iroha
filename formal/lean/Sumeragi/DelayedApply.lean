@@ -175,7 +175,7 @@ private theorem missingAfter {blocks : Store} (pairs : List (Entry × Body)) (ke
     contradiction
 
 variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
-variable {f : VoteAuthentication.Formation h d} {s : Site f}
+variable {f : VoteOrigin.Formation h d} {s : Site f}
 
 /-- Older queued bodies are ready at installation. The new body is absent.
 A retained or freshly allocated want survives any number of body pruning calls.
@@ -279,7 +279,7 @@ def available (l : Late s) : Available l.resumed where
 theorem job (l : Late s) : l.native.head f.qc = head l.available.item := rfl
 
 theorem released (l : Late s) :
-    Certified h (.commit f.qc.fields.view.toNat s.installed.tip.value) ∧
+    HonestCommitQC h f.qc.fields.view.toNat s.installed.tip.value ∧
     s.installed.tip.commitQC = some f.qc ∧
     s.installed.result.emitted = l.older.map applyPair ∧
     l.resumed.installed.tip = s.installed.tip ∧

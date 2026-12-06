@@ -319,7 +319,7 @@ impl FastpqExecutionEffectCommitmentV1 {
             .count
             .checked_add(1)
             .ok_or(norito::Error::LengthMismatch)?;
-        let effect_digest = canonical_effect_digest(
+        let effect_digest = immutable_effect_digest(
             b"fastpq:execution-effects:v1:effect|",
             &Effect::from(effect),
         )?;
@@ -339,7 +339,7 @@ impl FastpqExecutionEffectCommitmentV1 {
     /// Returns the canonical context encoding failure without a partial digest.
     pub fn digest(&self) -> Result<Hash, norito::Error> {
         let context =
-            canonical_effect_digest(b"fastpq:execution-effects:v1:context|", &self.context)?;
+            immutable_effect_digest(b"fastpq:execution-effects:v1:context|", &self.context)?;
         Ok(Hash::new_from_chunks(&[
             b"fastpq:execution-effects:v1:source|",
             context.as_ref(),

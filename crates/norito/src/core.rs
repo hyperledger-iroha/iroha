@@ -2594,40 +2594,114 @@ impl ByteElementFramer {
         }
         let compact = compact_len_enabled_for_flags(self.flags);
         let pending = &self.pending[..self.len];
-        // Prepay the complete fixed-block initialization and framing copies.
+        // Prepay the complete fixed-block initialization and framing copies. The charge is
+        // that of the full fixed block whatever block the run is actually framed in.
         encode_work::charge((BYTE_ELEMENT_RUN + pending.len()) * Self::FIXED_STRIDE)?;
-        let mut block = [0_u8; BYTE_ELEMENT_RUN * Self::FIXED_STRIDE];
-        let framed = if compact {
-            // The compact length one is the single varint byte `0x01`.
-            for (element, &byte) in block.as_chunks_mut::<2>().0.iter_mut().zip(pending) {
-                element[0] = 1;
-                element[1] = byte;
-            }
-            pending.len() * 2
-        } else {
-            for (element, &byte) in block
-                .as_chunks_mut::<{ Self::FIXED_STRIDE }>()
-                .0
-                .iter_mut()
-                .zip(pending)
-            {
-                element[..Self::FIXED_PREFIX.len()].copy_from_slice(&Self::FIXED_PREFIX);
-                element[Self::FIXED_PREFIX.len()] = byte;
-            }
-            pending.len() * Self::FIXED_STRIDE
-        };
         if !writer.is_counting() {
             // A counting destination charges the framed bytes as they are written; a byte
             // destination is charged for each element's one-byte nested measurement.
             encode_writers::charge_counted_bytes(self.len)?;
         }
-        writer.write_all(&block[..framed])?;
+        write_framed_byte_run(writer, pending, compact)?;
         if compact {
             note_compact_len_emitted();
         }
         self.len = 0;
         Ok(())
     }
+}
+
+/// Bytes a counting destination is handed for a framed run: it reads only their number.
+static COUNTED_BYTE_RUN: [u8; BYTE_ELEMENT_RUN * ByteElementFramer::FIXED_STRIDE] =
+    [0; BYTE_ELEMENT_RUN * ByteElementFramer::FIXED_STRIDE];
+
+/// Write `[len = 1][byte]` for each byte of `run` in one destination write.
+///
+/// `run` holds at most [`BYTE_ELEMENT_RUN`] bytes. The written bytes and the single write are
+/// those of framing the run in one zeroed full-size block; only the block that is zeroed and
+/// filled is sized to the run, and a counting destination is given no framed bytes to read.
+fn write_framed_byte_run(
+    writer: &mut Encoder<'_>,
+    run: &[u8],
+    compact: bool,
+) -> std::io::Result<()> {
+    const STRIDE: usize = ByteElementFramer::FIXED_STRIDE;
+    if writer.is_counting() {
+        let stride = if compact { 2 } else { STRIDE };
+        let framed = COUNTED_BYTE_RUN
+            .get(..run.len() * stride)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        return writer.write_all(framed);
+    }
+    // Keys and digests are a few dozen bytes: zero only what such a run can fill.
+    match run.len() {
+        0..=40 => frame_byte_run::<{ 40 * STRIDE }>(writer, run, compact),
+        41..=128 => frame_byte_run::<{ 128 * STRIDE }>(writer, run, compact),
+        _ => frame_byte_run::<{ BYTE_ELEMENT_RUN * STRIDE }>(writer, run, compact),
+    }
+}
+
+#[inline]
+fn frame_byte_run<const BLOCK: usize>(
+    writer: &mut Encoder<'_>,
+    run: &[u8],
+    compact: bool,
+) -> std::io::Result<()> {
+    let mut block = [0_u8; BLOCK];
+    let stride = if compact {
+        2
+    } else {
+        ByteElementFramer::FIXED_STRIDE
+    };
+    // A run longer than its block is refused, never truncated.
+    let framed = block
+        .get_mut(..run.len() * stride)
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    if compact {
+        // The compact length one is the single varint byte `0x01`.
+        for (element, &byte) in framed.as_chunks_mut::<2>().0.iter_mut().zip(run) {
+            element[0] = 1;
+            element[1] = byte;
+        }
+    } else {
+        for (element, &byte) in framed
+            .as_chunks_mut::<{ ByteElementFramer::FIXED_STRIDE }>()
+            .0
+            .iter_mut()
+            .zip(run)
+        {
+            element[..ByteElementFramer::FIXED_PREFIX.len()]
+                .copy_from_slice(&ByteElementFramer::FIXED_PREFIX);
+            element[ByteElementFramer::FIXED_PREFIX.len()] = byte;
+        }
+    }
+    writer.write_all(framed)
+}
+
+/// Frame one-byte elements held in one slice, for a thread no bounded work or count scope
+/// charges.
+///
+/// [`ByteElementFramer`] then charges nothing, so copying each byte into its pending run only
+/// to frame it is skipped: the layout is validated before the first element, every run of
+/// [`BYTE_ELEMENT_RUN`] bytes is one destination write, and compact-length use is recorded
+/// after each run, exactly as the framer does.
+fn write_byte_element_slice(
+    writer: &mut Encoder<'_>,
+    bytes: &[u8],
+    flags: u8,
+) -> Result<(), Error> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    validate_layout_code(flags)?;
+    let compact = compact_len_enabled_for_flags(flags);
+    for run in bytes.chunks(BYTE_ELEMENT_RUN) {
+        write_framed_byte_run(writer, run, compact)?;
+        if compact {
+            note_compact_len_emitted();
+        }
+    }
+    Ok(())
 }
 
 /// Frame a fixed array of one-byte payloads (see [`ByteElementFramer`]).
@@ -2641,6 +2715,9 @@ fn write_byte_element_array(
         // A dense `[u8; N]` is its raw bytes.
         writer.write_all(bytes)?;
         return Ok(());
+    }
+    if !encode_work::thread_accounting_active() {
+        return write_byte_element_slice(writer, bytes, flags);
     }
     let mut framer = ByteElementFramer::new(flags)?;
     for &byte in bytes {
@@ -2708,6 +2785,32 @@ where
     I::Item: std::borrow::Borrow<T>,
 {
     encode_seq_payloads::<T, I>(writer, items)
+}
+/// Write an element sequence held in one slice.
+///
+/// The bytes, errors and charges are those of [`write_element_sequence`] over
+/// `items.iter()`. One-byte elements are framed from the slice itself when the layout frames
+/// each element and no bounded work or count scope charges this thread.
+///
+/// # Errors
+/// Returns serialization errors or a changed second-pass length. Discard the incomplete
+/// destination after any error.
+#[doc(hidden)]
+pub fn write_element_slice<T>(writer: &mut Encoder<'_>, items: &[T]) -> Result<(), Error>
+where
+    T: SerializePayload,
+{
+    if let Some(bytes) = T::__norito_byte_elements(items)
+        && !dense_layout_active()
+        && !encode_work::thread_accounting_active()
+    {
+        write_seq_len(
+            writer,
+            u64::try_from(bytes.len()).map_err(|_| Error::LengthMismatch)?,
+        )?;
+        return write_byte_element_slice(writer, bytes, effective_layout_flags());
+    }
+    encode_seq_payloads::<T, _>(writer, items.iter())
 }
 /// Canonical element-sequence sizing shared by immutable collection owners.
 /// Returns `None` when any original leaf has no representable length hint.

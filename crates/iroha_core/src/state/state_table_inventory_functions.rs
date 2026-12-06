@@ -31,6 +31,7 @@ const TEST_ONLY: &str =
     "Table accessors and fixtures compiled for tests or under a test-only feature";
 const CERTIFIED_IDENTITY: &str = "Carries the certified block identity and R of a committed height (the execution tip or a finality proof): it binds the listed roots and digests no State content of its own";
 const ORIGINAL_WIRE_FENCE: &str = "Hashes or returns the exact original native block-wire prefix identity used only to invalidate a local finality-proof cursor; no State root or independent finality authority";
+const SEALED_BLOCK_WIRE: &str = "Returns the length and hash of the certificate-free executed block wire after validating its attachment and execution witness against the State output seal";
 const BLOCK_PROOF: &str =
     "Merkle proofs of a transaction entrypoint and its result inside their block: block content";
 const TABLE_ACCESSOR: &str = "Borrows a table whose key type is the content hash of one record (a pin manifest, contract bytecode): a table accessor that computes no digest";
@@ -287,13 +288,13 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(Use::Record, RECORD_IDENTITY),
     ),
     function(
-        "crates/iroha_core/src/runtime/taira_read_scope.rs",
+        "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs",
         "validate_context",
         1,
         UseOwner::Other(Use::Record, RECORD_IDENTITY),
     ),
     function(
-        "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs",
+        "crates/iroha_core/src/runtime/taira_read_scope.rs",
         "validate_context",
         1,
         UseOwner::Other(Use::Record, RECORD_IDENTITY),
@@ -741,6 +742,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         "compute_vk_set_hash_from_statuses_at_height",
         1,
         UseOwner::Roots(&["confidential_feature_digest"]),
+    ),
+    function(
+        "crates/iroha_core/src/state.rs",
+        "curr_block_hash",
+        1,
+        UseOwner::Other(Use::Record, BLOCK_HASH),
     ),
     function(
         "crates/iroha_core/src/state.rs",
@@ -1401,6 +1408,30 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         "sumeragi_lane_state_commitment",
         1,
         UseOwner::Roots(&["native_lane_state_commitment"]),
+    ),
+    function(
+        "crates/iroha_core/src/state/output_seal.rs",
+        "verify_captured_execution_witness",
+        1,
+        UseOwner::Other(Use::BlockContent, SEALED_BLOCK_WIRE),
+    ),
+    function(
+        "crates/iroha_core/src/state/output_seal.rs",
+        "verify_publication_witness",
+        1,
+        UseOwner::Other(Use::BlockContent, SEALED_BLOCK_WIRE),
+    ),
+    function(
+        "crates/iroha_core/src/state/output_seal.rs",
+        "verify_publication_witness_with",
+        1,
+        UseOwner::Other(Use::BlockContent, SEALED_BLOCK_WIRE),
+    ),
+    function(
+        "crates/iroha_core/src/state/output_seal.rs",
+        "verify_sumeragi_execution_witness",
+        1,
+        UseOwner::Other(Use::BlockContent, SEALED_BLOCK_WIRE),
     ),
     function(
         "crates/iroha_core/src/state/retail_contract_state_snapshot.rs",

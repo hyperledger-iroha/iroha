@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from functools import lru_cache
 import re
 from pathlib import Path
 
 import sumeragi_reducer_mir as mir_reader
-from sumeragi_reducer_mir import Unsupported, fields
+from sumeragi_reducer_mir import Unsupported
 
 OUTPUT = mir_reader.ROOT / "formal/lean/Sumeragi/CompiledPoolProgram.lean"
 
@@ -25,10 +26,33 @@ def insist(value, message):
         raise Unsupported("pool MIR: " + str(message))
 
 
+@lru_cache(maxsize=1)
+def mir_index(mir):
+    """Index candidate line starts only. Full bodies always come from the input.
+
+    Every item selector starts with ^fn or ^const. Every aggregate accepted by
+    mir_reader.fields starts with eight spaces and a local, and contains ' { '.
+    Retaining all candidates preserves duplicate-name and layout checks.
+    """
+    headers = tuple(hit.start() for hit in re.finditer(r"^(?:fn |const )", mir, re.M))
+    aggregates = "\n".join(line for line in mir.split("\n")
+                           if line.startswith("        _") and " { " in line)
+    return headers, aggregates
+
+
+def header_matches(mir, pattern):
+    regex = re.compile(pattern, re.M)
+    return [hit for offset in mir_index(mir)[0] if (hit := regex.match(mir, offset))]
+
+
+def fields(mir, name):
+    return mir_reader.fields(mir_index(mir)[1], name)
+
+
 def caller_item(mir, name, signature, kind="fn"):
     owner = r"votes::<impl at crates/iroha_sumeragi/src/machine/votes\.rs:\d+:\d+: \d+:\d+>"
     pattern = rf"^{kind} {owner}::{re.escape(name)}{signature} \{{$"
-    matches = list(re.finditer(pattern, mir, re.M))
+    matches = header_matches(mir, pattern)
     insist(len(matches) == 1, name + " owner, name or signature")
     end = mir.find("\n}", matches[0].end())
     insist(end >= 0, name + " body")
@@ -328,20 +352,22 @@ def callers_program(mir):
     # All the numeric projections in the idioms must still select the named
     # fields, even if a change elsewhere reorders fields with the same type.
     layouts = {
-        "Core": {"crypto": 1, "local": 2, "now": 12, "awaiting": 19, "height": 20,
-                 "view": 21, "cfg": 22, "rnd": 24, "stage": 35, "mine": 40,
-                 "retx": 41, "answered": 53, "votes": 54, "high_pqc": 56, "pm": 64, "me": 31, "halted": 11, "reported": 59, "out": 13},
-        "Me": {"signs": 2},
+        "Core": {"crypto": 1, "local": 2, "instance": 3, "halted": 11, "now": 12, "out": 13,
+                 "awaiting": 19, "height": 20, "view": 21, "cfg": 22, "rnd": 24,
+                 "me": 31, "stage": 35, "mine": 40, "retx": 41, "answered": 53,
+                 "votes": 54, "high_pqc": 56, "reported": 59, "pm": 64},
+        "Me": {"index": 1, "signs": 2},
         "Committee": {"members": 0},
+        "Round": {"order": 0, "q": 1},
         "Vote": {"kind": 0, "height": 3, "view": 4, "signer": 7},
         "Qc": {"kind": 0, "view": 4},
-        "HeightConfig": {"committee": 1},
+        "HeightConfig": {"epoch": 0, "committee": 1},
         "Mine": {"prepare": 1, "commit": 2},
         "LocalParams": {"rebroadcast_interval": 4},
         "Retx": {"next": 0, "k": 1},
     }
     for name, projections in layouts.items():
-        actual = mir_reader.fields(mir, name)
+        actual = fields(mir, name)
         insist(projections.items() <= actual.items(), f"unexpected named {name} projections")
     graphs = {name: decode_caller(mir, name) for name in SIGNATURES}
     return f"""
@@ -381,6 +407,13 @@ def raiseStage (prepare commit : ReceivedQuorum.Raise) (target : UInt8)
 # mutable Core borrows lead to output actions and evidence deduplication.
 # The named call boundary for pure Core readers is a shared Rust borrow.
 _FRAME_LEAVES = {
+    'coreVerifier': ('machine/mod', 'verifier', "(_1: &Core, _2: &HeightConfig) -> Verifier<'_>"),
+    'verifierNew': ('crypto', 'new', "(_1: &dyn Crypto, _2: &Hash32, _3: &EpochId, _4: &Committee) -> Verifier<'_>"),
+    'epochFields': ('types', 'fmt', "(_1: &EpochConfig, _2: &mut Formatter<'_>) -> std::result::Result<(), std::fmt::Error>"),
+    'epochFieldNames': ('types', 'fmt::promoted[0]', ': &[&str; 6] ='),
+    'myIndex': ('machine/mod', 'my_index', '(_1: &Core) -> std::option::Option<u32>'),
+    'myIndexField': ('machine/mod', 'my_index::{closure#0}', '(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs:661:21: 661:25}, _2: Me) -> u32'),
+    'proxyTail': ('topology', 'proxy_tail', '(_1: &Round) -> u32'),
     "route": ("machine/votes", "route", "(_1: &mut Core, _2: &Vote) -> ()"),
     "send": ("machine/mod", "send", "(_1: &mut Core, _2: PublicKey, _3: WireMessage) -> ()"),
     "broadcast": ("machine/mod", "broadcast", "(_1: &mut Core, _2: std::vec::Vec<PublicKey>, _3: WireMessage) -> ()"),
@@ -395,8 +428,30 @@ _FRAME_LEAVES = {
 }
 
 
+def leaf_header(mir, path, method, signature):
+    owner = re.escape(f"crates/iroha_sumeragi/src/{path}.rs")
+    pattern = (r"^fn [\w:]*<impl at " + owner + r":\d+:\d+: \d+:\d+>::"
+               + re.escape(method + signature) + r" \{$")
+    matches = header_matches(mir, pattern)
+    insist(len(matches) == 1, f"expected one {path}::{method}{signature}")
+    return matches[0]
+
+
 def leaf_body(mir, path, method, signature):
-    return caller_blocks(mir_reader.method(mir, f"crates/iroha_sumeragi/src/{path}.rs", method, signature))
+    if method == "fmt::promoted[0]":
+        # EpochConfig has no named aggregate constructor in this library MIR.
+        # rustc's derived Debug emits adjacent name and value arrays. Resolve
+        # the promoted names by the exact owner of the typed fmt declaration.
+        fmt = leaf_header(mir, *_FRAME_LEAVES["epochFields"])
+        owner = fmt[0].removeprefix("fn ").split("::fmt(", 1)[0]
+        hits = header_matches(mir, r"^const " + re.escape(owner + "::" + method + signature) + r" \{$")
+        insist(len(hits) == 1, "missing or ambiguous epoch field names")
+        hit = hits[0]
+    else:
+        hit = leaf_header(mir, path, method, signature)
+    end = mir.find("\n}", hit.end())
+    insist(end >= 0, f"unterminated {method}")
+    return caller_blocks(mir[hit.start():end + 2])
 
 
 def project_frames(mir):
@@ -407,8 +462,11 @@ def project_frames(mir):
     Scope, locals and Rust library calls are checked before projecting away
     these effects. same_height returns (height == before && !awaiting && !halted).
     signer is Option::filter on me with signs && !awaiting; a missing me
-    remains None in any stage. The last four helpers select the committee
-    size, fault_threshold and quorum functions from the arithmetic proof.
+    remains None in any stage. The verifier constructor selects Core.crypto,
+    Core.instance and the current HeightConfig's epoch.id and committee. The
+    local index is me.map(index). On a normal return the current proxy is
+    Round.order[Round.q-1]; construction of the round ordering is external.
+    Committee size, fault threshold and quorum come from the arithmetic proof.
     """
     for name, (path, method, signature) in _FRAME_LEAVES.items():
         graph = leaf_body(mir, path, method, signature)
@@ -484,6 +542,91 @@ def observer_program(mir):
 
 
 _FRAME_ROWS = {
+    'coreVerifier': {
+        0: (False, """_7 = no_retag copy ((*_1).1: std::boxed::Box<dyn crypto::Crypto>);
+_9 = copy (_7.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute);
+_3 = &(*_9);
+_4 = &((*_1).3: types::Hash32);
+_8 = no_retag copy ((*_2).0: std::boxed::Box<types::EpochConfig>);
+_10 = copy (_8.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute);
+_11 = copy _10 as *const () (PtrToPtr);
+_12 = copy _11 as usize (Transmute);
+_13 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize);
+_14 = BitAnd(copy _12, copy _13);
+_15 = Eq(copy _14, const 0_usize);
+assert(copy _15, "misaligned pointer dereference: address must be a multiple of {} but is {}", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _12) -> [success: bb2, unwind unreachable];"""),
+        1: (False, """return;"""),
+        2: (False, """_16 = copy _10 as *const () (PtrToPtr);
+_17 = copy _16 as usize (Transmute);
+_18 = Eq(copy _17, const 0_usize);
+_19 = BitAnd(copy _18, const true);
+_20 = Not(copy _19);
+assert(copy _20, "null reference produced") -> [success: bb3, unwind unreachable];"""),
+        3: (False, """_5 = &((*_10).1: types::EpochId);
+_6 = &((*_2).1: types::Committee);
+_0 = Verifier::<'_>::new(copy _3, copy _4, copy _5, copy _6) -> [return: bb1, unwind continue];"""),
+    },
+    'verifierNew': {
+        0: (False, """_0 = Verifier::<'_> { crypto: copy _1, instance: copy _2, epoch: copy _3, committee: copy _4 };
+return;"""),
+    },
+    'epochFields': {
+        0: (False, """_3 = const <types::EpochConfig as std::fmt::Debug>::fmt::promoted[0];
+_8 = &((*_1).0: availability::DataAvailabilityLayout);
+_7 = copy _8 as &dyn std::fmt::Debug (PointerCoercion(Unsize, Implicit));
+_10 = &((*_1).1: types::EpochId);
+_9 = copy _10 as &dyn std::fmt::Debug (PointerCoercion(Unsize, Implicit));
+_12 = &((*_1).2: types::Hash32);
+_11 = copy _12 as &dyn std::fmt::Debug (PointerCoercion(Unsize, Implicit));
+_14 = &((*_1).3: u64);
+_13 = copy _14 as &dyn std::fmt::Debug (PointerCoercion(Unsize, Implicit));
+_16 = &((*_1).4: u64);
+_15 = copy _16 as &dyn std::fmt::Debug (PointerCoercion(Unsize, Implicit));
+_19 = &((*_1).5: types::Hash32);
+_18 = &_19;
+_17 = copy _18 as &dyn std::fmt::Debug (PointerCoercion(Unsize, Implicit));
+_6 = [move _7, move _9, move _11, move _13, move _15, move _17];
+_5 = &_6;
+_4 = copy _5 as &[&dyn std::fmt::Debug] (PointerCoercion(Unsize, Implicit));
+_20 = const "EpochConfig";
+_21 = copy _3 as &[&str] (PointerCoercion(Unsize, Implicit));
+_0 = Formatter::<'_>::debug_struct_fields_finish(copy _2, move _20, move _21, copy _4) -> [return: bb1, unwind continue];"""),
+        1: (False, """return;"""),
+    },
+    'epochFieldNames': {
+        0: (False, """_3 = const "id";
+_2 = &(*_3);
+_5 = const "authority_generation";
+_4 = &(*_5);
+_7 = const "first_height";
+_6 = &(*_7);
+_9 = const "last_height";
+_8 = &(*_9);
+_11 = const "leader_seed";
+_10 = &(*_11);
+_1 = [const "da_layout", move _2, move _4, move _6, move _8, move _10];
+_0 = &_1;
+return;"""),
+    },
+    'myIndex': {
+        0: (False, """_2 = copy ((*_1).31: std::option::Option<machine::Me>);
+_0 = std::option::Option::<Me>::map::<u32, {closure@crates/iroha_sumeragi/src/machine/mod.rs:661:21: 661:25}>(move _2, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/mod.rs:661:21: 661:25}) -> [return: bb1, unwind continue];"""),
+        1: (False, """return;"""),
+    },
+    'myIndexField': {
+        0: (False, """_0 = copy (_2.1: u32);
+return;"""),
+    },
+    'proxyTail': {
+        0: (False, """_3 = &((*_1).0: std::vec::Vec<u32>);
+_5 = copy ((*_1).1: usize);
+_6 = SubWithOverflow(copy _5, const 1_usize);
+assert(!move (_6.1: bool), "attempt to compute `{} - {}`, which would overflow", move _5, const 1_usize) -> [success: bb1, unwind continue];"""),
+        1: (False, """_4 = move (_6.0: usize);
+_2 = <std::vec::Vec<u32> as Index<usize>>::index(move _3, move _4) -> [return: bb2, unwind continue];"""),
+        2: (False, """_0 = copy (*_2);
+return;"""),
+    },
     'route': {
         0: (False, """_4 = copy ((*_1).35: u8);
 _3 = Ge(move _4, const 2_u8);
@@ -823,11 +966,11 @@ def bitmap_program(mir):
     prefix = r"^fn types::<impl at " + re.escape(src) + r":\d+:\d+: \d+:\d+>::"
     closures = {}
     for op in ("get", "set"):
-        items = re.findall(prefix + op + r"::\{closure#0\}\(_1: (\{closure@" + re.escape(src)
-                           + r":\d+:\d+: \d+:\d+\})", mir, re.M)
+        items = header_matches(mir, prefix + op + r"::\{closure#0\}\(_1: (\{closure@" + re.escape(src)
+                              + r":\d+:\d+: \d+:\d+\})")
         if len(items) != 1:
             raise Unsupported("ambiguous Bitmap::" + op + " closure")
-        closures[op] = items[0]
+        closures[op] = items[0][1]
     signatures = {
         "new": "(_1: usize) -> types::Bitmap",
         "get": "(_1: &types::Bitmap, _2: u32) -> bool",
@@ -952,11 +1095,11 @@ def bitmap_program(mir):
             m = re.fullmatch(r'assert\((!?)(?:move|copy) (_\d+), "([^"]+)", copy (_\d+)\) -> \[success: (bb\d+), unwind continue\];', end)
             if m:
                 guard = regs[m[2]]
-                if m[1] == "!" and m[3] in {"attempt to divide {} by zero".replace("{}", chr(96)+"{}"+chr(96)),
-                        "attempt to calculate the remainder of {} with a divisor of zero".replace("{}", chr(96)+"{}"+chr(96))}:
+                if m[1] == "!" and m[3] in {"attempt to divide `{}` by zero",
+                        "attempt to calculate the remainder of `{}` with a divisor of zero"}:
                     good = re.fullmatch(r"\(([1-8]) == 0\)", guard)
                 else:
-                    good = (m[1] == "" and m[3] == "attempt to shift left by " + chr(96)+"{}"+chr(96) + ", which would overflow" and
+                    good = (m[1] == "" and m[3] == "attempt to shift left by `{}`, which would overflow" and
                             re.fullmatch(r"\(\(i % [1-8]\) < 8\)", guard))
                 if not good or m[4] not in regs:
                     return bad(end)
@@ -993,13 +1136,11 @@ def bitmap_program(mir):
 
 def preimage_program(mir):
     """Compose append operations on the one byte vector in each encoder."""
-    from sumeragi_reducer_mir import fields as mir_fields
-
-    epoch_layout = mir_fields(mir, "EpochId")
+    epoch_layout = fields(mir, "EpochId")
     insist({"epoch": 0, "context": 1}.items() <= epoch_layout.items(), "epoch layout")
 
     def constant_graph(name):
-        hits = list(re.finditer(r"^const " + re.escape(name) + r": &\[u8\] = \{$", mir, re.M))
+        hits = header_matches(mir, r"^const " + re.escape(name) + r": &\[u8\] = \{$")
         insist(len(hits) == 1, "tag constant")
         end = mir.find("\n}", hits[0].end())
         insist(end >= 0, "tag constant terminator")
@@ -1015,8 +1156,8 @@ def preimage_program(mir):
 
     def regular_const_method(owner, name, signature):
         start = r"^fn [\w:]*<impl at " + re.escape(_CRYPTO_DIR + owner) + r":\d+:\d+: \d+:\d+>::"
-        matches = list(re.finditer(start + re.escape(name + signature) + r" \{$", mir, re.M))
-        runtime = [hit for hit in matches if not mir[:hit.start()].endswith("// MIR FOR CTFE\n")]
+        matches = header_matches(mir, start + re.escape(name + signature) + r" \{$")
+        runtime = [hit for hit in matches if not mir.endswith("// MIR FOR CTFE\n", 0, hit.start())]
         insist(len(runtime) == 1, "runtime const method " + name)
         end = mir.find("\n}", runtime[0].end())
         insist(end >= 0, "unterminated " + name)
@@ -1031,9 +1172,9 @@ def preimage_program(mir):
         cleanup, ops = graph[arm]
         symbol = re.fullmatch(r"_0 = const preimage::(KIND_(?:PREPARE|COMMIT));", ops[0])
         insist(not cleanup and symbol and ops[1:] == ["goto -> bb4;"], "VoteKind value")
-        num = re.findall("^const " + symbol[1] + r": u8 = const (\d+)_u8;$", mir, re.M)
-        insist(len(num) == 1 and int(num[0]) <= 255, "vote tag byte")
-        kind_bytes.append(int(num[0]))
+        num = header_matches(mir, "^const " + symbol[1] + r": u8 = const (\d+)_u8;$")
+        insist(len(num) == 1 and int(num[0][1]) <= 255, "vote tag byte")
+        kind_bytes.append(int(num[0][1]))
     hash_graph = regular_const_method("types.rs", "as_bytes", "(_1: &Hash32) -> &[u8; 32]")
     insist(hash_graph == {0: (False, ["_0 = &((*_1).0: [u8; 32]);", "return;"])}, "Hash32 bytes")
     signatures = {
@@ -1516,7 +1657,7 @@ class _CollectionBody:
         owner = (r"[\w:]*<impl at " + re.escape(source) + r":\d+:\d+: \d+:\d+>::"
                  if source else "")
         pattern = r"^fn " + owner + re.escape(name) + re.escape(signature) + r" \{$"
-        hits = list(re.finditer(pattern, mir, re.M))
+        hits = header_matches(mir, pattern)
         if len(hits) != 1:
             raise Unsupported("collection MIR signature: " + name)
         end = mir.find("\n}", hits[0].end())
@@ -1536,10 +1677,10 @@ def _collection_closure(mir, name):
     location = r"\{closure@crates/iroha_sumeragi/src/machine/votes.rs:\d+:\d+: \d+:\d+\}"
     pattern = (r"^fn votes::<impl at crates/iroha_sumeragi/src/machine/votes.rs:\d+:\d+: \d+:\d+>::"
                + re.escape(name) + r"\(_1: (?:&mut )?(" + location + r")")
-    hits = re.findall(pattern, mir, re.M)
+    hits = header_matches(mir, pattern)
     if len(hits) != 1:
         raise Unsupported("ambiguous collection closure: " + name)
-    return hits[0]
+    return hits[0][1]
 
 
 def _collection_programs(mir):
@@ -1930,8 +2071,8 @@ _VOTE_PATHS = {
 def _crypto_item(mir, owner, name, args, result):
     path = _CRYPTO_DIR + owner
     header = (r"[\w:]*<impl at " + re.escape(path) + r":\d+:\d+: \d+:\d+>::") if owner else ""
-    matches = list(re.finditer("^fn " + header + re.escape(name) + r"\(" + args
-                               + r"\) -> " + re.escape(result) + r" \{$", mir, re.M))
+    matches = header_matches(mir, "^fn " + header + re.escape(name) + r"\(" + args
+                             + r"\) -> " + re.escape(result) + r" \{$")
     if len(matches) != 1:
         raise Unsupported(f"expected one typed pool crypto item: {name}")
     hit = matches[0]
@@ -2013,9 +2154,7 @@ _CRYPTO_READS = {
 
 
 def _crypto_shapes(mir):
-    from sumeragi_reducer_mir import fields as mir_fields
-
-    layout = {i: f for f, i in mir_fields(mir, "Vote").items()}
+    layout = {i: f for f, i in fields(mir, "Vote").items()}
     aliases = {}
     items = {}
     for key, (owner, name, args, result) in _CRYPTO_ITEMS.items():
@@ -2027,11 +2166,11 @@ def _crypto_shapes(mir):
         if match[1] in aliases:
             raise Unsupported("aliased sort and signature closures")
         aliases[match[1]] = "@" + key
-    verifier = mir_fields(mir, "Verifier::<'_>")
+    verifier = fields(mir, "Verifier::<'_>")
     for index, field in enumerate(("crypto", "instance", "epoch", "committee")):
         if verifier.get(field) != index:
             raise Unsupported("changed verifier field layout")
-    if mir_fields(mir, "Committee").get("members") != 0:
+    if fields(mir, "Committee").get("members") != 0:
         raise Unsupported("changed committee lookup")
     aliases.update(_CRYPTO_ALIASES)
     expansions = sorted(aliases.items(), key=lambda item: -len(item[0]))

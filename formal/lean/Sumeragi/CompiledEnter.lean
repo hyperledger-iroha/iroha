@@ -1,5 +1,6 @@
 import Sumeragi.CompiledEnterProgram
-import Sumeragi.CompiledResume
+import Sumeragi.CompiledResumeProgram
+import Sumeragi.CompiledWindow
 import Sumeragi.CommitteeHandoff
 
 /-! Height entry in the retained reducer, on normal returns of the named leaves.
@@ -72,7 +73,9 @@ theorem outcome_eq (a g t : UInt64) (c : Config)
 theorem debug_failure (a g t : UInt64) (c : Config) (covered : c.epoch.contains t = true)
     (parent : g < c.epoch.first → ¬ a.toNat < c.epoch.first.toNat - 1)
     (outside : ¬ t ≤ sat a 2) : outcome a g t (some (.ready c)) = none := by
-  by_cases h : g < c.epoch.first <;> simp [outcome,gate,contains_eq,covered,h,parent,outside,*]
+  by_cases h : g < c.epoch.first
+  · simp [outcome,gate,contains_eq,covered,h,parent h,outside]
+  · simp [outcome,gate,contains_eq,covered,h,outside]
 
 /-- Lift the actual call interpretation to an optional normal result. -/
 def observe (s : State) (g height : UInt64) (awaiting : Bool) : Option HeightResume.Result :=
@@ -104,17 +107,17 @@ theorem observe_eq (s : State) (g h : UInt64) (awaiting : Bool)
 
 /-- Existing apply-window consumption, followed by the compiled entry at its
 caller. Rejection and failure to return both yield no observation. -/
-def callback (hd : Headers) (valid : Config → Bool) (s : State) (e : AppliedNotice.Event)
+def callback (hd : Headers) (s : State) (e : AppliedNotice.Event)
     (g h : UInt64) (awaiting : Bool) :=
-  (CompiledWindow.applyNotice s hd valid e).bind fun p => observe p.1 g h awaiting
+  (CompiledWindow.applyNotice s hd e).bind fun p => observe p.1 g h awaiting
 
-theorem callback_eq (hd : Headers) (valid : Config → Bool) (s : State) (e : AppliedNotice.Event)
+theorem callback_eq (hd : Headers) (s : State) (e : AppliedNotice.Event)
     (g h : UInt64) (awaiting : Bool)
-    (size : ∀ xs, consume hd valid s e = some xs → ∀ c,
+    (size : ∀ xs, consume hd CompiledValidateHeight.valid s e = some xs → ∀ c,
       (publish s e (some xs)).slots (sat s.tip.height 1) = some (.ready c) → Capacity c) :
-    callback hd valid s e g h awaiting = CompiledResume.callback hd valid s e g h awaiting := by
-  rw [CompiledResume.callback_eq, callback, CompiledWindow.consume_eq, HeightResume.callback]
-  cases accepted : consume hd valid s e with
+    callback hd s e g h awaiting = HeightResume.callback hd CompiledValidateHeight.valid s e g h awaiting := by
+  rw [callback, CompiledWindow.consume_eq, HeightResume.callback]
+  cases accepted : consume hd CompiledValidateHeight.valid s e with
   | none => rfl
   | some xs =>
     exact observe_eq _ _ _ _ (HeightResume.targetBounds accepted).2 (size xs accepted)
@@ -249,8 +252,7 @@ private def receiverWrite (i : Inputs) (c : Config) (t : UInt64)
   (hint,next)
 
 def steps (i : Inputs) (c : Config) (t : UInt64) :=
-  let r := taken i c t
-  entryOps i.sameParent i.hasTopology (i.prior.halted || r.2.1) r.2.2.isSome
+  entryOps i.sameParent i.hasTopology (i.prior.halted || (taken i c t).2.1) (taken i c t).2.2.isSome
 
 def beforeTail (i : Inputs) (c : Config) (t : UInt64) : ReceivedQuorum.Receiver :=
   ((steps i c t).foldl (receiverWrite i c t) (0, i.prior)).2
@@ -258,20 +260,61 @@ def beforeTail (i : Inputs) (c : Config) (t : UInt64) : ReceivedQuorum.Receiver 
 /-- All receiver fields inherited by CommitteeHandoff.receiver that actually
 change on entry are reconstructed here from the same Core and its leaves. -/
 def handoffBase (i : Inputs) (c : Config) (t : UInt64) : ReceivedQuorum.Receiver :=
-  {i.prior with stage := stageHint i, halted := i.prior.halted || (taken i c t).2.1,
-                core := {i.prior.core with myIndex := (selected i c t).1.map Me.index,
-                    proxy := if i.hasTopology then i.newProxy else i.prior.core.proxy,
-                    answered := fun _ _ => false}}
+  {i.prior with
+    stage := stageHint i
+    halted := i.prior.halted || (taken i c t).2.1
+    core := {i.prior.core with
+      myIndex := (selected i c t).1.map Me.index
+      proxy := if i.hasTopology then i.newProxy else i.prior.core.proxy
+      answered := fun _ _ => false}}
 
 theorem beforeTail_eq (i : Inputs) (c : Config) (t : UInt64) :
     beforeTail i c t = CommitteeHandoff.receiver (handoffBase i c t) i.prior.tip t 0 c i.context := by
-  have walk (i : Inputs) (halted record : Bool) :
-      ((entryOps i.sameParent i.hasTopology halted record).foldl
-        (receiverWrite i c t) (0,i.prior)).2 =
-          CommitteeHandoff.receiver (handoffBase i c t) i.prior.tip t 0 c i.context := by
-    rcases i with ⟨p,x,k,matchTip,same,topo,h,j,proxy⟩
+  -- The generated lists have two common stretches. Check their partition
+  -- using operations alone, then interpret each stretch once on symbolic state.
+  let base := entryOps true false true false
+  let front := (base.drop 1).take 18
+  let back := base.drop 19
+  let first (same : Bool) : List Op :=
+    if same then [.write "hint" "currentHint"] else [.write "hint" "reconstructedHint"]
+  let topology (has : Bool) : List Op := if has then [.write "topo" "newTopo"] else []
+  let last (halted record : Bool) : List Op :=
+    if halted then [] else if record then [.call "restore_round"] else [.call "propose"]
+  have partition (same topo halted record : Bool) :
+      entryOps same topo halted record = first same ++ front ++ topology topo ++ back ++ last halted record := by
     cases same <;> cases topo <;> cases halted <;> cases record <;> rfl
-  exact walk i _ _
+  let write := receiverWrite i c t
+  have first_eq (same : Bool) : (first same).foldl write (0,i.prior) =
+      ((if same then i.currentHint else i.reconstructedHint),i.prior) := by cases same <;> rfl
+  let fresh (hint : UInt8) : ReceivedQuorum.Receiver :=
+    {i.prior with
+      awaiting := false
+      stage := hint
+      config := {i.prior.config with
+        epoch := CommitteeHandoff.epochBytes c.epoch.id i.context
+        committee := c.committee}
+      core := {i.prior.core with
+        height := t
+        view := 0
+        high := none
+        votes := VotePool.empty
+        answered := fun _ _ => false}}
+  have front_eq (hint : UInt8) : front.foldl write (hint,i.prior) = (hint,fresh hint) := by rfl
+  have topo_eq (has : Bool) (hint : UInt8) (r : ReceivedQuorum.Receiver) :
+      (topology has).foldl write (hint,r) =
+        (hint,{r with core := {r.core with proxy := if has then i.newProxy else r.core.proxy}}) := by
+    cases has <;> rfl
+  have back_eq (hint : UInt8) (r : ReceivedQuorum.Receiver) :
+      back.foldl write (hint,r) = (hint,{r with
+        halted := r.halted || (taken i c t).2.1
+        core := {r.core with myIndex := (selected i c t).1.map Me.index}}) := by rfl
+  have last_eq (halted record : Bool) (s : UInt8 × ReceivedQuorum.Receiver) :
+      (last halted record).foldl write s = s := by cases halted <;> cases record <;> rfl
+  unfold beforeTail steps
+  rw [partition]
+  change (((first i.sameParent ++ front ++ topology i.hasTopology ++ back ++
+    last (i.prior.halted || (taken i c t).2.1) (taken i c t).2.2.isSome).foldl write (0,i.prior)).2) = _
+  simp only [List.foldl_append,first_eq,front_eq,topo_eq,back_eq,last_eq] <;> rfl
 
 /-- Restore is a stateful continuation. It may reinsert an own vote, form a
 certificate and change height again. Its result must not be erased at return. -/
@@ -291,7 +334,8 @@ private theorem returnReceiver_eq (i : Inputs) (c : Config) (t : UInt64) (f) :
 
 /-- Includes the guard before any state change. There is no normal receiver
 on the debug panic edge or on checked certificate capacity overflow. -/
-def runReceiver (i : Inputs) (a g t : UInt64) (slot : Option Slot) (restore) :
+def runReceiver (i : Inputs) (a g t : UInt64) (slot : Option Slot)
+    (restore : Record → ReceivedQuorum.Receiver → ReceivedQuorum.Receiver) :
     Option ReceivedQuorum.Receiver :=
   match gate a g t slot, slot with
   | .wait, _ => some {i.prior with awaiting := true}
@@ -303,6 +347,17 @@ theorem awaiting (i : Inputs) (a g t : UInt64) (slot : Option Slot) (restore)
     (waits : gate a g t slot = .wait) :
     runReceiver i a g t slot restore = some {i.prior with awaiting := true} := by
   simp [runReceiver,waits]
+
+/-- All admitted returns, including a pre-existing halt, a rejected record,
+or a due record that belongs to a different signing slot. -/
+theorem receiver_cases (i : Inputs) (a g t : UInt64) (c : Config)
+    (restore : Record → ReceivedQuorum.Receiver → ReceivedQuorum.Receiver)
+    (entered : gate a g t (some (.ready c)) = .admitted) (fits : Capacity c) :
+    let fresh := CommitteeHandoff.receiver (handoffBase i c t) i.prior.tip t 0 c i.context
+    runReceiver i a g t (some (.ready c)) restore = some (
+      if i.prior.halted || (taken i c t).2.1 then fresh
+      else ((taken i c t).2.2.map fun record => restore record fresh).getD fresh) := by
+  simp only [runReceiver,entered,fits,if_pos,returnReceiver_eq,beforeTail_eq]
 
 /-- Fresh post-entry receiver, with the inherited fields projected from the
 same node. `propose` at view zero can only schedule a build. -/
@@ -382,13 +437,12 @@ def emitted {α : Type} (i : Inputs) (c : Config) (t : UInt64) (b : Budget)
     (resumeActions : Record → ReceivedQuorum.Receiver → List α) : List (Sum Push α) :=
   ((steps i c t).filterMap emissionSite).flatMap fun site =>
     let native (ops : List LeafOp) := (ops.filterMap leafPush).map Sum.inl
-    let r := taken i c t
     match site with
     | .budget => native (budgetOps b.effective b.oldCap b.required b.limit b.reported)
     | .keys => if (selected i c t).2.2 then native (localFaultOps (.conflict t)) else []
-    | .records => if r.2.1 then native (haltOps i.prior.halted) else []
+    | .records => if (taken i c t).2.1 then native (haltOps i.prior.halted) else []
     | .propose => native (proposalOps b.eligible 0 b.scheduledAt none false false)
-    | .restore => ((r.2.2.map (fun record => resumeActions record (beforeTail i c t))).getD []).map Sum.inr
+    | .restore => (((taken i c t).2.2.map (fun record => resumeActions record (beforeTail i c t))).getD []).map Sum.inr
 
 theorem emitted_eq {α : Type} (i : Inputs) (c : Config) (t : UInt64) (b : Budget)
     (f : Record → ReceivedQuorum.Receiver → List α) :
@@ -464,7 +518,9 @@ def restoreStep (env : Recovery α) (record : Record) (r : RestoreSignals) (hint
 receiver view. The other fields are supplied by the record and named leaf calls. -/
 def readRestore (i : Inputs) (c : Config) (t : UInt64) (env : Recovery α) (record : Record)
     (rx : ReceivedQuorum.Receiver) : RestoreSignals :=
-  {env.reads record with «matches» := i.matchesTip record, oldView := rx.core.view,
+  {env.reads record with
+    «matches» := i.matchesTip record
+    oldView := rx.core.view
     signer := ((selected i c t).1.any Me.signs && !rx.awaiting)}
 
 def restoreRound (i : Inputs) (c : Config) (t : UInt64) (env : Recovery α) (record : Record)
@@ -481,14 +537,16 @@ theorem restore_effects (env : Recovery α) (record : Record) (r : RestoreSignal
     (agree : r.«matches» = true) (signs : r.signer = true) :
     (restoreOps r).foldl (restoreStep env record r hint) (rx,[]) =
       (restoreRemainder r).foldl (restoreStep env record r hint)
-        ({rx with stage := hint, core := {rx.core with view := if resolved r > rx.core.view then resolved r else rx.core.view,
-           high := r.lock.map fun v => ⟨v,env.lockId record⟩}}, []) := by
-  have viewTest : (resolved r > rx.core.view) = (resolved r > r.oldView) := by rw [old]
-  rw [viewTest]
+        ({rx with
+          stage := hint
+          core := {rx.core with
+            view := if resolved r > rx.core.view then resolved r else rx.core.view
+            high := r.lock.map fun v => ⟨v,env.lockId record⟩}}, []) := by
+  have resume : resumeView r.proposal r.prepare r.timeout r.lock r.highTc = resolved r := rfl
   cases lock : r.lock.isSome <;> cases parent : r.parentQC <;> cases tc : r.highTc.isSome <;>
-    by_cases later : resolved r > r.oldView <;>
-    simp only [restoreOps,restoreCheckpointWith,← resolved r,lock,parent,tc,agree,signs,
-      later,decide_true,decide_false,Bool.true_eq_false,ite_true,ite_false,Bool.false_eq_true,
+    by_cases later : resolved r > rx.core.view <;>
+    simp only [restoreOps,restoreCheckpointWith,resume,old,lock,parent,tc,agree,signs,
+      later,decide_true,decide_false,ite_true,ite_false,Bool.false_eq_true,
       List.foldl_append,List.foldl_cons,List.foldl_nil]
     <;> rfl
 
@@ -517,30 +575,6 @@ end Sumeragi.CompiledEnter
 namespace Sumeragi.CompiledEnter
 open AppliedNotice
 
-/-- Direct specialization of the existing total call interpreter. Any value
-can inhabit its unused failure case when the invoked target has a normal result. -/
-theorem observe_existing (s : State) (g h : UInt64) (aw : Bool) (unused : HeightResume.Action)
-    (room : TipWindow.sat s.tip.height 1 ≤ TipWindow.sat s.applied 2)
-    (size : ∀ c, s.slots (TipWindow.sat s.tip.height 1) = some (.ready c) → Capacity c) :
-    CompiledResume.observe s h aw (fun t _ => (outcome s.applied g t (s.slots t)).getD unused) =
-      HeightResume.resume s g h aw := by
-  cases aw with
-  | false =>
-    by_cases active : TipWindow.sat s.applied 1 = h <;>
-      simp [CompiledResume.observe,CompiledResume.dispatch,CompiledResume.anchor,
-        CompiledResume.Call.interpret,HeightResume.resume,active]
-  | true =>
-    cases found : s.slots (TipWindow.sat s.tip.height 1) with
-    | none => simp [CompiledResume.observe,CompiledResume.dispatch,CompiledResume.anchor,
-        CompiledResume.Call.interpret,HeightResume.resume,HeightResume.enter,found]
-    | some slot =>
-      cases slot with
-      | pending => simp [CompiledResume.observe,CompiledResume.dispatch,CompiledResume.anchor,
-          CompiledResume.Call.interpret,HeightResume.resume,HeightResume.enter,found]
-      | ready c =>
-        simp [CompiledResume.observe,CompiledResume.dispatch,CompiledResume.anchor,
-          CompiledResume.Call.interpret,HeightResume.resume,found,outcome_eq _ _ _ _ room (size c found)]
-
 /-- All due records are checked before the signing key can consume its own. -/
 theorem take_selected (ks : List Key) (h : UInt64) (m : Me) (k : Key) (r : Record)
     (checkTip : Record → Bool) (signs : m.signs = true)
@@ -550,7 +584,7 @@ theorem take_selected (ks : List Key) (h : UInt64) (m : Me) (k : Key) (r : Recor
     takeRestore ks (some m) false h checkTip =
       ((pruneKeys ks h).set m.slot {k with restore := none}, false, some r) := by
   have checked := List.all_eq_true.mpr allGood
-  simp [takeRestore,checked,signs,atSlot,atHeight]
+  simp [takeRestore,checked,Option.filter_some,signs,atSlot,atHeight]
 
 theorem take_refused (ks : List Key) (h : UInt64) (m : Option Me) (aw : Bool) (r : Record)
     (checkTip : Record → Bool) (due : r ∈ dueRecords (pruneKeys ks h) h)
@@ -622,5 +656,58 @@ theorem fresh_and_restored_example :
       (beforeTail j sampleConfig 1)).2 =
         [Sum.inr .wantLock,Sum.inr .propose,Sum.inr .tryCommit] := by
   exact ⟨rfl,rfl,rfl⟩
+
+end Sumeragi.CompiledEnter
+
+namespace Sumeragi.CompiledEnter
+
+def configured (ks : List Key) : List (Nat × Nat × UInt64 × Bool) :=
+  (ks.zipIdx.filter (fun (k, _) => k.configured)).map
+    fun (k,i) => (i,k.pk,k.abstain,!k.unanchored)
+
+/-- The observer can retain a local committee index, but gets no fresh
+signing record. A signer maps the configured position back to the raw key
+slot. A conflict clears both projections and requests the fault. -/
+theorem select_eq (ks : List Key) (cs : List Nat) (h : UInt64) :
+    let rows := configured ks
+    selectKeys choose ks cs h =
+      match classify h (candidates cs (rows.map fun (_, triple) => triple) 0) with
+      | .observer =>
+        let first := rows.findSome? (fun (slot, pk, _, _) =>
+          (cs.idxOf? pk).map fun j => (slot,j))
+        (first.map (fun (s, j) => ⟨s,j,false⟩),none,false)
+      | .key slot member =>
+        let raw := (rows[slot]?.map fun (s, _) => s).getD slot
+        (some ⟨raw,member,true⟩,ks[raw]?.map Key.pk,false)
+      | .conflict => (none,none,true) := by
+  let rows := configured ks
+  let triples := rows.map fun (_, triple) => triple
+  let first := rows.findSome? (fun (slot, pk, _, _) =>
+    (cs.idxOf? pk).map fun j => (slot,j))
+  let observed (p : Option (Nat × Nat)) := p.map (fun (s,j) => Me.mk s j false)
+  let raw (slot : Nat) := (rows[slot]?.map fun (s, _) => s).getD slot
+  let fresh (m : Option Me) :=
+    (((m.filter Me.signs).bind fun x => ks[x.slot]?).map Key.pk).map id
+  have noFresh (p : Option (Nat × Nat)) : fresh (observed p) = none := by
+    cases p with
+    | none => rfl
+    | some p => rcases p with ⟨_, _⟩; rfl
+  have keyFresh (s j : Nat) : fresh (some ⟨s,j,true⟩) = ks[s]?.map Key.pk := by
+    change (ks[s]?.map Key.pk).map id = ks[s]?.map Key.pk
+    cases ks[s]? <;> rfl
+  let body : Choice → Option Me × Option Nat × Bool := fun
+    | .observer => (observed first, fresh (observed first), false)
+    | .key s j => (some ⟨raw s,j,true⟩, fresh (some ⟨raw s,j,true⟩), false)
+    | .conflict => (none,none,true)
+  let result : Choice → Option Me × Option Nat × Bool := fun
+    | .observer => (observed first, none, false)
+    | .key s j => (some ⟨raw s,j,true⟩, ks[raw s]?.map Key.pk, false)
+    | .conflict => (none,none,true)
+  change body (choose triples cs h) = result (classify h (candidates cs triples 0))
+  rw [choose_eq]
+  cases classify h (candidates cs triples 0) with
+  | conflict => rfl
+  | key s j => exact congrArg (fun v => (some (Me.mk (raw s) j true),v,false)) (keyFresh (raw s) j)
+  | observer => exact congrArg (fun v => (observed first,v,false)) (noFresh first)
 
 end Sumeragi.CompiledEnter

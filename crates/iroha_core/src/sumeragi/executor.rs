@@ -1096,44 +1096,57 @@ impl SignatureDecodeAttempt {
         {
             self.decoded = None;
         }
-        if self.decoded.is_none() {
-            self.decoded = Some(payload::decode_prepared(source, &mut self.decoder)?);
-        }
-        let original = self.decoded.as_ref().expect("completed original decode");
-        // This rechecks the original address, length, whole-wire hash and pool, without
-        // reentering the canonical field walker or issuing new decode counters.
-        let original_control = self
-            .decoder
-            .retains_signature_custody(source, original)
-            .map_err(|error| payload::PayloadError::SignatureCustodyInvariant(error.to_string()))?;
-        // HC131 mutates only this physical-control obligation. The same source,
-        // pool, canonical wire and current authority checks remain mandatory.
-        if (!cfg!(all(test, sumeragi_core_mutation = "HC131")) && !original_control)
-            || !original.signatures_admitted_to(budget)
-        {
-            return Err(payload::PayloadError::SignatureCustodyInvariant(
-                "completed proposal lost its original signature custody".into(),
-            ));
-        }
-        let original_actions = self
-            .decoder
-            .retains_npos_penalty_action_custody(source, original)
-            .map_err(|error| payload::PayloadError::SignatureCustodyInvariant(error.to_string()))?;
-        if !cfg!(all(test, sumeragi_core_mutation = "HC458")) && !original_actions {
-            return Err(payload::PayloadError::SignatureCustodyInvariant(
-                "completed proposal lost its original penalty-action custody".into(),
-            ));
-        }
-        let original_parent = self
-            .decoder
-            .retains_parent_service_custody(source, original)
-            .map_err(|error| payload::PayloadError::SignatureCustodyInvariant(error.to_string()))?;
-        if !cfg!(all(test, sumeragi_core_mutation = "HC460")) && !original_parent {
-            return Err(payload::PayloadError::SignatureCustodyInvariant(
-                "completed proposal lost its original parent-QC custody".into(),
-            ));
-        }
-        Ok(original)
+        let decoder = &mut self.decoder;
+        let decoded = &mut self.decoded;
+        // One immutable borrow of the original input: the decode and the three custody
+        // checks share one whole-input digest; each still checks pool, address and span.
+        iroha_data_model::block::PreparedSignedBlockSignaturesDecode::with_input_borrow(
+            source,
+            || -> Result<(), payload::PayloadError> {
+                if decoded.is_none() {
+                    *decoded = Some(payload::decode_prepared(source, decoder)?);
+                }
+                let original = decoded.as_ref().expect("completed original decode");
+                // This rechecks the original address, length, whole-wire hash and pool, without
+                // reentering the canonical field walker or issuing new decode counters.
+                let original_control = decoder
+                    .retains_signature_custody(source, original)
+                    .map_err(|error| {
+                        payload::PayloadError::SignatureCustodyInvariant(error.to_string())
+                    })?;
+                // HC131 mutates only this physical-control obligation. The same source,
+                // pool, canonical wire and current authority checks remain mandatory.
+                if (!cfg!(all(test, sumeragi_core_mutation = "HC131")) && !original_control)
+                    || !original.signatures_admitted_to(budget)
+                {
+                    return Err(payload::PayloadError::SignatureCustodyInvariant(
+                        "completed proposal lost its original signature custody".into(),
+                    ));
+                }
+                let original_actions = decoder
+                    .retains_npos_penalty_action_custody(source, original)
+                    .map_err(|error| {
+                        payload::PayloadError::SignatureCustodyInvariant(error.to_string())
+                    })?;
+                if !cfg!(all(test, sumeragi_core_mutation = "HC458")) && !original_actions {
+                    return Err(payload::PayloadError::SignatureCustodyInvariant(
+                        "completed proposal lost its original penalty-action custody".into(),
+                    ));
+                }
+                let original_parent = decoder
+                    .retains_parent_service_custody(source, original)
+                    .map_err(|error| {
+                        payload::PayloadError::SignatureCustodyInvariant(error.to_string())
+                    })?;
+                if !cfg!(all(test, sumeragi_core_mutation = "HC460")) && !original_parent {
+                    return Err(payload::PayloadError::SignatureCustodyInvariant(
+                        "completed proposal lost its original parent-QC custody".into(),
+                    ));
+                }
+                Ok(())
+            },
+        )?;
+        Ok(self.decoded.as_ref().expect("completed original decode"))
     }
 
     /// Recover only the actual block returned by the consuming production validator.
@@ -2156,6 +2169,11 @@ impl<'s> Worker<'s> {
                 }
                 Err(error) => return Err(parent_service_preparation_error(error)),
             }
+            // Successor authentication reads the same parent frame; it adopts the body decoded
+            // here rather than reading and decoding that frame a second time.
+            attempt
+                .successor_context
+                .adopt_parent(&attempt.parent_service);
         }
         let due_work_max_lag_ms = original_view
             .world()
@@ -3256,9 +3274,8 @@ impl<'s> Worker<'s> {
                     "original witness disappeared before publication".into(),
                 )
             })?;
-            let (valid, preimage) =
-                WitnessedBlock::verify(&mut live.phase, overlay, witness.wire())
-                    .map_err(PublicationError::Retryable)?;
+            let (valid, preimage) = WitnessedBlock::verify(&mut live.phase, overlay, witness)
+                .map_err(PublicationError::Retryable)?;
             live.phase = PublicationPhase::EncodingCertificate {
                 valid,
                 preimage,
@@ -3529,16 +3546,13 @@ impl<'s> Worker<'s> {
                 },
                 parent: Some((live.header.parent_hash, live.header.parent_result)),
             };
-            overlay.authorize_sumeragi_output_publication(
+            overlay.authorize_captured_output_publication(
                 committed,
-                live.witness
-                    .as_ref()
-                    .ok_or_else(|| {
-                        PublicationError::RecoveryRequired(
-                            "original witness disappeared before publication".into(),
-                        )
-                    })?
-                    .wire(),
+                live.witness.as_ref().ok_or_else(|| {
+                    PublicationError::RecoveryRequired(
+                        "original witness disappeared before publication".into(),
+                    )
+                })?,
                 certificate,
                 native_execution,
                 self.context.staging.appended_identity(staged),

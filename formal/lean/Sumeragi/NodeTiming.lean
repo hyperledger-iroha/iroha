@@ -93,7 +93,7 @@ theorem Serviced.frequent {ts n} (s : Serviced ts n) :
   exact ⟨i,lo,by omega,free⟩
 
 variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
-  {f : VoteAuthentication.Formation h d} {s : Site f} {a : Available s}
+  {f : VoteOrigin.Formation h d} {s : Site f} {a : Available s}
   {p : AtSite s} {x : NativeApply.Session}
 
 /-- The actual selected notice identifies the completion and the dispatch turn. -/

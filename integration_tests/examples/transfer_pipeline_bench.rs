@@ -1,0 +1,2033 @@
+//! In-process CPU-time pipeline benchmark: one validator's work per phase on full blocks of
+//! independently signed, fee-paying asset transfers.
+//!
+//! The benchmark drives the real Core path through `CertifiedTestChain`: an original signed
+//! genesis with the `20k-transfers` block limits (2,048 network inputs, 100 ms cadence) and the
+//! paid benchmark's fee policy (one unit of the canonical fee asset, burned), 128 funded payers,
+//! and for each block: stateless admission, the production payload assembler, native RS16
+//! availability authoring, the native `StateExecutor` thread, commit-certificate preparation,
+//! durable Kura append and State publication. The only shortcut is the certificate: the fixture
+//! signs the three Commit votes with the committee's keys instead of running Core rounds.
+//!
+//! Each phase reports wall time, calling-thread CPU, process CPU and per-thread CPU (macOS),
+//! per block and per transfer, as a human table and as `JSON {...}` lines. Every block is
+//! verified after timing (inputs, signatures, paid receipts, readback through canonical
+//! history, wire round trip, every balance and the fee supply), so a broken path cannot report
+//! a number. See `specs/sumeragi_localnet_throughput.md`, "In-process pipeline benchmark".
+//!
+//! Build (release; together with `iroha3d` so feature unification matches the node):
+//! `cargo build --release -p irohad --bin iroha3d -p integration_tests --example transfer_pipeline_bench`
+//! Run: `target/release/examples/transfer_pipeline_bench --help`.
+
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    clippy::doc_markdown,
+    clippy::struct_field_names
+)]
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{File, OpenOptions},
+    io::{BufRead as _, BufReader, Write as _},
+    num::{NonZeroU32, NonZeroU64},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    time::{Duration, Instant},
+};
+
+use iroha_core::{
+    state::{StateReadOnly as _, World, WorldReadOnly as _},
+    sumeragi::{
+        payload::{self, Assembly},
+        test_chain::{CertifiedTestChain, Signers, TestChainConfig},
+    },
+    tx::AcceptedTransaction,
+};
+use iroha_crypto::{Algorithm, KeyPair};
+use iroha_data_model::{
+    account::{Account, AccountAdmissionPolicy, AccountId},
+    asset::{AssetBalancePolicy, AssetDefinition, AssetDefinitionId, AssetId},
+    block::consensus::NexusFeeSettlementV1,
+    domain::Domain,
+    isi::{InstructionBox, Mint, Register, Transfer},
+    nexus::FeeDebitSource,
+    parameter::{Parameter, system::BlockParameters},
+    transaction::{
+        FeeChargeKind, FeeChargeLimit, FeePaymentIntent, SignedTransaction, TransactionBuilder,
+        TransactionEntrypoint,
+    },
+};
+use iroha_model_base::domain::DomainId;
+use iroha_primitives::{numeric::Quantity, time::TimeSource};
+use iroha_sumeragi::types::{ControlWitness, Hash32};
+use norito::json::{Map, Value};
+
+/// Output schema version of the `JSON` lines.
+const SCHEMA: u64 = 1;
+/// Payers of the qualification workloads (`transfer_throughput.rs`).
+const DEFAULT_PAYERS: usize = 128;
+/// Signed cadence of the `20k-transfers` profile.
+const CADENCE_MS: u64 = BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS;
+/// Genesis creation time of the fixture chain.
+const GENESIS_MS: u64 = 10_000;
+/// Principal and fee units minted to every payer at genesis.
+const PAYER_FUNDS: u32 = 1_000_000_000;
+/// Per-transfer budget at 20,000 transfers/s for one serial validator (µs).
+const BUDGET_US_PER_TRANSFER: f64 = 50.0;
+/// Major faults (page-ins) per block from which a block is flagged as `PAGING`: its CPU times
+/// may be inflated by swap-in work.
+const MAJOR_FAULT_FLAG: u64 = 100;
+
+/// Phases in execution order. `qc_probe`, `prepare_repeat`, `async_tail` and `readback` are
+/// measurement aids (see the specification section); the others are pipeline work.
+const PHASES: [&str; 11] = [
+    "qc_probe",
+    "admission",
+    "assemble",
+    "availability",
+    "execute",
+    "prepare",
+    "append",
+    "prepare_repeat",
+    "publish",
+    "async_tail",
+    "readback",
+];
+
+/// Derived quantities (process CPU and wall, same units as phases).
+const DERIVED: [&str; 6] = [
+    "prepare_net",
+    "publish_worker",
+    "V_build_to_certificate",
+    "D_post_certificate",
+    "block_path",
+    "admission_plus_block_path",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Workload {
+    Disjoint,
+    Shared,
+}
+
+impl Workload {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Disjoint => "disjoint",
+            Self::Shared => "shared",
+        }
+    }
+}
+
+struct Options {
+    sizes: Vec<usize>,
+    workloads: Vec<Workload>,
+    reps: usize,
+    warmup_size: usize,
+    payers: usize,
+    json: Option<PathBuf>,
+    label: String,
+    threads: bool,
+    settle_max_ms: u64,
+    sample_dir: Option<PathBuf>,
+    sample_phases: Vec<String>,
+    sample_size: usize,
+    sample_interval_ms: u64,
+}
+
+const USAGE: &str = "\
+transfer_pipeline_bench: in-process per-phase CPU of one validator on paid-transfer blocks
+
+OPTIONS
+  --sizes LIST          block sizes (signed transfers), default 1,64,512,2048 (max 2048)
+  --workloads LIST      disjoint,shared (default both)
+  --reps N              measured blocks per (size, workload), default 3
+  --warmup N            unmeasured warm-up block size per workload, default 512 (0: none)
+  --payers N            funded payers, default 128 (qualification shape)
+  --json PATH           append one JSON object per block and the summary to PATH
+  --label TEXT          label copied into every JSON line (for A/B runs)
+  --no-threads          skip per-thread CPU snapshots (lower overhead on 1-input blocks)
+  --settle-max-ms N     longest wait for background threads after publication, default 5000
+  --sample-dir DIR      run /usr/bin/sample during selected phases (perturbs timings)
+  --sample-phases LIST  phases to sample, default assemble,availability,execute,prepare,append,publish
+  --sample-size N       sample only blocks of this size, default 2048
+  --sample-interval-ms N  sampler interval, default 10
+";
+
+/// Parse command-line flags (without the program name); `--help` prints usage and exits.
+fn parse_options(mut args: impl Iterator<Item = String>) -> Options {
+    let mut options = Options {
+        sizes: vec![1, 64, 512, 2048],
+        workloads: vec![Workload::Disjoint, Workload::Shared],
+        reps: 3,
+        warmup_size: 512,
+        payers: DEFAULT_PAYERS,
+        json: None,
+        label: String::new(),
+        threads: true,
+        settle_max_ms: 5_000,
+        sample_dir: None,
+        sample_phases: [
+            "assemble",
+            "availability",
+            "execute",
+            "prepare",
+            "append",
+            "publish",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        sample_size: 2048,
+        sample_interval_ms: 10,
+    };
+    let number = |value: Option<String>, flag: &str| -> usize {
+        value
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("{flag} needs a non-negative integer"))
+    };
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--help" | "-h" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            "--sizes" => {
+                options.sizes = args
+                    .next()
+                    .expect("--sizes LIST")
+                    .split(',')
+                    .map(|s| s.trim().parse().expect("block size"))
+                    .collect();
+            }
+            "--workloads" => {
+                options.workloads = args
+                    .next()
+                    .expect("--workloads LIST")
+                    .split(',')
+                    .map(|s| match s.trim() {
+                        "disjoint" => Workload::Disjoint,
+                        "shared" => Workload::Shared,
+                        other => panic!("unknown workload {other}"),
+                    })
+                    .collect();
+            }
+            "--reps" => options.reps = number(args.next(), "--reps"),
+            "--warmup" => options.warmup_size = number(args.next(), "--warmup"),
+            "--payers" => options.payers = number(args.next(), "--payers"),
+            "--json" => options.json = Some(PathBuf::from(args.next().expect("--json PATH"))),
+            "--label" => options.label = args.next().expect("--label TEXT"),
+            "--no-threads" => options.threads = false,
+            "--settle-max-ms" => {
+                options.settle_max_ms = number(args.next(), "--settle-max-ms") as u64;
+            }
+            "--sample-dir" => {
+                options.sample_dir = Some(PathBuf::from(args.next().expect("--sample-dir DIR")));
+            }
+            "--sample-phases" => {
+                options.sample_phases = args
+                    .next()
+                    .expect("--sample-phases LIST")
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .collect();
+            }
+            "--sample-size" => options.sample_size = number(args.next(), "--sample-size"),
+            "--sample-interval-ms" => {
+                options.sample_interval_ms = number(args.next(), "--sample-interval-ms") as u64;
+            }
+            other => panic!("unknown option {other}\n{USAGE}"),
+        }
+    }
+    let limit = BlockParameters::TRANSFER_BENCHMARK_INPUTS.get() as usize;
+    assert!(
+        options
+            .sizes
+            .iter()
+            .chain([&options.warmup_size])
+            .all(|n| *n <= limit),
+        "block sizes are limited to the signed {limit} inputs"
+    );
+    assert!(
+        options.sizes.iter().all(|n| *n > 0),
+        "block sizes must be positive"
+    );
+    assert!(options.payers >= 2, "at least two payers");
+    assert!(options.reps > 0, "at least one measured repetition");
+    options
+}
+
+// ---------------------------------------------------------------------------------------------
+// CPU clocks and per-thread accounting.
+
+/// One thread's cumulative CPU at a mark.
+#[derive(Clone, Debug)]
+struct ThreadCpu {
+    id: u64,
+    name: String,
+    cpu_ns: u64,
+    running: bool,
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)] // Mach thread inspection and POSIX clocks have no safe std equivalent.
+mod clocks {
+    use super::ThreadCpu;
+
+    unsafe extern "C" {
+        fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> i32;
+    }
+
+    fn clock_ns(clock: libc::clockid_t) -> u64 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid out pointer for the duration of the call.
+        let rc = unsafe { libc::clock_gettime(clock, &raw mut ts) };
+        assert_eq!(rc, 0, "clock_gettime");
+        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    }
+
+    pub fn available() -> bool {
+        true
+    }
+
+    pub fn thread_ns() -> u64 {
+        clock_ns(libc::CLOCK_THREAD_CPUTIME_ID)
+    }
+
+    pub fn process_ns() -> u64 {
+        clock_ns(libc::CLOCK_PROCESS_CPUTIME_ID)
+    }
+
+    pub fn current_thread_id() -> u64 {
+        let mut id = 0_u64;
+        // SAFETY: a null thread selects the calling thread; `id` is a valid out pointer.
+        let rc = unsafe { libc::pthread_threadid_np(0, &raw mut id) };
+        assert_eq!(rc, 0, "pthread_threadid_np");
+        id
+    }
+
+    pub fn load_average() -> [f64; 3] {
+        let mut load = [0.0_f64; 3];
+        // SAFETY: `load` has room for the three requested samples.
+        let n = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+        if n != 3 {
+            return [f64::NAN; 3];
+        }
+        load
+    }
+
+    pub fn max_rss_bytes() -> u64 {
+        // SAFETY: `usage` is a valid out pointer; zeroed rusage is a valid initial value.
+        unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) != 0 {
+                return 0;
+            }
+            usage.ru_maxrss as u64
+        }
+    }
+
+    /// Cumulative (major, minor) page faults of this process. Major faults needed I/O, which
+    /// on a swapping host includes page-ins that inflate CPU time.
+    pub fn faults() -> (u64, u64) {
+        // SAFETY: `usage` is a valid out pointer; zeroed rusage is a valid initial value.
+        unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) != 0 {
+                return (0, 0);
+            }
+            (usage.ru_majflt as u64, usage.ru_minflt as u64)
+        }
+    }
+
+    /// Host swap in use (MiB), from `vm.swapusage`.
+    pub fn swap_used_mib() -> f64 {
+        // SAFETY: the out buffer is a correctly sized `xsw_usage`; the name is NUL-terminated.
+        unsafe {
+            let mut usage: libc::xsw_usage = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::xsw_usage>();
+            if libc::sysctlbyname(
+                c"vm.swapusage".as_ptr(),
+                (&raw mut usage).cast(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            ) != 0
+            {
+                return f64::NAN;
+            }
+            usage.xsu_used as f64 / (1024.0 * 1024.0)
+        }
+    }
+
+    /// System-wide free memory percentage (`memory_pressure`'s figure,
+    /// `kern.memorystatus_level`).
+    pub fn memory_free_percent() -> f64 {
+        // SAFETY: the out buffer is a correctly sized `c_int`; the name is NUL-terminated.
+        unsafe {
+            let mut level: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>();
+            if libc::sysctlbyname(
+                c"kern.memorystatus_level".as_ptr(),
+                (&raw mut level).cast(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            ) != 0
+            {
+                return f64::NAN;
+            }
+            f64::from(level)
+        }
+    }
+
+    /// Cumulative user+system CPU, name and run state of every thread in this task.
+    pub fn threads() -> Vec<ThreadCpu> {
+        let mut out = Vec::new();
+        // SAFETY: Mach calls receive valid out pointers; every returned thread send right and
+        // the returned array are released exactly once below.
+        unsafe {
+            #[allow(deprecated)] // `mach2` is not a dependency; libc's binding is the same call.
+            let task = libc::mach_task_self();
+            let mut list: libc::thread_act_array_t = std::ptr::null_mut();
+            let mut count: libc::mach_msg_type_number_t = 0;
+            if libc::task_threads(task, &raw mut list, &raw mut count) != libc::KERN_SUCCESS {
+                return out;
+            }
+            let threads = std::slice::from_raw_parts(list, count as usize);
+            for &thread in threads {
+                let mut ident: libc::thread_identifier_info = std::mem::zeroed();
+                let mut ident_count = libc::THREAD_IDENTIFIER_INFO_COUNT;
+                let ident_ok = libc::thread_info(
+                    thread,
+                    libc::THREAD_IDENTIFIER_INFO as libc::thread_flavor_t,
+                    (&raw mut ident).cast(),
+                    &raw mut ident_count,
+                ) == libc::KERN_SUCCESS;
+                let mut extended: libc::thread_extended_info = std::mem::zeroed();
+                let mut extended_count = libc::THREAD_EXTENDED_INFO_COUNT;
+                let extended_ok = libc::thread_info(
+                    thread,
+                    libc::THREAD_EXTENDED_INFO as libc::thread_flavor_t,
+                    (&raw mut extended).cast(),
+                    &raw mut extended_count,
+                ) == libc::KERN_SUCCESS;
+                if ident_ok && extended_ok {
+                    let name = std::ffi::CStr::from_ptr(extended.pth_name.as_ptr())
+                        .to_string_lossy()
+                        .into_owned();
+                    out.push(ThreadCpu {
+                        id: ident.thread_id,
+                        name: if name.is_empty() {
+                            "(unnamed)".to_owned()
+                        } else {
+                            name
+                        },
+                        cpu_ns: extended
+                            .pth_user_time
+                            .saturating_add(extended.pth_system_time),
+                        // TH_STATE_RUNNING: running or runnable.
+                        running: extended.pth_run_state == 1,
+                    });
+                }
+                mach_port_deallocate(task, thread);
+            }
+            libc::vm_deallocate(
+                task,
+                list as libc::vm_address_t,
+                std::mem::size_of_val(threads) as libc::vm_size_t,
+            );
+        }
+        out
+    }
+
+    /// Ask a sampler child to stop and write its report.
+    pub fn interrupt(pid: u32) {
+        // SAFETY: plain signal delivery to our own child process.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGINT);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod clocks {
+    //! Portable stub: CPU clocks are reported as unavailable (wall time only).
+    use super::ThreadCpu;
+    pub fn available() -> bool {
+        false
+    }
+    pub fn thread_ns() -> u64 {
+        0
+    }
+    pub fn process_ns() -> u64 {
+        0
+    }
+    pub fn current_thread_id() -> u64 {
+        0
+    }
+    pub fn load_average() -> [f64; 3] {
+        [f64::NAN; 3]
+    }
+    pub fn max_rss_bytes() -> u64 {
+        0
+    }
+    pub fn faults() -> (u64, u64) {
+        (0, 0)
+    }
+    pub fn swap_used_mib() -> f64 {
+        f64::NAN
+    }
+    pub fn memory_free_percent() -> f64 {
+        f64::NAN
+    }
+    pub fn threads() -> Vec<ThreadCpu> {
+        Vec::new()
+    }
+    pub fn interrupt(_pid: u32) {}
+}
+
+/// Clock readings at a phase boundary.
+struct Mark {
+    wall: Instant,
+    thread_ns: u64,
+    process_ns: u64,
+    major_faults: u64,
+    minor_faults: u64,
+    threads: Vec<ThreadCpu>,
+}
+
+fn mark(with_threads: bool) -> Mark {
+    let wall = Instant::now();
+    let thread_ns = clocks::thread_ns();
+    let process_ns = clocks::process_ns();
+    let (major_faults, minor_faults) = clocks::faults();
+    let threads = if with_threads {
+        clocks::threads()
+    } else {
+        Vec::new()
+    };
+    Mark {
+        wall,
+        thread_ns,
+        process_ns,
+        major_faults,
+        minor_faults,
+        threads,
+    }
+}
+
+/// One phase measurement.
+#[derive(Clone, Debug, Default)]
+struct PhaseSample {
+    wall_ms: f64,
+    thread_cpu_ms: f64,
+    process_cpu_ms: f64,
+    max_thread_cpu_ms: f64,
+    max_thread: String,
+    /// Process page faults that needed I/O (page-ins) and that did not.
+    major_faults: u64,
+    minor_faults: u64,
+    /// CPU per thread name (summed over threads sharing the name), descending.
+    by_name: Vec<(String, f64, usize)>,
+}
+
+fn ms(ns: u64) -> f64 {
+    ns as f64 / 1e6
+}
+
+fn phase(a: &Mark, b: &Mark) -> PhaseSample {
+    let before: HashMap<u64, u64> = a.threads.iter().map(|t| (t.id, t.cpu_ns)).collect();
+    let mut grouped: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    let mut max = (0.0_f64, String::new());
+    for thread in &b.threads {
+        let delta = thread
+            .cpu_ns
+            .saturating_sub(before.get(&thread.id).copied().unwrap_or(0));
+        if delta == 0 {
+            continue;
+        }
+        let delta = ms(delta);
+        let entry = grouped.entry(thread.name.clone()).or_insert((0.0, 0));
+        entry.0 += delta;
+        entry.1 += 1;
+        if delta > max.0 {
+            max = (delta, thread.name.clone());
+        }
+    }
+    let mut by_name: Vec<_> = grouped
+        .into_iter()
+        .map(|(name, (cpu, count))| (name, cpu, count))
+        .collect();
+    by_name.sort_by(|x, y| y.1.total_cmp(&x.1));
+    PhaseSample {
+        wall_ms: (b.wall - a.wall).as_secs_f64() * 1e3,
+        thread_cpu_ms: ms(b.thread_ns.saturating_sub(a.thread_ns)),
+        process_cpu_ms: ms(b.process_ns.saturating_sub(a.process_ns)),
+        max_thread_cpu_ms: max.0,
+        max_thread: max.1,
+        major_faults: b.major_faults.saturating_sub(a.major_faults),
+        minor_faults: b.minor_faults.saturating_sub(a.minor_faults),
+        by_name,
+    }
+}
+
+/// Wait until no thread other than the caller is runnable (three consecutive 5 ms polls), or
+/// until `max_ms`. Returns whether the process went quiet.
+fn settle(max_ms: u64) -> bool {
+    if !clocks::available() {
+        std::thread::sleep(Duration::from_millis(50));
+        return false;
+    }
+    let me = clocks::current_thread_id();
+    let deadline = Instant::now() + Duration::from_millis(max_ms);
+    let mut quiet = 0;
+    while Instant::now() < deadline {
+        let busy = clocks::threads()
+            .iter()
+            .any(|thread| thread.id != me && thread.running);
+        quiet = if busy { 0 } else { quiet + 1 };
+        if quiet >= 3 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Optional `sample` profiling of selected phases.
+
+struct Sampler {
+    child: Child,
+    path: PathBuf,
+    /// The lines `sample` prints after its first one.
+    progress: Receiver<String>,
+}
+
+/// How long `stop_sampler` waits for `sample` to acknowledge one interrupt before repeating it.
+const SAMPLER_ACKNOWLEDGEMENT_WAIT: Duration = Duration::from_millis(200);
+
+/// Whether a line printed by `sample` says it has stopped sampling and is writing its report.
+fn sampler_acknowledged(line: &str) -> bool {
+    line.contains("[Interrupted]") || line.trim_start().starts_with("Sampling completed")
+}
+
+fn start_sampler(dir: &std::path::Path, name: &str, interval_ms: u64) -> Option<Sampler> {
+    std::fs::create_dir_all(dir).expect("sample directory");
+    let path = dir.join(format!("{name}.sample.txt"));
+    let mut child = Command::new("/usr/bin/sample")
+        .arg(std::process::id().to_string())
+        .arg("3600")
+        .arg(interval_ms.to_string())
+        .arg("-mayDie")
+        .arg("-file")
+        .arg(&path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // `sample` prints "Sampling process ..." once it is attached.
+    let mut line = String::new();
+    let stdout = child.stdout.take()?;
+    let mut reader = BufReader::new(stdout);
+    let _ = reader.read_line(&mut line);
+    let (lines, progress) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut next = String::new();
+        while reader.read_line(&mut next).unwrap_or(0) > 0 {
+            // The receiver is gone once the sampler was stopped; keep draining the pipe.
+            let _ = lines.send(std::mem::take(&mut next));
+        }
+    });
+    Some(Sampler {
+        child,
+        path,
+        progress,
+    })
+}
+
+/// Stop `sample` and wait until it has written its report.
+///
+/// `sample` prints that it is sampling before it installs its interrupt handler, so an interrupt
+/// sent at the end of a phase that finishes before `sample` is ready (a few milliseconds when the
+/// host is quiet, more than a second under heavy load) is lost, and the sampler would then run for
+/// its full hour while this process waits. The interrupt is repeated until `sample` says it
+/// stopped sampling (or exits); a repeat is never sent once it acknowledged, because a second
+/// interrupt while it writes the report could cut the report short.
+fn stop_sampler(mut sampler: Sampler) -> PathBuf {
+    'interrupt: loop {
+        clocks::interrupt(sampler.child.id());
+        let deadline = Instant::now() + SAMPLER_ACKNOWLEDGEMENT_WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match sampler.progress.recv_timeout(left) {
+                Ok(line) if sampler_acknowledged(&line) => break 'interrupt,
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue 'interrupt,
+                Err(RecvTimeoutError::Disconnected) => break 'interrupt,
+            }
+        }
+    }
+    let _ = sampler.child.wait();
+    sampler.path
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixture: genesis, payers and signed transfers.
+
+fn principal() -> AssetDefinitionId {
+    AssetDefinitionId::derive_from_components(
+        DomainId::try_new("nativepayment", "universal").expect("benchmark domain"),
+        "principal".parse().expect("principal name"),
+    )
+}
+
+fn fee_asset() -> AssetDefinitionId {
+    AssetDefinitionId::parse_address_literal(
+        &iroha_config::parameters::defaults::nexus::fees::fee_asset_id(),
+    )
+    .expect("canonical fee asset")
+}
+
+struct Pair {
+    payer: AccountId,
+    signer: KeyPair,
+    payee: AccountId,
+}
+
+fn pairs(count: usize) -> Vec<Pair> {
+    (0..count)
+        .map(|i| {
+            // Same seeds as the four-validator benchmark (`transfer_throughput.rs`).
+            let signer = KeyPair::try_from_seed(
+                format!("transfer-benchmark/payer/{i}").into_bytes(),
+                Algorithm::Ed25519,
+            )
+            .expect("payer key");
+            let payee = KeyPair::try_from_seed(
+                format!("transfer-benchmark/payee/{i}").into_bytes(),
+                Algorithm::Ed25519,
+            )
+            .expect("payee key");
+            Pair {
+                payer: AccountId::new(signer.public_key().clone()),
+                signer,
+                payee: AccountId::new(payee.public_key().clone()),
+            }
+        })
+        .collect()
+}
+
+fn fee_sink() -> AccountId {
+    AccountId::new(
+        KeyPair::from_seed(vec![0xFE; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone(),
+    )
+}
+
+/// The signed genesis of the benchmark: the `20k-transfers` block parameters and cadence, the
+/// paid benchmark's root fee policy, and every payer and payee registered and funded.
+fn genesis_config(pairs: &[Pair]) -> TestChainConfig {
+    let mut config = TestChainConfig::new(World::new(), GENESIS_MS);
+    config.genesis_block_cadence_ms = NonZeroU64::new(CADENCE_MS).expect("cadence");
+    let block = BlockParameters::throughput_benchmark(BlockParameters::TRANSFER_BENCHMARK_INPUTS)
+        .expect("20k-transfers block parameters");
+    config
+        .genesis_parameters
+        .extend(block.parameters().map(Parameter::Block));
+    // Same root fee policy as `native_payment_network::builder`: one unit per transaction.
+    let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+    fees.fee_asset_id = fee_asset();
+    fees.fee_sink_account_id = fee_sink();
+    fees.base_fee = 1_u32.into();
+    fees.per_byte_fee = 0_u32.into();
+    fees.per_instruction_fee = 0_u32.into();
+    fees.per_gas_unit_fee = 0_u32.into();
+    config.genesis_parameters.push(Parameter::Custom(
+        fees.into_custom_parameter().expect("fee policy parameter"),
+    ));
+    // An explicit account registration costs about 33,000 gas, so registering every payer and
+    // payee would exceed the genesis block's gas ceiling. As in the four-validator benchmark
+    // (`transfer_throughput.rs`), accounts are created by their first receipt, here under a
+    // signed quota sized for the one genesis funding transaction. Genesis parameters are
+    // applied by the transaction before the funding instructions.
+    config.genesis_parameters.push(Parameter::Custom(
+        AccountAdmissionPolicy {
+            max_implicit_creations_per_tx: Some(
+                u32::try_from(pairs.len() * 2).expect("benchmark account count"),
+            ),
+            ..AccountAdmissionPolicy::default()
+        }
+        .into_custom_parameter(),
+    ));
+    let mut instructions: Vec<InstructionBox> = vec![
+        Register::domain(Domain::new(
+            DomainId::try_new("nativepayment", "universal").expect("benchmark domain"),
+        ))
+        .into(),
+        Register::asset_definition(AssetDefinition::numeric(
+            principal(),
+            "Payment principal",
+            AssetBalancePolicy::Global,
+            None,
+        ))
+        .into(),
+        Register::asset_definition(AssetDefinition::numeric(
+            fee_asset(),
+            "Canonical payment fee asset",
+            AssetBalancePolicy::Global,
+            None,
+        ))
+        .into(),
+        Register::account(Account::new(fee_sink())).into(),
+    ];
+    for pair in pairs {
+        instructions.push(
+            Mint::asset_quantity(PAYER_FUNDS, AssetId::of(principal(), pair.payer.clone())).into(),
+        );
+        instructions.push(
+            Mint::asset_quantity(PAYER_FUNDS, AssetId::of(fee_asset(), pair.payer.clone())).into(),
+        );
+        // Recipients already hold the principal, as in the funded network benchmark.
+        instructions
+            .push(Mint::asset_quantity(1_u32, AssetId::of(principal(), pair.payee.clone())).into());
+    }
+    config.genesis_instructions = instructions;
+    config
+}
+
+/// Expected State, updated from every verified block.
+struct Ledger {
+    balances: HashMap<AssetId, Quantity>,
+    fee_supply: Quantity,
+    principal_supply: Quantity,
+}
+
+struct Bench {
+    chain: CertifiedTestChain,
+    pairs: Vec<Pair>,
+    ledger: Ledger,
+    nonce: u32,
+    next_payer: usize,
+    options: Options,
+    json: Option<File>,
+    records: Vec<BlockRecord>,
+    mark_overhead_us: f64,
+}
+
+struct BlockRecord {
+    workload: Workload,
+    n: usize,
+    rep: usize,
+    measured: bool,
+    phases: Vec<(&'static str, PhaseSample)>,
+}
+
+impl BlockRecord {
+    fn get(&self, name: &str) -> &PhaseSample {
+        &self
+            .phases
+            .iter()
+            .find(|(n, _)| *n == name)
+            .expect("phase")
+            .1
+    }
+
+    /// (process CPU ms, wall ms) of a phase or derived quantity.
+    fn value(&self, name: &str) -> (f64, f64) {
+        let p = |n: &str| {
+            let s = self.get(n);
+            (s.process_cpu_ms, s.wall_ms)
+        };
+        let add = |a: (f64, f64), b: (f64, f64)| (a.0 + b.0, a.1 + b.1);
+        let sub = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0, a.1 - b.1);
+        match name {
+            "prepare_net" => sub(p("prepare"), p("qc_probe")),
+            "publish_worker" => sub(p("publish"), p("readback")),
+            "V_build_to_certificate" => add(
+                add(p("assemble"), p("availability")),
+                add(p("execute"), p("qc_probe")),
+            ),
+            "D_post_certificate" => add(
+                add(self.value("prepare_net"), p("append")),
+                add(self.value("publish_worker"), p("async_tail")),
+            ),
+            "block_path" => add(
+                self.value("V_build_to_certificate"),
+                self.value("D_post_certificate"),
+            ),
+            "admission_plus_block_path" => add(p("admission"), self.value("block_path")),
+            phase => p(phase),
+        }
+    }
+}
+
+impl Bench {
+    fn start(options: Options) -> Self {
+        let pairs = pairs(options.payers);
+        let config = genesis_config(&pairs);
+        let chain = CertifiedTestChain::start(config)
+            .unwrap_or_else(|failure| panic!("benchmark genesis did not start: {failure:?}"));
+        let mut balances = HashMap::new();
+        for pair in &pairs {
+            balances.insert(
+                AssetId::of(principal(), pair.payer.clone()),
+                Quantity::from(PAYER_FUNDS),
+            );
+            balances.insert(
+                AssetId::of(fee_asset(), pair.payer.clone()),
+                Quantity::from(PAYER_FUNDS),
+            );
+            balances.insert(
+                AssetId::of(principal(), pair.payee.clone()),
+                Quantity::from(1_u32),
+            );
+        }
+        let (fee_supply, principal_supply) = {
+            let view = chain.state().view();
+            (
+                view.world()
+                    .asset_total_amount(&fee_asset())
+                    .expect("fee supply"),
+                view.world()
+                    .asset_total_amount(&principal())
+                    .expect("principal supply"),
+            )
+        };
+        let json = options.json.as_ref().map(|path| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .expect("open --json output")
+        });
+        let overhead = {
+            let a = mark(options.threads);
+            let mut last = a.wall;
+            for _ in 0..20 {
+                last = mark(options.threads).wall;
+            }
+            (last - a.wall).as_secs_f64() * 1e6 / 20.0
+        };
+        let mut bench = Self {
+            chain,
+            pairs,
+            ledger: Ledger {
+                balances,
+                fee_supply,
+                principal_supply,
+            },
+            nonce: 0,
+            next_payer: 0,
+            options,
+            json,
+            records: Vec::new(),
+            mark_overhead_us: overhead,
+        };
+        bench.verify_ledger();
+        bench
+    }
+
+    fn sign_block(
+        &mut self,
+        workload: Workload,
+        n: usize,
+        created: Duration,
+    ) -> Vec<SignedTransaction> {
+        let network_id = self.chain.network_id();
+        let fee = FeePaymentIntent::authority(
+            vec![FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                fee_asset(),
+                Quantity::one(),
+            )],
+            None,
+        );
+        let principal = principal();
+        (0..n)
+            .map(|_| {
+                let pair = &self.pairs[self.next_payer % self.pairs.len()];
+                self.next_payer += 1;
+                self.nonce += 1;
+                let payee = match workload {
+                    Workload::Disjoint => &pair.payee,
+                    Workload::Shared => &self.pairs[0].payee,
+                };
+                let mut tx = TransactionBuilder::new(network_id, pair.payer.clone(), fee.clone())
+                    .with_instructions([Transfer::asset_quantity(
+                        AssetId::of(principal.clone(), pair.payer.clone()),
+                        1_u32,
+                        payee.clone(),
+                    )]);
+                tx.set_nonce(NonZeroU32::new(self.nonce).expect("nonce"));
+                tx.set_creation_time(created);
+                tx.set_ttl(Duration::from_secs(3600));
+                tx.sign(pair.signer.private_key())
+            })
+            .collect()
+    }
+
+    fn sampled(&self, n: usize, measured: bool, phase: &str) -> bool {
+        measured
+            && self.options.sample_dir.is_some()
+            && n == self.options.sample_size
+            && self.options.sample_phases.iter().any(|p| p == phase)
+    }
+
+    /// Build, execute, certify, append and publish one block of `n` signed transfers, timing
+    /// every phase, then verify it (untimed).
+    fn run_block(&mut self, workload: Workload, n: usize, rep: usize, measured: bool) {
+        let threads = self.options.threads;
+        let settle_max = self.options.settle_max_ms;
+        let height = self.chain.height() + 1;
+        let parent_time = self
+            .chain
+            .committed(self.chain.height())
+            .block()
+            .header()
+            .creation_time();
+        let block_time = parent_time + Duration::from_millis(CADENCE_MS);
+        let txs = self.sign_block(workload, n, block_time - Duration::from_millis(1));
+        let admitted_inputs = txs.clone();
+        let network_id = self.chain.network_id();
+        let (max_clock_drift, limits, parent) = {
+            let view = self.chain.state().view();
+            let parameters = view.world().parameters();
+            (
+                parameters.sumeragi().max_clock_drift(),
+                parameters.transaction(),
+                view.latest_block()
+                    .expect("parent read")
+                    .expect("applied parent"),
+            )
+        };
+        let policy = self
+            .chain
+            .state()
+            .transaction_admission_parameters()
+            .require_crypto_policy()
+            .expect("committed crypto policy")
+            .clone();
+        let (_clock, time_source) = TimeSource::new_mock(block_time);
+        let label = format!("{}-n{n}-r{rep}-h{height}", workload.label());
+        let sample_dir = self.options.sample_dir.clone();
+        let interval = self.options.sample_interval_ms;
+        let begin = |bench: &Self, phase: &str| -> Option<Sampler> {
+            if bench.sampled(n, measured, phase) {
+                start_sampler(
+                    sample_dir.as_deref().expect("sample dir"),
+                    &format!("{label}-{phase}"),
+                    interval,
+                )
+            } else {
+                None
+            }
+        };
+        let end = |sampler: Option<Sampler>| {
+            if let Some(sampler) = sampler {
+                let path = stop_sampler(sampler);
+                eprintln!("sample_written={}", path.display());
+            }
+        };
+        settle(settle_max);
+
+        let mut marks: Vec<Mark> = Vec::with_capacity(PHASES.len() + 1);
+        // qc_probe: the fixture's three BLS Commit signatures and aggregation for this height,
+        // over placeholder hashes; `prepare` repeats this work for the real certificate.
+        let s = begin(self, "qc_probe");
+        marks.push(mark(threads));
+        let _probe = self
+            .chain
+            .commit_qc(height, Hash32::ZERO, Hash32::ZERO, Signers::Quorum);
+        marks.push(mark(threads));
+        end(s);
+
+        // admission: stateless acceptance (signatures, limits, clock) as ingress performs it.
+        let s = begin(self, "admission");
+        let m = mark(threads);
+        let accepted: Vec<AcceptedTransaction<'static>> = admitted_inputs
+            .into_iter()
+            .map(|tx| {
+                AcceptedTransaction::accept_with_time_source(
+                    tx,
+                    &network_id,
+                    max_clock_drift,
+                    limits,
+                    &policy,
+                    &time_source,
+                )
+                .expect("benchmark transfer is admitted")
+            })
+            .collect();
+        let m2 = mark(threads);
+        end(s);
+        marks.push(m);
+        marks.push(m2);
+
+        // assemble: the leader's production payload assembler over the accepted inputs.
+        let s = begin(self, "assemble");
+        let m = mark(threads);
+        let proposal = payload::assemble(
+            self.chain.state(),
+            Assembly {
+                parent: &parent,
+                view: 0,
+                cadence: Duration::from_millis(CADENCE_MS),
+                proposed_time: Duration::ZERO,
+            },
+            &accepted,
+        )
+        .expect("payload assembly");
+        let m2 = mark(threads);
+        end(s);
+        marks.push(m);
+        marks.push(m2);
+        drop(accepted);
+        drop(parent);
+        assert_eq!(
+            proposal.header().creation_time(),
+            block_time,
+            "canonical block time"
+        );
+
+        // availability: native RS16 authoring of the charged payload source.
+        let s = begin(self, "availability");
+        let m = mark(threads);
+        let body = self
+            .chain
+            .author_proposal(proposal, ControlWitness::default());
+        let m2 = mark(threads);
+        end(s);
+        marks.push(m);
+        marks.push(m2);
+
+        let mut pending = {
+            let s = begin(self, "execute");
+            let m = mark(threads);
+            let pending = self
+                .chain
+                .begin_available_proposal(body)
+                .unwrap_or_else(|error| panic!("benchmark block {height} execution: {error}"));
+            let m2 = mark(threads);
+            end(s);
+            marks.push(m);
+            marks.push(m2);
+            pending
+        };
+        let samplers_ok = |phase: &str| {
+            measured
+                && sample_dir.is_some()
+                && n == self.options.sample_size
+                && self.options.sample_phases.iter().any(|p| p == phase)
+        };
+        let begin2 = |phase: &str| -> Option<Sampler> {
+            if samplers_ok(phase) {
+                start_sampler(
+                    sample_dir.as_deref().expect("sample dir"),
+                    &format!("{label}-{phase}"),
+                    interval,
+                )
+            } else {
+                None
+            }
+        };
+        // prepare: commit certificate (fixture signatures) and certified preparation.
+        let s = begin2("prepare");
+        let m = mark(threads);
+        pending
+            .prepare(Signers::Quorum)
+            .unwrap_or_else(|error| panic!("benchmark block {height} preparation: {error}"));
+        let m2 = mark(threads);
+        end(s);
+        marks.push(m);
+        marks.push(m2);
+        // append: durable Kura append of the certified frame.
+        let s = begin2("append");
+        let m = mark(threads);
+        pending
+            .append_prepared()
+            .unwrap_or_else(|error| panic!("benchmark block {height} append: {error}"));
+        let m2 = mark(threads);
+        end(s);
+        marks.push(m);
+        marks.push(m2);
+        // prepare_repeat: the cached preparation `publish` repeats before committing.
+        let s = begin2("prepare_repeat");
+        let m = mark(threads);
+        pending.prepare(Signers::Quorum).unwrap_or_else(|error| {
+            panic!("benchmark block {height} repeated preparation: {error}")
+        });
+        let m2 = mark(threads);
+        end(s);
+        marks.push(m);
+        marks.push(m2);
+        // publish: State publication on the worker, then the fixture's receipt readback.
+        let s = begin2("publish");
+        let m = mark(threads);
+        let committed = pending
+            .publish(Signers::Quorum)
+            .unwrap_or_else(|error| panic!("benchmark block {height} publication: {error}"));
+        let m2 = mark(threads);
+        end(s);
+        marks.push(m);
+        marks.push(m2);
+        drop(pending);
+        // async_tail: background CPU after publication until every other thread is idle.
+        let m = mark(threads);
+        let quiet = settle(settle_max);
+        let m2 = mark(threads);
+        marks.push(m);
+        marks.push(m2);
+        // readback: the canonical-history receipt read `publish` performs after the worker.
+        let s = begin2("readback");
+        let m = mark(threads);
+        let readback = self.chain.committed(height);
+        let m2 = mark(threads);
+        end(s);
+        marks.push(m);
+        marks.push(m2);
+
+        let phases: Vec<(&'static str, PhaseSample)> = PHASES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut sample = phase(&marks[2 * i], &marks[2 * i + 1]);
+                if *name == "async_tail" {
+                    // The calling thread only polls thread states here; report other threads.
+                    sample.process_cpu_ms = (sample.process_cpu_ms - sample.thread_cpu_ms).max(0.0);
+                }
+                (*name, sample)
+            })
+            .collect();
+        drop(marks);
+        let wire_bytes = self.verify_block(&txs, &committed, &readback, height, workload);
+        let record = BlockRecord {
+            workload,
+            n,
+            rep,
+            measured,
+            phases,
+        };
+        self.emit(&record, height, wire_bytes, quiet);
+        self.records.push(record);
+    }
+
+    /// Independent checks of one published block; panics on any mismatch.
+    fn verify_block(
+        &mut self,
+        txs: &[SignedTransaction],
+        committed: &iroha_core::sumeragi::certified_chain::CommittedBlock,
+        readback: &iroha_core::sumeragi::certified_chain::CommittedBlock,
+        height: u64,
+        workload: Workload,
+    ) -> usize {
+        let block = committed.block();
+        assert_eq!(committed.height(), height);
+        assert_eq!(block.network_entrypoint_count(), txs.len(), "block inputs");
+        let expected: HashMap<_, usize> = txs
+            .iter()
+            .enumerate()
+            .map(|(i, tx)| (tx.hash(), i))
+            .collect();
+        let mut seen = vec![false; txs.len()];
+        let fee_def = fee_asset();
+        for (index, entry) in block.network_entrypoints().enumerate() {
+            let TransactionEntrypoint::External(signed) = entry else {
+                panic!("block {height} input {index} is not an external transfer");
+            };
+            let hash = signed.hash();
+            let offer = *expected
+                .get(&hash)
+                .unwrap_or_else(|| panic!("unexpected input {hash} in block {height}"));
+            assert!(!seen[offer], "duplicate input {hash}");
+            seen[offer] = true;
+            signed
+                .verify_signature()
+                .unwrap_or_else(|error| panic!("input {hash} signature: {error:?}"));
+            let (_, output) = block
+                .network_execution_output_at(u32::try_from(index).expect("index"))
+                .unwrap_or_else(|| panic!("missing output for input {index}"));
+            assert!(
+                output.result().is_ok(),
+                "transfer {hash} rejected: {:?}",
+                output.result()
+            );
+            let fee = output
+                .result()
+                .nexus_fee_receipt()
+                .unwrap_or_else(|| panic!("transfer {hash} has no fee receipt"));
+            assert!(
+                fee.source_id == *hash.as_ref()
+                    && fee.block_height == height
+                    && fee.fee_asset_id == fee_def
+                    && fee.fee_amount == Quantity::one()
+                    && fee.debit_source == FeeDebitSource::Account(signed.authority().clone())
+                    && fee.settlement == NexusFeeSettlementV1::Burn,
+                "unexpected fee outcome for {hash}: {fee:?}"
+            );
+            let payer = signed.authority().clone();
+            let payee = match workload {
+                Workload::Disjoint => self
+                    .pairs
+                    .iter()
+                    .find(|pair| pair.payer == payer)
+                    .expect("known payer")
+                    .payee
+                    .clone(),
+                Workload::Shared => self.pairs[0].payee.clone(),
+            };
+            let ledger = &mut self.ledger;
+            for (asset, credit) in [
+                (AssetId::of(principal(), payer.clone()), false),
+                (AssetId::of(fee_def.clone(), payer.clone()), false),
+                (AssetId::of(principal(), payee), true),
+            ] {
+                let balance = ledger.balances.get_mut(&asset).expect("tracked balance");
+                *balance = if credit {
+                    balance.checked_add(&Quantity::one()).expect("credit")
+                } else {
+                    balance.checked_sub(&Quantity::one()).expect("debit")
+                };
+            }
+            ledger.fee_supply = ledger
+                .fee_supply
+                .checked_sub(&Quantity::one())
+                .expect("fee burn");
+        }
+        assert!(
+            seen.iter().all(|s| *s),
+            "every signed transfer is in the block"
+        );
+        let wire = block.encode_wire().expect("certified block wire");
+        let reread = readback.block().encode_wire().expect("readback wire");
+        assert_eq!(wire, reread, "canonical-history readback differs");
+        assert_eq!(readback.core_hash(), committed.core_hash());
+        assert_eq!(readback.result(), committed.result());
+        self.verify_ledger();
+        wire.len()
+    }
+
+    fn verify_ledger(&self) {
+        let view = self.chain.state().view();
+        for (asset, expected) in &self.ledger.balances {
+            let entry = view
+                .world()
+                .asset(asset)
+                .unwrap_or_else(|error| panic!("missing balance {asset}: {error:?}"));
+            let actual: &Quantity = entry.value().as_ref();
+            assert_eq!(actual, expected, "balance of {asset}");
+        }
+        assert_eq!(
+            &view
+                .world()
+                .asset_total_amount(&fee_asset())
+                .expect("fee supply"),
+            &self.ledger.fee_supply,
+            "fee supply after burns"
+        );
+        assert_eq!(
+            &view
+                .world()
+                .asset_total_amount(&principal())
+                .expect("principal supply"),
+            &self.ledger.principal_supply,
+            "principal supply is conserved"
+        );
+    }
+
+    fn emit(&mut self, record: &BlockRecord, height: u64, wire_bytes: usize, quiet: bool) {
+        let load = clocks::load_average();
+        let swap_mib = clocks::swap_used_mib();
+        let memory_free = clocks::memory_free_percent();
+        let n = record.n as f64;
+        let (major, minor) = record.phases.iter().fold((0, 0), |(a, b), (_, s)| {
+            (a + s.major_faults, b + s.minor_faults)
+        });
+        let paging = major >= MAJOR_FAULT_FLAG;
+        println!(
+            "block workload={} n={} rep={} height={height} measured={} wire_bytes={wire_bytes} load1={:.1} swap_used_mib={swap_mib:.0} memory_free_pct={memory_free:.0} major_faults={major}{} settled={quiet}",
+            record.workload.label(),
+            record.n,
+            record.rep,
+            record.measured,
+            load[0],
+            if paging { " PAGING" } else { "" }
+        );
+        println!(
+            "  {:<24} {:>10} {:>10} {:>11} {:>11} {:>10} {:>7}  {}",
+            "phase",
+            "wall_ms",
+            "thread_ms",
+            "process_ms",
+            "proc_us/tx",
+            "max_thr_ms",
+            "majflt",
+            "busiest thread"
+        );
+        for (name, sample) in &record.phases {
+            println!(
+                "  {:<24} {:>10.2} {:>10.2} {:>11.2} {:>11.1} {:>10.2} {:>7}  {}",
+                name,
+                sample.wall_ms,
+                sample.thread_cpu_ms,
+                sample.process_cpu_ms,
+                sample.process_cpu_ms * 1e3 / n,
+                sample.max_thread_cpu_ms,
+                sample.major_faults,
+                sample.max_thread
+            );
+        }
+        for name in DERIVED {
+            let (cpu, wall) = record.value(name);
+            println!(
+                "  {:<24} {:>10.2} {:>10} {:>11.2} {:>11.1}",
+                name,
+                wall,
+                "-",
+                cpu,
+                cpu * 1e3 / n
+            );
+        }
+        let mut object = Map::new();
+        object.insert("kind".into(), Value::from("block"));
+        object.insert("schema".into(), Value::from(SCHEMA));
+        object.insert("label".into(), Value::from(self.options.label.as_str()));
+        object.insert("workload".into(), Value::from(record.workload.label()));
+        object.insert("n".into(), Value::from(record.n));
+        object.insert("rep".into(), Value::from(record.rep));
+        object.insert("measured".into(), Value::from(record.measured));
+        object.insert("height".into(), Value::from(height));
+        object.insert("wire_bytes".into(), Value::from(wire_bytes));
+        object.insert("settled".into(), Value::from(quiet));
+        object.insert("load1".into(), Value::from(load[0]));
+        object.insert("max_rss_bytes".into(), Value::from(clocks::max_rss_bytes()));
+        object.insert("swap_used_mib".into(), Value::from(swap_mib));
+        object.insert("memory_free_percent".into(), Value::from(memory_free));
+        object.insert("major_faults".into(), Value::from(major));
+        object.insert("minor_faults".into(), Value::from(minor));
+        object.insert("paging".into(), Value::from(paging));
+        let mut phases = Map::new();
+        for (name, sample) in &record.phases {
+            let mut p = Map::new();
+            p.insert("wall_ms".into(), Value::from(sample.wall_ms));
+            p.insert("thread_cpu_ms".into(), Value::from(sample.thread_cpu_ms));
+            p.insert("process_cpu_ms".into(), Value::from(sample.process_cpu_ms));
+            p.insert(
+                "max_thread_cpu_ms".into(),
+                Value::from(sample.max_thread_cpu_ms),
+            );
+            p.insert("max_thread".into(), Value::from(sample.max_thread.as_str()));
+            p.insert("major_faults".into(), Value::from(sample.major_faults));
+            p.insert("minor_faults".into(), Value::from(sample.minor_faults));
+            let threads: Vec<Value> = sample
+                .by_name
+                .iter()
+                .take(8)
+                .map(|(name, cpu, count)| {
+                    Value::Array(vec![
+                        Value::from(name.as_str()),
+                        Value::from(*cpu),
+                        Value::from(*count),
+                    ])
+                })
+                .collect();
+            p.insert("threads".into(), Value::Array(threads));
+            phases.insert((*name).into(), Value::Object(p));
+        }
+        object.insert("phases".into(), Value::Object(phases));
+        let mut derived = Map::new();
+        for name in DERIVED {
+            let (cpu, wall) = record.value(name);
+            let mut d = Map::new();
+            d.insert("process_cpu_ms".into(), Value::from(cpu));
+            d.insert("wall_ms".into(), Value::from(wall));
+            derived.insert(name.into(), Value::Object(d));
+        }
+        object.insert("derived".into(), Value::Object(derived));
+        self.write_json(&Value::Object(object));
+    }
+
+    fn write_json(&mut self, value: &Value) {
+        let line = norito::json::to_string(value).expect("JSON line");
+        println!("JSON {line}");
+        if let Some(file) = self.json.as_mut() {
+            writeln!(file, "{line}").expect("write --json output");
+        }
+    }
+
+    /// Median per (workload, n, phase), fixed and marginal least-squares fits per phase, and the
+    /// implied serial ceiling.
+    fn summary(&mut self) {
+        let measured: Vec<&BlockRecord> = self.records.iter().filter(|r| r.measured).collect();
+        let mut names: Vec<&str> = PHASES.to_vec();
+        names.extend(DERIVED);
+        let workloads = self.options.workloads.clone();
+        let sizes = self.options.sizes.clone();
+        let median = |mut v: Vec<f64>| -> f64 {
+            if v.is_empty() {
+                return f64::NAN;
+            }
+            v.sort_by(f64::total_cmp);
+            let mid = v.len() / 2;
+            if v.len() % 2 == 1 {
+                v[mid]
+            } else {
+                f64::midpoint(v[mid - 1], v[mid])
+            }
+        };
+        let mut summary = Map::new();
+        summary.insert("kind".into(), Value::from("summary"));
+        summary.insert("schema".into(), Value::from(SCHEMA));
+        summary.insert("label".into(), Value::from(self.options.label.as_str()));
+        let mut by_workload = Map::new();
+        println!();
+        println!(
+            "SUMMARY median process CPU ms/block (us/transfer); fits over all measured blocks: cpu_ms = fixed + marginal * n"
+        );
+        for workload in workloads {
+            let rows: Vec<&&BlockRecord> =
+                measured.iter().filter(|r| r.workload == workload).collect();
+            if rows.is_empty() {
+                continue;
+            }
+            print!("{:<26}", format!("[{}] phase", workload.label()));
+            for n in &sizes {
+                print!(" {:>20}", format!("n={n}"));
+            }
+            println!(" {:>11} {:>13}", "fixed_ms", "marginal_us");
+            let mut phases = Map::new();
+            for name in &names {
+                let mut cells = Map::new();
+                print!("{name:<26}");
+                for n in &sizes {
+                    let values: Vec<(f64, f64)> = rows
+                        .iter()
+                        .filter(|r| r.n == *n)
+                        .map(|r| r.value(name))
+                        .collect();
+                    let cpu = median(values.iter().map(|v| v.0).collect());
+                    let wall = median(values.iter().map(|v| v.1).collect());
+                    print!(
+                        " {:>20}",
+                        format!("{cpu:.2} ({:.1})", cpu * 1e3 / *n as f64)
+                    );
+                    let mut cell = Map::new();
+                    cell.insert("process_cpu_ms".into(), Value::from(cpu));
+                    cell.insert("wall_ms".into(), Value::from(wall));
+                    cell.insert(
+                        "process_cpu_us_per_transfer".into(),
+                        Value::from(cpu * 1e3 / *n as f64),
+                    );
+                    cell.insert("blocks".into(), Value::from(values.len()));
+                    cells.insert(n.to_string(), Value::Object(cell));
+                }
+                let points: Vec<(f64, f64)> =
+                    rows.iter().map(|r| (r.n as f64, r.value(name).0)).collect();
+                let (fixed, slope) = fit(&points);
+                println!(" {fixed:>11.2} {:>13.2}", slope * 1e3);
+                let mut entry = Map::new();
+                entry.insert("cells".into(), Value::Object(cells));
+                entry.insert("fixed_ms".into(), Value::from(fixed));
+                entry.insert("marginal_us".into(), Value::from(slope * 1e3));
+                phases.insert((*name).to_owned(), Value::Object(entry));
+            }
+            // Implied serial ceiling at the largest measured size.
+            let largest = *sizes.iter().max().expect("sizes");
+            let at = |name: &str| {
+                median(
+                    rows.iter()
+                        .filter(|r| r.n == largest)
+                        .map(|r| r.value(name).0)
+                        .collect(),
+                )
+            };
+            let block_path = at("block_path");
+            let execute = at("execute");
+            let budget_execute = largest as f64 * BUDGET_US_PER_TRANSFER / 1e3;
+            let ceiling = largest as f64 / (block_path / 1e3);
+            let with_budget = largest as f64 / ((block_path - execute + budget_execute) / 1e3);
+            let v = at("V_build_to_certificate");
+            let d = at("D_post_certificate");
+            println!(
+                "[{}] n={largest}: block_path CPU {block_path:.1} ms -> serial ceiling {ceiling:.0} transfers/s; \
+                 with execute at budget ({budget_execute:.1} ms) {with_budget:.0} transfers/s; \
+                 V={v:.1} ms D={d:.1} ms CPU (one validator, no network hops)",
+                workload.label()
+            );
+            let mut ceilings = Map::new();
+            ceilings.insert("n".into(), Value::from(largest));
+            ceilings.insert("block_path_cpu_ms".into(), Value::from(block_path));
+            ceilings.insert("serial_ceiling_tps".into(), Value::from(ceiling));
+            ceilings.insert(
+                "serial_ceiling_tps_execute_at_budget".into(),
+                Value::from(with_budget),
+            );
+            ceilings.insert("V_cpu_ms".into(), Value::from(v));
+            ceilings.insert("D_cpu_ms".into(), Value::from(d));
+            let mut w = Map::new();
+            w.insert("phases".into(), Value::Object(phases));
+            w.insert("ceiling".into(), Value::Object(ceilings));
+            by_workload.insert(workload.label().to_owned(), Value::Object(w));
+        }
+        summary.insert("workloads".into(), Value::Object(by_workload));
+        summary.insert("load1_end".into(), Value::from(clocks::load_average()[0]));
+        summary.insert(
+            "swap_used_mib_end".into(),
+            Value::from(clocks::swap_used_mib()),
+        );
+        summary.insert(
+            "memory_free_percent_end".into(),
+            Value::from(clocks::memory_free_percent()),
+        );
+        let paging = measured
+            .iter()
+            .filter(|r| {
+                r.phases.iter().map(|(_, s)| s.major_faults).sum::<u64>() >= MAJOR_FAULT_FLAG
+            })
+            .count();
+        summary.insert("paging_blocks".into(), Value::from(paging));
+        println!(
+            "measured blocks with >= {MAJOR_FAULT_FLAG} major faults (PAGING): {paging} of {}",
+            measured.len()
+        );
+        self.write_json(&Value::Object(summary));
+    }
+}
+
+/// Ordinary least squares `y = a + b x`; returns `(a, b)`.
+fn fit(points: &[(f64, f64)]) -> (f64, f64) {
+    let n = points.len() as f64;
+    if points.len() < 2 {
+        return (f64::NAN, f64::NAN);
+    }
+    let mean_x = points.iter().map(|p| p.0).sum::<f64>() / n;
+    let mean_y = points.iter().map(|p| p.1).sum::<f64>() / n;
+    let sxx: f64 = points.iter().map(|p| (p.0 - mean_x).powi(2)).sum();
+    let sxy: f64 = points.iter().map(|p| (p.0 - mean_x) * (p.1 - mean_y)).sum();
+    if sxx == 0.0 {
+        return (mean_y, f64::NAN);
+    }
+    let slope = sxy / sxx;
+    (mean_y - slope * mean_x, slope)
+}
+
+fn run(options: Options) {
+    let load = clocks::load_average();
+    println!(
+        "bench=transfer_pipeline schema={SCHEMA} profile={} cpu_clocks={} host_cpus={} load={:.1}/{:.1}/{:.1} swap_used_mib={:.0} memory_free_pct={:.0}",
+        if cfg!(debug_assertions) {
+            "DEBUG(not comparable; build with --release)"
+        } else {
+            "release"
+        },
+        clocks::available(),
+        std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get),
+        load[0],
+        load[1],
+        load[2],
+        clocks::swap_used_mib(),
+        clocks::memory_free_percent()
+    );
+    println!(
+        "shape: {} payers, workloads={}, sizes={:?}, reps={}, warmup={}; genesis 20k-transfers (max {} inputs, {CADENCE_MS} ms cadence), \
+         fee 1 unit of the canonical fee asset per transfer, burned; principal nativepayment/principal; \
+         one in-process validator (CertifiedTestChain: production assembler, RS16 authoring, StateExecutor, Kura, publication; \
+         fixture signs the 3 Commit votes)",
+        options.payers,
+        options
+            .workloads
+            .iter()
+            .map(|w| w.label())
+            .collect::<Vec<_>>()
+            .join(","),
+        options.sizes,
+        options.reps,
+        options.warmup_size,
+        BlockParameters::TRANSFER_BENCHMARK_INPUTS
+    );
+    let setup = Instant::now();
+    let mut bench = Bench::start(options);
+    println!(
+        "setup_s={:.1} genesis_height={} mark_overhead_us={:.1}",
+        setup.elapsed().as_secs_f64(),
+        bench.chain.height(),
+        bench.mark_overhead_us
+    );
+    let workloads = bench.options.workloads.clone();
+    let sizes = bench.options.sizes.clone();
+    if bench.options.warmup_size > 0 {
+        for &workload in &workloads {
+            let n = bench.options.warmup_size;
+            bench.run_block(workload, n, 0, false);
+        }
+    }
+    for rep in 0..bench.options.reps {
+        for &n in &sizes {
+            for &workload in &workloads {
+                bench.run_block(workload, n, rep, true);
+            }
+        }
+    }
+    bench.summary();
+}
+
+fn main() {
+    let options = parse_options(std::env::args().skip(1));
+    // Deep Norito and State recursion needs more than the default main-thread stack.
+    std::thread::Builder::new()
+        .name("transfer-bench".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || run(options))
+        .expect("benchmark thread")
+        .join()
+        .expect("benchmark failed");
+}
+
+#[cfg(test)]
+mod tests {
+    //! Run with `cargo test --release -p integration_tests --example transfer_pipeline_bench`.
+    use super::*;
+
+    fn args(list: &[&str]) -> Options {
+        parse_options(list.iter().map(|s| (*s).to_owned()))
+    }
+
+    fn on_big_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn sample(cpu: f64, wall: f64) -> PhaseSample {
+        PhaseSample {
+            wall_ms: wall,
+            process_cpu_ms: cpu,
+            ..PhaseSample::default()
+        }
+    }
+
+    #[test]
+    fn parse_options_defaults_and_overrides() {
+        let defaults = args(&[]);
+        assert_eq!(defaults.sizes, vec![1, 64, 512, 2048]);
+        assert_eq!(
+            defaults.workloads,
+            vec![Workload::Disjoint, Workload::Shared]
+        );
+        assert_eq!(defaults.payers, DEFAULT_PAYERS);
+        assert!(defaults.threads && defaults.sample_dir.is_none());
+        let custom = args(&[
+            "--sizes",
+            "2,4",
+            "--workloads",
+            "shared",
+            "--reps",
+            "5",
+            "--warmup",
+            "0",
+            "--payers",
+            "8",
+            "--label",
+            "x",
+            "--no-threads",
+            "--sample-dir",
+            "/s",
+            "--sample-phases",
+            "execute",
+            "--sample-size",
+            "4",
+            "--sample-interval-ms",
+            "20",
+            "--settle-max-ms",
+            "7",
+        ]);
+        assert_eq!(custom.sizes, vec![2, 4]);
+        assert_eq!(custom.workloads, vec![Workload::Shared]);
+        assert_eq!((custom.reps, custom.warmup_size, custom.payers), (5, 0, 8));
+        assert_eq!(custom.label, "x");
+        assert!(!custom.threads);
+        assert_eq!(custom.sample_phases, vec!["execute".to_owned()]);
+        assert_eq!(
+            (
+                custom.sample_size,
+                custom.sample_interval_ms,
+                custom.settle_max_ms
+            ),
+            (4, 20, 7)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "limited to the signed")]
+    fn parse_options_rejects_blocks_above_the_signed_limit() {
+        let _ = args(&["--sizes", "4096"]);
+    }
+
+    #[test]
+    fn workload_labels_are_stable() {
+        assert_eq!(Workload::Disjoint.label(), "disjoint");
+        assert_eq!(Workload::Shared.label(), "shared");
+    }
+
+    #[test]
+    fn ms_converts_nanoseconds() {
+        assert!((ms(1_500_000) - 1.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn fit_recovers_a_line() {
+        let (a, b) = fit(&[(1.0, 3.0), (2.0, 5.0), (4.0, 9.0)]);
+        assert!((a - 1.0).abs() < 1e-9 && (b - 2.0).abs() < 1e-9);
+        assert!(fit(&[(1.0, 1.0)]).0.is_nan());
+        assert!(fit(&[(2.0, 1.0), (2.0, 3.0)]).1.is_nan());
+    }
+
+    #[test]
+    fn phase_subtracts_clocks_and_groups_threads_by_name() {
+        let start = Instant::now();
+        let thread = |id, name: &str, cpu_ns| ThreadCpu {
+            id,
+            name: name.to_owned(),
+            cpu_ns,
+            running: false,
+        };
+        let a = Mark {
+            wall: start,
+            thread_ns: 1_000_000,
+            process_ns: 2_000_000,
+            major_faults: 5,
+            minor_faults: 10,
+            threads: vec![thread(1, "w", 0), thread(2, "w", 1_000_000)],
+        };
+        let b = Mark {
+            wall: start + Duration::from_millis(3),
+            thread_ns: 2_000_000,
+            process_ns: 6_000_000,
+            major_faults: 7,
+            minor_faults: 30,
+            threads: vec![
+                thread(1, "w", 1_000_000),
+                thread(2, "w", 3_000_000),
+                thread(3, "new", 500_000),
+            ],
+        };
+        let p = phase(&a, &b);
+        assert!((p.wall_ms - 3.0).abs() < 1e-9);
+        assert!((p.thread_cpu_ms - 1.0).abs() < 1e-9);
+        assert!((p.process_cpu_ms - 4.0).abs() < 1e-9);
+        assert!((p.max_thread_cpu_ms - 2.0).abs() < 1e-9);
+        assert_eq!(p.max_thread, "w");
+        assert_eq!(p.by_name[0].0, "w");
+        assert!((p.by_name[0].1 - 3.0).abs() < 1e-9);
+        assert_eq!(p.by_name[0].2, 2);
+        assert_eq!(p.by_name[1].0, "new");
+        assert_eq!((p.major_faults, p.minor_faults), (2, 20));
+    }
+
+    #[test]
+    fn mark_reads_monotonic_clocks() {
+        let a = mark(true);
+        let mut x = 0_u64;
+        for i in 0..200_000_u64 {
+            x = x.wrapping_mul(31).wrapping_add(i);
+        }
+        std::hint::black_box(x);
+        let b = mark(true);
+        assert!(b.wall >= a.wall);
+        assert!(b.thread_ns >= a.thread_ns && b.process_ns >= a.process_ns);
+        if clocks::available() {
+            assert!(b.process_ns > 0);
+            assert!(!b.threads.is_empty());
+        }
+    }
+
+    #[test]
+    fn clocks_report_the_calling_thread_and_host() {
+        let threads = clocks::threads();
+        if clocks::available() {
+            let me = clocks::current_thread_id();
+            assert!(threads.iter().any(|t| t.id == me && t.running));
+            assert!(clocks::load_average()[0] >= 0.0);
+            assert!(clocks::max_rss_bytes() > 0);
+            assert!(clocks::thread_ns() <= clocks::process_ns());
+            let (major, minor) = clocks::faults();
+            assert!(minor > 0 && major <= major + minor);
+            assert!(clocks::swap_used_mib() >= 0.0);
+            let free = clocks::memory_free_percent();
+            assert!((0.0..=100.0).contains(&free));
+        }
+    }
+
+    #[test]
+    fn settle_returns_when_other_threads_are_idle() {
+        let started = Instant::now();
+        let _ = settle(200);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn sampler_writes_a_report_when_sample_is_available() {
+        if !std::path::Path::new("/usr/bin/sample").exists() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("transfer-bench-sample-{}", std::process::id()));
+        if let Some(sampler) = start_sampler(&dir, "probe", 10) {
+            std::thread::sleep(Duration::from_millis(50));
+            let path = stop_sampler(sampler);
+            assert!(path.exists(), "sample report {path:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sampler_stops_when_the_phase_ends_as_soon_as_it_attaches() {
+        if !std::path::Path::new("/usr/bin/sample").exists() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("transfer-bench-sample-race-{}", std::process::id()));
+        if let Some(sampler) = start_sampler(&dir, "race", 2) {
+            // No pause: the interrupt arrives while `sample` may still be installing its handler.
+            let started = Instant::now();
+            let path = stop_sampler(sampler);
+            assert!(path.exists(), "sample report {path:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "the sampler ran on after the phase ended"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sampler_acknowledgement_lines_are_recognised() {
+        assert!(sampler_acknowledged(" [Interrupted]\n"));
+        assert!(sampler_acknowledged(
+            "Sampling completed, processing symbols...\n"
+        ));
+        assert!(!sampler_acknowledged(
+            "Sampling process 1 for 3600 seconds with 2 milliseconds of run time between samples\n"
+        ));
+        assert!(!sampler_acknowledged(
+            "Sample analysis of process 1 written to file /tmp/x.txt\n"
+        ));
+    }
+
+    #[test]
+    fn block_record_derives_v_d_and_block_path() {
+        let phases = PHASES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (*name, sample((i + 1) as f64, 10.0 * (i + 1) as f64)))
+            .collect();
+        let record = BlockRecord {
+            workload: Workload::Disjoint,
+            n: 1,
+            rep: 0,
+            measured: true,
+            phases,
+        };
+        // qc_probe=1 admission=2 assemble=3 availability=4 execute=5 prepare=6 append=7
+        // prepare_repeat=8 publish=9 async_tail=10 readback=11
+        assert_eq!(record.value("prepare_net").0, 5.0);
+        assert_eq!(record.value("publish_worker").0, -2.0);
+        assert_eq!(record.value("V_build_to_certificate").0, 13.0);
+        assert_eq!(record.value("D_post_certificate").0, 5.0 + 7.0 - 2.0 + 10.0);
+        assert_eq!(record.value("block_path").0, 33.0);
+        assert_eq!(record.value("admission_plus_block_path").0, 35.0);
+        assert_eq!(record.value("execute"), (5.0, 50.0));
+        assert_eq!(record.get("append").process_cpu_ms, 7.0);
+    }
+
+    #[test]
+    fn fixture_identities_are_deterministic_and_distinct() {
+        let first = pairs(3);
+        let again = pairs(3);
+        assert_eq!(first.len(), 3);
+        for (a, b) in first.iter().zip(&again) {
+            assert_eq!(a.payer, b.payer);
+            assert_eq!(a.payee, b.payee);
+            assert_ne!(a.payer, a.payee);
+        }
+        assert_ne!(first[0].payer, first[1].payer);
+        assert_eq!(fee_sink(), fee_sink());
+        assert_ne!(principal(), fee_asset());
+    }
+
+    #[test]
+    fn genesis_config_carries_limits_fees_and_funding() {
+        let config = genesis_config(&pairs(2));
+        assert_eq!(config.genesis_block_cadence_ms.get(), CADENCE_MS);
+        // Four registrations, then three mints per pair: payers and payees are created by
+        // receipt under the signed admission quota, never registered explicitly.
+        assert_eq!(config.genesis_instructions.len(), 4 + 3 * 2);
+        let admission = config
+            .genesis_parameters
+            .iter()
+            .find_map(|parameter| match parameter {
+                Parameter::Custom(custom) => AccountAdmissionPolicy::from_custom_parameter(custom),
+                _ => None,
+            })
+            .expect("signed account-admission quota");
+        assert_eq!(admission.max_implicit_creations_per_tx(), 4);
+        assert!(
+            config
+                .genesis_parameters
+                .iter()
+                .any(|p| matches!(p, Parameter::Custom(_)))
+        );
+        assert!(
+            config
+                .genesis_parameters
+                .iter()
+                .any(|p| matches!(p, Parameter::Block(_)))
+        );
+    }
+
+    #[test]
+    fn end_to_end_blocks_verify_and_summarize() {
+        on_big_stack(|| {
+            let mut options = args(&[
+                "--sizes",
+                "1,3",
+                "--reps",
+                "1",
+                "--warmup",
+                "0",
+                "--payers",
+                "2",
+                "--settle-max-ms",
+                "200",
+            ]);
+            options.label = "unit".into();
+            let mut bench = Bench::start(options);
+            assert!(!bench.sampled(3, true, "execute"));
+            let genesis_height = bench.chain.height();
+            for workload in [Workload::Disjoint, Workload::Shared] {
+                for n in [1, 3] {
+                    bench.run_block(workload, n, 0, true);
+                }
+            }
+            assert_eq!(bench.records.len(), 4);
+            assert_eq!(bench.chain.height(), genesis_height + 4);
+            let payee = AssetId::of(principal(), bench.pairs[0].payee.clone());
+            // Shared blocks pay pair 0's recipient 4 times, disjoint ones twice (1 + 2 of 3).
+            assert_eq!(bench.ledger.balances[&payee], Quantity::from(1_u32 + 2 + 4));
+            for record in &bench.records {
+                assert!(record.get("execute").wall_ms > 0.0);
+            }
+            bench.summary();
+        });
+    }
+}
