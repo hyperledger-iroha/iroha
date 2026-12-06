@@ -169,11 +169,11 @@ LEAKAGE_ARTIFACT_FRAME_DOMAIN_V1 = b"iroha:aps-leakage-artifact:v1\0"
 LEAKAGE_RESTRICTED_SOURCE_DOMAIN_V1 = b"APSRAW1\0"
 
 # The reviewed real-process harness lives at
-# ``scripts/private_settlement_real_process_harness.py`` and implements genuine
-# N=2,3,4,8,16 private/transparent-control benchmarks and the authenticated
-# real-process recovery campaign and N=3 secret-only leakage differential under
-# this contract. Leakage remains fail-closed when tcpdump, any source artifact,
-# or any independently replayed packet/message/record count channel is unavailable.
+# ``scripts/private_settlement_real_process_harness.py``. The one-shot driver
+# runs fault and single-variant leakage jobs under this contract. Benchmark jobs
+# use a retained session; the leakage audit compares variants. Leakage remains
+# fail-closed when tcpdump, any source artifact, or any independently replayed
+# packet/message/record count channel is unavailable.
 HARNESS_CONTRACT: Mapping[str, Any] = {
     "version": VERSION,
     "invocation_arguments": [

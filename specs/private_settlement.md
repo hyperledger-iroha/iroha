@@ -936,11 +936,11 @@ records become eligible for pruning:
 After each reconciliation page the worker prunes the whole store at the height
 that page sampled. A successful post-page prune removes every record already
 eligible at that page's sampled height. Neither the signed retention height nor
-the first page after it guarantees deletion: a certified record must also be
-terminal, and one still nonterminal past its retention, for example after an
-outage, is reclaimed only once reconciliation of its own page has moved it to
-`Expired`; a failed disk operation interrupts the scan and stops the worker,
-which fails closed and prunes nothing while it is stopped. The signed retention
+the first page after it guarantees deletion. A certified record must become
+terminal. A matching receipt or Abort can resolve it; an unresolved expired
+record may wait for reconciliation of its own page. A failed disk operation
+interrupts the scan and stops the worker, which fails closed and prunes nothing
+while it is stopped. The signed retention
 bounds how long custody is promised, not how soon the disk is reclaimed.
 
 Nonterminal `Collecting`, `Audited`, `Prepared`, and `CommitCertified` records
@@ -976,8 +976,9 @@ As a consequence, a failed attempt, one that no Prepare certificate or
 committed receipt released, charges the sponsor's quota until pruning removes
 it. It is eligible for pruning once the observed height exceeds its signed
 retention, by default `expiry_height` plus 1,000,000 blocks
-(`sidecar_retention_blocks`), and, if it is a certified record, once it is
-terminal (reconciliation moves it to `Expired` after expiry). A successful
+(`sidecar_retention_blocks`). A certified record must become terminal. A
+matching receipt or Abort can resolve it; an unresolved expired record may wait
+for reconciliation of its own page. A successful
 post-page prune removes every record already eligible at that page's sampled
 height; neither the signed height nor the first page after it guarantees
 deletion (see "Retention" above). A sponsor
@@ -1171,8 +1172,10 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    before returning its Prepare vote. The gates that read only public state and
    the leg's own bytes run first, with keyed reads of exactly the leg's two
    nullifiers and three output commitments; the native proof verifier runs
-   after the leg's public-state validation gates, so a stale or replayed leg
-   is refused without its cost. A conflict with another leg's local
+   after the leg's public-state validation gates, so a stale committed parent,
+   spent nullifier or existing output is refused before native verification.
+   An exact replay of an eligible leg this validator has already staged passes
+   those gates and can reach the verifier again. A conflict with another leg's local
    reservations is found only when the verified leg is staged, after proof
    verification. A native verifier that stops on a local resource limit, such
    as a failed allocation, or on a local invariant or profile fault has not
@@ -1783,9 +1786,16 @@ Emergency Fast keeps the store and signers absent until a Strict restart.
   to one common delivery-blocking formal state; kind-specific delay delivery,
   retry timing, and hold release remain real-process obligations. This quotient
   is part of the specification rather than TLC `SYMMETRY` or `VIEW`, preserving
-  sound liveness checking with the pinned tool while the real-process matrix
-  retains every concrete controller mode. Durability is a temporal action
-  property over every transition. The global receipt, abort, or expiry removes
+  sound liveness checking with the pinned tool. The model abstracts blocked
+  delivery until healing. The real-process trials exercise Torii route loss and
+  a held request released by Pass. Consensus-message faults remain a release
+  obligation. The comment at lines 22-26 of the pinned
+  `AtomicPrivateSettlementV1CommitteeFaults.tla`, which says that the
+  real-process matrix retains and distinguishes the three concrete controller
+  modes, is historical and does not describe the current harness; it is left
+  unchanged because `formal/private_settlement/MODEL_CHECK_EVIDENCE.md` records
+  that file's SHA-256 for the recorded model-check results. Durability is a
+  temporal action property over every transition. The global receipt, abort, or expiry removes
   the replicated staged-lock rows, and each participant releases its local
   staged reservation only later, by reconciling that authenticated terminal
   outcome; a crash may fall between the two, and
@@ -1882,8 +1892,8 @@ before global registration and therefore retain the empty replicated plane.
 Every terminal snapshot must restore both lock planes to their exact empty
 commitments. At this revision only the route-loss and phase-cut trials exist:
 the harness requires both complete planes in each trial's nonfinalized snapshot
-and both empty planes, with zero lock rows, in each terminal snapshot. No cut
-trial, and therefore no cut snapshot, exists.
+and both empty planes, with zero lock rows, in each terminal snapshot. There is
+no persistence-cut trial or snapshot.
 
 Release execution first requires a completed
 `scripts/private_settlement_smoke_campaign.py` campaign: ten consecutive fresh
@@ -1927,10 +1937,13 @@ Each real-process fault run emits one strict JSONL record for
 N=2,3,4,8,16 matrix across at least ten seeds per N, one validator restart in
 every committee, coordinator/global restarts, acknowledged 5/10/20-percent
 loss for restricted DA, Prepare, and Commit, the four named phase cuts (three
-route holds and the restart trial), convergence, byte-identical invalid-leg
-state, exactly-once success, `exact_retry_idempotent` evidence (the original
-acknowledgment, unchanged fees, receipt and complete financial state), and zero
-partial visibility or spendability observations. It requires every record's
+route holds and the restart trial), true summary fields for convergence,
+unchanged invalid-leg state (`invalid_leg_state_byte_identical`), exactly-once
+success and an idempotent exact retry (`exact_retry_idempotent`), and zero
+partial visibility or spendability observations. The reporter checks those
+summary fields, not the acknowledgments, balances or state; the Rust restart
+trial makes the detailed assertions behind them (see "Real-process fault
+evidence at this revision" below). It requires every record's
 `crash_recoveries` collection to be empty and reports an empty
 `crash_boundaries` requirement, so a passing report does not show the
 persistence-boundary crashes the matrix above requires.
@@ -1949,14 +1962,9 @@ with the recorded coordinator/prover width; the localnet builder must write the
 recorded validator width into every peer configuration; and the Rust harness
 must reject either mismatch before starting a validator. The execution record
 also fixes Cargo build jobs, release codegen units, and incremental compilation.
-The launcher removes caller-provided Rust flags, compiler and compiler wrappers,
-build targets and target directories, target-specific flags, Apple SDK
-selectors, and profile overrides before applying those canonical build settings
-to both its `cargo build` of the validator and its `cargo test` of the harness.
-The Rust harness rejects any other value of those settings, or any
-`RUSTFLAGS`, `RUSTC_WRAPPER` or `RUSTC_WORKSPACE_WRAPPER`, in its own process
-environment; it does not observe how an already built validator executable was
-compiled. The summary binds
+The launcher removes its listed environment overrides and sets the recorded
+build and Rayon values. The Rust harness checks its own named settings. The
+summary binds
 every raw JSONL file by length and SHA-256. Every individual loss, phase-cut,
 and crash row (this revision produces no crash rows) also identifies
 one globally non-reusable record reference inside a SHA-256-bound archived
@@ -1998,10 +2006,19 @@ process and settles thirteen fresh bundles in order:
   stopped with SIGTERM and killed only if it has not exited after 18 seconds.
   Prepare recovery returns the same barrier, and Commit makes exact 3-of-4
   progress without those validators. They restart, and then the first global
-  validator restarts. The coordinator child is killed with SIGKILL, and its
-  replacement recovers the same barrier and all N Commit certificates. The
-  invalid-leg carrier leaves state byte-identical, the receipt is identical, and
-  an exact retry is idempotent.
+  validator restarts. The idle coordinator child is killed with SIGKILL; its
+  replacement receives the manifest, endpoints, authority catalog and deltas
+  and runs recover-or-certify. The recovered barrier has the same normalized
+  digest, and the replacement obtains a valid Commit certificate for each leg;
+  the trial does not compare either set of certificate bytes with the
+  originals. A carrier with an invalid leg delta is refused and leaves unchanged
+  APS state commitments and counts on every validator. The carrier built from
+  the recovered certificates finalizes. Retrying that exact signed carrier is
+  acknowledged with the same bundle and carrier identity inside the live height
+  window, and leaves the fee balance, the receipt and the APS state commitments
+  and counts unchanged; the trial does not compare the original acknowledgment
+  byte for byte. These assertions belong to the Rust restart trial; the
+  coordinator kill is not a crash at a persistence boundary.
 
 Every trial checks the ledger unchanged before finality, both complete lock
 planes in its nonfinalized snapshot, convergence, finalization exactly once with
@@ -2050,8 +2067,10 @@ network:
 No test covers, on a real network: a validator or sponsor crash at any listed
 persistence boundary; storage loss or corruption; expiry by block height; an
 abort after partial Prepare; loss or delay of the restricted-DA, Prepare or
-Commit fan-out itself, or of Sumeragi P2P traffic; or a Byzantine validator,
-since every peer must run the same validator executable.
+Commit fan-out itself, or of Sumeragi P2P traffic; or a Byzantine validator: no
+trial scripts Byzantine validator behavior. Every peer must run the same
+validator executable, which does not by itself establish how each instance
+behaves.
 
 TODO: add the real-process persistence-cut, abort and expiry trials required
 above (process-cut hooks for validators and the sponsor, an abort after partial
