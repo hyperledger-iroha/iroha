@@ -933,11 +933,11 @@ records become eligible for pruning:
 - a provisional record, once the observed height exceeds the same signed
   retention height.
 
-The reconciliation worker removes eligible records when it runs: it pages
-through the store on a timer and prunes each page at the height it observes,
-so removal can come later than the first eligible height. The signed
-retention bounds how long custody is promised, not how soon the disk is
-reclaimed.
+After each reconciliation page the worker prunes every eligible record in the
+store at the height that page observed, so removal follows the first page
+processed after the height exceeds the signed retention, and does not happen
+while the worker is stopped. The signed retention bounds how long custody is
+promised, not how soon the disk is reclaimed.
 
 Nonterminal `Collecting`, `Audited`, `Prepared`, and `CommitCertified` records
 are never pruned. No record is reclaimed at manifest expiry, whatever its
@@ -972,8 +972,10 @@ As a consequence, a failed attempt, one that no Prepare certificate or
 committed receipt released, charges the sponsor's quota until pruning removes
 it. It is eligible for pruning once the observed height exceeds its signed
 retention, by default `expiry_height` plus 1,000,000 blocks
-(`sidecar_retention_blocks`), and is removed when reconciliation next runs
-over it. A sponsor
+(`sidecar_retention_blocks`). After each reconciliation page the worker
+prunes every eligible record in the store at the height that page observed,
+so removal follows the first page processed after the height exceeds the
+signed retention, and does not happen while the worker is stopped. A sponsor
 whose unbound records fill `sidecar_max_unbound_records_per_sponsor` at one
 validator cannot store new material there until one of them is pruned or
 released; an exact retry of material already durable there is not refused for
