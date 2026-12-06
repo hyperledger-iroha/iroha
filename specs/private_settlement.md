@@ -1177,6 +1177,10 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    least two honest responders retained an equivalent Commit QC, not
    necessarily the submitted encoding. Commit certification does not mutate
    WSV.
+   Every SDK Commit call that takes a separately supplied committee authority
+   first requires it to equal the authority the barrier's catalog assigns to the
+   leg and otherwise sends no request: another valid roster for the same route
+   must neither receive the registered Prepare QC nor certify a Commit QC.
    A member votes Commit only with its own durable Prepare QC. Before collecting
    Commit votes, both SDK Commit collectors, the fresh one and the restart-safe
    one, read the leg's committee once and attempt to hand the registered

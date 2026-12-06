@@ -208,6 +208,36 @@ impl std::fmt::Display for PrivateSettlementPhaseQuorumDetailV1 {
 
 impl std::error::Error for PrivateSettlementPhaseQuorumDetailV1 {}
 
+/// The committee authority supplied for one Commit leg is not the authority that
+/// the Prepare barrier's catalog assigns to that leg.
+///
+/// Every Commit call that takes a separate authority returns it before sending any
+/// request. Another internally valid roster for the same route would otherwise
+/// receive the registered Prepare QC and could certify a Commit QC that the
+/// barrier never names. Its display is exactly
+/// `private-settlement Commit authority differs from the barrier`; match this type
+/// rather than that text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivateSettlementCommitAuthorityError {
+    leg_ordinal: u8,
+}
+
+impl PrivateSettlementCommitAuthorityError {
+    /// The leg whose supplied authority differs from the barrier's.
+    #[must_use]
+    pub fn leg_ordinal(&self) -> u8 {
+        self.leg_ordinal
+    }
+}
+
+impl std::fmt::Display for PrivateSettlementCommitAuthorityError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("private-settlement Commit authority differs from the barrier")
+    }
+}
+
+impl std::error::Error for PrivateSettlementCommitAuthorityError {}
+
 // Responses are in roster (or leg) order. Keep the first equally ranked cause.
 fn preferred_admission<'a>(
     errors: impl Iterator<Item = &'a eyre::Report>,
@@ -977,6 +1007,25 @@ fn expected_phase_body_v1(
         authority_context_height: manifest.authority_context_height,
         expiry_height: manifest.expiry_height,
     })
+}
+
+// The phase-body check accepts any valid roster for the leg's route. A Commit call that takes
+// a separate authority therefore compares it with the one the barrier's catalog assigns to
+// the leg before sending anything, so another roster can neither receive the registered
+// Prepare QC nor certify a Commit QC the barrier does not name.
+fn require_barrier_commit_authority_v1(
+    barrier: &PrivateSettlementPrepareBarrierV1,
+    leg_ordinal: u8,
+    authority: &PrivateSettlementCommitteeAuthorityV1,
+) -> Result<()> {
+    let assigned = barrier
+        .authority_catalog
+        .authority_for_leg(&barrier.manifest, usize::from(leg_ordinal))
+        .map_err(|_| eyre!("private-settlement authority catalog is invalid"))?;
+    if &assigned != authority {
+        return Err(PrivateSettlementCommitAuthorityError { leg_ordinal }.into());
+    }
+    Ok(())
 }
 
 fn validate_phase_vote_v1(
@@ -2024,7 +2073,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails before any request on an invalid barrier or unless the endpoints
+    /// Fails before any request on an invalid barrier, with
+    /// [`PrivateSettlementCommitAuthorityError`] for an authority other than the
+    /// one the barrier's catalog assigns to this leg, or unless the endpoints
     /// are four distinct valid committee bases, checked locally; the caller
     /// supplies them in authenticated roster order. Then fails with fewer than
     /// three valid endpoint responses, malformed evidence, or a certified
@@ -2057,6 +2108,7 @@ impl Client {
         validate_prepare_barrier_v1(barrier)?;
         let ordinal =
             private_settlement_leg_ordinal_for_payload_v1(&barrier.manifest, payload_digest)?;
+        require_barrier_commit_authority_v1(barrier, ordinal, authority)?;
         let expected_prepare = barrier
             .prepare_certificates
             .get(usize::from(ordinal))
@@ -2395,7 +2447,9 @@ impl Client {
     /// # Errors
     ///
     /// Fails on an invalid endpoint base before any request, invalid barrier
-    /// material, transport rejection, or a malformed or substituted node vote.
+    /// material, an authority other than the one the barrier's catalog assigns
+    /// to this leg ([`PrivateSettlementCommitAuthorityError`], before any
+    /// request), transport rejection, or a malformed or substituted node vote.
     pub fn request_private_settlement_commit_vote_v1(
         &self,
         endpoint: &Url,
@@ -2412,6 +2466,7 @@ impl Client {
         }
         let ordinal =
             private_settlement_leg_ordinal_for_payload_v1(&barrier.manifest, payload_digest)?;
+        require_barrier_commit_authority_v1(barrier, ordinal, authority)?;
         let expected = expected_phase_body_v1(
             &barrier.manifest,
             ordinal,
@@ -2462,7 +2517,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails before any request on an invalid barrier, for a client that is not
+    /// Fails before any request on an invalid barrier, with
+    /// [`PrivateSettlementCommitAuthorityError`] for an authority other than the
+    /// one the barrier's catalog assigns to this leg, for a client that is not
     /// the manifest sponsor, or for endpoints that are not four distinct valid
     /// base URLs. Fails for incomplete local Prepare persistence, fewer than three
     /// exact roster-aligned votes ([`PrivateSettlementPhaseQuorumError`] unless an
@@ -2511,8 +2568,10 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails under the recovery or certification conditions documented by the
-    /// corresponding lower-level methods.
+    /// Fails before any request with [`PrivateSettlementCommitAuthorityError`]
+    /// for an authority other than the one the barrier's catalog assigns to this
+    /// leg, and otherwise under the recovery or certification conditions
+    /// documented by the corresponding lower-level methods.
     pub fn recover_or_certify_private_settlement_commit_v1(
         &self,
         committee_endpoints: &[Url],
@@ -6370,6 +6429,108 @@ mod tests {
             .header(http::header::CONTENT_TYPE, APPLICATION_JSON)
             .body(norito::json::to_vec(response).expect("encode recovery fixture"))
             .expect("response build")
+    }
+
+    #[test]
+    fn commit_calls_refuse_a_roster_the_barrier_does_not_assign_before_any_request() {
+        let client = client_with_base_url(base_url());
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let endpoints = committee_endpoint_fixture_v1();
+        let leg = &barrier.manifest.legs[0];
+        // Another committee's internally valid roster, bound to leg 0's route: a stale or
+        // contradictory configuration. The barrier's catalog assigns leg 0 a different one.
+        let (other, _) = finalization_authority_v1(leg.route, 1);
+        assert_ne!(
+            other,
+            barrier
+                .authority_catalog
+                .authority_for_leg(&barrier.manifest, 0)
+                .expect("fixture authority")
+        );
+        expected_phase_body_v1(
+            &barrier.manifest,
+            0,
+            &other,
+            PrivateSettlementPhaseV1::Commit,
+            barrier.prepared_bundle_digest,
+        )
+        .expect("the roster's shape and route alone pass the phase-body check");
+        // Every member would answer that it misses the Prepare QC, the reply that selects
+        // it for the registered certificate's repair.
+        let response = PrivateSettlementPhaseCertificatesResponseV1 {
+            bundle_id: barrier.manifest.bundle_id,
+            payload_digest: leg.payload_digest,
+            leg_ordinal: 0,
+            lifecycle: PrivateSettlementLifecycleDtoV1::Audited,
+            prepare_certificate: None,
+            commit_certificate: None,
+        };
+        for call in [
+            "certify_private_settlement_commit_v1",
+            "recover_or_certify_private_settlement_commit_v1",
+            "recover_private_settlement_commit_certificate_v1",
+            "request_private_settlement_commit_vote_v1",
+        ] {
+            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+            let result = with_mock_http(
+                respond_with(&snapshots, phase_recovery_response_fixture_v1(&response)),
+                |transport| {
+                    let client = client.clone().with_test_http_transport(transport);
+                    match call {
+                        "certify_private_settlement_commit_v1" => client
+                            .certify_private_settlement_commit_v1(
+                                &endpoints,
+                                leg.payload_digest,
+                                &barrier,
+                                &other,
+                            )
+                            .map(drop),
+                        "recover_or_certify_private_settlement_commit_v1" => client
+                            .recover_or_certify_private_settlement_commit_v1(
+                                &endpoints,
+                                leg.payload_digest,
+                                &barrier,
+                                &other,
+                            )
+                            .map(drop),
+                        "recover_private_settlement_commit_certificate_v1" => client
+                            .recover_private_settlement_commit_certificate_v1(
+                                &endpoints,
+                                leg.payload_digest,
+                                &barrier,
+                                &other,
+                            )
+                            .map(drop),
+                        _ => client
+                            .request_private_settlement_commit_vote_v1(
+                                &endpoints[0],
+                                leg.payload_digest,
+                                &barrier,
+                                &other,
+                            )
+                            .map(drop),
+                    }
+                },
+            );
+            let sent = snapshots
+                .lock()
+                .expect("snapshots")
+                .iter()
+                .map(|request| request.url.path().to_owned())
+                .collect::<Vec<_>>();
+            assert!(
+                sent.is_empty(),
+                "{call} sent {} requests for a roster the barrier does not assign: {sent:?}; \
+                 result: {result:?}",
+                sent.len()
+            );
+            let error = result.expect_err("a contradictory roster is refused");
+            assert_eq!(
+                error.downcast_ref::<PrivateSettlementCommitAuthorityError>(),
+                Some(&PrivateSettlementCommitAuthorityError { leg_ordinal: 0 }),
+                "{call}: {error:#}"
+            );
+        }
     }
 
     #[test]
