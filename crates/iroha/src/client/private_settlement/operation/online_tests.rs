@@ -974,6 +974,87 @@ async fn private_settlement_register_signing_applies_the_admission_carrier_reser
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_journaled_register_payload_rechecks_the_window_before_signing() {
+    let expiry = 4;
+    let expired = PrivateSettlementAbortReasonV1::Expired;
+    let options = interrupted_options();
+    let (open, transport, phases) = restart_fixture(expiry, false, false);
+    transport.0.lock().unwrap().refuse_late_register = true;
+    // Crash after the durable Prepare transcript.
+    let operation = open();
+    let binding = AccountWorkflowContext::new(operation.driver.account.clone())
+        .unwrap()
+        .binding();
+    let journal = checkpoint_with_binding(&phases.request, &phases.certificates, &binding);
+    operation
+        .storage
+        .compare_and_store(&journal.id(), None, &journal.encode_record().unwrap())
+        .unwrap();
+    let barrier = phases.request.barrier(&journal).unwrap();
+    let client = operation.driver.account.client().clone();
+    drop(operation);
+    let unbounded = client
+        .build_private_settlement_prepare_registration_request_v1(
+            &barrier,
+            PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
+        )
+        .unwrap();
+    let reserved = iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
+        &unbounded.transaction,
+        &barrier,
+    )
+    .unwrap();
+    // While the window is open, Register is built and journaled; one byte below the
+    // reservation its signed bytes are refused, so the step stays ReadyToSign.
+    phases.carrier_cap.store(reserved - 1, Ordering::SeqCst);
+    assert!(open().run(&options).await.is_err());
+    let ready = || {
+        open().load().unwrap().unwrap().steps[REGISTER]
+            .transaction
+            .clone()
+            .unwrap()
+    };
+    let register = ready();
+    assert!(register.unsigned_payload.is_some());
+    assert!(register.current_identity().is_none());
+    assert!(register.signed_transaction.is_none());
+    let payload = register.unsigned_payload;
+    // The wallet then authenticates height `expiry - 1`, and the size no longer refuses.
+    phases.carrier_cap.store(reserved, Ordering::SeqCst);
+    advance_tip(&transport, expiry - 1);
+    assert!(open().abort(expired, &options).await.is_err());
+    assert!(open().active_abort().unwrap().is_none());
+    // Resuming the journaled payload signs nothing: no identity, no signed bytes, no carrier.
+    assert!(open().run(&options).await.is_err());
+    let register = ready();
+    assert_eq!(register.unsigned_payload, payload);
+    assert!(register.current_identity().is_none());
+    assert!(register.signed_transaction.is_none());
+    assert_eq!(transport.0.lock().unwrap().submissions, 0);
+    assert!(transport.0.lock().unwrap().carriers.is_empty());
+    // Strictly past expiry the Expired close-out is signed, submitted and verified.
+    advance_tip(&transport, expiry + 1);
+    let result = open().abort(expired, &options).await.unwrap();
+    let receipt = result.outcome.abort_receipt().unwrap();
+    assert_eq!(receipt.receipt().reason, expired);
+    assert_eq!(receipt.receipt().finalized_height, expiry + 2);
+    assert_eq!(
+        open()
+            .recover(&options)
+            .await
+            .unwrap()
+            .outcome
+            .unwrap()
+            .abort_receipt()
+            .unwrap()
+            .transaction_hash(),
+        receipt.transaction_hash()
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 1);
+    assert_eq!(transport.0.lock().unwrap().carriers.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_ambiguous_register_cannot_authorize_expired_abort() {
     let (open, transport, _) = restart_fixture(3, true, false);
     let options = interrupted_options();

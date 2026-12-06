@@ -577,9 +577,56 @@ impl WorkflowAccount for CountingSigner {
         self.context.sign(bytes)
     }
 }
+/// The workflow's guarded signer over fresh finality custody.
+///
+/// Its only authenticated height is the native fixture's genesis, so the Register window
+/// stays open for the fixture expiry. The returned directory must outlive the signer.
+fn guarded_signer(
+    native: &NativeFinalityFixture,
+    client: &Client,
+    signer: Arc<dyn WorkflowAccount>,
+    request: PrivateSettlementRequest,
+    context: PublicContext,
+) -> (SettlementAccount, tempfile::TempDir) {
+    let state = Arc::new(Mutex::new(Some(context)));
+    let verifier = native.verifier();
+    let directory = tempfile::tempdir().unwrap();
+    let finality = Arc::new(
+        FilePrivateSettlementFinality::open(
+            directory.path().join("finality"),
+            &[53; 32],
+            2 * 1024 * 1024,
+        )
+        .unwrap(),
+    )
+    .bind(
+        WorkflowId::from_bytes([54; 32]),
+        request.0.digest,
+        &verifier,
+    )
+    .unwrap();
+    let ledger = Arc::new(SettlementLedger::new(
+        client.account_client().unwrap(),
+        request.clone(),
+        state.clone(),
+        verifier,
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        Arc::new(FileWorkflowStorage::open_or_create(directory.path().join("journal")).unwrap()),
+        finality,
+    ));
+    let guarded = SettlementAccount {
+        account: signer,
+        request,
+        state,
+        ledger,
+    };
+    (guarded, directory)
+}
 #[tokio::test]
 async fn private_settlement_restored_unsigned_substitution_never_reaches_signer() {
-    let client = client_with_base_url(base_url());
+    let native = NativeFinalityFixture::start("private-settlement-restored-unsigned");
+    let mut client = client_with_base_url(base_url());
+    client.network_id = native.network_id();
     let account = client.account_client().unwrap();
     let (request, certificates) = prepared(&client);
     let journal = checkpoint(&request, &certificates);
@@ -597,11 +644,13 @@ async fn private_settlement_restored_unsigned_substitution_never_reaches_signer(
         context: AccountWorkflowContext::new(account).unwrap(),
         calls: AtomicUsize::new(0),
     });
-    let guarded = SettlementAccount {
-        account: signer.clone(),
+    let (guarded, _custody) = guarded_signer(
+        &native,
+        &client,
+        signer.clone(),
         request,
-        state: Arc::new(Mutex::new(Some(PublicContext::prepared(barrier, REGISTER)))),
-    };
+        PublicContext::prepared(barrier, REGISTER),
+    );
     for changed in [
         {
             let mut p = payload.clone();

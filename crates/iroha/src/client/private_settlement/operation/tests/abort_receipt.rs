@@ -107,7 +107,9 @@ fn verified_abort_rejects_composite_success_and_a_finalize_receipt() {
 
 #[tokio::test]
 async fn private_settlement_abort_signer_binds_the_durable_reason_and_original_manifest() {
-    let client = client_with_base_url(base_url());
+    let native = NativeFinalityFixture::start("private-settlement-abort-signer");
+    let mut client = client_with_base_url(base_url());
+    client.network_id = native.network_id();
     let account = client.account_client().unwrap();
     let (request, certificates) = prepared(&client);
     let barrier = request
@@ -119,15 +121,17 @@ async fn private_settlement_abort_signer_binds_the_durable_reason_and_original_m
         context: AccountWorkflowContext::new(account.clone()).unwrap(),
         calls: AtomicUsize::new(0),
     });
-    let guarded = SettlementAccount {
-        account: signer.clone(),
+    let (guarded, _custody) = guarded_signer(
+        &native,
+        &client,
+        signer.clone(),
         request,
-        state: Arc::new(Mutex::new(Some(PublicContext::Prepared {
+        PublicContext::Prepared {
             barrier,
             phase: ABORT,
             abort: Some(selected),
-        }))),
-    };
+        },
+    );
     let payload = |manifest, reason| {
         let draft = AccountTransactionDraft::new(
             [InstructionBox::from(AbortAtomicPrivateSettlementV1::new(

@@ -432,6 +432,7 @@ impl AccountClient {
             account: context,
             request,
             state,
+            ledger: ledger.clone(),
         });
         let engine = WorkflowEngine::new(
             storage.clone(),
@@ -908,6 +909,7 @@ struct SettlementAccount {
     account: Arc<dyn WorkflowAccount>,
     request: PrivateSettlementRequest,
     state: Arc<Mutex<Option<PublicContext>>>,
+    ledger: Arc<SettlementLedger>,
 }
 impl WorkflowAccount for SettlementAccount {
     fn binding(&self) -> WorkflowBindingV1 {
@@ -919,13 +921,25 @@ impl WorkflowAccount for SettlementAccount {
     ) -> WorkflowFuture<'a, std::result::Result<SignedStepTransaction, StepFailure>> {
         Box::pin(async move {
             let payload = super::super::workflow_ledger::decode_unsigned(bytes)?;
-            check_payload(
+            let phase = check_payload(
                 &self.request,
                 lock(&self.state).map_err(|error| failure(&error))?.as_ref(),
                 &payload,
                 true,
             )
             .map_err(|error| failure(&error))?;
+            // A Register built while the window was open stays journaled as ReadyToSign
+            // and may be resumed here after the wallet authenticated a later height. The
+            // build-time rule is applied again before the signer creates an identity.
+            if phase == REGISTER
+                && self
+                    .ledger
+                    .registration_window_closed()
+                    .await
+                    .map_err(|error| failure(&error))?
+            {
+                return Err(failure(&PrivateSettlementError::Unresolved));
+            }
             let signed = self.account.sign(bytes).await?;
             let transaction =
                 super::super::workflow_ledger::decode_signed(&signed.signed_transaction)?;
