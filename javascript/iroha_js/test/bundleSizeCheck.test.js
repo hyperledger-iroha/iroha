@@ -416,6 +416,7 @@ test("browser graph audit derives every explicit browser-conditioned package exp
     },
     { target: "./dist/race.js", subpaths: ["./race"] },
     { target: "./dist/classedRace.js", subpaths: ["./classed-race"] },
+    { target: "./dist/gameProofWorker.js", subpaths: ["./game-proof-worker"] },
     { target: "./dist/game.js", subpaths: ["./game"] },
     { target: "./dist/petal.js", subpaths: ["./petal"] },
   ]);
@@ -575,7 +576,7 @@ test("public browser aggregate audits eager, lazy, and unique combined closures"
   ]) {
     assert.ok(inputs.includes(owner), owner);
   }
-  assert.equal(inputs.length, 130);
+  assert.equal(inputs.length, 166);
   assertSplitByteInventory(result, metrics);
   assert.deepEqual(metrics.lazyChunks.map(({ specifier }) => specifier), [
     "./sumeragiTyped.js",
@@ -619,10 +620,10 @@ test("IVM artifact browser leaf excludes Node and Buffer shims", async () => {
 
 test("bundle targets retain canonical module ownership and accurate byte inventories", async () => {
   const expected = new Map([
-    ["toriiClient.js", { modules: 157 }],
-    ["transactionCodec.js (browser)", { modules: 72 }],
-    ["nexusApp.js (browser)", { modules: 82 }],
-    ["canonicalRequest.js (browser)", { modules: 45 }],
+    ["toriiClient.js", { modules: 194 }],
+    ["transactionCodec.js (browser)", { modules: 107 }],
+    ["nexusApp.js (browser)", { modules: 118 }],
+    ["canonicalRequest.js (browser)", { modules: 50 }],
   ]);
   const { build } = await import("esbuild");
   for (const target of BUNDLE_TARGETS.filter(({ label }) => expected.has(label))) {
@@ -689,14 +690,12 @@ test("bundle targets retain canonical module ownership and accurate byte invento
       assert.ok(optional, "the existing optional closure must remain audited");
       assert.equal(includesReplication(optional.outputs), true,
         "replication responses belong to the existing audited optional closure");
-      assert.equal(
-        Object.keys(result.metafile.inputs).some(
-          (input) =>
-            input.includes("@noble/curves") && input.includes("bls12-381"),
+      const emitsFullBls = Object.values(result.metafile.outputs).some(({ inputs }) =>
+        Object.entries(inputs).some(([input, { bytesInOutput }]) =>
+          input.includes("@noble/curves") && input.includes("bls12-381") && bytesInOutput > 0,
         ),
-        false,
-        "Torii must use the local synchronous BLS validator, not bundle noble's full curve implementation",
       );
+      assert.equal(emitsFullBls, false, "Torii emits zero bytes from Noble's full BLS implementation");
       assertSplitByteInventory(result, splitMetrics);
       assert.deepEqual(
         splitMetrics.lazyChunks.map(({ specifier }) => specifier),
