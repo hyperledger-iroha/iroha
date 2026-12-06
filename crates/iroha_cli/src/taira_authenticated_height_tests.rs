@@ -1426,7 +1426,7 @@ mod deployment_prefix {
 
 #[test]
 fn authenticated_height_fixture_preserves_original_committed_staking_policy() {
-    use iroha_core::state::{StateReadOnly, WorldReadOnly};
+    use iroha_core::state::WorldReadOnly;
     use iroha_data_model::{block::consensus::PublicLaneStakingPolicy, parameter::Parameter};
 
     let original = TestChainConfig::new(World::new(), 10_000);
