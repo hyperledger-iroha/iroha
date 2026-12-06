@@ -6,8 +6,9 @@
 //! member's own provisional material, a Prepare QC handoff requires the member's own staged
 //! vote, and a Commit vote requires the member's own durable equivalent Prepare QC. Past a
 //! configured Prepare deadline a Prepare QC handoff is admitted only as the registered barrier's
-//! certificate. Votes and QCs are real BLS signatures; proofs, World execution and the store's
-//! persistence are not.
+//! certificate. A member marked as lagging has not yet applied the Register and refuses Commit
+//! votes with the uniform phase rejection. Votes and QCs are real BLS signatures; proofs, World
+//! execution and the store's persistence are not.
 
 use super::*;
 use iroha_torii_shared::private_settlement_api::PrivateSettlementLegUploadDispositionV1;
@@ -51,6 +52,9 @@ pub(super) struct Sidecars {
     prepare_deadline: Mutex<Option<u64>>,
     // The barrier of the Register that the simulated chain applied.
     registered: Mutex<Option<PrivateSettlementPrepareBarrierV1>>,
+    // Members whose State has not yet applied that Register: each refuses this many more
+    // Commit votes of its leg with the uniform phase rejection. (leg, member) -> refusals.
+    lagging: Mutex<BTreeMap<(usize, usize), usize>>,
 }
 
 fn refusal(status: StatusCode, code: &str) -> eyre::Result<Response<Vec<u8>>> {
@@ -134,6 +138,7 @@ impl Sidecars {
             retired: AtomicBool::new(false),
             prepare_deadline: Mutex::new(None),
             registered: Mutex::new(None),
+            lagging: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -167,6 +172,23 @@ impl Sidecars {
 
     fn uncut(&self, stage: &'static str, member: usize) {
         self.cut.lock().unwrap().remove(&(stage, member));
+    }
+
+    /// `members` of `leg` refuse their next `refusals` Commit votes as a member whose State
+    /// has not yet applied the Register does: with the uniform phase rejection.
+    fn lag(&self, leg: usize, members: std::ops::Range<usize>, refusals: usize) {
+        self.lagging
+            .lock()
+            .unwrap()
+            .extend(members.map(|member| ((leg, member), refusals)));
+    }
+
+    /// Commit votes requested from `member` of `leg` from request number `first` on.
+    fn commit_votes_from(&self, first: usize, leg: usize, member: usize) -> usize {
+        self.leg_stages_from(first, leg)
+            .into_iter()
+            .filter(|sent| *sent == ("commit-vote", member))
+            .count()
     }
 
     /// Requests sent to members of `leg`'s committee from request number `first` on.
@@ -316,6 +338,14 @@ impl Sidecars {
             return unavailable();
         }
         if self.closed.lock().unwrap().contains(&(stage, leg)) {
+            return rejected();
+        }
+        // `commit_vote` refuses a barrier that is not registered in the member's own State.
+        if stage == "commit-vote"
+            && let Some(refusals) = self.lagging.lock().unwrap().get_mut(&(leg, member))
+            && *refusals > 0
+        {
+            *refusals -= 1;
             return rejected();
         }
         let material = &self.request.0.materials[leg];
@@ -938,6 +968,61 @@ async fn private_settlement_commit_resumes_while_one_member_answers_503() {
                 "{refusing:?}, leg {leg}"
             );
         }
+    }
+}
+
+/// Options whose observation timeout is `budget` and whose poll interval is 10 ms.
+fn lag_options(budget: Duration) -> PrivateSettlementRunOptions {
+    let mut options = PrivateSettlementRunOptions::default();
+    options.workflow.observation_timeout = budget;
+    options.workflow.poll_interval = Duration::from_millis(10);
+    options
+}
+
+/// The Register is Applied, but two of the four voters of leg 0 do not see it yet: each refuses
+/// its first two Commit votes with the uniform phase rejection, then votes. One call settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_waits_for_two_voters_that_do_not_yet_see_the_registration() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    sidecars.lag(0, 2..4, 2);
+    let settled = match open().run(&lag_options(Duration::from_secs(20))).await {
+        Ok(settled) => settled,
+        Err(error) => {
+            panic!("two voters that see the applied Register late must not end the call: {error:?}")
+        }
+    };
+    assert_eq!(
+        settled
+            .outcome
+            .settled_receipt()
+            .expect("verified settlement")
+            .receipt()
+            .finalized_height,
+        3
+    );
+    // Register and Finalize only: no other carrier, and no Abort.
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    let records = sidecars.records();
+    for leg in 0..2 {
+        let commit = records[&(leg, 0)].commit.clone().expect("Commit QC");
+        assert_eq!(commit.signers_bitmap, 0b0111);
+        for member in 0..4 {
+            assert_eq!(records[&(leg, member)].commit.as_ref(), Some(&commit));
+        }
+    }
+    for member in 0..4 {
+        // Leg 0 was collected three times: two refused passes and the one that formed the QC.
+        assert_eq!(
+            sidecars.commit_votes_from(0, 0, member),
+            3,
+            "member {member}"
+        );
+        // Leg 1 completed in the first pass and was kept: its committee voted once.
+        assert_eq!(
+            sidecars.commit_votes_from(0, 1, member),
+            1,
+            "member {member}"
+        );
     }
 }
 

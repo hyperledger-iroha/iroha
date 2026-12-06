@@ -25,6 +25,9 @@ pub(super) struct Committees {
     // every later read omits that phase's QC (and, for Prepare, the Commit QC that would
     // need it). (leg ordinal, member) -> (phase, reads so far).
     pub(super) fickle: BTreeMap<(u8, usize), (PrivateSettlementPhaseV1, usize)>,
+    // Members whose State has not yet applied the Register: each refuses this many more Commit
+    // votes of its leg with the uniform phase rejection. (leg ordinal, member) -> refusals.
+    pub(super) lagging: BTreeMap<(u8, usize), usize>,
     // Every request a member was sent, delivered or not: (stage, leg ordinal, member).
     pub(super) requests: Vec<(&'static str, u8, usize)>,
 }
@@ -215,6 +218,13 @@ impl Committees {
             let ordinal = self.legs[&request.payload_digest].1;
             if let Some(refused) = self.admit("commit-vote", ordinal, index) {
                 return refused;
+            }
+            // `commit_vote` refuses a barrier that is not registered in the member's own State.
+            if let Some(refusals) = self.lagging.get_mut(&(ordinal, index))
+                && *refusals > 0
+            {
+                *refusals -= 1;
+                return rejected();
             }
             // Commit signing requires this member's own durable Prepare QC.
             if !self

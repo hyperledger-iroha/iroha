@@ -4,6 +4,9 @@
 //! Each public call reopens the prepared settlement operation. Leg 0 completes a round phase
 //! before the coordinator stops and leg 1 does not; leg 0's window then closes, so its members
 //! reject votes and QC handoffs, and one of its members reports its QC only once more.
+//!
+//! The same prepared operation also runs once against Commit voters that see the applied
+//! Register late.
 use super::*;
 use iroha::client::PrivateSettlementResult;
 
@@ -307,4 +310,69 @@ async fn native_retry_keeps_a_prepare_leg_verified_before_its_sibling_failed() {
 #[tokio::test(flavor = "current_thread")]
 async fn native_retry_keeps_a_commit_leg_verified_before_its_sibling_failed() {
     retry_after_a_sibling_failed(PrivateSettlementPhaseV1::Commit).await;
+}
+
+/// The Register is Applied, but two of the four voters of leg 0 do not see it yet: each refuses
+/// its first two Commit votes with the uniform phase rejection, then votes. One public call of
+/// the one-call wallet settles.
+#[tokio::test(flavor = "current_thread")]
+async fn native_run_waits_for_commit_voters_that_do_not_yet_see_the_registration() {
+    let native = Native::prepared().await;
+    native.committees(|committees| {
+        committees
+            .lagging
+            .extend((2..4).map(|member| ((0, member), 2)));
+    });
+    let before = native.request_count();
+    let mut options = native.options;
+    options.workflow.observation_timeout = Duration::from_secs(20);
+    let settled = match native.operation.run(&options).await {
+        Ok(settled) => settled,
+        Err(error) => {
+            panic!("two voters that see the applied Register late must not end the call: {error:?}")
+        }
+    };
+    settled
+        .outcome
+        .settled_receipt()
+        .expect("verified settlement");
+    assert_eq!(
+        native.carriers(),
+        vec![false, true],
+        "Register, then Finalize"
+    );
+    let rows = native.wallet.load().unwrap().0.reservations;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|row| matches!(row.completion, Some(Completion::Consumed(_))))
+    );
+    for member in 0..4 {
+        let votes = |leg| {
+            native
+                .leg_stages_from(before, leg)
+                .into_iter()
+                .filter(|sent| *sent == ("commit-vote", member))
+                .count()
+        };
+        // Leg 0 was collected three times: two refused passes and the one that formed the QC.
+        assert_eq!(votes(0), 3, "member {member}");
+        // Leg 1 completed in the first pass and was kept: its committee voted once.
+        assert_eq!(votes(1), 1, "member {member}");
+    }
+    native.committees(|committees| {
+        for leg in 0..2 {
+            let certified = committees
+                .held(PrivateSettlementPhaseV1::Commit, leg, 0)
+                .expect("each leg completes Commit");
+            for member in 0..4 {
+                assert_eq!(
+                    committees
+                        .held(PrivateSettlementPhaseV1::Commit, leg, member)
+                        .as_ref(),
+                    Some(&certified)
+                );
+            }
+        }
+    });
 }
