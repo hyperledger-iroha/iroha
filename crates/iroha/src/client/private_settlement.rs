@@ -20,8 +20,9 @@ pub use finality_custody::{
     PrivateSettlementFinalityStorageError,
 };
 pub use operation::{
-    PrivateSettlementError, PrivateSettlementOperation, PrivateSettlementRecovery,
-    PrivateSettlementRequest, PrivateSettlementResult, PrivateSettlementRunOptions,
+    PrivateSettlementError, PrivateSettlementLegEvidence, PrivateSettlementOperation,
+    PrivateSettlementRecovery, PrivateSettlementRequest, PrivateSettlementResult,
+    PrivateSettlementRunOptions,
 };
 pub use verified::{PrivateSettlementReceiptError, VerifiedPrivateSettlementReceipt};
 pub use verified_abort::VerifiedPrivateSettlementAbort;

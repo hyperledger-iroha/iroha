@@ -84,10 +84,10 @@ pub use private_settlement::{
     FilePrivateSettlementFinality, MAX_PRIVATE_SETTLEMENT_FINALITY_BYTES,
     PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1, PrivateSettlementAdmissionError,
     PrivateSettlementCommitAuthorityError, PrivateSettlementError,
-    PrivateSettlementFinalityStorageError, PrivateSettlementOperation,
-    PrivateSettlementPhaseQuorumError, PrivateSettlementReceiptError, PrivateSettlementRecovery,
-    PrivateSettlementRequest, PrivateSettlementResult, PrivateSettlementRunOptions,
-    VerifiedPrivateSettlementAbort, VerifiedPrivateSettlementOutcome,
+    PrivateSettlementFinalityStorageError, PrivateSettlementLegEvidence,
+    PrivateSettlementOperation, PrivateSettlementPhaseQuorumError, PrivateSettlementReceiptError,
+    PrivateSettlementRecovery, PrivateSettlementRequest, PrivateSettlementResult,
+    PrivateSettlementRunOptions, VerifiedPrivateSettlementAbort, VerifiedPrivateSettlementOutcome,
     VerifiedPrivateSettlementReceipt, validate_private_settlement_committee_endpoints_v1,
 };
 pub use transaction_wait::TransactionFinalityFailure;

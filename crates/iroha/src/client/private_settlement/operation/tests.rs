@@ -1120,6 +1120,7 @@ async fn private_settlement_cancelled_phase_retains_shared_dispatch_capacity() {
         request.clone(),
         worker.clone(),
         storage.clone(),
+        PrivateSettlementLegEvidence::default(),
     );
     let mut endpoints = request.0.endpoints.clone();
     for committee in &mut endpoints {
@@ -1135,6 +1136,7 @@ async fn private_settlement_cancelled_phase_retains_shared_dispatch_capacity() {
         .unwrap(),
         Arc::new(tokio::sync::Semaphore::new(1)),
         Arc::new(FileWorkflowStorage::open_or_create(&path).unwrap()),
+        PrivateSettlementLegEvidence::default(),
     );
     let verifier = native.verifier();
     let finality = Arc::new(

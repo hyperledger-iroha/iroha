@@ -22,6 +22,7 @@ mod abort;
 mod observation;
 mod phases;
 use observation::SettlementLedger;
+pub use phases::PrivateSettlementLegEvidence;
 use phases::{OnlinePhases, SettlementPhases};
 
 const AVAILABILITY: usize = 0;
@@ -426,6 +427,7 @@ impl AccountClient {
     ///
     /// The verifier must derive from independently authenticated signed genesis or an
     /// independently retained authenticated checkpoint, never trust supplied by Torii.
+    /// The operation keeps its own [`PrivateSettlementLegEvidence`] for as long as it lives.
     /// # Errors
     /// Volatile storage, mismatched sponsor/network/root, malformed plan or account binding.
     pub fn private_settlement(
@@ -434,6 +436,30 @@ impl AccountClient {
         storage: Arc<dyn WorkflowStorage>,
         finality: Arc<FilePrivateSettlementFinality>,
         verifier: SumeragiFinalityVerifier,
+    ) -> std::result::Result<PrivateSettlementOperation, PrivateSettlementError> {
+        self.settlement_with_evidence(
+            request,
+            storage,
+            finality,
+            verifier,
+            &PrivateSettlementLegEvidence::default(),
+        )
+    }
+
+    /// [`Self::private_settlement`] sharing `evidence` with every other operation opened with it.
+    ///
+    /// For an owner that opens a new operation over the same live request on each call, as the
+    /// one-call wallet does: each such operation reuses the leg certificates that the earlier
+    /// ones verified for a round that is still current. Use one `evidence` per request.
+    /// # Errors
+    /// As [`Self::private_settlement`].
+    pub fn settlement_with_evidence(
+        &self,
+        request: PrivateSettlementRequest,
+        storage: Arc<dyn WorkflowStorage>,
+        finality: Arc<FilePrivateSettlementFinality>,
+        verifier: SumeragiFinalityVerifier,
+        evidence: &PrivateSettlementLegEvidence,
     ) -> std::result::Result<PrivateSettlementOperation, PrivateSettlementError> {
         if storage.durability() != WorkflowStorageDurability::Durable
             || self.authority() != &request.manifest().sponsor
@@ -454,6 +480,7 @@ impl AccountClient {
             request.clone(),
             worker.clone(),
             storage.clone(),
+            evidence.clone(),
         ));
         let state = Arc::new(Mutex::new(None));
         let ledger = Arc::new(SettlementLedger::new(
@@ -719,6 +746,7 @@ impl SettlementDriver {
         if journal.plan() != self.request.plan() {
             return Err(PrivateSettlementError::Binding);
         }
+        self.phases.forget_settled(journal)?;
         if journal.steps[AVAILABILITY].is_done() {
             let manifest = self.request.manifest_with(&transcript::<
                 Vec<PrivateSettlementSidecarAvailabilityV1>,
