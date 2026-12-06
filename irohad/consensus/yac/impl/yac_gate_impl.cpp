@@ -138,9 +138,24 @@ std::optional<iroha::consensus::GateObject> YacGateImpl::handleCommit(
     return std::nullopt;
   }
 
-  assert(hash.vote_round.block_round == current_hash_.vote_round.block_round);
-  assert(hash.vote_round.block_round
-         == current_ledger_state_->top_block_info.height + 1);
+  if (hash.vote_round.block_round != current_hash_.vote_round.block_round
+      || hash.vote_round.block_round
+             != current_ledger_state_->top_block_info.height + 1) {
+    // The node is behind the network: this commit certifies a block
+    // for a round the node never joined. Ask the synchronizer to
+    // download the missing blocks instead of asserting.
+    log_->info("Commit for block round {} is ahead of current round {}, "
+               "waiting for sync",
+               hash.vote_round.block_round,
+               current_hash_.vote_round.block_round);
+    current_block_ = std::nullopt;
+    auto public_keys = getPublicKeys(msg.votes);
+    auto model_hash = hash_provider_->toModelHash(hash);
+    return VoteOther(hash.vote_round,
+                     current_ledger_state_,
+                     std::move(public_keys),
+                     std::move(model_hash));
+  }
 
   if (hash == current_hash_ and current_block_) {
     // if node has voted for the committed block
@@ -183,9 +198,20 @@ std::optional<iroha::consensus::GateObject> YacGateImpl::handleReject(
     return std::nullopt;
   }
 
-  assert(hash.vote_round.block_round == current_hash_.vote_round.block_round);
-  assert(hash.vote_round.block_round
-         == current_ledger_state_->top_block_info.height + 1);
+  if (hash.vote_round.block_round != current_hash_.vote_round.block_round
+      || hash.vote_round.block_round
+             != current_ledger_state_->top_block_info.height + 1) {
+    // Same as in handleCommit: the node is behind, the round belongs
+    // to the future — trigger synchronization for the committed prefix.
+    log_->info("Reject for block round {} is ahead of current round {}, "
+               "waiting for sync",
+               hash.vote_round.block_round,
+               current_hash_.vote_round.block_round);
+    current_block_ = std::nullopt;
+    return Future(hash.vote_round,
+                  current_ledger_state_,
+                  std::move(public_keys));
+  }
 
   auto has_same_proposals =
       std::all_of(std::next(msg.votes.begin()),

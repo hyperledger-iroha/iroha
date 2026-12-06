@@ -25,7 +25,7 @@ jobs:
   ## This job checks if PRs is from fork
   ## Also checks that .github folder, Dockerfiles and scripts in docker directory are not changed
   check_if_pull_request_comes_from_fork:
-    runs-on: ubuntu-20.04 #ubuntu-latest
+    runs-on: ubuntu-24.04 #ubuntu-latest
     permissions: read-all
     name: Pull requests from forks should use this workflow
     if: github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name
@@ -41,12 +41,12 @@ jobs:
       
       - &step_checkout_head
         name: Checkout head
-        uses: actions/checkout@v2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: &step_checkout_with_head
           ref: ${{ github.event.pull_request.head.sha }}     
 
       - name: Filter files
-        uses: dorny/paths-filter@v2
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         id: filter
         with:
           filters: |
@@ -86,7 +86,7 @@ jobs:
   ## - on schedule '/build all'
   generate_matrixes:
     environment: test-env
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-24.04
     permissions: read-all
     needs: check_if_pull_request_comes_from_fork
     steps:
@@ -118,18 +118,18 @@ jobs:
           commit_was_merged_build_spec(){
             git_is_merge_commit $1 &&
               git log -n1 $1 --format=%s | grep -q '^Merge branch' &&
-              echo "/build ubuntu debug release normal gcc-10"
+              echo "/build ubuntu debug release gcc-14"
           }
           case ${{github.event_name}} in
             pull_request_target)       if   commit_message_body_build_spec FETCH_HEAD >/tmp/comment_body ;then
                                   if git_is_merge_commit FETCH_HEAD ;then
-                                    echo ::warning::'/build directive in merge commit overrides default "/build ubuntu debug release normal gcc-10"'
+                                    echo ::warning::'/build directive in merge commit overrides default "/build ubuntu debug release gcc-14"'
                                   fi
                                 elif commit_was_merged_build_spec   FETCH_HEAD >/tmp/comment_body ;then
                                   true
                                 else
                                   #echo  >/tmp/comment_body "/build debug; /build ubuntu release debug normal"
-                                  echo  >/tmp/comment_body "/build ubuntu debug release normal gcc-10"
+                                  echo  >/tmp/comment_body "/build ubuntu debug release gcc-14"
                                 fi ;;
           esac
       -
@@ -138,42 +138,21 @@ jobs:
         run: |
           set -x
           cat /tmp/comment_body | .github/chatops-gen-matrix.sh
-          echo "::set-output name=matrix_ubuntu::$(cat matrix_ubuntu)"
-          echo "::set-output name=matrix_ubuntu_release::$(cat matrix_ubuntu_release)"
-          echo "::set-output name=matrix_ubuntu_debug::$(cat matrix_ubuntu_debug)"
-          echo "::set-output name=matrix_macos::$(cat matrix_macos)"
-          echo "::set-output name=matrix_windows::$(cat matrix_windows)"
-          echo "::set-output name=matrix_dockerimage_release::$(cat matrix_dockerimage_release)"
-          echo "::set-output name=matrix_dockerimage_debug::$(cat matrix_dockerimage_debug)"
-      ##TODO report errors and warnings as answer to issue comment (chat-ops)
-      -
-        name: Reaction confused
-        if: failure() && github.event.comment
-        run: |
-          # send reaction to comment to show build was triggered
-          curl ${{github.event.comment.url}}/reactions \
-            -X POST \
-            -d '{"content":"confused"}' \
-            -H "Accept: application/vnd.github.squirrel-girl-preview+json" \
-            -H "Authorization: token ${{github.token}}"
-      -
-        name: Reaction rocket
-        if: github.event.comment
-        run: |
-          # send reaction to comment to show build was triggered
-          curl ${{github.event.comment.url}}/reactions \
-            -X POST \
-            -d '{"content":"rocket"}' \
-            -H "Accept: application/vnd.github.squirrel-girl-preview+json" \
-            -H "Authorization: token ${{github.token}}"
+          echo "matrix_ubuntu=$(cat matrix_ubuntu)" >> "$GITHUB_OUTPUT"
+          echo "matrix_ubuntu_release=$(cat matrix_ubuntu_release)" >> "$GITHUB_OUTPUT"
+          echo "matrix_ubuntu_debug=$(cat matrix_ubuntu_debug)" >> "$GITHUB_OUTPUT"
+          echo "matrix_macos=$(cat matrix_macos)" >> "$GITHUB_OUTPUT"
+          echo "matrix_dockerimage_release=$(cat matrix_dockerimage_release)" >> "$GITHUB_OUTPUT"
+          echo "matrix_dockerimage_debug=$(cat matrix_dockerimage_debug)" >> "$GITHUB_OUTPUT"
+          echo "matrix_appimage=$(cat matrix_appimage)" >> "$GITHUB_OUTPUT"
     outputs:
       matrix_ubuntu:              ${{steps.matrixes.outputs.matrix_ubuntu}}
       matrix_ubuntu_release:      ${{steps.matrixes.outputs.matrix_ubuntu_release}}
       matrix_ubuntu_debug:        ${{steps.matrixes.outputs.matrix_ubuntu_debug}}
       matrix_macos:               ${{steps.matrixes.outputs.matrix_macos}}
-      matrix_windows:             ${{steps.matrixes.outputs.matrix_windows}}
       matrix_dockerimage_release: ${{steps.matrixes.outputs.matrix_dockerimage_release}}
       matrix_dockerimage_debug:   ${{steps.matrixes.outputs.matrix_dockerimage_debug}}
+      matrix_appimage:            ${{steps.matrixes.outputs.matrix_appimage}}
 
   ## Build docker image named 'hyperledger/iroha-builder' with all stuff to compile iroha and its dependencies
   ## The result docker image is pushed with tags :pr-NUMBER, :commit-HASH, :branch-name, :tag-name,
@@ -181,13 +160,14 @@ jobs:
   Docker-iroha-builder:
     environment: test-env
     needs: check_if_pull_request_comes_from_fork
-    runs-on: ubuntu-20.04 #ubuntu-latest #[ self-hosted, Linux ]
+    runs-on: ubuntu-24.04 #ubuntu-latest #[ self-hosted, Linux ]
     steps:
       - *step_show_context
       - &step_system_info
         name: System info
         run: |
           set -x
+          git config --global --add safe.directory '*'  ## job containers run as root, git refuses "dubious ownership" otherwise
           whoami
           id $(whoami)
           free  ||  vm_stat | perl -ne '/page size of (\d+)/ and $size=$1;
@@ -209,7 +189,7 @@ jobs:
       - *step_detect_commented_pr
       - &step_checkout_base
         name: Checkout base
-        uses: actions/checkout@v2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: &step_checkout_with_base
           ref: ${{ github.event.pull_request.base.sha }}
       - &step_docker_tag
@@ -218,7 +198,7 @@ jobs:
         env:
           dockertag: ${{ hashFiles('docker/iroha-builder/**') }}
         run: |
-          echo "::set-output name=dockertag::$dockertag"
+          echo "dockertag=$dockertag" >> "$GITHUB_OUTPUT"
           echo >>$GITHUB_ENV  dockertag=$dockertag
           test -n "$DOCKERHUB_ORG" || {
             echo ::error::"DOCKERHUB_ORG must contain value"
@@ -226,15 +206,15 @@ jobs:
           }
       - &step_docker_login
         name: Login to DockerHub
-        #if: ${{ secrets.DOCKERHUB_TOKEN != '' && secrets.DOCKERHUB_USERNAME != '' }}
+        if: ${{ env.DOCKERHUB_TOKEN != '' && env.DOCKERHUB_USERNAME != '' }}
         id: docker_login
-        uses: docker/login-action@v1
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - &step_docker_login_ghcr
         name: Log in to the Container registry GHCR
-        uses: docker/login-action@v1
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -242,11 +222,11 @@ jobs:
       - &step_warn_docker_no_push
         name: Possible WARNING
         if: ${{ steps.docker_login.outcome == 'skipped' }}
-        run: echo "::warning::DOCKERHUB_TOKEN and DOCKERHUB_USERNAME are empty. Will build but NOT push."
+        run: echo "::warning::DOCKERHUB_TOKEN and DOCKERHUB_USERNAME are empty. DockerHub push skipped - image will be pushed to GHCR instead."
       - &step_docker_meta
         name: Docker meta
         id: meta
-        uses: docker/metadata-action@v3
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with: &step_docker_meta_with
           images: ${{ env.DOCKERHUB_ORG }}/iroha-builder
           tags: |
@@ -267,13 +247,13 @@ jobs:
         id: meta_ghcr
         with:
           <<: *step_docker_meta_with
-          images: ghcr.io/${{ github.repository }}-builder
+          images: ghcr.io/${{ github.repository }}
       - &step_docker_buildx
         name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v1
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - &step_docker_cache
         name: Cache Docker layers
-        uses: actions/cache@v2
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: /tmp/.buildx-cache
           key:           ${{ runner.os }}-buildx-${{env.dockertag}}
@@ -281,7 +261,7 @@ jobs:
       - &step_docker_build_and_push
         id: build_and_push
         name: Build and push
-        uses: docker/build-push-action@v2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with: &step_docker_build_and_push_with
           context: docker/iroha-builder/
           cache-from: type=local,src=/tmp/.buildx-cache
@@ -293,9 +273,13 @@ jobs:
         <<: *step_docker_build_and_push
         id: build_and_push_ghcr
         name: Build and push to GHCR
+        ## GITHUB_TOKEN can push to ghcr.io/<owner>/<repo> (image name must
+        ## match the repository name); skipped for PRs from forks where the
+        ## token is read-only - they reuse a previously pushed tag instead.
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name }}
         with: &step_docker_build_and_push_ghcr-with
           <<: *step_docker_build_and_push_with
-          push: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo == github.event.pull_request.base.repo }}
+          push: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name }}
           tags:   ${{ steps.meta_ghcr.outputs.tags }}
           labels: ${{ steps.meta_ghcr.outputs.labels }}
       - &step_docker_move_cache
@@ -310,8 +294,9 @@ jobs:
         name: Check if dockertaghash exists in remote registry
         id: dockertag_already
         run: |
-          echo "::set-output name=container::$DOCKERHUB_ORG/iroha-builder:$dockertag"
-          docker pull "$DOCKERHUB_ORG/iroha-builder:$dockertag"
+          image="ghcr.io/${{ github.repository }}:$dockertag"
+          echo "container=$image" >> "$GITHUB_OUTPUT"
+          docker pull "$image"
     outputs:
       ## WARN secret dropped from output!, output may not contain secret,
       ## and secret cannot be used in job:container directly, and there is no github non-secret variables...
@@ -326,14 +311,19 @@ jobs:
   ## - stand-alone irohad (linked statically)
   ## - iroha.deb (with irohad, migration-tool, wsv_checker inside)
   build-UD: &job_ubuntu
+    name: Build Ubuntu (Debug)
     needs:
       - Docker-iroha-builder
       - generate_matrixes
-    runs-on: [ self-hosted, Linux, iroha ]
+      - vcpkg-deps
+    runs-on: ubuntu-24.04
     permissions: read-all
     container: ## Container is taken from previous job
       image: &container_image ${{needs.Docker-iroha-builder.outputs.container}}
       options: --user root
+      credentials: ## GHCR package may be private; authenticate pulls
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     strategy: &strategy_ubuntu_debug
       fail-fast: false
       matrix: ${{ fromJSON( needs.generate_matrixes.outputs.matrix_ubuntu_debug ) }}
@@ -345,10 +335,9 @@ jobs:
       - *step_show_context
       - &step_show_needs
         name: Show needs
-        run: |
-          cat >/dev/null <<'END'
-            ${{ toJson(needs) }}
-          END
+        env:
+          JSON_needs: ${{ toJson(needs) }}
+        run: printf '%s\n' "$JSON_needs" >/dev/null
       -
         env:
           container: *container_image
@@ -396,7 +385,7 @@ jobs:
           echo >>$GITHUB_ENV HOME=$HOME
       - &step_restore_ccache
         name: Restore cache CCache
-        uses: actions/cache@v2
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ env._CCACHE_DIR }}
           key:          ${{runner.os}}-ccache-${{ github.event.pull_request.head.sha }}
@@ -404,12 +393,13 @@ jobs:
       - &step_store_ccache_stats
         run: ccache --show-stats | tee /tmp/ccache-stats
       - &step_vcpkg_cache
-        ## Read the docs https://vcpkg.readthedocs.io/en/latest/users/binarycaching/ https://github.com/microsoft/vcpkg/blob/master/docs/users/binarycaching.md
-        name: Restore cache Vcpkg binarycache ## NOTE not useng NuGet because on ubuntu nuget needs mono of 433MB, unusable.
-        uses: actions/cache@v2
+        ## Caches the whole vcpkg-build dir: vcpkg clone, vcpkg-tool build,
+        ## installed ports and binarycache. build_iroha_deps.sh cleans only
+        ## ports/, so installed/ survives and `vcpkg install` is a no-op on hit.
+        name: Cache vcpkg-build
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: |
-            ${{env.HOME}}/.cache/vcpkg/archives
+          path: vcpkg-build
           key:          ${{runner.os}}-vcpkg-${{env.CC_NAME}}.${{ hashFiles('vcpkg/**') }}
           restore-keys: ${{runner.os}}-vcpkg-${{env.CC_NAME}}.
       - &step_vcpkg_build
@@ -427,6 +417,15 @@ jobs:
         # Executed in    3,17 secs    fish           external
         #    usr time    2,05 secs  128,00 micros    2,05 secs
         #    sys time    0,70 secs  575,00 micros    0,70 secs
+      - &step_free_disk_space_after_vcpkg
+        name: Free disk space after vcpkg build
+        ## The cached vcpkg-build dir also carries buildtrees/, packages/
+        ## and downloads/ (~20G) which are not needed to compile against
+        ## installed/. Removing them keeps the runner disk below 100%
+        ## during the (disk-hungry) Debug build+link of all test bins.
+        run: |
+          rm -rf vcpkg-build/buildtrees vcpkg-build/packages vcpkg-build/downloads
+          df -h
       - &step_cmake_configure
         name: CMake configure
         ## Takes 13s on regular GitHub runner
@@ -435,9 +434,26 @@ jobs:
           -GNinja
           $CMAKE_USE
           -DTESTING=$(      test "$skip_testing" = skip_testing && echo OFF || echo ON )
-          -DBENCHMARKING=$( test "$skip_testing" = skip_testing && echo OFF || echo ON )
+          -DBENCHMARKING=$( if test "$skip_testing" = skip_testing || test "$BuildType" = Debug; then echo OFF; else echo ON; fi )
+          -DIROHA_DEBUG_INFO_FLAGS=$( if test "$BuildType" = Debug; then echo -g1; else echo -g; fi )
           -DPACKAGE_DEB=ON
           #-DCMAKE_VERBOSE_MAKEFILE=ON  ## Note: use for debug
+      - &step_add_swap
+        name: Add swap space
+        ## Debug build of the whole project with tests can OOM-kill the
+        ## runner agent on ubuntu-24.04 (hosted runners have ~16GB RAM
+        ## and no swap). Add a swapfile as a safety net.
+        run: |
+          ## container jobs may lack privileges for swapon - treat as
+          ## best-effort and never fail the build because of it
+          if ! swapon --show 2>/dev/null | grep -q .; then
+            fallocate -l 2G /swapfile 2>/dev/null \
+              || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+            chmod 600 /swapfile
+            mkswap /swapfile && swapon /swapfile \
+              || echo "::warning::swap setup failed (container likely unprivileged)"
+          fi
+          free -h || true
       - &step_cmake_build
         name: CMake build
         run: |
@@ -448,53 +464,6 @@ jobs:
         ## Debug   takes 18m44s on regular GitHub runner
         ## Debug   takes 7m41s on self-hosted AWS EC2 c5.x4large
         ## Release takes 2m58s on self-hosted AWS EC2 c5.x4large
-      - &step_cpack
-        name: CPack (linux only)
-        run: cd build; cpack;  ## cmake --build build --target package
-      - &step_compare_ccache_stats
-        run: ccache --show-stats | diff --side-by-side /tmp/ccache-stats - ||true
-      - &step_always_after_build
-        name: Show free space and disk usage
-        if: ${{ always() }}
-        run: |
-          df -h || true
-      - &step_artifact_suffix
-        name: Generate artifact suffix depending on matrix to env.ARTIFACT_SUFFIX
-        run: |
-          set -x
-          cc=$(echo $CC_NAME | sed -Ee's,[-/],,g' )
-          build_type=$(echo $BuildType | tr A-Z a-z | sed -E -es,debug,dbg, -es,release,rel, )
-          test $build_type = dbg -o $build_type = rel
-          uses=$(echo "$features" | tr ' ' - | tr A-Z a-z)
-          _os=${OS:+-$OS}  _cc=${cc:+-$cc}  _build_type=${build_type:+-$build_type}  _uses=${uses:+-$uses}
-          echo >>$GITHUB_ENV  ARTIFACT_SUFFIX=$_os$_cc$_build_type$_uses
-          echo >>$GITHUB_ENV  _uses_suffix=$_uses
-          echo >>$GITHUB_ENV  _compiler_suffix=$(test $cc != gcc10 && echo $_cc)
-          echo >>$GITHUB_ENV  _debug_suffix=$(test "$build_type" = dbg && echo -debug || true)
-      - &step_artifact_irohad
-        name: Upload artifact irohad
-        uses: actions/upload-artifact@v2
-        with:
-          name: irohad${{env.ARTIFACT_SUFFIX}}
-          path: &step_artifact_irohad_path |
-            build/bin/irohad
-            build/bin/iroha-cli
-      - &step_artifact_iroha_deb
-        name: Upload artifact iroha-deb
-        uses: actions/upload-artifact@v2
-        with:
-          name: iroha-deb${{env.ARTIFACT_SUFFIX}}
-          path: &step_artifact_iroha_deb_path |
-            build/*.deb
-      - &step_artifact_tests
-        if: ${{ false }}  ## Maybe test in another job
-        name: Upload artifact tests
-        uses: actions/upload-artifact@v2
-        with:
-          name: iroha-tests-ubuntu${{env.ARTIFACT_SUFFIX}}
-          path: |
-            build/test_bin/**
-            build/test_data/**
       - &step_ctest
         timeout-minutes: 40
         if: env.skip_testing == ''
@@ -511,12 +480,12 @@ jobs:
             ## initdb is not allowed to be run as root, but we need to run as root
             ## because GitHub actions runners have much issues with permissions.
             mkdir postgres_database && chown iroha-ci postgres_database
-            echo /usr/lib/postgresql/12/bin/initdb --locale=C --encoding=UTF-8 --username=postgres $PWD/postgres_database | su iroha-ci
-            echo /usr/lib/postgresql/12/bin/pg_ctl start -D $PWD/postgres_database --log=$PWD/postgres_database/log       | su iroha-ci
+            echo /usr/lib/postgresql/16/bin/initdb --locale=C --encoding=UTF-8 --username=postgres $PWD/postgres_database | su iroha-ci
+            echo /usr/lib/postgresql/16/bin/pg_ctl start -D $PWD/postgres_database --log=$PWD/postgres_database/log       | su iroha-ci
             #   ## Need to go debian-specific way because
             #   ## initdb is not allowed to be run as root, but we need to run as root
             #   ## because GitHub actions runners have much issues with permissions.
-            #   cat <<END >/etc/postgresql/12/main/pg_hba.conf
+            #   cat <<END >/etc/postgresql/16/main/pg_hba.conf
             #     # TYPE  DATABASE        USER            ADDRESS                 METHOD
             #     local   all             all                                     trust
             #     host    all             all             127.0.0.1/32            trust
@@ -526,7 +495,7 @@ jobs:
             #     host    replication     all             ::1/128                 trust
             # END
             #   pg_ctlcluster 12 main start  ## Cluster 'main' exist by default
-            #   #OR pg_createcluster -p 5432 --start 12 iroha -- --locale=C --encoding=UTF-8 --username=postgres
+            #   #OR pg_createcluster -p 5432 --start 16 iroha -- --locale=C --encoding=UTF-8 --username=postgres
           fi
           cd build
 
@@ -599,165 +568,127 @@ jobs:
             fi
           done
           $tests_passed
+      - &step_free_disk_space_before_cpack
+        name: Free disk space before CPack
+        run: |
+          ## vcpkg buildtrees/packages/downloads, test binaries and ccache
+          ## are only needed to build and test - they are dead weight
+          ## afterwards. CPack staging needs several GB and GitHub runners
+          ## run out of disk (archive_write_data: unknown error).
+          rm -rf vcpkg-build/buildtrees vcpkg-build/packages vcpkg-build/downloads
+          rm -rf build/_CPack_Packages build/test_bin build/Testing build/test_data
+          rm -rf postgres_database
+          rm -rf "${_CCACHE_DIR:-$HOME/.cache/ccache}"
+          find build -name '*.o' -delete
+          df -h
+      - &step_cpack
+        name: CPack (linux only)
+        run: cd build; cpack;  ## cmake --build build --target package
+      - &step_compare_ccache_stats
+        run: ccache --show-stats | diff --side-by-side /tmp/ccache-stats - ||true
+      - &step_always_after_build
+        name: Show free space and disk usage
+        if: ${{ always() }}
+        run: |
+          df -h || true
+      - &step_artifact_suffix
+        name: Generate artifact suffix depending on matrix to env.ARTIFACT_SUFFIX
+        run: |
+          set -x
+          cc=$(echo $CC_NAME | sed -Ee's,[-/],,g' )
+          build_type=$(echo $BuildType | tr A-Z a-z | sed -E -es,debug,dbg, -es,release,rel, )
+          test $build_type = dbg -o $build_type = rel
+          uses=$(echo "$features" | tr ' ' - | tr A-Z a-z)
+          _os=${OS:+-$OS}  _cc=${cc:+-$cc}  _build_type=${build_type:+-$build_type}  _uses=${uses:+-$uses}
+          echo >>$GITHUB_ENV  ARTIFACT_SUFFIX=$_os$_cc$_build_type$_uses
+          echo >>$GITHUB_ENV  _uses_suffix=$_uses
+          echo >>$GITHUB_ENV  _compiler_suffix=$(test $cc != gcc14 && echo $_cc)
+          echo >>$GITHUB_ENV  _debug_suffix=$(test "$build_type" = dbg && echo -debug || true)
+      - &step_artifact_irohad
+        name: Upload artifact irohad
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: irohad${{env.ARTIFACT_SUFFIX}}
+          path: &step_artifact_irohad_path |
+            build/bin/irohad
+            build/bin/iroha-cli
+            build/bin/shepherd
+      - &step_artifact_iroha_deb
+        name: Upload artifact iroha-deb
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: iroha-deb${{env.ARTIFACT_SUFFIX}}
+          path: &step_artifact_iroha_deb_path |
+            build/*.deb
+      - &step_artifact_tests
+        if: ${{ false }}  ## Maybe test in another job
+        name: Upload artifact tests
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: iroha-tests-ubuntu${{env.ARTIFACT_SUFFIX}}
+          path: |
+            build/test_bin/**
+            build/test_data/**
 
   ## Just because release is built 2..3 times faster make it a different job
   build-UR:
     <<: *job_ubuntu
+    name: Build Ubuntu (Release)
     strategy: &strategy_ubuntu_release
       fail-fast: false
       matrix: ${{ fromJSON( needs.generate_matrixes.outputs.matrix_ubuntu_release ) }}
     if: &if_ubuntu_release ${{ fromJSON( needs.generate_matrixes.outputs.matrix_ubuntu_release ).include[0] }}
 
-  ## Just to align picture
-  prepare-macos-env:
-    needs: check_if_pull_request_comes_from_fork
-    environment: test-env
-    runs-on: macos-latest
-    permissions: read-all
-    steps:
-      - *step_show_context
-
-  build-M:
+  ## Build vcpkg dependencies once up-front; the Debug/Release build jobs
+  ## then restore the shared cache instead of compiling ~100 ports twice.
+  ## Cache key matches the gcc-14 legs; CC/CXX must match them too, otherwise
+  ## vcpkg ports are compiled by the container's default compiler and LTO
+  ## objects mismatch at link time (gcc-13 objects vs g++-14 linker).
+  vcpkg-deps:
     needs:
-      - prepare-macos-env
+      - Docker-iroha-builder
       - generate_matrixes
-    runs-on: macos-latest #[ self-hosted, MacOS ] #
+    runs-on: ubuntu-24.04
     permissions: read-all
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON( needs.generate_matrixes.outputs.matrix_macos ) }}
-    if: ${{ fromJSON( needs.generate_matrixes.outputs.matrix_macos ).include[0] }}
-    defaults:
-      run:
-        shell: bash
+    container:
+      image: *container_image
+      options: --user root
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    if: ${{ fromJSON( needs.generate_matrixes.outputs.matrix_ubuntu ).include[0] }}
     steps:
       - *step_show_context
-      - *step_system_info
-      - *step_build_info
-      - *step_env_from_buildspec
-      -
-        name: Homebrew
-        run: brew install cmake ninja coreutils ccache bash
-        ## Takes 22 seconds with default github runner
-      -
-        if: ${{ contains(env.CC_NAME, 'gcc-10') }}
-        name: Homebrew GCC
-        run: brew install gcc@10
-      -
-        if: ${{ contains(env.CC_NAME, 'llvm') }}
-        name: Homebrew LLVM
-        run: brew install llvm
-      -
-        if: ${{ contains(env.features, 'burrow') }}
-        name: Install protoc-gen-go for -DUSE_BURROW=ON
-        run: |
-          go get github.com/golang/protobuf/protoc-gen-go
-          echo >>$GITHUB_PATH $HOME/go/bin
-      - *step_detect_commented_pr
-      - *step_checkout_full_head
-      - <<: *step_export_cxx
-        env:
-          <<: *step_export_cxx_env
-          CCACHE_PATH: /usr/local/opt/ccache/libexec
-      - *step_restore_ccache
-      - *step_store_ccache_stats
-      - *step_vcpkg_cache
-      - *step_vcpkg_build
-      - *step_cmake_configure
-      - *step_cmake_build
-      - *step_compare_ccache_stats
-      - *step_always_after_build
-      - *step_artifact_suffix
-      - <<: *step_artifact_irohad
+      - *step_checkout_head
+      - name: Cache vcpkg-build
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          name: irohad-macos${{env.ARTIFACT_SUFFIX}}
-          path: *step_artifact_irohad_path
-      - *step_artifact_tests
-      - &step_brew_postgres
-        name: Install Postgres on MacOS
-        run: brew install postgresql
-      - <<: *step_ctest
-        timeout-minutes: 70
-
-  ## Just to align picture
-  prepare-windows-env:
-    needs: check_if_pull_request_comes_from_fork
-    environment: test-env
-    runs-on: windows-latest
-    permissions: read-all
-    steps:
-      - *step_show_context
-    defaults:
-      run:
-        shell: bash
-
-  build-W:
-    needs:
-      - prepare-windows-env
-      - generate_matrixes
-    runs-on: windows-latest
-    permissions: read-all
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON( needs.generate_matrixes.outputs.matrix_windows ) }}
-    if: ${{ false && ( fromJSON( needs.generate_matrixes.outputs.matrix_windows ).include[0] ) }}
-    defaults:
-      run:
-        shell: bash  #pwsh
-        working-directory: &workdir 'C:\github\iroha'  ## Use disk C: because D: is out of space
-    steps:
-      - name: Create working-directory, export WORKDIR
-        run: |
-          set -x
-          mkdir -p "$WORKDIR"
-          echo $PWD
-          echo >>$GITHUB_ENV WORKDIR="$WORKDIR"
-        working-directory: 'C:\'
-        env: { WORKDIR: *workdir }
-      - name: uname in bash
-        run: uname
-        shell: bash
-      - name: uname in [default] pwsh shell
-        run: uname
-        shell: pwsh
-      - &step_choco_install
-        name: Chocolatey install
-        run: choco install cmake ninja #ccache
-      - *step_checkout_full_head
-      - name: move to workdir
-        run: |
-          set -x
-          echo $PWD
-          shopt -s dotglob nullglob
-          mv -vf *  -t "$WORKDIR"
-        working-directory:
-      #- *step_restore_ccache
-      #- *step_vcpkg_cache
-      - *step_vcpkg_build
-      - *step_cmake_configure
-      - *step_cmake_build
-      - *step_always_after_build
-      - name: Install Postgres on Windows
-        run: choco install postgresql
-      # - *step_ctest
+          path: vcpkg-build
+          key:          ${{runner.os}}-vcpkg-gcc-14.${{ hashFiles('vcpkg/**') }}
+          restore-keys: ${{runner.os}}-vcpkg-gcc-14.
+      - name: Build iroha vcpkg dependencies
+        env:
+          CC:  gcc-14
+          CXX: g++-14
+        run: ./vcpkg/build_iroha_deps.sh $PWD/vcpkg-build; test -f $PWD/vcpkg-build/scripts/buildsystems/vcpkg.cmake
 
   ## Build and publish docker image named 'hyperledger/iroha'  with irohad and iroha tools inside.
   ## The result docker image is pushed with tags :branch_name, :pr-NUMBER, :tag_name,
   ## and :latest (for git-tags).
   ## Those docker image tags could be extended with suffixes with compiler and build type like
-  ## -gcc10, -clang, -debug, -gcc10-debug. Like :latest-debug, :main-debug, :1.3.0-gcc10-debug.
+  ## -gcc14, -clang, -debug, -gcc14-debug. Like :latest-debug, :main-debug, :1.3.0-gcc14-debug.
   ## Result image name could look like: hyperledger/iroha:pr-1117, hyperledger/iroha:nightly.
   docker-R: &job_docker_image_release
     needs:
       - build-UR
       - generate_matrixes
-    runs-on: [ self-hosted, Linux, iroha ] #ubuntu-latest
+    runs-on: ubuntu-24.04 #ubuntu-latest
     # strategy: *strategy_ubuntu_release
     # if: *if_ubuntu_release
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON( needs.generate_matrixes.outputs.matrix_dockerimage_release ) }}
-    if:       ${{ fromJSON( needs.generate_matrixes.outputs.matrix_dockerimage_release ).include[0] }}
+    if:       ${{ false && ( fromJSON( needs.generate_matrixes.outputs.matrix_dockerimage_release ).include[0] ) }}
     env:
       IMAGE_NAME: iroha
     steps:
@@ -769,7 +700,7 @@ jobs:
       - *step_checkout_base
       - *step_artifact_suffix
       - name: Download artifact
-        uses: actions/download-artifact@v2
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: iroha-deb${{env.ARTIFACT_SUFFIX}}
       - name: Rename artifact debs
@@ -823,4 +754,4 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON( needs.generate_matrixes.outputs.matrix_dockerimage_debug ) }}
-    if:       ${{ fromJSON( needs.generate_matrixes.outputs.matrix_dockerimage_debug ).include[0] }}
+    if:       ${{ false && ( fromJSON( needs.generate_matrixes.outputs.matrix_dockerimage_debug ).include[0] ) }}

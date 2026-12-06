@@ -4,6 +4,7 @@
  */
 
 #include <gflags/gflags.h>
+#include <format>
 
 #include <algorithm>
 #include <filesystem>
@@ -154,9 +155,9 @@ expected::Result<void> initialize() try {
 #define STRX(x) #x
 #define STR(x) STRX(x)
 #define PRINT_NAME_HAVE_DIFFERENT(name, x, y) \
-  fmt::print(name " have different " STR(x) ": '{}' and '{}'\n", (x), (y))
+  std::cout << std::format(name " have different " STR(x) ": '{}' and '{}'\n", (x), (y))
 #define TYPES_PRINT_NAME_HAVE_DIFFERENT(type, name, x, y)               \
-  fmt::print(type "-s '{}' have different " STR(x) ": '{}' and '{}'\n", \
+  std::cout << std::format(type "-s '{}' have different " STR(x) ": '{}' and '{}'\n", \
              (name),                                                    \
              (x),                                                       \
              (y))
@@ -194,7 +195,7 @@ expected::Result<void> initialize() try {
   if (not xequal((x), (y), [](auto const &l, auto const &r) { \
         return l.check_equals(r);                             \
       })) {                                                   \
-    fmt::print(type "-s have different " STR(x) ".\n");       \
+    std::cout << std::format(type "-s have different " STR(x) ".\n");       \
     checked_result = false;                                   \
   }
 #define COUNT_INEQUALITIES(type, name, x, y)                 \
@@ -232,13 +233,13 @@ struct short_string {
   }
 };
 template <>
-struct fmt::formatter<short_string> {
-  constexpr auto parse(format_parse_context &ctx) {
+struct std::formatter<short_string> {
+  constexpr auto parse(std::format_parse_context &ctx) {
     return ctx.begin();
   }
   template <typename FormatContext>
-  auto format(const short_string &s, FormatContext &ctx) {
-    return format_to(ctx.out(), "{}{}", s.sstr, s.dots);
+  auto format(const short_string &s, FormatContext &ctx) const {
+    return std::format_to(ctx.out(), "{}{}", s.sstr, s.dots);
   }
 };
 
@@ -388,13 +389,13 @@ struct GrantablePermissions {
   }
 };
 template <>
-struct fmt::formatter<GrantablePermissions> {
-  constexpr auto parse(format_parse_context &ctx) {
+struct std::formatter<GrantablePermissions> {
+  constexpr auto parse(std::format_parse_context &ctx) {
     return ctx.begin();
   }
   template <typename FormatContext>
-  auto format(const GrantablePermissions &gp, FormatContext &ctx) {
-    return format_to(
+  auto format(const GrantablePermissions &gp, FormatContext &ctx) const {
+    return std::format_to(
         ctx.out(), "{{{}:{}}}", gp.permittee_account_id, gp.permission_bits);
   }
 };
@@ -432,14 +433,14 @@ struct Account {
     bool checked_result = true;
     int inequalities_counter = 0;
     if (name != o.name) {
-      fmt::print("Accounts have different name: '{}' and '{}'\n", name, o.name);
+      std::cout << std::format("Accounts have different name: '{}' and '{}'\n", name, o.name);
       ++inequalities_counter;
       return false;
     }
     CHECK_EQUALS_JSON("Accounts", name, details_json, o.details_json)
     CHECK_EQUALS_NAMED("Accounts", name, quorum, o.quorum)
     if (assetsquantity.size() != o.assetsquantity.size()) {
-      fmt::print(
+      std::cout << std::format(
           "Accounts '{}' have different sizes of assetsquantity: '{}' and "
           "'{}'\n",
           name,
@@ -452,14 +453,14 @@ struct Account {
             assetsquantity, o.assetsquantity, [](auto const &l, auto const &r) {
               return l.check_equals(r);
             })) {
-      fmt::print("Accounts '{}' have different assetsquantity\n", name);
+      std::cout << std::format("Accounts '{}' have different assetsquantity\n", name);
       ++inequalities_counter;
       return false;
     }
     if (not xequal(
             signatories, o.signatories, [&](auto const &l, auto const &r) {
               if (l != r) {
-                fmt::print(
+                std::cout << std::format(
                     "Accounts '{}' have different signatories '{}' and '{}'\n",
                     name,
                     l,
@@ -468,12 +469,12 @@ struct Account {
               }
               return true;
             })) {
-      fmt::print("Accounts '{}' have different signatories.\n", name);
+      std::cout << std::format("Accounts '{}' have different signatories.\n", name);
       ++inequalities_counter;
     }
     if (not xequal(roles, o.roles, [&](auto const &l, auto const &r) {
           if (l != r) {
-            fmt::print("Accounts '{}' have different roles '{}' and '{}'\n",
+            std::cout << std::format("Accounts '{}' have different roles '{}' and '{}'\n",
                        name,
                        l,
                        r);
@@ -481,14 +482,14 @@ struct Account {
           }
           return true;
         })) {
-      fmt::print("Accounts '{}' have different roles.\n", name);
+      std::cout << std::format("Accounts '{}' have different roles.\n", name);
       ++inequalities_counter;
     }
     if (not xequal(grantable_permissions,
                    o.grantable_permissions,
                    [&](auto const &l, auto const &r) {
                      if (l != r) {
-                       fmt::print(
+                       std::cout << std::format(
                            "Accounts '{}' have different grantable_permissions "
                            "'{}' and '{}'\n",
                            name,
@@ -498,7 +499,7 @@ struct Account {
                      }
                      return true;
                    })) {
-      fmt::print(
+      std::cout << std::format(
           "Accounts '{}' have different grantable_permissions: sizes are {} "
           "and {}\n",
           name,
@@ -549,7 +550,7 @@ struct Domain {
             begin(other.accounts),
             end(other.accounts),
             [](auto const &l, auto const &r) { return l.check_equals(r); })) {
-      fmt::print("Domains '{}' have different accounts.\n", name);
+      std::cout << std::format("Domains '{}' have different accounts.\n", name);
       return false;
     }
     if (not std::equal(
@@ -558,7 +559,7 @@ struct Domain {
             begin(other.assets_precision),
             end(other.assets_precision),
             [](auto const &l, auto const &r) { return l.check_equals(r); })) {
-      fmt::print("Domains '{}' have different assets_precision.\n", name);
+      std::cout << std::format("Domains '{}' have different assets_precision.\n", name);
       return false;
     }
     return true;
@@ -571,8 +572,15 @@ struct Wsv {
   std::string top_block_hash;
   unsigned long long total_transactions_count = 0;
   std::set<Peer> peers;
+  std::set<Peer> sync_peers;
   std::set<Role> roles;
   std::set<Domain> domains;
+  /// Canonical "engine|..." tuples for Burrow/CallEngine state
+  /// (engine_calls, burrow_account_data, burrow_account_key_value,
+  /// burrow_tx_logs, burrow_tx_logs_topics). Both backends serialize
+  /// their state into the same tuple format so plain set equality
+  /// proves the states are identical.
+  std::set<std::string> engine_entries;
 
   // clang-format off
    friend ostream& operator<<(ostream& os, Wsv const& w){
@@ -581,8 +589,12 @@ struct Wsv {
          << " top_block_hash:"<<w.top_block_hash<<"\n"
          << " total_transactions_count:"<<w.total_transactions_count<<"\n"
          << " peers["<<w.peers.size()<<"]:[ " << w.peers << " ]\n"
+         << " sync_peers["<<w.sync_peers.size()<<"]:[ " << w.sync_peers << " ]\n"
          << " roles["<<w.roles.size()<<"]:[ " << w.roles << " ]\n"
-         << " domains["<<w.domains.size()<<"]:[ " << w.domains << " ]\n";
+         << " domains["<<w.domains.size()<<"]:[ " << w.domains << " ]\n"
+         << " engine_entries["<<w.engine_entries.size()<<"]:[\n";
+      for (auto const &e : w.engine_entries) os << "  " << e << "\n";
+      os << " ]\n";
       return os;
    }
   // clang-format on
@@ -595,8 +607,36 @@ struct Wsv {
     CHECK_EQUALS(
         "Wsv-s", total_transactions_count, other.total_transactions_count)
     CHECK_EQUAL_RANGES("Wsv", peers, other.peers)
+    CHECK_EQUAL_RANGES("Wsv", sync_peers, other.sync_peers)
     CHECK_EQUAL_RANGES("Wsv", roles, other.roles)
     CHECK_EQUAL_RANGES("Wsv", domains, other.domains)
+    if (engine_entries != other.engine_entries) {
+      std::set<std::string> only_rocks, only_pg;
+      std::set_difference(engine_entries.begin(), engine_entries.end(),
+                          other.engine_entries.begin(),
+                          other.engine_entries.end(),
+                          std::inserter(only_rocks, only_rocks.begin()));
+      std::set_difference(other.engine_entries.begin(),
+                          other.engine_entries.end(),
+                          engine_entries.begin(), engine_entries.end(),
+                          std::inserter(only_pg, only_pg.begin()));
+      std::cout << std::format(
+          "Wsv-s have different engine (CallEngine/Burrow) state: "
+          "{} entries only in rocksdb, {} only in postgres.\n",
+          only_rocks.size(),
+          only_pg.size());
+      size_t shown = 0;
+      for (auto const &e : only_rocks) {
+        if (shown++ >= 10) break;
+        std::cout << "  rocksdb-only: " << e << "\n";
+      }
+      shown = 0;
+      for (auto const &e : only_pg) {
+        if (shown++ >= 10) break;
+        std::cout << "  postgres-only: " << e << "\n";
+      }
+      checked_result = false;
+    }
     return checked_result;
   }
 
@@ -630,7 +670,16 @@ bool Wsv::from_rocksdb(RocksDbCommon &rdbc) {
       grant_perms_map;  // required because permittee domain could not exist at
                         // the moment of iteration
   std::map<const Account *, size_t> assets_counts, details_count;
-  unsigned peers_count = 0;  // Just to assert integrity
+  unsigned peers_count = 0;        // Just to assert integrity
+  unsigned sync_peers_count = 0;   // Just to assert integrity
+  /// CallEngine state collected during enumeration. call_id ->
+  /// (tx_hash, cmd_index); deploys/responses are joined by call_id
+  /// after the scan because RocksDB stores them under different keys.
+  std::map<std::string, std::pair<std::string, std::string>>
+      engine_calls;
+  std::map<std::string, std::string> engine_deploys;
+  std::map<std::string, std::string> engine_responses;
+  std::set<std::string> engine_simple_entries;
   auto status = rdbc.enumerate(
       [&](auto const &it, size_t key_sz) {
         auto key =
@@ -648,14 +697,24 @@ bool Wsv::from_rocksdb(RocksDbCommon &rdbc) {
           }
           return false;
         };
+        auto const has_params = [&key] {
+          return !key.empty() && key.front() == fmtstrings::kDelimiter.front();
+        };
         // cout << "-- " << key << endl;
         if (key_starts_with_and_drop(RDB_F_VERSION)) {
           assert(key.empty());
           schema_version = std::string{val};
-          if (! FLAGS_ignore_checking_with_schema_version)
-          {
-            assert(schema_version == "1#4#0" &&
-                   "This version of iroha_wsv_diff can check WSV in RocksDB of version 1.4.0 only");
+          if (!FLAGS_ignore_checking_with_schema_version) {
+            // The WSV key layout implemented here matches Iroha 1.x.
+            // Warn on anything else instead of asserting: this is a
+            // diagnostic tool and a hard failure hides all information.
+            if (schema_version.rfind("1#", 0) != 0) {
+              std::cout << std::format(
+                  "WARNING: wsv_diff supports RocksDB WSV layout of "
+                  "Iroha 1.x, found schema version '{}'. "
+                  "Results may be unreliable.\n",
+                  schema_version);
+            }
           }
         } else if (key_starts_with_and_drop(RDB_NETWORK)) {
           if (key_starts_with_and_drop(RDB_PEERS)) {
@@ -679,6 +738,30 @@ bool Wsv::from_rocksdb(RocksDbCommon &rdbc) {
               assert(0 && "unexpected key under RDB_ROOT RDB_WSV RDB_PEERS");
             }
           }  // RDB_PEERS
+          else if (key_starts_with_and_drop(RDB_S_PEERS)) {
+            if (key_starts_with_and_drop(RDB_ADDRESS)) {
+              auto pubkey = get_unquoted_key(key);
+              assert(key.empty());
+              auto const peer_was_inserted [[maybe_unused]] =
+                  sync_peers.insert(
+                      Peer{std::string(pubkey), std::string(val), ""})
+                      .second;
+              assert(peer_was_inserted);
+            } else if (key_starts_with_and_drop(RDB_TLS)) {
+              auto pubkey = get_unquoted_key(key);
+              assert(key.empty());
+              auto it_peer =
+                  sync_peers.find(Peer{std::string(pubkey), "", ""});
+              assert(it_peer != end(sync_peers));  // must exist
+              it_peer->tls = std::string(val);
+            } else if (key_starts_with_and_drop(RDB_F_PEERS_COUNT)) {
+              assert(key.empty());
+              sync_peers_count = std::stoull(std::string(val));
+            } else {
+              assert(0
+                     && "unexpected key under RDB_ROOT RDB_WSV RDB_S_PEERS");
+            }
+          }  // RDB_S_PEERS
           else if (key_starts_with_and_drop(RDB_STORE)) {
             if (key_starts_with_and_drop(RDB_F_TOP_BLOCK)) {
               assert(key.empty());
@@ -810,7 +893,7 @@ bool Wsv::from_rocksdb(RocksDbCommon &rdbc) {
               // This is to validate DB layout
               key = {};
             } else {
-              fmt::print("Wrong RocksDB layout: unexpected key '{}'\n",
+              std::cout << std::format("Wrong RocksDB layout: unexpected key '{}'\n",
                          string_view(it->key().data() + key_sz,
                                      it->key().size() - key_sz));
               std::abort();
@@ -823,7 +906,7 @@ bool Wsv::from_rocksdb(RocksDbCommon &rdbc) {
             // This is to validate DB layout
             key = {};
           } else {
-            fmt::print("Wrong RocksDB layout: unexpected key '{}'\n",
+            std::cout << std::format("Wrong RocksDB layout: unexpected key '{}'\n",
                        string_view(it->key().data() + key_sz,
                                    it->key().size() - key_sz));
             std::abort();
@@ -834,6 +917,82 @@ bool Wsv::from_rocksdb(RocksDbCommon &rdbc) {
         }  // RDB_TRANSACTIONS
         else if (key_starts_with_and_drop(RDB_SETTINGS)) {
           // This is to validate DB layout
+          key = {};
+        } else if (key_starts_with_and_drop(RDB_EVM_STORAGE)) {
+          // CallEngine/Burrow state. Layout (see rocksdb_common.hpp):
+          //   Ee/<tx_hash>/<cmd_index>/ -> call_id        (e = engine calls)
+          //   EeX                     -> next call id    (counter, skipped)
+          //   Ea/<address>/           -> account data    (a = accounts)
+          //   EA/<address>/<key>/     -> storage kv      (A = account kv)
+          //   EW/<call_id>/           -> created address (W = deploys)
+          //   ER/<call_id>/           -> "callee|response" (R = calls)
+          //   Ey/<call_id>/<ix>/      -> "log_idx#addr#data" (y = logs)
+          //   EyX                     -> next log ix     (counter, skipped)
+          //   EY/<log_idx>/<ix>/      -> topic           (Y = topics)
+          if (key_starts_with_and_drop(RDB_ENGINE_CALLS)) {
+            if (has_params()) {
+              auto const tx_hash = get_unquoted_key(key);
+              auto const cmd_index = get_unquoted_key(key);
+              engine_calls[std::string(val)] = {std::string(tx_hash),
+                                                std::string(cmd_index)};
+            }
+            // else: next-call-id counter, nothing to compare
+          } else if (key_starts_with_and_drop(RDB_ACCOUNT_KV)) {
+            if (has_params()) {
+              auto const addr = get_unquoted_key(key);
+              auto const k = get_unquoted_key(key);
+              engine_simple_entries.insert(
+                  "kv|" + std::string(addr) + "|" + std::string(k) + "|"
+                  + std::string(val));
+            }
+          } else if (key_starts_with_and_drop(RDB_ACCOUNTS)) {
+            if (has_params()) {
+              auto const addr = get_unquoted_key(key);
+              engine_simple_entries.insert("acct|" + std::string(addr) + "|"
+                                           + std::string(val));
+            }
+          } else if (key_starts_with_and_drop(RDB_EC_DEPLOYS)) {
+            if (has_params()) {
+              auto const call_id = get_unquoted_key(key);
+              engine_deploys[std::string(call_id)] = std::string(val);
+            }
+          } else if (key_starts_with_and_drop(RDB_EC_CON_CALLS)) {
+            if (has_params()) {
+              auto const call_id = get_unquoted_key(key);
+              engine_responses[std::string(call_id)] = std::string(val);
+            }
+          } else if (key_starts_with_and_drop(RDB_LOGS)) {
+            if (has_params()) {
+              auto const call_id = get_unquoted_key(key);
+              auto const ix = get_unquoted_key(key);
+              (void)ix;  // timestamp-based suffix, not needed for comparison
+              // value format: "<log_idx>#<address>#<data>"
+              auto const sep1 = val.find('#');
+              auto const sep2 =
+                  sep1 == string_view::npos ? sep1 : val.find('#', sep1 + 1);
+              if (sep1 != string_view::npos && sep2 != string_view::npos) {
+                engine_simple_entries.insert(
+                    "log|" + std::string(call_id) + "|"
+                    + std::string(val.substr(0, sep1)) + "|"
+                    + std::string(val.substr(sep1 + 1, sep2 - sep1 - 1))
+                    + "|" + std::string(val.substr(sep2 + 1)));
+              } else {
+                std::cout << "Unexpected CallEngine log value '" << val
+                          << "'" << std::endl;
+              }
+            }
+            // else: next-log-ix counter, nothing to compare
+          } else if (key_starts_with_and_drop(RDB_TOPICS)) {
+            if (has_params()) {
+              auto const log_idx = get_unquoted_key(key);
+              auto const ix = get_unquoted_key(key);
+              (void)ix;
+              engine_simple_entries.insert("topic|" + std::string(log_idx)
+                                           + "|" + std::string(val));
+            }
+          } else {
+            std::cout << "Unexpected CallEngine key '" << key << "'" << std::endl;
+          }
           key = {};
         } else {
           assert(0
@@ -864,6 +1023,34 @@ bool Wsv::from_rocksdb(RocksDbCommon &rdbc) {
     assert(wrcnt == detcnt);
   }
   assert(peers_count == peers.size());
+  assert(sync_peers_count == sync_peers.size());
+
+  // Compose canonical CallEngine tuples. Format must match
+  // Wsv::from_postgres exactly:
+  //   call|<call_id>|<tx_hash>|<cmd_index>|<callee>|<created_address>|
+  //   <engine_response>
+  for (auto &[call_id, hash_and_index] : engine_calls) {
+    auto &[tx_hash, cmd_index] = hash_and_index;
+    std::string callee, created_address, engine_response;
+    if (auto it = engine_deploys.find(call_id);
+        it != engine_deploys.end()) {
+      created_address = it->second;
+    }
+    if (auto it = engine_responses.find(call_id);
+        it != engine_responses.end()) {
+      // value format: "<callee>|<response>" (response may be empty)
+      auto const sep = it->second.find('|');
+      callee = it->second.substr(0, sep);
+      if (sep != std::string::npos)
+        engine_response = it->second.substr(sep + 1);
+    }
+    engine_entries.insert("call|" + call_id + "|" + tx_hash + "|" + cmd_index
+                          + "|" + callee + "|" + created_address + "|"
+                          + engine_response);
+  }
+  engine_entries.insert(engine_simple_entries.begin(),
+                        engine_simple_entries.end());
+
   return status.ok();
 }
 
@@ -906,7 +1093,9 @@ bool Wsv::from_postgres(soci::session &sql) {
     assert(inserted && "Domain was not inserted");
   }
 
-  rs = (sql.prepare << "SELECT * FROM role_has_permissions");
+  rs = (sql.prepare
+        << "SELECT role_id, permission::text AS permission "
+           "FROM role_has_permissions");
   for (auto &r : rs) {
     auto const inserted [[maybe_unused]] =
         roles.insert(Role::from_soci_row(r)).second;
@@ -979,7 +1168,10 @@ bool Wsv::from_postgres(soci::session &sql) {
            && "Role was not inserted to domains[id].accounts[id].roles");
   }
 
-  rs = (sql.prepare << "SELECT * FROM account_has_grantable_permissions");
+  rs = (sql.prepare
+        << "SELECT permittee_account_id, account_id, "
+           "permission::text AS permission "
+           "FROM account_has_grantable_permissions");
   for (auto &r : rs) {
     std::string permitter_account_id;
     GrantablePermissions gp;
@@ -987,7 +1179,7 @@ bool Wsv::from_postgres(soci::session &sql) {
     auto &acc = find_account_by_id(permitter_account_id);
     auto [it_gp, inserted] = acc.grantable_permissions.insert(gp);
     if (!inserted) {
-      fmt::print("--gp {} already exist in acc {}: {}\n",
+      std::cout << std::format("--gp {} already exist in acc {}: {}\n",
                  gp,
                  permitter_account_id,
                  *it_gp);
@@ -995,6 +1187,76 @@ bool Wsv::from_postgres(soci::session &sql) {
            << endl;
     }
     assert(inserted && "grantable_permissions failed to insert");
+  }
+
+  rs = (sql.prepare << "SELECT * FROM sync_peer");
+  for (auto &r : rs) {
+    auto const inserted [[maybe_unused]] =
+        sync_peers.insert(Peer::from_soci_row(r)).second;
+    assert(inserted && "Sync peer was not inserted");
+  }
+
+  // CallEngine/Burrow state. Tuple formats must match
+  // Wsv::from_rocksdb exactly. Older schemas may not have these
+  // tables; in that case the engine state is simply absent.
+  try {
+    rs = (sql.prepare
+          << "SELECT call_id, tx_hash, cmd_index, coalesce(callee, ''), "
+             "coalesce(created_address, ''), coalesce(engine_response, '') "
+             "FROM engine_calls");
+    for (auto &r : rs) {
+      int call_id;
+      std::string tx_hash, callee, created_address, engine_response;
+      long long cmd_index;
+      r >> call_id >> tx_hash >> cmd_index >> callee >> created_address
+        >> engine_response;
+      engine_entries.insert("call|" + std::to_string(call_id) + "|" + tx_hash
+                            + "|" + std::to_string(cmd_index) + "|" + callee
+                            + "|" + created_address + "|" + engine_response);
+    }
+
+    rs = (sql.prepare
+          << "SELECT call_id, log_idx, address, data FROM burrow_tx_logs");
+    for (auto &r : rs) {
+      int call_id, log_idx;
+      std::string address, data;
+      r >> call_id >> log_idx >> address >> data;
+      engine_entries.insert("log|" + std::to_string(call_id) + "|"
+                            + std::to_string(log_idx) + "|" + address + "|"
+                            + data);
+    }
+
+    rs = (sql.prepare
+          << "SELECT log_idx, topic FROM burrow_tx_logs_topics");
+    for (auto &r : rs) {
+      int log_idx;
+      std::string topic;
+      r >> log_idx >> topic;
+      engine_entries.insert("topic|" + std::to_string(log_idx) + "|" + topic);
+    }
+
+    rs = (sql.prepare
+          << "SELECT address, data FROM burrow_account_data");
+    for (auto &r : rs) {
+      std::string address, data;
+      r >> address >> data;
+      engine_entries.insert("acct|" + address + "|" + data);
+    }
+
+    rs = (sql.prepare
+          << "SELECT address, key, value FROM burrow_account_key_value");
+    for (auto &r : rs) {
+      std::string address, key, value;
+      r >> address >> key >> value;
+      engine_entries.insert("kv|" + address + "|" + key + "|" + value);
+    }
+  } catch (std::exception const &e) {
+    std::cout << "WARNING: could not read CallEngine/Burrow tables from "
+                 "postgres ("
+              << e.what()
+              << "). Any CallEngine state found in rocksdb will be "
+                 "reported as a difference."
+              << std::endl;
   }
 
   return true;

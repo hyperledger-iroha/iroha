@@ -10,6 +10,7 @@
 
 #include <soci/soci.h>
 #include "common/result.hpp"
+#include "interfaces/iroha_internal/block.hpp"
 #include "interfaces/iroha_internal/query_response_factory.hpp"
 #include "logger/logger_fwd.hpp"
 
@@ -139,15 +140,27 @@ namespace iroha {
 
      private:
       /**
-       * Get transactions from block using range from range_gen and filtered by
-       * predicate pred and store them in dest_it
+       * Extract transactions from an already fetched block using range from
+       * range_gen and filtered by predicate pred, storing them in dest_it.
+       * Callers can batch-fetch blocks via BlockStorage::fetchBlocks and avoid
+       * one storage read per block height.
        */
       template <typename RangeGen, typename Pred, typename OutputIterator>
-      iroha::expected::Result<void, std::string> getTransactionsFromBlock(
+      iroha::expected::Result<void, std::string> getTransactionsFromBlockObject(
+          const shared_model::interface::Block &block,
           uint64_t block_id,
           RangeGen &&range_gen,
           Pred &&pred,
           OutputIterator dest_it);
+
+      /**
+       * Batch-fetch all blocks referenced by `index` (a map keyed by block
+       * height) with a single storage call, then invoke `extract` for each
+       * entry with the fetched block and the map entry.
+       */
+      template <typename IndexMap, typename Extract>
+      iroha::expected::Result<void, std::string> forEachFetchedBlock(
+          const IndexMap &index, Extract &&extract);
 
       /**
        * Execute query and return its response

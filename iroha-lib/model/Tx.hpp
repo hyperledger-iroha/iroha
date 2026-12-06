@@ -1,5 +1,4 @@
-#ifndef TX_HPP
-#define TX_HPP
+#pragma once
 
 #include "transaction.pb.h"
 #include <boost/bimap.hpp>
@@ -35,7 +34,7 @@ public:
     Tx& addAssetQuantity(
             const std::string& asset_id,
             const std::string& amount,
-            const std::string& title);
+            const std::string& title = "");
     Tx& addPeer(
             const std::string& address,
             const std::string& pubkey,
@@ -85,7 +84,7 @@ public:
     Tx& subtractAssetQuantity(
             const std::string& asset_id,
             const std::string& amount,
-            const std::string& title);
+            const std::string& title = "");
     Tx& transferAsset(
             const std::string& account_id,
             const std::string& dest_account_id,
@@ -98,10 +97,18 @@ public:
             const std::string& value,
             const std::optional<std::string>& old_value,
             bool check_empty);
+    Tx& callEngine(
+            const std::string& caller,
+            const std::optional<std::string>& callee,
+            const std::string& input);
+
+    const iroha::protocol::Transaction& getTransaction() const
+    {
+        return protobuf_transaction_;
+    }
 
     const iroha::protocol::Transaction signAndAddSignature();
 };
 
 }
 
-#endif

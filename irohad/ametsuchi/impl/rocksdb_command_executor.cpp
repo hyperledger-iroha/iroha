@@ -4,17 +4,18 @@
  */
 
 #include "ametsuchi/impl/rocksdb_command_executor.hpp"
+#include "common/visitor.hpp"
 
-#include <fmt/core.h>
 #include <rocksdb/utilities/transaction.h>
 #include <boost/algorithm/string.hpp>
-#include <boost/variant/apply_visitor.hpp>
+#include <variant>
 #include "ametsuchi/impl/executor_common.hpp"
 #include "ametsuchi/impl/rocksdb_burrow_storage.hpp"
 #include "ametsuchi/impl/rocksdb_specific_query_executor.hpp"
 #include "ametsuchi/setting_query.hpp"
 #include "ametsuchi/vm_caller.hpp"
 #include "common/to_lower.hpp"
+#include "interfaces/command_error_codes.hpp"
 #include "interfaces/commands/add_asset_quantity.hpp"
 #include "interfaces/commands/add_peer.hpp"
 #include "interfaces/commands/add_signatory.hpp"
@@ -39,6 +40,7 @@
 #include "interfaces/common_objects/string_view_types.hpp"
 #include "main/rdb_status.hpp"
 #include "main/subscription.hpp"
+#include "common/std_format.hpp"
 
 using namespace iroha;
 using namespace iroha::ametsuchi;
@@ -100,7 +102,7 @@ CommandResult RocksDbCommandExecutor::execute(
     const std::string &tx_hash,
     shared_model::interface::types::CommandIndexType cmd_index,
     bool do_validation) {
-  return boost::apply_visitor(
+  return iroha::visit(
       [this, &creator_account_id, &tx_hash, cmd_index, do_validation](
           const auto &command) -> CommandResult {
         // TODO(iceseer): remove try-catch when commands will be implemented
@@ -134,14 +136,14 @@ CommandResult RocksDbCommandExecutor::execute(
             return expected::makeError(
                 CommandError{command.toString(),
                              result.assumeError().code,
-                             fmt::format("Command: {}. {}",
+                             std::format("Command: {}. {}",
                                          command.toString(),
                                          result.assumeError().description)});
 
           return {};
         } catch (std::exception &e) {
           return expected::makeError(CommandError{
-              command.toString(), ErrorCodes::kException, e.what()});
+              command.toString(), command_error::kInternalError, e.what()});
         }
       },
       cmd.get());
@@ -195,7 +197,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
   result += amount;
   common.valueBuffer().assign(result.toStringRepr());
   if (common.valueBuffer()[0] == 'N')
-    return makeError<void>(ErrorCodes::kInvalidAssetAmount,
+    return makeError<void>(command_error::add_asset_quantity::kQuantityOverflow,
                            "Invalid asset {} amount {}",
                            command.assetId(),
                            result.toString());
@@ -296,7 +298,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
   if (auto result = forSignatory<kDbOperation::kCheck, kDbEntry::kMustNotExist>(
           common, account_name, domain_id, pk);
       expected::hasError(result))
-    return makeError<void>(ErrorCodes::kSignatoryMustNotExist,
+    return makeError<void>(command_error::add_signatory::kAlreadyExists,
                            "Signatory must not exist.");
 
   common.valueBuffer().clear();
@@ -324,7 +326,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
         opt_permissions,
         forRole<kDbOperation::kGet, kDbEntry::kMustExist>(common, role_name));
     if (!opt_permissions->isSubsetOf(creator_permissions))
-      return makeError<void>(ErrorCodes::kNoPermissions,
+      return makeError<void>(command_error::kNoPermissions,
                              "Insufficient permissions");
   }
 
@@ -351,7 +353,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
     bool do_validation,
     shared_model::interface::RolePermissionSet const &creator_permissions) {
   if (!vm_caller_)
-    return makeError<void>(ErrorCodes::kNotConfigured,
+    return makeError<void>(command_error::kInternalError,
                            "Engine is not configured.");
 
   auto const &[creator_account_name, creator_domain_id] =
@@ -392,7 +394,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
             if (!burrow_storage.getCallId())
               if (auto result = burrow_storage.initCallId();
                   expected::hasError(result))
-                return makeError<void>(ErrorCodes::kNotConfigured,
+                return makeError<void>(command_error::kInternalError,
                                        "initCallId error: {}",
                                        result.assumeError());
 
@@ -406,9 +408,9 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
                       common, *burrow_storage.getCallId());
                   expected::hasError(result))
                 return makeError<void>(
-                    result.template assumeError().code,
+                    result.assumeError().code,
                     "CallEngineResponse: {}",
-                    result.template assumeError().description);
+                    result.assumeError().description);
             } else {
               if (value.value)
                 common.valueBuffer() = *value.value;
@@ -416,9 +418,9 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
                       common, *burrow_storage.getCallId());
                   expected::hasError(result))
                 return makeError<void>(
-                    result.template assumeError().code,
+                    result.assumeError().code,
                     "CallEngineDeploy: {}",
-                    result.template assumeError().description);
+                    result.assumeError().description);
             }
 
             return {};
@@ -440,22 +442,36 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
       staticSplitId<2>(creator_account_id);
   auto const &[account_name, domain_id] = staticSplitId<2>(command.accountId());
 
-  GrantablePermissionSet granted_account_permissions;
-  RDB_TRY_GET_VALUE(
-      opt_permissions,
-      forGrantablePermissions<kDbOperation::kGet, kDbEntry::kCanExist>(
-          common,
-          creator_account_name,
-          creator_domain_id,
-          command.accountId()));
-  if (opt_permissions)
-    granted_account_permissions = *opt_permissions;
+  if (do_validation) {
+    // reading the old value requires the same detail-read permission as
+    // GetAccountDetail
+    RDB_ERROR_CHECK(checkPermissions(domain_id,
+                                     creator_domain_id,
+                                     command.accountId(),
+                                     creator_account_id,
+                                     creator_permissions,
+                                     Role::kGetAllAccDetail,
+                                     Role::kGetDomainAccDetail,
+                                     Role::kGetMyAccDetail));
 
-  if (do_validation)
-    RDB_ERROR_CHECK(checkPermissions(creator_permissions,
-                                     granted_account_permissions,
-                                     Role::kGetMyAccDetail,
-                                     Grantable::kSetMyAccountDetail));
+    if (command.accountId() != creator_account_id) {
+      GrantablePermissionSet granted_account_permissions;
+      RDB_TRY_GET_VALUE(
+          opt_permissions,
+          forGrantablePermissions<kDbOperation::kGet, kDbEntry::kCanExist>(
+              common,
+              creator_account_name,
+              creator_domain_id,
+              command.accountId()));
+      if (opt_permissions)
+        granted_account_permissions = *opt_permissions;
+
+      RDB_ERROR_CHECK(checkPermissions(creator_permissions,
+                                       granted_account_permissions,
+                                       Role::kSetDetail,
+                                       Grantable::kSetMyAccountDetail));
+    }
+  }
 
   std::string_view const creator_id = !creator_account_id.empty()
       ? creator_account_id
@@ -505,7 +521,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
     return {};
   }
 
-  return makeError<void>(ErrorCodes::kIncorrectOldValue, "Old value incorrect");
+  return makeError<void>(command_error::compare_and_set_account_detail::kNoMatchValue, "Old value incorrect");
 }
 
 RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
@@ -535,7 +551,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
       forRole<kDbOperation::kGet, kDbEntry::kMustExist>(common, default_role));
 
   if (do_validation && !opt_permissions->isSubsetOf(creator_permissions))
-    return makeError<void>(ErrorCodes::kNoPermissions,
+    return makeError<void>(command_error::kNoPermissions,
                            "Insufficient permissions");
 
   common.valueBuffer() = "";
@@ -648,7 +664,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
     RDB_ERROR_CHECK(checkPermissions(creator_permissions, {Role::kCreateRole}));
 
     if (!role_permissions.isSubsetOf(creator_permissions))
-      return makeError<void>(ErrorCodes::kNoPermissions,
+      return makeError<void>(command_error::kNoPermissions,
                              "Insufficient permissions");
   }
 
@@ -656,7 +672,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
   if (auto result = forRole<kDbOperation::kCheck, kDbEntry::kMustNotExist>(
           common, role_name);
       expected::hasError(result))
-    return makeError<void>(ErrorCodes::kRoleAlreadyExists, "Already exists.");
+    return makeError<void>(command_error::create_role::kAlreadyExists, "Already exists.");
 
   common.valueBuffer().assign(role_permissions.toBitstring());
   RDB_ERROR_CHECK(forRole<kDbOperation::kPut>(common, role_name));
@@ -723,7 +739,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
 
   // check if already granted
   if (granted_account_permissions.isSet(granted_perm))
-    return makeError<void>(ErrorCodes::kPermissionIsAlreadySet,
+    return makeError<void>(command_error::rocksdb_backend::kPermissionIsAlreadySet,
                            "Permission is already set.");
 
   granted_account_permissions.set(granted_perm);
@@ -744,7 +760,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
     bool do_validation,
     shared_model::interface::RolePermissionSet const &creator_permissions) {
   if (command.pubkey().empty())
-    return makeError<void>(ErrorCodes::kPublicKeyIsEmpty, "Pubkey empty.");
+    return makeError<void>(command_error::rocksdb_backend::kPublicKeyIsEmpty, "Pubkey empty.");
 
   if (do_validation)
     RDB_ERROR_CHECK(checkPermissions(creator_permissions,
@@ -769,7 +785,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
                         common, syncing_node));
   if (*opt_peers_count == 1ull)
     return makeError<void>(
-        ErrorCodes::kPeersCountIsNotEnough, "Can not remove last peer {}.", pk);
+        command_error::remove_peer::kTooFewPeers, "Can not remove last peer {}.", pk);
 
   common.encode(*opt_peers_count - 1ull);
   RDB_ERROR_CHECK(forPeersCount<kDbOperation::kPut>(common, syncing_node));
@@ -798,7 +814,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
   if (auto result = forQuorum<kDbOperation::kGet, kDbEntry::kMustExist>(
           common, account_name, domain_id);
       expected::hasError(result))
-    return makeError<void>(ErrorCodes::kNoAccount,
+    return makeError<void>(command_error::remove_signatory::kNoSuchAccount,
                            std::move(result.assumeError()));
   else
     quorum = *result.assumeValue();
@@ -831,7 +847,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
   if (auto result = forSignatory<kDbOperation::kCheck, kDbEntry::kMustExist>(
           common, account_name, domain_id, pk);
       expected::hasError(result))
-    return makeError<void>(ErrorCodes::kNoSignatory,
+    return makeError<void>(command_error::remove_signatory::kNoSuchSignatory,
                            std::move(result.assumeError()));
 
   uint64_t counter = 0;
@@ -847,7 +863,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
 
   if (counter <= quorum)
     return makeError<void>(
-        ErrorCodes::kCountNotEnough,
+        command_error::remove_signatory::kQuorumTooHigh,
         "Remove signatory {} for account {} with quorum {} failed.",
         pk,
         command.accountId(),
@@ -886,7 +902,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
 
   // check if not granted
   if (!granted_account_permissions.isSet(revoked_perm))
-    return makeError<void>(ErrorCodes::kNoPermissions, "Permission not set");
+    return makeError<void>(command_error::kNoPermissions, "Permission not set");
 
   granted_account_permissions.unset(revoked_perm);
   common.valueBuffer().assign(granted_account_permissions.toBitstring());
@@ -1014,7 +1030,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
                               account_name);
 
   if (command.newQuorum() > counter)
-    return makeError<void>(ErrorCodes::kCountNotEnough,
+    return makeError<void>(command_error::set_quorum::kInvalidQuorum,
                            "Quorum value more than signatories. {}",
                            command.toString());
 
@@ -1071,7 +1087,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
   result -= amount;
   common.valueBuffer().assign(result.toStringRepr());
   if (common.valueBuffer()[0] == 'N')
-    return makeError<void>(ErrorCodes::kInvalidAmount,
+    return makeError<void>(command_error::subtract_asset_quantity::kNegativeQuantity,
                            "Invalid {} amount {} from {}",
                            command.toString(),
                            result.toString(),
@@ -1116,7 +1132,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
         accountPermissions(
             common, destination_account_name, destination_domain_id));
     if (!destination_permissions.isSet(Role::kReceive))
-      return makeError<void>(ErrorCodes::kNoPermissions,
+      return makeError<void>(command_error::kNoPermissions,
                              "Not enough permissions. {}",
                              command.toString());
 
@@ -1147,13 +1163,13 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
                              fmtstrings::kSetting,
                              iroha::ametsuchi::kMaxDescriptionSizeKey);
     RDB_ERROR_CHECK(canExist(
-        status, [&] { return fmt::format("Max description size key"); }));
+        status, [&] { return std::format("Max description size key"); }));
 
     if (status.ok()) {
-      uint64_t max_description_size;
+      uint64_t max_description_size = 0;
       common.decode(max_description_size);
       if (description.size() > max_description_size)
-        return makeError<void>(ErrorCodes::kInvalidFieldSize,
+        return makeError<void>(command_error::transfer_asset::kDescriptionTooLong,
                                "Too big description");
     }
   }
@@ -1167,7 +1183,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
 
   source_balance -= amount;
   if (source_balance.toStringRepr()[0] == 'N')
-    return makeError<void>(ErrorCodes::kNotEnoughAssets, "Not enough assets");
+    return makeError<void>(command_error::transfer_asset::kNotEnoughBalance, "Not enough assets");
 
   RDB_TRY_GET_VALUE(
       opt_account_asset_size,
@@ -1193,7 +1209,7 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
 
   destination_balance += amount;
   if (destination_balance.toStringRepr()[0] == 'N')
-    return makeError<void>(ErrorCodes::kIncorrectBalance, "Incorrect balance");
+    return makeError<void>(command_error::transfer_asset::kQuantityOverflow, "Incorrect balance");
 
   common.valueBuffer().assign(source_balance.toStringRepr());
   RDB_ERROR_CHECK(forAccountAsset<kDbOperation::kPut>(
@@ -1220,6 +1236,13 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
     shared_model::interface::types::CommandIndexType,
     bool do_validation,
     shared_model::interface::RolePermissionSet const &creator_permissions) {
+  if (do_validation) {
+    // when we decide to allow settings updates, we just add permissions
+    return makeError<void>(
+        command_error::kNoPermissions,
+        "Currently SetSettingValue is only allowed in genesis block.");
+  }
+
   auto const &key = command.key();
   auto const &value = command.value();
 

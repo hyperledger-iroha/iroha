@@ -9,6 +9,7 @@
 #include "ametsuchi/impl/rocksdb_common.hpp"
 #include "interfaces/common_objects/types.hpp"
 #include "logger/logger.hpp"
+#include "common/std_format.hpp"
 
 using namespace iroha;
 using namespace iroha::ametsuchi;
@@ -25,7 +26,7 @@ namespace {
                              kMaxDescriptionSizeKey);
 
     if (auto result = iroha::ametsuchi::canExist(
-            status, [&] { return fmt::format("Max description size key"); });
+            status, [&] { return std::format("Max description size key"); });
         expected::hasError(result))
       return expected::makeError(result.assumeError().description);
 
@@ -57,7 +58,7 @@ namespace iroha::ametsuchi {
       std::string>
   RocksDbSettingQuery::update(
       std::unique_ptr<shared_model::validation::Settings> base) {
-    uint64_t value;
+    uint64_t value = 0;
     if (auto res = getValueFromDb(db_context_, kMaxDescriptionSizeKey, value);
         expected::hasError(res))
       return expected::makeError(res.assumeError());

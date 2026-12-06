@@ -39,6 +39,12 @@ namespace iroha {
       boost::optional<std::unique_ptr<shared_model::interface::Block>> fetch(
           shared_model::interface::types::HeightType height) const override;
 
+      std::map<shared_model::interface::types::HeightType,
+               std::unique_ptr<shared_model::interface::Block>>
+      fetchBlocks(
+          const std::vector<shared_model::interface::types::HeightType>
+              &heights) const override;
+
       size_t size() const override;
 
       void reload() override;
@@ -63,6 +69,10 @@ namespace iroha {
 
       static iroha::expected::Result<boost::optional<HeightRange>, std::string>
       queryBlockHeightsRange(soci::session &sql, const std::string &table_name);
+
+      boost::optional<std::unique_ptr<shared_model::interface::Block>>
+      parseBlock(shared_model::interface::types::HeightType height,
+                 const std::string &block_data) const;
 
       void dropTable();
 

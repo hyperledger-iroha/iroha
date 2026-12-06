@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <boost/filesystem.hpp>
+#include <filesystem>
+
+#include "common/files.hpp"
 
 #include "ametsuchi/impl/executor_common.hpp"
 #include "ametsuchi/impl/rocksdb_command_executor.hpp"
@@ -29,7 +31,7 @@ using shared_model::interface::types::PublicKeyHexStringView;
 namespace iroha::ametsuchi {
 
   using ::testing::HasSubstr;
-  namespace fs = boost::filesystem;
+  namespace fs = std::filesystem;
 
   using namespace framework::expected;
   using namespace common_constants;
@@ -57,7 +59,7 @@ namespace iroha::ametsuchi {
     }
 
     void initExecutors() {
-      db_name_ = (fs::temp_directory_path() / fs::unique_path()).string();
+      db_name_ = (fs::temp_directory_path() / iroha::unique_path()).string();
       auto db_port = std::make_shared<RocksDBPort>();
       db_port->initialize(db_name_);
       tx_context_ = std::make_shared<RocksDBContext>(db_port);
@@ -1519,7 +1521,7 @@ namespace iroha::ametsuchi {
             asset_id, shared_model::interface::Amount{"2.0"}, ""));
 
     std::vector<std::string> query_args{account_id, asset_id, "2.0"};
-    CHECK_ERROR_CODE_AND_MESSAGE(cmd_result, 3, query_args);
+    CHECK_ERROR_CODE_AND_MESSAGE(cmd_result, 4, query_args);
   }
 
   /**
@@ -2005,6 +2007,29 @@ namespace iroha::ametsuchi {
    * @then corresponding error code is returned
    */
   TEST_F(CompareAndSetAccountDetail, NoPerms) {
+    auto cmd_result =
+        execute(*mock_command_factory->constructCompareAndSetAccountDetail(
+                    account2_id, "key", "value", std::nullopt, true),
+                false,
+                account_id);
+
+    std::vector<std::string> query_args{account2_id, "key", "value"};
+    CHECK_ERROR_CODE_AND_MESSAGE(cmd_result, 2, query_args);
+
+    auto kv = getAccountDetail(account2_id);
+    ASSERT_TRUE(kv);
+    ASSERT_EQ(kv.get(), "{}");
+  }
+
+  /**
+   * @given command and read-only detail permission
+   * @when trying to set kv on another account detail
+   * @then corresponding error code is returned
+   */
+  TEST_F(CompareAndSetAccountDetail, ReadPermIsNotEnough) {
+    addOnePerm(shared_model::interface::permissions::Role::kGetMyAccDetail,
+               account_id);
+
     auto cmd_result =
         execute(*mock_command_factory->constructCompareAndSetAccountDetail(
                     account2_id, "key", "value", std::nullopt, true),

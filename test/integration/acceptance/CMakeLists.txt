@@ -178,3 +178,37 @@ target_link_libraries(hex_keys_test
    acceptance_fixture
    integration_framework
    )
+
+# NB: executor/set_account_detail_test already exists; this target covers
+# acceptance-level edge cases (key/value size limits) from this directory.
+addtest(set_account_detail_edge_test
+    set_account_detail_test.cpp
+    )
+target_link_libraries(set_account_detail_edge_test
+    acceptance_fixture
+    integration_framework
+    )
+
+addtest(compare_and_set_account_detail_test
+    compare_and_set_account_detail_test.cpp
+    )
+target_link_libraries(compare_and_set_account_detail_test
+    acceptance_fixture
+    integration_framework
+    )
+
+addtest(role_management_test
+    role_management_test.cpp
+    )
+target_link_libraries(role_management_test
+    acceptance_fixture
+    integration_framework
+    )
+
+addtest(set_setting_value_test
+    set_setting_value_test.cpp
+    )
+target_link_libraries(set_setting_value_test
+    acceptance_fixture
+    integration_framework
+    )

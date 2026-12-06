@@ -5,9 +5,13 @@
 
 #include "ametsuchi/impl/postgres_block_storage.hpp"
 
+#include <soci/boost-optional.h>
+#include <soci/boost-tuple.h>
+
 #include "common/hexutils.hpp"
 #include "common/result.hpp"
 #include "logger/logger.hpp"
+#include "common/std_format.hpp"
 
 using namespace iroha::ametsuchi;
 
@@ -96,6 +100,38 @@ bool PostgresBlockStorage::insert(
 }
 
 boost::optional<std::unique_ptr<shared_model::interface::Block>>
+PostgresBlockStorage::parseBlock(
+    shared_model::interface::types::HeightType height,
+    const std::string &block_data) const {
+  return iroha::hexstringToBytestring(block_data) |
+      [&, this](auto byte_block) {
+        iroha::protocol::Block_v1 b1;
+        if (not b1.ParseFromString(byte_block)) {
+          log_->error("Failed to parse block data at height {}", height);
+          return boost::optional<
+              std::unique_ptr<shared_model::interface::Block>>{};
+        }
+        iroha::protocol::Block block;
+        *block.mutable_block_v1() = b1;
+        return block_factory_->createBlock(std::move(block))
+            .match(
+                [&](auto &&v) {
+                  return boost::make_optional(
+                      std::unique_ptr<shared_model::interface::Block>(
+                          std::move(v.value)));
+                },
+                [&](const auto &e)
+                    -> boost::optional<
+                        std::unique_ptr<shared_model::interface::Block>> {
+                  log_->error("Could not build block at height {}: {}",
+                              height,
+                              e.error);
+                  return boost::none;
+                });
+      };
+}
+
+boost::optional<std::unique_ptr<shared_model::interface::Block>>
 PostgresBlockStorage::fetch(
     shared_model::interface::types::HeightType height) const {
   soci::session sql(*pool_wrapper_->connection_pool_);
@@ -111,31 +147,51 @@ PostgresBlockStorage::fetch(
   }
   return rebind(viewQuery<QueryTuple>(row)) | [&, this](auto row) {
     return iroha::ametsuchi::apply(row, [&, this](auto &block_data) {
-      log_->debug("fetched: {}", block_data);
-      return iroha::hexstringToBytestring(block_data) |
-          [&, this](auto byte_block) {
-            iroha::protocol::Block_v1 b1;
-            b1.ParseFromString(byte_block);
-            iroha::protocol::Block block;
-            *block.mutable_block_v1() = b1;
-            return block_factory_->createBlock(std::move(block))
-                .match(
-                    [&](auto &&v) {
-                      return boost::make_optional(
-                          std::unique_ptr<shared_model::interface::Block>(
-                              std::move(v.value)));
-                    },
-                    [&](const auto &e)
-                        -> boost::optional<
-                            std::unique_ptr<shared_model::interface::Block>> {
-                      log_->error("Could not build block at height {}: {}",
-                                  height,
-                                  e.error);
-                      return boost::none;
-                    });
-          };
+      return parseBlock(height, block_data);
     });
   };
+}
+
+std::map<shared_model::interface::types::HeightType,
+         std::unique_ptr<shared_model::interface::Block>>
+PostgresBlockStorage::fetchBlocks(
+    const std::vector<shared_model::interface::types::HeightType> &heights)
+    const {
+  std::map<shared_model::interface::types::HeightType,
+           std::unique_ptr<shared_model::interface::Block>>
+      blocks;
+  if (heights.empty()) {
+    return blocks;
+  }
+
+  std::string heights_list;
+  heights_list.reserve(heights.size() * 8);
+  for (size_t i = 0; i < heights.size(); ++i) {
+    if (i != 0) {
+      heights_list += ',';
+    }
+    heights_list += std::to_string(heights[i]);
+  }
+
+  soci::session sql(*pool_wrapper_->connection_pool_);
+  using QueryTuple =
+      boost::tuple<shared_model::interface::types::HeightType, std::string>;
+  soci::rowset<QueryTuple> rowset(
+      sql.prepare << "SELECT height, block_data FROM " << table_name_
+                  << " WHERE height IN (" << heights_list << ")");
+
+  try {
+    for (auto &row : rowset) {
+      auto height = boost::get<0>(row);
+      if (auto block = parseBlock(height, boost::get<1>(row))) {
+        blocks.emplace(height, std::move(*block));
+      }
+    }
+  } catch (const std::exception &e) {
+    log_->error("Failed to execute query: {}", e.what());
+    return {};
+  }
+  return blocks;
 }
 
 size_t PostgresBlockStorage::size() const {
@@ -175,7 +231,7 @@ iroha::expected::Result<void, std::string> PostgresBlockStorage::forEach(
           return maybe_error.assumeError();
         }
       } else {
-        return fmt::format("Failed to fetch block {}", range.min);
+        return std::format("Failed to fetch block {}", range.min);
       }
       ++range.min;
     }
@@ -194,7 +250,7 @@ PostgresBlockStorage::queryBlockHeightsRange(soci::session &sql,
     sql << "SELECT MIN(height), MAX(height) FROM " << table_name,
         soci::into(row);
   } catch (const std::exception &e) {
-    return fmt::format("Failed to execute query: {}", e.what());
+    return std::format("Failed to execute query: {}", e.what());
   }
   return rebind(viewQuery<QueryTuple>(row)) | [](auto row) {
     return iroha::ametsuchi::apply(row, [](size_t min, size_t max) {

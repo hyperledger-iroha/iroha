@@ -1,55 +1,125 @@
 if (APPLE)
     message("iroha-lib does not support MacOS currently!")
 else()
-    ###### irohalib_tx_example:
-    add_executable(irohalib_tx_example
-        TxExample.cpp
+    ###### iroha-lib examples:
+    # Shared header-only helpers (common.hpp / scenario.hpp /
+    # error_codes.hpp) are exposed through an interface target so the
+    # dependency is explicit instead of relying on quoted-include lookup.
+    add_library(iroha_lib_examples INTERFACE)
+    target_include_directories(iroha_lib_examples INTERFACE
+        ${CMAKE_CURRENT_SOURCE_DIR}
     )
 
-    target_link_libraries(irohalib_tx_example
-        iroha_lib_model
-        logger_manager
+    foreach(example IN ITEMS
+            TxExample
+            BatchExample
+            MstExample
+            QueryExample
+            TxOrderingExample
+            BlocksQueryExample
+            InfiniteBlocksStreamExample
+            DomainAssetCreation
+            TlsExample
+            PermissionsExample
+            CallEngineExample
     )
+        add_executable(irohalib_${example}_example
+            ${example}.cpp
+        )
 
-    add_install_step_for_bin(irohalib_tx_example)
+        target_link_libraries(irohalib_${example}_example
+            iroha_lib_examples
+            iroha_lib
+            logger_manager
+        )
 
+        ## Examples are build-only: they are not installed into packages.
+    endforeach()
 
-    ###### irohalib_batch_example:
-    add_executable(irohalib_batch_example
-        BatchExample.cpp
-    )
-
-    target_link_libraries(irohalib_batch_example
-        iroha_lib_model
-        logger_manager
-    )
-
-    add_install_step_for_bin(irohalib_batch_example)
-
-
-    ###### irohalib_query_example:
-    add_executable(irohalib_query_example
-        QueryExample.cpp
-    )
-
-    target_link_libraries(irohalib_query_example
-        iroha_lib_model
-        logger_manager
-    )
-
-    add_install_step_for_bin(irohalib_query_example)
-
-
-    ###### irohalib_domainassetcreation_example:
-    add_executable(irohalib_domainassetcreation_example
-        DomainAssetCreation.cpp
-    )
-
-    target_link_libraries(irohalib_domainassetcreation_example
-        iroha_lib_model
-        logger_manager
+    # DomainAssetCreation additionally uses gflags
+    target_link_libraries(irohalib_DomainAssetCreation_example
         gflags
     )
 
-    add_install_step_for_bin(irohalib_domainassetcreation_example)
+    ###### CallEngineExample contract bytecode:
+    # contracts/CallEngineDemo.sol is compiled with solc at build time
+    # when a compiler is available; otherwise the checked-in
+    # contracts/CallEngineDemo.hex fallback is used and a warning is
+    # emitted at configure time.
+    find_program(SOLC_EXECUTABLE NAMES solc)
+    if(NOT SOLC_EXECUTABLE AND DEFINED ENV{HOME})
+        # py-solc-x style installs live in ~/.solcx/solc-v<version>
+        file(GLOB _solcx_candidates "$ENV{HOME}/.solcx/solc-v*")
+        if(_solcx_candidates)
+            list(SORT _solcx_candidates)
+            list(GET _solcx_candidates -1 SOLC_EXECUTABLE)
+        endif()
+    endif()
+
+    # CallEngineDemo.sol needs solc >= 0.8.x (modern syntax); older
+    # compilers are rejected so the fallback bytecode is used instead
+    # of failing the build.
+    if(SOLC_EXECUTABLE)
+        execute_process(COMMAND ${SOLC_EXECUTABLE} --version
+            OUTPUT_VARIABLE _solc_version_output
+            ERROR_QUIET
+            OUTPUT_STRIP_TRAILING_WHITESPACE)
+        if(_solc_version_output MATCHES "Version: 0\\.([0-9]+)\\.")
+            if(CMAKE_MATCH_1 LESS 8)
+                message(STATUS "solc ${SOLC_EXECUTABLE} is older than 0.8.x and cannot compile CallEngineDemo.sol; using fallback bytecode")
+                set(SOLC_EXECUTABLE "")
+            endif()
+        else()
+            message(STATUS "could not determine solc version at ${SOLC_EXECUTABLE}; using fallback bytecode")
+            set(SOLC_EXECUTABLE "")
+        endif()
+    endif()
+
+    set(CALL_ENGINE_CONTRACT_DIR ${CMAKE_CURRENT_BINARY_DIR}/call_engine_contract)
+    set(CALL_ENGINE_CONTRACT_HEADER ${CALL_ENGINE_CONTRACT_DIR}/call_engine_contract.h)
+    set(CALL_ENGINE_CONTRACT_SOL ${CMAKE_CURRENT_SOURCE_DIR}/contracts/CallEngineDemo.sol)
+
+    if(SOLC_EXECUTABLE)
+        message(STATUS "CallEngineExample: compiling CallEngineDemo.sol with ${SOLC_EXECUTABLE}")
+        # --evm-version is pinned to byzantium on purpose: Burrow's EVM
+        # interpreter tops out around Petersburg/Constantinople (has
+        # SHL/SHR, CREATE2, EXTCODEHASH, RETURNDATASIZE, STATICCALL,
+        # REVERT; lacks PUSH0, CHAINID/SELFBALANCE, BASEFEE, MCOPY,
+        # TSTORE/TLOAD). solc >=0.8.20 defaults to shanghai+ which
+        # emits PUSH0 -> invalid opcode at runtime. Bumping this flag
+        # beyond what Burrow supports only makes sense together with
+        # an EVM upgrade on the Burrow side.
+        add_custom_command(
+            OUTPUT ${CALL_ENGINE_CONTRACT_HEADER}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${CALL_ENGINE_CONTRACT_DIR}
+            COMMAND ${SOLC_EXECUTABLE} --bin --evm-version byzantium --optimize
+                    --overwrite -o ${CALL_ENGINE_CONTRACT_DIR} ${CALL_ENGINE_CONTRACT_SOL}
+            COMMAND ${CMAKE_COMMAND}
+                    -DBIN_DIR=${CALL_ENGINE_CONTRACT_DIR}
+                    -DOUT=${CALL_ENGINE_CONTRACT_HEADER}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/contracts/bytecode_to_header.cmake
+            DEPENDS ${CALL_ENGINE_CONTRACT_SOL}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/contracts/bytecode_to_header.cmake
+            COMMENT "Compiling CallEngineDemo.sol to call_engine_contract.h"
+            VERBATIM)
+    else()
+        message(WARNING "solc not found: CallEngineExample will use the pre-generated bytecode from contracts/CallEngineDemo.hex. Install solc (>=0.8.x) to compile contracts/CallEngineDemo.sol at build time.")
+        add_custom_command(
+            OUTPUT ${CALL_ENGINE_CONTRACT_HEADER}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${CALL_ENGINE_CONTRACT_DIR}
+            COMMAND ${CMAKE_COMMAND}
+                    -DFALLBACK=${CMAKE_CURRENT_SOURCE_DIR}/contracts/CallEngineDemo.hex
+                    -DOUT=${CALL_ENGINE_CONTRACT_HEADER}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/contracts/bytecode_to_header.cmake
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/contracts/CallEngineDemo.hex
+                    ${CMAKE_CURRENT_SOURCE_DIR}/contracts/bytecode_to_header.cmake
+            COMMENT "Generating call_engine_contract.h from checked-in fallback bytecode"
+            VERBATIM)
+    endif()
+
+    add_custom_target(call_engine_contract_header
+        DEPENDS ${CALL_ENGINE_CONTRACT_HEADER})
+    add_dependencies(irohalib_CallEngineExample_example call_engine_contract_header)
+    target_include_directories(irohalib_CallEngineExample_example
+        PRIVATE ${CALL_ENGINE_CONTRACT_DIR})
 endif()

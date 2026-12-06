@@ -4,16 +4,15 @@
  */
 
 #include "ametsuchi/impl/postgres_command_executor.hpp"
+#include "common/visitor.hpp"
 
 #include <exception>
 #include <forward_list>
 #include <memory>
 
-#include <fmt/core.h>
 #include <soci/postgresql/soci-postgresql.h>
 #include <boost/algorithm/string.hpp>
 #include <boost/algorithm/string/join.hpp>
-#include <boost/format.hpp>
 #include "ametsuchi/impl/executor_common.hpp"
 #include "ametsuchi/impl/postgres_block_storage.hpp"
 #include "ametsuchi/impl/postgres_burrow_storage.hpp"
@@ -23,6 +22,7 @@
 #include "ametsuchi/impl/soci_utils.hpp"
 #include "ametsuchi/setting_query.hpp"
 #include "ametsuchi/vm_caller.hpp"
+#include "interfaces/command_error_codes.hpp"
 #include "interfaces/commands/add_asset_quantity.hpp"
 #include "interfaces/commands/add_peer.hpp"
 #include "interfaces/commands/add_signatory.hpp"
@@ -48,6 +48,7 @@
 #include "interfaces/permission_to_string.hpp"
 #include "interfaces/permissions.hpp"
 #include "utils/string_builder.hpp"
+#include "common/std_format.hpp"
 
 using shared_model::interface::permissions::Grantable;
 using shared_model::interface::permissions::Role;
@@ -93,33 +94,92 @@ namespace {
   const std::map<std::string, std::map<int, int>> kCmdNameToErrorCode{
       std::make_pair(
           "AddSignatory",
-          std::map<int, int>{std::make_pair(0, 3), std::make_pair(7, 4)}),
+          std::map<int, int>{
+              std::make_pair(
+                  0,
+                  static_cast<int>(command_error::add_signatory::kNoSuchAccount)),
+              std::make_pair(
+                  7,
+                  static_cast<int>(
+                      command_error::add_signatory::kAlreadyExists))}),
       std::make_pair(
           "AppendRole",
-          std::map<int, int>{std::make_pair(0, 3), std::make_pair(2, 4)}),
+          std::map<int, int>{
+              std::make_pair(
+                  0,
+                  static_cast<int>(command_error::append_role::kNoSuchAccount)),
+              std::make_pair(
+                  2,
+                  static_cast<int>(command_error::append_role::kNoSuchRole))}),
       std::make_pair(
           "DetachRole",
-          std::map<int, int>{std::make_pair(0, 3), std::make_pair(2, 5)}),
-      std::make_pair("RemoveSignatory",
-                     std::map<int, int>{std::make_pair(0, 3)}),
-      std::make_pair("SetAccountDetail",
-                     std::map<int, int>{std::make_pair(0, 3)}),
-      std::make_pair("SetQuorum", std::map<int, int>{std::make_pair(0, 3)}),
-      std::make_pair("GrantPermission",
-                     std::map<int, int>{std::make_pair(1, 3)}),
-      std::make_pair("RevokePermission",
-                     std::map<int, int>{std::make_pair(1, 3)}),
+          std::map<int, int>{
+              std::make_pair(
+                  0,
+                  static_cast<int>(command_error::detach_role::kNoSuchAccount)),
+              std::make_pair(
+                  2,
+                  static_cast<int>(command_error::detach_role::kRoleNotFound))}),
+      std::make_pair(
+          "RemoveSignatory",
+          std::map<int, int>{std::make_pair(
+              0,
+              static_cast<int>(
+                  command_error::remove_signatory::kNoSuchAccount))}),
+      std::make_pair(
+          "SetAccountDetail",
+          std::map<int, int>{std::make_pair(
+              0,
+              static_cast<int>(
+                  command_error::set_account_detail::kNoSuchAccount))}),
+      std::make_pair(
+          "SetQuorum",
+          std::map<int, int>{std::make_pair(
+              0,
+              static_cast<int>(
+                  command_error::set_quorum::kNoSuchAccount))}),
+      std::make_pair(
+          "GrantPermission",
+          std::map<int, int>{std::make_pair(
+              1, static_cast<int>(command_error::grant_permission::kNoSuchAccount))}),
+      std::make_pair(
+          "RevokePermission",
+          std::map<int, int>{std::make_pair(
+              1,
+              static_cast<int>(
+                  command_error::revoke_permission::kNoSuchAccount))}),
       std::make_pair(
           "CreateAccount",
-          std::map<int, int>{std::make_pair(3, 3), std::make_pair(8, 4)}),
+          std::map<int, int>{
+              std::make_pair(
+                  3,
+                  static_cast<int>(command_error::create_account::kNoSuchDomain)),
+              std::make_pair(
+                  8,
+                  static_cast<int>(command_error::create_account::kAlreadyExists))}),
       std::make_pair(
           "CreateAsset",
-          std::map<int, int>{std::make_pair(3, 3), std::make_pair(4, 4)}),
+          std::map<int, int>{
+              std::make_pair(
+                  3,
+                  static_cast<int>(command_error::create_asset::kNoSuchDomain)),
+              std::make_pair(
+                  4,
+                  static_cast<int>(command_error::create_asset::kAlreadyExists))}),
       std::make_pair(
           "CreateDomain",
-          std::map<int, int>{std::make_pair(5, 3), std::make_pair(9, 4)}),
-      std::make_pair("CreateRole", std::map<int, int>{std::make_pair(6, 3)}),
-      std::make_pair("AddSignatory", std::map<int, int>{std::make_pair(7, 4)})};
+          std::map<int, int>{
+              std::make_pair(
+                  5,
+                  static_cast<int>(command_error::create_domain::kAlreadyExists)),
+              std::make_pair(
+                  9,
+                  static_cast<int>(command_error::create_domain::kNoDefaultRole))}),
+      std::make_pair(
+          "CreateRole",
+          std::map<int, int>{std::make_pair(
+              6,
+              static_cast<int>(command_error::create_role::kAlreadyExists))})};
 
   /**
    * Get a real error code based on the fake one and a command name
@@ -176,29 +236,28 @@ namespace {
       }
     }
     // parsing is not successful, return the general error
-    return makeCommandError(std::move(command_name), 1, std::move(query_args));
+    return makeCommandError(std::move(command_name),
+                            command_error::kInternalError,
+                            std::move(query_args));
   }
 
   template <typename T>
   std::string permissionSetToBitString(
       const shared_model::interface::PermissionSet<T> &set) {
-    return (boost::format("'%s'") % set.toBitstring()).str();
+    return std::format("'{}'", set.toBitstring());
   }
 
   std::string checkAccountRolePermission(
       const std::string &permission_bitstring,
       const shared_model::interface::types::AccountIdType &account_id) {
-    std::string query = (boost::format(R"(
+    std::string query = std::format(R"(
           SELECT
-              COALESCE(bit_or(rp.permission), '0'::bit(%1%))
-              & (%2%::bit(%1%) | '%3%'::bit(%1%))
-              != '0'::bit(%1%) has_rp
+              COALESCE(bit_or(rp.permission), '0'::bit({0}))
+              & ({1}::bit({0}) | '{2}'::bit({0}))
+              != '0'::bit({0}) has_rp
           FROM role_has_permissions AS rp
               JOIN account_has_roles AS ar on ar.role_id = rp.role_id
-              WHERE ar.account_id = %4%)")
-                         % kRolePermissionSetSize % permission_bitstring
-                         % iroha::ametsuchi::kRootRolePermStr % account_id)
-                            .str();
+              WHERE ar.account_id = {3})", kRolePermissionSetSize, permission_bitstring, iroha::ametsuchi::kRootRolePermStr, account_id);
     return query;
   }
 
@@ -206,18 +265,14 @@ namespace {
       const std::string &permission_bitstring,
       const std::string &additional_permission_bitstring,
       const shared_model::interface::types::AccountIdType &account_id) {
-    std::string query = (boost::format(R"(
+    std::string query = std::format(R"(
           SELECT
-              COALESCE(bit_or(rp.permission), '0'::bit(%1%))
-              & (%2%::bit(%1%) | %5%::bit(%1%) | '%3%'::bit(%1%))
-              != '0'::bit(%1%) has_rp
+              COALESCE(bit_or(rp.permission), '0'::bit({0}))
+              & ({1}::bit({0}) | {4}::bit({0}) | '{2}'::bit({0}))
+              != '0'::bit({0}) has_rp
           FROM role_has_permissions AS rp
               JOIN account_has_roles AS ar on ar.role_id = rp.role_id
-              WHERE ar.account_id = %4%)")
-                         % kRolePermissionSetSize % permission_bitstring
-                         % iroha::ametsuchi::kRootRolePermStr % account_id
-                         % additional_permission_bitstring)
-                            .str();
+              WHERE ar.account_id = {3})", kRolePermissionSetSize, permission_bitstring, iroha::ametsuchi::kRootRolePermStr, account_id, additional_permission_bitstring);
     return query;
   }
 
@@ -249,18 +304,14 @@ namespace {
     const auto perm_str =
         shared_model::interface::GrantablePermissionSet({permission})
             .toBitstring();
-    std::string query = (boost::format(R"(
+    std::string query = std::format(R"(
           SELECT
-              COALESCE(bit_or(permission), '0'::bit(%1%)) & '%2%' = '%2%'
-              or (%3%)
+              COALESCE(bit_or(permission), '0'::bit({0})) & '{1}' = '{1}'
+              or ({2})
           FROM account_has_grantable_permissions
-          WHERE account_id = %4% AND
-          permittee_account_id = %5%
-          )") % kGrantablePermissionSetSize
-                         % perm_str
-                         % checkAccountRolePermission(Role::kRoot, creator_id)
-                         % account_id % creator_id)
-                            .str();
+          WHERE account_id = {3} AND
+          permittee_account_id = {4}
+          )", kGrantablePermissionSetSize, perm_str, checkAccountRolePermission(Role::kRoot, creator_id), account_id, creator_id);
     return query;
   }
 
@@ -290,38 +341,35 @@ namespace {
         shared_model::interface::RolePermissionSet({domain_permission_id})
             .toBitstring();
 
-    boost::format cmd(R"(
-    has_root_perm AS (%1%),
+    
+
+    return std::format(R"(
+    has_root_perm AS ({0}),
     has_indiv_perm AS (
-      SELECT (COALESCE(bit_or(rp.permission), '0'::bit(%2%))
-      & '%4%') = '%4%' FROM role_has_permissions AS rp
+      SELECT (COALESCE(bit_or(rp.permission), '0'::bit({1}))
+      & '{3}') = '{3}' FROM role_has_permissions AS rp
           JOIN account_has_roles AS ar on ar.role_id = rp.role_id
-          WHERE ar.account_id = %3%
+          WHERE ar.account_id = {2}
     ),
     has_all_perm AS (
-      SELECT (COALESCE(bit_or(rp.permission), '0'::bit(%2%))
-      & '%5%') = '%5%' FROM role_has_permissions AS rp
+      SELECT (COALESCE(bit_or(rp.permission), '0'::bit({1}))
+      & '{4}') = '{4}' FROM role_has_permissions AS rp
           JOIN account_has_roles AS ar on ar.role_id = rp.role_id
-          WHERE ar.account_id = %3%
+          WHERE ar.account_id = {2}
     ),
     has_domain_perm AS (
-      SELECT (COALESCE(bit_or(rp.permission), '0'::bit(%2%))
-      & '%6%') = '%6%' FROM role_has_permissions AS rp
+      SELECT (COALESCE(bit_or(rp.permission), '0'::bit({1}))
+      & '{5}') = '{5}' FROM role_has_permissions AS rp
           JOIN account_has_roles AS ar on ar.role_id = rp.role_id
-          WHERE ar.account_id = %3%
+          WHERE ar.account_id = {2}
     ),
     has_query_perm AS (
       SELECT (SELECT * from has_root_perm)
-          OR (%3% = %7% AND (SELECT * FROM has_indiv_perm))
+          OR ({2} = {6} AND (SELECT * FROM has_indiv_perm))
           OR (SELECT * FROM has_all_perm)
-          OR (%8% = %9% AND (SELECT * FROM has_domain_perm)) AS perm
+          OR ({7} = {8} AND (SELECT * FROM has_domain_perm)) AS perm
     )
-    )");
-
-    return (cmd % checkAccountRolePermission(Role::kRoot, creator) % bits
-            % creator % perm_str % all_perm_str % domain_perm_str
-            % target_account % creator_domain % target_account_domain)
-        .str();
+    )", checkAccountRolePermission(Role::kRoot, creator), bits, creator, perm_str, all_perm_str, domain_perm_str, target_account, creator_domain, target_account_domain);
   }
 
   std::string checkAccountDomainRoleOrGlobalRolePermission(
@@ -330,22 +378,19 @@ namespace {
       const shared_model::interface::types::AccountIdType &creator_id,
       const shared_model::interface::types::AssetIdType
           &id_with_target_domain) {
-    std::string query = (boost::format(R"(WITH
-          has_global_role_perm AS (%1%),
-          has_domain_role_perm AS (%2%)
+    std::string query = std::format(R"(WITH
+          has_global_role_perm AS ({0}),
+          has_domain_role_perm AS ({1})
           SELECT CASE
                            WHEN (SELECT * FROM has_global_role_perm) THEN true
-                           WHEN ((split_part(%3%, '@', 2) = split_part(%4%, '#', 2))) THEN
+                           WHEN ((split_part({2}, '@', 2) = split_part({3}, '#', 2))) THEN
                                CASE
                                    WHEN (SELECT * FROM has_domain_role_perm) THEN true
                                    ELSE false
                                 END
                            ELSE false END
-          )") % checkAccountRolePermission(global_permission, creator_id)
-                         % checkAccountRolePermission(domain_permission,
-                                                      creator_id)
-                         % creator_id % id_with_target_domain)
-                            .str();
+          )", checkAccountRolePermission(global_permission, creator_id), checkAccountRolePermission(domain_permission,
+                                                      creator_id), creator_id, id_with_target_domain);
     return query;
   }
 
@@ -354,25 +399,42 @@ namespace {
       Grantable grantable,
       const shared_model::interface::types::AccountIdType &creator_id,
       const shared_model::interface::types::AccountIdType &account_id) {
-    return (boost::format(R"(WITH
-          has_role_perm AS (%s),
-          has_root_perm AS (%s),
-          has_grantable_perm AS (%s)
+    return std::format(R"(WITH
+          has_role_perm AS ({}),
+          has_root_perm AS ({}),
+          has_grantable_perm AS ({})
           SELECT CASE
                            WHEN (SELECT * FROM has_root_perm) THEN true
                            WHEN (SELECT * FROM has_grantable_perm) THEN true
-                           WHEN (%s = %s) THEN
+                           WHEN ({} = {}) THEN
                                CASE
                                    WHEN (SELECT * FROM has_role_perm) THEN true
                                    ELSE false
                                 END
                            ELSE false END
-          )")
-            % checkAccountRolePermission(role, creator_id)
-            % checkAccountRolePermission(Role::kRoot, creator_id)
-            % checkAccountGrantablePermission(grantable, creator_id, account_id)
-            % creator_id % account_id)
-        .str();
+          )", checkAccountRolePermission(role, creator_id), checkAccountRolePermission(Role::kRoot, creator_id), checkAccountGrantablePermission(grantable, creator_id, account_id), creator_id, account_id);
+  }
+}  // namespace
+
+namespace {
+  /// Substitute each "%s" placeholder in `format` with successive
+  /// entries of `args`. Replacement for boost::format for queries
+  /// assembled at runtime.
+  std::string formatSql(std::string_view format,
+                        const std::vector<std::string> &args) {
+    std::string result;
+    result.reserve(format.size());
+    auto arg_it = args.begin();
+    for (size_t i = 0; i < format.size(); ++i) {
+      if (format[i] == '%' && i + 1 < format.size() && format[i + 1] == 's'
+          && arg_it != args.end()) {
+        result += *arg_it++;
+        ++i;
+      } else {
+        result += format[i];
+      }
+    }
+    return result;
   }
 }  // namespace
 
@@ -385,26 +447,16 @@ namespace iroha {
                         const std::vector<std::string> &permission_checks)
           : statement_with_validation([&] {
               // Create query with validation
-              auto with_validation_str = boost::format(base_statement);
-
-              // append all necessary checks to the query
-              for (const auto &check : permission_checks) {
-                with_validation_str = with_validation_str % check;
-              }
-
-              return (session.prepare << with_validation_str);
+              return (session.prepare
+                      << formatSql(base_statement, permission_checks));
             }()),
             statement_without_validation([&] {
-              // Create query without validation
-              auto without_validation_str = boost::format(base_statement);
-
-              // since checks are not needed, append empty strings to their
-              // place
-              for (size_t i = 0; i < permission_checks.size(); i++) {
-                without_validation_str = without_validation_str % "";
-              }
-
-              return (session.prepare << without_validation_str);
+              // Create query without validation: checks are not needed,
+              // so their placeholders are replaced with empty strings
+              return (session.prepare
+                      << formatSql(base_statement,
+                                   std::vector<std::string>(
+                                       permission_checks.size())));
             }()) {}
 
       soci::statement &getStatement(bool with_validation) {
@@ -433,7 +485,7 @@ namespace iroha {
       }
 
       template <typename T,
-                typename = decltype(soci::use(std::declval<T>(),
+                typename = decltype(soci::use(std::declval<T &>(),
                                               std::string{}))>
       void use(const std::string &argument_name, const T &value) {
         statement_.exchange(soci::use(value, argument_name));
@@ -495,7 +547,9 @@ namespace iroha {
           statement_.define_and_bind();
           statement_.exchange_for_rowset(soci::into(r));
           statement_.execute();
-          auto result = statement_.fetch() ? r.get<int>(0) : 1;
+          auto result = statement_.fetch()
+              ? r.get<int>(0)
+              : static_cast<int>(command_error::kInternalError);
           statement_.bind_clean_up();
           temp_values_.clear();
           if (result != 0) {
@@ -535,7 +589,7 @@ namespace iroha {
       // 14.09.18 nickaleks: IR-1708 Load SQL from separate files
       add_asset_quantity_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
              new_quantity AS
              (
@@ -547,13 +601,13 @@ namespace iroha {
              checks AS -- error code and check result
              (
                  -- account exists
-                 SELECT 1 code, count(1) = 1 result
+                 SELECT {} code, count(1) = 1 result
                  FROM account
                  WHERE account_id = :creator
 
                  -- asset exists
                  UNION
-                 SELECT 3, count(1) = 1
+                 SELECT {}, count(1) = 1
                  FROM asset
                  WHERE asset_id = :asset_id
                     AND precision >= :precision
@@ -561,7 +615,7 @@ namespace iroha {
                  -- quantity overflow
                  UNION
                  SELECT
-                    4,
+                    {},
                     value < (2::decimal ^ 256) / (10::decimal ^ precision)
                  FROM new_quantity, asset
                  WHERE asset_id = :asset_id
@@ -579,22 +633,25 @@ namespace iroha {
              )
           SELECT CASE
               %s
-              WHEN EXISTS (SELECT * FROM inserted LIMIT 1) THEN 0
+              WHEN EXISTS (SELECT * FROM inserted LIMIT 1) THEN {}
               ELSE (SELECT code FROM checks WHERE not result ORDER BY code ASC LIMIT 1)
           END AS result;)",
-          {(boost::format(R"(has_perm AS (%s),)")
-            % checkAccountDomainRoleOrGlobalRolePermission(
+              command_error::kInternalError,
+              command_error::add_asset_quantity::kNoSuchAsset,
+              command_error::add_asset_quantity::kQuantityOverflow,
+              command_error::kOk),
+          {std::format(R"(has_perm AS ({}),)", checkAccountDomainRoleOrGlobalRolePermission(
                   Role::kAddAssetQty,
                   Role::kAddDomainAssetQty,
                   ":creator",
-                  ":asset_id"))
-               .str(),
+                  ":asset_id")),
            "AND (SELECT * from has_perm)",
-           "WHEN NOT (SELECT * from has_perm) THEN 2"});
+           std::format(R"(WHEN NOT (SELECT * from has_perm) THEN {})",
+                       command_error::kNoPermissions)});
 
       add_peer_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
             inserted AS (
                 INSERT INTO peer(public_key, address, tls_certificate)
@@ -603,18 +660,18 @@ namespace iroha {
                     %s
                 ) RETURNING (1)
             )
-          SELECT CASE WHEN EXISTS (SELECT * FROM inserted) THEN 0
+          SELECT CASE WHEN EXISTS (SELECT * FROM inserted) THEN {}
               %s
-              ELSE 1 END AS result)",
-          {(boost::format(R"(has_perm AS (%s),)")
-            % checkAccountRolePermission(Role::kAddPeer, ":creator"))
-               .str(),
+              ELSE {} END AS result)",
+              command_error::kOk, command_error::kInternalError),
+          {std::format(R"(has_perm AS ({}),)", checkAccountRolePermission(Role::kAddPeer, ":creator")),
            "WHERE (SELECT * FROM has_perm)",
-           "WHEN NOT (SELECT * from has_perm) THEN 2"});
+           std::format(R"(WHEN NOT (SELECT * from has_perm) THEN {})",
+                       command_error::kNoPermissions)});
 
       add_signatory_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
             insert_signatory AS
             (
@@ -634,23 +691,23 @@ namespace iroha {
                 RETURNING (1)
             )
           SELECT CASE
-            WHEN EXISTS (SELECT * FROM insert_account_signatory) THEN 0
+            WHEN EXISTS (SELECT * FROM insert_account_signatory) THEN {}
             %s
-            ELSE 1
+            ELSE {}
           END AS RESULT;)",
-          {(boost::format(R"(
-                                has_perm AS (%s),)")
-            % checkAccountHasRoleOrGrantablePerm(Role::kAddSignatory,
+              command_error::kOk, command_error::kInternalError),
+          {std::format(R"(
+                                has_perm AS ({}),)", checkAccountHasRoleOrGrantablePerm(Role::kAddSignatory,
                                                  Grantable::kAddMySignatory,
                                                  ":creator",
-                                                 ":target"))
-               .str(),
+                                                 ":target")),
            "WHERE (SELECT * FROM has_perm)",
-           "WHEN NOT (SELECT * from has_perm) THEN 2"});
+           std::format(R"(WHEN NOT (SELECT * from has_perm) THEN {})",
+                       command_error::kNoPermissions)});
 
       append_role_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
             role_exists AS (SELECT * FROM role WHERE role_id = :role),
             inserted AS (
@@ -659,14 +716,17 @@ namespace iroha {
                     SELECT :target, :role %s) RETURNING (1)
             )
           SELECT CASE
-            WHEN EXISTS (SELECT * FROM inserted) THEN 0
-            WHEN NOT EXISTS (SELECT * FROM role_exists) THEN 4
+            WHEN EXISTS (SELECT * FROM inserted) THEN {}
+            WHEN NOT EXISTS (SELECT * FROM role_exists) THEN {}
             %s
-            ELSE 1
+            ELSE {}
           END AS result)",
-          {(boost::format(R"(
-            has_perm AS (%1%),
-            has_root_perm AS (%2%),
+              command_error::kOk,
+              command_error::append_role::kNoSuchRole,
+              command_error::kInternalError),
+          {std::format(R"(
+            has_perm AS ({0}),
+            has_root_perm AS ({1}),
             role_permissions AS (
                 SELECT permission FROM role_has_permissions
                 WHERE role_id = :role
@@ -675,31 +735,30 @@ namespace iroha {
                 SELECT role_id FROM account_has_roles WHERE account_id = :creator
             ),
             account_has_role_permissions AS (
-                SELECT COALESCE(bit_or(rp.permission), '0'::bit(%3%)) &
+                SELECT COALESCE(bit_or(rp.permission), '0'::bit({2})) &
                     (SELECT * FROM role_permissions) =
                     (SELECT * FROM role_permissions)
                 FROM role_has_permissions AS rp
                 JOIN account_has_roles AS ar on ar.role_id = rp.role_id
                 WHERE ar.account_id = :creator
-            ),)")
-            % checkAccountRolePermission(Role::kAppendRole, ":creator")
-            % checkAccountRolePermission(Role::kRoot, ":creator")
-            % kRolePermissionSetSize)
-               .str(),
+            ),)", checkAccountRolePermission(Role::kAppendRole, ":creator"), checkAccountRolePermission(Role::kRoot, ":creator"), kRolePermissionSetSize),
            R"(WHERE
               (SELECT * FROM has_root_perm)
               OR (EXISTS (SELECT * FROM account_roles) AND
               (SELECT * FROM account_has_role_permissions)
               AND (SELECT * FROM has_perm)))",
-           R"(WHEN NOT EXISTS (SELECT * FROM account_roles)
-                  AND NOT (SELECT * FROM has_root_perm) THEN 2
+           std::format(R"(WHEN NOT EXISTS (SELECT * FROM account_roles)
+                  AND NOT (SELECT * FROM has_root_perm) THEN {}
               WHEN NOT (SELECT * FROM account_has_role_permissions)
-                  AND NOT (SELECT * FROM has_root_perm) THEN 2
-              WHEN NOT (SELECT * FROM has_perm) THEN 2)"});
+                  AND NOT (SELECT * FROM has_root_perm) THEN {}
+              WHEN NOT (SELECT * FROM has_perm) THEN {})",
+                       command_error::kNoPermissions,
+                       command_error::kNoPermissions,
+                       command_error::kNoPermissions)});
 
       add_sync_peer_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
             inserted AS (
                 INSERT INTO sync_peer(public_key, address, tls_certificate)
@@ -708,18 +767,18 @@ namespace iroha {
                     %s
                 ) RETURNING (1)
             )
-          SELECT CASE WHEN EXISTS (SELECT * FROM inserted) THEN 0
+          SELECT CASE WHEN EXISTS (SELECT * FROM inserted) THEN {}
               %s
-              ELSE 1 END AS result)",
-          {(boost::format(R"(has_perm AS (%s),)")
-            % checkAccountRolePermission(Role::kAddPeer, ":creator"))
-               .str(),
+              ELSE {} END AS result)",
+              command_error::kOk, command_error::kInternalError),
+          {std::format(R"(has_perm AS ({}),)", checkAccountRolePermission(Role::kAddPeer, ":creator")),
            "WHERE (SELECT * FROM has_perm)",
-           "WHEN NOT (SELECT * from has_perm) THEN 2"});
+           std::format(R"(WHEN NOT (SELECT * from has_perm) THEN {})",
+                       command_error::kNoPermissions)});
 
       compare_and_set_account_detail_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
             old_value AS
             (
@@ -743,7 +802,7 @@ namespace iroha {
                 SET data = jsonb_set(
                   CASE
                     WHEN data ? :creator THEN data
-                    ELSE jsonb_set(data, array[:creator], '{}')
+                    ELSE jsonb_set(data, array[:creator], '{{}}')
                   END,
                   array[:creator, :key], :new_value::jsonb
                 )
@@ -754,17 +813,21 @@ namespace iroha {
                 RETURNING (1)
             )
           SELECT CASE
-              WHEN EXISTS (SELECT * FROM inserted) THEN 0
+              WHEN EXISTS (SELECT * FROM inserted) THEN {}
               WHEN NOT EXISTS
-                  (SELECT * FROM account WHERE account_id=:target) THEN 3
-              WHEN NOT EXISTS (SELECT * FROM old_value) THEN 4
+                  (SELECT * FROM account WHERE account_id=:target) THEN {}
+              WHEN NOT EXISTS (SELECT * FROM old_value) THEN {}
               %s
-              ELSE 1
+              ELSE {}
           END AS result)",
-          {(boost::format(R"(
-              has_role_perm AS (%s),
-              has_grantable_perm AS (%s),
-              %s,
+              command_error::kOk,
+              command_error::compare_and_set_account_detail::kNoSuchAccount,
+              command_error::compare_and_set_account_detail::kNoMatchValue,
+              command_error::kInternalError),
+          {std::format(R"(
+              has_role_perm AS ({}),
+              has_grantable_perm AS ({}),
+              {},
               has_perm AS
               (
                   SELECT CASE
@@ -778,25 +841,22 @@ namespace iroha {
                               ELSE false END
                       ELSE false END
               ),
-              )")
-            % checkAccountRolePermission(Role::kSetDetail, ":creator")
-            % checkAccountGrantablePermission(
-                  Grantable::kSetMyAccountDetail, ":creator", ":target")
-            % hasQueryPermission(":creator",
+              )", checkAccountRolePermission(Role::kSetDetail, ":creator"), checkAccountGrantablePermission(
+                  Grantable::kSetMyAccountDetail, ":creator", ":target"), hasQueryPermission(":creator",
                                  ":target",
                                  Role::kGetMyAccDetail,
                                  Role::kGetAllAccDetail,
                                  Role::kGetDomainAccDetail,
                                  ":creator_domain",
-                                 ":target_domain"))
-               .str(),
+                                 ":target_domain")),
            R"( AND (SELECT * FROM has_perm))",
-           R"( WHEN NOT (SELECT * FROM has_perm) THEN 2 )"});
+           std::format(R"( WHEN NOT (SELECT * FROM has_perm) THEN {} )",
+                       command_error::kNoPermissions)});
 
       create_account_statements_ =
           makeCommandStatements(
               sql_,
-              R"(
+              std::format(R"(
           WITH get_domain_default_role AS (SELECT default_role FROM domain
                                              WHERE domain_id = :domain),
             %s
@@ -816,7 +876,7 @@ namespace iroha {
             (
                 INSERT INTO account(account_id, domain_id, quorum, data)
                 (
-                    SELECT :account_id, :domain, 1, '{}'
+                    SELECT :account_id, :domain, 1, '{{}}'
                     WHERE EXISTS (SELECT * FROM insert_signatory)
                       AND EXISTS (SELECT * FROM get_domain_default_role)
                 ) RETURNING (1)
@@ -840,18 +900,21 @@ namespace iroha {
                 ) RETURNING (1)
             )
           SELECT CASE
-            WHEN EXISTS (SELECT * FROM insert_account_role) THEN 0
-            WHEN NOT EXISTS (SELECT * FROM get_domain_default_role) THEN 3
+            WHEN EXISTS (SELECT * FROM insert_account_role) THEN {}
+            WHEN NOT EXISTS (SELECT * FROM get_domain_default_role) THEN {}
             %s
-            ELSE 1
+            ELSE {}
           END AS result)",
-              {(boost::format(R"(
+              command_error::kOk,
+              command_error::create_account::kNoSuchDomain,
+              command_error::kInternalError),
+              {std::format(R"(
            domain_role_permissions_bits AS (
-                 SELECT COALESCE(bit_or(rhp.permission), '0'::bit(%1%)) AS bits
+                 SELECT COALESCE(bit_or(rhp.permission), '0'::bit({0})) AS bits
                  FROM role_has_permissions AS rhp
                  WHERE rhp.role_id = (SELECT * FROM get_domain_default_role)),
            account_permissions AS (
-                 SELECT COALESCE(bit_or(rhp.permission), '0'::bit(%1%)) AS perm
+                 SELECT COALESCE(bit_or(rhp.permission), '0'::bit({0})) AS perm
                  FROM role_has_permissions AS rhp
                  JOIN account_has_roles AS ar ON ar.role_id = rhp.role_id
                  WHERE ar.account_id = :creator
@@ -861,22 +924,21 @@ namespace iroha {
                 FROM
                     account_permissions AS ap
                   , domain_role_permissions_bits AS dpb
-                  , (%3%) as has_root_perm
+                  , ({2}) as has_root_perm
 
            ),
-           has_perm AS (%2%),
-          )") % kRolePermissionSetSize
-                % checkAccountRolePermission(Role::kCreateAccount, ":creator")
-                % checkAccountRolePermission(Role::kRoot, ":creator"))
-                   .str(),
+           has_perm AS ({1}),
+          )", kRolePermissionSetSize, checkAccountRolePermission(Role::kCreateAccount, ":creator"), checkAccountRolePermission(Role::kRoot, ":creator")),
                R"(AND (SELECT * FROM has_perm)
                 AND (SELECT * FROM creator_has_enough_permissions))",
-               R"(WHEN NOT (SELECT * FROM has_perm) THEN 2
-                WHEN NOT (SELECT * FROM creator_has_enough_permissions) THEN 2)"});
+               std::format(R"(WHEN NOT (SELECT * FROM has_perm) THEN {}
+                WHEN NOT (SELECT * FROM creator_has_enough_permissions) THEN {})",
+                            command_error::kNoPermissions,
+                            command_error::kNoPermissions)});
 
       create_asset_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
             inserted AS
             (
@@ -887,20 +949,20 @@ namespace iroha {
                 ) RETURNING (1)
             )
           SELECT CASE
-            WHEN EXISTS (SELECT * FROM inserted) THEN 0
+            WHEN EXISTS (SELECT * FROM inserted) THEN {}
             %s
-            ELSE 1
+            ELSE {}
           END AS result)",
-          {(boost::format(R"(
-              has_perm AS (%s),)")
-            % checkAccountRolePermission(Role::kCreateAsset, ":creator"))
-               .str(),
+              command_error::kOk, command_error::kInternalError),
+          {std::format(R"(
+              has_perm AS ({}),)", checkAccountRolePermission(Role::kCreateAsset, ":creator")),
            R"(WHERE (SELECT * FROM has_perm))",
-           R"(WHEN NOT (SELECT * FROM has_perm) THEN 2)"});
+           std::format(R"(WHEN NOT (SELECT * FROM has_perm) THEN {})",
+                       command_error::kNoPermissions)});
 
       create_domain_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
             inserted AS
             (
@@ -911,20 +973,20 @@ namespace iroha {
                 ) RETURNING (1)
             )
           SELECT CASE
-            WHEN EXISTS (SELECT * FROM inserted) THEN 0
+            WHEN EXISTS (SELECT * FROM inserted) THEN {}
             %s
-            ELSE 1
+            ELSE {}
           END AS result)",
-          {(boost::format(R"(
-              has_perm AS (%s),)")
-            % checkAccountRolePermission(Role::kCreateDomain, ":creator"))
-               .str(),
+              command_error::kOk, command_error::kInternalError),
+          {std::format(R"(
+              has_perm AS ({}),)", checkAccountRolePermission(Role::kCreateDomain, ":creator")),
            R"(WHERE (SELECT * FROM has_perm))",
-           R"(WHEN NOT (SELECT * FROM has_perm) THEN 2)"});
+           std::format(R"(WHEN NOT (SELECT * FROM has_perm) THEN {})",
+                       command_error::kNoPermissions)});
 
       create_role_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
             insert_role AS (INSERT INTO role(role_id)
                                 (SELECT :role
@@ -938,34 +1000,35 @@ namespace iroha {
                 ) RETURNING (1)
             )
           SELECT CASE
-            WHEN EXISTS (SELECT * FROM insert_role_permissions) THEN 0
+            WHEN EXISTS (SELECT * FROM insert_role_permissions) THEN {}
             %s
-            WHEN EXISTS (SELECT * FROM role WHERE role_id = :role) THEN 2
-            ELSE 1
+            WHEN EXISTS (SELECT * FROM role WHERE role_id = :role) THEN {}
+            ELSE {}
           END AS result)",
-          {(boost::format(R"(
+              command_error::kOk,
+              command_error::create_role::kAlreadyExists,
+              command_error::kInternalError),
+          {std::format(R"(
           account_has_role_permissions AS (
-                SELECT COALESCE(bit_or(rp.permission), '0'::bit(%s)) &
+                SELECT COALESCE(bit_or(rp.permission), '0'::bit({})) &
                     :perms = :perms
                 FROM role_has_permissions AS rp
                 JOIN account_has_roles AS ar on ar.role_id = rp.role_id
                 WHERE ar.account_id = :creator),
-          has_perm AS (%s),
-          has_root_perm AS (%s),)")
-            % kRolePermissionSetSize
-            % checkAccountRolePermission(Role::kCreateRole, ":creator")
-            % checkAccountRolePermission(Role::kRoot, ":creator"))
-               .str(),
+          has_perm AS ({}),
+          has_root_perm AS ({}),)", kRolePermissionSetSize, checkAccountRolePermission(Role::kCreateRole, ":creator"), checkAccountRolePermission(Role::kRoot, ":creator")),
            R"(WHERE (SELECT * FROM has_root_perm) OR
                     ((SELECT * FROM account_has_role_permissions)
                      AND (SELECT * FROM has_perm)))",
-           R"(WHEN NOT (SELECT * FROM account_has_role_permissions)
-               AND NOT (SELECT * FROM has_root_perm) THEN 2
-              WHEN NOT (SELECT * FROM has_perm) THEN 2)"});
+           std::format(R"(WHEN NOT (SELECT * FROM account_has_role_permissions)
+               AND NOT (SELECT * FROM has_root_perm) THEN {}
+              WHEN NOT (SELECT * FROM has_perm) THEN {})",
+                       command_error::kNoPermissions,
+                       command_error::kNoPermissions)});
 
       detach_role_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
             deleted AS
             (
@@ -976,26 +1039,30 @@ namespace iroha {
               RETURNING (1)
             )
           SELECT CASE
-            WHEN EXISTS (SELECT * FROM deleted) THEN 0
+            WHEN EXISTS (SELECT * FROM deleted) THEN {}
             WHEN NOT EXISTS (SELECT * FROM account
-                             WHERE account_id = :target) THEN 3
+                             WHERE account_id = :target) THEN {}
             WHEN NOT EXISTS (SELECT * FROM role
-                             WHERE role_id = :role) THEN 5
+                             WHERE role_id = :role) THEN {}
             WHEN NOT EXISTS (SELECT * FROM account_has_roles
-                             WHERE account_id=:target AND role_id=:role) THEN 4
+                             WHERE account_id=:target AND role_id=:role) THEN {}
             %s
-            ELSE 1
+            ELSE {}
           END AS result)",
-          {(boost::format(R"(
-            has_perm AS (%s),)")
-            % checkAccountRolePermission(Role::kDetachRole, ":creator"))
-               .str(),
+              command_error::kOk,
+              command_error::detach_role::kNoSuchAccount,
+              command_error::detach_role::kRoleNotFound,
+              command_error::detach_role::kNoSuchRole,
+              command_error::kInternalError),
+          {std::format(R"(
+            has_perm AS ({}),)", checkAccountRolePermission(Role::kDetachRole, ":creator")),
            R"(AND (SELECT * FROM has_perm))",
-           R"(WHEN NOT (SELECT * FROM has_perm) THEN 2)"});
+           std::format(R"(WHEN NOT (SELECT * FROM has_perm) THEN {})",
+                       command_error::kNoPermissions)});
 
       grant_permission_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
             inserted AS (
               INSERT INTO account_has_grantable_permissions AS
@@ -1007,20 +1074,20 @@ namespace iroha {
               RETURNING (1)
             )
           SELECT CASE
-            WHEN EXISTS (SELECT * FROM inserted) THEN 0
+            WHEN EXISTS (SELECT * FROM inserted) THEN {}
             %s
-            ELSE 1
+            ELSE {}
           END AS result)",
-          {(boost::format(R"(
-            has_perm AS (%s),)")
-            % checkAccountRolePermission(":required_perm", ":creator"))
-               .str(),
+              command_error::kOk, command_error::kInternalError),
+          {std::format(R"(
+            has_perm AS ({}),)", checkAccountRolePermission(":required_perm", ":creator")),
            R"( WHERE (SELECT * FROM has_perm))",
-           R"(WHEN NOT (SELECT * FROM has_perm) THEN 2)"});
+           std::format(R"(WHEN NOT (SELECT * FROM has_perm) THEN {})",
+                       command_error::kNoPermissions)});
 
       remove_peer_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
           removed AS (
               DELETE FROM peer WHERE public_key = lower(:pubkey)
@@ -1028,33 +1095,35 @@ namespace iroha {
               RETURNING (1)
           )
           SELECT CASE
-            WHEN EXISTS (SELECT * FROM removed) THEN 0
+            WHEN EXISTS (SELECT * FROM removed) THEN {}
             %s
-            ELSE 1
+            ELSE {}
           END AS result)",
-          {(boost::format(R"(
-            has_perm AS (%s),
+              command_error::kOk, command_error::kInternalError),
+          {std::format(R"(
+            has_perm AS ({}),
             get_peer AS (
               SELECT * from peer WHERE public_key = lower(:pubkey) LIMIT 1
             ),
             check_peers AS (
               SELECT 1 WHERE (SELECT COUNT(*) FROM peer) > 1
-            ),)")
-            % checkAccountRolePermission(
-                  Role::kAddPeer, Role::kRemovePeer, ":creator"))
-               .str(),
+            ),)", checkAccountRolePermission(
+                  Role::kAddPeer, Role::kRemovePeer, ":creator")),
            R"(
              AND (SELECT * FROM has_perm)
              AND EXISTS (SELECT * FROM get_peer)
              AND EXISTS (SELECT * FROM check_peers))",
-           R"(
-             WHEN NOT EXISTS (SELECT * from get_peer) THEN 3
-             WHEN NOT EXISTS (SELECT * from check_peers) THEN 4
-             WHEN NOT (SELECT * from has_perm) THEN 2)"});
+           std::format(R"(
+             WHEN NOT EXISTS (SELECT * from get_peer) THEN {}
+             WHEN NOT EXISTS (SELECT * from check_peers) THEN {}
+             WHEN NOT (SELECT * from has_perm) THEN {})",
+                         command_error::remove_peer::kNoSuchPeer,
+                         command_error::remove_peer::kTooFewPeers,
+                         command_error::kNoPermissions)});
 
       remove_signatory_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
             delete_account_signatory AS (DELETE FROM account_has_signatory
                 WHERE account_id = :target
@@ -1073,18 +1142,23 @@ namespace iroha {
           SELECT CASE
             WHEN EXISTS (SELECT * FROM delete_account_signatory) THEN
             CASE
-                WHEN EXISTS (SELECT * FROM delete_signatory) THEN 0
+                WHEN EXISTS (SELECT * FROM delete_signatory) THEN {}
                 WHEN EXISTS (SELECT 1 FROM account_has_signatory
-                             WHERE public_key = lower(:pubkey)) THEN 0
+                             WHERE public_key = lower(:pubkey)) THEN {}
                 WHEN EXISTS (SELECT 1 FROM peer
-                             WHERE public_key = lower(:pubkey)) THEN 0
-                ELSE 1
+                             WHERE public_key = lower(:pubkey)) THEN {}
+                ELSE {}
             END
             %s
-            ELSE 1
+            ELSE {}
           END AS result)",
-          {(boost::format(R"(
-          has_perm AS (%s),
+              command_error::kOk,
+              command_error::kOk,
+              command_error::kOk,
+              command_error::kInternalError,
+              command_error::kInternalError),
+          {std::format(R"(
+          has_perm AS ({}),
           get_account AS (
               SELECT quorum FROM account WHERE account_id = :target LIMIT 1
            ),
@@ -1100,105 +1174,106 @@ namespace iroha {
               SELECT quorum FROM get_account
               WHERE quorum < (SELECT COUNT(*) FROM get_signatories)
           ),
-          )")
-            % checkAccountHasRoleOrGrantablePerm(Role::kRemoveSignatory,
+          )", checkAccountHasRoleOrGrantablePerm(Role::kRemoveSignatory,
                                                  Grantable::kRemoveMySignatory,
                                                  ":creator",
-                                                 ":target"))
-               .str(),
+                                                 ":target")),
            R"(
               AND (SELECT * FROM has_perm)
               AND EXISTS (SELECT * FROM get_account)
               AND EXISTS (SELECT * FROM get_signatories)
               AND EXISTS (SELECT * FROM check_account_signatories)
           )",
-           R"(
-              WHEN NOT EXISTS (SELECT * FROM get_account) THEN 3
-              WHEN NOT (SELECT * FROM has_perm) THEN 2
-              WHEN NOT EXISTS (SELECT * FROM get_signatory) THEN 4
-              WHEN NOT EXISTS (SELECT * FROM check_account_signatories) THEN 5
-          )"});
+           std::format(R"(
+              WHEN NOT EXISTS (SELECT * FROM get_account) THEN {}
+              WHEN NOT (SELECT * FROM has_perm) THEN {}
+              WHEN NOT EXISTS (SELECT * FROM get_signatory) THEN {}
+              WHEN NOT EXISTS (SELECT * FROM check_account_signatories) THEN {}
+          )",
+                      command_error::remove_signatory::kNoSuchAccount,
+                      command_error::kNoPermissions,
+                      command_error::remove_signatory::kNoSuchSignatory,
+                      command_error::remove_signatory::kQuorumTooHigh)});
 
       revoke_permission_statements_ = makeCommandStatements(
           sql_,
-          (boost::format(R"(
-          WITH %%s
+          std::format(R"(
+          WITH %s
             inserted AS (
                 UPDATE account_has_grantable_permissions as has_perm
                 SET permission=(
-                  SELECT has_perm.permission & (~ :revoked_perm::bit(%1%))
-                  WHERE has_perm.permission & :revoked_perm::bit(%1%)
-                      = :revoked_perm::bit(%1%) AND
+                  SELECT has_perm.permission & (~ :revoked_perm::bit({0}))
+                  WHERE has_perm.permission & :revoked_perm::bit({0})
+                      = :revoked_perm::bit({0}) AND
                   has_perm.permittee_account_id=:target AND
                   has_perm.account_id=:creator
                 )
                 WHERE
                 permittee_account_id=:target AND
-                account_id=:creator %%s
+                account_id=:creator %s
               RETURNING (1)
             )
           SELECT CASE
-            WHEN EXISTS (SELECT * FROM inserted) THEN 0
-            %%s
-            ELSE 1
-          END AS result)")
-           % kGrantablePermissionSetSize)
-              .str(),
-          {(boost::format(R"(
+            WHEN EXISTS (SELECT * FROM inserted) THEN {1}
+            %s
+            ELSE {2}
+          END AS result)", kGrantablePermissionSetSize,
+              command_error::kOk, command_error::kInternalError),
+          {std::format(R"(
             has_perm AS (
               SELECT
                   (
-                      COALESCE(bit_or(permission), '0'::bit(%1%))
-                      & :revoked_perm::bit(%1%)
+                      COALESCE(bit_or(permission), '0'::bit({0}))
+                      & :revoked_perm::bit({0})
                   )
-                  = :revoked_perm::bit(%1%)
+                  = :revoked_perm::bit({0})
               FROM account_has_grantable_permissions
               WHERE account_id = :creator AND
-              permittee_account_id = :target),)")
-            % kGrantablePermissionSetSize)
-               .str(),
+              permittee_account_id = :target),)", kGrantablePermissionSetSize),
            R"( AND (SELECT * FROM has_perm))",
-           R"( WHEN NOT (SELECT * FROM has_perm) THEN 2 )"});
+           std::format(R"( WHEN NOT (SELECT * FROM has_perm) THEN {} )",
+                       command_error::kNoPermissions)});
 
       set_account_detail_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
             inserted AS
             (
                 UPDATE account SET data = jsonb_set(
                 CASE WHEN data ? :creator THEN data ELSE
-                jsonb_set(data, array[:creator], '{}') END,
+                jsonb_set(data, array[:creator], '{{}}') END,
                 array[:creator, :key], :value::jsonb) WHERE account_id=:target %s
                 RETURNING (1)
             )
           SELECT CASE
-            WHEN EXISTS (SELECT * FROM inserted) THEN 0
+            WHEN EXISTS (SELECT * FROM inserted) THEN {}
             WHEN NOT EXISTS
-                    (SELECT * FROM account WHERE account_id=:target) THEN 3
+                    (SELECT * FROM account WHERE account_id=:target) THEN {}
             %s
-            ELSE 1
+            ELSE {}
           END AS result)",
-          {(boost::format(R"(
-              has_role_perm AS (%s),
-              has_grantable_perm AS (%s),
+              command_error::kOk,
+              command_error::set_account_detail::kNoSuchAccount,
+              command_error::kInternalError),
+          {std::format(R"(
+              has_role_perm AS ({}),
+              has_grantable_perm AS ({}),
               has_perm AS (SELECT CASE
                                WHEN (SELECT * FROM has_grantable_perm) THEN true
                                WHEN (:creator = :target) THEN true
                                WHEN (SELECT * FROM has_role_perm) THEN true
                                ELSE false END
               ),
-              )")
-            % checkAccountRolePermission(Role::kSetDetail, ":creator")
-            % checkAccountGrantablePermission(
-                  Grantable::kSetMyAccountDetail, ":creator", ":target"))
-               .str(),
+              )", checkAccountRolePermission(Role::kSetDetail, ":creator"), checkAccountGrantablePermission(
+                  Grantable::kSetMyAccountDetail, ":creator", ":target")),
            R"( AND (SELECT * FROM has_perm))",
-           R"( WHEN NOT (SELECT * FROM has_perm) THEN 2 )"});
+           std::format(R"( WHEN NOT (SELECT * FROM has_perm) THEN {} )",
+                       command_error::kNoPermissions)});
 
       remove_sync_peer_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
           removed AS (
               DELETE FROM sync_peer WHERE public_key = lower(:pubkey)
@@ -1206,33 +1281,35 @@ namespace iroha {
               RETURNING (1)
           )
           SELECT CASE
-            WHEN EXISTS (SELECT * FROM removed) THEN 0
+            WHEN EXISTS (SELECT * FROM removed) THEN {}
             %s
-            ELSE 1
+            ELSE {}
           END AS result)",
-          {(boost::format(R"(
-            has_perm AS (%s),
+              command_error::kOk, command_error::kInternalError),
+          {std::format(R"(
+            has_perm AS ({}),
             get_peer AS (
               SELECT * from sync_peer WHERE public_key = lower(:pubkey) LIMIT 1
             ),
             check_peers AS (
               SELECT 1 WHERE (SELECT COUNT(*) FROM sync_peer) > 0
-            ),)")
-            % checkAccountRolePermission(
-                  Role::kAddPeer, Role::kRemovePeer, ":creator"))
-               .str(),
+            ),)", checkAccountRolePermission(
+                  Role::kAddPeer, Role::kRemovePeer, ":creator")),
            R"(
              AND (SELECT * FROM has_perm)
              AND EXISTS (SELECT * FROM get_peer)
              AND EXISTS (SELECT * FROM check_peers))",
-           R"(
-             WHEN NOT EXISTS (SELECT * from get_peer) THEN 3
-             WHEN NOT EXISTS (SELECT * from check_peers) THEN 4
-             WHEN NOT (SELECT * from has_perm) THEN 2)"});
+           std::format(R"(
+             WHEN NOT EXISTS (SELECT * from get_peer) THEN {}
+             WHEN NOT EXISTS (SELECT * from check_peers) THEN {}
+             WHEN NOT (SELECT * from has_perm) THEN {})",
+                         command_error::remove_sync_peer::kNoSuchPeer,
+                         command_error::remove_sync_peer::kTooFewPeers,
+                         command_error::kNoPermissions)});
 
       set_quorum_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
             updated AS (
                 UPDATE account SET quorum=:quorum
@@ -1241,11 +1318,12 @@ namespace iroha {
                 RETURNING (1)
             )
           SELECT CASE
-            WHEN EXISTS (SELECT * FROM updated) THEN 0
+            WHEN EXISTS (SELECT * FROM updated) THEN {}
             %s
-            ELSE 1
+            ELSE {}
           END AS result)",
-          {(boost::format(R"(
+              command_error::kOk, command_error::kInternalError),
+          {std::format(R"(
             get_signatories AS (
                 SELECT public_key FROM account_has_signatory
                 WHERE account_id = :target
@@ -1255,24 +1333,26 @@ namespace iroha {
                 WHERE :quorum <= (SELECT COUNT(*) FROM get_signatories)
                 AND account_id = :target
             ),
-            has_perm AS (%s),)")
-            % checkAccountHasRoleOrGrantablePerm(Role::kSetQuorum,
+            has_perm AS ({}),)", checkAccountHasRoleOrGrantablePerm(Role::kSetQuorum,
                                                  Grantable::kSetMyQuorum,
                                                  ":creator",
-                                                 ":target"))
-               .str(),
+                                                 ":target")),
            R"(AND EXISTS
               (SELECT * FROM get_signatories)
               AND EXISTS (SELECT * FROM check_account_signatories)
               AND (SELECT * FROM has_perm))",
-           R"(
-              WHEN NOT (SELECT * FROM has_perm) THEN 2
-              WHEN NOT EXISTS (SELECT * FROM get_signatories) THEN 4
-              WHEN NOT EXISTS (SELECT * FROM check_account_signatories) THEN 5
-              )"});
+           std::format(R"(
+              WHEN NOT (SELECT * FROM has_perm) THEN {}
+              WHEN NOT EXISTS (SELECT * FROM get_signatories) THEN {}
+              WHEN NOT EXISTS (SELECT * FROM check_account_signatories) THEN {}
+              )",
+                      command_error::kNoPermissions,
+                      command_error::set_quorum::kNoSignatories,
+                      command_error::set_quorum::kInvalidQuorum)});
 
-      store_engine_response_statements_ = makeCommandStatements(sql_,
-                                                                R"(
+      store_engine_response_statements_ = makeCommandStatements(
+          sql_,
+          std::format(R"(
           WITH
             inserted AS (
               INSERT INTO engine_calls
@@ -1293,14 +1373,15 @@ namespace iroha {
               RETURNING (1)
             )
           SELECT CASE
-            WHEN EXISTS (SELECT * FROM inserted) THEN 0
-            ELSE 1
+            WHEN EXISTS (SELECT * FROM inserted) THEN {}
+            ELSE {}
           END AS result)",
-                                                                {});
+              command_error::kOk, command_error::kInternalError),
+          {});
 
       subtract_asset_quantity_statements_ = makeCommandStatements(
           sql_,
-          R"(
+          std::format(R"(
           WITH %s
             has_account AS (SELECT account_id FROM account
                             WHERE account_id = :creator LIMIT 1),
@@ -1333,27 +1414,30 @@ namespace iroha {
                RETURNING (1)
             )
           SELECT CASE
-              WHEN EXISTS (SELECT * FROM inserted LIMIT 1) THEN 0
+              WHEN EXISTS (SELECT * FROM inserted LIMIT 1) THEN {}
               %s
-              WHEN NOT EXISTS (SELECT * FROM has_asset LIMIT 1) THEN 3
+              WHEN NOT EXISTS (SELECT * FROM has_asset LIMIT 1) THEN {}
               WHEN NOT EXISTS
-                  (SELECT value FROM new_value WHERE value >= 0 LIMIT 1) THEN 4
-              ELSE 1
+                  (SELECT value FROM new_value WHERE value >= 0 LIMIT 1) THEN {}
+              ELSE {}
           END AS result)",
-          {(boost::format(R"(
-               has_perm AS (%s),)")
-            % checkAccountDomainRoleOrGlobalRolePermission(
+              command_error::kOk,
+              command_error::subtract_asset_quantity::kNoSuchAsset,
+              command_error::subtract_asset_quantity::kNegativeQuantity,
+              command_error::kInternalError),
+          {std::format(R"(
+               has_perm AS ({}),)", checkAccountDomainRoleOrGlobalRolePermission(
                   Role::kSubtractAssetQty,
                   Role::kSubtractDomainAssetQty,
                   ":creator",
-                  ":asset_id"))
-               .str(),
+                  ":asset_id")),
            R"( AND (SELECT * FROM has_perm))",
-           R"( WHEN NOT (SELECT * FROM has_perm) THEN 2 )"});
+           std::format(R"( WHEN NOT (SELECT * FROM has_perm) THEN {} )",
+                       command_error::kNoPermissions)});
 
       transfer_asset_statements_ = makeCommandStatements(
           sql_,
-          fmt::format(
+          std::format(
               R"(
           WITH %s
             new_src_quantity AS
@@ -1373,39 +1457,39 @@ namespace iroha {
             checks AS -- error code and check result
             (
                 -- source account exists
-                SELECT 3 code, count(1) = 1 result
+                SELECT {} code, count(1) = 1 result
                 FROM account
                 WHERE account_id = :source_account_id
 
                 -- dest account exists
                 UNION
-                SELECT 4, count(1) = 1
+                SELECT {}, count(1) = 1
                 FROM account
                 WHERE account_id = :dest_account_id
 
                 -- asset exists
                 UNION
-                SELECT 5, count(1) = 1
+                SELECT {}, count(1) = 1
                 FROM asset
                 WHERE asset_id = :asset_id
                    AND precision >= :precision
 
                 -- enough source quantity
                 UNION
-                SELECT 6, value >= 0
+                SELECT {}, value >= 0
                 FROM new_src_quantity
 
                 -- dest quantity overflow
                 UNION
                 SELECT
-                    7,
+                    {},
                     value < (2::decimal ^ 256) / (10::decimal ^ precision)
                 FROM new_dest_quantity, asset
                 WHERE asset_id = :asset_id
 
                 -- description length
                 UNION
-                SELECT 8, :description_length <= setting_value::integer
+                SELECT {}, :description_length <= setting_value::integer
                 FROM setting
                 WHERE setting_key = '{}'
             ),
@@ -1432,16 +1516,25 @@ namespace iroha {
                 RETURNING (1)
             )
           SELECT CASE
-              WHEN EXISTS (SELECT * FROM insert_dest LIMIT 1) THEN 0
-              WHEN EXISTS (SELECT * FROM checks WHERE not result and code = 4) THEN 4
+              WHEN EXISTS (SELECT * FROM insert_dest LIMIT 1) THEN {}
+              WHEN EXISTS (SELECT * FROM checks WHERE not result and code = {}) THEN {}
               %s
               ELSE (SELECT code FROM checks WHERE not result ORDER BY code ASC LIMIT 1)
           END AS result)",
-              iroha::ametsuchi::kMaxDescriptionSizeKey),
-          {(boost::format(R"(
-              has_role_perm AS (%s),
-              has_grantable_perm AS (%s),
-              dest_can_receive AS (%s),
+              command_error::transfer_asset::kNoSuchSourceAccount,
+              command_error::transfer_asset::kNoSuchDestinationAccount,
+              command_error::transfer_asset::kNoSuchAsset,
+              command_error::transfer_asset::kNotEnoughBalance,
+              command_error::transfer_asset::kQuantityOverflow,
+              command_error::transfer_asset::kDescriptionTooLong,
+              iroha::ametsuchi::kMaxDescriptionSizeKey,
+              command_error::kOk,
+              command_error::transfer_asset::kNoSuchDestinationAccount,
+              command_error::transfer_asset::kNoSuchDestinationAccount),
+          {std::format(R"(
+              has_role_perm AS ({}),
+              has_grantable_perm AS ({}),
+              dest_can_receive AS ({}),
               has_perm AS
               (
                   SELECT
@@ -1457,20 +1550,17 @@ namespace iroha {
                           END
                       ELSE false END
               ),
-              )")
-            % checkAccountRolePermission(Role::kTransfer, ":creator")
-            % checkAccountGrantablePermission(Grantable::kTransferMyAssets,
+              )", checkAccountRolePermission(Role::kTransfer, ":creator"), checkAccountGrantablePermission(Grantable::kTransferMyAssets,
                                               ":creator",
-                                              ":source_account_id")
-            % checkAccountRolePermission(Role::kReceive, ":dest_account_id"))
-               .str(),
+                                              ":source_account_id"), checkAccountRolePermission(Role::kReceive, ":dest_account_id")),
            R"( AND (SELECT * FROM has_perm))",
            R"( AND (SELECT * FROM has_perm))",
-           R"( WHEN NOT (SELECT * FROM has_perm) THEN 2 )"});
+           std::format(R"( WHEN NOT (SELECT * FROM has_perm) THEN {} )",
+                       command_error::kNoPermissions)});
 
       set_setting_value_statements_ = makeCommandStatements(
           sql_,
-          R"(INSERT INTO setting(setting_key, setting_value)
+          std::format(R"(INSERT INTO setting(setting_key, setting_value)
              VALUES
              (
                  :setting_key,
@@ -1478,7 +1568,8 @@ namespace iroha {
              )
              ON CONFLICT (setting_key)
                  DO UPDATE SET setting_value = EXCLUDED.setting_value
-             RETURNING 0)",
+             RETURNING {})",
+              command_error::kOk),
           {});
     }
 
@@ -1506,7 +1597,7 @@ namespace iroha {
         const std::string &tx_hash,
         shared_model::interface::types::CommandIndexType cmd_index,
         bool do_validation) {
-      return boost::apply_visitor(
+      return iroha::visit(
           [this, &creator_account_id, &tx_hash, cmd_index, do_validation](
               const auto &command) {
             return (*this)(
@@ -1628,7 +1719,9 @@ namespace iroha {
                 soci::into(has_permission);
             if (has_permission == 0) {
               return makeCommandError(
-                  "CallEngine", 2, "Not enough permissions.");
+                  "CallEngine",
+                  command_error::kNoPermissions,
+                  "Not enough permissions.");
             }
           }
 
@@ -1673,14 +1766,20 @@ namespace iroha {
                   },
                   [](auto &&error) -> CommandResult {
                     return makeCommandError(
-                        "CallEngine", 3, std::move(error.error));
+                        "CallEngine",
+                        command_error::call_engine::kEngineError,
+                        std::move(error.error));
                   });
 
         } else {
-          return makeCommandError("CallEngine", 1, "Engine is not configured.");
+          return makeCommandError("CallEngine",
+                                  command_error::kInternalError,
+                                  "Engine is not configured.");
         }
       } catch (std::exception const &e) {
-        return makeCommandError("CallEngine", 1, e.what());
+        return makeCommandError("CallEngine",
+                                command_error::kInternalError,
+                                e.what());
       }
       return {};
     }
@@ -2019,7 +2118,7 @@ namespace iroha {
         // when we decide to allow settings updates, we just add permissions
         return makeCommandError(
             "SetSettingValue",
-            2,
+            command_error::kNoPermissions,
             "Currently SetSettingValue is only allowed in genesis block.");
       }
 

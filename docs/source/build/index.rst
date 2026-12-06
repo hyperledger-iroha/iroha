@@ -68,9 +68,9 @@ You can find all the Iroha Docker Images by `searching the Docker Hub <https://h
 
 There are currently the following images:
 
-- ``iroha`` -- general build of Iroha 1.x; 
-- ``iroha-burrow`` -- build that has Iroha 1.x with `Burrow integration <../integrations/index.html#hyperledger-burrow>`_;
-- ``iroha-ursa`` -- build that has Iroha 1.x with `Ursa integration <../https://iroha.readthedocs.io/en/develop/integrations/index.html#hyperledger-ursa>`_;
+- ``iroha`` -- general build of Iroha 1.x (upstream artifact on Docker Hub);
+- ``iroha-burrow`` -- build that has Iroha 1.x with `Burrow integration <../integrations/index.html#hyperledger-burrow>`_ (upstream Burrow is EOL; the integration remains functional);
+- ``iroha-ursa`` -- build that has Iroha 1.x with `Ursa integration <../integrations/index.html#hyperledger-ursa>`_ (deprecated: Ursa is EOL);
 - ``iroha2`` -- Iroha 2 build;
 - ``iroha-builder`` -- a special image that allows you to run an Iroha builder within Docker.
 
@@ -79,11 +79,38 @@ There are currently the following images:
 Each image can be used with a respective tag indicating a branch from which the image is built.
 All the available tags can be found on Docker Hub. `Here are all the tags <https://hub.docker.com/r/hyperledger/iroha/tags>`_ for ``iroha`` image.
 
-For example, you can use ``iroha:develop`` for the development version of Iroha, or ``iroha:main`` for the release version. The same works with all the other images, too. 
+For example, ``iroha:1.6.0`` is the last Iroha 1 build. Do **not** use the ``latest``, ``develop`` or ``main`` tags — they now point at Iroha 2 (Rust) builds or stale 2022 artifacts. 
+
+Community-fork images on GHCR
+"""""""""""""""""""""""""""""
+
+The ``baziorek/iroha1-cpp`` fork's CI publishes images to
+**GitHub Container Registry**:
+
+- ``ghcr.io/baziorek/iroha1-cpp`` — the **runtime** image (same
+  ``docker/release`` Dockerfile as the release packages; a drop-in
+  replacement for ``hyperledger/iroha``). See
+  :ref:`fork-docker-image` for usage.
+- ``ghcr.io/baziorek/iroha1-cpp-builder`` — the **builder** image with
+  the full toolchain, used exactly like ``hyperledger/iroha-builder``
+  below but built from the current fork sources.
+
+Tags match branch names and release tags (e.g. ``main``, ``1.6.1-rc1``;
+the runtime image also has ``latest``):
+
+.. code-block:: shell
+
+  docker pull ghcr.io/baziorek/iroha1-cpp-builder:main
 
 
 Iroha Builder
 """""""""""""
+
+.. note:: The ``hyperledger/iroha-builder`` image is an upstream artifact
+  that has not been rebuilt since Iroha 1 was deprecated upstream; its
+  toolchain may be too old for the current sources. Prefer building
+  natively or in your own container — the steps below still work if the
+  image happens to be new enough.
 
 Iroha builder allows you to build Iroha with `any of the parameters available <#cmake-parameters>`_ for any other platform but to do it conveniently and securely in Docker. 
 
@@ -101,13 +128,13 @@ On this step you will start and run the image in a container in an interactive m
 
 .. code-block:: shell
 
-  git clone https://github.com/hyperledger/iroha.git
+  git clone https://github.com/baziorek/iroha1-cpp.git
 
 3. When Iroha is cloned, go into Iroha folder: 
 
 .. code-block:: shell
 
-  cd iroha
+  cd iroha1-cpp
 
 4. Then run the script that will build all the necessary dependencies via vcpkg: 
 
@@ -135,6 +162,10 @@ Use this code to install environment dependencies on Debian-based Linux distro.
   build-essential ninja-build \
   git ca-certificates tar curl unzip cmake \
   pkg-config zip
+
+.. note:: The WSV-diff test tool ``test/tool/test_tool_iroha_wsv_diff.sh``
+  additionally requires ``jq`` and ``postgresql-client`` (for ``psql``)
+  on the machine running the tests.
 
 .. Important:: If you would like to use `Burrow integration <../integrations/burrow.html>`_ you will also need GO. Install it following the instructions on `the official website <https://golang.org/doc/install>`_ and then use the following command:
 
@@ -216,7 +247,20 @@ Installing dependencies with Vcpkg Dependency Manager
 =====================================================
 
 Currently we use Vcpkg as a dependency manager for all platforms - Linux, Windows and MacOS.
-We use a fixed version of Vcpkg to ensure the patches we need will work.
+We use a fixed version of Vcpkg (pinned in ``vcpkg/VCPKG_COMMIT_SHA``) to ensure the patches we need will work.
+
+The complete list of required dependencies is maintained in a single place —
+``vcpkg/VCPKG_DEPS_LIST`` — and reproduced below. vcpkg resolves each port
+to the newest version available in the pinned vcpkg baseline; these are the
+**minimum supported versions** for a successful build:
+
+.. literalinclude:: ../../../vcpkg/VCPKG_DEPS_LIST
+   :language: text
+
+.. note:: If you build outside vcpkg (e.g. system packages), make sure your
+  versions are **not older** than the ones the pinned vcpkg baseline provides.
+  Notably, the code requires **soci 4.x** (uses ``soci/std-optional.h``),
+  **protobuf with gRPC codegen**, **Boost >= 1.73** and **OpenSSL 3.x**.
 
 That stable version can only be found inside the Iroha repository, so we will need to clone Iroha.
 The whole process is pretty similar for all platforms but the exact commands are slightly different.
@@ -228,7 +272,7 @@ Run in terminal:
 
 .. code-block:: shell
 
-  git clone https://github.com/hyperledger/iroha.git
+  git clone https://github.com/baziorek/iroha1-cpp.git
   cd iroha
   ./vcpkg/build_iroha_deps.sh $PWD/vcpkg-build
 
@@ -241,7 +285,7 @@ Execute from Power Shell:
 
 .. code-block:: shell
 
-  git clone https://github.com/hyperledger/iroha.git
+  git clone https://github.com/baziorek/iroha1-cpp.git
   cd iroha
   powershell -ExecutionPolicy ByPass -File .\.packer\win\scripts\vcpkg.ps1 .\vcpkg .\iroha\vcpkg
 
@@ -262,7 +306,7 @@ Building Iroha
 
 .. code-block:: shell
 
-  cmake -B build -DCMAKE_TOOLCHAIN_FILE=$PWD/vcpkg-build/scripts/buildsystems/vcpkg.cmake . -DCMAKE_BUILD_TYPE=RELEASE   -GNinja -DUSE_BURROW=OFF -DUSE_URSA=OFF -DTESTING=OFF -DPACKAGE_DEB=OFF
+  cmake -B build -DCMAKE_TOOLCHAIN_FILE=$PWD/vcpkg-build/scripts/buildsystems/vcpkg.cmake . -DCMAKE_BUILD_TYPE=RELEASE   -GNinja -DUSE_BURROW=OFF -DUSE_LIBURSA=OFF -DTESTING=OFF -DPACKAGE_DEB=OFF
 
 The cmake parameters such as ``-DUSE_BURROW=ON`` are exactly the parameters you can choose for your very special build. You can see the full list and description of these parameters `here <#cmake-parameters>`_.
 
@@ -321,6 +365,8 @@ Main Parameters
 | USE_BURROW                       |                 | OFF     | Enables the HL Burrow EVM integration                                  |
 +----------------------------------+-----------------+---------+------------------------------------------------------------------------+
 
+.. warning:: The ``USE_LIBURSA`` option is **deprecated**: Hyperledger Ursa reached End of Life on 27 April 2023 and is no longer maintained, so that integration is kept for compatibility with older deployments only. The ``USE_BURROW`` option enables the HL Burrow EVM integration — upstream Burrow reached End of Life on 12 May 2022, but the Iroha-side integration is functional and maintained.
+
 .. note:: If you would like to use HL Ursa cryptography for your build, please install `Rust <https://www.rust-lang.org/tools/install>`_ in addition to other dependencies. Learn more about HL Ursa integration `here <../integrations/index.html#hyperledger-ursa>`_.
 
   If you want to use HL Burrow integration, do not forget to first install `Go <https://golang.org/doc/install>`_ and then `protoc-gen-go <https://developers.google.com/protocol-buffers/docs/reference/go-generated>`_. Learn more about `HL Burrow Integration <../integrations/index.html#hyperledger-burrow>`_.
@@ -342,7 +388,7 @@ Packaging Specific Parameters
 
 Running Tests (optional)
 ^^^^^^^^^^^^^^^^^^^^^^^^
-First of all, please make sure you `built Iroha correctly <#id8>`_ for the tests.
+First of all, please make sure you `built Iroha correctly <#build-process>`_ for the tests.
 
 After building Iroha, it is a good idea to run tests to check the operability
 of the daemon. You can run tests with this code:

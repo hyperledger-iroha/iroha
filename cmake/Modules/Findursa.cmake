@@ -10,6 +10,7 @@ set(URSA_LIBRARY "${URSA_LIB}/${URSA_LIBRARY_FILE_NAME}")
 set(URSA_INCL ${EP_PREFIX}/include/ursa)
 set(URSA_HEADERS "")
 list(APPEND URSA_HEADERS "${URSA_INCL}/ursa_crypto_ed25519.h")
+list(APPEND URSA_HEADERS "${URSA_INCL}/ursa_crypto_encryption.h")
 list(APPEND URSA_HEADERS "${URSA_INCL}/ursa_crypto.h")
 
 add_library(ursa STATIC IMPORTED)
@@ -36,11 +37,19 @@ if(NOT TARGET hyperledger_ursa_build)
 
   externalproject_add(hyperledger_ursa_build
     GIT_REPOSITORY    "https://github.com/hyperledger/ursa/"
-    GIT_TAG           "d425dc2f721659f6bdec50a91d3cb9a1d21ec3f3"
+    ## HEAD of the archived repo: openssl-sys 0.9.80 builds against
+    ## OpenSSL 3.x (the previous pin's 0.9.48 cannot parse the
+    ## function-like OPENSSL_VERSION_NUMBER macro). At this commit
+    ## the repo was reorganized: the root package is a sharing-only
+    ## stub and the real library lives in the excluded libursa/
+    ## subcrate, so the build must target its manifest explicitly.
+    GIT_TAG           "c29fdaa96bbe9ce3ea2beb4d5fbe98ed7c96f867"
     BUILD_IN_SOURCE   1
     BUILD_COMMAND     ${CMAKE_COMMAND} -E
       env OPENSSL_DIR=${OPENSSL_ROOT_DIR}
       ${CARGO_BIN} build --release
+      --manifest-path libursa/Cargo.toml
+      --target-dir target
     CONFIGURE_COMMAND "" # remove configure step
     UPDATE_COMMAND    "" # remove update step
     INSTALL_COMMAND   "" # remove install step

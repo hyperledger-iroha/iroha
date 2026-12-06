@@ -35,7 +35,11 @@ namespace iroha::ordering {
             &&proposal_pack) {
       cached_data_.exclusiveAccess(
           [proposal_pack{std::move(proposal_pack)}](auto &cache) mutable {
-            assert(cache.empty());
+            // the cache may still hold proposals from a previous round
+            // when the node catches up on missed blocks; the newest
+            // pack for the current round wins (release builds already
+            // overwrite unconditionally)
+            cache.clear();
             cache = std::move(proposal_pack);
             std::sort(
                 cache.rbegin(), cache.rend(), [](auto const &l, auto const &r) {

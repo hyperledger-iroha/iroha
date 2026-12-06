@@ -69,7 +69,7 @@ What is added to the request structure in case of pagination
     :widths: 15, 30, 20, 15
 
     "Page size", "size of the page to be returned by the query, if the response contains fewer transactions than a page size, then next tx hash will be empty in response", "page_size > 0", "5"
-    "First tx hash", "hash of the first transaction in the page. If that field is not set — then the first transactions are returned", "hash in hex format", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+    "First tx hash", "hash of the first transaction in the page. If that field is not set — then the first transactions are returned", "hash in hex format", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
     "ordering", "how the results should be ordered (before pagination is applied)", "see fields below", "see fields below"
     "ordering.sequence", "ordeing spec, like in SQL ORDER BY", "sequence of fields and directions", "[{kCreatedTime, kAscending}, {kPosition, kDescending}]"
     "First tx time", "time of the first transaction in query result. If that field is not set - then the transactions starting from first are returned", "Google Protocol Buffer Timestamp type", "0001-01-01T00:00:00Z <= first tx time <= 9999-12-31T23:59:59.999999999Z"
@@ -467,7 +467,7 @@ and the information required to query the subsequent page (if exists).
         "Transactions", "an array of pending transactions", "Pending transactions", "{tx1, tx2…}"
         "All transactions size", "the number of stored transactions", "all_transactions_size >= 0", "0"
         "Next batch info", "A reference to the next page - the message might be not set in a response", "", ""
-        "First tx hash", "hash of the first transaction in the next batch",  "hash in hex format", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+        "First tx hash", "hash of the first transaction in the next batch",  "hash in hex format", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
         "Batch size", "Minimum page size required to fetch the next batch", "batch_size > 0", "3"
 
 Get Pending Transactions (deprecated)
@@ -584,7 +584,7 @@ Response Structure
 
     "Transactions", "an array of transactions for given account", "Committed transactions", "{tx1, tx2…}"
     "All transactions size", "total number of transactions created by the given account", "", "100"
-    "Next transaction hash", "hash pointing to the next transaction after the last transaction in the page. Empty if a page contains the last transaction for the given account", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+    "Next transaction hash", "hash pointing to the next transaction after the last transaction in the page. Empty if a page contains the last transaction for the given account", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
 
 Get Account Asset Transactions
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -639,7 +639,7 @@ Response Structure
 
     "Transactions", "an array of transactions for given account and asset", "Committed transactions", "{tx1, tx2…}"
     "All transactions size", "total number of transactions for given account and asset", "", "100"
-    "Next transaction hash", "hash pointing to the next transaction after the last transaction in the page. Empty if a page contains the last transaction for given account and asset", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+    "Next transaction hash", "hash pointing to the next transaction after the last transaction in the page. Empty if a page contains the last transaction for given account and asset", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
 
 Possible Stateful Validation Errors
 -----------------------------------

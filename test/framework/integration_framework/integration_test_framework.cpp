@@ -6,8 +6,7 @@
 #include "framework/integration_framework/integration_test_framework.hpp"
 
 #include <boost/assert.hpp>
-#include <boost/filesystem.hpp>
-#include <boost/thread/barrier.hpp>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <unordered_map>
@@ -51,6 +50,7 @@
 #include "network/impl/channel_factory.hpp"
 #include "network/peer_communication_service.hpp"
 #include "ordering/impl/on_demand_os_client_grpc.hpp"
+#include "torii/tls_params.hpp"
 #include "simulator/verified_proposal_creator_common.hpp"
 #include "torii/command_client.hpp"
 #include "torii/query_client.hpp"
@@ -61,7 +61,7 @@
 using namespace shared_model::crypto;
 using namespace std::literals::string_literals;
 using namespace common_constants;
-namespace fs = boost::filesystem;
+namespace fs = std::filesystem;
 
 using shared_model::interface::types::PublicKeyHexStringView;
 
@@ -92,6 +92,7 @@ namespace {
   std::string kLocalHost = "127.0.0.1";
   constexpr size_t kDefaultToriiPort = 11501;
   constexpr size_t kDefaultInternalPort = 50541;
+  constexpr size_t kDefaultHealthcheckPort = 50508;
 
   std::string format_address(std::string ip,
                              integration_framework::PortGuard::PortType port) {
@@ -230,7 +231,8 @@ IntegrationTestFramework::IntegrationTestFramework(
     milliseconds tx_response_waiting_ms,
     logger::LoggerManagerTreePtr log_manager,
     std::string db_wsv_path,
-    std::string db_store_path)
+    std::string db_store_path,
+    const boost::optional<std::string> &torii_tls_key_path)
     : subscription{iroha::getSubscription()},
       log_(log_manager->getLogger()),
       log_manager_(std::move(log_manager)),
@@ -311,7 +313,10 @@ IntegrationTestFramework::IntegrationTestFramework(
   config_.max_round_delay_ms = 0;
   config_.stale_stream_max_rounds = 2;
   config_.max_proposal_size = 10;
+  DISABLE_WARNING_PUSH
+  DISABLE_WARNING_deprecated_declarations
   config_.mst_support = mst_support;
+  DISABLE_WARNING_POP
   config_.syncing_mode = false;
   config_.max_past_created_hours = 24;
 
@@ -333,6 +338,17 @@ IntegrationTestFramework::IntegrationTestFramework(
   }
   config_.torii_port = torii_port_;
   config_.internal_port = port_guard_->getPort(kDefaultInternalPort);
+  // reserve a unique healthcheck port so multiple instances can coexist
+  // in one process; first instance keeps the default 50508. The port
+  // number stays reserved in PortGuard, but the probe socket is released
+  // immediately so the HTTP server can bind it later during init().
+  config_.healthcheck_port = port_guard_->getPort(kDefaultHealthcheckPort);
+  port_guard_->unbind(*config_.healthcheck_port);
+  if (torii_tls_key_path) {
+    torii_tls_port_ = port_guard_->getPort(kDefaultToriiPort);
+    config_.torii_tls_params = iroha::torii::TlsParams{
+        torii_tls_port_, *torii_tls_key_path};
+  }
   iroha_instance_ =
       std::make_shared<IrohaInstance>(config_,
                                       kLocalHost,
@@ -591,6 +607,9 @@ void IntegrationTestFramework::subscribeQueuesAndRun() {
   log_->info("starting main iroha instance");
   port_guard_->unbind(config_.torii_port);
   port_guard_->unbind(config_.internal_port);
+  if (torii_tls_port_ != 0) {
+    port_guard_->unbind(torii_tls_port_);
+  }
   iroha_instance_->run();
 }
 
@@ -823,6 +842,14 @@ IntegrationTestFramework &IntegrationTestFramework::checkStatus(
 
 size_t IntegrationTestFramework::internalPort() const {
   return config_.internal_port;
+}
+
+size_t IntegrationTestFramework::toriiPort() const {
+  return torii_port_;
+}
+
+size_t IntegrationTestFramework::toriiTlsPort() const {
+  return torii_tls_port_;
 }
 
 void IntegrationTestFramework::done() {

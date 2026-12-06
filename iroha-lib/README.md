@@ -1,7 +1,8 @@
 # Hyperledger Iroha C++ library
 
 
-**Current version of the library was tested and compatible with Iroha 1.5.0.**
+**This library implements the Iroha 1.x client protocol and is developed
+against the 1.6.x line of the community fork.**
 
 The library was created to provide a convenient interface for C++ applications to communicate with [Iroha](https://github.com/hyperledger/iroha) blockchain. This includes sending transactions and queries, streaming transaction statuses and block commits.
 
@@ -9,44 +10,147 @@ The library was created to provide a convenient interface for C++ applications t
 # iroha-lib
 
 Client library of [Iroha](https://github.com/hyperledger/iroha) written completely in modern C++.
-Currently, the latest HL Iroha 1.5 release (`hyperledger/iroha:1.5.0` Docker image) is supported.
+It can be built **standalone** (only the client library, no node) or as part
+of the full Iroha build.
 
 
 ## Installation
 
-Follow these steps to run the project:
+`iroha-lib` is a set of **static** libraries — there is no packaged install;
+you build it from sources and link against it.
 
-1. Set up and run Iroha peer in a Docker container. [Follow the instructions from Iroha documentation](https://iroha.readthedocs.io/en/main/getting_started/).
+### Standalone build (recommended for client applications)
 
-2. Clone this repository.
-
-3. Build the project:
-
-``` bash
-cmake --build ./build --target iroha_lib_model
-```
-
-4. Go to the `examples` directory:
+Requires the same vcpkg-based dependency set as the node
+(see `vcpkg/VCPKG_DEPS_LIST`):
 
 ``` bash
-cd examples
+git clone https://github.com/baziorek/iroha1-cpp.git
+cd iroha1-cpp
+
+# build dependencies once (same script as for the node)
+./vcpkg/build_iroha_deps.sh $PWD/vcpkg-build
+
+cmake -S iroha-lib -B build-iroha-lib \
+    -DCMAKE_TOOLCHAIN_FILE=$PWD/vcpkg-build/scripts/buildsystems/vcpkg.cmake \
+    -DCMAKE_BUILD_TYPE=Release
+cmake --build build-iroha-lib --target iroha_lib
 ```
 
-5. Run the selected example:
+### In-tree build
+
+When building the whole repository, `iroha-lib` is included automatically
+(`add_subdirectory(iroha-lib)` in the top-level `CMakeLists.txt`) and its
+artifacts land in `build/bin/`.
+
+### Running an example
+
+Example binaries are named `irohalib_<Name>_example` and are produced under
+the build tree (`build/bin/` in-tree, `build-iroha-lib/examples/` standalone).
+They need a running Iroha node — the defaults assume the
+`docker run -p 50051:50051 hyperledger/iroha` development setup
+(`admin@test` / `test` domain genesis):
 
 ``` bash
-./tx_example
+./build/bin/irohalib_TxExample_example
 ```
 
-6. Check the logs to see if the scenario completed successfully.
+Check the logs to see if the scenario completed successfully.
 
 
 ## Examples
 
-Examples describe how to establish connection with an Iroha peer which is running locally. The examples show how to create a new account and send assets to it. 
+The `examples` directory contains ready-to-run programs that demonstrate the main features of `iroha-lib`. Each example is a single `.cpp` file; shared helpers live in the header-only `common.hpp` (environment configuration, status printing, transaction helpers) and `scenario.hpp` (a reusable domain/asset/account scenario), plus `error_codes.hpp` (human-readable mapping of Iroha error codes, ported from `iroha-python`'s `errorCodes2Hr.py`).
 
-In `examples` directory you can find `TxExample.cpp`, `BatchExample.cpp` and `QueryExample.cpp` files. These files demonstrate main features of iroha-helpers. In the `TxExample.cpp` you can find how to build a transaction with several commands. The `BatchExample.cpp` explains how to deal with batch transactions.
-Please explore [examples](https://github.com/hyperledger/iroha/tree/develop/iroha-lib/examples) directory for more usage examples.
+| Example | What it demonstrates | Python counterpart |
+|---|---|---|
+| `TxExample` | Full transaction workflow: `CreateDomain`, `CreateAsset`, `AddAssetQuantity`, `CreateAccount`, `TransferAsset`, `GrantPermission`, `SetAccountDetail`, and the `GetAssetInfo` / `GetAccountAssets` / `GetAccountDetail` queries | `tx-example.py` |
+| `BatchExample` | Atomic exchange batch (MST batching, **not** multisig): two quorum-2 accounts swap assets atomically, including accept and decline flows via pending transactions | `batch-example.py` |
+| `MstExample` | Multi-signature transaction: a `group` account with three signatories and quorum 2; transfers stay pending until a second signatory countersigns | `mst-example.py` |
+| `QueryExample` | Transaction queries with time and height filters (`first_tx_time`, `last_tx_time`, `first_tx_height`, `last_tx_height`) | `query-transactions.py` |
+| `TxOrderingExample` | Transaction pagination with `ordering` (ascending / descending) | `tx-ordering.py` |
+| `BlocksQueryExample` | Signed `BlocksQuery` over the `FetchCommits` server stream: observe blocks as transactions are committed | `blocks-query.py` |
+| `InfiniteBlocksStreamExample` | Long-running block stream; prints every new block until interrupted (Ctrl+C) | `infinite-blocks-stream.py` |
+| `DomainAssetCreation` | Older standalone example (uses gflags) | — |
+| `TlsExample` | TLS-encrypted transport: signed query + tx status over a TLS gRPC channel | — |
+
+### Configuration
+
+All ported examples read connection settings from environment variables, with defaults matching the `iroha-python` development setup:
+
+| Variable | Default | Description |
+|---|---|---|
+| `IROHA_HOST_ADDR` | `127.0.0.1` | Iroha node address |
+| `IROHA_PORT` | `50051` | Torii (gRPC) port |
+| `ADMIN_ACCOUNT_ID` | `admin@test` | Account used to sign transactions/queries |
+| `ADMIN_PRIVATE_KEY` | `b9a3c2fc…ad0e` | Admin private key as hex (no key file needed) |
+| `IROHA_TLS_ROOT_CERT` | *(empty)* | Path to a PEM root certificate — when set, examples connect over TLS (see `examples/TlsExample.cpp`) |
+
+Private keys are accepted directly as hex strings via `Utils::generateKeypairFromPrivateKey`, so no key files are required.
+
+### TLS
+
+`GrpcClient` uses an insecure channel by default. Pass `iroha_lib::TlsOptions` (PEM root certificate, optional client cert/key for mutual TLS) to its constructor to enable TLS — Iroha's Torii TLS endpoint uses one-way TLS, so only `pem_root_certs` is needed in practice. `TlsExample` demonstrates this; the `iroha_lib_tls_test` integration test covers it against a TLS-enabled node.
+
+### Transaction status stream
+
+`GrpcClient::sendStatusStream(tx_hash)` returns a `TxStatusStream` — a wrapper over the `StatusStream` server-streaming RPC. Read `ToriiResponse` statuses until the stream closes (the node closes it on a final status: committed, rejected, or stateless failure):
+
+``` c++
+auto stream = client.sendStatusStream(tx_hash);
+ToriiResponse status;
+while (stream->Read(&status)) {
+    // STATELESS_VALIDATION_SUCCESS -> ENOUGH_SIGNATURES_COLLECTED ->
+    // MST_PENDING? -> STATEFUL_VALIDATION_SUCCESS -> COMMITTED
+}
+```
+
+### Blocks stream
+
+`GrpcClient::sendBlocksStreamQuery(blocks_query)` returns a `BlocksStream` over the `FetchCommits` RPC. Build the query with `iroha_lib::BlocksQuery(account_id, keypair).signAndAddSignature()`:
+
+``` c++
+auto stream = client.sendBlocksStreamQuery(blocks_query);
+BlockQueryResponse response;
+while (stream->Read(&response)) {
+    // response.block_response().block() or block_error_response()
+}
+stream->Cancel();  // stop the stream
+```
+
+### Pending transactions and MST
+
+`Query::getPendingTransactions(account_id)` fetches transactions waiting for more signatures (requires `mst_support` in the node config). To countersign, fetch the pending transaction, clear its signatures (`tx.mutable_signatures()->Clear()`), sign it with another signatory's key via `Utils::addSignature`, and send it again — see `BatchExample.cpp` and `MstExample.cpp`.
+
+`TxBatch::batch(transactions, atomic)` attaches shared `BatchMeta` (type + SHA3-256 reduced hashes of every transaction's reduced payload) to each transaction; call it **before** signing, because the meta is part of the signed payload.
+
+### Key files
+
+`model/utils/key_files.hpp` wraps `KeysManagerImpl` so applications don't need the legacy key manager directly:
+
+- `createKeyFiles(name, pass_phrase, keys_directory, log)` — generate a keypair and store it as `<keys_directory>/<name>.pub` / `<name>.priv` (existing files are overwritten, like `createKeys`)
+- `loadKeyFiles(name, pass_phrase, keys_directory, log)` — load an existing keypair from those files
+
+An empty `pass_phrase` means unencrypted keys; an empty `keys_directory` means the current directory.
+
+### Genesis block generation
+
+`model/utils/genesis.hpp` replicates `iroha-cli --genesis_block` / `--peers_address`:
+
+- `readPeersAddresses(path)` — read whitespace-separated `ip:port` peer addresses from a file
+- `generateGenesisBlock(config, log)` — build a signed genesis block (height 1) registering each peer, creating `admin`/`user`/`money_creator` roles, the `test` domain, the `coin` asset and the `admin@test`/`test@test` accounts. Fresh key files for peers (`node0..nodeN`) and accounts are generated in `config.keys_directory`
+- `generateGenesisBlockFromTransactions(transactions)` — wrap already-signed transactions into a genesis block (the `--genesis_transaction` equivalent)
+
+`iroha-cli` uses both helpers for its `--genesis_block`, `--peers_address`, `--new_account` and `--key_path` modes.
+
+### Integration tests
+
+The examples are covered by `test/integration/iroha_lib_examples` (`iroha_lib_examples_test`), which spins up a real single-node Iroha instance via `IntegrationTestFramework` (PostgreSQL backend, `mst_support` enabled, genesis replicating the `admin@test` / `test` domain environment) and runs each example binary against it. Run it with:
+
+``` bash
+cd build
+ctest -R iroha_lib_examples_test --output-on-failure
+```
 
 
 ## GrpcClient class
@@ -118,9 +222,11 @@ iroha_lib::GrpcClient(
 ## Queries
 
 - [x] [getAccount](https://iroha.readthedocs.io/en/main/develop/api/queries.html#get-account)
-- [x] [getAccountAssetTransactions](https://iroha.readthedocs.io/en/main/develop/api/queries.html#get-account-asset-transactions)queries.html#get-account-assets)
+- [x] [getAccountAssetTransactions](https://iroha.readthedocs.io/en/main/develop/api/queries.html#get-account-asset-transactions)
+- [x] [getAccountAssets](https://iroha.readthedocs.io/en/main/develop/api/queries.html#get-account-assets)
 - [x] [getAccountDetail](https://iroha.readthedocs.io/en/main/develop/api/queries.html#get-account-detail)
 - [x] [getAccountTransactions](https://iroha.readthedocs.io/en/main/develop/api/queries.html#get-account-transactions)
+- [x] [getPendingTransactions](https://iroha.readthedocs.io/en/main/develop/api/queries.html#get-pending-transactions)
 - [x] [getTransactions](https://iroha.readthedocs.io/en/main/develop/api/queries.html#get-transactions)
 - [x] [getSignatories](https://iroha.readthedocs.io/en/main/develop/api/queries.html#get-signatories)
 - [x] [getAssetInfo](https://iroha.readthedocs.io/en/main/develop/api/queries.html#get-asset-info)
@@ -131,4 +237,7 @@ iroha_lib::GrpcClient(
 
 ## Compatibility and release policy
 
-The `develop` branch is compatible with tagged releases of Iroha.
+The library speaks the Iroha 1.x Torii protocol and is versioned together
+with this repository (see the root `CHANGELOG.md`). It is part of a
+**community-maintained fork** — see the disclaimer in the repository README
+for the support/warranty policy.

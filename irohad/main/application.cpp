@@ -4,12 +4,13 @@
  */
 
 #include "main/application.hpp"
+#include "common/visitor.hpp"
 
 #include <civetweb.h>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
-#include <boost/filesystem.hpp>
+#include <filesystem>
 #include <optional>
 
 #include "ametsuchi/impl/pool_wrapper.hpp"
@@ -335,27 +336,28 @@ Irohad::RunResult Irohad::initHttpServer() {
                 writer.Key("memory_consumption");
                 setOptUInt64(writer,
                              status.status.memory_consumption.has_value(),
-                             *status.status.memory_consumption);
+                             status.status.memory_consumption.value_or(0));
 
+                const auto &last_round = status.status.last_round;
                 writer.Key("last_block_round");
                 setOptUInt64(writer,
-                             status.status.last_round.has_value(),
-                             status.status.last_round->block_round);
+                             last_round.has_value(),
+                             last_round ? last_round->block_round : 0);
 
                 writer.Key("last_reject_round");
                 setOptUInt64(writer,
-                             status.status.last_round.has_value(),
-                             status.status.last_round->reject_round);
+                             last_round.has_value(),
+                             last_round ? last_round->reject_round : 0);
 
                 writer.Key("is_syncing");
                 setOptBool(writer,
                            status.status.is_syncing.has_value(),
-                           *status.status.is_syncing);
+                           status.status.is_syncing.value_or(false));
 
                 writer.Key("status");
                 setOptBool(writer,
                            status.status.is_healthy.has_value(),
-                           *status.status.is_healthy);
+                           status.status.is_healthy.value_or(false));
 
                 writer.EndObject();
               }
@@ -754,7 +756,10 @@ Irohad::RunResult Irohad::initOrderingGate() {
       log_manager_->getChild("Ordering"),
       inter_peer_client_factory_,
       std::chrono::milliseconds(config_.getProposalCreationTimeout()),
-      config_.syncing_mode);
+      config_.syncing_mode,
+      std::chrono::minutes(config_.mst_expiration_time.value_or(
+          kMstExpirationTimeDefault)),
+      config_.mst_support.value_or(true));
   log_->info("[Init] => init ordering gate - [{}]",
              logger::boolRepr(bool(ordering_gate)));
   return {};
@@ -1058,7 +1063,7 @@ namespace {
         EventTypes::kOnConsensusGateEvent,
         ::torii::CommandServiceTransportGrpc::ConsensusGateEvent{});
     context.log->info("~~~~~~~~~| PROPOSAL ^_^ |~~~~~~~~~ ");
-    auto event = context.synchronizer->processOutcome(std::move(object));
+    auto event = context.synchronizer->processOutcome(object);
     if (not event) {
       return;
     }
@@ -1071,8 +1076,8 @@ namespace {
             round_switch.next_round, round_switch.ledger_state)) {
       auto round = [](auto &object) { return object.round; };
       context.log->info("Ignoring object with {} because {} is newer",
-                        std::visit(round, object),
-                        std::visit(round, *maybe_object));
+                        iroha::visit(round, object),
+                        iroha::visit(round, *maybe_object));
       return processGateObject(std::move(context), *maybe_object);
     }
     context.ordering_init->processRoundSwitch(round_switch);
@@ -1184,7 +1189,7 @@ Irohad::RunResult Irohad::run() {
   }
 
   auto &block =
-      boost::get<expected::ValueOf<decltype(block_var)>>(&block_var)->value;
+      iroha::expected::get<expected::ValueOf<decltype(block_var)>>(&block_var)->value;
   auto block_height = block->height();
 
   auto peers = storage->createPeerQuery() |
@@ -1233,7 +1238,7 @@ Irohad::RunResult Irohad::run() {
             auto round = [](auto &object) { return object.round; };
             context.log->info("Ignoring object with {} because {} is newer",
                               initial_round,
-                              std::visit(round, *maybe_object));
+                              iroha::visit(round, *maybe_object));
             return processGateObject(std::move(context), *maybe_object);
           }
           context.ordering_init->processRoundSwitch(round_switch);

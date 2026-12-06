@@ -27,9 +27,9 @@ static void BM_KeypairNew(benchmark::State &state) {
   while (state.KeepRunning()) {
     ursa_ed25519_keypair_new(&pub, &priv, &err);
 
-    ursa_ed25519_bytebuffer_free(pub);
-    ursa_ed25519_bytebuffer_free(priv);
-    ursa_ed25519_string_free(err.message);
+    ursa_bytebuffer_free(pub);
+    ursa_bytebuffer_free(priv);
+    ursa_string_free(err.message);
   }
 }
 BENCHMARK(BM_KeypairNew);
@@ -49,12 +49,12 @@ static void BM_Sign(benchmark::State &state) {
 
     ursa_ed25519_sign(&msg, &priv, &sig, &err);
 
-    ursa_ed25519_bytebuffer_free(sig);
-    ursa_ed25519_string_free(err.message);
+    ursa_bytebuffer_free(sig);
+    ursa_string_free(err.message);
   }
 
-  ursa_ed25519_bytebuffer_free(pub);
-  ursa_ed25519_bytebuffer_free(priv);
+  ursa_bytebuffer_free(pub);
+  ursa_bytebuffer_free(priv);
 }
 BENCHMARK(BM_Sign)->RangeMultiplier(2)->Range(1 << 10, 1 << 18);
 
@@ -74,12 +74,12 @@ static void BM_Verify(benchmark::State &state) {
 
     ursa_ed25519_verify(&msg, &sig, &pub, &err);
 
-    ursa_ed25519_bytebuffer_free(sig);
-    ursa_ed25519_string_free(err.message);
+    ursa_bytebuffer_free(sig);
+    ursa_string_free(err.message);
   }
 
-  ursa_ed25519_bytebuffer_free(pub);
-  ursa_ed25519_bytebuffer_free(priv);
+  ursa_bytebuffer_free(pub);
+  ursa_bytebuffer_free(priv);
 }
 BENCHMARK(BM_Verify)->RangeMultiplier(2)->Range(1 << 10, 1 << 18);
 

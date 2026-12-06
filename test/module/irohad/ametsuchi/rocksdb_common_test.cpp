@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <gtest/gtest.h>
-#include <boost/filesystem.hpp>
+#include <filesystem>
+
+#include "common/files.hpp"
 #include <iostream>
 #include <set>
 
@@ -11,7 +13,7 @@
 #include "ametsuchi/impl/rocksdb_common.hpp"
 #include "common/radix_tree.hpp"
 
-namespace fs = boost::filesystem;
+namespace fs = std::filesystem;
 using namespace iroha::ametsuchi;
 
 struct QQQ {
@@ -30,7 +32,7 @@ struct QQQ {
 class RocksDBTest : public ::testing::Test {
  public:
   void SetUp() override {
-    db_name_ = (fs::temp_directory_path() / fs::unique_path()).string();
+    db_name_ = (fs::temp_directory_path() / iroha::unique_path()).string();
     db_port_ = std::make_shared<RocksDBPort>();
     db_port_->initialize(db_name_);
 
@@ -840,6 +842,33 @@ TEST_F(RocksDBTest, Quorum) {
     ASSERT_TRUE(q.assumeValue());
     ASSERT_EQ(q.assumeValue(), 5);
   }
+}
+
+TEST_F(RocksDBTest, PutMustNotExist) {
+  RocksDbCommon common(tx_context_);
+
+  // First conditional insert succeeds.
+  common.encode(42);
+  auto first =
+      forQuorum<kDbOperation::kPut, kDbEntry::kMustNotExist>(common, "acc", "dom");
+  ASSERT_FALSE(iroha::expected::hasError(first));
+
+  // Inserting the same key again must fail — the probe sees the
+  // uncommitted write of this transaction.
+  common.encode(43);
+  auto second =
+      forQuorum<kDbOperation::kPut, kDbEntry::kMustNotExist>(common, "acc", "dom");
+  ASSERT_TRUE(iroha::expected::hasError(second));
+
+  // Unconditional put still overwrites.
+  common.encode(44);
+  auto overwrite = forQuorum<kDbOperation::kPut>(common, "acc", "dom");
+  ASSERT_FALSE(iroha::expected::hasError(overwrite));
+
+  auto q = forQuorum<kDbOperation::kGet, kDbEntry::kMustExist>(
+      common, "acc", "dom");
+  ASSERT_FALSE(iroha::expected::hasError(q));
+  ASSERT_EQ(q.assumeValue(), 44);
 }
 
 TEST_F(RocksDBTest, SortingOrder) {

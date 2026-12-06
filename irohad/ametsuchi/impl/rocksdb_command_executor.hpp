@@ -8,7 +8,6 @@
 
 #include <optional>
 
-#include <fmt/format.h>
 #include "ametsuchi/command_executor.hpp"
 #include "ametsuchi/impl/rocksdb_common.hpp"
 #include "ametsuchi/impl/rocksdb_db_transaction.hpp"
@@ -50,27 +49,6 @@ namespace iroha::ametsuchi {
   class RocksDbCommandExecutor final : public CommandExecutor {
    public:
     using ExecutionResult = expected::Result<void, DbError>;
-
-    enum ErrorCodes {
-      kNotConfigured = 1,
-      kNoPermissions = 2,
-      kNoAccount = 3,
-      kInvalidAmount = 3,
-      kRoleAlreadyExists = 3,
-      kSignatoryMustNotExist = 3,
-      kInvalidAssetAmount = 4,
-      kIncorrectOldValue = 4,
-      kPeersCountIsNotEnough = 4,
-      kNoSignatory = 4,
-      kCountNotEnough = 5,
-      kNotEnoughAssets = 6,
-      kIncorrectBalance = 7,
-      kException = 1002,
-      kNoImplementation = 1005,
-      kPermissionIsAlreadySet = 1007,
-      kPublicKeyIsEmpty = 1008,
-      kInvalidFieldSize = 1009,
-    };
 
     RocksDbCommandExecutor(
         std::shared_ptr<RocksDBContext> db_context,

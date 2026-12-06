@@ -1,5 +1,11 @@
-iOS Swift Library
------------------
+iOS Swift Library (unmaintained)
+--------------------------------
+
+.. note::
+   This page describes the upstream ``iroha-ios`` library, which is
+   **unmaintained since 2020** (last release v4.0.1) — it still works
+   with Iroha 1 nodes but receives no updates. For new projects prefer the actively maintained
+   :doc:`cpp` or :doc:`python` libraries of this fork.
 
 The library was created to provide convenient interface for iOS applications to communicate with Iroha blockchain including sending transactions/query, streaming transaction statuses and block commits.
 
@@ -35,4 +41,4 @@ To run the project, please, go through steps below:
 
 - Consider logs to see if the scenario completed successfully.
 
-Feel free to experiment with example project and don't hesitate to ask any questions in Rocket.Chat.
+Feel free to experiment with example project and don't hesitate to ask any questions on `Discord <https://discord.com/channels/905194001349627914/905205848547155968>`_.

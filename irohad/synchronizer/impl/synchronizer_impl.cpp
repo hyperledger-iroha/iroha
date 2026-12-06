@@ -47,7 +47,7 @@ SynchronizerImpl::processOutcome(consensus::GateObject object) {
     return SynchronizationEvent{outcome_type, msg.round, msg.ledger_state};
   };
 
-  return std::visit(
+  return iroha::visit(
       make_visitor(
           [this](const consensus::PairValid &msg) {
             assert(msg.ledger_state->top_block_info.height + 1
@@ -55,8 +55,10 @@ SynchronizerImpl::processOutcome(consensus::GateObject object) {
             return this->processNext(msg);
           },
           [this](const consensus::VoteOther &msg) {
+            // the round may be ahead of the local ledger state when the
+            // node is catching up on missed blocks
             assert(msg.ledger_state->top_block_info.height + 1
-                   == msg.round.block_round);
+                   <= msg.round.block_round);
             return this->processDifferent(msg, msg.round.block_round);
           },
           [&](const consensus::ProposalReject &msg) {
@@ -91,7 +93,23 @@ iroha::ametsuchi::CommitResult SynchronizerImpl::downloadAndCommitMissingBlocks(
     return std::move(storage_result).assumeError();
   }
   auto storage = std::move(storage_result).assumeValue();
-  shared_model::interface::types::HeightType my_height = start_height;
+  auto my_height = start_height;
+
+  // The ledger state carried by the gate object may be stale: the node
+  // can commit blocks (e.g. via consensus) while a synchronization is
+  // already in flight. Always resume from the actual top block height,
+  // otherwise already-applied blocks fail validation and the node gets
+  // stuck retrying the same range forever.
+  if (auto block_query = block_query_factory_->createBlockQuery()) {
+    const auto top_height = (*block_query)->getTopBlockHeight();
+    if (top_height > my_height) {
+      my_height = top_height;
+    }
+  }
+  if (my_height >= target_height) {
+    // already caught up — nothing to download
+    return mutable_factory_->commit(std::move(storage));
+  }
 
   iroha::IrohaStatus status;
   status.is_syncing = true;
@@ -107,7 +125,7 @@ iroha::ametsuchi::CommitResult SynchronizerImpl::downloadAndCommitMissingBlocks(
       });
 
   shared_model::interface::types::HeightType const end_height = std::min(
-      start_height + shared_model::interface::types::HeightType(1000ull),
+      my_height + shared_model::interface::types::HeightType(1000ull),
       target_height);
 
   // TODO andrei 17.10.18 IR-1763 Add delay strategy for loading blocks
