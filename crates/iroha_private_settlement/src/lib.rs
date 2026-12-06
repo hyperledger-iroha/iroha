@@ -411,9 +411,11 @@ pub enum OneCallPrivateSettlementError {
 ///
 /// Reopen with the same request, durable stores and independently pinned verifier. Recovery
 /// reauthenticates the original selected cut and verifies stored proofs; decoded completion
-/// never creates a verified settlement receipt. Every public call opens the prepared operation
-/// anew; all of them share this operation's [`PrivateSettlementLegEvidence`], so a call reuses
-/// the leg certificates an earlier call of this live operation verified for a current round.
+/// never creates a verified settlement receipt. Each public call that reaches a prepared
+/// settlement phase (`run`, `abort`, and a `recover` past preparation) opens the prepared
+/// operation anew; all of them share this operation's [`PrivateSettlementLegEvidence`], so such
+/// a call reuses the leg certificates an earlier one of this live operation accepted as
+/// complete for a current round. `id`, `prepare` and `prepared_request` open none.
 pub struct OneCallPrivateSettlementOperation {
     account: AccountClient,
     storage: Arc<dyn WorkflowStorage>,

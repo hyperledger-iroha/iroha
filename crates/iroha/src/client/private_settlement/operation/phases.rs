@@ -115,18 +115,24 @@ fn continues_waiting_round(journal: &WorkflowJournalV1, phase: usize) -> bool {
 ///
 /// A member whose report completed a leg may omit it from a later read, and once a leg's vote
 /// window has closed its committee cannot certify it again. So every later probe and retry of a
-/// round phase reuses the legs kept here, each checked again against its exact leg statement,
-/// instead of reading their committees again. Each leg is kept as soon as its own collector
-/// accepts it, before a sibling leg's failure ends the call; that failure is still returned.
-/// Every operation opened with the same evidence shares it, as the one-call wallet does across
-/// its public calls; [`AccountClient::private_settlement`] gives each operation its own.
+/// round phase that holds this evidence reuses the legs kept here, each checked again against
+/// its exact leg statement, instead of reading their committees again. A leg is kept as soon
+/// as its own collector accepts it as complete, before a sibling leg's failure ends the call.
+/// Keeping it does not change the leg fan-out's error rule: a joined window with a failed or
+/// pending leg still returns one selected result, so an earlier pending leg can decide it
+/// before a later ordinary failure, and no later window starts. Every operation opened with
+/// the same evidence shares it, as the one-call wallet does across those of its public calls
+/// that open a prepared operation; [`AccountClient::private_settlement`] gives each operation
+/// its own.
 ///
 /// Bounded: one entry for Prepare and one for Commit, each bound to that phase's durable round
 /// identity and start ordinal, the exact statement its certificates sign and the bundle's leg
 /// count, and holding at most one public phase certificate per leg. A different binding
-/// replaces the entry, and the phase's durable completion discards it. Nothing here is
-/// persisted, and the journal has no place for partial certificates: a process stop loses it,
-/// and the next probe in a new process reads every leg again.
+/// replaces the entry, and a phase's entry is discarded when the driver next loads a journal
+/// that records the phase complete or another current round. Nothing here is persisted, and
+/// the journal has no place for partial certificates: a process stop loses it, and a new
+/// process must obtain again from the committees whatever evidence the journal has not
+/// checkpointed.
 #[derive(Clone, Default)]
 pub struct PrivateSettlementLegEvidence(Arc<Mutex<[Option<VerifiedLegs>; 2]>>);
 

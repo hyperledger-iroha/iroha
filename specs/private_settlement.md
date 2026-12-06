@@ -1212,9 +1212,12 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    asks every member for a vote. The restart-safe collector first requires three
    valid bound replies, and it returns a Commit QC that three members already
    report without repair or votes. The repair adds no acknowledgement threshold.
-   The collectors do not report a member's failed read or repair, but a local
-   worker that cannot be created or joined is still returned as an error. A
-   failed read or repair does not by itself exclude a member: one that already
+   Neither collector reports an individual member's failed repair, and the fresh
+   collector does not report a member's failed read. A local worker that cannot
+   be created or joined is still returned as an error, and a restart-safe read
+   with fewer than three valid bound replies fails, with a typed admission
+   refusal observed from a member when there is one. A failed read or repair of
+   one member does not by itself exclude that member: one that already
    holds its Prepare QC may still vote, although holding it does not guarantee
    a vote, and a lost acknowledgement can follow a successful write. A successful
    repair restores only that one prerequisite, subject to the member's current
@@ -1282,13 +1285,14 @@ is still verified independently before the normalized digest is accepted.
 Participant nodes expose a sponsor-authenticated, leg-scoped recovery read for
 their locally durable Prepare and Commit QCs. The restart-safe recover-or-certify
 methods read every committee member and require three bound replies; they
-canonically select any recovered equivalent QC, and when fewer than three
-members report it they collect votes, re-fan the QC out and read again to
-confirm that the certified body remains durably recoverable. A public recovery
-read alone sends no handoff, and the fresh Prepare collector returns on three
-exact handoff acknowledgements without a follow-up read. A recovery report is
-one endpoint's observation under the authenticated roster mapping, not an
-independent proof of durable storage.
+canonically select any recovered equivalent QC. When fewer than three members
+report it, a pass that succeeds collects votes, re-fans the QC out and reads
+again to confirm that the certified body remains durably recoverable; a vote,
+handoff or confirming read that falls short ends the call with its error. A
+public recovery read alone sends no handoff, and the fresh Prepare collector
+returns on three exact handoff acknowledgements without a follow-up read. A
+recovery report is one endpoint's observation under the authenticated roster
+mapping, not an independent proof of durable storage.
 A genuine Prepare QC proves certification, not custody: Commit needs three
 members that each hold it, so the restart-safe completion test for Prepare is
 three distinct members reporting an equivalent QC. A leg that three members
@@ -1297,9 +1301,12 @@ recovery read without new votes. A read-only resume reports a QC held by fewer
 members as pending, or returns a typed refusal under the two-refusal rule above.
 Active continuation reads such a leg again and promotes it only if it is still
 pending on that read; when three members now report the QC it skips promotion
-and votes. Otherwise it promotes the leg, collects three votes and hands out the
-recovered QC if its certification pass still recovers it, and otherwise a new
-equivalent aggregate of those votes.
+and votes. Otherwise it promotes the leg and runs the restart-safe collector,
+whose own read may by then find three holders and return their QC without
+votes. If not, a pass that succeeds collects three votes and hands out the QC
+that read recovered, if any, and otherwise a new equivalent aggregate of those
+votes; a vote, handoff or confirming read that falls short ends the call with
+its error.
 In the wallet, Commit is complete for a leg once three members return bound
 answers and one of them reports a valid Commit QC; that QC is the leg's Finalize
 evidence. The standalone restart-safe Commit collector, and the restart-safe
@@ -1309,33 +1316,45 @@ after their initial read reached three bound answers, they request votes and,
 when the vote pass succeeds, redistribute. Once that leg's Commit window has
 closed the vote pass fails, so a direct bundle call can fail where the wallet's
 continuation succeeds.
-The wallet keeps, in memory, every leg certificate that it verified for the
-current round of Prepare or Commit, bound to that round's identity and start
-ordinal, the exact statement the certificate signs and the bundle's leg count.
-Each leg is kept as soon as its own collector accepts it, so a sibling's failure
-in the same call does not discard it; that failure is still returned. Every
-later probe and retry of the round reuses the kept legs without reading them
-again: the active continuation within one call, a later public call on the same
-live operation, and every public call of the same live one-call wallet
-operation, which opens the prepared operation anew each time. Each reuse first
-checks the kept certificate again against the leg's exact statement, inside
-that leg's own task, so it is not ordered before a sibling's read. The other
-legs are read again, and only those still pending are promoted and certified. A
-closed window on a kept leg therefore cannot block a sibling, even when a member
-that reported the leg omits it later. A different round binding replaces the
-kept legs, the phase's durable completion discards them, and at most one
-certificate is held per leg and round phase. The journal has no place for
-partial certificates, so only the live process holds them: a process stop, or
-a new operation opened over the same request without the same evidence, loses
-them, and its next probe reads every leg again. If a member whose report
-completed a leg then withholds it (the third Prepare report, or the only Commit
-QC report), that leg is pending again and, with its window closed, cannot be
-certified again. The wallet may then stay pending until another holder reports
-an equivalent certificate, a peer coordinator finalizes, or the bundle expires.
-This residual affects liveness only: no certificate is used without
-verification, and the Expired Abort described above and the block-start expiry
-described below remain available and safe, subject to their own finality and
-admission conditions.
+The wallet keeps, in memory, the certificate of every leg that it accepted as
+complete for the current round of Prepare or Commit (one or two valid holder
+reports of a Prepare QC do not complete a leg), bound to that round's identity
+and start ordinal, the exact statement the certificate signs and the bundle's
+leg count. Each leg is kept as soon as its own collector accepts it, so a
+sibling's failure in the same call does not discard it. Keeping it leaves the
+leg fan-out's joined-window rule (`leg_fanout.rs`) unchanged: a window with a
+failed or pending leg returns one selected result, so an earlier pending leg can
+decide it before a later leg's ordinary failure, at most one failure is
+returned, and no later window starts; the outer `run` or `abort` call still
+returns, in place of that error, a terminal outcome it authenticates once the
+workflow stops. Every later probe and retry of the round reuses the kept legs
+without reading them again: the active continuation within one call, a later
+public call on the same live operation, and each public call of the same live
+one-call wallet operation that reaches a prepared settlement phase (`run`,
+`abort`, and a `recover` past preparation), each of which opens the prepared
+operation anew; `id`, `prepare` and `prepared_request` open none. Each reuse
+first checks the kept certificate again against the leg's exact statement,
+inside that leg's own task, so it is not ordered before a sibling's read. The
+other legs are read again, window by window, and only those still pending are
+promoted and certified. A closed window on a kept leg therefore cannot block a
+sibling, even when a member that reported the leg omits it later. A different
+round binding replaces the kept legs, and they are discarded when the driver
+next loads a journal that records the phase complete or another current round;
+at most one certificate is held per leg and round phase. The journal has no
+place for partial certificates, so only the live process holds them: a process
+stop, or a new operation opened over the same request without the same evidence,
+loses them, and that new owner must obtain again from the committees any
+evidence the journal has not checkpointed. Its probe reads the legs window by
+window and can stop at an earlier pending or failed leg before later legs are
+read. If a member whose report completed a leg then withholds it (the third
+Prepare report, or the only Commit QC report) and no other member reports an
+equivalent certificate, that leg is pending again for the new owner and, with
+its window closed, cannot be certified again. The wallet may then stay pending
+until another holder reports an equivalent certificate, a peer coordinator
+finalizes, or the bundle expires. This residual affects liveness only: no
+certificate is used without verification, and the Expired Abort described above
+and the block-start expiry described below remain available and safe, subject to
+their own finality and admission conditions.
 The finalized carrier and receipt still retain the exact certificate bytes the
 sponsor presented; an authenticated coordinator transcript is the evidence for
 historical signer-subset collection when a deployment requires that provenance.
