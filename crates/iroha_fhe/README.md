@@ -98,8 +98,14 @@ production bootstrap qualification remain unfinished. Trusted local threshold op
   residue bytes use each public prime's bit width, least-significant bits first,
   with component/limb order unchanged and zero high padding at each limb end.
   The fixed header and master-sized noise bound precede the packed residues.
-  There is one canonical byte layout; word APIs, key frames and resident residue
-  budgets retain their existing representations. Decoding
+  A switching-key frame starts with the 32-byte profile identity, a packed
+  kind tag (2 for relinearization, 3 for Galois), and the little-endian
+  32-bit element (zero for relinearization). Each digit stores the two
+  polynomials in the pinned NTT order. Position `k` is evaluation at
+  `psi^(2*bitrev(k)+1)` for the limb root and degree. Each main then special
+  limb uses the same prime-width packing. Evaluation keys concatenate the
+  relinearization frame and the Galois frames in ascending element order.
+  The evaluator keeps native-word NTT residues in memory. Decoding
   rejects another profile, any other length and a
   non-canonical residue or nonzero limb padding. Exact length and claimed-noise
   admission precede residue allocation; decoded residues enter their final

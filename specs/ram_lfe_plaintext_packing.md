@@ -263,7 +263,7 @@ scalar path, measured with `iroha_measurement` under
 | Evaluation total | 15,269.7 ms | 39,761.9 ms | 2.60 |
 | Evaluation-key generation | 10,222.6 ms | 31,657.8 ms | 3.10 |
 | Evaluation total, fastest to slowest of 3 and 3 runs | 15,240.6 ms to 16,756.1 ms | 38,850.0 ms to 39,861.2 ms | |
-| Evaluation keys (canonical frames) | 2,112.0 MiB | 6,188.0 MiB | 2.93 |
+| Evaluation keys (recorded historical frames) | 2,112.0 MiB | 6,188.0 MiB | 2.93 |
 | Input ciphertext (recorded historical frame) | 22.0 MiB | 25.0 MiB | 1.14 |
 | Process peak resident memory | 2,651.2 MiB | 6,809.9 MiB | 2.57 |
 | Main and special primes | 22 + 2 of 50 and 60 bits | 25 + 3 of 60 and 60 bits | |

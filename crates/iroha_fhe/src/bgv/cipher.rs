@@ -318,12 +318,12 @@ pub struct Ciphertext {
 const FRAME_HEADER_BYTES: usize = 32 + 2 + 1 + 1;
 
 /// Width fixed by a validated public odd prime, always at most 62 bits.
-fn residue_width(prime: u64) -> usize {
+pub(super) fn residue_width(prime: u64) -> usize {
     prime.bit_width() as usize
 }
 
 /// Public limb bytes, with at most seven zero high padding bits.
-fn packed_limb_bytes(degree: usize, width: usize) -> Result<usize, BgvError> {
+pub(super) fn packed_limb_bytes(degree: usize, width: usize) -> Result<usize, BgvError> {
     degree
         .checked_mul(width)
         .and_then(|bits| bits.checked_add(7))
@@ -341,7 +341,7 @@ fn frame_reserve<T>(values: &mut Vec<T>, count: usize) -> Result<(), BgvError> {
 }
 
 /// Pack one limb using a fixed public width and byte schedule.
-fn pack_limb(bytes: &mut [u8], words: &[u64], width: usize) {
+pub(super) fn pack_limb(bytes: &mut [u8], words: &[u64], width: usize) {
     let mut accumulator = Zeroizing::new(0_u128);
     let mut bits = 0;
     let mut offset = 0;
@@ -361,7 +361,7 @@ fn pack_limb(bytes: &mut [u8], words: &[u64], width: usize) {
 }
 
 /// Decode directly into the final clearing owner; no duplicate flat word array.
-fn unpack_limb(
+pub(super) fn unpack_limb(
     words: &mut [u64],
     bytes: &[u8],
     width: usize,

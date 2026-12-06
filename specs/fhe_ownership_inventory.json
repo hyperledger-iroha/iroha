@@ -2510,7 +2510,7 @@
      "symbol": "NegacyclicPlan::prime",
      "role": "canonical",
      "callers_exhaustive": false,
-     "callers": {"crates/iroha_fhe/src/bgv/keys.rs": ["decode_polys"], "crates/iroha_fhe/src/bgv/routing.rs": ["NttCiphertext::accumulate_slot_product"]}
+     "callers": {"crates/iroha_fhe/src/bgv/keys.rs": ["SwitchingKey::append_frame", "SwitchingKey::from_bytes", "decode_polys"], "crates/iroha_fhe/src/bgv/routing.rs": ["NttCiphertext::accumulate_slot_product"]}
     },
     {"path": "crates/iroha_fhe/src/ntt_plan.rs", "symbol": "NegacyclicPlan::psi", "role": "canonical", "callers_exhaustive": false, "callers": {}},
     {
@@ -7011,6 +7011,7 @@
      "SwitchingKeyKind::from_frame_tag",
      "check_coin_shape",
      "decode_polys",
+     "evaluation_key_frame_bytes",
      "frame_body",
      "galois_power",
      "masked_error",

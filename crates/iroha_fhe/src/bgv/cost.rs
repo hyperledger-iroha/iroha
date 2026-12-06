@@ -8,8 +8,8 @@
 //!
 //! # Sizes
 //!
-//! A resident residue and every key-frame residue occupy eight bytes. Ciphertext
-//! frame residues use their profile-derived prime bit widths. Every frame size is
+//! Resident residues and public-key frame residues occupy eight bytes. Ciphertext
+//! and switching-key frames use their profile-derived prime bit widths. Every frame size is
 //! the length of the canonical frame
 //! the crate encodes and decodes: [`super::Ciphertext::encoded_len`],
 //! [`super::PublicKey::encoded_len`], [`super::SwitchingKey::encoded_len`],
@@ -30,7 +30,9 @@
 //! Additions, subtractions, permutations and copies are not counted. The
 //! formulas below compose these per operation exactly as the code performs
 //! them, so the model changes only when the algorithm does.
-use super::{BgvError, BgvProfile, Ciphertext, EvaluationKeys, PublicKey, SecretKey, SwitchingKey};
+use super::{
+    BgvError, BgvProfile, Ciphertext, PublicKey, SecretKey, keys::evaluation_key_frame_bytes,
+};
 
 /// Bytes of one residue.
 pub const RESIDUE_BYTES: u64 = 8;
@@ -112,13 +114,13 @@ impl<'profile> CostModel<'profile> {
     /// Frame bytes of one switching key.
     #[must_use]
     pub fn switching_key_bytes(self) -> u64 {
-        word(SwitchingKey::encoded_len(self.profile))
+        evaluation_key_frame_bytes(self.profile, 0)
     }
 
     /// Frame bytes of the relinearization key and `galois_keys` Galois keys.
     #[must_use]
     pub fn evaluation_key_bytes(self, galois_keys: usize) -> u64 {
-        word(EvaluationKeys::encoded_len(self.profile, galois_keys))
+        evaluation_key_frame_bytes(self.profile, galois_keys)
     }
 
     /// Custody-frame bytes of the secret key.
@@ -355,7 +357,10 @@ mod tests {
         );
         assert_eq!(model.public_key_bytes(), 32 + 8 * 2 * 3 * 16);
         // Two digits, two polynomials, five limbs.
-        assert_eq!(model.switching_key_bytes(), 37 + 8 * 2 * 2 * 5 * 16);
+        assert_eq!(
+            model.switching_key_bytes(),
+            37 + 2 * 2 * (3 * 30 + 2 * 31) * 16 / 8
+        );
         assert_eq!(
             model.evaluation_key_bytes(7),
             8 * model.switching_key_bytes()
@@ -460,8 +465,11 @@ mod tests {
             model.ciphertext_bytes(5, 2),
             Ok(36 + 8 * 5 + 50 * 2 * 6 * 16_384 / 8)
         );
-        // Three digits, two polynomials, eight limbs: 6 MiB plus the frame.
-        assert_eq!(model.switching_key_bytes(), 37 + 8 * 3 * 2 * 8 * 16_384);
+        // Each of the six digit polynomials has six 50-bit and two 60-bit limbs.
+        assert_eq!(
+            model.switching_key_bytes(),
+            37 + 3 * 2 * (6 * 50 + 2 * 60) * 16_384 / 8
+        );
         assert_eq!(model.public_key_bytes(), 32 + 8 * 2 * 6 * 16_384);
     }
 

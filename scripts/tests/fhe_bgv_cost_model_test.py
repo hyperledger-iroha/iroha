@@ -59,11 +59,23 @@ class CiphertextFrameProjectionTest(unittest.TestCase):
         runs = tracked_summary()["runs"]
         self.assertEqual(len(MODEL.ARCHIVED_WORD_FRAME_RUNS), 16)
         for run in runs:
-            _, name, shape = MODEL.RUN_CONFIGS[run["config"]]
+            kind, name, shape = MODEL.RUN_CONFIGS[run["config"]]
             profile = MODEL.profile(name, shape)
             expected = run["sizes"]["input_ciphertext_frame"]["value"]
+            self.assertTrue(MODEL.recorded_word_frames(run))
             self.assertEqual(MODEL.recorded_ciphertext_bytes(run, profile, profile.top), expected)
             self.assertLess(profile.ciphertext_bytes(profile.top), expected)
+            switching = MODEL.recorded_switching_key_bytes(run, profile)
+            self.assertEqual((profile.broadcast_steps() + 1) * switching, run["sizes"]["evaluation_keys_frame"]["value"])
+            self.assertLess(profile.switching_key_bytes(), switching)
+            # A current-size frame cannot stand in for this historically measured field.
+            altered = copy.deepcopy(run)
+            altered["sizes"]["evaluation_keys_frame"]["value"] = profile.evaluation_key_bytes(profile.broadcast_steps())
+            if kind == "equal_workload":
+                problems = MODEL.equal_workload_run_problems(altered, profile)
+            else:
+                problems = MODEL.tape_run_problems(altered, name, shape)
+            self.assertTrue(any("reported sizes differ" in problem for problem in problems))
         run = copy.deepcopy(runs[0])
         _, name, shape = MODEL.RUN_CONFIGS[run["config"]]
         profile = MODEL.profile(name, shape)
@@ -76,7 +88,9 @@ class CiphertextFrameProjectionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unlisted archived"):
             MODEL.recorded_ciphertext_bytes(run, profile, 0)
         run["run"]["artifact"] = "sha256:" + "11" * 32
+        self.assertFalse(MODEL.recorded_word_frames(run))
         self.assertEqual(MODEL.recorded_ciphertext_bytes(run, profile, 0), profile.ciphertext_bytes(0))
+        self.assertEqual(MODEL.recorded_switching_key_bytes(run, profile), profile.switching_key_bytes())
 
     def test_current_public_widths_and_resident_key_sizes_are_distinct(self) -> None:
         profile = MODEL.profile(AFFINE, MODEL.CANDIDATES[AFFINE])
@@ -87,6 +101,18 @@ class CiphertextFrameProjectionTest(unittest.TestCase):
                 self.assertEqual(profile.ciphertext_bytes(level, components), expected)
                 self.assertEqual(profile.residue_bytes(level, components), 8 * components * (level + 1) * profile.degree)
         self.assertEqual(profile.public_key_bytes(), 32 + 8 * 2 * (profile.top + 1) * profile.degree)
+        self.assertEqual(profile.switching_key_residue_bytes(), 3 * 2 * 8 * 16_384 * 8)
+        self.assertEqual(profile.switching_key_bytes(), 37 + 3 * 2 * (6 * 50 + 2 * 60) * 16_384 // 8)
+
+    def test_bounded_rss_projects_resident_key_words_and_tables_preserve_measured_sizes(self) -> None:
+        summary = tracked_summary()
+        profile = MODEL.profile(BOUNDED, MODEL.CANDIDATES[BOUNDED])
+        derived = MODEL.derived_blocks(summary["runs"])
+        memory = derived["tape_instruction_measurements"][MODEL.BOUNDED_TAPE_CONFIG]["memory"]
+        self.assertEqual(memory["projected_evaluation_keys_bytes"]["value"], 8 * profile.switching_key_residue_bytes())
+        self.assertIn("Evaluation keys (recorded historical frames)", MODEL.comparison_table(summary))
+        notes = MODEL.summary_frame(summary["runs"], summary["host"])["measurement_notes"]
+        self.assertTrue(any("packed ciphertext and switching-key" in note for note in notes))
 
 
 class PinnedRunTest(unittest.TestCase):
@@ -588,7 +614,7 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(toy.switch_down_units(2), 2 * n * 8)
         # Sizes of the Rust unit test `sizes_match_the_encoded_objects`.
         self.assertEqual(toy.ciphertext_bytes(2), 36 + 16 + 30 * 2 * 3 * 16 // 8)
-        self.assertEqual(toy.switching_key_bytes(), 37 + 8 * 2 * 2 * 5 * 16)
+        self.assertEqual(toy.switching_key_bytes(), 37 + 2 * 2 * (3 * 30 + 2 * 31) * 16 // 8)
         self.assertEqual(toy.secret_key_bytes(), 32 + 4)
         self.assertEqual(toy.residue_bytes(2), 8 * 2 * 3 * 16)
         self.assertEqual(toy.residue_bytes(0, 3), 8 * 3 * 16)

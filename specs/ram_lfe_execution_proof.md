@@ -1096,6 +1096,13 @@ except associated data must be nonempty. A key commitment covers the public form
 opening and PRF secrets never enter a commitment. Each role has its own type, so
 a commitment cannot be used in another role.
 
+For the local BGV candidate, the evaluation-key byte string concatenates the
+canonical switching-key frames in relinearization and ascending Galois order.
+The profile identity in each frame determines its digit count, degree and limb
+widths. Packed kind tags 2 and 3 identify the relinearization and Galois layouts
+in the profile's fixed NTT evaluation order.
+The candidate format is specified in [the encryption replacement design](ram_lfe_encryption_replacement.md#rns-bgv-starting-candidate).
+
 The commitments with a private preimage use BLAKE3 derive-key over the
 canonical frame, with a clearing hash state. They are raw 32-byte values and
 carry no Iroha hash marker.

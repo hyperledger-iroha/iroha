@@ -131,7 +131,7 @@
     "evaluation_keys_frame_bytes": {
      "class": "projection",
      "unit": "bytes",
-     "value": 50331944
+     "value": 41287976
     },
     "galois_keys_for_broadcast": {
      "class": "projection",
@@ -156,7 +156,7 @@
     "switching_key_frame_bytes": {
      "class": "projection",
      "unit": "bytes",
-     "value": 6291493
+     "value": 5160997
     }
    },
    "slot_mask_l1_norm": {
@@ -350,7 +350,7 @@
     "evaluation_keys_frame_bytes": {
      "class": "projection",
      "unit": "bytes",
-     "value": 2214592808
+     "value": 1758986536
     },
     "galois_keys_for_broadcast": {
      "class": "projection",
@@ -375,7 +375,7 @@
     "switching_key_frame_bytes": {
      "class": "projection",
      "unit": "bytes",
-     "value": 276824101
+     "value": 219873317
     }
    },
    "slot_mask_l1_norm": {
@@ -569,7 +569,7 @@
     "evaluation_keys_frame_bytes": {
      "class": "projection",
      "unit": "bytes",
-     "value": 4563403048
+     "value": 3607101736
     },
     "galois_keys_for_broadcast": {
      "class": "projection",
@@ -594,7 +594,7 @@
     "switching_key_frame_bytes": {
      "class": "projection",
      "unit": "bytes",
-     "value": 570425381
+     "value": 450887717
     }
    },
    "slot_mask_l1_norm": {
@@ -1379,7 +1379,7 @@
     "evaluation_keys_frame_bytes": {
      "class": "projection",
      "unit": "bytes",
-     "value": 220201256
+     "value": 176619816
     },
     "galois_keys_for_broadcast": {
      "class": "projection",
@@ -1404,7 +1404,7 @@
     "switching_key_frame_bytes": {
      "class": "projection",
      "unit": "bytes",
-     "value": 27525157
+     "value": 22077477
     }
    },
    "slot_mask_l1_norm": {
@@ -1705,7 +1705,7 @@
     "evaluation_keys_frame_bytes": {
      "class": "projection",
      "unit": "bytes",
-     "value": 6488588917
+     "value": 6083052149
     },
     "galois_keys_for_broadcast": {
      "class": "projection",
@@ -1730,7 +1730,7 @@
     "switching_key_frame_bytes": {
      "class": "projection",
      "unit": "bytes",
-     "value": 381681701
+     "value": 357826597
     }
    },
    "slot_mask_l1_norm": {
@@ -2036,7 +2036,7 @@
     "evaluation_keys_frame_bytes": {
      "class": "projection",
      "unit": "bytes",
-     "value": 2214592808
+     "value": 1758986536
     },
     "galois_keys_for_broadcast": {
      "class": "projection",
@@ -2061,7 +2061,7 @@
     "switching_key_frame_bytes": {
      "class": "projection",
      "unit": "bytes",
-     "value": 276824101
+     "value": 219873317
     }
    },
    "slot_mask_l1_norm": {
@@ -2126,7 +2126,7 @@
   }
  },
  "measurement_notes": [
-  "The sixteen pinned October5 harness manifests listed in ARCHIVED_WORD_FRAME_RUNS recorded the retired u64-residue byte layout. Their runs[*].sizes and measured encoding comparison remain historical values tied to the recorded source/artifact; current candidate and measured-profile size projections use the sole prime-width packed ciphertext layout.",
+  "The sixteen pinned October5 harness manifests listed in ARCHIVED_WORD_FRAME_RUNS recorded the retired u64-residue byte layout. Their runs[*].sizes and measured encoding comparison remain historical values tied to the recorded source/artifact; current candidate and measured-profile size projections use the prime-width packed ciphertext and switching-key layouts.",
   "Single-threaded scalar reference path; no accelerated kernel exists for 50 to 60-bit moduli.",
   "Raw harness runs stay under the ignored dist/zk-resource-harness/; only this summary is tracked.",
   "The host ran other builds during the runs; the recorded system load is part of each run. Each configuration ran several times; run_spread gives the fastest and the slowest, and every derived time uses the run with the median evaluation time.",
@@ -2760,7 +2760,7 @@
    "ram_lfe.evaluation_key_bytes": {
     "class": "projection",
     "unit": "bytes",
-    "value": 50331944
+    "value": 41287976
    },
    "ram_lfe.input_ciphertexts": {
     "class": "projection",
@@ -2849,7 +2849,7 @@
    "ram_lfe.evaluation_key_bytes": {
     "class": "projection",
     "unit": "bytes",
-    "value": 2214592808
+    "value": 1758986536
    },
    "ram_lfe.input_ciphertexts": {
     "class": "projection",
@@ -2938,7 +2938,7 @@
    "ram_lfe.evaluation_key_bytes": {
     "class": "projection",
     "unit": "bytes",
-    "value": 4563403048
+    "value": 3607101736
    },
    "ram_lfe.input_ciphertexts": {
     "class": "projection",
@@ -28025,9 +28025,10 @@
      "value": 156024832
     },
     "projected_evaluation_keys_bytes": {
+     "basis": "resident evaluation-form residue payload",
      "class": "projection",
      "unit": "bytes",
-     "value": 50331944
+     "value": 50331648
     },
     "projected_peak_working_bytes": {
      "class": "projection",
@@ -28037,7 +28038,7 @@
     "projected_total_bytes": {
      "class": "projection",
      "unit": "bytes",
-     "value": 115605800
+     "value": 115605504
     }
    },
    "picoseconds_per_work_unit": {
@@ -28383,9 +28384,10 @@
      "value": 3295395840
     },
     "projected_evaluation_keys_bytes": {
+     "basis": "resident evaluation-form residue payload",
      "class": "projection",
      "unit": "bytes",
-     "value": 2214592808
+     "value": 2214592512
     },
     "projected_peak_working_bytes": {
      "class": "projection",
@@ -28395,7 +28397,7 @@
     "projected_total_bytes": {
      "class": "projection",
      "unit": "bytes",
-     "value": 3192914216
+     "value": 3192913920
     }
    },
    "picoseconds_per_work_unit": {
