@@ -756,10 +756,19 @@ The share route runs these steps in order:
      `private_settlement_capacity_exceeded`), and the new upload reserves its
      share of every bound. The reservation lasts until the write takes it over
      or the admission is dropped, whichever comes first.
-4. Native proof verification of the leg intent, for every upload. Otherwise
-   Torii answers 400 `private_settlement_invalid_request`, and dropping the
-   admission releases the reservation. Only a successful verification mints
-   the `PrivateSettlementVerifiedProvisionalUploadV1` that step 4 of the share
+4. Proof verification of the leg intent. Every admitted upload needs a
+   successful native verification of its exact verifier input, or the
+   store's remembered positive verdict for that input (below); the verifier
+   itself does not run for every upload. A relation failure or a proof that
+   does not verify is refused with 400 `private_settlement_invalid_request`.
+   A verifier that stops on a local resource limit, such as a failed
+   allocation, has not judged the upload: Torii answers with the overload
+   refusal, 503 `private_settlement_overloaded` and `Retry-After: 1`, which
+   the SDK retries like a shed request. A verifier that stops on a local
+   invariant fault answers 503 `private_settlement_service_unavailable`. Every
+   refusal drops the admission, which releases the reservation. Only a
+   successful verification mints the
+   `PrivateSettlementVerifiedProvisionalUploadV1` that step 4 of the share
    route consumes. It owns the exact material, borrows the store that admitted
    it, and holds that admission's reservation; dropping it releases the
    reservation without a write.
@@ -767,22 +776,27 @@ The share route runs these steps in order:
    The store bounds this work per exact verifier input: one digest over the
    canonical proof intent, statement and proof bytes, the genesis hash and
    the authoritative height, which are everything the verifier reads. At most
-   one verification of an input runs at a time; an identical request that
-   arrives meanwhile is refused with 503 `private_settlement_admission_pending`
-   and `Retry-After: 1` and waits for nothing. A definitive verdict (verified,
-   or refused by the relation or the proof) is remembered for later identical
-   requests; a local resource or invariant fault refuses the request and is
-   not remembered. The memory holds at most `sidecar_max_records` verdicts,
-   forgetting the oldest first, and at most as many running verifications. It
-   is kept only in memory and keyed only by the verifier input: it is never
-   derived from a record's existence and never persisted, so a restart, and
-   each new height, verifies again.
+   one verification of an input runs concurrently on this node; an identical
+   request that arrives meanwhile is refused with 503
+   `private_settlement_admission_pending` and `Retry-After: 1` and waits for
+   nothing. The same refusal answers any request while as many verifications
+   run as `sidecar_max_records`, whatever their inputs. A definitive verdict
+   (verified, or refused by the relation or the proof) is remembered for later
+   identical requests; a resource limit or invariant fault refuses the request
+   and is not remembered, so the next identical request runs the verifier
+   again. The memory holds at most `sidecar_max_records` verdicts, forgetting
+   the oldest first. It is kept only in memory and keyed only by the verifier
+   input: it is never derived from a record's existence and never persisted,
+   so after a restart, at each new height and once a verdict is forgotten the
+   verifier runs again.
 
 An uploader therefore cannot choose a longer custody period, and two
 concurrent requests for one new digest or bundle leg cannot both reach the
-verifier. Exact retries of durable material reach it at most once per
-verifier input, and the request-admission permits of the sponsor's account
-pool bound how many distinct inputs run at once.
+verifier. Exact retries of durable material share one concurrent
+verification per verifier input and reuse its verdict while the memory holds
+it; they are not limited to one verification over the record's lifetime. The
+request-admission permits of the sponsor's account pool bound how many
+distinct inputs run at once.
 
 **What the proof check establishes.** The native verifier accepts the leg's
 proof for its exact statement (the committed head it spends, its nullifiers,
@@ -1251,7 +1265,11 @@ A request that finds no permit is shed with `Retry-After: 1`:
 - 429 `private_settlement_account_busy` when the account is at its cap.
 
 No request waits for a permit. A worker panic or cancellation answers 503
-`private_settlement_service_unavailable`.
+`private_settlement_service_unavailable`. The share route gives the same 503
+`private_settlement_overloaded` answer and hint when its native proof
+verifier stops on a local resource limit (step 4 of
+`admit_private_settlement_provisional_upload_v1`), so the SDK retries it as
+it retries a shed request.
 
 The permits bound admitted jobs, not all work a request causes. Before a
 permit is taken:

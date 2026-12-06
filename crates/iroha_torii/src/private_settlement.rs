@@ -1545,14 +1545,17 @@ fn map_store_error(error: PrivateSettlementSidecarStoreErrorV1) -> Response {
             StatusCode::INSUFFICIENT_STORAGE,
             "private_settlement_capacity_exceeded",
         ),
-        // Retryable once the sponsor's earlier uploads receive a Prepare
-        // certificate, finalize, or reach their signed retention height.
+        // Clears once earlier records of the sponsor receive a Prepare
+        // certificate, finalize, are released by an exact committed receipt,
+        // or are pruned after their signed retention height.
         PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded => error_response(
             StatusCode::TOO_MANY_REQUESTS,
             "private_settlement_sponsor_quota_exceeded",
         ),
-        // Committed state does not entitle this exact leg to custody; the same
-        // bytes stay refused, so this is not retryable.
+        // Committed state, as this validator currently sees it, does not
+        // entitle this exact leg to custody. A committed receipt or abort for
+        // the bundle keeps the same bytes refused for good; a view still
+        // behind the head the leg extends can change. Not retried by the SDK.
         PrivateSettlementSidecarStoreErrorV1::NotAdmissible => error_response(
             StatusCode::FORBIDDEN,
             "private_settlement_upload_not_admissible",
@@ -1572,9 +1575,16 @@ fn map_store_error(error: PrivateSettlementSidecarStoreErrorV1) -> Response {
             );
             response
         }
+        // The verifier ran out of a local resource before judging the proof;
+        // the upload may verify on a retry. Same envelope and one-second hint
+        // as a request shed for overload.
+        PrivateSettlementSidecarStoreErrorV1::VerificationResourceExhausted => {
+            PrivateSettlementSheddingV1::Overloaded.response()
+        }
         PrivateSettlementSidecarStoreErrorV1::StoreAlreadyOpen
         | PrivateSettlementSidecarStoreErrorV1::Corrupt
-        | PrivateSettlementSidecarStoreErrorV1::Backend => error_response(
+        | PrivateSettlementSidecarStoreErrorV1::Backend
+        | PrivateSettlementSidecarStoreErrorV1::VerificationFault => error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "private_settlement_service_unavailable",
         ),
@@ -3862,6 +3872,279 @@ mod tests {
             StatusCode::OK,
             "the same poll succeeds once a permit is free"
         );
+    }
+
+    /// SDK transport that hands each request to an in-process Torii router.
+    ///
+    /// The router sits behind the two response layers of the public stack,
+    /// nested as in the router builder (the UTF-8 media-type normalization
+    /// wraps the typed error contract), so status, headers and body reach the
+    /// SDK as they leave Torii. It logs each response's status and
+    /// `Retry-After` header.
+    #[cfg(feature = "app_api")]
+    #[derive(Debug)]
+    struct MountedRouterTransportV1 {
+        router: axum::Router,
+        runtime: tokio::runtime::Runtime,
+        served: std::sync::Mutex<Vec<(StatusCode, Option<String>)>>,
+    }
+
+    #[cfg(feature = "app_api")]
+    impl MountedRouterTransportV1 {
+        fn new(router: axum::Router) -> Arc<Self> {
+            Arc::new(Self {
+                // `Router::layer` wraps outward, while the builder's
+                // `ServiceBuilder` lists the outermost layer first.
+                router: router
+                    .layer(axum::middleware::from_fn(
+                        crate::enforce_typed_error_contract,
+                    ))
+                    .layer(axum::middleware::from_fn(crate::enforce_json_utf8_charset)),
+                runtime: tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("router runtime"),
+                served: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        async fn serve(
+            &self,
+            request: iroha::http::TransportRequest,
+        ) -> eyre::Result<axum::http::Response<Vec<u8>>> {
+            use tower::ServiceExt as _;
+
+            let mut builder = axum::http::Request::builder()
+                .method(request.method)
+                .uri(request.url.as_str());
+            for (name, value) in request.headers {
+                builder = builder.header(name, value);
+            }
+            let response = self
+                .router
+                .clone()
+                .oneshot(builder.body(axum::body::Body::from(request.body))?)
+                .await?;
+            let (parts, body) = response.into_parts();
+            let body = axum::body::to_bytes(body, 64 * 1024).await?.to_vec();
+            let retry_after = parts
+                .headers
+                .get(axum::http::header::RETRY_AFTER)
+                .map(|value| value.to_str().unwrap_or("non-ASCII").to_owned());
+            self.served
+                .lock()
+                .expect("served log")
+                .push((parts.status, retry_after));
+            Ok(axum::http::Response::from_parts(parts, body))
+        }
+
+        fn served(&self) -> Vec<(StatusCode, Option<String>)> {
+            self.served.lock().expect("served log").clone()
+        }
+    }
+
+    #[cfg(feature = "app_api")]
+    impl iroha::http::HttpTransport for MountedRouterTransportV1 {
+        fn send_blocking(
+            &self,
+            request: iroha::http::TransportRequest,
+        ) -> eyre::Result<axum::http::Response<Vec<u8>>> {
+            self.runtime.block_on(self.serve(request))
+        }
+
+        fn send(&self, request: iroha::http::TransportRequest) -> iroha::http::TransportFuture<'_> {
+            Box::pin(self.serve(request))
+        }
+    }
+
+    /// An SDK client whose every request goes to `transport`, and the
+    /// network and account it signs for.
+    #[cfg(feature = "app_api")]
+    fn mounted_sdk_client_v1(
+        transport: &Arc<MountedRouterTransportV1>,
+    ) -> (iroha::client::Client, NetworkId, AccountId) {
+        let key_pair = KeyPair::from_seed(vec![0xD6; 32], Algorithm::Ed25519);
+        let account = AccountId::new(key_pair.public_key().clone());
+        let network_id = NetworkId::from_genesis_hash(
+            HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(b"mounted refusal network")),
+        );
+        let client = iroha::client::Client::builder(iroha::config::Config {
+            chain: iroha_model_base::chain::ChainId::from("mounted-refusals"),
+            network_id,
+            account: account.clone(),
+            account_chain_discriminant: iroha_torii_shared::MINAMOTO_CHAIN_DISCRIMINANT,
+            key_pair,
+            basic_auth: None,
+            api_token: None,
+            http_transport_policy: iroha::config::HttpTransportPolicy::Ordinary,
+            torii_api_url: "http://m0.test/".parse().expect("base URL"),
+            torii_request_timeout: std::time::Duration::from_secs(30),
+            transaction_ttl: std::time::Duration::from_secs(30),
+            transaction_status_timeout: std::time::Duration::from_secs(30),
+            transaction_add_nonce: true,
+            sorafs_alias_cache: iroha::config::AliasCache::default().into_policy(),
+            sorafs_anonymity_policy: iroha_service_model::soranet::AnonymityPolicy::default(),
+            sorafs_rollout_phase: iroha_service_model::soranet::RolloutPhase::default(),
+        })
+        .http_transport(transport.clone())
+        .build()
+        .expect("SDK client");
+        (client, network_id, account)
+    }
+
+    /// Four distinct committee base URLs; the transport ignores the host.
+    #[cfg(feature = "app_api")]
+    fn mounted_committee_endpoints_v1() -> [url::Url; 4] {
+        [
+            "http://m0.test/",
+            "http://m1.test/",
+            "http://m2.test/",
+            "http://m3.test/",
+        ]
+        .map(|endpoint| endpoint.parse().expect("committee endpoint"))
+    }
+
+    /// The share route's answer to one store refusal, as the SDK sees it.
+    #[cfg(feature = "app_api")]
+    fn mounted_share_refusal_v1(
+        error: PrivateSettlementSidecarStoreErrorV1,
+    ) -> (eyre::Report, Vec<(StatusCode, Option<String>)>) {
+        let transport = MountedRouterTransportV1::new(axum::Router::new().route(
+            "/v1/nexus/private-settlements/legs/availability-shares",
+            axum::routing::post(move || async move { map_store_error(error) }),
+        ));
+        let (client, network_id, account) = mounted_sdk_client_v1(&transport);
+        let (material, _) =
+            iroha_test_samples::private_settlement::availability_material_fixture_v1(
+                &network_id,
+                &account,
+            );
+        let failure = client
+            .certify_private_settlement_leg_availability_v1(
+                &mounted_committee_endpoints_v1(),
+                &material,
+            )
+            .expect_err("every committee member refuses");
+        (failure, transport.served())
+    }
+
+    /// A verifier that runs out of a local resource answers with the
+    /// overload refusal of a shed request, so the SDK retries it twice on
+    /// the one-second hint and then reports it typed. A proof that does not
+    /// verify stays 400 and a local verifier fault is a service error; the
+    /// SDK sends each of those once. The store errors are the ones
+    /// `verify_provisional_proof_once_v1` returns for those verifier results.
+    #[cfg(feature = "app_api")]
+    #[test]
+    fn verifier_resource_failures_reach_the_sdk_as_retryable_and_invalid_proofs_do_not() {
+        use iroha::client::PrivateSettlementAdmissionError;
+
+        let hint = Some("1".to_owned());
+        let (failure, served) = mounted_share_refusal_v1(
+            PrivateSettlementSidecarStoreErrorV1::VerificationResourceExhausted,
+        );
+        assert_eq!(
+            failure.downcast_ref::<PrivateSettlementAdmissionError>(),
+            Some(&PrivateSettlementAdmissionError::Overloaded {
+                retry_after: Some(std::time::Duration::from_secs(1))
+            })
+        );
+        assert_eq!(
+            served,
+            vec![(StatusCode::SERVICE_UNAVAILABLE, hint.clone()); 12],
+            "each of four members is asked three times"
+        );
+
+        let (failure, served) =
+            mounted_share_refusal_v1(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar);
+        assert!(
+            failure
+                .downcast_ref::<PrivateSettlementAdmissionError>()
+                .is_none()
+        );
+        assert_eq!(served, vec![(StatusCode::BAD_REQUEST, None); 4]);
+
+        let (failure, served) =
+            mounted_share_refusal_v1(PrivateSettlementSidecarStoreErrorV1::VerificationFault);
+        assert!(
+            failure
+                .downcast_ref::<PrivateSettlementAdmissionError>()
+                .is_none()
+        );
+        assert_eq!(
+            served,
+            vec![(StatusCode::SERVICE_UNAVAILABLE, hint); 4],
+            "the public layer's hint on a service error does not make it retryable"
+        );
+    }
+
+    /// The handler-level refusal table is not the wire: the public response
+    /// layer adds `Retry-After: 1` to every 429 and 503, a quota refusal
+    /// included. S1's decoder keys on the exact status and code, so the SDK
+    /// reports a typed quota refusal without a replay, and retries a real
+    /// overload shed twice on its hint before reporting it typed.
+    #[cfg(feature = "app_api")]
+    #[test]
+    fn mounted_quota_and_overload_refusals_reach_the_sdk_through_the_public_response_layer() {
+        use iroha::client::PrivateSettlementAdmissionError;
+        use std::num::NonZeroU32;
+
+        let (failure, served) =
+            mounted_share_refusal_v1(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded);
+        assert_eq!(
+            failure.downcast_ref::<PrivateSettlementAdmissionError>(),
+            Some(&PrivateSettlementAdmissionError::SponsorQuotaExceeded)
+        );
+        assert_eq!(
+            served,
+            vec![(StatusCode::TOO_MANY_REQUESTS, Some("1".to_owned())); 4],
+            "the public layer adds a hint; the SDK does not replay a quota refusal"
+        );
+
+        // The real bundle-status handler, shed while its only public permit
+        // is held.
+        let runtime = PrivateSettlementToriiRuntimeV1 {
+            store: None,
+            availability_signer: None,
+            phase_signer: None,
+            admission: PrivateSettlementRequestAdmissionV1::new(
+                &iroha_config::parameters::actual::NexusAtomicPrivateSettlement {
+                    max_inflight_requests: NonZeroU32::MIN,
+                    max_inflight_requests_per_account: NonZeroU32::MIN,
+                    ..iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default()
+                },
+            ),
+        };
+        let held = runtime
+            .admission
+            .admit(PrivateSettlementPrincipalV1::Public)
+            .expect("hold the only public permit");
+        let transport = MountedRouterTransportV1::new(
+            axum::Router::new()
+                .route(
+                    "/v1/nexus/private-settlements/bundles/{bundle_id}",
+                    axum::routing::get(handler_bundle_status),
+                )
+                .layer(Extension(runtime.clone()))
+                .with_state(crate::tests_runtime_handlers::mk_app_state_for_tests()),
+        );
+        let (client, _, _) = mounted_sdk_client_v1(&transport);
+        let failure = client
+            .private_settlement_bundle_status_v1(Hash::new(b"mounted overload bundle"))
+            .expect_err("every attempt is shed");
+        assert_eq!(
+            failure.downcast_ref::<PrivateSettlementAdmissionError>(),
+            Some(&PrivateSettlementAdmissionError::Overloaded {
+                retry_after: Some(std::time::Duration::from_secs(1))
+            })
+        );
+        assert_eq!(
+            transport.served(),
+            vec![(StatusCode::SERVICE_UNAVAILABLE, Some("1".to_owned())); 3],
+            "two retries on the one-second hint"
+        );
+        drop(held);
     }
 
     #[cfg(feature = "app_api")]

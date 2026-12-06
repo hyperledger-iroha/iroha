@@ -11,8 +11,8 @@
 //! (identity, conflict, quota and capacity, with a reservation held while the
 //! proof verifies), and the native proof verifier runs last, also for material
 //! already durable here. The store bounds that verification work per exact
-//! verifier input: one verification of an input runs at a time, and its
-//! definitive verdict is remembered in memory only
+//! verifier input: at most one verification of an input runs concurrently,
+//! and its definitive verdict is remembered in memory only
 //! ([`ProvisionalProofVerificationsV1`]). Only a successful verification
 //! mints the [`PrivateSettlementVerifiedProvisionalUploadV1`] that the write
 //! consumes; the write repeats the binding checks under the store lock and
@@ -60,6 +60,11 @@ use std::{
 ///
 /// - [`PrivateSettlementSidecarStoreErrorV1::InvalidSidecar`] for malformed
 ///   material or a proof that does not verify;
+/// - [`PrivateSettlementSidecarStoreErrorV1::VerificationResourceExhausted`]
+///   when the native verifier stopped on a local resource limit, such as a
+///   failed allocation, and
+///   [`PrivateSettlementSidecarStoreErrorV1::VerificationFault`] when it
+///   stopped on a local invariant fault; neither judges the upload;
 /// - [`PrivateSettlementSidecarStoreErrorV1::NotAdmissible`] when committed
 ///   state does not entitle the upload, including a bundle that already has
 ///   a committed receipt or abort;
@@ -177,15 +182,21 @@ enum ProvisionalProofVerdictV1 {
     Verified,
     /// The input fails the public binding or the proof; it always will.
     Refused,
-    /// The verifier stopped on a local resource or invariant fault. The
-    /// upload is refused this time and nothing is remembered.
+    /// The verifier stopped on a local resource limit, such as a failed
+    /// allocation. The upload is not judged, nothing is remembered, and an
+    /// identical retry may verify.
+    ResourceExhausted,
+    /// The verifier stopped on a local invariant fault. The upload is not
+    /// judged and nothing is remembered.
     Faulted,
 }
 
 /// Classify a native verifier result for the verification memory.
 ///
 /// Relation and proof failures are functions of the verifier input alone;
-/// every other failure is a local fault that a retry may not repeat.
+/// every other failure is a local fault that a retry may not repeat. A
+/// resource limit is kept apart from an invariant fault so that the caller
+/// can be told to retry.
 fn provisional_proof_verdict_v1(
     result: Result<(), AtomicPrivateSettlementProofErrorV1>,
 ) -> ProvisionalProofVerdictV1 {
@@ -195,7 +206,17 @@ fn provisional_proof_verdict_v1(
             AtomicPrivateSettlementProofErrorV1::Relation(_)
             | AtomicPrivateSettlementProofErrorV1::InvalidProof,
         ) => ProvisionalProofVerdictV1::Refused,
-        Err(_) => ProvisionalProofVerdictV1::Faulted,
+        Err(AtomicPrivateSettlementProofErrorV1::ResourceLimit) => {
+            ProvisionalProofVerdictV1::ResourceExhausted
+        }
+        // The verifier draws no entropy and never self-verifies; these come
+        // only from proving and would be local faults here.
+        Err(
+            AtomicPrivateSettlementProofErrorV1::ProverInvariant
+            | AtomicPrivateSettlementProofErrorV1::SelfVerification
+            | AtomicPrivateSettlementProofErrorV1::RandomnessUnavailable
+            | AtomicPrivateSettlementProofErrorV1::UnhealthyRandomness,
+        ) => ProvisionalProofVerdictV1::Faulted,
     }
 }
 
@@ -240,16 +261,17 @@ fn provisional_proof_verifier_input_v1(
 
 /// Bounded in-memory record of native verifications of provisional proofs.
 ///
-/// Admission verifies the proof of every upload, an exact durable retry
+/// Admission needs a verified proof for every upload, an exact durable retry
 /// included, because a record on disk is evidence of its bytes, not of a
 /// verified proof. This record bounds that work per exact verifier input
 /// ([`provisional_proof_verifier_input_v1`]): at most one verification of an
-/// input runs at a time, and a definitive verdict is remembered for later
-/// identical requests. It is keyed only by the verifier input, never derived
-/// from a record's existence and never persisted: a restart forgets it, and
-/// a new height is a new input. It holds at most the store's configured
-/// record count of verdicts, forgetting the oldest first, and of running
-/// verifications.
+/// input runs concurrently, and a definitive verdict is remembered for later
+/// identical requests, which then do not run the verifier. A resource limit
+/// or invariant fault is not remembered. It is keyed only by the verifier
+/// input, never derived from a record's existence and never persisted: a
+/// restart forgets it, and a new height is a new input. It holds at most the
+/// store's configured record count of verdicts, forgetting the oldest first,
+/// and of running verifications.
 #[derive(Debug, Default)]
 pub(super) struct ProvisionalProofVerificationsV1 {
     /// Inputs being verified now.
@@ -296,14 +318,17 @@ impl Drop for ProvisionalProofVerificationRunV1<'_> {
 }
 
 impl PrivateSettlementFileSidecarStoreV1 {
-    /// Verify one exact verifier input at most once at a time.
+    /// Verify one exact verifier input, never twice concurrently.
     ///
     /// A remembered verdict answers without running `verify`. While another
     /// request verifies the same input, or while as many verifications run as
     /// the store holds records, this request is refused with
     /// [`PrivateSettlementSidecarStoreErrorV1::AdmissionPending`], as for a
     /// digest whose admission is pending; its retry shares the verdict. No
-    /// request blocks here waiting for another.
+    /// request blocks here waiting for another. A refused proof returns
+    /// [`PrivateSettlementSidecarStoreErrorV1::InvalidSidecar`]; a resource
+    /// limit and an invariant fault return their own errors and are not
+    /// remembered.
     fn verify_provisional_proof_once_v1(
         &self,
         input: Hash,
@@ -337,13 +362,21 @@ impl PrivateSettlementFileSidecarStoreV1 {
         run.verdict = match verdict {
             ProvisionalProofVerdictV1::Verified => Some(true),
             ProvisionalProofVerdictV1::Refused => Some(false),
-            ProvisionalProofVerdictV1::Faulted => None,
+            ProvisionalProofVerdictV1::ResourceExhausted | ProvisionalProofVerdictV1::Faulted => {
+                None
+            }
         };
         drop(run);
         match verdict {
             ProvisionalProofVerdictV1::Verified => Ok(()),
-            ProvisionalProofVerdictV1::Refused | ProvisionalProofVerdictV1::Faulted => {
+            ProvisionalProofVerdictV1::Refused => {
                 Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+            }
+            ProvisionalProofVerdictV1::ResourceExhausted => {
+                Err(PrivateSettlementSidecarStoreErrorV1::VerificationResourceExhausted)
+            }
+            ProvisionalProofVerdictV1::Faulted => {
+                Err(PrivateSettlementSidecarStoreErrorV1::VerificationFault)
             }
         }
     }
@@ -987,13 +1020,21 @@ mod tests {
         assert_eq!(verify(11, ProvisionalProofVerdictV1::Refused), refused);
         assert_eq!(verify(11, ProvisionalProofVerdictV1::Verified), refused);
         assert_eq!(runs.get(), 1);
-        // A local fault refuses once and is not remembered.
-        assert_eq!(verify(12, ProvisionalProofVerdictV1::Faulted), refused);
+        // A local resource limit or invariant fault refuses once, each with
+        // its own error, and is not remembered.
+        assert_eq!(
+            verify(12, ProvisionalProofVerdictV1::ResourceExhausted),
+            Err(PrivateSettlementSidecarStoreErrorV1::VerificationResourceExhausted)
+        );
+        assert_eq!(
+            verify(12, ProvisionalProofVerdictV1::Faulted),
+            Err(PrivateSettlementSidecarStoreErrorV1::VerificationFault)
+        );
         assert_eq!(verify(12, ProvisionalProofVerdictV1::Verified), Ok(()));
-        assert_eq!(runs.get(), 3);
+        assert_eq!(runs.get(), 4);
         // One record's worth of verdicts: height 12 displaced height 11.
         assert_eq!(verify(11, ProvisionalProofVerdictV1::Verified), Ok(()));
-        assert_eq!(runs.get(), 4);
+        assert_eq!(runs.get(), 5);
         // At most one record's worth of verifications run at once.
         assert_eq!(
             store.verify_provisional_proof_once_v1(input(13), || {
@@ -1005,14 +1046,57 @@ mod tests {
             }),
             Ok(())
         );
-        assert_eq!(runs.get(), 4);
+        assert_eq!(runs.get(), 5);
         // A verifier that unwinds leaves no running entry behind.
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             store.verify_provisional_proof_once_v1(input(15), || panic!("verifier fault"))
         }));
         assert!(unwound.is_err());
         assert_eq!(verify(15, ProvisionalProofVerdictV1::Verified), Ok(()));
-        assert_eq!(runs.get(), 5);
+        assert_eq!(runs.get(), 6);
+    }
+
+    /// From the native verifier's result to the store's error. An invalid
+    /// proof is the remembered deterministic refusal; a resource limit and an
+    /// invariant fault each keep their own error and are not remembered, so
+    /// the same verifier input verifies on a retry.
+    #[test]
+    fn verifier_results_reach_the_store_as_refusal_resource_limit_or_fault() {
+        let upload = aligned_upload();
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("verifier-results"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("store");
+        let verify = |height: u64, result: Result<(), AtomicPrivateSettlementProofErrorV1>| {
+            let input = provisional_proof_verifier_input_v1(&upload.material, [7; 32], height)
+                .expect("verifier input");
+            store.verify_provisional_proof_once_v1(input, || provisional_proof_verdict_v1(result))
+        };
+
+        assert_eq!(
+            verify(11, Err(AtomicPrivateSettlementProofErrorV1::ResourceLimit)),
+            Err(PrivateSettlementSidecarStoreErrorV1::VerificationResourceExhausted)
+        );
+        assert_eq!(verify(11, Ok(())), Ok(()));
+        assert_eq!(
+            verify(
+                12,
+                Err(AtomicPrivateSettlementProofErrorV1::ProverInvariant)
+            ),
+            Err(PrivateSettlementSidecarStoreErrorV1::VerificationFault)
+        );
+        assert_eq!(verify(12, Ok(())), Ok(()));
+        assert_eq!(
+            verify(13, Err(AtomicPrivateSettlementProofErrorV1::InvalidProof)),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+        );
+        assert_eq!(
+            verify(13, Ok(())),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar),
+            "an invalid proof stays refused for its verifier input"
+        );
     }
 
     #[test]
@@ -1073,9 +1157,15 @@ mod tests {
                 ProvisionalProofVerdictV1::Refused
             );
         }
+        assert_eq!(
+            provisional_proof_verdict_v1(Err(AtomicPrivateSettlementProofErrorV1::ResourceLimit)),
+            ProvisionalProofVerdictV1::ResourceExhausted
+        );
         for error in [
-            AtomicPrivateSettlementProofErrorV1::ResourceLimit,
             AtomicPrivateSettlementProofErrorV1::ProverInvariant,
+            AtomicPrivateSettlementProofErrorV1::SelfVerification,
+            AtomicPrivateSettlementProofErrorV1::RandomnessUnavailable,
+            AtomicPrivateSettlementProofErrorV1::UnhealthyRandomness,
         ] {
             assert_eq!(
                 provisional_proof_verdict_v1(Err(error)),

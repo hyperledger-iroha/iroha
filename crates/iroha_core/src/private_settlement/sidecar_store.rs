@@ -803,6 +803,15 @@ pub enum PrivateSettlementSidecarStoreErrorV1 {
     /// Upload content or one of its cross-object bindings is invalid.
     #[error("private-settlement restricted sidecar is invalid")]
     InvalidSidecar,
+    /// The native proof verifier stopped on a local resource limit, such as
+    /// a failed allocation, before judging the upload. Nothing was written or
+    /// remembered; an identical retry may verify.
+    #[error("private-settlement proof verification lacked local resources")]
+    VerificationResourceExhausted,
+    /// The native proof verifier stopped on a local invariant fault before
+    /// judging the upload. Nothing was written or remembered.
+    #[error("private-settlement proof verification failed locally")]
+    VerificationFault,
     /// A record exceeds configured count or byte capacity.
     #[error("private-settlement sidecar store capacity is exhausted")]
     CapacityExceeded,

@@ -281,4 +281,59 @@ mod tests {
         );
         assert!(budget.delay(&delayed).is_err());
     }
+
+    /// Torii answers a temporary verifier resource failure with the overload
+    /// refusal and a proof that does not verify with 400, each as the public
+    /// response layer emits it. Only the first is retried; neither the 400
+    /// nor a generic 503 service error, which also carries a hint, spends a
+    /// retry.
+    #[test]
+    fn verifier_resource_failure_is_retried_and_an_invalid_proof_is_not() {
+        let wire = |status: StatusCode, code: &str| {
+            let hinted = status != StatusCode::BAD_REQUEST;
+            let mut envelope = ErrorEnvelope::new(code, "redacted");
+            if hinted {
+                envelope.details = Some(iroha_torii_shared::ErrorDetails {
+                    retry_after_seconds: Some(1),
+                    ..iroha_torii_shared::ErrorDetails::default()
+                });
+            }
+            let mut builder = Response::builder()
+                .status(status)
+                .header("content-type", "application/json; charset=utf-8");
+            if hinted {
+                builder = builder.header("retry-after", "1");
+            }
+            builder
+                .body(norito::json::to_vec(&envelope).unwrap())
+                .unwrap()
+        };
+        let mut budget = AdmissionBudget {
+            deadline: None,
+            retries_left: 2,
+        };
+        assert_eq!(
+            budget
+                .delay(&wire(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "private_settlement_overloaded"
+                ))
+                .unwrap(),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(budget.retries_left, 1);
+        for (status, code) in [
+            (
+                StatusCode::BAD_REQUEST,
+                "private_settlement_invalid_request",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "private_settlement_service_unavailable",
+            ),
+        ] {
+            assert_eq!(budget.delay(&wire(status, code)).unwrap(), None, "{code}");
+        }
+        assert_eq!(budget.retries_left, 1);
+    }
 }
