@@ -13168,6 +13168,7 @@
      "private_settlement_manifest_with_availability_v1",
      "private_settlement_phase_certificates_from_v1",
      "private_settlement_phase_certificates_v1",
+     "private_settlement_phase_rejected_v1",
      "private_settlement_reserved_prepared_digest_v1",
      "private_settlement_resource_path_v1",
      "private_settlement_test_network_state_evidence_v1",
