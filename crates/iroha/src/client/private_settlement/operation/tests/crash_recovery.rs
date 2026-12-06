@@ -1004,6 +1004,92 @@ async fn private_settlement_commit_repairs_a_missed_prepare_handoff_after_prepar
 }
 
 #[test]
+fn private_settlement_fresh_commit_collectors_repair_a_missed_prepare_handoff() {
+    // The public fresh leg collector and the fresh bundle collector, before and past the
+    // Prepare deadline.
+    for (bundle, past_prepare_deadline) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (open, transport, sidecars, client) = sidecar_fixture();
+        // Member 3 of each committee staged and voted but missed the Prepare QC handoff; the
+        // coordinator stops after Register, before any Commit vote arrives.
+        sidecars.cut("prepare-handoff", 3..4);
+        sidecars.cut("commit-vote", 0..4);
+        let journal = runtime.block_on(async {
+            assert!(open().run(&interrupted_options()).await.is_err());
+            open().load().unwrap().unwrap()
+        });
+        assert!(journal.steps[PREPARE].is_done() && journal.steps[REGISTER].is_done());
+        assert!(!journal.steps[COMMIT].is_done());
+        let barrier = sidecars.request.barrier(&journal).unwrap();
+        let records = sidecars.records();
+        for leg in 0..2 {
+            assert!(records[&(leg, 3)].prepared && records[&(leg, 3)].prepare.is_none());
+        }
+        // Member 3's link recovers; member 0, which holds the Prepare QC, withholds its
+        // Commit vote. Only a repaired member 3 leaves three voters.
+        sidecars.restore();
+        sidecars.cut("commit-vote", 0..1);
+        if past_prepare_deadline {
+            let height = transport.0.lock().unwrap().native.latest().height();
+            *sidecars.prepare_deadline.lock().unwrap() = Some(height - 1);
+        }
+        let endpoints = sidecars.request.0.endpoints.clone();
+        let before = sidecars.request_count();
+        let certificates = if bundle {
+            client.commit_private_settlement_bundle_v1(&endpoints, &barrier)
+        } else {
+            (0..endpoints.len())
+                .map(|leg| {
+                    client.certify_private_settlement_commit_v1(
+                        &endpoints[leg],
+                        barrier.manifest.legs[leg].payload_digest,
+                        &barrier,
+                        &sidecars.request.0.materials[leg].committee_authority,
+                    )
+                })
+                .collect::<eyre::Result<Vec<_>>>()
+        }
+        .unwrap_or_else(|error| {
+            panic!(
+                "fresh Commit (bundle: {bundle}, past deadline: {past_prepare_deadline}) must \
+                 repair member 3: {error:#}"
+            )
+        });
+        assert_eq!(certificates.len(), 2);
+        let records = sidecars.records();
+        for (leg, certificate) in certificates.iter().enumerate() {
+            assert_eq!(certificate.signers_bitmap, 0b1110);
+            assert_eq!(
+                records[&(leg, 3)].prepare.as_ref(),
+                Some(&barrier.prepare_certificates[leg]),
+                "member 3 holds the registered certificate bytes"
+            );
+            for member in 1..4 {
+                assert_eq!(records[&(leg, member)].commit.as_ref(), Some(certificate));
+            }
+            assert!(records[&(leg, 0)].commit.is_none(), "member 0 never voted");
+            // One custody read of the committee, then only member 3 is repaired.
+            let sent = sidecars.leg_stages_from(before, leg);
+            let asked = |wanted: &str| {
+                sent.iter()
+                    .filter_map(|(stage, member)| (*stage == wanted).then_some(*member))
+                    .collect::<Vec<_>>()
+            };
+            let mut read = asked("recover");
+            read.sort_unstable();
+            assert_eq!(read, vec![0, 1, 2, 3]);
+            assert_eq!(asked("prepare-handoff"), vec![3]);
+        }
+    }
+}
+
+#[test]
 fn private_settlement_prepare_recovery_reports_a_certificate_only_with_quorum_custody() {
     let (_, _, sidecars, client) = sidecar_fixture();
     let request = sidecars.request.clone();

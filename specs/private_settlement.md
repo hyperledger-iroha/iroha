@@ -1178,9 +1178,14 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    necessarily the submitted encoding. Commit certification does not mutate
    WSV.
    A member votes Commit only with its own durable Prepare QC. Before collecting
-   Commit votes the coordinator hands the registered barrier's Prepare QC for
-   the leg to every answering member that reports none, such as a staged member
-   whose Prepare handoff was lost. Past the Prepare deadline and until the Commit
+   Commit votes, both SDK Commit collectors, the fresh one and the restart-safe
+   one, read the leg's committee once and attempt to hand the registered
+   barrier's Prepare QC for the leg to every valid answering member that reports
+   none, such as a staged member whose Prepare handoff was lost. That read and
+   repair are best effort and add no read or acknowledgement quorum: a member
+   whose read or repair fails simply cannot vote, a successful write restores its
+   eligibility while the registration stays live, and the three-of-four vote
+   quorum alone decides. Past the Prepare deadline and until the Commit
    deadline, Torii accepts a Prepare QC only as this repair: it must be
    quorum-equivalent to the leg's certificate in the live registered barrier at
    the authenticated height, and the member's store still requires its own

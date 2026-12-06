@@ -2452,9 +2452,18 @@ impl Client {
     /// requiring three exact acknowledgements. An acknowledgement is unsigned
     /// public status and does not prove that the member stored the QC.
     ///
+    /// A Commit vote needs the member's own durable Prepare QC. As in
+    /// [`Self::recover_or_certify_private_settlement_commit_v1`], one custody
+    /// read of the committee first selects every valid bound responder that
+    /// reports no Prepare QC, and the registered barrier's certificate for this
+    /// leg is handed to it. Both steps are best effort: they add no read or
+    /// acknowledgement quorum, a failed read or repair only leaves that member
+    /// unable to vote, and the vote quorum alone decides.
+    ///
     /// # Errors
     ///
-    /// Fails before any request for endpoints that are not four distinct valid
+    /// Fails before any request on an invalid barrier, for a client that is not
+    /// the manifest sponsor, or for endpoints that are not four distinct valid
     /// base URLs. Fails for incomplete local Prepare persistence, fewer than three
     /// exact roster-aligned votes ([`PrivateSettlementPhaseQuorumError`] unless an
     /// admission refusal prevented quorum), or fewer than three exact Commit-QC
@@ -2466,6 +2475,15 @@ impl Client {
         barrier: &PrivateSettlementPrepareBarrierV1,
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseCertificateV1> {
+        let (custody, registered_prepare) =
+            self.commit_custody_v1(committee_endpoints, payload_digest, barrier, authority)?;
+        self.repair_missed_prepare_handoffs_v1(
+            committee_endpoints,
+            payload_digest,
+            barrier,
+            registered_prepare,
+            &custody.prepare_missing,
+        )?;
         self.certify_private_settlement_commit_with_recovered_v1(
             committee_endpoints,
             payload_digest,
@@ -2501,9 +2519,40 @@ impl Client {
         let (custody, registered_prepare) =
             self.commit_custody_v1(committee_endpoints, payload_digest, barrier, authority)?;
         let custody = custody.require_answer_quorum()?;
-        // A refused or lost repair changes nothing: the member simply cannot vote.
+        self.repair_missed_prepare_handoffs_v1(
+            committee_endpoints,
+            payload_digest,
+            barrier,
+            registered_prepare,
+            &custody.prepare_missing,
+        )?;
+        self.certify_private_settlement_commit_with_recovered_v1(
+            committee_endpoints,
+            payload_digest,
+            barrier,
+            authority,
+            custody.certificate,
+            true,
+        )
+    }
+
+    // Hand the registered barrier's Prepare QC for this leg to each listed member: a valid
+    // bound responder that reported none, such as a staged member whose Prepare handoff was
+    // lost. Best effort: a refused or lost repair only leaves that member unable to vote
+    // Commit, and the Commit vote quorum alone decides.
+    fn repair_missed_prepare_handoffs_v1(
+        &self,
+        committee_endpoints: &[Url],
+        payload_digest: Hash,
+        barrier: &PrivateSettlementPrepareBarrierV1,
+        registered_prepare: &PrivateSettlementPhaseCertificateV1,
+        missing: &[usize],
+    ) -> Result<()> {
+        if missing.is_empty() {
+            return Ok(());
+        }
         let _repairs = collect_private_settlement_committee_responses_v1(|index| {
-            if custody.prepare_missing.contains(&index) {
+            if missing.contains(&index) {
                 self.persist_private_settlement_phase_certificate_v1(
                     &committee_endpoints[index],
                     &barrier.manifest,
@@ -2513,14 +2562,7 @@ impl Client {
             }
             Ok(())
         })?;
-        self.certify_private_settlement_commit_with_recovered_v1(
-            committee_endpoints,
-            payload_digest,
-            barrier,
-            authority,
-            custody.certificate,
-            true,
-        )
+        Ok(())
     }
 
     fn certify_private_settlement_commit_with_recovered_v1(
@@ -4859,7 +4901,14 @@ mod tests {
     fn assert_three_exact_handoffs_suffice_and_two_fail_closed_v1(phase: PrivateSettlementPhaseV1) {
         use ScriptedMemberV1::{Aligned, HandoffFails, HandoffSubstituted, Unavailable};
         for recover in [false, true] {
-            let reads = if recover { 4 } else { 0 };
+            // Both Commit collectors read custody once before the votes; only the
+            // restart-safe variants reread the durable QC afterwards.
+            let reads = if recover || phase == PrivateSettlementPhaseV1::Commit {
+                4
+            } else {
+                0
+            };
+            let rereads = if recover { 4 } else { 0 };
             // Four staged responders, one refused or substituted acknowledgement:
             // three exact acknowledgements complete the handoff.
             for failing in [HandoffFails, HandoffSubstituted] {
@@ -4872,7 +4921,7 @@ mod tests {
                     .expect("returned QC cryptographically validates");
                 assert_eq!(round.asked("handoff"), BTreeSet::from([0, 1, 2, 3]));
                 // The restart-safe variant still rereads the durable QC afterwards.
-                assert_eq!(round.count("recover"), 2 * reads);
+                assert_eq!(round.count("recover"), reads + rereads);
             }
             // Two failed handoffs leave two durable copies: fail closed with the
             // first failure in roster order.
@@ -5128,8 +5177,9 @@ mod tests {
         assert_handoff_boundary_with_member_custody_v1(PrivateSettlementPhaseV1::Commit);
     }
 
-    #[test]
-    fn commit_repairs_a_missed_prepare_handoff_before_collecting_votes() {
+    // A staged member that missed its Prepare QC handoff is repaired from the registered
+    // barrier by the fresh (`recover == false`) and the restart-safe leg collector alike.
+    fn assert_commit_repairs_a_missed_prepare_handoff_v1(recover: bool) {
         use ScriptedMemberV1::{Aligned, MissedPrepare, MissedPrepareRepairFails, Unavailable};
         let commit = PrivateSettlementPhaseV1::Commit;
         let holders = |round: &ScriptedPhaseRoundV1| -> BTreeSet<usize> {
@@ -5143,26 +5193,33 @@ mod tests {
         // Member 3 staged its leg but missed the Prepare QC handoff, and member 0,
         // which holds the Prepare QC, withholds its Commit vote. Only the repair
         // from the registered barrier leaves three members able to vote.
-        let round =
-            scripted_phase_round_v1(commit, [Unavailable, Aligned, Aligned, MissedPrepare], true);
+        let round = scripted_phase_round_v1(
+            commit,
+            [Unavailable, Aligned, Aligned, MissedPrepare],
+            recover,
+        );
         let certificate = round.result.as_ref().unwrap_or_else(|error| {
-            panic!("Commit must repair member 3's Prepare custody: {error:#}")
+            panic!("Commit (recover: {recover}) must repair member 3's Prepare custody: {error:#}")
         });
         validate_phase_certificate_v1(certificate, &round.body, 0, &round.authority)
             .expect("returned QC cryptographically validates");
         assert_eq!(certificate.signers_bitmap, 0b1110);
         assert_eq!(round.asked("prepare-repair"), BTreeSet::from([3]));
         assert_eq!(holders(&round), BTreeSet::from([1, 2, 3]));
+        // The repair targets come from one custody read of the whole committee.
+        assert_eq!(round.asked("recover"), BTreeSet::from([0, 1, 2, 3]));
         // The repair is best effort: a failed repair cannot veto three other voters,
         assert_eq!(
             scripted_phase_round_v1(
                 commit,
                 [Aligned, Aligned, Aligned, MissedPrepareRepairFails],
-                true
+                recover
             )
             .result
             .as_ref()
-            .unwrap_or_else(|error| panic!("a failed repair vetoed Commit: {error:#}"))
+            .unwrap_or_else(|error| panic!(
+                "a failed repair vetoed Commit (recover: {recover}): {error:#}"
+            ))
             .signers_bitmap,
             0b0111
         );
@@ -5170,7 +5227,7 @@ mod tests {
         let round = scripted_phase_round_v1(
             commit,
             [Unavailable, Aligned, Aligned, MissedPrepareRepairFails],
-            true,
+            recover,
         );
         let error = round
             .result
@@ -5184,6 +5241,16 @@ mod tests {
         );
         assert_eq!(round.asked("prepare-repair"), BTreeSet::from([3]));
         assert!(holders(&round).is_empty());
+    }
+
+    #[test]
+    fn commit_repairs_a_missed_prepare_handoff_before_collecting_votes() {
+        assert_commit_repairs_a_missed_prepare_handoff_v1(true);
+    }
+
+    #[test]
+    fn fresh_commit_repairs_a_missed_prepare_handoff_before_collecting_votes() {
+        assert_commit_repairs_a_missed_prepare_handoff_v1(false);
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7555,7 +7622,9 @@ mod tests {
                 );
             }
         });
-        assert_eq!(requests.lock().unwrap().len(), 16);
+        // Four calls of four requests each, and the fresh Commit collector's best-effort
+        // custody read of four more before its votes.
+        assert_eq!(requests.lock().unwrap().len(), 20);
     }
 
     #[test]
