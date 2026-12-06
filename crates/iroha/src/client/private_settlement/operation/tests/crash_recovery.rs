@@ -30,6 +30,8 @@ pub(super) struct Sidecars {
     records: Mutex<BTreeMap<(usize, usize), Record>>,
     // Requests that never reach a member: the coordinator stopped before sending them.
     cut: Mutex<BTreeSet<(&'static str, usize)>>,
+    // Members whose Torii refuses every sponsor request with typed admission.
+    busy: Mutex<BTreeSet<usize>>,
     // Members retaining different material under this leg's identity.
     conflicting: Mutex<BTreeSet<usize>>,
     // Every request a member was sent, delivered or not: (stage, leg, member).
@@ -76,6 +78,7 @@ impl Sidecars {
             hosts,
             records: Mutex::new(BTreeMap::new()),
             cut: Mutex::new(BTreeSet::new()),
+            busy: Mutex::new(BTreeSet::new()),
             conflicting: Mutex::new(BTreeSet::new()),
             requests: Mutex::new(Vec::new()),
             retired: AtomicBool::new(false),
@@ -106,6 +109,15 @@ impl Sidecars {
 
     fn uncut(&self, stage: &'static str, member: usize) {
         self.cut.lock().unwrap().remove(&(stage, member));
+    }
+
+    /// Requests sent to members of `leg`'s committee from request number `first` on.
+    fn leg_stages_from(&self, first: usize, leg: usize) -> Vec<(&'static str, usize)> {
+        self.requests.lock().unwrap()[first..]
+            .iter()
+            .filter(|(_, sent, _)| *sent == leg)
+            .map(|(stage, _, member)| (*stage, *member))
+            .collect()
     }
 
     fn records(&self) -> BTreeMap<(usize, usize), Record> {
@@ -236,6 +248,12 @@ impl Sidecars {
             return Err(eyre!(
                 "simulated coordinator stop: the request never arrived"
             ));
+        }
+        if self.busy.lock().unwrap().contains(&member) {
+            return refusal(
+                StatusCode::TOO_MANY_REQUESTS,
+                "private_settlement_account_busy",
+            );
         }
         if self.retired.load(Ordering::Relaxed) {
             return unavailable();
@@ -736,6 +754,61 @@ async fn private_settlement_prepare_resume_fails_closed_on_conflicting_leg_custo
     );
     assert!(!open().load().unwrap().unwrap().steps[PREPARE].is_done());
     assert_eq!(transport.0.lock().unwrap().submissions, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_prepare_resumes_while_one_member_keeps_refusing_admission() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    // The stop follows the durable round intent before any promotion arrives, so every
+    // member holds only provisional material and answers the recovery read with 404.
+    sidecars.cut("promotion", 0..4);
+    assert!(open().run(&interrupted_options()).await.is_err());
+    sidecars.restore();
+    // From now on member 3 of both committees refuses every request with typed admission.
+    sidecars.busy.lock().unwrap().insert(3);
+    // The three members that did not refuse can still form a quorum: pending, not failed.
+    assert_read_only_recovery_keeps_prepare_pending(&open, &transport, &sidecars).await;
+    let before = sidecars.request_count();
+    let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+        Ok(settled) => settled,
+        Err(error) => panic!("one refusing member must not block three healthy ones: {error:?}"),
+    };
+    assert_eq!(
+        settled
+            .outcome
+            .settled_receipt()
+            .expect("verified settlement")
+            .receipt()
+            .finalized_height,
+        3
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    let records = sidecars.records();
+    for leg in 0..2 {
+        let prepare = records[&(leg, 0)].prepare.clone().expect("Prepare QC");
+        for member in 0..3 {
+            let record = &records[&(leg, member)];
+            assert!(record.prepared && record.manifest.is_some());
+            assert_eq!(record.prepare.as_ref(), Some(&prepare));
+            assert!(record.commit.is_some());
+        }
+        // The refusing member kept only its provisional upload ...
+        let refusing = &records[&(leg, 3)];
+        assert!(refusing.provisional && refusing.manifest.is_none() && !refusing.prepared);
+        assert!(refusing.prepare.is_none() && refusing.commit.is_none());
+        // ... although it was asked at each stage that fans out to the whole committee.
+        let asked = sidecars
+            .leg_stages_from(before, leg)
+            .into_iter()
+            .filter_map(|(stage, member)| (member == 3).then_some(stage))
+            .collect::<BTreeSet<_>>();
+        assert!(
+            ["recover", "promotion", "prepare-vote", "commit-vote"]
+                .iter()
+                .all(|stage| asked.contains(stage)),
+            "leg {leg}: {asked:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

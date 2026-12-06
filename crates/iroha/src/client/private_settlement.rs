@@ -212,24 +212,45 @@ impl std::error::Error for PrivateSettlementPhaseQuorumDetailV1 {}
 fn preferred_admission<'a>(
     errors: impl Iterator<Item = &'a eyre::Report>,
 ) -> Option<PrivateSettlementAdmissionError> {
-    errors
-        .filter_map(eyre::Report::downcast_ref::<PrivateSettlementAdmissionError>)
-        .min_by_key(|error| match error {
-            PrivateSettlementAdmissionError::UploadNotAdmissible => 0,
-            PrivateSettlementAdmissionError::SponsorQuotaExceeded => 1,
-            PrivateSettlementAdmissionError::Overloaded { .. }
-            | PrivateSettlementAdmissionError::AccountBusy { .. }
-            | PrivateSettlementAdmissionError::AdmissionPending { .. } => 2,
+    preferred_refusal(
+        errors
+            .filter_map(eyre::Report::downcast_ref::<PrivateSettlementAdmissionError>)
+            .copied(),
+    )
+}
+
+fn preferred_refusal(
+    refusals: impl Iterator<Item = PrivateSettlementAdmissionError>,
+) -> Option<PrivateSettlementAdmissionError> {
+    refusals.min_by_key(|error| match error {
+        PrivateSettlementAdmissionError::UploadNotAdmissible => 0,
+        PrivateSettlementAdmissionError::SponsorQuotaExceeded => 1,
+        PrivateSettlementAdmissionError::Overloaded { .. }
+        | PrivateSettlementAdmissionError::AccountBusy { .. }
+        | PrivateSettlementAdmissionError::AdmissionPending { .. } => 2,
+    })
+}
+
+// One committee fan-out's typed admission refusals, classified once: how many members
+// refused and the preferred cause, which is `None` exactly when none refused.
+fn committee_refusals<T>(
+    responses: &[Result<T>],
+) -> (usize, Option<PrivateSettlementAdmissionError>) {
+    let refusals = responses
+        .iter()
+        .filter_map(|response| {
+            response
+                .as_ref()
+                .err()?
+                .downcast_ref::<PrivateSettlementAdmissionError>()
+                .copied()
         })
-        .copied()
+        .collect::<Vec<_>>();
+    (refusals.len(), preferred_refusal(refusals.into_iter()))
 }
 
 fn committee_admission<T>(responses: &[Result<T>]) -> Option<PrivateSettlementAdmissionError> {
-    preferred_admission(
-        responses
-            .iter()
-            .filter_map(|response| response.as_ref().err()),
-    )
+    committee_refusals(responses).1
 }
 
 fn private_settlement_availability_public_code_v1(
@@ -1067,6 +1088,9 @@ struct PrivateSettlementPhaseCustodyV1 {
     prepare_missing: Vec<usize>,
     /// Preferred typed admission refusal among the failed reads.
     admission: Option<PrivateSettlementAdmissionError>,
+    /// Distinct roster members whose read was refused with typed admission. Classified
+    /// together with `admission`, which is `None` exactly when this is zero.
+    refused: usize,
 }
 
 impl PrivateSettlementPhaseCustodyV1 {
@@ -1095,11 +1119,18 @@ impl PrivateSettlementPhaseCustodyV1 {
     ///
     /// Fewer than three bound replies leave Prepare pending: a member holding only its
     /// provisional upload answers 404 until the journal-bound promotion is repeated, and
-    /// only active continuation repeats it. A typed admission refusal is still returned.
+    /// only active continuation repeats it. A typed admission refusal is returned only
+    /// when the members that did not refuse cannot form a quorum. While three can, the
+    /// probe is pending, and active continuation's promotion, vote or handoff quorum
+    /// returns any refusal that then prevents Prepare.
     /// A certificate held by fewer than three members is pending as well: active
     /// continuation redistributes it before Prepare completes.
     fn into_prepare_probe(self) -> Result<Option<PrivateSettlementPhaseCertificateV1>> {
-        if self.answered < usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
+        let quorum = usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1);
+        if self.answered < quorum {
+            if PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1.saturating_sub(self.refused) >= quorum {
+                return Ok(None);
+            }
             return self.admission.map_or(Ok(None), |cause| Err(cause.into()));
         }
         Ok(self.quorum_certificate())
@@ -1896,7 +1927,8 @@ impl Client {
                 payload_digest,
             )
         })?;
-        let admission = committee_admission(&responses);
+        // The refusal count and the preferred cause come from one classification.
+        let (refused, admission) = committee_refusals(&responses);
         for (index, response) in responses.into_iter().enumerate() {
             let response = match response {
                 Ok(response) => response,
@@ -1948,6 +1980,7 @@ impl Client {
             answered: valid_responses,
             prepare_missing,
             admission,
+            refused,
         })
     }
 

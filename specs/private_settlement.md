@@ -1025,9 +1025,12 @@ acknowledgements are transport preflight, not an authenticated quorum; the
 independent Prepare QC remains authoritative. Members that hold only provisional
 material do not appear in the recovery read, so a read-only resume reports
 Prepare pending, not failed, when fewer than three members of a committee answer
-and none refuses admission; active continuation then repeats the journal-bound
-promotion before any vote. Recovery to a replica missing the
-original provisional material is still being qualified. The new SDK tests use
+and the members that did not refuse admission can still form a quorum (at most
+one refuses); active continuation then repeats the journal-bound promotion before
+any vote, and returns a typed refusal only when it prevents the promotion, vote or
+handoff quorum there. With two refusals the read-only resume returns the refusal.
+Recovery to a replica missing the original provisional material is still being
+qualified. The new SDK tests use
 synthetic outputs with real certificates; genuine localnet integration remains an
 acceptance requirement. See [the workflow contract](zk_durable_workflow.md).
 
