@@ -234,27 +234,34 @@ pub(super) fn run(
     }
     if phase == COMMIT {
         let barrier = request.barrier(journal)?;
+        // A continuation follows a read-only probe that found Commit pending. It carries every
+        // leg that probe accepts, three valid replies and a verified Commit QC, without repair,
+        // vote or handoff: that leg's own Commit window may have closed while a sibling's is
+        // still open. A first start has no such leg.
+        let continuing = !read_only && continues_waiting_round(journal, COMMIT);
         // The registered barrier is final. Each committee votes Commit on its own leg; the
         // legs overlap within the bounded leg fan-out and all join before any is used.
         let recovered = collect_private_settlement_leg_results_v1(legs, |leg| {
             let (material, endpoints) = (&request.0.materials[leg], &request.0.endpoints[leg]);
-            if read_only {
-                client.recover_private_settlement_commit_certificate_v1(
+            if read_only || continuing {
+                let recovered = client.recover_private_settlement_commit_certificate_v1(
+                    endpoints,
+                    payload_digests[leg],
+                    &barrier,
+                    &material.committee_authority,
+                )?;
+                if read_only || recovered.is_some() {
+                    return Ok(recovered);
+                }
+            }
+            client
+                .recover_or_certify_private_settlement_commit_v1(
                     endpoints,
                     payload_digests[leg],
                     &barrier,
                     &material.committee_authority,
                 )
-            } else {
-                client
-                    .recover_or_certify_private_settlement_commit_v1(
-                        endpoints,
-                        payload_digests[leg],
-                        &barrier,
-                        &material.committee_authority,
-                    )
-                    .map(Some)
-            }
+                .map(Some)
         })
         .map_err(PrivateSettlementError::from_protocol)?;
         let Some(certificates) = recovered else {

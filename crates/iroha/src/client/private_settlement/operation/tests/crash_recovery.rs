@@ -1003,6 +1003,86 @@ async fn private_settlement_commit_repairs_a_missed_prepare_handoff_after_prepar
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_resume_reuses_a_completed_leg_after_its_window_closed() {
+    // Leg 0's Commit QC reaches all four members, or only two, before the coordinator stops;
+    // no leg-1 Commit QC handoff arrives. The read-only probe accepts leg 0 either way.
+    for holders in [4_usize, 2] {
+        let (open, transport, sidecars, _) = sidecar_fixture();
+        sidecars.cut_leg("commit-handoff", 0, holders..4);
+        sidecars.cut_leg("commit-handoff", 1, 0..4);
+        assert!(open().run(&interrupted_options()).await.is_err());
+        let journal = open().load().unwrap().unwrap();
+        assert!(journal.steps[REGISTER].is_done());
+        assert!(!journal.steps[COMMIT].is_done());
+        let records = sidecars.records();
+        let completed = records[&(0, 0)]
+            .commit
+            .clone()
+            .expect("leg 0 holds its Commit QC");
+        for member in 0..4 {
+            assert_eq!(
+                records[&(0, member)].commit.as_ref(),
+                (member < holders).then_some(&completed)
+            );
+            assert!(records[&(1, member)].commit.is_none());
+        }
+        sidecars.restore();
+        // Leg 0 was stored first, so its Commit window closes first: its members now reject
+        // Commit votes and Commit QC handoffs. Leg 1's window is still open.
+        sidecars
+            .closed
+            .lock()
+            .unwrap()
+            .extend([("commit-vote", 0), ("commit-handoff", 0)]);
+        let before = sidecars.request_count();
+        let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+            Ok(settled) => settled,
+            Err(error) => panic!(
+                "the completed leg ({holders} holders) must not block its pending sibling: \
+                 {error:?}"
+            ),
+        };
+        assert_eq!(
+            settled
+                .outcome
+                .settled_receipt()
+                .expect("verified settlement")
+                .receipt()
+                .finalized_height,
+            3
+        );
+        assert_eq!(transport.0.lock().unwrap().submissions, 2);
+        // The completed committee is only read: no repair, vote or handoff.
+        let completed_committee = sidecars.leg_stages_from(before, 0);
+        assert!(
+            completed_committee
+                .iter()
+                .all(|(stage, _)| *stage == "recover"),
+            "{completed_committee:?}"
+        );
+        let pending_committee = sidecars.leg_stages_from(before, 1);
+        assert!(
+            ["commit-vote", "commit-handoff"]
+                .iter()
+                .all(|stage| pending_committee.iter().any(|(sent, _)| sent == stage)),
+            "{pending_committee:?}"
+        );
+        let records = sidecars.records();
+        let certified = records[&(1, 0)]
+            .commit
+            .clone()
+            .expect("leg 1 completes Commit");
+        for member in 0..4 {
+            assert_eq!(
+                records[&(0, member)].commit.as_ref(),
+                (member < holders).then_some(&completed)
+            );
+            assert_eq!(records[&(1, member)].commit.as_ref(), Some(&certified));
+        }
+    }
+}
+
 #[test]
 fn private_settlement_fresh_commit_collectors_repair_a_missed_prepare_handoff() {
     // The public fresh leg collector and the fresh bundle collector, before and past the

@@ -1256,6 +1256,11 @@ promotes and certifies only the legs still pending, so a closed Prepare window o
 a completed leg cannot block a sibling. A read-only resume reports a QC held by
 fewer members as pending; active continuation then promotes that leg, collects
 three votes and hands out the recovered QC rather than a new aggregate.
+Commit is complete for a leg once three members answer and one reports a valid
+Commit QC. The restart-safe Commit collector returns a QC that three members
+already report without repair, vote or handoff, and active continuation carries
+every leg the read-only probe accepts, so a closed Commit window on a completed
+leg cannot block a sibling either.
 The finalized carrier and receipt still retain the exact certificate bytes the
 sponsor presented; an authenticated coordinator transcript is the evidence for
 historical signer-subset collection when a deployment requires that provenance.

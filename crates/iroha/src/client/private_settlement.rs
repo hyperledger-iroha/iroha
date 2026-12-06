@@ -2496,6 +2496,11 @@ impl Client {
 
     /// Recover an existing Commit QC or safely create one after checking every node.
     ///
+    /// A Commit QC that three distinct members already report holding is
+    /// returned from the first read, without repair, votes or handoffs: past this
+    /// leg's Commit deadline its members refuse new votes. A QC on fewer members
+    /// is redistributed as in [`Self::recover_or_certify_private_settlement_prepare_v1`].
+    ///
     /// A Commit vote needs the member's own durable Prepare QC. Before asking for
     /// votes, every answering member that reports no Prepare QC (for example one
     /// whose Prepare handoff was lost after three others acknowledged) is handed
@@ -2519,6 +2524,11 @@ impl Client {
         let (custody, registered_prepare) =
             self.commit_custody_v1(committee_endpoints, payload_digest, barrier, authority)?;
         let custody = custody.require_answer_quorum()?;
+        if custody.holders >= usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1)
+            && let Some(complete) = custody.certificate
+        {
+            return Ok(complete);
+        }
         self.repair_missed_prepare_handoffs_v1(
             committee_endpoints,
             payload_digest,
@@ -4448,6 +4458,11 @@ mod tests {
             let overlap = CommitteeOverlap::default();
             let persisted = Arc::new(Mutex::new(BTreeSet::new()));
             let recorded = Arc::clone(&persisted);
+            // Member 0 alone holds the orphaned QC until it is handed out; a member that
+            // acknowledges a handoff holds it from then on. Three holders would already
+            // complete Commit, which the collector returns without votes or handoffs.
+            let holders = Arc::new(Mutex::new(BTreeSet::from([0_usize])));
+            let custody = Arc::clone(&holders);
             let original = expected.clone();
             let result = with_mock_http(
                 move |snapshot| {
@@ -4469,6 +4484,7 @@ mod tests {
                         if index < rejected_handoffs {
                             return Err(eyre!("original handoff unavailable"));
                         }
+                        custody.lock().expect("member custody").insert(index);
                         norito::json::to_vec(&PrivateSettlementPhaseCertificateResponseV1 {
                             bundle_id: recovery.bundle_id,
                             payload_digest,
@@ -4479,7 +4495,12 @@ mod tests {
                     } else {
                         assert!(snapshot.url.path().ends_with("/phase-certificates"));
                         overlap.enter("recover")?;
-                        norito::json::to_vec(&recovery)?
+                        let mut response = recovery.clone();
+                        if !custody.lock().expect("member custody").contains(&index) {
+                            response.commit_certificate = None;
+                            response.lifecycle = PrivateSettlementLifecycleDtoV1::Prepared;
+                        }
+                        norito::json::to_vec(&response)?
                     };
                     Ok(Response::builder()
                         .status(StatusCode::OK)
@@ -4501,6 +4522,13 @@ mod tests {
             assert_eq!(
                 *persisted.lock().expect("all handoffs joined"),
                 BTreeSet::from([0, 1, 2, 3])
+            );
+            // The orphan's holder plus every member that acknowledged its handoff.
+            assert_eq!(
+                *holders.lock().expect("member custody"),
+                (0..4)
+                    .filter(|index| *index == 0 || *index >= rejected_handoffs)
+                    .collect::<BTreeSet<_>>()
             );
             if rejected_handoffs < 2 {
                 // Three exact acknowledgements remain, and the reread finds the QC.
@@ -5251,6 +5279,47 @@ mod tests {
     #[test]
     fn fresh_commit_repairs_a_missed_prepare_handoff_before_collecting_votes() {
         assert_commit_repairs_a_missed_prepare_handoff_v1(false);
+    }
+
+    #[test]
+    fn recovery_returns_a_qc_three_members_hold_without_new_votes() {
+        use ScriptedMemberV1::Aligned;
+        for phase in [
+            PrivateSettlementPhaseV1::Prepare,
+            PrivateSettlementPhaseV1::Commit,
+        ] {
+            let sponsor = client_with_base_url(base_url());
+            let formed = scripted_phase_round_holding_v1(
+                &sponsor,
+                phase,
+                [Aligned; 4],
+                false,
+                Default::default(),
+            );
+            let stored = formed
+                .result
+                .as_ref()
+                .unwrap_or_else(|error| panic!("{phase:?}: {error:#}"))
+                .clone();
+            // Members 0, 1 and 2 hold the QC; member 3 does not.
+            let mut held = formed.held.clone();
+            held[3] = None;
+            assert_eq!(held.iter().flatten().count(), 3);
+            let resumed =
+                scripted_phase_round_holding_v1(&sponsor, phase, [Aligned; 4], true, held.clone());
+            assert_eq!(
+                resumed
+                    .result
+                    .as_ref()
+                    .unwrap_or_else(|error| panic!("{phase:?}: {error:#}")),
+                &stored
+            );
+            // One read of the committee and nothing else: past the leg's own window the
+            // members would refuse a vote or an ordinary handoff.
+            assert_eq!(resumed.count("recover"), 4, "{phase:?}");
+            assert_eq!(resumed.events.len(), 4, "{phase:?}: {:?}", resumed.events);
+            assert_eq!(resumed.held, held, "{phase:?}");
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
