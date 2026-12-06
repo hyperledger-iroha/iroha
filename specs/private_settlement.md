@@ -2077,6 +2077,94 @@ above (process-cut hooks for validators and the sponsor, an abort after partial
 Prepare, and a registered bundle that reaches its expiry height). Until they
 exist and pass, the matrix above is not met.
 
+At the measured revision `447cb721aa` neither real-process harness could
+produce a passing run. They had these defects; each except the last was fixed
+in the harness alone, and the last is open. No validator, SDK, Torii or core
+source changed, and no check, count, acknowledgement comparison, deadline or
+assertion was removed or loosened:
+
+1. The parent created the coordinator runtime root below the default macOS
+   TMPDIR, whose `/var` prefix is a symlink to `/private/var`, and the
+   coordinator child refused the exported root as not canonical, so neither
+   harness could run under that TMPDIR.
+2. The leakage run submitted its carrier with the blocking SDK call from a
+   Tokio blocking-pool thread, which the SDK's guard against blocking calls
+   inside a runtime refuses.
+3. Every route-loss request error counted as a route-control refusal, so
+   another error could pass as controlled loss, and a count mismatch reported
+   neither the counts nor the error kinds.
+4. The route controller was armed on the first validator of the first
+   participant committee, while the loss and hold requests went to that
+   committee's first endpoint in peer-id order, generally another validator.
+5. The restart trial required Commit signer bit 0 to be clear, which holds
+   only when the stopped validator sits at position 0 of its committee roster.
+6. The fault trials requested Commit votes as soon as the sponsor saw its
+   Prepare registration `Applied`, before every voter held the replicated lock
+   that each Commit voter checks in its own State.
+7. The restart trial's finalization fee window also contained the replacement
+   coordinator's re-submitted Prepare registration, which pays its own carrier
+   fee.
+8. The restart trial never checkpointed its post-recovery observer phase, so
+   that phase's coverage could not be met before its deadline.
+9. The leakage run required Torii to refuse an exact retry of the finalized
+   carrier, which the protocol state machine above says Torii acknowledges.
+10. Startup controller readiness read each validator's status once and failed
+    on the typed retryable `status_state_busy` response, which the harness's
+    own startup inventory retries until the startup deadline.
+11. The leakage run located the carrier block with a signed all-dataspace
+    block query from a sponsor that may not read the two restricted
+    dataspaces, and Torii refused it. The block is now read from the sponsor
+    validator's canonical block journal.
+12. The leakage canary inventory hex-decoded the canonical account rendering
+    without removing its `0x` prefix.
+13. Open: the leakage run scans merge-ledger (`merge_ledger/**/*.log`) and
+    WSV-checkpoint (`wsv_checkpoints/**/*.norito`) files. The validator at this
+    revision writes neither and refuses both as retired storage, so the
+    harness's source inventory is empty. Choosing their replacements changes
+    two leakage capture surfaces that the release evidence tooling names, so
+    it is not done here.
+
+Defects 1-4 were found by earlier diagnostic runs and defect 5 by reading.
+Defects 6-8 were found by three fault runs and defects 9-13 by five `left`
+leakage runs of the partly repaired harness, each run stopping at one defect.
+
+Repaired-harness runs on 2026-12-06 (UTC). The test executable was rebuilt in
+release mode, with the measured build's features, from `447cb721aa` plus the
+harness fixes; it is not the measured test executable. Every validator ran the
+measured `iroha3d` executable (SHA-256
+`efd7363e6c7ecde299f984a9353b1f8777b1f7d00b176d14156ab7ad2566a40b`). Runs were
+sequential on one host and used the default per-user macOS TMPDIR
+(`/var/folders/.../T/`, reached through the `/var` to `/private/var` symlink)
+without an override; every test network lived below it.
+
+- Fault harness, N=3: four fresh networks passed all thirteen trials, 52 trials
+  in all: seed 0 with fixes 1-8, and seeds 1, 2 and 3 with fixes 1-12. In each
+  network every route-loss trial refused exactly its configured first 1, 2 or 4
+  of 20 sponsor requests to the armed validator with the controlled-loss
+  response, the other requests passed, and the controller acknowledged 20
+  matched requests with those dropped and passed counts; each hold acknowledged
+  one held request and its release. The restart trial made exact 3-of-4 Commit
+  progress, each signer bitmap naming exactly the three running validators of
+  its committee, and its recovery and finalization windows each charged exactly
+  one carrier fee. Each network reported 0 partial-visible, 0 partial-spendable
+  and 0 aborted private state changes over 34,800 to 36,790 continuous
+  atomicity checks, and an empty crash-recovery list. The three earlier failing
+  fault runs, which found defects 6-8, are not counted.
+
+- Leakage harness, N=3: no run passed. The furthest `left` run scanned seven
+  non-packet source classes (carrier block wire, carrier event, receipt
+  queries, telemetry, continuous atomicity observations, coordinator logs and
+  operator logs) and found no canary, then stopped at defect 13, before the
+  Kura, confidential-DA and restricted audit-source scans and before writing
+  any artifact. No `right` run was made.
+
+These runs show route-loss, hold and restart behaviour on real processes for
+N=3 only. They include no persistence-cut, abort or expiry trial, no other N
+and no seed matrix, no packet capture and no left/right differential, and they
+are not a release qualification: the release runner, the smoke-campaign gate
+and the fault reporter were not run, and the test executable is not the
+measured one.
+
 ### Leakage and performance
 
 Capture Torii, restricted/public P2P, block wire, Kura/merge artifacts,
