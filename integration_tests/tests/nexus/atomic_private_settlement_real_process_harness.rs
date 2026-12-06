@@ -6627,6 +6627,73 @@ fn ensure_route_fault_request_targets_armed_peer(
     Ok(())
 }
 
+/// Ordinary carrier fees one fault trial pays from its Prepare registration through
+/// finalization: the registration and the finalization, and in the restart trial also
+/// the replacement coordinator's re-submitted registration.
+const fn fault_trial_carrier_fees(fault: FreshRouteFaultV1) -> u32 {
+    match fault {
+        FreshRouteFaultV1::RestartRecovery => 3,
+        FreshRouteFaultV1::Loss { .. } | FreshRouteFaultV1::Hold { .. } => 2,
+    }
+}
+
+/// Require exactly `carriers` ordinary carrier fees between two balances.
+fn ensure_exact_private_settlement_carrier_fees(
+    before: &Quantity,
+    after: &Quantity,
+    carriers: u32,
+    context: &str,
+) -> Result<()> {
+    ensure!(carriers > 0, "{context} expects no carrier fee");
+    let fee: Quantity = NEXUS_FEE_PER_PRIVATE_SETTLEMENT_CARRIER
+        .parse()
+        .wrap_err("parse the canonical private-settlement carrier fee")?;
+    let mut expected = fee.clone();
+    for _ in 1..carriers {
+        expected = expected
+            .checked_add(&fee)
+            .map_err(|_| eyre!("{context} expected fee overflows"))?;
+    }
+    let charged = before
+        .checked_sub(after)
+        .map_err(|_| eyre!("{context}: the final balance exceeds the opening balance"))?;
+    ensure!(
+        charged == expected,
+        "{context} charged {charged}, expected exactly {expected} ({carriers} carriers)"
+    );
+    Ok(())
+}
+
+#[test]
+fn fault_trial_net_fee_counts_every_carrier_of_the_trial() {
+    let fee: Quantity = NEXUS_FEE_PER_PRIVATE_SETTLEMENT_CARRIER.parse().unwrap();
+    let opening: Quantity = "1.000".parse().unwrap();
+    let after = |carriers: u32| {
+        let mut balance = opening.clone();
+        for _ in 0..carriers {
+            balance = balance.checked_sub(&fee).unwrap();
+        }
+        balance
+    };
+    let restart = fault_trial_carrier_fees(FreshRouteFaultV1::RestartRecovery);
+    assert_eq!(restart, 3);
+    ensure_exact_private_settlement_carrier_fees(&opening, &after(3), restart, "restart").unwrap();
+    // An unexpected debit in the unmeasured Commit interval fails, as does a missing one.
+    assert!(
+        ensure_exact_private_settlement_carrier_fees(&opening, &after(4), restart, "restart")
+            .is_err()
+    );
+    assert!(
+        ensure_exact_private_settlement_carrier_fees(&opening, &after(2), restart, "restart")
+            .is_err()
+    );
+    assert!(
+        ensure_exact_private_settlement_carrier_fees(&after(1), &opening, restart, "restart")
+            .is_err()
+    );
+    assert!(ensure_exact_private_settlement_carrier_fees(&opening, &opening, 0, "none").is_err());
+}
+
 /// Torii's public code for one route-control loss refusal (HTTP 503).
 const ROUTE_CONTROLLED_LOSS_CODE: &str = "private_settlement_controlled_loss";
 
@@ -8310,6 +8377,17 @@ fn run_fresh_route_fault_trial(
         &fee_before_finalization,
         &fee_after_finalization,
         "fault-trial financial finalization",
+    )?;
+    // The exact windows above leave the Commit interval (and, in the restart trial, the
+    // committee stop and recovery) unmeasured. From the opening balance before the
+    // Prepare registration to the final balance, the trial pays exactly its carriers:
+    // registration and finalization, plus the coordinator's recovery registration in
+    // the restart trial.
+    ensure_exact_private_settlement_carrier_fees(
+        &fee_before_registration,
+        &fee_after_finalization,
+        fault_trial_carrier_fees(fault),
+        "fault-trial opening-to-final balance",
     )?;
     ensure_fault_ledger_unchanged_before_finality(&before, &nonfinalized)?;
     ensure_fault_prepare_lock_planes_full_v1(&before, &nonfinalized, request.participants)?;
