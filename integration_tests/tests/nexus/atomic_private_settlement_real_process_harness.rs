@@ -2961,10 +2961,11 @@ fn leakage_operator_log_records(
 /// original startup deadline, this is a startup observation: as for the startup inventory
 /// (`smoke_inventory_health_v1`), a typed transient status refusal such as
 /// `status_state_busy` while State is being published is retried until that deadline, and
-/// any other error fails at once. Without a deadline the single status read is final.
+/// any other error fails at once, and each status request may use only the startup
+/// budget that remains. Without a deadline the single status read is final.
 fn verify_controller_readiness(
     network: &Network,
-    _runtime: &tokio::runtime::Runtime,
+    runtime: &tokio::runtime::Runtime,
     startup_deadline: Option<Instant>,
 ) -> Result<()> {
     for (peer_index, peer) in network.all_peers().enumerate() {
@@ -2974,26 +2975,45 @@ fn verify_controller_readiness(
             peer.id()
         );
         let client = peer.client();
-        controller_readiness_status_v1(peer_index, startup_deadline, || {
-            client.status().get().map(|_| ())
+        controller_readiness_status_v1(peer_index, startup_deadline, |remaining| {
+            match remaining {
+                None => client.status().get().map(|_| ()),
+                // As in the startup inventory, the request is bounded by the original
+                // startup budget that remains.
+                Some(remaining) => runtime
+                    .block_on(async {
+                        tokio::time::timeout(remaining, client.client().status().get())
+                            .await
+                            .unwrap_or(Err(iroha::Error::Timeout {
+                                operation: "diagnostic.status",
+                            }))
+                    })
+                    .map(|_| ()),
+            }
         })?;
     }
     // Exact acknowledgements are required after each real route request by its scenario.
     Ok(())
 }
 
+/// `status` receives the startup budget that remains for its request, or `None` for
+/// the final single read.
 fn controller_readiness_status_v1(
     peer_index: usize,
     startup_deadline: Option<Instant>,
-    mut status: impl FnMut() -> std::result::Result<(), iroha::Error>,
+    mut status: impl FnMut(Option<Duration>) -> std::result::Result<(), iroha::Error>,
 ) -> Result<()> {
     let Some(deadline) = startup_deadline else {
-        return status().map_err(eyre::Report::from);
+        return status(None).map_err(eyre::Report::from);
     };
     smoke_inventory_health_v1(
         peer_index,
         SmokeInventoryReadinessV1::StartupUntil(deadline),
-        |_| Ok(status()),
+        |remaining| {
+            let remaining =
+                remaining.ok_or_else(|| eyre!("startup readiness lacks its remaining budget"))?;
+            Ok(status(Some(remaining)))
+        },
     )
 }
 
@@ -3003,38 +3023,62 @@ fn controller_readiness_retries_only_typed_transient_status_before_the_startup_d
         reason: Some(iroha::StatusFailureReason::StateBusy),
         retry_after: None,
     };
+    let budget = Duration::from_secs(5);
     let mut polls = 0;
-    controller_readiness_status_v1(4, Some(Instant::now() + Duration::from_secs(5)), || {
+    let mut budgets = Vec::new();
+    controller_readiness_status_v1(4, Some(Instant::now() + budget), |remaining| {
+        budgets.push(remaining);
         polls += 1;
         if polls == 1 { Err(busy()) } else { Ok(()) }
     })
     .unwrap();
     assert_eq!(polls, 2);
+    // Each request receives only the startup budget that remains.
+    assert!(
+        budgets
+            .iter()
+            .all(|remaining| remaining.is_some_and(|value| !value.is_zero() && value <= budget))
+    );
+    assert!(budgets[1] <= budgets[0]);
 
     let mut polls = 0;
-    let error =
-        controller_readiness_status_v1(4, Some(Instant::now() + Duration::from_secs(5)), || {
-            polls += 1;
-            Err(iroha::Error::StatusUnavailable {
-                reason: Some(iroha::StatusFailureReason::JournalMismatch),
-                retry_after: None,
-            })
+    let error = controller_readiness_status_v1(4, Some(Instant::now() + budget), |_| {
+        polls += 1;
+        Err(iroha::Error::StatusUnavailable {
+            reason: Some(iroha::StatusFailureReason::JournalMismatch),
+            retry_after: None,
         })
-        .unwrap_err();
+    })
+    .unwrap_err();
     assert_eq!(polls, 1);
     assert!(format!("{error:?}").contains("startup status failed permanently"));
 
     let error = controller_readiness_status_v1(
         4,
         Some(Instant::now() + Duration::from_millis(300)),
-        || Err(busy()),
+        |_| Err(busy()),
+    )
+    .unwrap_err();
+    assert!(format!("{error:?}").contains("exceeded the original startup deadline"));
+
+    // A request that overruns the remaining budget times out and cannot pass late.
+    let error = controller_readiness_status_v1(
+        4,
+        Some(Instant::now() + Duration::from_millis(300)),
+        |remaining| {
+            std::thread::sleep(remaining.unwrap());
+            Err(iroha::Error::Timeout {
+                operation: "diagnostic.status",
+            })
+        },
     )
     .unwrap_err();
     assert!(format!("{error:?}").contains("exceeded the original startup deadline"));
 
     let mut polls = 0;
     assert!(
-        controller_readiness_status_v1(4, None, || {
+        controller_readiness_status_v1(4, None, |remaining| {
+            assert_eq!(remaining, None);
             polls += 1;
             Err(busy())
         })
