@@ -67,7 +67,9 @@ impl PrivateSettlementRequest {
     /// `max_carrier_bytes` bounds the canonical signed frame of every carrier, Register
     /// included; no larger protocol ceiling is silently substituted. When the active
     /// governed Register limit is smaller than the local allowance, use
-    /// [`Self::with_register_limit`] so Finalize and Abort keep the allowance. Endpoints
+    /// [`Self::with_register_limit`] so Finalize and Abort keep the allowance. Passing
+    /// that governed limit here instead also holds Finalize and Abort to it, so it can
+    /// refuse the cleanup that admission accepts under the fixed cleanup frame. Endpoints
     /// may be updated on resume; original authority and all cryptographic/material
     /// bindings remain fixed.
     /// # Errors

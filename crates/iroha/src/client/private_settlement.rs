@@ -733,9 +733,10 @@ fn exact_private_settlement_carrier_v1(
 /// cleanup frame for Finalize and Abort. The Register builder and the durable
 /// workflow apply it to the actual signed bytes after the signer returns them,
 /// before returning or journaling them, and the workflow again before dispatch.
-/// The SDK therefore returns, journals or sends only carriers within this size
-/// rule; it says nothing about admission's other checks. A measurement failure
-/// is a refusal.
+/// These two paths therefore return, journal or send only carriers within this
+/// size rule, which says nothing about admission's other checks.
+/// `Client::submit_private_settlement_bundle_v1` sends the carrier it is given
+/// without this check. A measurement failure is a refusal.
 fn carrier_within_admission_limit_v1(
     transaction: &SignedTransaction,
     wire_bytes: usize,
@@ -2071,8 +2072,9 @@ impl Client {
     /// Fails before any request for a client that is not the manifest sponsor
     /// or unless the endpoints are four distinct valid committee bases, checked
     /// locally; the caller supplies them in authenticated roster order. Then
-    /// fails only with fewer than three valid endpoint responses, with an
-    /// observed typed admission refusal when there is one. A reply for another
+    /// fails only when a local request worker cannot be started or joined, or
+    /// with fewer than three valid endpoint responses, with an observed typed
+    /// admission refusal when there is one. A reply for another
     /// bundle or leg, or one carrying a certificate that fails validation, is
     /// excluded rather than failing the read, so one malformed reply beside
     /// three valid ones is tolerated.
@@ -2104,9 +2106,10 @@ impl Client {
     /// one the barrier's catalog assigns to this leg, for a client that is not
     /// the manifest sponsor, or unless the endpoints are four distinct valid
     /// committee bases, checked locally; the caller supplies them in
-    /// authenticated roster order. Then fails only with fewer than three valid
-    /// endpoint responses, with an observed typed admission refusal when there
-    /// is one. A reply with malformed evidence, a certificate that fails
+    /// authenticated roster order. Then fails only when a local request worker
+    /// cannot be started or joined, or with fewer than three valid endpoint
+    /// responses, with an observed typed admission refusal when there is one.
+    /// A reply with malformed evidence, a certificate that fails
     /// validation, or a Prepare QC whose certified statement differs from the
     /// barrier's is excluded rather than failing the read, so one such reply
     /// beside three valid ones is tolerated.

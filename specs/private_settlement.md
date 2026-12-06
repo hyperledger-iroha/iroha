@@ -1084,12 +1084,15 @@ With the original availability-complete manifest and either an unsigned
 Register or its authenticated rejection, finality must reach **strictly past**
 `h_e` before the sponsor can select Expired. A signed Register of unknown
 outcome also permits Expired strictly past `h_e`, where no Finalize can
-execute. The SDK neither builds nor signs a Register once its locally
-authenticated height leaves fewer than the two inclusion heights admission
-requires before `h_e`. A Register built and journaled before then and resumed
-after it is checked again at signing, so it gains no identity. A stale local
-height can only under-report; a Register signed then stays subject to the
-unknown-outcome rule above. Only
+execute. The durable workflow (`AccountClient::private_settlement` or
+`settlement_with_evidence`, which the one-call wallet uses) neither builds nor
+signs a Register once its locally authenticated height leaves fewer than the two
+inclusion heights admission requires at or before `h_e`. A Register built and
+journaled before then and resumed after it is checked again at signing, so it
+gains no identity. A stale local height can only under-report; a Register signed
+then stays subject to the unknown-outcome rule above. The low-level Register
+builder (`build_private_settlement_prepare_registration_request_v1`) has no
+finality cursor and applies no height check. Only
 successful Abort execution verified under
 global finality releases the original reservations. A settled bundle returns
 its authenticated settlement. The block-start sweep, a height, a missing receipt
@@ -1553,12 +1556,15 @@ V1 wire-to-frame conversion is applied once. The SDK Register builder and the
 durable workflow signer apply the same frame and reservation rule to the actual
 signed bytes, after the signer returns them and before they return or journal a
 signed carrier; a refusal there leaves no identity. The durable workflow keeps the
-caller's local allowance separate from the governed Register limit: Register is
-held to the smaller of the two, reservation included, while Finalize and Abort
-are held to the fixed cleanup frame within the allowance, at payload checking,
-signing and dispatch. A small governed Register limit therefore cannot refuse the
-Expired Abort of a never-registered bundle. Native preparation supplies both
-limits. Native carriers allow at most sixteen
+caller's local allowance separate from the governed Register limit. Its phase
+limit is the smaller of the two for Register, and the fixed cleanup frame within
+the allowance for Finalize and Abort. When it builds a payload, and again before
+signing and before dispatch, it compares the canonical instruction encoding with
+the phase limit. After the signer returns, and again before dispatch, it compares
+the canonical signed frame with the phase limit and, for Register only, also the
+reserved Finalize/Abort continuation; the reservation is not checked before
+signing. A small governed Register limit therefore cannot refuse the Expired
+Abort of a never-registered bundle. Native preparation supplies both limits. Native carriers allow at most sixteen
 actual signers, while retaining the complete original nonsigning account roster.
 Current signature authentication and revocation still apply. While the same
 authenticated World cut contains staged private-settlement locks, generic
