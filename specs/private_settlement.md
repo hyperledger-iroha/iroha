@@ -1066,6 +1066,12 @@ read can fail the same way after the leg's votes and handoff, and sibling legs
 proceed concurrently meanwhile. The two-refusal rule belongs to the read-only
 Prepare probe alone: with two refusals and fewer than three bound replies it
 returns the preferred refusal.
+A Commit vote pass whose shortfall the members answering the uniform phase
+rejection could close, as voters whose State has not yet applied the Register
+answer, is collected again within the caller's `observation_timeout`; step 6
+of the lifecycle states the condition, the bounds and what the call returns
+when they end the wait. The SDK does not repeat a Prepare vote pass within a
+call.
 Recovery to a replica missing the original provisional material is still being
 qualified. The new SDK tests use
 synthetic outputs with real certificates; genuine localnet integration remains an
@@ -1278,6 +1284,34 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    store still requires its own staged record, the expected body, a valid
    aggregate signature, a height at most the expiry and no conflicting
    certificate. The repair creates no vote.
+   A voter checks the registered lock set in its own State at its own
+   authoritative height, so the sponsor's verified `Applied` Register does not
+   mean that every voter's State has applied it yet. A voter that has not
+   refuses the Commit vote with the uniform `400
+   private_settlement_phase_rejected`, the same answer as for every other Commit
+   refusal, including one past that member's Commit deadline. Two such voters in
+   one committee leave fewer than three votes. The prepared SDK operation, and
+   the one-call wallet that runs it, therefore collect Commit again when the
+   error that decides a collection (the first failed leg's, in leg order) is a
+   vote shortfall in which no typed admission refusal was observed and the
+   leg's verified votes plus its members that answered the uniform rejection
+   reach three. Before each repeat they wait one `poll_interval` of the caller's
+   `WorkflowRunOptions`, and each repeat reuses every leg already verified for
+   the round. No repeat starts later than `observation_timeout` after the
+   call's first such collection started, a call repeats at most 64 times, and
+   it stops once its locally authenticated height leaves no Finalize inclusion
+   height (`height + 1 > expiry`). That check reads no proof, so a stale local
+   height can leave a repeat allowed but never stops one early. With the default
+   30 s and 500 ms at most 60 repeats start. The rejection names no cause, so a
+   leg refused for good is collected again until the same bounds end the call.
+   The call then returns the last collection's
+   `PrivateSettlementPhaseQuorumError`, whose `phase_rejected_roster_indices`
+   names the refusing roster positions; any other failure ends the wait with its
+   own error. The call journals nothing for the failure and sends no Abort, and
+   a later call resumes the journaled Commit round. A refusal is never counted as
+   a vote, and the voter's check is unchanged. Signing a repeated Commit vote
+   reads the voter's restricted journal and does not mutate its WSV; a repeated
+   repair hands the same registered Prepare QC to a member that reported none.
 7. The sponsor signs and submits one carrier containing exactly one
    `FinalizeAtomicPrivateSettlementV1` instruction. The carrier binds the
    sponsor and exact public fee intent and carries the complete certified
@@ -1364,6 +1398,10 @@ after their initial read reached three bound answers, they request votes and,
 when the vote pass succeeds, redistribute. Once that leg's Commit window has
 closed the vote pass fails, so a direct bundle call can fail where the wallet's
 continuation succeeds.
+The wallet collects a Commit vote pass again, within the bounds of step 6, when
+the members that answered the uniform phase rejection could close its shortfall.
+The standalone collectors and the direct bundle call make one pass and return
+its error.
 The wallet keeps, in memory, the certificate of every leg that it accepted as
 complete for the current round of Prepare or Commit (one or two valid holder
 reports of a Prepare QC do not complete a leg), bound to that round's identity
