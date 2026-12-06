@@ -414,6 +414,23 @@ fn assert_reserved(wallet: &FilePrivateSettlementWallet) {
         && !row.input_ids.is_empty()));
 }
 
+// An Abort scenario authorizes no settlement: no captured carrier is a Finalize and no
+// member was asked for a Commit vote. The shared ledger accepts both for the settling tests.
+fn assert_no_settlement(ledger: &Ledger) {
+    assert!(
+        ledger.carriers.iter().all(|carrier| !carrier.finalize),
+        "no Finalize is authorized"
+    );
+    assert!(
+        ledger
+            .committees
+            .requests
+            .iter()
+            .all(|(stage, _, _)| *stage != "commit-vote"),
+        "no Commit vote is authorized"
+    );
+}
+
 fn assert_released(wallet: &FilePrivateSettlementWallet) {
     let rows = wallet.load().unwrap().0.reservations;
     assert_eq!(rows.len(), 2);
@@ -512,6 +529,11 @@ async fn native_close_out(scenario: Scenario) {
         let mut ledger = transport.0.lock().unwrap();
         assert_eq!(ledger.carriers.len(), 1);
         assert_eq!(ledger.carriers[0].reason, None);
+        assert!(
+            !ledger.carriers[0].finalize,
+            "the first carrier is the Register"
+        );
+        assert_no_settlement(&ledger);
         ledger.hide_latest = false;
         if scenario == Scenario::DelayedOrdinary {
             ledger.advance_to(EXPIRY - 1);
@@ -613,5 +635,6 @@ async fn native_close_out(scenario: Scenario) {
         expected.0
     );
     assert_eq!(transport.0.lock().unwrap().carriers.len(), expected.1);
+    assert_no_settlement(&transport.0.lock().unwrap());
     assert_eq!(std::fs::read(&state).unwrap(), bytes);
 }
