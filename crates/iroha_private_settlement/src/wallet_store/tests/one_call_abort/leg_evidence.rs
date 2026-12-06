@@ -116,6 +116,11 @@ impl Native {
     /// Prepare: leg 0's QC reaches members 0 to 2, and member 2 will report it only once, so
     /// two honest holders remain. Commit: leg 0's QC reaches member 0 alone, which will report
     /// it only once. Returns the number of leg-0 holders and leg 0's QC.
+    ///
+    /// This run is a public call of the same one-call operation as the calls after it. For
+    /// Prepare its collector completes leg 0 (three acknowledgements) before leg 1's handoff
+    /// fails, so this run already keeps leg 0. For Commit leg 0's collector fails (one
+    /// acknowledgement), so the next probe is the first call to verify leg 0.
     async fn withhold_a_completed_leg(
         &self,
         phase: PrivateSettlementPhaseV1,
@@ -228,6 +233,8 @@ fn stages(phase: PrivateSettlementPhaseV1) -> (&'static str, &'static str) {
     }
 }
 
+/// A public `recover()` and then `run()` on the same one-call handle reuse leg 0 as verified by
+/// an earlier call: the withholding run for Prepare, the recovery for Commit.
 async fn recover_then_run(phase: PrivateSettlementPhaseV1) {
     let native = Native::prepared().await;
     let withheld = native.withhold_a_completed_leg(phase).await;
@@ -249,8 +256,8 @@ async fn recover_then_run(phase: PrivateSettlementPhaseV1) {
     let settled = match native.operation.run(&native.options).await {
         Ok(settled) => settled,
         Err(error) => panic!(
-            "{phase:?}: run after recover on one one-call handle must keep the leg the \
-             recovery verified: {error:?}"
+            "{phase:?}: run after recover on one one-call handle must keep the leg an \
+             earlier call verified: {error:?}"
         ),
     };
     native.assert_withheld_leg_settled(phase, &settled, before, (withheld.0, &withheld.1));
@@ -283,12 +290,12 @@ async fn retry_after_a_sibling_failed(phase: PrivateSettlementPhaseV1) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn native_recover_then_run_keeps_a_prepare_leg_the_recovery_verified() {
+async fn native_recover_then_run_keeps_a_prepare_leg_an_earlier_call_verified() {
     recover_then_run(PrivateSettlementPhaseV1::Prepare).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn native_recover_then_run_keeps_a_commit_leg_the_recovery_verified() {
+async fn native_recover_then_run_keeps_a_commit_leg_an_earlier_call_verified() {
     recover_then_run(PrivateSettlementPhaseV1::Commit).await;
 }
 
