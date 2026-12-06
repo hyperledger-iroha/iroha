@@ -976,27 +976,36 @@ mod governed_sidecar_store_config_tests {
     fn late_prepare_certificate_handoff_is_only_a_registered_repair_in_the_commit_window() {
         use PhaseCertificateHandoffV1::{Ordinary, RegisteredPrepareRepair};
         let (prepare_deadline, commit_deadline) = (20, 30);
-        for (phase, height, expected) in [
-            (PrivateSettlementPhaseV1::Prepare, 20, Some(Ordinary)),
+        // The vote column is the vote routes' rule: no Prepare vote after the
+        // Prepare deadline, although the registered Prepare QC is still handed off.
+        for (phase, height, expected, vote) in [
+            (PrivateSettlementPhaseV1::Prepare, 20, Some(Ordinary), true),
             (
                 PrivateSettlementPhaseV1::Prepare,
                 21,
                 Some(RegisteredPrepareRepair),
+                false,
             ),
             (
                 PrivateSettlementPhaseV1::Prepare,
                 30,
                 Some(RegisteredPrepareRepair),
+                false,
             ),
-            (PrivateSettlementPhaseV1::Prepare, 31, None),
-            (PrivateSettlementPhaseV1::Commit, 20, Some(Ordinary)),
-            (PrivateSettlementPhaseV1::Commit, 30, Some(Ordinary)),
-            (PrivateSettlementPhaseV1::Commit, 31, None),
+            (PrivateSettlementPhaseV1::Prepare, 31, None, false),
+            (PrivateSettlementPhaseV1::Commit, 20, Some(Ordinary), true),
+            (PrivateSettlementPhaseV1::Commit, 30, Some(Ordinary), true),
+            (PrivateSettlementPhaseV1::Commit, 31, None, false),
         ] {
             assert_eq!(
                 phase_certificate_handoff_v1(phase, height, prepare_deadline, commit_deadline),
                 expected,
                 "{phase:?} certificate at height {height}"
+            );
+            assert_eq!(
+                phase_request_within_deadline_v1(phase, height, prepare_deadline, commit_deadline),
+                vote,
+                "{phase:?} vote at height {height}"
             );
         }
     }
@@ -2091,14 +2100,32 @@ fn validate_phase_deadline(
 ) -> Result<(), Response> {
     let (prepare_deadline, commit_deadline) =
         phase_deadlines(app, store, payload_digest, authoritative_height)?;
-    let deadline = match phase {
-        PrivateSettlementPhaseV1::Prepare => prepare_deadline,
-        PrivateSettlementPhaseV1::Commit => commit_deadline,
-    };
-    if authoritative_height > deadline {
+    if !phase_request_within_deadline_v1(
+        phase,
+        authoritative_height,
+        prepare_deadline,
+        commit_deadline,
+    ) {
         return Err(map_phase_error(PrivateSettlementPhaseErrorV1));
     }
     Ok(())
+}
+
+/// Whether a vote of `phase` at `height` is inside that phase's own deadline.
+///
+/// Votes never extend past their own phase: a Prepare vote closes at the
+/// Prepare deadline even while [`phase_certificate_handoff_v1`] still admits
+/// the registered Prepare QC as a repair.
+const fn phase_request_within_deadline_v1(
+    phase: PrivateSettlementPhaseV1,
+    height: u64,
+    prepare_deadline: u64,
+    commit_deadline: u64,
+) -> bool {
+    match phase {
+        PrivateSettlementPhaseV1::Prepare => height <= prepare_deadline,
+        PrivateSettlementPhaseV1::Commit => height <= commit_deadline,
+    }
 }
 
 /// Run the phase request policy and [`validate_phase_deadline`] as one
@@ -4667,6 +4694,168 @@ mod tests {
             phase_refusal_code(refusal).await,
             "private_settlement_invalid_request",
             "a certified manifest passes the phase gate"
+        );
+    }
+
+    /// The certificate handoff through the actual handler, its extractors and its
+    /// first admitted job, as far as a store without a staged leg reaches: each
+    /// refusal keeps its code and position, and none writes a record.
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn phase_certificate_handler_refuses_in_order_without_mutation() {
+        use std::num::NonZeroU32;
+        use tower::ServiceExt as _;
+
+        let (_chain, app, material, certified, height) = phase_manifest_stage_fixture();
+        let directory = tempfile::tempdir().expect("temporary sidecar directory");
+        let store = Arc::new(
+            PrivateSettlementFileSidecarStoreV1::open(
+                directory.path().join("restricted-sidecars"),
+                PrivateSettlementSidecarStoreConfigV1::new(4, 1024 * 1024)
+                    .expect("bounded sidecar configuration"),
+            )
+            .expect("open empty sidecar store"),
+        );
+        let runtime = PrivateSettlementToriiRuntimeV1 {
+            store: Some(Arc::clone(&store)),
+            availability_signer: None,
+            phase_signer: Some(Arc::new(
+                PrivateSettlementPhaseSignerV1::new(KeyPair::from_seed(
+                    vec![0x42; 32],
+                    Algorithm::BlsNormal,
+                ))
+                .expect("BLS phase signer"),
+            )),
+            admission: PrivateSettlementRequestAdmissionV1::new(
+                &iroha_config::parameters::actual::NexusAtomicPrivateSettlement {
+                    max_inflight_requests_per_account: NonZeroU32::MIN,
+                    ..iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default()
+                },
+            ),
+        };
+        let sponsor_key = KeyPair::from_seed(vec![0xD5; 32], Algorithm::Ed25519);
+        let sponsor = AccountId::new(sponsor_key.public_key().clone());
+        assert_eq!(certified.sponsor, sponsor, "the fixture's sponsor");
+        let stranger_key = KeyPair::from_seed(vec![0xD6; 32], Algorithm::Ed25519);
+        let stranger = AccountId::new(stranger_key.public_key().clone());
+        let leg = &certified.legs[0];
+        let payload_digest = leg.payload_digest;
+        let request = |manifest: &AtomicPrivateSettlementV1, phase| {
+            iroha_torii_shared::private_settlement_api::PrivateSettlementPhaseCertificateRequestV1 {
+                manifest: manifest.clone(),
+                payload_digest,
+                certificate: iroha_data_model::nexus::PrivateSettlementPhaseCertificateV1 {
+                    body: iroha_data_model::nexus::PrivateSettlementPhaseBodyV1 {
+                        network_id: manifest.network_id,
+                        bundle_id: manifest.bundle_id,
+                        manifest_digest: Hash::new(b"manifest"),
+                        leg_ordinal: leg.ordinal,
+                        route: leg.route.clone(),
+                        delta_digest: leg.delta_digest,
+                        authority_digest: Hash::new(b"authority"),
+                        prepared_bundle_digest: Hash::new(b"prepared bundle"),
+                        phase,
+                        authority_context_height: manifest.authority_context_height,
+                        expiry_height: manifest.expiry_height,
+                    },
+                    authority_catalog_index: 0,
+                    signers_bitmap: 0b0111,
+                    aggregate_signature: vec![0; 96],
+                },
+            }
+        };
+        let post = |account: &AccountId,
+                    key: &KeyPair,
+                    request: &iroha_torii_shared::private_settlement_api::PrivateSettlementPhaseCertificateRequestV1| {
+            let router = axum::Router::new()
+                .route("/certificate", axum::routing::post(handler_phase_certificate))
+                .layer(Extension(runtime.clone()))
+                .layer(Extension(VerifiedCanonicalRequest {
+                    account: account.clone(),
+                    signer: key.public_key().clone(),
+                    verified_signers: vec![key.public_key().clone()],
+                    offchain_signing_key: false,
+                }))
+                .with_state(app.clone());
+            let http = axum::http::Request::post("/certificate")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    norito::json::to_vec(request).expect("request JSON"),
+                ))
+                .expect("request");
+            async move { router.oneshot(http).await.expect("actual handler") }
+        };
+        let unwritten = || {
+            assert!(
+                store.public_status(payload_digest, height).is_err(),
+                "no refusal writes a local record"
+            );
+        };
+        let prepare = request(&certified, PrivateSettlementPhaseV1::Prepare);
+
+        // The sponsor check runs before any admitted job.
+        let refusal = post(&stranger, &stranger_key, &prepare).await;
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            phase_refusal_code(refusal).await,
+            "private_settlement_sponsor_required"
+        );
+        unwritten();
+
+        // Job (a) is admitted on the sponsor's account pool and sheds with its typed
+        // code while that pool is full.
+        let held = runtime
+            .admission
+            .admit(PrivateSettlementPrincipalV1::Account(&sponsor))
+            .expect("hold the sponsor's only account permit");
+        let shed = post(&sponsor, &sponsor_key, &prepare).await;
+        assert_eq!(shed.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            shed.headers().get(axum::http::header::RETRY_AFTER),
+            Some(&axum::http::HeaderValue::from_static("1"))
+        );
+        assert_eq!(
+            phase_refusal_code(shed).await,
+            "private_settlement_account_busy"
+        );
+        drop(held);
+        unwritten();
+
+        // Inside job (a), the Certified manifest policy precedes the classification.
+        let provisional = post(
+            &sponsor,
+            &sponsor_key,
+            &request(&material.manifest, PrivateSettlementPhaseV1::Prepare),
+        )
+        .await;
+        assert_eq!(provisional.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            phase_refusal_code(provisional).await,
+            "private_settlement_phase_rejected"
+        );
+        unwritten();
+
+        // A certified manifest reaches the classification, which needs this member's
+        // record for the deadlines; without it both phases are the phase refusal.
+        for phase in [
+            PrivateSettlementPhaseV1::Prepare,
+            PrivateSettlementPhaseV1::Commit,
+        ] {
+            let refusal = post(&sponsor, &sponsor_key, &request(&certified, phase)).await;
+            assert_eq!(refusal.status(), StatusCode::BAD_REQUEST, "{phase:?}");
+            assert_eq!(
+                phase_refusal_code(refusal).await,
+                "private_settlement_phase_rejected",
+                "{phase:?}"
+            );
+            unwritten();
+        }
+        assert!(
+            runtime
+                .admission
+                .admit(PrivateSettlementPrincipalV1::Account(&sponsor))
+                .is_ok(),
+            "every admitted job returned its permit"
         );
     }
 
