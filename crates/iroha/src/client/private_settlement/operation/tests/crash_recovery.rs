@@ -30,8 +30,12 @@ pub(super) struct Sidecars {
     records: Mutex<BTreeMap<(usize, usize), Record>>,
     // Requests that never reach a member: the coordinator stopped before sending them.
     cut: Mutex<BTreeSet<(&'static str, usize)>>,
+    // As `cut`, for one leg only: (stage, leg, member).
+    leg_cut: Mutex<BTreeSet<(&'static str, usize, usize)>>,
     // Members whose Torii refuses every sponsor request with typed admission.
     busy: Mutex<BTreeSet<usize>>,
+    // Routes whose window has passed for one leg: every member rejects (stage, leg).
+    closed: Mutex<BTreeSet<(&'static str, usize)>>,
     // Members retaining different material under this leg's identity.
     conflicting: Mutex<BTreeSet<usize>>,
     // Every request a member was sent, delivered or not: (stage, leg, member).
@@ -78,7 +82,9 @@ impl Sidecars {
             hosts,
             records: Mutex::new(BTreeMap::new()),
             cut: Mutex::new(BTreeSet::new()),
+            leg_cut: Mutex::new(BTreeSet::new()),
             busy: Mutex::new(BTreeSet::new()),
+            closed: Mutex::new(BTreeSet::new()),
             conflicting: Mutex::new(BTreeSet::new()),
             requests: Mutex::new(Vec::new()),
             retired: AtomicBool::new(false),
@@ -103,8 +109,16 @@ impl Sidecars {
             .extend(members.map(|member| (stage, member)));
     }
 
+    fn cut_leg(&self, stage: &'static str, leg: usize, members: std::ops::Range<usize>) {
+        self.leg_cut
+            .lock()
+            .unwrap()
+            .extend(members.map(|member| (stage, leg, member)));
+    }
+
     fn restore(&self) {
         self.cut.lock().unwrap().clear();
+        self.leg_cut.lock().unwrap().clear();
     }
 
     fn uncut(&self, stage: &'static str, member: usize) {
@@ -244,7 +258,9 @@ impl Sidecars {
             panic!("unexpected committee request {path}")
         };
         self.requests.lock().unwrap().push((stage, leg, member));
-        if self.cut.lock().unwrap().contains(&(stage, member)) {
+        if self.cut.lock().unwrap().contains(&(stage, member))
+            || self.leg_cut.lock().unwrap().contains(&(stage, leg, member))
+        {
             return Err(eyre!(
                 "simulated coordinator stop: the request never arrived"
             ));
@@ -257,6 +273,9 @@ impl Sidecars {
         }
         if self.retired.load(Ordering::Relaxed) {
             return unavailable();
+        }
+        if self.closed.lock().unwrap().contains(&(stage, leg)) {
+            return rejected();
         }
         let material = &self.request.0.materials[leg];
         let payload_digest = material.payload_digest()?;
@@ -808,6 +827,75 @@ async fn private_settlement_prepare_resumes_while_one_member_keeps_refusing_admi
                 .all(|stage| asked.contains(stage)),
             "leg {leg}: {asked:?}"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_prepare_resume_reuses_a_completed_leg_after_its_window_closed() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    // Leg 0 completes Prepare on all four members; the coordinator stops before any leg-1
+    // QC handoff arrives.
+    sidecars.cut_leg("prepare-handoff", 1, 0..4);
+    assert!(open().run(&interrupted_options()).await.is_err());
+    assert!(!open().load().unwrap().unwrap().steps[PREPARE].is_done());
+    let records = sidecars.records();
+    let completed = records[&(0, 0)]
+        .prepare
+        .clone()
+        .expect("leg 0 holds its QC");
+    for member in 0..4 {
+        assert_eq!(records[&(0, member)].prepare.as_ref(), Some(&completed));
+        assert!(records[&(1, member)].prepared);
+        assert!(records[&(1, member)].prepare.is_none());
+    }
+    sidecars.restore();
+    // Leg 0 was stored first, so its Prepare window closes first: its members now reject
+    // Prepare votes and ordinary Prepare QC handoffs. Leg 1's window is still open.
+    sidecars
+        .closed
+        .lock()
+        .unwrap()
+        .extend([("prepare-vote", 0), ("prepare-handoff", 0)]);
+    let before = sidecars.request_count();
+    let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+        Ok(settled) => settled,
+        Err(error) => panic!("the completed leg must not block its pending sibling: {error:?}"),
+    };
+    assert_eq!(
+        settled
+            .outcome
+            .settled_receipt()
+            .expect("verified settlement")
+            .receipt()
+            .finalized_height,
+        3
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    // In Prepare the completed committee is only read: no promotion, vote or handoff.
+    let completed_committee = sidecars.leg_stages_from(before, 0);
+    assert!(
+        completed_committee
+            .iter()
+            .all(|(stage, _)| ["recover", "commit-vote", "commit-handoff"].contains(stage)),
+        "{completed_committee:?}"
+    );
+    let pending_committee = sidecars.leg_stages_from(before, 1);
+    assert!(
+        ["promotion", "prepare-vote", "prepare-handoff"]
+            .iter()
+            .all(|stage| pending_committee.iter().any(|(sent, _)| sent == stage)),
+        "{pending_committee:?}"
+    );
+    let records = sidecars.records();
+    let certified = records[&(1, 0)]
+        .prepare
+        .clone()
+        .expect("leg 1 completes Prepare");
+    for member in 0..4 {
+        assert_eq!(records[&(0, member)].prepare.as_ref(), Some(&completed));
+        assert_eq!(records[&(1, member)].prepare.as_ref(), Some(&certified));
+        assert!(records[&(0, member)].commit.is_some());
+        assert!(records[&(1, member)].commit.is_some());
     }
 }
 

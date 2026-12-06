@@ -2115,11 +2115,13 @@ impl Client {
     ///
     /// This is the restart-safe counterpart to
     /// [`Self::certify_private_settlement_prepare_v1`]. All four recovery reads
-    /// must reach quorum before fresh votes are allowed. A certificate orphaned
-    /// by an interrupted prior handoff, even on a single member, is reused and
-    /// redistributed, while another valid signer subset over the same body
-    /// remains logically equivalent. The result is returned only after three
-    /// distinct members report the certificate durably held.
+    /// must reach quorum before fresh votes are allowed. A certificate that
+    /// three distinct members already report holding is returned from that
+    /// read, without new votes or handoffs. A certificate orphaned by an
+    /// interrupted prior handoff on fewer members is reused and redistributed,
+    /// while another valid signer subset over the same body remains logically
+    /// equivalent. The result is returned only after three distinct members
+    /// report the certificate durably held.
     ///
     /// # Errors
     ///
@@ -2133,7 +2135,7 @@ impl Client {
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseCertificateV1> {
         validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
-        let recovered = self
+        let custody = self
             .recover_private_settlement_phase_certificate_v1(
                 committee_endpoints,
                 manifest,
@@ -2141,14 +2143,20 @@ impl Client {
                 authority,
                 PrivateSettlementPhaseRecoveryV1::Prepare,
             )?
-            .require_answer_quorum()?
-            .certificate;
+            .require_answer_quorum()?;
+        // Three members already report an equivalent QC, so Prepare is complete for
+        // this leg. No vote is requested: this leg's Prepare route may be closed by now.
+        if custody.holders >= usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1)
+            && let Some(complete) = custody.certificate
+        {
+            return Ok(complete);
+        }
         self.certify_private_settlement_prepare_with_recovered_v1(
             committee_endpoints,
             manifest,
             payload_digest,
             authority,
-            recovered,
+            custody.certificate,
             true,
         )
     }
@@ -3106,6 +3114,19 @@ impl Client {
         certificates: &[PrivateSettlementSidecarAvailabilityV1],
         committee_endpoints: &[Vec<Url>],
     ) -> Result<Vec<PrivateSettlementLegUploadResponseV1>> {
+        let legs = (0..materials.len()).collect::<Vec<_>>();
+        self.promote_selected_legs_v1(materials, certificates, committee_endpoints, &legs)
+    }
+
+    /// Promote only the listed legs, in the order given. The final manifest and every
+    /// leg's endpoint list are still checked over the whole bundle before any request.
+    fn promote_selected_legs_v1(
+        &self,
+        materials: &[PrivateSettlementProvisionalLegMaterialV1],
+        certificates: &[PrivateSettlementSidecarAvailabilityV1],
+        committee_endpoints: &[Vec<Url>],
+        legs: &[usize],
+    ) -> Result<Vec<PrivateSettlementLegUploadResponseV1>> {
         let final_manifest =
             private_settlement_manifest_with_availability_v1(materials, certificates)?;
         validate_private_settlement_sponsor_context_v1(
@@ -3127,9 +3148,13 @@ impl Client {
                 ));
             }
         }
+        if legs.iter().any(|leg| *leg >= materials.len()) {
+            return Err(eyre!("private-settlement promotion names no such leg"));
+        }
         // Each leg promotes to its own committee; legs overlap within the bounded leg
         // fan-out, and every started leg joins before any acknowledgement is returned.
-        let acknowledged = collect_private_settlement_legs_v1(materials.len(), |leg| {
+        let acknowledged = collect_private_settlement_legs_v1(legs.len(), |selected| {
+            let leg = legs[selected];
             let (material, certificate, endpoints) = (
                 &materials[leg],
                 &certificates[leg],
@@ -4087,7 +4112,9 @@ mod tests {
     fn prepare_vote_fanout_preserves_quorum_rejection_and_durable_recovery() {
         // Each case uses the real request/response validation and BLS signatures
         // through the existing client-owned mock transport, without a network.
-        for case in 0..7 {
+        // Case 4 recovers a QC held by two members and redistributes it; case 7
+        // recovers one that four members hold, which completes Prepare at once.
+        for case in 0..8 {
             let client = client_with_base_url(base_url());
             let (manifest, _) = finalization_manifest_v1(&client.network_id, &client.account);
             let (authority, keys) = finalization_authority_v1(manifest.legs[0].route, 0);
@@ -4156,6 +4183,8 @@ mod tests {
             let observed = Arc::clone(&events);
             let handed_off = Arc::new(Mutex::new(Vec::new()));
             let recorded = Arc::clone(&handed_off);
+            let handed_to = Arc::new(Mutex::new(BTreeSet::new()));
+            let stored = Arc::clone(&handed_to);
             let endpoints = committee_endpoint_fixture_v1();
             let overlap = CommitteeOverlap::default();
             let result = with_mock_http(
@@ -4187,6 +4216,7 @@ mod tests {
                             .lock()
                             .expect("handoff log")
                             .push(request.certificate);
+                        stored.lock().expect("handoff members").insert(index);
                         let mut response = ack;
                         if case == 5 && index == 2 {
                             response.lifecycle = PrivateSettlementLifecycleDtoV1::Audited;
@@ -4203,6 +4233,13 @@ mod tests {
                     if case == 6 && index >= 2 {
                         response.payload_digest = Hash::new(b"recovery-quorum-rejected");
                     }
+                    // Members 2 and 3 hold the orphaned QC only once it is handed to them.
+                    if case == 4
+                        && index >= 2
+                        && !stored.lock().expect("handoff members").contains(&index)
+                    {
+                        response.prepare_certificate = None;
+                    }
                     Ok(Response::builder()
                         .status(StatusCode::OK)
                         .header("Content-Type", APPLICATION_JSON)
@@ -4211,7 +4248,7 @@ mod tests {
                 },
                 |transport| {
                     let client = client.clone().with_test_http_transport(transport);
-                    if case == 4 || case == 6 {
+                    if case == 4 || case == 6 || case == 7 {
                         client.recover_or_certify_private_settlement_prepare_v1(
                             &endpoints,
                             &manifest,
@@ -4245,6 +4282,23 @@ mod tests {
                         ("recover", 3)
                     ])
                 );
+                assert!(handed_off.lock().expect("handoffs").is_empty());
+                continue;
+            }
+            if case == 7 {
+                // Three or more members already report the QC: it is returned from the
+                // recovery read alone, without new votes or handoffs.
+                assert_eq!(result.expect("Prepare is already complete"), recovered);
+                assert_eq!(
+                    events.iter().copied().collect::<BTreeSet<_>>(),
+                    BTreeSet::from([
+                        ("recover", 0),
+                        ("recover", 1),
+                        ("recover", 2),
+                        ("recover", 3)
+                    ])
+                );
+                assert_eq!(events.len(), 4);
                 assert!(handed_off.lock().expect("handoffs").is_empty());
                 continue;
             }

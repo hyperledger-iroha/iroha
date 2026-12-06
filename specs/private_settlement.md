@@ -1244,8 +1244,13 @@ least three committee members, canonically select any recovered equivalent QC,
 re-fan it out, and verify that the certified body remains durably recoverable.
 A genuine Prepare QC proves certification, not custody: Commit needs three
 members that each hold it, so Prepare completes only when three distinct members
-report an equivalent QC. A read-only resume reports a QC held by fewer members
-as pending, and active continuation re-fans out the original QC first.
+report an equivalent QC. A leg that three members already report is complete:
+the restart-safe collector returns its QC from the recovery read without new
+votes, and active continuation carries it without promotion, vote or handoff and
+promotes and certifies only the legs still pending, so a closed Prepare window on
+a completed leg cannot block a sibling. A read-only resume reports a QC held by
+fewer members as pending; active continuation then promotes that leg, collects
+three votes and hands out the recovered QC rather than a new aggregate.
 The finalized carrier and receipt still retain the exact certificate bytes the
 sponsor presented; an authenticated coordinator transcript is the evidence for
 historical signer-subset collection when a deployment requires that provenance.

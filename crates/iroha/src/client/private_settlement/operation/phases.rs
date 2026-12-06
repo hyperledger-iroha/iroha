@@ -82,6 +82,14 @@ fn encode<T: norito::NoritoSerialize>(
     }
     Ok(Some(bytes))
 }
+// Active continuation follows a read-only probe that found the phase pending and was
+// recorded as a waiting round; a first start has no such round.
+fn continues_waiting_round(journal: &WorkflowJournalV1, phase: usize) -> bool {
+    journal.steps[phase]
+        .round
+        .as_ref()
+        .is_some_and(|round| round.state == crate::workflow::RoundStateV1::RoundWaiting)
+}
 pub(super) fn run(
     client: &Client,
     request: &PrivateSettlementRequest,
@@ -119,23 +127,12 @@ pub(super) fn run(
         .map(PrivateSettlementProvisionalLegMaterialV1::payload_digest)
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if phase == PREPARE {
-        if !read_only {
-            // This exact all-leg certificate snapshot is already durable in the preceding
-            // round. Promotion must never recollect availability or change signer subsets.
-            client
-                .promote_private_settlement_legs_v1(
-                    &request.0.materials,
-                    &availability,
-                    &request.0.endpoints,
-                )
-                .map_err(PrivateSettlementError::from_protocol)?;
-        }
-        // Every promotion above has joined. Each committee now stages and votes on its own
-        // leg; the legs overlap within the bounded leg fan-out and all join before the
-        // first leg in order that failed or has no certificate yet decides the phase.
-        let recovered = collect_private_settlement_leg_results_v1(legs, |leg| {
-            let (material, endpoints) = (&request.0.materials[leg], &request.0.endpoints[leg]);
-            if read_only {
+        let certificates = if read_only {
+            // Each leg's committee is read on its own; the legs overlap within the bounded
+            // leg fan-out and all join before the first leg in order that failed or has no
+            // complete certificate yet decides the phase.
+            let recovered = collect_private_settlement_leg_results_v1(legs, |leg| {
+                let (material, endpoints) = (&request.0.materials[leg], &request.0.endpoints[leg]);
                 // A stop between the durable round intent and promotion leaves members that
                 // answer 404 for provisional-only material. That is pending, not a failure:
                 // active continuation repeats the journal-bound promotion before voting.
@@ -150,20 +147,70 @@ pub(super) fn run(
                         PrivateSettlementPhaseRecoveryV1::Prepare,
                     )?
                     .into_prepare_probe()
+            })
+            .map_err(PrivateSettlementError::from_protocol)?;
+            let Some(certificates) = recovered else {
+                return Ok(None);
+            };
+            certificates
+        } else {
+            // A continuation follows a read-only probe that found Prepare pending. It first
+            // carries every leg whose Prepare QC three members already report holding: that
+            // leg needs no promotion, vote or handoff, and its own Prepare window may have
+            // closed while a sibling's is still open. A first start has no such leg.
+            let mut certificates = if continues_waiting_round(journal, PREPARE) {
+                collect_private_settlement_legs_v1(legs, |leg| {
+                    let (material, endpoints) =
+                        (&request.0.materials[leg], &request.0.endpoints[leg]);
+                    Ok(client
+                        .recover_private_settlement_phase_certificate_v1(
+                            endpoints,
+                            &manifest,
+                            payload_digests[leg],
+                            &material.committee_authority,
+                            PrivateSettlementPhaseRecoveryV1::Prepare,
+                        )?
+                        .quorum_certificate())
+                })
+                .map_err(PrivateSettlementError::from_protocol)?
             } else {
+                vec![None; legs]
+            };
+            let pending = (0..legs)
+                .filter(|leg| certificates[*leg].is_none())
+                .collect::<Vec<_>>();
+            if !pending.is_empty() {
+                // This exact all-leg certificate snapshot is already durable in the preceding
+                // round. Promotion must never recollect availability or change signer subsets.
                 client
-                    .recover_or_certify_private_settlement_prepare_v1(
-                        endpoints,
-                        &manifest,
-                        payload_digests[leg],
-                        &material.committee_authority,
+                    .promote_selected_legs_v1(
+                        &request.0.materials,
+                        &availability,
+                        &request.0.endpoints,
+                        &pending,
                     )
-                    .map(Some)
+                    .map_err(PrivateSettlementError::from_protocol)?;
             }
-        })
-        .map_err(PrivateSettlementError::from_protocol)?;
-        let Some(certificates) = recovered else {
-            return Ok(None);
+            // Every promotion above has joined. Each pending committee now stages and votes on
+            // its own leg; the legs overlap within the bounded leg fan-out and all join before
+            // the first failed leg in order decides the phase.
+            let certified = collect_private_settlement_legs_v1(pending.len(), |selected| {
+                let leg = pending[selected];
+                client.recover_or_certify_private_settlement_prepare_v1(
+                    &request.0.endpoints[leg],
+                    &manifest,
+                    payload_digests[leg],
+                    &request.0.materials[leg].committee_authority,
+                )
+            })
+            .map_err(PrivateSettlementError::from_protocol)?;
+            for (leg, certificate) in pending.into_iter().zip(certified) {
+                certificates[leg] = Some(certificate);
+            }
+            certificates
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or(PrivateSettlementError::Binding)?
         };
         // Reuse the complete barrier validator before recording the public certificates.
         Client::build_private_settlement_prepare_barrier_v1(
