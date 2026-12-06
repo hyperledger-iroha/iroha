@@ -6802,6 +6802,42 @@ where
     Ok((vec![hold_occurrence, pass_occurrence], nonfinalized))
 }
 
+/// Roster position, and so Commit signer bit, of one validator in its committee roster.
+fn committee_roster_position(roster: &[PeerId], validator: &PeerId) -> Result<usize> {
+    let mut positions = roster
+        .iter()
+        .enumerate()
+        .filter(|(_, member)| *member == validator)
+        .map(|(position, _)| position);
+    let position = positions
+        .next()
+        .ok_or_else(|| eyre!("validator is not in its committee roster"))?;
+    ensure!(
+        positions.next().is_none(),
+        "validator occurs more than once in its committee roster"
+    );
+    Ok(position)
+}
+
+/// Exact Commit progress with one committee validator unavailable: exactly the
+/// other three roster members sign. Signer bit `i` names roster position `i`
+/// (the `PeerId` order of `committees_from_network`), not the process order in
+/// which the validator was stopped.
+fn ensure_commit_signers_exclude(signers_bitmap: u8, unavailable_position: usize) -> Result<()> {
+    ensure!(
+        unavailable_position < VALIDATORS_PER_LANE,
+        "unavailable committee roster position is out of range"
+    );
+    let expected = ((1_u8 << VALIDATORS_PER_LANE) - 1) & !(1_u8 << unavailable_position);
+    ensure!(
+        signers_bitmap == expected,
+        "Commit did not make exact 3-of-4 progress with the stopped validator \
+         (roster position {unavailable_position}) unavailable: \
+         signers_bitmap={signers_bitmap:#06b}, expected={expected:#06b}"
+    );
+    Ok(())
+}
+
 fn stop_peer_for_quorum_progress(
     network: &Network,
     runtime: &tokio::runtime::Runtime,
@@ -7473,34 +7509,49 @@ fn run_fresh_route_fault_trial(
         }
         _ => {}
     }
-    let unavailable = if matches!(fault, FreshRouteFaultV1::RestartRecovery) {
-        let expected_unavailable = (0..request.participants)
-            .map(|dataspace_ordinal| (dataspace_ordinal + 1) * VALIDATORS_PER_LANE)
-            .collect::<Vec<_>>();
-        observer.begin_phase("committee_unavailable", &expected_unavailable, false)?;
-        let stopped = expected_unavailable
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(dataspace_ordinal, peer_index)| {
-                stop_peer_for_quorum_progress(
-                    network,
-                    runtime,
-                    peer_index,
-                    u64::try_from(dataspace_ordinal + 1).expect("participant ordinal fits u64"),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let stop_bindings = stopped
-            .iter()
-            .map(|stopped| format!("command:{}", sha256_hex(&stopped.command_bytes)))
-            .collect::<Vec<_>>();
-        observer.checkpoint_active_phase(&stop_bindings)?;
-        observer.complete_phase()?;
-        stopped
-    } else {
-        Vec::new()
-    };
+    let (unavailable, unavailable_roster_positions) =
+        if matches!(fault, FreshRouteFaultV1::RestartRecovery) {
+            let expected_unavailable = (0..request.participants)
+                .map(|dataspace_ordinal| (dataspace_ordinal + 1) * VALIDATORS_PER_LANE)
+                .collect::<Vec<_>>();
+            // Commit signer bits follow each committee's `PeerId`-ordered roster, not process order.
+            let roster_positions = expected_unavailable
+                .iter()
+                .zip(committees)
+                .map(|(peer_index, committee)| {
+                    let validator = PeerId::from(
+                        process_peer(network, *peer_index)
+                            .bls_public_key()
+                            .ok_or_else(|| eyre!("validator has no BLS identity"))?
+                            .clone(),
+                    );
+                    committee_roster_position(&committee.authority.validators, &validator)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            observer.begin_phase("committee_unavailable", &expected_unavailable, false)?;
+            let stopped = expected_unavailable
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(dataspace_ordinal, peer_index)| {
+                    stop_peer_for_quorum_progress(
+                        network,
+                        runtime,
+                        peer_index,
+                        u64::try_from(dataspace_ordinal + 1).expect("participant ordinal fits u64"),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let stop_bindings = stopped
+                .iter()
+                .map(|stopped| format!("command:{}", sha256_hex(&stopped.command_bytes)))
+                .collect::<Vec<_>>();
+            observer.checkpoint_active_phase(&stop_bindings)?;
+            observer.complete_phase()?;
+            (stopped, roster_positions)
+        } else {
+            (Vec::new(), Vec::new())
+        };
     if !unavailable.is_empty() {
         let recovered_while_unavailable = sponsor
             .client()
@@ -7521,12 +7572,13 @@ fn run_fresh_route_fault_trial(
     if !unavailable.is_empty() {
         ensure!(
             commits.len() == request.participants
-                && commits.iter().all(|certificate| {
-                    certificate.signers_bitmap.count_ones() == 3
-                        && certificate.signers_bitmap & 1 == 0
-                }),
-            "Commit did not make exact 3-of-4 progress with committee seat 0 unavailable"
+                && unavailable_roster_positions.len() == request.participants,
+            "Commit did not certify every leg with one validator unavailable per committee"
         );
+        for (certificate, unavailable_position) in commits.iter().zip(&unavailable_roster_positions)
+        {
+            ensure_commit_signers_exclude(certificate.signers_bitmap, *unavailable_position)?;
+        }
         let recovery_controls = unavailable
             .into_iter()
             .map(|stopped| restart_quorum_progress_peer(network, runtime, stopped))
@@ -10963,6 +11015,35 @@ fn route_trial_requests_the_armed_validator_endpoint() {
             .contains("not exactly one endpoint of the requested committee"),
         "{outside:#}"
     );
+}
+
+#[test]
+fn restart_commit_progress_names_the_stopped_validator_roster_bit() {
+    let roster = (0..VALIDATORS_PER_LANE)
+        .map(|index| PeerId::new(validator_authority_keypair(index).public_key().clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(committee_roster_position(&roster, &roster[2]).unwrap(), 2);
+    let stranger = PeerId::new(validator_authority_keypair(9).public_key().clone());
+    assert!(committee_roster_position(&roster, &stranger).is_err());
+    let duplicated = vec![roster[1].clone(), roster[1].clone()];
+    assert!(committee_roster_position(&duplicated, &roster[1]).is_err());
+
+    // A stopped validator at roster position 2 leaves exactly positions 0, 1 and 3.
+    ensure_commit_signers_exclude(0b1011, 2).unwrap();
+    ensure_commit_signers_exclude(0b1110, 0).unwrap();
+    for (bitmap, position) in [
+        (0b1110, 2),
+        (0b0111, 2),
+        (0b0011, 2),
+        (0b1111, 2),
+        (0b1_1011, 2),
+        (0b1011, 4),
+    ] {
+        assert!(
+            ensure_commit_signers_exclude(bitmap, position).is_err(),
+            "accepted bitmap {bitmap:#06b} for roster position {position}"
+        );
+    }
 }
 
 #[test]
