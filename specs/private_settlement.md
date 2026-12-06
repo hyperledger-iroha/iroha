@@ -1267,8 +1267,12 @@ mutex. A permit therefore isolates how many jobs each class runs, not their
 latency: a long store operation in one class delays store access in the
 others. Store reads under the mutex are kept short where the index allows it.
 A committee-proof read refuses a key outside the leg's four validators from
-the in-memory index before reading the record. Bundle status reads only that
-bundle's local legs, found by a range of the leg index.
+the in-memory index before reading the record, and sponsor certificate
+recovery refuses an account other than the indexed sponsor the same way.
+Bundle status reads only that bundle's local legs, found by a range of the
+leg index, and validates each of them. A read the index admits still reads
+and validates a full record under the mutex: the index decides which requests
+read a record, and does not bound store latency.
 
 The share, leg-upload, Prepare-vote, Commit-vote and certificate routes admit
 two jobs in sequence: the request policy (with the phase deadline on the vote

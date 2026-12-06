@@ -2221,8 +2221,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
     /// Recover exact durable phase certificates as the immutable bundle sponsor.
     ///
     /// Unknown, wrong-sponsor, and retention-expired records deliberately share
-    /// the same unavailable result. The full owner-only record is decoded and
-    /// validated before any quorum material is returned.
+    /// the same unavailable result. A caller who is not the indexed sponsor is
+    /// refused from the index, with retention, before the record is read. For
+    /// the sponsor, the full owner-only record is decoded and validated, and
+    /// its durable sponsor checked again, before any quorum material is
+    /// returned.
     ///
     /// # Errors
     ///
@@ -2243,7 +2246,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .index
             .get(&digest)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
-        if authoritative_height > metadata.retention_until_height {
+        if authoritative_height > metadata.retention_until_height || &metadata.sponsor != sponsor {
             return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
         }
         let durable = self.read_record_v1(digest)?;
@@ -6679,6 +6682,54 @@ pub(crate) mod tests {
                 .err(),
             Some(PrivateSettlementSidecarStoreErrorV1::Corrupt),
             "a committee member's read does reach the record"
+        );
+    }
+
+    #[test]
+    fn sponsor_recovery_refuses_another_account_from_the_index_before_reading_the_record() {
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let sponsor = fixture.sidecar.manifest.sponsor.clone();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("sponsor-index-sidecars");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        store
+            .store(fixture.sidecar.clone())
+            .expect("store fixture leg");
+        assert!(
+            store
+                .sponsor_phase_certificates(digest, &sponsor, 12)
+                .is_ok(),
+            "the sponsor recovers its own record"
+        );
+        // Damage the durable record so that any read of it reports corruption.
+        fs::write(root.join(sidecar_file_name_v1(digest)), b"damaged")
+            .expect("overwrite durable record");
+        let other = AccountId::new(
+            KeyPair::from_seed(vec![0xF4; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        assert_eq!(
+            store.sponsor_phase_certificates(digest, &other, 12).err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::Unavailable),
+            "another account is refused from the index without reading the record"
+        );
+        assert_eq!(
+            store
+                .sponsor_phase_certificates(Hash::new(b"unknown recovery digest"), &other, 12)
+                .err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::Unavailable),
+            "the refusal is the same as for an unknown digest"
+        );
+        assert_eq!(
+            store.sponsor_phase_certificates(digest, &sponsor, 12).err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::Corrupt),
+            "the sponsor's read does reach the record"
         );
     }
 
