@@ -2625,6 +2625,27 @@ fn leakage_carrier_block(
     Ok(matching.remove(0))
 }
 
+/// Run one blocking SDK call from async harness code and await its result.
+///
+/// The SDK refuses a blocking call on every thread that has entered a Tokio
+/// runtime, including that runtime's blocking pool (`iroha::blocking`). The call
+/// therefore runs on a plain thread that never enters a runtime; only the join
+/// waits on the blocking pool, so the caller's runtime keeps serving its streams.
+async fn run_blocking_sdk_call_off_runtime<T, F>(name: &str, call: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    let worker = thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(call)
+        .wrap_err_with(|| format!("spawn blocking SDK worker {name}"))?;
+    tokio::task::spawn_blocking(move || worker.join())
+        .await
+        .wrap_err_with(|| format!("join blocking SDK worker {name}"))?
+        .map_err(|_| eyre!("blocking SDK worker {name} panicked"))?
+}
+
 fn submit_leakage_carrier_with_event(
     runtime: &tokio::runtime::Runtime,
     sponsor: &Client,
@@ -2645,13 +2666,12 @@ fn submit_leakage_carrier_with_event(
         .map_err(|_| eyre!("timed out opening leakage carrier event stream"))??;
         tokio::time::sleep(Duration::from_millis(100)).await;
         let submitter = client.clone();
-        let response = tokio::task::spawn_blocking(move || {
+        let response = run_blocking_sdk_call_off_runtime("aps-leakage-carrier-submit", move || {
             submitter
                 .client()
                 .submit_private_settlement_bundle_v1(&submit)
         })
-        .await
-        .wrap_err("leakage carrier submit worker panicked")??;
+        .await?;
         ensure!(
             response.bundle_id == expected_bundle,
             "leakage carrier response substituted its bundle"
@@ -10614,6 +10634,33 @@ fn coordinator_runtime_root_is_canonical_below_a_symlinked_parent() {
     // The helper child's own check of the exported path.
     ensure_coordinator_runtime_root(root.path()).unwrap();
     assert!(root.path().starts_with(&real));
+}
+
+#[test]
+fn blocking_sdk_calls_from_async_harness_code_run_outside_the_runtime() {
+    // The SDK refuses a blocking call exactly when `Handle::try_current()` succeeds.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let outside_runtime = runtime
+        .block_on(run_blocking_sdk_call_off_runtime(
+            "aps-test-blocking-sdk-call",
+            || Ok(tokio::runtime::Handle::try_current().is_err()),
+        ))
+        .unwrap();
+    assert!(
+        outside_runtime,
+        "the blocking SDK call ran on a thread inside the Tokio runtime"
+    );
+    let failure = runtime
+        .block_on(run_blocking_sdk_call_off_runtime(
+            "aps-test-blocking-sdk-error",
+            || -> Result<()> { Err(eyre!("typed SDK failure")) },
+        ))
+        .unwrap_err();
+    assert_eq!(failure.to_string(), "typed SDK failure");
 }
 
 #[test]
