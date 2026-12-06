@@ -504,23 +504,26 @@ fn run_with_evidence(
                 )?;
                 return Ok(Some(certificate.clone()));
             }
-            let mut certificate = None;
-            if read_only || continuing {
-                certificate = client.recover_private_settlement_commit_certificate_v1(
+            let recovered = if read_only || continuing {
+                client.recover_private_settlement_commit_certificate_v1(
                     endpoints,
                     payload_digests[leg],
                     &barrier,
                     &material.committee_authority,
-                )?;
-            }
-            if certificate.is_none() && !read_only {
-                certificate = Some(client.recover_or_certify_private_settlement_commit_v1(
+                )?
+            } else {
+                None
+            };
+            let certificate = if recovered.is_none() && !read_only {
+                Some(client.recover_or_certify_private_settlement_commit_v1(
                     endpoints,
                     payload_digests[leg],
                     &barrier,
                     &material.committee_authority,
-                )?);
-            }
+                )?)
+            } else {
+                recovered
+            };
             // Kept as soon as this leg's own collector accepted it, before any sibling joins.
             if let Some(certificate) = &certificate {
                 evidence.keep(COMMIT, round, statement, (leg, legs), certificate)?;
