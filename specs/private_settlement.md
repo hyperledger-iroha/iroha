@@ -933,11 +933,15 @@ records become eligible for pruning:
 - a provisional record, once the observed height exceeds the same signed
   retention height.
 
-After each reconciliation page the worker prunes every eligible record in the
-store at the height that page observed, so removal follows the first page
-processed after the height exceeds the signed retention, and does not happen
-while the worker is stopped. The signed retention bounds how long custody is
-promised, not how soon the disk is reclaimed.
+After each reconciliation page the worker prunes the whole store at the height
+that page sampled. A successful post-page prune removes every record already
+eligible at that page's sampled height. Neither the signed retention height nor
+the first page after it guarantees deletion: a certified record must also be
+terminal, and one still nonterminal past its retention, for example after an
+outage, is reclaimed only once reconciliation of its own page has moved it to
+`Expired`; a failed disk operation interrupts the scan and stops the worker,
+which fails closed and prunes nothing while it is stopped. The signed retention
+bounds how long custody is promised, not how soon the disk is reclaimed.
 
 Nonterminal `Collecting`, `Audited`, `Prepared`, and `CommitCertified` records
 are never pruned. No record is reclaimed at manifest expiry, whatever its
@@ -972,10 +976,11 @@ As a consequence, a failed attempt, one that no Prepare certificate or
 committed receipt released, charges the sponsor's quota until pruning removes
 it. It is eligible for pruning once the observed height exceeds its signed
 retention, by default `expiry_height` plus 1,000,000 blocks
-(`sidecar_retention_blocks`). After each reconciliation page the worker
-prunes every eligible record in the store at the height that page observed,
-so removal follows the first page processed after the height exceeds the
-signed retention, and does not happen while the worker is stopped. A sponsor
+(`sidecar_retention_blocks`), and, if it is a certified record, once it is
+terminal (reconciliation moves it to `Expired` after expiry). A successful
+post-page prune removes every record already eligible at that page's sampled
+height; neither the signed height nor the first page after it guarantees
+deletion (see "Retention" above). A sponsor
 whose unbound records fill `sidecar_max_unbound_records_per_sponsor` at one
 validator cannot store new material there until one of them is pruned or
 released; an exact retry of material already durable there is not refused for
@@ -1165,19 +1170,28 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    and durable availability. It fsyncs the verified delta and reservations
    before returning its Prepare vote. The gates that read only public state and
    the leg's own bytes run first, with keyed reads of exactly the leg's two
-   nullifiers and three output commitments; the native proof verifier runs last,
-   so a stale or replayed leg is refused without its cost. A native verifier
-   that stops on a local resource limit, such as a failed allocation, or on a
-   local invariant or profile fault has not judged the leg: the vote route
-   answers as the share route does, 503 `private_settlement_overloaded` with
-   `Retry-After: 1` or 503 `private_settlement_service_unavailable`. It signs
-   no vote and stages nothing, and the committee keeps no verdict, so a later
-   vote request for the same leg verifies again. Because the verifier runs
-   last, these two classes tell the authenticated sponsor only that its
-   request reached proof verification. Every other failure of these checks
+   nullifiers and three output commitments; the native proof verifier runs
+   after the leg's public-state validation gates, so a stale or replayed leg
+   is refused without its cost. A conflict with another leg's local
+   reservations is found only when the verified leg is staged, after proof
+   verification. A native verifier that stops on a local resource limit, such
+   as a failed allocation, or on a local invariant or profile fault has not
+   judged the leg: the vote route answers as the share route does, 503
+   `private_settlement_overloaded` with `Retry-After: 1` or 503
+   `private_settlement_service_unavailable`. It signs no vote and stages
+   nothing. No verdict is stored for this stop. A later admissible request
+   that reaches the verifier can run it again. Because the verifier runs after
+   the public-state validation gates, these two answers reveal to the
+   authenticated sponsor no more than that its request passed them; the same
+   codes also come from permit shedding and worker failures, so a code alone
+   does not show that the verifier ran. Every other failure of these checks
    answers the uniform 400 `private_settlement_phase_rejected`; that includes
    a local persistence failure while the leg is read or staged, which this
-   release does not separate from a refusal.
+   release does not separate from a refusal. This is a stated limit: the SDK
+   does not resend that 400, skips that member for the pass, keeps the
+   sponsor's records and reservations, and can still complete with three
+   other eligible members; if a second member is also unavailable, the pass
+   falls short of quorum even though the leg is valid.
 4. The coordinator selects the canonical lowest exact three valid votes and
    hands the resulting Prepare QC to every successfully staged responder;
    three exact acknowledgements from distinct configured members complete the
@@ -1456,7 +1470,10 @@ No request waits for a permit. A worker panic or cancellation answers 503
 verifier stops on a local resource limit (step 4 of
 `admit_private_settlement_provisional_upload_v1`), and so does the
 Prepare-vote route (step 3 of "Protocol state machine"), so the SDK retries it
-as it retries a shed request.
+as it retries a shed request. Neither route remembers a verifier stop. A
+verifier fault, like a worker failure, answers 503
+`private_settlement_service_unavailable`, which the SDK does not resend; a
+later new request is eligible.
 
 The permits bound admitted jobs, not all work a request causes. Before a
 permit is taken:
