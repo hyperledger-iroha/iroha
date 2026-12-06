@@ -133,7 +133,7 @@ COMMON_RESPONSE_FIELDS = {
     "configuration_sha256",
     "participants",
     "passed",
-    "mandatory_signed_rs16_da",
+    "mandatory_signed_rs16_da_rbc",
     "signed_rs16_da_observations",
     "authenticated_private_settlement_route_control",
     "process_inventory",
@@ -646,7 +646,7 @@ def build_configuration(
         "consensus": {
             # Each value is signed into both Global and participant lane genesis.
             "block_cadence_ms": {"benchmark": 1000, "fault": 4000, "leakage": 4000},
-            "mandatory_signed_rs16_da": True,
+            "mandatory_signed_rs16_da_rbc": True,
             "minimum_signed_rs16_da_observations_per_run": (
                 minimum_signed_rs16_da_observations(participants)
             ),
@@ -1109,7 +1109,7 @@ def create_plan(
                     "participants": participants,
                     "validators_per_dataspace": VALIDATORS_PER_DATASPACE,
                     "quorum": QUORUM,
-                    "mandatory_signed_rs16_da": True,
+                    "mandatory_signed_rs16_da_rbc": True,
                     **binding,
                 }
             )
@@ -1401,7 +1401,7 @@ def load_plan(path: Path) -> tuple[dict[str, Any], Path]:
                 "participants",
                 "validators_per_dataspace",
                 "quorum",
-                "mandatory_signed_rs16_da",
+                "mandatory_signed_rs16_da_rbc",
                 "path",
                 "sha256",
                 "bytes",
@@ -1412,7 +1412,7 @@ def load_plan(path: Path) -> tuple[dict[str, Any], Path]:
             record["participants"] not in PARTICIPANTS
             or record["validators_per_dataspace"] != VALIDATORS_PER_DATASPACE
             or record["quorum"] != QUORUM
-            or record["mandatory_signed_rs16_da"] is not True
+            or record["mandatory_signed_rs16_da_rbc"] is not True
         ):
             raise RunnerError(f"configuration[{index}] weakens the release topology")
         config_path = regular_file_under(
@@ -1569,8 +1569,8 @@ def validate_common_response(
         raise RunnerError("harness response does not bind the frozen request")
     require_true(record["passed"], "harness response.passed")
     require_true(
-        record["mandatory_signed_rs16_da"],
-        "harness response.mandatory_signed_rs16_da",
+        record["mandatory_signed_rs16_da_rbc"],
+        "harness response.mandatory_signed_rs16_da_rbc",
     )
     observations = bounded_integer(
         record["signed_rs16_da_observations"],
@@ -3430,7 +3430,7 @@ def materialize_fault_response(
         "run": run,
         "validators_per_dataspace": VALIDATORS_PER_DATASPACE,
         "quorum": QUORUM,
-        "mandatory_signed_rs16_da": True,
+        "mandatory_signed_rs16_da_rbc": True,
         "authenticated_private_settlement_route_control": True,
         "committee_validator_restarts": payload[
             "committee_validator_restarts"
@@ -5067,7 +5067,7 @@ def build_request(
         "validators_per_dataspace": VALIDATORS_PER_DATASPACE,
         "global_validators": GLOBAL_VALIDATORS,
         "quorum": QUORUM,
-        "mandatory_signed_rs16_da": True,
+        "mandatory_signed_rs16_da_rbc": True,
         "minimum_signed_rs16_da_observations": (
             minimum_signed_rs16_da_observations(job["participants"])
         ),

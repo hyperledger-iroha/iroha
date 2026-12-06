@@ -1254,7 +1254,7 @@ def parse_manifest(document: Any) -> tuple[dict[str, Any], list[Artifact]]:
             "real_network_participants",
             "validators_per_dataspace",
             "quorum",
-            "mandatory_signed_rs16_da",
+            "mandatory_signed_rs16_da_rbc",
             "max_unavailable_per_committee",
             "loss_percentages",
             "crash_boundaries",
@@ -1277,9 +1277,9 @@ def parse_manifest(document: Any) -> tuple[dict[str, Any], list[Artifact]]:
     )
     if qualification["quorum"] != "3-of-4":
         raise EvidenceError("manifest.qualification.quorum must be '3-of-4'")
-    if qualification["mandatory_signed_rs16_da"] is not True:
+    if qualification["mandatory_signed_rs16_da_rbc"] is not True:
         raise EvidenceError(
-            "manifest.qualification.mandatory_signed_rs16_da must be true"
+            "manifest.qualification.mandatory_signed_rs16_da_rbc must be true"
         )
     _exact_integer(
         qualification["max_unavailable_per_committee"],
@@ -1657,7 +1657,7 @@ def _validate_soak_report(
             "seeds",
             "validators_per_dataspace",
             "quorum",
-            "mandatory_signed_rs16_da",
+            "mandatory_signed_rs16_da_rbc",
             "max_unavailable_per_committee",
             "partial_visibility_observations",
             "partial_spendable_observations",
@@ -1692,7 +1692,7 @@ def _validate_soak_report(
         or seeds != sorted(set(seeds))
         or report["validators_per_dataspace"] != 4
         or report["quorum"] != "3-of-4"
-        or report["mandatory_signed_rs16_da"] is not True
+        or report["mandatory_signed_rs16_da_rbc"] is not True
         or report["max_unavailable_per_committee"] != 1
         or report["partial_visibility_observations"] != 0
         or report["partial_spendable_observations"] != 0
@@ -2622,7 +2622,7 @@ def _validate_configuration_manifest(
                 "participants",
                 "validators_per_dataspace",
                 "quorum",
-                "mandatory_signed_rs16_da",
+                "mandatory_signed_rs16_da_rbc",
                 "path",
                 "sha256",
                 "bytes",
@@ -2634,7 +2634,7 @@ def _validate_configuration_manifest(
             participants not in REQUIRED_PARTICIPANTS
             or row["validators_per_dataspace"] != 4
             or row["quorum"] != "3-of-4"
-            or row["mandatory_signed_rs16_da"] is not True
+            or row["mandatory_signed_rs16_da_rbc"] is not True
         ):
             raise EvidenceError(
                 "configuration manifest contains an invalid network profile"
@@ -2700,7 +2700,7 @@ def _validate_configuration_manifest(
             configuration.get("consensus"),
             {
                 "block_cadence_ms",
-                "mandatory_signed_rs16_da",
+                "mandatory_signed_rs16_da_rbc",
                 "minimum_signed_rs16_da_observations_per_run",
                 "authenticated_private_settlement_route_control",
                 "maximum_simultaneously_unavailable_per_committee",
@@ -2715,7 +2715,7 @@ def _validate_configuration_manifest(
         for kind, expected in (("benchmark", 1000), ("fault", 4000), ("leakage", 4000)):
             _exact_integer(cadences[kind], expected, f"{label}.consensus.block_cadence_ms.{kind}")
         if (
-            consensus["mandatory_signed_rs16_da"] is not True
+            consensus["mandatory_signed_rs16_da_rbc"] is not True
             or consensus["authenticated_private_settlement_route_control"] is not True
         ):
             raise EvidenceError(f"{label}.consensus weakens the release profile")

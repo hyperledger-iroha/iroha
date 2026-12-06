@@ -1288,7 +1288,7 @@ def response(job: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         "configuration_sha256": job["configuration_sha256"],
         "participants": job["participants"],
         "passed": True,
-        "mandatory_signed_rs16_da": True,
+        "mandatory_signed_rs16_da_rbc": True,
         "signed_rs16_da_observations": (
             MODULE.minimum_signed_rs16_da_observations(job["participants"])
         ),
@@ -3115,7 +3115,7 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
             configuration["consensus"],
             {
                 "block_cadence_ms": {"benchmark": 1000, "fault": 4000, "leakage": 4000},
-                "mandatory_signed_rs16_da": True,
+                "mandatory_signed_rs16_da_rbc": True,
                 "minimum_signed_rs16_da_observations_per_run": 16,
                 "authenticated_private_settlement_route_control": True,
                 "maximum_simultaneously_unavailable_per_committee": 1,
