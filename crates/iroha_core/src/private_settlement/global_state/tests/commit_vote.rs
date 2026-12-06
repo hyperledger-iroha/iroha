@@ -176,3 +176,173 @@ fn commit_vote_requires_durable_prepare_exact_registered_rows_and_owner_count() 
     world.commit();
     assert_eq!(vote(), Ok(share));
 }
+
+/// A staged member that missed the Prepare QC handoff can take custody of the registered
+/// barrier's certificate for its leg, and of nothing else, and then vote Commit.
+#[test]
+fn registered_prepare_repair_restores_commit_custody_only_from_the_registered_barrier() {
+    let fixture = sidecar_fixture();
+    let manifest = &fixture.sidecar.manifest;
+    let local_delta = &fixture.sidecar.payload.delta;
+    let other_delta = other_leg_delta_v1(manifest, local_delta);
+    let authorities = [
+        fixture.sidecar.authority.clone(),
+        PrivateSettlementCommitteeAuthorityV1 {
+            route: other_delta.route,
+            ..fixture.sidecar.authority.clone()
+        },
+    ];
+    let deltas = vec![local_delta.clone(), other_delta];
+    let prepares = deltas
+        .iter()
+        .zip(&authorities)
+        .map(|(delta, authority)| {
+            certificate(
+                manifest,
+                delta,
+                authority,
+                &fixture.validator_keys,
+                PrivateSettlementPhaseV1::Prepare,
+                private_settlement_reserved_prepared_bundle_digest_v1(),
+            )
+        })
+        .collect();
+    let barrier =
+        private_settlement_prepare_barrier_v1(manifest.clone(), &authorities, deltas, prepares)
+            .unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let digest = fixture.sidecar.payload_digest();
+    let member_store = |name: &str, stage: bool| {
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            directory.path().join(name),
+            Default::default(),
+        )
+        .unwrap();
+        store.store(fixture.sidecar.clone()).unwrap();
+        let approval = audit_approval(&store, &fixture, digest, 12);
+        store
+            .record_audited(digest, vec![approval.clone()], 12)
+            .unwrap();
+        if stage {
+            let evidence = store.durable_availability_evidence(digest).unwrap();
+            let verified = validated_private_settlement_leg_for_sidecar_test_v1(
+                manifest,
+                &fixture.sidecar.payload,
+                &[approval],
+                evidence.evidence_digest(),
+                12,
+            );
+            store.stage_verified(digest, verified, 12).unwrap();
+        }
+        store
+    };
+    let staged = member_store("staged", true);
+    let audited_only = member_store("audited", false);
+
+    let state = State::new_with_chain_and_network_id_for_testing(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+        ChainId::from("prepare-repair"),
+        manifest.network_id,
+    );
+    let (mut parent, mut tip) = (None, 0_u64);
+    let mut advance_to = |target: u64| {
+        for h in tip + 1..=target {
+            let header = BlockHeader::new(NonZeroU64::new(h).unwrap(), parent, None, 0, 0);
+            parent = Some(header.hash());
+            state.append_committed_block_header_for_tests(header);
+        }
+        tip = tip.max(target);
+    };
+    let height = 13;
+    advance_to(height);
+
+    let signer = PrivateSettlementPhaseSignerV1::new(fixture.validator_keys[0].clone()).unwrap();
+    let registered = barrier.prepare_certificates[0].clone();
+    let repair = |store: &PrivateSettlementFileSidecarStoreV1,
+                  certificate: &PrivateSettlementPhaseCertificateV1,
+                  height: u64| {
+        signer.persist_registered_prepare_certificate(
+            &state.view(),
+            store,
+            manifest,
+            digest,
+            certificate.clone(),
+            height,
+        )
+    };
+    assert_eq!(
+        repair(&staged, &registered, height),
+        Err(PrivateSettlementPhaseErrorV1),
+        "an unregistered bundle has no certificate to repair from"
+    );
+
+    let records = private_settlement_staged_lock_records_v1(&barrier, height).unwrap();
+    let count = records.len();
+    let mut world = state.world.block();
+    for (key, row) in records {
+        world.private_settlement_staged_locks.insert(key, row);
+    }
+    world
+        .private_settlement_lock_counts
+        .insert(manifest.bundle_id, count);
+    world
+        .private_settlement_lock_expiries
+        .insert((manifest.expiry_height, manifest.bundle_id), ());
+    world.commit();
+
+    let commit_certificate = certificate(
+        manifest,
+        local_delta,
+        &authorities[0],
+        &fixture.validator_keys,
+        PrivateSettlementPhaseV1::Commit,
+        barrier.prepared_bundle_digest,
+    );
+    for (certificate, case) in [
+        (
+            &barrier.prepare_certificates[1],
+            "another leg's registered certificate",
+        ),
+        (&commit_certificate, "a Commit certificate"),
+    ] {
+        assert_eq!(
+            repair(&staged, certificate, height),
+            Err(PrivateSettlementPhaseErrorV1),
+            "{case}"
+        );
+    }
+    assert_eq!(
+        repair(&staged, &registered, height - 1),
+        Err(PrivateSettlementPhaseErrorV1),
+        "a height other than the authenticated State height"
+    );
+    assert_eq!(
+        repair(&audited_only, &registered, height),
+        Err(PrivateSettlementPhaseErrorV1),
+        "a member that never staged this leg"
+    );
+
+    let vote = || signer.commit_vote(&state.view(), &staged, digest, &barrier, height);
+    assert_eq!(
+        vote(),
+        Err(PrivateSettlementPhaseErrorV1),
+        "no Commit vote without local Prepare custody"
+    );
+    repair(&staged, &registered, height).expect("the registered certificate for a staged member");
+    repair(&staged, &registered, height).expect("an equivalent replay is write-free");
+    let share = vote().expect("repaired custody admits the Commit vote");
+    assert_eq!(share.signer, fixture.validator);
+
+    // Past expiry nothing is repaired, even with the registered rows still in State.
+    let late = member_store("late", true);
+    let expired = manifest.expiry_height + 1;
+    advance_to(expired);
+    assert_eq!(
+        repair(&late, &registered, expired),
+        Err(PrivateSettlementPhaseErrorV1),
+        "past expiry"
+    );
+}

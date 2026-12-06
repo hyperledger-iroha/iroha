@@ -4,8 +4,10 @@
 //! node's sidecar store and Torii routes that these restarts depend on: a provisional-only
 //! record is invisible to the sponsor's phase-certificate read (404), promotion requires the
 //! member's own provisional material, a Prepare QC handoff requires the member's own staged
-//! vote, and a Commit vote requires the member's own durable equivalent Prepare QC. Votes and
-//! QCs are real BLS signatures; proofs, World execution and the store's persistence are not.
+//! vote, and a Commit vote requires the member's own durable equivalent Prepare QC. Past a
+//! configured Prepare deadline a Prepare QC handoff is admitted only as the registered barrier's
+//! certificate. Votes and QCs are real BLS signatures; proofs, World execution and the store's
+//! persistence are not.
 
 use super::*;
 use iroha_torii_shared::private_settlement_api::PrivateSettlementLegUploadDispositionV1;
@@ -34,6 +36,11 @@ pub(super) struct Sidecars {
     requests: Mutex<Vec<(&'static str, usize, usize)>>,
     // Signed retention has passed: every member refuses the sponsor as unavailable.
     retired: AtomicBool,
+    // Past this height a Prepare QC handoff is admitted only as the registered barrier's
+    // certificate for the leg (the Torii route's Commit-window repair). `None`: no deadline.
+    prepare_deadline: Mutex<Option<u64>>,
+    // The barrier of the Register that the simulated chain applied.
+    registered: Mutex<Option<PrivateSettlementPrepareBarrierV1>>,
 }
 
 fn refusal(status: StatusCode, code: &str) -> eyre::Result<Response<Vec<u8>>> {
@@ -72,7 +79,13 @@ impl Sidecars {
             conflicting: Mutex::new(BTreeSet::new()),
             requests: Mutex::new(Vec::new()),
             retired: AtomicBool::new(false),
+            prepare_deadline: Mutex::new(None),
+            registered: Mutex::new(None),
         })
+    }
+
+    pub(super) fn register(&self, barrier: PrivateSettlementPrepareBarrierV1) {
+        *self.registered.lock().unwrap() = Some(barrier);
     }
 
     pub(super) fn serves(&self, url: &Url) -> bool {
@@ -89,6 +102,10 @@ impl Sidecars {
 
     fn restore(&self) {
         self.cut.lock().unwrap().clear();
+    }
+
+    fn uncut(&self, stage: &'static str, member: usize) {
+        self.cut.lock().unwrap().remove(&(stage, member));
     }
 
     fn records(&self) -> BTreeMap<(usize, usize), Record> {
@@ -159,7 +176,12 @@ impl Sidecars {
         )
     }
 
-    pub(super) fn respond(&self, http: &TransportRequest) -> eyre::Result<Response<Vec<u8>>> {
+    /// Answer one committee request at the chain's current `height`.
+    pub(super) fn respond(
+        &self,
+        http: &TransportRequest,
+        height: u64,
+    ) -> eyre::Result<Response<Vec<u8>>> {
         let member = self
             .hosts
             .iter()
@@ -401,6 +423,35 @@ impl Sidecars {
                 )
                 .is_err()
                     || (phase == PrivateSettlementPhaseV1::Commit && record.prepare.is_none())
+                {
+                    return rejected();
+                }
+                // Past the Prepare deadline only the registered barrier's certificate repairs
+                // this staged member's custody.
+                let late = self
+                    .prepare_deadline
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|deadline| height > deadline);
+                if phase == PrivateSettlementPhaseV1::Prepare
+                    && late
+                    && !self
+                        .registered
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|barrier| {
+                            barrier.manifest == manifest
+                                && barrier
+                                    .prepare_certificates
+                                    .get(leg)
+                                    .is_some_and(|registered| {
+                                        phase_certificates_are_quorum_equivalent_v1(
+                                            registered,
+                                            &certificate,
+                                        )
+                                    })
+                        })
                 {
                     return rejected();
                 }
@@ -727,6 +778,68 @@ async fn private_settlement_cold_reopen_before_prepare_finds_a_peer_settlement()
     }
     assert_eq!(transport.0.lock().unwrap().submissions, submissions);
     assert!(!open().load().unwrap().unwrap().steps[PREPARE].is_done());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_repairs_a_missed_prepare_handoff_after_prepare_completed() {
+    for past_prepare_deadline in [false, true] {
+        let (open, transport, sidecars, _) = sidecar_fixture();
+        // Member 3 of each committee staged and voted but missed the Prepare QC handoff, and
+        // member 0, which holds the QC, withholds its Commit vote.
+        sidecars.cut("prepare-handoff", 3..4);
+        sidecars.cut("commit-vote", 0..1);
+        assert!(open().run(&interrupted_options()).await.is_err());
+        let journal = open().load().unwrap().unwrap();
+        assert!(
+            journal.steps[PREPARE].is_done(),
+            "three holders complete Prepare"
+        );
+        assert!(journal.steps[REGISTER].is_done());
+        assert!(!journal.steps[COMMIT].is_done());
+        let barrier = sidecars.request.barrier(&journal).unwrap();
+        let records = sidecars.records();
+        for leg in 0..2 {
+            for member in 0..4 {
+                let record = &records[&(leg, member)];
+                assert!(record.prepared);
+                assert_eq!(record.prepare.is_some(), member != 3);
+                assert!(record.commit.is_none());
+            }
+        }
+        // Member 3's link recovers; member 0 still withholds its Commit vote.
+        sidecars.uncut("prepare-handoff", 3);
+        if past_prepare_deadline {
+            let height = transport.0.lock().unwrap().native.latest().height();
+            *sidecars.prepare_deadline.lock().unwrap() = Some(height - 1);
+        }
+        let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+            Ok(settled) => settled,
+            Err(error) => panic!(
+                "Commit must repair member 3's Prepare custody (past deadline: \
+                 {past_prepare_deadline}): {error:?}"
+            ),
+        };
+        assert_eq!(
+            settled
+                .outcome
+                .settled_receipt()
+                .expect("verified settlement")
+                .receipt()
+                .finalized_height,
+            3
+        );
+        assert_eq!(transport.0.lock().unwrap().submissions, 2);
+        let records = sidecars.records();
+        for (leg, registered) in barrier.prepare_certificates.iter().enumerate() {
+            assert_eq!(
+                records[&(leg, 3)].prepare.as_ref(),
+                Some(registered),
+                "member 3 holds the registered certificate bytes"
+            );
+            assert!(records[&(leg, 3)].commit.is_some());
+            assert!(records[&(leg, 0)].commit.is_none(), "member 0 never voted");
+        }
+    }
 }
 
 #[test]

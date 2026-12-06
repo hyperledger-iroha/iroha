@@ -1174,6 +1174,15 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    least two honest responders retained an equivalent Commit QC, not
    necessarily the submitted encoding. Commit certification does not mutate
    WSV.
+   A member votes Commit only with its own durable Prepare QC. Before collecting
+   Commit votes the coordinator hands the registered barrier's Prepare QC for
+   the leg to every answering member that reports none, such as a staged member
+   whose Prepare handoff was lost. Past the Prepare deadline and until the Commit
+   deadline, Torii accepts a Prepare QC only as this repair: it must be
+   quorum-equivalent to the leg's certificate in the live registered barrier at
+   the authenticated height, and the member's store still requires its own
+   staged record, the expected body, a valid aggregate signature, a height at
+   most the expiry and no conflicting certificate. The repair creates no vote.
 7. The sponsor signs and submits one carrier containing exactly one
    `FinalizeAtomicPrivateSettlementV1` instruction. The carrier binds the
    sponsor and exact public fee intent and carries the complete certified

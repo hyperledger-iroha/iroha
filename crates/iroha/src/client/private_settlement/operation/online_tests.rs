@@ -118,9 +118,12 @@ fn json<T: norito::json::JsonSerialize>(
 }
 impl Transport {
     fn respond(&self, request: &TransportRequest) -> eyre::Result<Response<Vec<u8>>> {
-        let sidecars = self.0.lock().unwrap().sidecars.clone();
+        let (sidecars, height) = {
+            let world = self.0.lock().unwrap();
+            (world.sidecars.clone(), world.native.latest().height())
+        };
         if let Some(sidecars) = sidecars.filter(|sidecars| sidecars.serves(&request.url)) {
-            return sidecars.respond(request);
+            return sidecars.respond(request, height);
         }
         let mut world = self.0.lock().unwrap();
         let path = request.url.path();
@@ -193,6 +196,15 @@ impl Transport {
                     );
                 }
                 rejected = world.reject_register;
+                if let (false, Some(sidecars), Some(register)) = (
+                    rejected,
+                    &world.sidecars,
+                    instructions[0]
+                        .as_any()
+                        .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>(),
+                ) {
+                    sidecars.register(register.barrier.clone());
+                }
             }
             let hash = transaction.hash();
             let mut builder = BlockBuilder::new(header);

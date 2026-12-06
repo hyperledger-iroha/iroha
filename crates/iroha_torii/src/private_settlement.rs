@@ -973,6 +973,35 @@ mod governed_sidecar_store_config_tests {
     }
 
     #[test]
+    fn late_prepare_certificate_handoff_is_only_a_registered_repair_in_the_commit_window() {
+        use PhaseCertificateHandoffV1::{Ordinary, RegisteredPrepareRepair};
+        let (prepare_deadline, commit_deadline) = (20, 30);
+        for (phase, height, expected) in [
+            (PrivateSettlementPhaseV1::Prepare, 20, Some(Ordinary)),
+            (
+                PrivateSettlementPhaseV1::Prepare,
+                21,
+                Some(RegisteredPrepareRepair),
+            ),
+            (
+                PrivateSettlementPhaseV1::Prepare,
+                30,
+                Some(RegisteredPrepareRepair),
+            ),
+            (PrivateSettlementPhaseV1::Prepare, 31, None),
+            (PrivateSettlementPhaseV1::Commit, 20, Some(Ordinary)),
+            (PrivateSettlementPhaseV1::Commit, 30, Some(Ordinary)),
+            (PrivateSettlementPhaseV1::Commit, 31, None),
+        ] {
+            assert_eq!(
+                phase_certificate_handoff_v1(phase, height, prepare_deadline, commit_deadline),
+                expected,
+                "{phase:?} certificate at height {height}"
+            );
+        }
+    }
+
+    #[test]
     fn prepare_registration_reserves_a_successor_finalization_block() {
         assert!(!private_settlement_prepare_registration_height_is_live_v1(
             9, 10, 20
@@ -2024,6 +2053,31 @@ fn validate_phase_manifest_policy_at_view(
     Ok(())
 }
 
+// The Prepare and Commit deadlines of one locally stored leg.
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
+fn phase_deadlines(
+    app: &SharedAppState,
+    store: &PrivateSettlementFileSidecarStoreV1,
+    payload_digest: Hash,
+    authoritative_height: u64,
+) -> Result<(u64, u64), Response> {
+    let config = active_config(app, authoritative_height)?;
+    let status = store
+        .public_status(payload_digest, authoritative_height)
+        .map_err(|_| map_phase_error(PrivateSettlementPhaseErrorV1))?;
+    let prepare_deadline = status
+        .stored_at_height
+        .saturating_add(config.audit_timeout_blocks)
+        .saturating_add(config.prepare_timeout_blocks);
+    Ok((
+        prepare_deadline,
+        prepare_deadline.saturating_add(config.commit_timeout_blocks),
+    ))
+}
+
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
@@ -2035,19 +2089,11 @@ fn validate_phase_deadline(
     phase: PrivateSettlementPhaseV1,
     authoritative_height: u64,
 ) -> Result<(), Response> {
-    let config = active_config(app, authoritative_height)?;
-    let status = store
-        .public_status(payload_digest, authoritative_height)
-        .map_err(|_| map_phase_error(PrivateSettlementPhaseErrorV1))?;
-    let prepare_deadline = status
-        .stored_at_height
-        .saturating_add(config.audit_timeout_blocks)
-        .saturating_add(config.prepare_timeout_blocks);
+    let (prepare_deadline, commit_deadline) =
+        phase_deadlines(app, store, payload_digest, authoritative_height)?;
     let deadline = match phase {
         PrivateSettlementPhaseV1::Prepare => prepare_deadline,
-        PrivateSettlementPhaseV1::Commit => {
-            prepare_deadline.saturating_add(config.commit_timeout_blocks)
-        }
+        PrivateSettlementPhaseV1::Commit => commit_deadline,
     };
     if authoritative_height > deadline {
         return Err(map_phase_error(PrivateSettlementPhaseErrorV1));
@@ -2087,6 +2133,87 @@ async fn validate_phase_request_blocking_v1(
                 PrivateSettlementManifestStageV1::Certified,
             )?;
             validate_phase_deadline(&app, &store, payload_digest, phase, authoritative_height)
+        })
+        .await
+}
+
+/// How one certificate handoff is admitted at an authoritative height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhaseCertificateHandoffV1 {
+    /// Within the certificate's own phase deadline.
+    Ordinary,
+    /// A Prepare QC past the Prepare deadline but inside the Commit window: only
+    /// the live registered barrier's certificate for an already-staged leg.
+    RegisteredPrepareRepair,
+}
+
+/// Classify a certificate handoff of `phase` at `height`; `None` is past its window.
+///
+/// Commit votes are collected until the Commit deadline, and a member votes only
+/// with its own durable Prepare QC, so a staged member that missed the Prepare
+/// handoff can still take custody of the registered certificate in that window.
+const fn phase_certificate_handoff_v1(
+    phase: PrivateSettlementPhaseV1,
+    height: u64,
+    prepare_deadline: u64,
+    commit_deadline: u64,
+) -> Option<PhaseCertificateHandoffV1> {
+    match phase {
+        PrivateSettlementPhaseV1::Prepare if height <= prepare_deadline => {
+            Some(PhaseCertificateHandoffV1::Ordinary)
+        }
+        PrivateSettlementPhaseV1::Prepare if height <= commit_deadline => {
+            Some(PhaseCertificateHandoffV1::RegisteredPrepareRepair)
+        }
+        PrivateSettlementPhaseV1::Commit if height <= commit_deadline => {
+            Some(PhaseCertificateHandoffV1::Ordinary)
+        }
+        PrivateSettlementPhaseV1::Prepare | PrivateSettlementPhaseV1::Commit => None,
+    }
+}
+
+/// Run the certificate handoff's manifest policy and classify it against the
+/// leg's deadlines as one admitted job of the sponsor's account pool.
+///
+/// This is [`validate_phase_request_blocking_v1`] for the certificate route:
+/// the same Certified manifest policy runs first, then the deadlines
+/// [`validate_phase_deadline`] uses are read once and classified by
+/// [`phase_certificate_handoff_v1`]; a handoff past its window is the same
+/// phase refusal. Committed state and the durable record are read only inside
+/// the admitted job.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each argument is one independent input of the admitted phase check."
+)]
+async fn classify_phase_certificate_request_blocking_v1(
+    app: &SharedAppState,
+    runtime: &PrivateSettlementToriiRuntimeV1,
+    store: &Arc<PrivateSettlementFileSidecarStoreV1>,
+    sponsor: &AccountId,
+    manifest: iroha_data_model::nexus::AtomicPrivateSettlementV1,
+    payload_digest: Hash,
+    phase: PrivateSettlementPhaseV1,
+    authoritative_height: u64,
+) -> Result<PhaseCertificateHandoffV1, Response> {
+    let app = Arc::clone(app);
+    let store = Arc::clone(store);
+    runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Account(sponsor), move || {
+            validate_phase_manifest_policy(
+                &app,
+                &manifest,
+                authoritative_height,
+                PrivateSettlementManifestStageV1::Certified,
+            )?;
+            let (prepare_deadline, commit_deadline) =
+                phase_deadlines(&app, &store, payload_digest, authoritative_height)?;
+            phase_certificate_handoff_v1(
+                phase,
+                authoritative_height,
+                prepare_deadline,
+                commit_deadline,
+            )
+            .ok_or_else(|| map_phase_error(PrivateSettlementPhaseErrorV1))
         })
         .await
 }
@@ -2398,7 +2525,7 @@ pub async fn handler_phase_certificate(
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
     let phase = request.certificate.body.phase;
-    if let Err(response) = validate_phase_request_blocking_v1(
+    let handoff = match classify_phase_certificate_request_blocking_v1(
         &app,
         &runtime,
         &store,
@@ -2410,8 +2537,9 @@ pub async fn handler_phase_certificate(
     )
     .await
     {
-        return response;
-    }
+        Ok(handoff) => handoff,
+        Err(response) => return response,
+    };
     #[cfg(feature = "test-network-private-settlement-route-control")]
     if let Err(response) = apply_private_settlement_route_control_v1(
         match phase {
@@ -2434,14 +2562,34 @@ pub async fn handler_phase_certificate(
     let payload_digest = request.payload_digest;
     let manifest = request.manifest;
     let certificate = request.certificate;
+    let worker_app = Arc::clone(&app);
     // Certificate verification, the fsynced write and the record read run here.
+    // A registered repair reads committed state through a fresh view taken
+    // inside the admitted job; the signer refuses it unless that view is still
+    // at the authenticated height.
     let acknowledged = runtime
         .run_blocking(
             PrivateSettlementPrincipalV1::Account(&authenticated.account),
             move || {
-                signer
-                    .persist_certificate(&store, &manifest, payload_digest, certificate, height)
-                    .map_err(map_phase_error)?;
+                match handoff {
+                    PhaseCertificateHandoffV1::Ordinary => signer.persist_certificate(
+                        &store,
+                        &manifest,
+                        payload_digest,
+                        certificate,
+                        height,
+                    ),
+                    PhaseCertificateHandoffV1::RegisteredPrepareRepair => signer
+                        .persist_registered_prepare_certificate(
+                            &worker_app.state.view(),
+                            &store,
+                            &manifest,
+                            payload_digest,
+                            certificate,
+                            height,
+                        ),
+                }
+                .map_err(map_phase_error)?;
                 let status = store
                     .public_status(payload_digest, height)
                     .map_err(|_| map_phase_error(PrivateSettlementPhaseErrorV1))?;

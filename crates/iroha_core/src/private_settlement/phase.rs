@@ -7,7 +7,11 @@
 
 use super::{
     committee::prepare_private_settlement_leg_v1,
-    global_state::validate_private_settlement_prepare_lock_registration_v1,
+    global_state::{
+        PrivateSettlementLockLookupV1, PrivateSettlementStagedLockKeyV1,
+        PrivateSettlementStagedLockRecordV1,
+        validate_private_settlement_prepare_lock_registration_v1,
+    },
     protocol::{
         sign_private_settlement_phase_vote_v1, validate_private_settlement_committee_authority_v1,
         validate_private_settlement_prepare_barrier_v1,
@@ -214,6 +218,78 @@ impl PrivateSettlementPhaseSignerV1 {
             }
         }
         .map_err(|_| PrivateSettlementPhaseErrorV1)
+    }
+
+    /// Persist the registered Prepare QC for this member's already-staged leg.
+    ///
+    /// Torii uses this for a Prepare QC handoff past the Prepare deadline and
+    /// inside the Commit window: Commit votes are still collected there, and a
+    /// Commit vote needs the member's own durable Prepare QC. Only a certificate
+    /// quorum-equivalent to this leg's certificate in the live registered
+    /// all-Prepare barrier is accepted, while that barrier's complete lock set
+    /// is live at this exact authenticated height. [`Self::persist_certificate`]
+    /// then applies the ordinary checks: this member's own staged record and
+    /// manifest, the expected body, the aggregate signature, expiry, and no
+    /// conflicting certificate. No vote is produced.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same redacted rejection as [`Self::persist_certificate`],
+    /// also for an unregistered bundle, a certificate other than the registered
+    /// one, or a height other than the State height.
+    pub fn persist_registered_prepare_certificate(
+        &self,
+        state: &StateView<'_>,
+        store: &PrivateSettlementFileSidecarStoreV1,
+        manifest: &AtomicPrivateSettlementV1,
+        payload_digest: Hash,
+        certificate: PrivateSettlementPhaseCertificateV1,
+        authoritative_height: u64,
+    ) -> Result<(), PrivateSettlementPhaseErrorV1> {
+        let state_height =
+            u64::try_from(state.height()).map_err(|_| PrivateSettlementPhaseErrorV1)?;
+        if state_height != authoritative_height
+            || manifest.network_id != state.network_id
+            || certificate.body.phase != PrivateSettlementPhaseV1::Prepare
+        {
+            return Err(PrivateSettlementPhaseErrorV1);
+        }
+        let Some(PrivateSettlementStagedLockRecordV1::Bundle { barrier, .. }) =
+            PrivateSettlementLockLookupV1::lock(
+                &state.world.private_settlement_staged_locks,
+                &PrivateSettlementStagedLockKeyV1::Bundle(manifest.bundle_id),
+            )
+        else {
+            return Err(PrivateSettlementPhaseErrorV1);
+        };
+        validate_private_settlement_prepare_lock_registration_v1(
+            &state.world.private_settlement_staged_locks,
+            &state.world.private_settlement_lock_counts,
+            barrier,
+            authoritative_height,
+        )
+        .map_err(|_| PrivateSettlementPhaseErrorV1)?;
+        let registered = manifest
+            .legs
+            .iter()
+            .position(|leg| leg.payload_digest == payload_digest)
+            .and_then(|ordinal| barrier.prepare_certificates.get(ordinal))
+            .ok_or(PrivateSettlementPhaseErrorV1)?;
+        // Quorum-equivalent: the same certified body and authority index, from any
+        // genuine signer subset. The store re-verifies the aggregate signature.
+        if &barrier.manifest != manifest
+            || registered.body != certificate.body
+            || registered.authority_catalog_index != certificate.authority_catalog_index
+        {
+            return Err(PrivateSettlementPhaseErrorV1);
+        }
+        self.persist_certificate(
+            store,
+            manifest,
+            payload_digest,
+            certificate,
+            authoritative_height,
+        )
     }
 }
 

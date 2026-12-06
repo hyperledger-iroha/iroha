@@ -1063,6 +1063,8 @@ struct PrivateSettlementPhaseCustodyV1 {
     holders: usize,
     /// Distinct roster members that returned a valid bound reply, with or without one.
     answered: usize,
+    /// Roster indices whose valid bound reply carried no Prepare certificate.
+    prepare_missing: Vec<usize>,
     /// Preferred typed admission refusal among the failed reads.
     admission: Option<PrivateSettlementAdmissionError>,
 }
@@ -1887,6 +1889,7 @@ impl Client {
         let mut recovered: Option<PrivateSettlementPhaseCertificateV1> = None;
         let mut valid_responses = 0_usize;
         let mut holders = 0_usize;
+        let mut prepare_missing = Vec::new();
         let responses = collect_private_settlement_committee_responses_v1(|index| {
             self.private_settlement_phase_certificates_from_v1(
                 &committee_endpoints[index],
@@ -1894,7 +1897,7 @@ impl Client {
             )
         })?;
         let admission = committee_admission(&responses);
-        for response in responses {
+        for (index, response) in responses.into_iter().enumerate() {
             let response = match response {
                 Ok(response) => response,
                 Err(_) => continue,
@@ -1902,6 +1905,7 @@ impl Client {
             if response.bundle_id != manifest.bundle_id || response.leg_ordinal != ordinal {
                 continue;
             }
+            let lacks_prepare = response.prepare_certificate.is_none();
             if let Some(prepare) = response.prepare_certificate.as_ref() {
                 if validate_phase_certificate_v1(
                     prepare,
@@ -1933,12 +1937,16 @@ impl Client {
                 retain_canonical_phase_certificate_v1(&mut recovered, candidate);
                 holders += 1;
             }
+            if lacks_prepare {
+                prepare_missing.push(index);
+            }
             valid_responses += 1;
         }
         Ok(PrivateSettlementPhaseCustodyV1 {
             certificate: recovered,
             holders,
             answered: valid_responses,
+            prepare_missing,
             admission,
         })
     }
@@ -1995,6 +2003,24 @@ impl Client {
         barrier: &PrivateSettlementPrepareBarrierV1,
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<Option<PrivateSettlementPhaseCertificateV1>> {
+        Ok(self
+            .commit_custody_v1(committee_endpoints, payload_digest, barrier, authority)?
+            .0
+            .require_answer_quorum()?
+            .certificate)
+    }
+
+    // One Commit recovery read of a leg's committee, with that leg's registered Prepare QC.
+    fn commit_custody_v1<'barrier>(
+        &self,
+        committee_endpoints: &[Url],
+        payload_digest: Hash,
+        barrier: &'barrier PrivateSettlementPrepareBarrierV1,
+        authority: &PrivateSettlementCommitteeAuthorityV1,
+    ) -> Result<(
+        PrivateSettlementPhaseCustodyV1,
+        &'barrier PrivateSettlementPhaseCertificateV1,
+    )> {
         validate_prepare_barrier_v1(barrier)?;
         let ordinal =
             private_settlement_leg_ordinal_for_payload_v1(&barrier.manifest, payload_digest)?;
@@ -2002,19 +2028,17 @@ impl Client {
             .prepare_certificates
             .get(usize::from(ordinal))
             .ok_or_else(|| eyre!("private-settlement Prepare barrier is incomplete"))?;
-        Ok(self
-            .recover_private_settlement_phase_certificate_v1(
-                committee_endpoints,
-                &barrier.manifest,
-                payload_digest,
-                authority,
-                PrivateSettlementPhaseRecoveryV1::Commit {
-                    prepared_bundle_digest: barrier.prepared_bundle_digest,
-                    expected_prepare,
-                },
-            )?
-            .require_answer_quorum()?
-            .certificate)
+        let custody = self.recover_private_settlement_phase_certificate_v1(
+            committee_endpoints,
+            &barrier.manifest,
+            payload_digest,
+            authority,
+            PrivateSettlementPhaseRecoveryV1::Commit {
+                prepared_bundle_digest: barrier.prepared_bundle_digest,
+                expected_prepare,
+            },
+        )?;
+        Ok((custody, expected_prepare))
     }
 
     /// Fan out to all four validators, select exactly three votes canonically,
@@ -2413,6 +2437,14 @@ impl Client {
 
     /// Recover an existing Commit QC or safely create one after checking every node.
     ///
+    /// A Commit vote needs the member's own durable Prepare QC. Before asking for
+    /// votes, every answering member that reports no Prepare QC (for example one
+    /// whose Prepare handoff was lost after three others acknowledged) is handed
+    /// the registered barrier's certificate for this leg. That repair is best
+    /// effort: the vote quorum alone decides, and Torii accepts it past the
+    /// Prepare deadline only inside the Commit window and only for the exact
+    /// registered certificate.
+    ///
     /// # Errors
     ///
     /// Fails under the recovery or certification conditions documented by the
@@ -2425,18 +2457,27 @@ impl Client {
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseCertificateV1> {
         validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
-        let recovered = self.recover_private_settlement_commit_certificate_v1(
-            committee_endpoints,
-            payload_digest,
-            barrier,
-            authority,
-        )?;
+        let (custody, registered_prepare) =
+            self.commit_custody_v1(committee_endpoints, payload_digest, barrier, authority)?;
+        let custody = custody.require_answer_quorum()?;
+        // A refused or lost repair changes nothing: the member simply cannot vote.
+        let _repairs = collect_private_settlement_committee_responses_v1(|index| {
+            if custody.prepare_missing.contains(&index) {
+                self.persist_private_settlement_phase_certificate_v1(
+                    &committee_endpoints[index],
+                    &barrier.manifest,
+                    payload_digest,
+                    registered_prepare,
+                )?;
+            }
+            Ok(())
+        })?;
         self.certify_private_settlement_commit_with_recovered_v1(
             committee_endpoints,
             payload_digest,
             barrier,
             authority,
-            recovered,
+            custody.certificate,
             true,
         )
     }
@@ -4364,6 +4405,22 @@ mod tests {
         HandoffRefusedByAdmission,
         /// Its own valid vote, then an exact acknowledgement without persisting the QC.
         AcknowledgesWithoutPersisting,
+        /// Commit only: staged, but missed the Prepare QC handoff. It refuses to vote
+        /// Commit until handed the registered Prepare QC, which it then stores.
+        MissedPrepare,
+        /// As [`Self::MissedPrepare`], but the Prepare QC repair request fails.
+        MissedPrepareRepairFails,
+    }
+
+    /// Torii's redacted refusal of a phase request.
+    fn scripted_phase_rejected_v1() -> Result<Response<Vec<u8>>> {
+        Ok(Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header("Content-Type", APPLICATION_JSON)
+            .body(norito::json::to_vec(&ErrorEnvelope::new(
+                "private_settlement_phase_rejected",
+                "rejected",
+            ))?)?)
     }
 
     struct ScriptedPhaseRoundV1 {
@@ -4464,6 +4521,19 @@ mod tests {
         let observed = Arc::clone(&events);
         let held = Arc::new(Mutex::new(held));
         let custody = Arc::clone(&held);
+        // Members that missed the Prepare handoff and have since stored the registered QC.
+        let registered_prepare = barrier.prepare_certificates[0].clone();
+        let repaired = Arc::new(Mutex::new(BTreeSet::new()));
+        let prepare_custody = Arc::clone(&repaired);
+        let lacks_prepare = move |index: usize| {
+            matches!(
+                members[index],
+                ScriptedMemberV1::MissedPrepare | ScriptedMemberV1::MissedPrepareRepairFails
+            ) && !prepare_custody
+                .lock()
+                .expect("prepare custody")
+                .contains(&index)
+        };
         let endpoints = committee_endpoint_fixture_v1();
         let result = with_mock_http(
             move |snapshot| {
@@ -4476,11 +4546,19 @@ mod tests {
                             return Err(eyre!("scripted vote unavailable"));
                         }
                         ScriptedMemberV1::SignedBy(signer) => votes[signer].clone(),
+                        ScriptedMemberV1::MissedPrepare
+                        | ScriptedMemberV1::MissedPrepareRepairFails
+                            if lacks_prepare(index) =>
+                        {
+                            return scripted_phase_rejected_v1();
+                        }
                         ScriptedMemberV1::Aligned
                         | ScriptedMemberV1::HandoffFails
                         | ScriptedMemberV1::HandoffSubstituted
                         | ScriptedMemberV1::HandoffRefusedByAdmission
-                        | ScriptedMemberV1::AcknowledgesWithoutPersisting => votes[index].clone(),
+                        | ScriptedMemberV1::AcknowledgesWithoutPersisting
+                        | ScriptedMemberV1::MissedPrepare
+                        | ScriptedMemberV1::MissedPrepareRepairFails => votes[index].clone(),
                     };
                     norito::json::to_vec(&PrivateSettlementPhaseVoteResponseV1 {
                         bundle_id: acknowledgement.bundle_id,
@@ -4492,6 +4570,36 @@ mod tests {
                     observed.lock().expect("event log").push(("handoff", index));
                     let posted: PrivateSettlementPhaseCertificateRequestV1 =
                         norito::json::from_slice(&snapshot.body)?;
+                    if posted.certificate.body.phase != phase {
+                        // A Prepare QC in a Commit round repairs a staged member's
+                        // custody only as the registered certificate; no vote is made.
+                        observed
+                            .lock()
+                            .expect("event log")
+                            .push(("prepare-repair", index));
+                        if members[index] == ScriptedMemberV1::MissedPrepareRepairFails {
+                            return Err(eyre!("scripted Prepare repair unavailable"));
+                        }
+                        if posted.certificate.body.phase != PrivateSettlementPhaseV1::Prepare
+                            || !phase_certificates_are_quorum_equivalent_v1(
+                                &registered_prepare,
+                                &posted.certificate,
+                            )
+                        {
+                            return scripted_phase_rejected_v1();
+                        }
+                        repaired.lock().expect("prepare custody").insert(index);
+                        return Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header("Content-Type", APPLICATION_JSON)
+                            .body(norito::json::to_vec(
+                                &PrivateSettlementPhaseCertificateResponseV1 {
+                                    phase: PrivateSettlementPhaseV1::Prepare,
+                                    lifecycle: PrivateSettlementLifecycleDtoV1::Prepared,
+                                    ..acknowledgement
+                                },
+                            )?)?);
+                    }
                     let mut response = acknowledgement;
                     match members[index] {
                         ScriptedMemberV1::HandoffFails => {
@@ -4510,7 +4618,9 @@ mod tests {
                         ScriptedMemberV1::AcknowledgesWithoutPersisting => {}
                         ScriptedMemberV1::Aligned
                         | ScriptedMemberV1::SignedBy(_)
-                        | ScriptedMemberV1::Unavailable => {
+                        | ScriptedMemberV1::Unavailable
+                        | ScriptedMemberV1::MissedPrepare
+                        | ScriptedMemberV1::MissedPrepareRepairFails => {
                             // As the sidecar does, a member that already stores a
                             // quorum-equivalent QC keeps it, with its own signer
                             // set, and acknowledges; a different statement conflicts.
@@ -4534,6 +4644,9 @@ mod tests {
                     // A member reports exactly the QC it stores for this phase,
                     // and the lifecycle that goes with it.
                     let mut response = recovery.clone();
+                    if lacks_prepare(index) {
+                        response.prepare_certificate = None;
+                    }
                     let stored = custody.lock().expect("member custody")[index].clone();
                     if stored.is_none() {
                         response.lifecycle = forbidden;
@@ -4926,6 +5039,64 @@ mod tests {
     #[test]
     fn commit_handoff_boundary_holds_against_member_custody_and_typed_admission() {
         assert_handoff_boundary_with_member_custody_v1(PrivateSettlementPhaseV1::Commit);
+    }
+
+    #[test]
+    fn commit_repairs_a_missed_prepare_handoff_before_collecting_votes() {
+        use ScriptedMemberV1::{Aligned, MissedPrepare, MissedPrepareRepairFails, Unavailable};
+        let commit = PrivateSettlementPhaseV1::Commit;
+        let holders = |round: &ScriptedPhaseRoundV1| -> BTreeSet<usize> {
+            round
+                .held
+                .iter()
+                .enumerate()
+                .filter_map(|(index, held)| held.is_some().then_some(index))
+                .collect()
+        };
+        // Member 3 staged its leg but missed the Prepare QC handoff, and member 0,
+        // which holds the Prepare QC, withholds its Commit vote. Only the repair
+        // from the registered barrier leaves three members able to vote.
+        let round =
+            scripted_phase_round_v1(commit, [Unavailable, Aligned, Aligned, MissedPrepare], true);
+        let certificate = round.result.as_ref().unwrap_or_else(|error| {
+            panic!("Commit must repair member 3's Prepare custody: {error:#}")
+        });
+        validate_phase_certificate_v1(certificate, &round.body, 0, &round.authority)
+            .expect("returned QC cryptographically validates");
+        assert_eq!(certificate.signers_bitmap, 0b1110);
+        assert_eq!(round.asked("prepare-repair"), BTreeSet::from([3]));
+        assert_eq!(holders(&round), BTreeSet::from([1, 2, 3]));
+        // The repair is best effort: a failed repair cannot veto three other voters,
+        assert_eq!(
+            scripted_phase_round_v1(
+                commit,
+                [Aligned, Aligned, Aligned, MissedPrepareRepairFails],
+                true
+            )
+            .result
+            .as_ref()
+            .unwrap_or_else(|error| panic!("a failed repair vetoed Commit: {error:#}"))
+            .signers_bitmap,
+            0b0111
+        );
+        // and with a withheld vote it leaves two voters: the typed quorum error.
+        let round = scripted_phase_round_v1(
+            commit,
+            [Unavailable, Aligned, Aligned, MissedPrepareRepairFails],
+            true,
+        );
+        let error = round
+            .result
+            .as_ref()
+            .expect_err("two Commit voters are not a quorum");
+        assert!(
+            error
+                .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                .is_some_and(|error| error.verified_votes() == 2),
+            "{error:#}"
+        );
+        assert_eq!(round.asked("prepare-repair"), BTreeSet::from([3]));
+        assert!(holders(&round).is_empty());
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
