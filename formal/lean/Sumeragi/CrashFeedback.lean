@@ -204,7 +204,7 @@ theorem visiblePending {x : Session} {job : Head} {i : CrashApplication.Inputs}
 
 open CertifiedApply NodeApplication
 variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
-  {f : VoteAuthentication.Formation h d} {s : Site f} {a : Available s} {site : AtSite s}
+  {f : VoteOrigin.Formation h d} {s : Site f} {a : Available s} {site : AtSite s}
   {x : Session}
 
 /-- The selected driver event carries the same height as the recovered

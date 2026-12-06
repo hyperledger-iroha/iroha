@@ -308,6 +308,95 @@ fn parent_service_assembly_retains_original_parent_and_queue_before_capacity_ret
 }
 
 #[test]
+fn leader_execution_continues_its_assembly_parent_service_without_new_reads() {
+    let _state_retirement = crossbeam_epoch::pin();
+    publication_tests::with_worker_from(
+        executed_chain,
+        ConsensusMode::Permissioned,
+        |chain, worker, blocks, _events| {
+            let transaction = chain.tick(4_000);
+            let (_, time) =
+                iroha_primitives::time::TimeSource::new_mock(Duration::from_millis(4_001));
+            chain.set_execution_time(time.now());
+            let queue = Arc::new(Queue::test(
+                iroha_config::parameters::actual::Queue::default(),
+                &time,
+            ));
+            let accepted = crate::tx::AcceptedTransaction::accept_with_time_source(
+                transaction,
+                &chain.network_id(),
+                Duration::from_secs(1),
+                chain.state().view().world().parameters().transaction(),
+                &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                    iroha_crypto::Algorithm::Ed25519,
+                    iroha_crypto::Algorithm::Secp256k1,
+                ])
+                .expect("explicit current admission fixture policy"),
+                &time,
+            )
+            .unwrap();
+            queue.push(accepted, chain.state().view()).unwrap();
+            worker.queue = Some(queue);
+            let payload = worker
+                .build(4, 0, 1 << 20, 100)
+                .unwrap()
+                .expect("the queued input builds");
+            let assembled = worker
+                .assembly_parent_service
+                .as_ref()
+                .expect("assembly retains its parent-service preparation")
+                .1
+                .original_pointers();
+            assert!(assembled.iter().all(|pointer| *pointer != 0));
+            let block = chain.author_proposal(
+                payload::decode(payload.payload.as_slice()).unwrap(),
+                iroha_sumeragi::types::ControlWitness::empty(),
+            );
+            let hash = block.hash(&**worker.context.crypto.as_ref().unwrap());
+            // Continuing the assembly's preparation admits no second parent authority.
+            let admissions = Rc::new(RefCell::new(0_usize));
+            let counted = Rc::clone(&admissions);
+            let probe =
+                super::super::certified_chain::observe_parent_service_admission(move |_, _| {
+                    *counted.borrow_mut() += 1
+                });
+            let result = worker
+                .run_execution(&block, hash, false)
+                .unwrap()
+                .expect("the leader executes its own proposal");
+            drop(probe);
+            assert_eq!(*admissions.borrow(), 0, "no second parent/predecessor read");
+            assert!(
+                worker.assembly_parent_service.is_none(),
+                "execution took over the assembly preparation"
+            );
+            let executed = worker
+                .live
+                .as_ref()
+                .map(|live| &live.signature_decode)
+                .or_else(|| {
+                    worker
+                        .finishing
+                        .as_ref()
+                        .map(|finishing| &finishing.signature_decode)
+                })
+                .expect("the executed attempt keeps its decoder custody");
+            assert_eq!(executed.parent_service.original_pointers(), assembled);
+            let qc = chain.commit_qc(
+                block.header().height,
+                hash,
+                result,
+                crate::sumeragi::test_chain::Signers::Quorum,
+            );
+            assert_eq!(worker.prepare(&block, &qc).unwrap(), Some(result));
+            blocks.append(&block, &qc).unwrap();
+            worker.commit(&block, &qc).unwrap();
+            assert_eq!(worker.state.view().height(), 4);
+        },
+    );
+}
+
+#[test]
 fn parent_service_worker_cancellation_retires_the_same_original_partial_graph() {
     // Keep constructor-retired State generations outside this operation's
     // original-pool refusal and synchronous refund observations.

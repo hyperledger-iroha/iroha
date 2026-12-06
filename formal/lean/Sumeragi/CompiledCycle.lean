@@ -1,5 +1,6 @@
 import Sumeragi.CommitteeCycle
 import Sumeragi.CompiledResume
+import Sumeragi.CompiledEnter
 import Sumeragi.CompiledInstall
 import Sumeragi.CompiledBody
 import Sumeragi.CompiledCommitRoute
@@ -25,7 +26,7 @@ private theorem turnIndex {q ready t turns i} (observed : turnAt q turns i = som
     exact ih observed
 
 variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
-  {f : Formation h d} {site : Site f} {a : Available site}
+  {f : VoteOrigin.Formation h d} {site : Site f} {a : Available site}
   {p : AtSite site} {x : NativeApply.Session} {w : WorkInputs a x} {l ts}
   {next later : Config}
 
@@ -109,7 +110,7 @@ def BoundaryRun (timing : Schedule w l ts) (v : Projection a x.config p.live)
       (((install site.env site.state f.qc).result.emitted[a.older.length]?).map (routeCommit w)) =
         some (before w.objects w.driver w.queued ++ [head a.item]) ∧
       (((appliedCall (handle .blockApplied ready.halted) raw).bind (notice v.decode)).bind
-        (fun e => (CompiledResume.callback v.headers v.valid p.live e genesis round true).map (·.action))) =
+        (fun e => (CompiledEnter.callback v.headers p.live e genesis round true).map (·.action))) =
         some (.enter choice.1 0 choice.2) ∧
       Installed st r env qc ∧
       (∀ verified, CompiledCommitHeight.run false qc.fields.kind qc.fields.height choice.1 .formed verified =
@@ -123,7 +124,10 @@ def BoundaryRun (timing : Schedule w l ts) (v : Projection a x.config p.live)
 
 theorem boundary {timing : Schedule w l ts} {v : Projection a x.config p.live}
     {genesis round : UInt64} {st : CommitInstall.State} {env : CommitInstall.Env}
-    {r : Round st.tip.height choice.1 choice.2} (cycle : Cycle timing v genesis round st env r) :
+    {r : Round st.tip.height choice.1 choice.2}
+    (size : ∀ cfg, (updated a p v).slots (TipWindow.sat p.live.tip.height 1) = some (.ready cfg) →
+      CompiledEnter.Capacity cfg)
+    (cycle : Cycle timing v genesis round st env r) :
     BoundaryRun timing v genesis round st env r := by
   obtain ⟨run,sameCursor,i,qc,same,done,turns,within,time,position,pick,emitted,read,entry,installed,past⟩ := cycle
   obtain ⟨ready,t,atTurn,alive,forward⟩ := selectedCall pick
@@ -142,8 +146,15 @@ theorem boundary {timing : Schedule w l ts} {v : Projection a x.config p.live}
     ⟨alive,(pop 0 []).1,fun old ingress => (pop old ingress).2,
       fun reduce => InputMachine.compiledHandle _ _ _ reduce,forward⟩,
     delivery w,?_,installed,?_,?_,?_,?_,past⟩
-  · rw [forward,Option.bind_some]
-    simpa only [pick,readNotice,CompiledResume.callback_eq] using entry
+  · have decoded : notice v.decode raw = some (event a p v) := by
+      simpa only [pick, readNotice] using read
+    have normal := CompiledEnter.callback_eq v.headers p.live (event a p v) genesis round true (by
+      intro xs accepted cfg found
+      have eq := Option.some.inj (accepted.symm.trans done.accepted)
+      subst xs
+      exact size cfg found)
+    rw [forward, Option.bind_some, decoded, Option.bind_some, normal]
+    simpa only [read, Option.bind_some] using entry
   · intro verified
     simp [CompiledCommitHeight.run,CompiledCommitHeight.trusted,installed.kind,installed.height]
   · simpa only [install_eq] using installed.retained.1
@@ -161,9 +172,11 @@ theorem progress (timing : Schedule w l ts) (v : Projection a x.config p.live)
     (live : DriverFeedback.Live (DriverFairness.first ts ((w.localQueue.length+1)*13)))
     (out : v.update = .boundary next later) (genesis round : UInt64)
     (st : CommitInstall.State) (env : CommitInstall.Env)
-    (same : noticeTip st.tip = (updated a p v).tip) (r : Round st.tip.height choice.1 choice.2) :
+    (same : noticeTip st.tip = (updated a p v).tip) (r : Round st.tip.height choice.1 choice.2)
+    (size : ∀ cfg, (updated a p v).slots (TipWindow.sat p.live.tip.height 1) = some (.ready cfg) →
+      CompiledEnter.Capacity cfg) :
     BoundaryRun timing v genesis round st env r := by
-  apply boundary
+  apply boundary size
   rcases service with due | ⟨_, cooldown⟩
   · exact boundaryCycle timing v original step due live out genesis round st env same r
   · exact boundaryCycleCooldown timing v original step cooldown live out genesis round st env same r

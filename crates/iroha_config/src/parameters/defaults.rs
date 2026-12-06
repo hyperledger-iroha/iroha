@@ -534,6 +534,8 @@ pub mod queue {
     pub const CAPACITY_PER_USER: NonZeroUsize = nonzero!(2_usize.pow(14));
     /// Estimated maximum retained queue memory budget in bytes.
     pub const MAX_RETAINED_BYTES: NonZeroU64 = nonzero!(128_u64 * 1024 * 1024);
+    /// Global and per-authority pending transaction limit in the 20k transfer benchmark.
+    pub const TRANSFER_BENCHMARK_CAPACITY: u32 = 32_768;
     /// Retained-byte ceiling for the 20k transfer benchmark. A 32,768-entry window
     /// of its fee-paying transfers fits at the measured 7,768-byte admission charge.
     pub const TRANSFER_BENCHMARK_RETAINED_BYTES: u32 = 256 * 1024 * 1024;

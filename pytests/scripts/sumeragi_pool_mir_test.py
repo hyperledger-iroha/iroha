@@ -48,6 +48,8 @@ def test_regenerates(gate, sumeragi_reducer_mir):
      "BitXor(copy (*_2), move _3)"),
     ("::is_well_formed(_1: &types::Bitmap", "Eq(move _14, const 0_u8)", "Eq(move _14, const 1_u8)"),
     ("fn vote_preimage(", "Hash32::as_bytes(copy _7)", "Hash32::as_bytes(copy _6)"),
+    ("::verifier(_1: &Core, _2: &HeightConfig)", "_4 = &((*_1).3: types::Hash32);", "_4 = &((*_1).4: types::Hash32);"),
+    ("::proxy_tail(_1: &Round)", "SubWithOverflow(copy _5, const 1_usize)", "SubWithOverflow(copy _5, const 0_usize)"),
 ])
 def test_check_rejects_changed_semantics(
     gate, sumeragi_reducer_mir, monkeypatch, header, old, new
@@ -76,3 +78,9 @@ def test_unknown_cleanup_call_or_extra_block_is_unsupported(gate, sumeragi_reduc
     mutated = replace_in_item(sumeragi_reducer_mir, header, old, new)
     with pytest.raises(gate.Unsupported):
         gate.program(mutated)
+
+
+def test_ambiguous_method_is_unsupported(gate, sumeragi_reducer_mir):
+    item = gate.caller_item(sumeragi_reducer_mir, "pool_insert", gate.SIGNATURES["pool_insert"])
+    with pytest.raises(gate.Unsupported, match="owner, name or signature"):
+        gate.program(sumeragi_reducer_mir + "\n" + item + "\n")

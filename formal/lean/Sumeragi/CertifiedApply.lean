@@ -1,7 +1,7 @@
 import Sumeragi.CommitInstall
 import Sumeragi.CommitWorker
 import Sumeragi.AppliedNotice
-import Sumeragi.VoteAuthentication
+import Sumeragi.VoteOrigin
 import Sumeragi.DriverPipeline
 
 /-! A locally formed CommitQC, the original queued body and the live applied
@@ -9,7 +9,7 @@ notice. Object identities retain the complete Rust action, body, header and
 applied configuration across the interfaces. Queue service, actual successful
 worker replies, validated configuration and live event delivery are explicit. -/
 namespace Sumeragi.CertifiedApply
-open VoteAuthentication (Formation)
+open VoteOrigin (Formation)
 open CommitInstall (Body Applied)
 open DriverBarrier (Action)
 variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
@@ -61,19 +61,19 @@ theorem Site.installation {f : Formation h d} (site : Site f) :
     let rx := (f.nodes f.dest).core
     CommitInstall.commitHeight site.env site.state rx.awaiting rx.core.height .formed false f.qc = some site.installed ∧
     site.state.tip.height < site.installed.tip.height ∧ site.installed.tip.commitQC = some f.qc ∧
-    Certified h (.commit f.qc.fields.view.toNat site.installed.tip.value) := by
+    HonestCommitQC h f.qc.fields.view.toNat site.installed.tip.value := by
   obtain ⟨awake,current,ahead⟩ := formationGate f
   obtain ⟨same,_,cert⟩ := f.certified
   rw [← same] at cert
   exact ⟨CommitInstall.commits_iff.mpr ⟨awake,site.kind,current,Or.inl rfl,rfl⟩,
-    site.tipHeight ▸ ahead,rfl,by simpa [VotePoolAgreement.event,site.kind,Site.installed,CommitInstall.install,
-      CommitInstall.Tip.fromQC] using cert⟩
+    site.tipHeight ▸ ahead,rfl,by simpa [HonestCommitQC,VotePoolAgreement.event,site.kind,Site.installed,
+      CommitInstall.install,CommitInstall.Tip.fromQC] using cert⟩
 
 /-- Two independently formed and installed tips in one committee/domain
 agree across views on both block and execution digests. Bodies may still be pending. -/
-theorem installedAgreement (rules : HonestRules h) {fa fb : Formation h d} (a : Site fa) (b : Site fb) :
+theorem installedAgreement (rules : HonestMemberRules h) {fa fb : Formation h d} (a : Site fa) (b : Site fb) :
     a.installed.tip.value = b.installed.tip.value :=
-  VoteAuthentication.commitAgreement rules fa fb a.kind b.kind
+  VoteOrigin.commitAgreement rules fa fb a.kind b.kind
 
 /-- All older entries and this exact authenticated body are available. -/
 structure Available {f : Formation h d} (s : Site f) where
@@ -276,7 +276,7 @@ theorem observed {f : Formation h d} {s : Site f} (a : Available s) (n : Deliver
     (obs : (CommitApply.run b previous (head a.item) phase cursor input).event =
       some (.blockApplied height hash header n.configId)) :
     let result := CommitApply.run b previous (head a.item) phase cursor input
-    Certified h (.commit f.qc.fields.view.toNat s.installed.tip.value) ∧
+    HonestCommitQC h f.qc.fields.view.toNat s.installed.tip.value ∧
     height = a.body.height ∧ hash = f.qc.fields.value.blockHash ∧ header = a.body.headerId ∧
     [CommitApply.Mark.checked (head a.item),.durable (head a.item),
       .applied (CommitApply.appliedEvent (head a.item) n.configId)].Sublist (log ++ result.edge.marks (head a.item)) ∧
@@ -298,7 +298,7 @@ theorem applied {f : Formation h d} {s : Site f} (a : Available s) (n : Delivery
     (watermark : servedWatermark previous (before objects driver prior) = n.live.applied)
     (backend : CommitWorker.Backend) (prepared : backend.prepare (head a.item) = .ok (some f.qc.fields.value.result))
     (stored : backend.append (head a.item) = .stored) (published : backend.publish (head a.item) = .ok n.configId) :
-    Certified h (.commit f.qc.fields.view.toNat s.installed.tip.value) ∧
+    HonestCommitQC h f.qc.fields.view.toNat s.installed.tip.value ∧
     s.installed.result.emitted[a.older.length]? = some a.item ∧
     enqueue objects false false prior (returned driver (objects.offer a.item) seq) = before objects driver prior ++ [head a.item] ∧
     ServicePrefix backoff [head a.item] previous (enqueue objects false false prior (returned driver (objects.offer a.item) seq))

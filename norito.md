@@ -417,11 +417,12 @@ destination:
   each position before visiting its children and fills it with the actual byte
   count on return.
   When a subtree exceeds the table, its recorded ancestors still include
-  every descendant. The stream resumes measuring at the first unrecorded
-  child. A measured field of up to 2 KiB can fill an exact slice in one
-  stack buffer shared by the traversal. The field replays its measured
-  child lengths and reaches the digest writer in one write. Larger fields stream
-  through their measured bounds. Each checksum and hash pass owns its
+  every descendant. A measured field of up to 2 KiB fills one shared stack
+  slice and reaches the digest writer in one write. Its nested prefixes are
+  filled from the bytes each child emits into that slice. Every retained
+  child length and the complete field length must match. Larger fields stream
+  through their measured bounds and resume measuring when their recorded
+  lengths run out. Each checksum and hash pass owns its
   measurements and scratch. Enclosing decode, count and work limits retain
   the ordinary traversals.
 - Other streaming destinations (a writer or a checksum) must emit the length

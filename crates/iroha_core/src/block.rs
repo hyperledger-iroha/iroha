@@ -411,7 +411,12 @@ type CommittedBlockEval = Result<CommittedBlock, (Box<ValidBlock>, Box<BlockVali
 type WithCommittedBlockEvents = WithEvents<CommittedBlockEval>;
 struct PreparedBlockTransaction {
     metadata: crate::tx::PreparedTransactionMetadata,
+    equation: Option<iroha_crypto::Ed25519EquationEvidence>,
 }
+/// Canonical identities of the external entrypoints computed by context alignment, one per
+/// entrypoint (`None` unless external), each bound to the exact transaction it came from.
+type EntrypointIdentities<'block> =
+    Vec<Option<iroha_data_model::transaction::signed::PreparedEntrypointIdentity<'block>>>;
 #[cfg(test)]
 #[derive(Clone)]
 struct AccessIds {
@@ -4975,7 +4980,7 @@ pub(crate) mod valid {
 
             let static_state_start = Instant::now();
             let static_view = state.query_view();
-            let static_data = {
+            let (static_data, entrypoint_identities) = {
                 match Self::validate_static_state_dependent(
                     &block,
                     topology,
@@ -5006,16 +5011,18 @@ pub(crate) mod valid {
                     }
                 }
             };
-            let prepared_txs = Self::prepare_external_transactions(&block);
+            let evidence = static_data
+                .crypto_policy
+                .map(|policy| crate::tx::Ed25519EvidenceContext::new(state, policy));
+            let prepared_txs = Self::prepare_external_transactions(
+                &block,
+                evidence,
+                static_data.pipeline_parallelism.pool().as_deref(),
+                entrypoint_identities,
+            );
             let (committed_heights, committed_carrier_heights) = {
                 let transactions_view = state.transactions.view();
-                (
-                    Self::committed_heights_for_prepared_transactions(
-                        &prepared_txs,
-                        &transactions_view,
-                    ),
-                    Self::committed_heights_for_entrypoint_carriers(&block, &transactions_view),
-                )
+                Self::committed_transaction_heights(&block, &prepared_txs, &transactions_view)
             };
             let cache_cap = static_data.pipeline_cfg.stateless_cache_cap;
             let cache_enabled = cache_cap > 0 && !block.header().is_genesis();
@@ -5360,8 +5367,8 @@ pub(crate) mod valid {
             clippy::result_large_err,
             reason = "Block validation propagates original resource and execution refusal owners without allocating an error box"
         )]
-        fn validate_static_state_dependent<'policy>(
-            block: &SignedBlock,
+        fn validate_static_state_dependent<'policy, 'block>(
+            block: &'block SignedBlock,
             topology: &Topology,
             genesis_account: &AccountId,
             state: &'policy crate::state::StateQueryView<'_>,
@@ -5370,7 +5377,10 @@ pub(crate) mod valid {
             time_source: &TimeSource,
             skip_block_signatures: bool,
             validation_profile: &ConsensusValidationProfile,
-        ) -> Result<StaticValidationData<'policy>, BlockValidationError> {
+        ) -> Result<
+            (StaticValidationData<'policy>, EntrypointIdentities<'block>),
+            BlockValidationError,
+        > {
             let state_height = state.block_hashes().len();
             let expected_block_height = if soft_fork {
                 state_height
@@ -5463,11 +5473,12 @@ pub(crate) mod valid {
                 block.da_commitments(),
                 block.da_pin_intents(),
             )?;
-            Self::validate_execution_context_with_state(
+            let entrypoint_identities = Self::validate_execution_context_with_state(
                 block,
                 topology,
                 state,
                 validation_profile,
+                pipeline_parallelism,
             )?;
             let block_height = block.header().height().get();
             let nexus = state.nexus();
@@ -5537,15 +5548,18 @@ pub(crate) mod valid {
             }
             let pipeline_cfg = state.pipeline().clone();
             let aggregate_lane = nexus.routing_policy.default_lane;
-            Ok(StaticValidationData {
-                expected_block_height,
-                max_clock_drift,
-                tx_params,
-                crypto_policy,
-                pipeline_cfg,
-                pipeline_parallelism: pipeline_parallelism.clone(),
-                aggregate_lane,
-            })
+            Ok((
+                StaticValidationData {
+                    expected_block_height,
+                    max_clock_drift,
+                    tx_params,
+                    crypto_policy,
+                    pipeline_cfg,
+                    pipeline_parallelism: pipeline_parallelism.clone(),
+                    aggregate_lane,
+                },
+                entrypoint_identities,
+            ))
         }
         fn npos_effects_error(message: impl Into<String>) -> BlockValidationError {
             BlockValidationError::NposEffectsInvalid(message.into())
@@ -5829,10 +5843,19 @@ pub(crate) mod valid {
             clippy::result_large_err,
             reason = "Block validation propagates original resource and execution refusal owners without allocating an error box"
         )]
-        fn validate_execution_context_alignment(
-            block: &SignedBlock,
+        /// Compare each external entrypoint's canonical identity with its recorded context
+        /// and return the external identities for installation at metadata preparation.
+        /// An external identity is computed from the borrowed original without initializing
+        /// its intent memo (an initialized memo is read), with the same serialization and
+        /// work charges as hashing a clone; other entrypoints use their outer hash. An
+        /// unmetered caller hashes on the configured workers. The first mismatching index
+        /// in input order is reported either way.
+        fn validate_execution_context_alignment<'block>(
+            block: &'block SignedBlock,
             bundle: &BlockExecutionContextBundle,
-        ) -> Result<(), BlockValidationError> {
+            pool: Option<&rayon::ThreadPool>,
+        ) -> Result<EntrypointIdentities<'block>, BlockValidationError> {
+            use rayon::prelude::*;
             let expected_len = block.external_entrypoint_count();
             if bundle.external.len() != expected_len {
                 return Err(Self::execution_context_error(format!(
@@ -5840,31 +5863,70 @@ pub(crate) mod valid {
                     bundle.external.len()
                 )));
             }
-            for (idx, (entrypoint, context)) in block
-                .external_entrypoints_cloned()
-                .zip(bundle.external.iter())
-                .enumerate()
+            let profile = chain_discriminant();
+            let identity = |entrypoint: &'block TransactionEntrypoint| {
+                let _profile = ChainDiscriminantGuard::enter(profile);
+                match entrypoint {
+                    TransactionEntrypoint::External(tx) => {
+                        let identity = tx
+                            .prepare_entrypoint_identity()
+                            .expect("external transaction hash encoding should not fail");
+                        (identity.hash(), Some(identity))
+                    }
+                    other => (other.hash(), None),
+                }
+            };
+            let entrypoints = block.external_entrypoints_slice();
+            let identities: Vec<_> = match pool {
+                Some(pool)
+                    if entrypoints.len() > 1
+                        && !norito::core::decode_limits_active()
+                        && !norito::core::encode_work_accounting_active() =>
+                {
+                    pool.install(|| entrypoints.par_iter().map(identity).collect())
+                }
+                _ => {
+                    let mut identities = Vec::with_capacity(entrypoints.len());
+                    for (idx, (entrypoint, context)) in
+                        entrypoints.iter().zip(bundle.external.iter()).enumerate()
+                    {
+                        let (expected, identity) = identity(entrypoint);
+                        if context.entrypoint_hash != expected {
+                            return Err(Self::execution_context_error(format!(
+                                "execution context entrypoint hash mismatch at index {idx}"
+                            )));
+                        }
+                        identities.push((expected, identity));
+                    }
+                    identities
+                }
+            };
+            for (idx, ((expected, _), context)) in
+                identities.iter().zip(bundle.external.iter()).enumerate()
             {
-                let expected = entrypoint.hash();
-                if context.entrypoint_hash != expected {
+                if context.entrypoint_hash != *expected {
                     return Err(Self::execution_context_error(format!(
                         "execution context entrypoint hash mismatch at index {idx}"
                     )));
                 }
             }
-            Ok(())
+            Ok(identities
+                .into_iter()
+                .map(|(_, identity)| identity)
+                .collect())
         }
 
         #[expect(
             clippy::result_large_err,
             reason = "Block validation propagates original resource and execution refusal owners without allocating an error box"
         )]
-        fn validate_execution_context_with_state(
-            block: &SignedBlock,
+        fn validate_execution_context_with_state<'block>(
+            block: &'block SignedBlock,
             _topology: &Topology,
             state: &impl StateReadOnly,
             _profile: &ConsensusValidationProfile,
-        ) -> Result<(), BlockValidationError> {
+            pipeline_parallelism: &crate::state::PipelineParallelism,
+        ) -> Result<EntrypointIdentities<'block>, BlockValidationError> {
             let bundle = Self::checked_execution_context_header(block)?;
             let Some(bundle) = bundle else {
                 return if !block.header().is_genesis() && block.external_entrypoint_count() != 0 {
@@ -5872,12 +5934,14 @@ pub(crate) mod valid {
                         "missing execution context for external inputs",
                     ))
                 } else {
-                    Ok(())
+                    Ok(Vec::new())
                 };
             };
-            Self::validate_execution_context_alignment(block, bundle)?;
+            let pool = pipeline_parallelism.pool();
+            let identities =
+                Self::validate_execution_context_alignment(block, bundle, pool.as_deref())?;
             if block.header().is_genesis() {
-                return Ok(());
+                return Ok(identities);
             }
             let routing = crate::sumeragi::lanes::routing::RoutingSnapshot::of(state)
                 .map_err(BlockValidationError::ExecutionDeferred)?;
@@ -5909,27 +5973,42 @@ pub(crate) mod valid {
                     )));
                 }
             }
-            Ok(())
+            Ok(identities)
         }
 
-        fn committed_heights_for_prepared_transactions(
+        /// Both replay identities of an external input are the same. A reveal also
+        /// checks its outer carrier, independently of the inner signed transaction.
+        fn committed_transaction_heights(
+            block: &SignedBlock,
             prepared_txs: &[PreparedBlockTransaction],
             transactions: &impl TransactionsReadOnly,
-        ) -> Vec<Option<NonZeroUsize>> {
-            prepared_txs
+        ) -> (Vec<Option<NonZeroUsize>>, Vec<Option<NonZeroUsize>>) {
+            let signed: Vec<_> = prepared_txs
                 .iter()
                 .map(|prepared| transactions.get(&prepared.metadata.entrypoint_hash))
-                .collect()
-        }
-        fn committed_heights_for_entrypoint_carriers(
-            block: &SignedBlock,
-            transactions: &impl TransactionsReadOnly,
-        ) -> Vec<Option<NonZeroUsize>> {
-            block
+                .collect();
+            let mut signed_heights = signed.iter();
+            let carriers = block
                 .external_entrypoints_slice()
                 .iter()
-                .map(|entrypoint| transactions.get(&entrypoint.hash()))
-                .collect()
+                .map(|entrypoint| match entrypoint {
+                    // The same key read from the same view: an external carrier's identity is
+                    // its signed intent hash. Preparation emits one row per signed input.
+                    TransactionEntrypoint::External(_) => signed_heights
+                        .next()
+                        .copied()
+                        .unwrap_or_else(|| transactions.get(&entrypoint.hash())),
+                    TransactionEntrypoint::SealedReveal(_) => {
+                        let _inner = signed_heights.next();
+                        transactions.get(&entrypoint.hash())
+                    }
+                    TransactionEntrypoint::SealedCommitment(_)
+                    | TransactionEntrypoint::AnonymousBallot(_) => {
+                        transactions.get(&entrypoint.hash())
+                    }
+                })
+                .collect();
+            (signed, carriers)
         }
         /// Reject a block that carries more fee-exempt SCCP transactions than the per-block
         /// caps allow (`specs/sccp.md` §4.19). Eligibility is a pure function of the entry
@@ -6101,14 +6180,63 @@ pub(crate) mod valid {
                 .filter_map(Self::signed_transaction_from_entrypoint)
                 .collect()
         }
-        /// Prepare metadata once for each signed external entrypoint in canonical order.
-        fn prepare_external_transactions(block: &SignedBlock) -> Vec<PreparedBlockTransaction> {
-            Self::collect_external_signed_transactions(block)
-                .into_iter()
-                .map(|tx| PreparedBlockTransaction {
-                    metadata: crate::tx::AcceptedTransaction::prepare_signed_metadata(tx),
-                })
-                .collect()
+        /// Prepare the signed inputs in canonical order. Every external intent memo is
+        /// initialized here, as by the original preparation: from the identity computed at
+        /// context alignment for that exact transaction, or by hashing. A record of locally
+        /// verified evidence for the exact envelope supplies its metadata; any other input is
+        /// prepared in full. A metered caller discards the early identities and retains its
+        /// original serial codec operations and their original thread-local budget.
+        fn prepare_external_transactions(
+            block: &SignedBlock,
+            evidence: Option<crate::tx::Ed25519EvidenceContext<'_>>,
+            pool: Option<&rayon::ThreadPool>,
+            identities: EntrypointIdentities<'_>,
+        ) -> Vec<PreparedBlockTransaction> {
+            use rayon::prelude::*;
+            let txs = Self::collect_external_signed_transactions(block);
+            if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active()
+            {
+                return txs
+                    .into_iter()
+                    .map(|tx| PreparedBlockTransaction {
+                        metadata: AcceptedTransaction::prepare_signed_metadata(tx),
+                        equation: None,
+                    })
+                    .collect();
+            }
+            let entrypoints = block.external_entrypoints_slice();
+            if identities.len() == entrypoints.len() {
+                for (entrypoint, identity) in entrypoints.iter().zip(identities) {
+                    if let (TransactionEntrypoint::External(tx), Some(identity)) =
+                        (entrypoint, identity)
+                        && identity.is_of(tx)
+                    {
+                        identity.install();
+                    }
+                }
+            }
+            let profile = chain_discriminant();
+            let prepare = |tx: &SignedTransaction| {
+                let _profile = ChainDiscriminantGuard::enter(profile);
+                if let Some((metadata, equation)) =
+                    evidence.as_ref().and_then(|context| context.get_single(tx))
+                {
+                    return PreparedBlockTransaction {
+                        metadata,
+                        equation: Some(equation),
+                    };
+                }
+                PreparedBlockTransaction {
+                    metadata: AcceptedTransaction::prepare_signed_metadata(tx),
+                    equation: None,
+                }
+            };
+            match pool {
+                Some(pool) if txs.len() > 1 => {
+                    pool.install(|| txs.into_par_iter().map(prepare).collect())
+                }
+                _ => txs.into_iter().map(prepare).collect(),
+            }
         }
         #[cfg(feature = "bls")]
         #[allow(clippy::too_many_lines)]
@@ -6500,91 +6628,17 @@ pub(crate) mod valid {
                 prepared_txs.len(),
                 "signed entrypoint preparation must align with external entries",
             );
-            let mut ed25519_prechecked = vec![false; prepared_txs.len()];
             let ed25519_batch_cap = pipeline_cfg.signature_batch_max_ed25519;
-            if !is_genesis_block && ed25519_batch_cap > 0 {
-                struct Ed25519BatchItem {
-                    idx: usize,
-                }
-                fn verify_ed25519_batch_slices<'a>(
-                    messages: &[&'a [u8]],
-                    signatures: &[&'a [u8]],
-                    public_keys: &[iroha_crypto::Ed25519ParsedPublicKey],
-                    scratch: &mut iroha_crypto::Ed25519BatchScratch<'a>,
-                ) -> Result<(), iroha_crypto::Error> {
-                    iroha_crypto::ed25519_verify_batch_preparsed_deterministic_with_scratch(
-                        messages,
-                        signatures,
-                        public_keys,
-                        scratch,
-                    )
-                }
-                let mut items = Vec::with_capacity(prepared_txs.len());
-                let mut messages = Vec::with_capacity(prepared_txs.len());
-                let mut signatures = Vec::with_capacity(prepared_txs.len());
-                let mut public_keys = Vec::with_capacity(prepared_txs.len());
-                let mut scratch = iroha_crypto::Ed25519BatchScratch::default();
-                for (idx, (tx, prepared)) in signed_txs
-                    .iter()
-                    .copied()
-                    .zip(prepared_txs.iter())
-                    .enumerate()
-                {
-                    let signature = tx.signature().payload().payload();
-                    if ed25519_prechecked[idx] {
-                        continue;
-                    }
-                    if signature.len() != crate::tx::ED25519_SIGNATURE_LENGTH {
-                        continue;
-                    }
-                    let Some(public_key) = prepared.metadata.single_ed25519_key else {
-                        continue;
-                    };
-                    items.push(Ed25519BatchItem { idx });
-                    messages.push(prepared.metadata.payload_hash.as_ref().as_slice());
-                    signatures.push(signature);
-                    public_keys.push(public_key);
-                }
-                let signature_error = |tx: &SignedTransaction, detail: String| {
-                    BlockValidationError::TransactionAccept(
-                        AcceptTransactionFail::SignatureVerification(
-                            SignatureVerificationFail::new(
-                                tx.signature().clone(),
-                                SignatureRejectionCode::InvalidSignature,
-                                detail,
-                            ),
-                        ),
-                    )
-                };
-                for range_start in (0..items.len()).step_by(ed25519_batch_cap) {
-                    let range_end = range_start
-                        .saturating_add(ed25519_batch_cap)
-                        .min(items.len());
-                    let messages = &messages[range_start..range_end];
-                    let signatures = &signatures[range_start..range_end];
-                    let public_keys = &public_keys[range_start..range_end];
-                    if let Err(err) =
-                        verify_ed25519_batch_slices(messages, signatures, public_keys, &mut scratch)
-                    {
-                        if let Some((relative_idx, detail)) =
-                            iroha_crypto::ed25519_first_bad_preparsed_deterministic_with_scratch(
-                                messages,
-                                signatures,
-                                public_keys,
-                                &mut scratch,
-                            )
-                        {
-                            let idx = items[range_start + relative_idx].idx;
-                            return Err(signature_error(signed_txs[idx], detail));
-                        }
-                        let idx = items.get(range_start).map_or(0, |item| item.idx);
-                        return Err(signature_error(signed_txs[idx], err.to_string()));
-                    }
-                    for item in &items[range_start..range_end] {
-                        ed25519_prechecked[item.idx] = true;
-                    }
-                }
-            }
+            let ed25519_prechecked = if !is_genesis_block && ed25519_batch_cap > 0 {
+                Self::verify_ed25519_groups(
+                    &signed_txs,
+                    prepared_txs,
+                    ed25519_batch_cap,
+                    static_data.pipeline_parallelism.pool().as_deref(),
+                )?
+            } else {
+                vec![false; prepared_txs.len()]
+            };
             let isolate_observations = crate::status::replay_observations_are_isolated();
             let validate_tx = |(idx, (tx, prepared)): (
                 usize,
@@ -6705,6 +6759,121 @@ pub(crate) mod valid {
                 return Err(BlockValidationError::MerkleRootMismatch);
             }
             Ok(())
+        }
+
+        /// Verify every eligible single-Ed25519 input in its original ordered groups of
+        /// `batch_cap` and return which inputs were checked, or the original first refusal.
+        /// With a worker pool, missing strict equations of a multi-group block are first
+        /// established independently on the workers. A group whose every member then holds
+        /// matching evidence skips the arithmetic its original batch necessarily accepts;
+        /// every other group runs the original verifier, success cache and bisection.
+        #[expect(
+            clippy::result_large_err,
+            reason = "Block validation propagates original resource and execution refusal owners without allocating an error box"
+        )]
+        fn verify_ed25519_groups(
+            signed_txs: &[&SignedTransaction],
+            prepared_txs: &[PreparedBlockTransaction],
+            ed25519_batch_cap: usize,
+            pool: Option<&rayon::ThreadPool>,
+        ) -> Result<Vec<bool>, BlockValidationError> {
+            use rayon::prelude::*;
+            let mut ed25519_prechecked = vec![false; prepared_txs.len()];
+            struct Ed25519BatchItem {
+                idx: usize,
+            }
+            let mut items = Vec::with_capacity(prepared_txs.len());
+            let mut equations = Vec::with_capacity(prepared_txs.len());
+            let mut messages = Vec::with_capacity(prepared_txs.len());
+            let mut signatures = Vec::with_capacity(prepared_txs.len());
+            let mut public_keys = Vec::with_capacity(prepared_txs.len());
+            let mut scratch = iroha_crypto::Ed25519BatchScratch::default();
+            for (idx, (tx, prepared)) in signed_txs
+                .iter()
+                .copied()
+                .zip(prepared_txs.iter())
+                .enumerate()
+            {
+                let signature = tx.signature().payload().payload();
+                if signature.len() != crate::tx::ED25519_SIGNATURE_LENGTH {
+                    continue;
+                }
+                let Some(public_key) = prepared.metadata.single_ed25519_key else {
+                    continue;
+                };
+                items.push(Ed25519BatchItem { idx });
+                equations.push(prepared.equation);
+                messages.push(prepared.metadata.payload_hash.as_ref().as_slice());
+                signatures.push(signature);
+                public_keys.push(public_key);
+            }
+            // Establish missing equations independently on the configured workers.
+            // A failed speculative equation is never a rejection. The original
+            // complete batch, TLS cache and bisection decide failures on the caller.
+            if items.len() > ed25519_batch_cap
+                && equations.iter().any(Option::is_none)
+                && let Some(pool) = pool
+            {
+                pool.install(|| {
+                    equations
+                        .par_iter_mut()
+                        .zip(items.par_iter())
+                        .for_each(|(proof, item)| {
+                            if proof.is_none() {
+                                let prepared = &prepared_txs[item.idx].metadata;
+                                *proof = prepared.single_ed25519_key.and_then(|key| {
+                                    key.verify_equation_for_evidence(
+                                        prepared.payload_hash.as_ref(),
+                                        signed_txs[item.idx].signature().payload().payload(),
+                                    )
+                                });
+                            }
+                        });
+                });
+            }
+            let signature_error = |tx: &SignedTransaction, detail: String| {
+                BlockValidationError::TransactionAccept(
+                    AcceptTransactionFail::SignatureVerification(SignatureVerificationFail::new(
+                        tx.signature().clone(),
+                        SignatureRejectionCode::InvalidSignature,
+                        detail,
+                    )),
+                )
+            };
+            for range_start in (0..items.len()).step_by(ed25519_batch_cap) {
+                let range_end = range_start
+                    .saturating_add(ed25519_batch_cap)
+                    .min(items.len());
+                let messages = &messages[range_start..range_end];
+                let signatures = &signatures[range_start..range_end];
+                let public_keys = &public_keys[range_start..range_end];
+                if let Err(err) = iroha_crypto::ed25519_verify_batch_with_equation_evidence(
+                    messages,
+                    signatures,
+                    public_keys,
+                    &equations[range_start..range_end],
+                    &mut scratch,
+                ) {
+                    if let Some((relative_idx, detail)) =
+                        iroha_crypto::ed25519_first_bad_preparsed_deterministic_with_scratch(
+                            messages,
+                            signatures,
+                            public_keys,
+                            &mut scratch,
+                        )
+                    {
+                        let idx = items[range_start + relative_idx].idx;
+                        return Err(signature_error(signed_txs[idx], detail));
+                    }
+                    let idx = items.get(range_start).map_or(0, |item| item.idx);
+                    return Err(signature_error(signed_txs[idx], err.to_string()));
+                }
+                for item in &items[range_start..range_end] {
+                    ed25519_prechecked[item.idx] = true;
+                }
+            }
+
+            Ok(ed25519_prechecked)
         }
 
         #[expect(
@@ -9464,24 +9633,59 @@ mod event {
             core::iter::once(block_event.into())
         }
     }
-    impl EventProducer for ValidBlock {
-        fn produce_events(&self) -> impl Iterator<Item = PipelineEventBox> {
+    impl ValidBlock {
+        /// Events of this block, reusing the output check that `verified` performed.
+        ///
+        /// [`StateBlock::verified_execution_output`] ran `validate_execution_outputs`, which
+        /// begins with `validate_output_merkle_cache`, or its seal-bound equivalent. `verified`
+        /// still holds the shared borrow it ran under, so this block cannot have changed or been
+        /// replaced since. The check is reused only for that exact allocation and only while no
+        /// codec meter is active; otherwise the original validation runs. The events, their
+        /// order and any logged refusal equal [`EventProducer::produce_events`].
+        #[expect(
+            dead_code,
+            reason = "The executor caller lands with block-fixed's move of event production to \
+                      Finishing (requests/validate-to-block-fixed-verified-events.md)"
+        )]
+        pub(crate) fn produce_verified_events<'a>(
+            &'a self,
+            verified: &crate::state::VerifiedExecutionOutput<'_>,
+        ) -> impl Iterator<Item = PipelineEventBox> + use<'a> {
+            self.events_with_verified_outputs(Self::outputs_verified_by(
+                verified.block(),
+                self.as_ref(),
+            ))
+        }
+
+        /// Whether outputs proven on `verified_block` stand for `block`: the same allocation,
+        /// with no decode-limit or encode-work accounting scope active.
+        fn outputs_verified_by(verified_block: &SignedBlock, block: &SignedBlock) -> bool {
+            std::ptr::eq(verified_block, block)
+                && !norito::core::decode_limits_active()
+                && !norito::core::encode_work_accounting_active()
+        }
+
+        /// Pipeline events of this block. Unless `outputs_verified`, validate the complete body
+        /// first: a missing or malformed output must never default to Approved.
+        fn events_with_verified_outputs(
+            &self,
+            outputs_verified: bool,
+        ) -> impl Iterator<Item = PipelineEventBox> + '_ {
             let block = self.as_ref();
             let block_height = block.header().height();
             let is_genesis = block.header().is_genesis();
-            // Validate the complete body before exposing any status. A missing
-            // or malformed output must never default to Approved.
-            let valid_outputs = match block.validate_output_merkle_cache() {
-                Ok(()) => true,
-                Err(error) => {
-                    iroha_logger::error!(
-                        block_height = block_height.get(),
-                        %error,
-                        "validated block event source has invalid execution outputs"
-                    );
-                    false
-                }
-            };
+            let valid_outputs = outputs_verified
+                || match block.validate_output_merkle_cache() {
+                    Ok(()) => true,
+                    Err(error) => {
+                        iroha_logger::error!(
+                            block_height = block_height.get(),
+                            %error,
+                            "validated block event source has invalid execution outputs"
+                        );
+                        false
+                    }
+                };
             let committed_routes = block
                 .execution_context()
                 .map(|bundle| bundle.external.as_slice());
@@ -9539,6 +9743,11 @@ mod event {
             tx_events
                 .map(PipelineEventBox::from)
                 .chain(block_event.into_iter().map(Into::into))
+        }
+    }
+    impl EventProducer for ValidBlock {
+        fn produce_events(&self) -> impl Iterator<Item = PipelineEventBox> {
+            self.events_with_verified_outputs(false)
         }
     }
     impl EventProducer for CommittedBlock {

@@ -4419,8 +4419,26 @@ pub fn privacy_public_reserve_owner_v1(
     reserve_asset_id: &AssetId,
 ) -> Result<Option<PrivacyPublicReserveOwnerV1>, String> {
     let mut found = None;
+    // Every protocol's key hashes the same canonical asset encoding, which is pure outside a
+    // bounded encode-work scope: derive it once, where the first key originally derived it.
+    // Inside a scope each key is still derived separately, so the scope is charged exactly the
+    // original three encodes and refuses at the same point.
+    let shared_digest = if norito::core::encode_work_accounting_active() {
+        None
+    } else {
+        Some(PrivacyCommitmentKeyV1::public_reserve_asset_digest(
+            reserve_asset_id,
+        )?)
+    };
     for protocol_id in PRIVACY_PUBLIC_RESERVE_PROTOCOLS_V1 {
-        let key = PrivacyCommitmentKeyV1::public_reserve_custody(protocol_id, reserve_asset_id)?;
+        let key = match shared_digest {
+            // Each listed protocol passes `public_reserve_custody`'s protocol check.
+            Some(reserve_asset_digest) => PrivacyCommitmentKeyV1::PublicReserveCustody {
+                protocol_id,
+                reserve_asset_digest,
+            },
+            None => PrivacyCommitmentKeyV1::public_reserve_custody(protocol_id, reserve_asset_id)?,
+        };
         let Some(record) = commitments.get(&key) else {
             continue;
         };
@@ -6782,14 +6800,22 @@ impl PrivacyCommitmentKeyV1 {
         ) {
             return Err("public-reserve custody requires Orchard or private-IVM".to_owned());
         }
+        Ok(Self::PublicReserveCustody {
+            protocol_id,
+            reserve_asset_digest: Self::public_reserve_asset_digest(reserve_asset_id)?,
+        })
+    }
+    /// Domain-separated digest of the exact asset identifier's canonical Norito frame.
+    ///
+    /// # Errors
+    ///
+    /// Rejects failed canonical asset-identifier encoding.
+    fn public_reserve_asset_digest(reserve_asset_id: &AssetId) -> Result<[u8; 32], String> {
         let mut hasher = blake3::Hasher::new();
         hasher.update(PRIVACY_PUBLIC_RESERVE_ASSET_DIGEST_DOMAIN_V1);
         norito::core::write_canonical_to_writer(reserve_asset_id, &mut hasher)
             .map_err(|error| format!("cannot encode exact public-reserve asset ID: {error}"))?;
-        Ok(Self::PublicReserveCustody {
-            protocol_id,
-            reserve_asset_digest: *hasher.finalize().as_bytes(),
-        })
+        Ok(*hasher.finalize().as_bytes())
     }
     /// Ordered bounds covering all custody rows for one permitted pool protocol.
     ///

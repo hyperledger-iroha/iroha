@@ -113,7 +113,6 @@ structure FrameInputs (x : Session) (job : CommitApply.Head) : Prop where
   height : x.frame.height = (x.bodyOf job.body).header.height
   results : x.frame.hasResults = true
   proposal : x.frame.proposalCommitmentsOk = true
-  outputStructure : x.frame.outputStructureOk = true
   merkle : x.frame.outputMerkleOk = true
   header : ∀ bytes, x.preparation.encoding.header = .ok bytes →
     x.store.canonicalHeader (x.bodyOf job.body).header = some bytes
@@ -156,7 +155,7 @@ theorem Ready.checked {x job} (ok : Ready x job) :
     ok.execution.pool.trans (congrArg some pool),parts,?_,?_,ok.inputs.payload⟩
   · rw [ok.execution.preimage,ok.inputs.digest,ok.execution.result]
   · apply (KuraAppend.validated_iff ..).mpr
-    exact ⟨x.certificate,rfl,ok.inputs.results,ok.inputs.proposal,ok.inputs.outputStructure,ok.inputs.merkle,r,
+    exact ⟨x.certificate,rfl,ok.inputs.results,ok.inputs.proposal,ok.inputs.merkle,r,
       ok.execution.preimage.symm ▸ decode,bounded,height,time,len,hash,wire,same,identity⟩
 
 theorem Ready.stage {x job} (ok : Ready x job) :
@@ -219,7 +218,7 @@ variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
 /-- From a formed CommitQC and a covered persistence barrier, service of the
 older queue and of this ready job produces the certified applied height. Each
 of the three worker replies follows from its native decision and IO inputs. -/
-theorem applied {f : VoteAuthentication.Formation h d} {s : Site f}
+theorem applied {f : VoteOrigin.Formation h d} {s : Site f}
     (a : Available s) (n : Delivery a) (x : Session)
     (driver : DriverPipeline.State) (objects : Actions) (seq : Nat) (prior : List CommitApply.Head)
     (invariant : DriverBarrier.Invariant driver.barrier) (covered : Covered driver seq)
@@ -231,7 +230,7 @@ theorem applied {f : VoteAuthentication.Formation h d} {s : Site f}
     (config : x.config = n.configId) (cursor : CommitApply.Cursor)
     (retries : RetryHistory x b n.live.applied (head a.item) cursor)
     (now : UInt64) (release : Nat → Bool) (due : CommitApply.ready cursor now release = true) :
-    Certified h (.commit f.qc.fields.view.toNat s.installed.tip.value) ∧
+    HonestCommitQC h f.qc.fields.view.toNat s.installed.tip.value ∧
     s.installed.result.emitted[a.older.length]? = some a.item ∧
     ServicePrefix b [head a.item] previous (enqueue objects false false prior (returned driver (objects.offer a.item) seq))
       n.live.applied ∧

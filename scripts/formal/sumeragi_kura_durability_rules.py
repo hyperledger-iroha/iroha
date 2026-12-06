@@ -38,6 +38,7 @@ WIRING = {
     "kuraReadMarker": (KURA, "BlockStore", "fn read_commit_marker("),
     "kuraReadSyncedMarker": (KURA, "BlockStore", "fn read_synced_commit_marker("),
     "kuraSyncMarker": (KURA, "BlockStore", "fn sync_commit_marker_file("),
+    "kuraSyncMarkerAfter": (KURA, "BlockStore", "fn sync_commit_marker_file_after("),
 }
 
 ATTRIBUTES = {"kuraAppendBatch": "#[allow(clippy::too_many_lines)]"}

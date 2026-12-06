@@ -43,7 +43,7 @@ private theorem enumerate (n : Nat) (xs : List Nat) (unique : xs.Nodup)
   · simp [member, bounds i member]
   · simp [member]
 
-theorem signers (f : VoteAuthentication.Formation h d) :
+theorem signers (f : VoteOrigin.Formation h d) :
     f.qc.signers = (List.range c.members.length).filter f.qc.signers.contains ∧
     f.qc.signers.length = VotePool.quorum c.members.length := by
   have yes : (ReceivedQuorum.step (f.nodes f.dest).core f.agg f.raiseStage f.pool f.sender f.vote).2 =
@@ -73,7 +73,7 @@ structure Historical (env : Env) (body : Body) (qc : QC) (members : List Nat) : 
   bitmap : env.bitmapOk body.source.config qc = true
   aggregate : env.verifyAggregate body.source.config qc = true
 
-theorem authenticated {env : Env} {body : Body} (f : VoteAuthentication.Formation h d)
+theorem authenticated {env : Env} {body : Body} (f : VoteOrigin.Formation h d)
     (historical : Historical env body f.qc c.members)
     (bound : ExecutorPrepare.binds body f.qc = true)
     (pools : body.availabilityPool = some env.pool ∧ body.payloadPool = some env.pool) :

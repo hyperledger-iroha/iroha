@@ -64,8 +64,8 @@ variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
 /-- Agreement needs no progress premise. Each worker may have encountered
 arbitrary earlier requests on its original execution. The two CommitQCs
 were formed in one authenticated domain under the honest signing rules. -/
-theorem publicationAgreement (rules : HonestRules h)
-    (a b : VoteAuthentication.Formation h d)
+theorem publicationAgreement (rules : HonestMemberRules h)
+    (a b : VoteOrigin.Formation h d)
     (left : a.qc.fields.kind = .commit) (right : b.qc.fields.kind = .commit)
     {x y xs ys i j servedX servedY bodyX bodyY cfgX cfgY}
     (px : publish x (afterCalls x xs) i servedX bodyX a.qc = .ok cfgX)
@@ -73,12 +73,12 @@ theorem publicationAgreement (rules : HonestRules h)
     x.blockHash = y.blockHash ∧ x.result = y.result := by
   obtain ⟨_,bx,rx,_⟩ := publishedMatches _ _ _ _ _ _ _ px
   obtain ⟨_,by',ry,_⟩ := publishedMatches _ _ _ _ _ _ _ py
-  rw [bx,rx,by',ry,VoteAuthentication.commitAgreement rules a b left right]
+  rw [bx,rx,by',ry,VoteOrigin.commitAgreement rules a b left right]
   exact ⟨rfl,rfl⟩
 
 /-- Specialization to the first publication in the forward driver proof. -/
-theorem forwardAgreement (rules : HonestRules h)
-    {a b : VoteAuthentication.Formation h d} {sa : CertifiedApply.Site a} {sb : CertifiedApply.Site b}
+theorem forwardAgreement (rules : HonestMemberRules h)
+    {a b : VoteOrigin.Formation h d} {sa : CertifiedApply.Site a} {sb : CertifiedApply.Site b}
     (u : CertifiedApply.Available sa) (v : CertifiedApply.Available sb)
     {x y : NativeApply.Session}
     (px : NativeApply.Replies x (CertifiedApply.head u.item))

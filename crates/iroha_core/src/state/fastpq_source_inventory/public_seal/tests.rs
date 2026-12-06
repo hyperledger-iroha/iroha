@@ -333,6 +333,47 @@ impl norito::SerializePayload for BudgetedField {
 }
 
 #[test]
+fn buffered_field_frames_equal_the_streamed_fields_with_and_without_a_codec_meter() {
+    let original = archive();
+    let reference = reference_stream(&original);
+    let mut buffered = Vec::new();
+    write_public_transcript_stream(&original, &mut buffered).unwrap();
+    assert_eq!(buffered, reference);
+    // Under a codec meter every field takes the two-pass stream and emits the same bytes.
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
+    let mut metered = Vec::new();
+    norito::core::with_decode_limits_scope(limits, || {
+        assert!(!FieldFrames::new(&mut io::sink()).buffered);
+        write_public_transcript_stream(&original, &mut metered)
+    })
+    .unwrap();
+    assert_eq!(metered, reference);
+    // One field at a time: the reused buffer never carries bytes of an earlier field.
+    let mut frames = Vec::new();
+    let mut streamed = Vec::new();
+    {
+        let mut fields = FieldFrames::new(&mut frames);
+        assert!(fields.buffered);
+        for bundle in original.values() {
+            for transcript in bundle {
+                fields.write(&transcript.poseidon_preimage_digest).unwrap();
+                write_canonical_field(&mut streamed, &transcript.poseidon_preimage_digest).unwrap();
+                for delta in &transcript.deltas {
+                    fields.write(&delta.from_account).unwrap();
+                    fields.write(&delta.amount).unwrap();
+                    fields.write(&7_u64).unwrap();
+                    write_canonical_field(&mut streamed, &delta.from_account).unwrap();
+                    write_canonical_field(&mut streamed, &delta.amount).unwrap();
+                    write_canonical_field(&mut streamed, &7_u64).unwrap();
+                }
+            }
+        }
+    }
+    assert!(!frames.is_empty());
+    assert_eq!(frames, streamed);
+}
+
+#[test]
 fn canonical_budgeted_field_has_the_exact_primitive_frame() {
     let mut actual = Vec::new();
     write_canonical_field(&mut actual, &BudgetedField).unwrap();

@@ -48,7 +48,7 @@ private theorem ready : Ready x job := by
     ⟨⟨⟨rfl,rfl⟩,rfl,rfl,rfl,rfl,rfl,rfl,Or.inr ⟨rfl,rfl,rfl,rfl,rfl⟩,
        rfl,rfl,rfl,rfl,rfl,rfl⟩,rfl,by decide,by decide,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
   have inputs : FrameInputs x job :=
-    ⟨rfl,rfl,rfl,rfl,rfl,fun _ eq => congrArg some (Except.ok.inj eq),
+    ⟨rfl,rfl,rfl,rfl,fun _ eq => congrArg some (Except.ok.inj eq),
       fun _ eq => congrArg some (Except.ok.inj eq),
       fun _ eq => congrArg some (Except.ok.inj eq),rfl,
       ⟨⟨2,40,2,⟨9,18,25,50⟩⟩,9,18,rfl,rfl,rfl,rfl,rfl,rfl⟩,⟨[[8],[],[9,10]],rfl,rfl⟩⟩

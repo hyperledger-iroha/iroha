@@ -1429,6 +1429,26 @@ where
     }
 }
 
+impl<K, V> BptreeMapWriteTxn<'_, K, V>
+where
+    K: Clone + Ord + Debug + 'static,
+    V: Clone + 'static,
+{
+    /// Begin a private checkpoint that opens at its first edit.
+    ///
+    /// Observably equal to [`Self::checkpoint`]: generation exhaustion refuses
+    /// here, reads see the same entries, and apply or abort leave the same tree.
+    /// Until an edit opens it, the parent root is not saved and the generation is
+    /// not advanced, so an untouched checkpoint costs no copy-on-write generation
+    /// and no work to apply or abort. Only untracked writers defer, because
+    /// prepaid planning observes the cursor generation before an edit.
+    pub fn deferred_checkpoint(&mut self) -> Result<BptreeMapCheckpoint<'_, K, V>, PlanningError> {
+        crate::internals::bptree::cursor::CursorCheckpoint::new_deferred(self.inner.as_mut())
+            .map(|inner| BptreeMapCheckpoint { inner })
+            .ok_or(PlanningError::Overflow)
+    }
+}
+
 impl<K, V, P> BptreeMapWriteTxn<'_, K, V, Prepaid<P>>
 where
     K: Clone + Ord + Debug + 'static,
@@ -1601,6 +1621,14 @@ where
         BptreeMapReadSnapshot {
             inner: SnapshotType::W(self.inner.as_ref()),
         }
+    }
+
+    /// Whether this checkpoint is deferred and no edit has opened it yet.
+    ///
+    /// An unopened checkpoint has not changed its writer: applying or dropping it
+    /// moves nothing.
+    pub fn is_unopened(&self) -> bool {
+        self.inner.is_deferred()
     }
 
     /// Begin a nested private checkpoint; overflow leaves the parent unchanged.

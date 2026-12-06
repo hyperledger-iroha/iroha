@@ -208,7 +208,7 @@ variable {c : Committee} {history : History c} {d : VotePoolAgreement.Domain}
 /-- Follow a formed commit through the original append, one recoverable
 capture failure, pending preparation, successful capture and Core consumption.
 No worker reply is a premise. The driver services the ready polls in order. -/
-theorem applied {f : VoteAuthentication.Formation history d} {s : Site f}
+theorem applied {f : VoteOrigin.Formation history d} {s : Site f}
     (a : Available s) (n : Delivery a) (x : Session)
     (historical : StoreAuthority.Historical x.store (x.bodyOf a.body.bodyId) f.qc c.members)
     (original : (x.bodyOf a.body.bodyId).head f.qc = head a.item)
@@ -359,7 +359,7 @@ theorem PendingHistory.readyToPublish {x h b previous tail cursor count later re
 /-- Arbitrarily many append refusals and then one or more failed archive
 captures. The exact trace has one durable append, one check per capture retry,
 one final notice and the original successor queue. -/
-theorem appliedAfterCaptures {f : VoteAuthentication.Formation history d} {s : Site f}
+theorem appliedAfterCaptures {f : VoteOrigin.Formation history d} {s : Site f}
     (a : Available s) (n : Delivery a) (x : Session)
     (historical : StoreAuthority.Historical x.store (x.bodyOf a.body.bodyId) f.qc c.members)
     (original : (x.bodyOf a.body.bodyId).head f.qc = head a.item)

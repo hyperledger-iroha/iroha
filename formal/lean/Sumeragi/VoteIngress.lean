@@ -74,7 +74,8 @@ private def classOrder (bulkTurn : Bool) : List Class :=
   if bulkTurn then [.bulk,.control,.proposal] else [.control,.proposal,.bulk]
 
 private def rank (q : Queue P) (bulkEvery : Nat) (e : Entry P) : Nat × Nat × Nat :=
-  let bulkTurn := q.sinceBulk + 1 ≥ max bulkEvery 1 && q.rows.any (·.cls == .bulk)
+  -- since_bulk.saturating_add(1) on the u32 counter.
+  let bulkTurn := min (q.sinceBulk + 1) (2^32 - 1) ≥ max bulkEvery 1 && q.rows.any (·.cls == .bulk)
   let priority := (classOrder bulkTurn).idxOf e.cls
   let wrap := match q.cursor e.cls with
     | none => 0
@@ -99,15 +100,57 @@ private theorem next_mem (f : Entry P → Nat × Nat × Nat) (a : Entry P) (xs :
       · exact List.mem_cons.mpr (.inl h)
       · exact List.mem_cons.mpr (.inr (List.mem_cons_of_mem b h))
 
-def pop [DecidableEq P] (q : Queue P) (every : Nat) : Option (Entry P × Queue P) := do
-  -- Rust calculates since_bulk + 1 before choosing the class.
-  guard (q.sinceBulk + 1 < 2^32)
+/-- Ingress::pop. The u32 fairness counter takes `since_bulk.saturating_add(1)`
+both in the bulk-turn test and after a non-bulk pop, so no counter value stops
+a pop: only an empty ingress returns `none` (`pop_eq_none_iff`). -/
+def pop [DecidableEq P] (q : Queue P) (every : Nat) : Option (Entry P × Queue P) :=
   match q.rows with
   | [] => none
   | a :: rest =>
     let e := next (rank q every) a rest
-    return (e, {rows := q.rows.erase e, cursor := fun c => if c = e.cls then some e.peer else q.cursor c,
-                sinceBulk := if e.cls = .bulk then 0 else q.sinceBulk + 1})
+    some (e, {rows := q.rows.erase e, cursor := fun c => if c = e.cls then some e.peer else q.cursor c,
+              sinceBulk := if e.cls = .bulk then 0 else min (q.sinceBulk + 1) (2^32 - 1)})
+
+/-- A pop fails exactly when ingress is empty. There is no arithmetic premise:
+the saturating counter cannot stop a pop. -/
+theorem pop_eq_none_iff [DecidableEq P] (q : Queue P) (every : Nat) :
+    pop q every = none ↔ q.rows = [] := by
+  cases rows : q.rows <;> simp [pop, rows]
+
+/-- Every non-empty ingress serves a message, whatever the counter. -/
+theorem pop_some [DecidableEq P] (q : Queue P) (every : Nat) (ready : q.rows ≠ []) :
+    ∃ e after, pop q every = some (e, after) := by
+  cases served : pop q every with
+  | none => exact absurd ((pop_eq_none_iff q every).mp served) ready
+  | some r => exact ⟨r.1, r.2, rfl⟩
+
+/-- The counter after a pop: 0 when bulk was served, otherwise the u32
+`since_bulk.saturating_add(1)`. -/
+theorem pop_sinceBulk [DecidableEq P] {q : Queue P} {every : Nat} {e : Entry P} {after : Queue P}
+    (served : pop q every = some (e, after)) :
+    after.sinceBulk = if e.cls = .bulk then 0 else min (q.sinceBulk + 1) (2^32 - 1) := by
+  cases rows : q.rows with
+  | nil => simp [pop, rows] at served
+  | cons a rest =>
+    simp only [pop, rows, Option.some.injEq, Prod.mk.injEq] at served
+    obtain ⟨rfl, rfl⟩ := served
+    rfl
+
+/-- The counter is always a u32 value after a pop, from any state. So a
+counter that starts as a u32 value stays one and the `Nat` field is
+faithful to the Rust `since_bulk: u32`. -/
+theorem pop_sinceBulk_lt [DecidableEq P] {q : Queue P} {every : Nat} {e : Entry P} {after : Queue P}
+    (served : pop q every = some (e, after)) : after.sinceBulk < 2^32 := by
+  rw [pop_sinceBulk served]
+  split
+  · decide
+  · exact Nat.lt_of_le_of_lt (Nat.min_le_right _ _) (by decide)
+
+/-- For every u32 `bulk_every`, the saturating bulk-turn test agrees with the
+unbounded comparison `since_bulk + 1 ≥ max bulk_every 1`. -/
+theorem saturated_turn (s : Nat) {every : Nat} (fits : every < 2^32) :
+    min (s + 1) (2^32 - 1) ≥ max every 1 ↔ s + 1 ≥ max every 1 := by
+  omega
 
 /-- Strict priority in this pop: lane order, then the successor of the cursor
 among ready peers, with wraparound. Rows of one peer in one lane tie. -/
@@ -127,12 +170,11 @@ lower-priority prefix is skipped and later rows with equal rank stay queued. -/
 theorem popFront [DecidableEq P] (q : Queue P) (every : Nat) (e : Entry P)
     (before after : List (Entry P)) (rows : q.rows = before ++ e :: after)
     (earlier : ∀ x ∈ before, precedes q every e x = true)
-    (later : ∀ x ∈ after, precedes q every x e = false)
-    (room : q.sinceBulk + 1 < 2^32) :
+    (later : ∀ x ∈ after, precedes q every x e = false) :
     (pop q every).map Prod.fst = some e := by
   cases before with
   | nil =>
-    simpa [pop, rows, room, guard] using congrArg some (keepFront (rank q every) e after later)
+    simpa [pop, rows] using congrArg some (keepFront (rank q every) e after later)
   | cons a xs =>
     let f := rank q every
     have take : less (f e) (f (next f a xs)) = true := earlier _ (next_mem f a xs)
@@ -142,7 +184,7 @@ theorem popFront [DecidableEq P] (q : Queue P) (every : Nat) (e : Entry P)
       change next f (if less (f e) (f (next f a xs)) then e else next f a xs) after = e
       rw [if_pos take]
       exact keepFront f e after later
-    simpa [pop, rows, room, guard, f] using congrArg some win
+    simpa [pop, rows, f] using congrArg some win
 
 private theorem lessTrans {a b c : Nat × Nat × Nat}
     (ab : less a b = true) (bc : less b c = true) : less a c = true := by
@@ -211,6 +253,52 @@ private theorem popProjection [DecidableEq P] (q : Queue P) (every : Nat) (cls :
       exact first x hx (by change rank q every x = rank q every e; simp [rank,xc,xp,ec,ep])
     simp [empty,lane]
 
+/-- O8 at the counter's bound. When the bulk-turn test is due, a pop with a
+queued bulk row serves bulk and resets the counter. A saturated counter
+`2^32 - 1` makes the test due for every u32 `bulk_every` (`saturated_due`), so
+saturation never delays bulk. -/
+theorem bulkServed [DecidableEq P] {q : Queue P} {every : Nat} {e : Entry P} {after : Queue P}
+    (due : min (q.sinceBulk + 1) (2^32 - 1) ≥ max every 1) (waiting : ∃ x ∈ q.rows, x.cls = .bulk)
+    (served : pop q every = some (e, after)) : e.cls = .bulk ∧ after.sinceBulk = 0 := by
+  obtain ⟨x, member, bulk⟩ := waiting
+  cases rows : q.rows with
+  | nil => simp [rows] at member
+  | cons a rest =>
+    have chosen : e = next (rank q every) a rest := by
+      have h := served
+      simp only [pop, rows, Option.some.injEq, Prod.mk.injEq] at h
+      exact h.1.symm
+    have turn : (q.rows.any (·.cls == .bulk)) = true :=
+      List.any_eq_true.mpr ⟨x, member, by simp [bulk]⟩
+    have prio : ∀ y : Entry P, (rank q every y).1 = [Class.bulk, .control, .proposal].idxOf y.cls := by
+      intro y
+      have turnOn : (decide (min (q.sinceBulk + 1) (2^32 - 1) ≥ max every 1) &&
+          q.rows.any (·.cls == .bulk)) = true := by
+        rw [decide_eq_true due, turn, Bool.and_self]
+      show (classOrder _).idxOf y.cls = _
+      rw [turnOn]; rfl
+    have start : FirstMinimum (rank q every) [a] a := by refine ⟨?_,[],[],rfl,by simp⟩; simp [less]
+    have least := (scanFirst (rank q every) rest [a] a start).minimal x (by simpa [rows] using member)
+    have isBulk : e.cls = .bulk := by
+      subst chosen
+      cases cls : (next (rank q every) a rest).cls with
+      | bulk => rfl
+      | control | proposal =>
+        have low : (rank q every x).1 = 0 := by rw [prio, bulk]; rfl
+        have high : 0 < (rank q every (next (rank q every) a rest)).1 := by
+          rw [prio, cls]; decide
+        have wins : less (rank q every x) (rank q every (next (rank q every) a rest)) = true := by
+          unfold less; rw [low]; simp [high]
+        rw [wins] at least
+        contradiction
+    exact ⟨isBulk, by rw [pop_sinceBulk served, if_pos isBulk]⟩
+
+/-- A saturated counter makes the bulk-turn test due for every u32 `bulk_every`. -/
+theorem saturated_due {q : Queue P} {every : Nat} (saturated : q.sinceBulk = 2^32 - 1)
+    (fits : every < 2^32) : min (q.sinceBulk + 1) (2^32 - 1) ≥ max every 1 := by
+  rw [saturated]
+  omega
+
 /-- Every call here services ingress. Ticks and local events consume separate
 turns. A finite burst is allowed to drain without new arrivals or clear(). -/
 def drain [DecidableEq P] (every : Nat) (q : Queue P) : Nat → List (Entry P)
@@ -219,8 +307,8 @@ def drain [DecidableEq P] (every : Nat) (q : Queue P) : Nat → List (Entry P)
     | none => []
     | some (e,rest) => e :: drain every rest n
 
-theorem drain_perm [DecidableEq P] (q : Queue P) (every n : Nat) (size : q.rows.length = n)
-    (room : q.sinceBulk + n < 2^32) : (drain every q n).Perm q.rows := by
+theorem drain_perm [DecidableEq P] (q : Queue P) (every n : Nat) (size : q.rows.length = n) :
+    (drain every q n).Perm q.rows := by
   induction n generalizing q with
   | zero => simp [drain, List.length_eq_zero_iff.mp size]
   | succ n ih =>
@@ -230,19 +318,16 @@ theorem drain_perm [DecidableEq P] (q : Queue P) (every n : Nat) (size : q.rows.
       let e := next (rank q every) a rest
       have mem : e ∈ q.rows := rows ▸ next_mem _ _ _
       let after : Queue P := ⟨q.rows.erase e, fun c => if c = e.cls then some e.peer else q.cursor c,
-        if e.cls = .bulk then 0 else q.sinceBulk+1⟩
-      have safe : q.sinceBulk + 1 < 2^32 := by omega
-      have step : pop q every = some (e,after) := by simp [pop,safe,rows,e,after,guard]
+        if e.cls = .bulk then 0 else min (q.sinceBulk + 1) (2^32 - 1)⟩
+      have step : pop q every = some (e,after) := by simp [pop,rows,e,after]
       have remaining : after.rows.length = n := by
         simp [after,List.length_erase_of_mem mem,size]
-      have room' : after.sinceBulk + n < 2^32 := by
-        dsimp [after]; split <;> omega
-      simpa [drain,step,rows] using (List.Perm.cons e (ih after remaining room')).trans (List.perm_cons_erase mem).symm
+      simpa [drain,step,rows] using (List.Perm.cons e (ih after remaining)).trans (List.perm_cons_erase mem).symm
 
 /-- Each peer's messages in one lane emerge in exactly their original order
 and multiplicity, even if other lanes and peers run between them. -/
 theorem drainFIFO [DecidableEq P] (q : Queue P) (every n : Nat) (cls : Class) (peer : Nat)
-    (size : q.rows.length = n) (room : q.sinceBulk + n < 2^32) :
+    (size : q.rows.length = n) :
     (drain every q n).filter (fromLane cls peer) = q.rows.filter (fromLane cls peer) := by
   induction n generalizing q with
   | zero => simp [drain,List.length_eq_zero_iff.mp size]
@@ -252,25 +337,22 @@ theorem drainFIFO [DecidableEq P] (q : Queue P) (every n : Nat) (cls : Class) (p
     | cons a rest =>
       let e := next (rank q every) a rest
       let after : Queue P := ⟨q.rows.erase e, fun c => if c = e.cls then some e.peer else q.cursor c,
-        if e.cls = .bulk then 0 else q.sinceBulk+1⟩
-      have safe : q.sinceBulk + 1 < 2^32 := by omega
-      have step : pop q every = some (e,after) := by simp [pop,safe,rows,e,after,guard]
+        if e.cls = .bulk then 0 else min (q.sinceBulk + 1) (2^32 - 1)⟩
+      have step : pop q every = some (e,after) := by simp [pop,rows,e,after]
       have mem : e ∈ q.rows := rows ▸ next_mem _ a rest
       have remaining : after.rows.length = n := by simp [after,List.length_erase_of_mem mem,size]
-      have bound : after.sinceBulk + n < 2^32 := by dsimp [after]; split <;> omega
       have front := popProjection q every cls peer a rest rows
-      have tail := ih after remaining bound
+      have tail := ih after remaining
       cases inLane : fromLane cls peer e <;>
         simpa only [drain,step,rows,List.filter_cons,inLane,Bool.false_eq_true,if_false,if_true,tail]
           using (show (e :: after.rows).filter (fromLane cls peer) = _ from front)
 
 theorem served [DecidableEq P] {decode : List UInt8 → Option P} {instanceOf outer a peer bytes q q'}
-    (h : admitFrame decode instanceOf outer a peer bytes q = some q') (every : Nat)
-    (room : q'.sinceBulk + q'.rows.length < 2^32) :
+    (h : admitFrame decode instanceOf outer a peer bytes q = some q') (every : Nat) :
     ∃ v, decode bytes = some v ∧ instanceOf v = a.instanceId ∧ peer ∉ a.own ∧
       Envelope peer v ∈ drain every q' q'.rows.length := by
   obtain ⟨_,v,decoded,_,_,same,away,_,_,_,rfl⟩ := admission_iff.mp h
-  refine ⟨v,decoded,same,away,(drain_perm _ every _ rfl room).mem_iff.mpr ?_⟩
+  refine ⟨v,decoded,same,away,(drain_perm _ every _ rfl).mem_iff.mpr ?_⟩
   simp [pushVote]
 
 /-- Kernel::next_input gives a due tick and the local FIFO precedence before
@@ -340,10 +422,10 @@ def rustRules : List (String × String) := [
   ("ingressClass", "pub fn lane(class: TrafficClass) -> usize { match class {
     TrafficClass::Control => 0, TrafficClass::Proposal => 1, TrafficClass::Bulk => 2, } }"),
   ("ingressPop", "pub fn pop(&mut self) -> Option<(PublicKey, WireMessage)> {
-    let bulk_turn = self.since_bulk + 1 >= self.limits.bulk_every.max(1) && self.lanes[2].len > 0;
+    let bulk_turn = self.since_bulk.saturating_add(1) >= self.limits.bulk_every.max(1) && self.lanes[2].len > 0;
     let order: [usize; 3] = if bulk_turn { " ++ lanes true ++ " } else { " ++ lanes false ++ " };
     for lane in order { if let Some(next) = self.lanes[lane].pop() {
-      self.since_bulk = if lane == 2 { 0 } else { self.since_bulk + 1 }; return Some(next); } } None }"),
+      self.since_bulk = if lane == 2 { 0 } else { self.since_bulk.saturating_add(1) }; return Some(next); } } None }"),
   ("lanePush", "fn push(&mut self, from: PublicKey, msg: WireMessage, cap: usize) -> bool {
     let queue = self.peers.entry(from).or_default(); if is_status(&msg)
     && let Some(slot) = queue.iter_mut().find(|m| is_status(m)) { *slot = msg; return false; }

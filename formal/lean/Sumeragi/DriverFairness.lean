@@ -65,7 +65,7 @@ theorem Frequent.enough {ts : Stream} {gap through} (freq : Frequent ts gap thro
     exact Nat.le_trans (Nat.succ_le_succ (ih (by omega))) (Nat.le_trans (gain le ok) (mono ts lt))
 
 variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
-  {f : VoteAuthentication.Formation h d} {s : Site f} {a : Available s}
+  {f : VoteOrigin.Formation h d} {s : Site f} {a : Available s}
   {p : AtSite s} {x : NativeApply.Session}
 
 /-- The application proof uses the original worker observations and a prefix

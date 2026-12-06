@@ -1,21 +1,20 @@
 import Sumeragi.CompiledPlanValidationProgram
 
 /-! The loop iterates a shared borrow of the constructed vector. Each lookup
-uses the same pre-install window. Rust's validator and full configuration
-equality are the leaf contracts. -/
+uses the same pre-install window. Ready configurations use compiled height validation. Full
+slot equality compares the complete projected configurations. -/
 namespace Sumeragi.CompiledPlanValidation
 open AppliedNotice
 
-theorem accepts_eq {validateHeight : Config → UInt64 → Bool} {equal : Slot → Slot → Bool}
-    (valid : Config → Bool) (validator : ∀ c, validateHeight c (2^64-1) = valid c)
+theorem accepts_eq {equal : Slot → Slot → Bool}
     (slotsEqual : ∀ a b, equal a b = (a == b))
     (w : Window) (hh : UInt64) (x : UInt64 × Slot) :
-    accepts validateHeight equal w hh x = admissible valid w hh x := by
+    accepts equal w hh x = admissible CompiledValidateHeight.valid w hh x := by
   obtain ⟨k,v⟩ := x
   cases found : w k with
-  | none => cases v <;> simp [accepts,admissible,found,validator]
+  | none => cases v <;> simp [accepts,admissible,found,CompiledValidateHeight.valid]
   | some old =>
-    cases old <;> cases v <;> simp [accepts,admissible,validator,slotsEqual,found]
+    cases old <;> cases v <;> simp [accepts,admissible,CompiledValidateHeight.valid,slotsEqual,found]
     rename_i boundary predecessor c
     have different : (Slot.pending boundary predecessor == Slot.ready c) = false := by rfl
     by_cases atHeader : boundary = hh <;> simp [atHeader,different]
@@ -38,21 +37,20 @@ theorem scan_prefix (accept : UInt64 × Slot → Bool) (original pre rest : List
   rw [scan_eq,scan_eq,List.all_append]
   cases pre.all accept <;> cases rest.all accept <;> rfl
 
-theorem validate_eq {validateHeight : Config → UInt64 → Bool} {equal : Slot → Slot → Bool}
-    (valid : Config → Bool) (validator : ∀ c, validateHeight c (2^64-1) = valid c)
+theorem validate_eq {equal : Slot → Slot → Bool}
     (slotsEqual : ∀ a b, equal a b = (a == b))
     (w : Window) (hh : UInt64) (xs : Option (List (UInt64 × Slot))) :
-    validate validateHeight equal w hh xs = xs.filter (fun v => v.all (admissible valid w hh)) := by
-  have check := funext (accepts_eq valid validator slotsEqual w hh)
+    validate equal w hh xs = xs.filter (fun v => v.all (admissible CompiledValidateHeight.valid w hh)) := by
+  have check := funext (accepts_eq slotsEqual w hh)
   cases xs with
   | none => rfl
   | some ys => simp [validate,scan_eq,check,Option.filter]
 
-def run (valid : Config → Bool) (w : Window) (hh : UInt64) (xs : Option (List (UInt64 × Slot))) :=
-  validate (fun c _ => valid c) (· == ·) w hh xs
+def run (w : Window) (hh : UInt64) (xs : Option (List (UInt64 × Slot))) :=
+  validate (· == ·) w hh xs
 
-theorem run_eq (valid : Config → Bool) (w : Window) (hh : UInt64) (xs : Option (List (UInt64 × Slot))) :
-    run valid w hh xs = xs.filter (fun v => v.all (admissible valid w hh)) :=
-  validate_eq valid (fun _ => rfl) (fun _ _ => rfl) w hh xs
+theorem run_eq (w : Window) (hh : UInt64) (xs : Option (List (UInt64 × Slot))) :
+    run w hh xs = xs.filter (fun v => v.all (admissible CompiledValidateHeight.valid w hh)) :=
+  validate_eq (fun _ _ => rfl) w hh xs
 
 end Sumeragi.CompiledPlanValidation

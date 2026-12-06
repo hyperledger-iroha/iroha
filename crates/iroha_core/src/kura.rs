@@ -9218,15 +9218,32 @@ impl BlockStore {
         self.write_commit_marker_value(&marker)
     }
     fn sync_commit_marker_file(path: &Path, parent: &Path) -> Result<()> {
+        Self::sync_commit_marker_file_after(path, parent, None)
+    }
+    /// Make the published marker and its directory entry durable. `fresh` is the temporary
+    /// this writer created and synced, with its post-sync metadata, when the rename just
+    /// published it. The file barrier repeats only when the published object is not
+    /// provably that already-durable descriptor; the directory barrier always runs.
+    fn sync_commit_marker_file_after(
+        path: &Path,
+        parent: &Path,
+        fresh: Option<&(std::fs::File, SecureMetadata)>,
+    ) -> Result<()> {
         let persisted = std::fs::OpenOptions::new()
             .read(true)
             // FlushFileBuffers requires write access on Windows, even after a synced rename.
             .write(cfg!(windows))
             .open(path)
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        persisted
-            .sync_all()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        if !fresh.is_some_and(|(temporary, synced)| {
+            Self::published_marker_is_synced_original(temporary, synced, &persisted)
+        }) {
+            #[cfg(test)]
+            COMMIT_MARKER_FILE_SYNCS.with(|count| count.set(count.get() + 1));
+            persisted
+                .sync_all()
+                .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        }
         #[cfg(test)]
         if FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| {
             let count = remaining.get();
@@ -9240,6 +9257,39 @@ impl BlockStore {
         }
         sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
         Ok(())
+    }
+    /// Whether the published marker is the temporary this writer synced, without a data
+    /// change since: the same single-link object (device and inode) as the synced descriptor,
+    /// with that descriptor's post-sync length and modification time (a rename changes only
+    /// the change time), and the opened path equal to the renamed descriptor. Any other
+    /// object, a second link or an unreadable metadata value keeps the original file barrier.
+    #[cfg(unix)]
+    fn published_marker_is_synced_original(
+        temporary: &std::fs::File,
+        synced: &SecureMetadata,
+        persisted: &std::fs::File,
+    ) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let (Ok(renamed), Ok(opened)) = (
+            secure_file_metadata::from_file(temporary),
+            secure_file_metadata::from_file(persisted),
+        ) else {
+            return false;
+        };
+        Kura::sidecar_metadata_same_object(synced, &renamed)
+            && synced.nlink() == 1
+            && synced.len() == renamed.len()
+            && synced.mtime() == renamed.mtime()
+            && synced.mtime_nsec() == renamed.mtime_nsec()
+            && Kura::sidecar_file_metadata_unchanged(&renamed, &opened)
+    }
+    #[cfg(not(unix))]
+    fn published_marker_is_synced_original(
+        _temporary: &std::fs::File,
+        _synced: &SecureMetadata,
+        _persisted: &std::fs::File,
+    ) -> bool {
+        false
     }
 
     // A visible rename can precede a failed file or directory sync, even
@@ -9328,7 +9378,9 @@ impl BlockStore {
             ));
         }
         let temporary_path = path.with_extension("norito.tmp");
-        match std::fs::OpenOptions::new()
+        // A temporary this call created and synced keeps its descriptor and post-sync
+        // metadata across the rename; a retried temporary of unknown durability has none.
+        let fresh = match std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temporary_path)
@@ -9339,6 +9391,11 @@ impl BlockStore {
                     .and_then(|()| temporary.flush())
                     .and_then(|()| temporary.sync_all())
                     .map_err(|error| Error::IO(error, temporary_path.clone()))?;
+                // Only Unix compares the retained descriptor; elsewhere it closes here.
+                secure_file_metadata::from_file(&temporary)
+                    .ok()
+                    .filter(|_| cfg!(unix))
+                    .map(|synced| (temporary, synced))
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let existing = Self::read_bounded_commit_marker_bytes(&temporary_path)?
@@ -9360,12 +9417,13 @@ impl BlockStore {
                         temporary_path,
                     ));
                 }
+                None
             }
             Err(error) => return Err(Error::IO(error, temporary_path)),
-        }
+        };
         self.maybe_fail_commit_marker_after_temp_sync(&temporary_path)?;
         std::fs::rename(&temporary_path, &path).map_err(|error| Error::IO(error, path.clone()))?;
-        Self::sync_commit_marker_file(&path, parent)?;
+        Self::sync_commit_marker_file_after(&path, parent, fresh.as_ref())?;
         let readback = Self::read_bounded_commit_marker_bytes(&path)?.ok_or_else(|| {
             Error::IO(
                 std::io::Error::new(

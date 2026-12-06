@@ -37,7 +37,7 @@ RULES = {
     "kuraCertifiedSource": (READ, None, "pub(super) fn certified_source("),
     "kuraMatchesPayload": (WRITE, None, "pub(super) fn matches_payload("),
     "kuraOriginalProposal": (BLOCK, "SignedBlock", "pub fn matches_original_proposal_wire("),
-    "kuraCompareProposal": (BLOCK, "SignedBlock", "fn matches_preflighted_proposal("),
+    "kuraCompareProposal": (BLOCK, "SignedBlock", "fn matches_proposal_wire("),
     "kuraFinalityMerkle": (BLOCK_PAYLOAD, "SignedBlock", "pub fn validate_finality_merkle_commitments("),
     "kuraAttachedOutputMerkle": (BLOCK_PAYLOAD, "SignedBlock", "fn validate_attached_output_merkle("),
     "kuraWitnessedOutputSeal": (SEAL, "StateBlock<'_>", "fn validated_output_seal("),
@@ -51,9 +51,34 @@ RULES = {
 }
 
 WIRING = {
+    **{key: RULES[key] for key in (
+        "kuraWitnessedOutputSeal",
+        "kuraValidateExecutionOutputs",
+        "kuraOutputMerkleCache",
+        "kuraValidateOutputStructure",
+    )},
     "kuraMeasureWitness": (SEAL, "StateBlock<'_>", "pub(crate) fn verify_sumeragi_execution_witness("),
     "kuraCheckWitnessMeasurement": (SEAL, "StateBlock<'_>", "fn verify_publication_witness<'block>("),
     "kuraMeasureAttachment": (SEAL, "impl <'block> MeasuredOutputAttachment<'block>", "fn measure(block: &'block SignedBlock)"),
+    # Seal-bound output verification (KuraAppend.SealBound): every Rust order that may skip
+    # the complete validation, the seal's only mint and the laws its theorems take.
+    "kuraMeasureCapturedWitness": (SEAL, "StateBlock<'_>", "pub(crate) fn verify_captured_execution_witness("),
+    "kuraCheckWitnessWith": (SEAL, "StateBlock<'_>", "fn verify_publication_witness_with<'block>("),
+    "kuraSealBoundMeasurement": (SEAL, "StateBlock<'_>", "fn seal_bound_measurement("),
+    "kuraBoundSeal": (SEAL, "StateBlock<'_>", "fn bound_seal("),
+    "kuraSealBoundOutput": (SEAL, "StateBlock<'_>", "pub(in crate::state) fn seal_bound_execution_output<'block>("),
+    "kuraVerifiedOutput": (SEAL, "StateBlock<'_>", "pub(crate) fn verified_execution_output<'block>("),
+    "kuraValidateSealWith": (SEAL, "StateBlock<'_>", "fn validated_output_seal_with("),
+    "kuraAppendRevalidate": (SEAL, None, "fn appended_outputs_revalidate("),
+    "kuraAuthorizeCaptured": (SEAL, "StateBlock<'_>", "pub(crate) fn authorize_captured_output_publication("),
+    "kuraAuthorizeOutput": (SEAL, "StateBlock<'_>", "fn authorize_output_publication("),
+    "kuraMeasureAfterAppend": (SEAL, "impl <'block> MeasuredOutputAttachment<'block>", "fn after_append("),
+    "kuraSealBinding": (SEAL, "impl <'block> MeasuredOutputAttachment<'block>", "fn verify_binding("),
+    "kuraMintSeal": (SEAL, "StateBlock<'_>", "fn attach_execution_outputs<'block, E>("),
+    "kuraSealAfterAttach": (SEAL, "StateBlock<'_>", "pub(crate) fn execute_and_seal_ordinary_outputs_with_amx<E>("),
+    "kuraFrozenCapacity": ("crates/iroha_core/src/state/output_capacity.rs", "StateBlock<'_>", "fn frozen_output_capacity("),
+    "kuraCaptureCapacity": ("crates/iroha_core/src/state/output_capacity.rs", "StateBlock<'_>", "pub(super) fn capture_execution_output_capacity("),
+    "kuraMerkleView": ("crates/iroha_crypto/src/merkle.rs", "impl <T> MerkleTree<T>", "fn serialized_view("),
     "kuraProjection": (PROJECTION, "impl <'a> Proposal<'a>", "pub(super) fn new(block: &'a SignedBlock)"),
     "kuraProjectionLength": (PROJECTION, "impl <'a> Proposal<'a>", "pub(super) fn checked_payload_len("),
     "kuraProjectionPayload": (PROJECTION, "impl <'a> Payload<'a>", "fn new(source: &'a BlockPayload)"),

@@ -11,10 +11,14 @@
 //! as various forms of validation are performed.
 use ivm_abi::error::VmTrap;
 mod authority_admission;
+mod signature_evidence;
 use crate::execution_attempt::{ExecutionAttemptError, ExecutionDeferred};
 #[cfg(any(test, feature = "iroha-core-tests"))]
 use crate::queue::evaluate_policy_plan_with_nexus_and_world_at_block_height;
 use crate::state::network_policy_routes::CapturedNetworkPolicyRoute;
+pub(crate) use signature_evidence::Ed25519EvidenceContext;
+#[cfg(test)]
+pub(crate) use signature_evidence::isolate_ed25519_evidence;
 
 use crate::{
     compliance::{LaneComplianceContext, LaneComplianceEvaluation},
@@ -850,6 +854,20 @@ pub(crate) struct PreparedTransactionMetadata {
     /// Parsed transaction metadata nesting depths, in canonical metadata iteration order.
     metadata_depths: Result<Vec<(String, usize)>, TransactionLimitError>,
 }
+#[cfg(test)]
+impl PreparedTransactionMetadata {
+    /// Require every derived identity, length, key and depth to equal `original`'s. The
+    /// optional byte caches are not derived from the envelope and are compared by callers.
+    pub(crate) fn assert_same_derivation(&self, original: &Self) {
+        assert_eq!(self.signed_hash, original.signed_hash);
+        assert_eq!(self.stateless_cache_key, original.stateless_cache_key);
+        assert_eq!(self.entrypoint_hash, original.entrypoint_hash);
+        assert_eq!(self.payload_hash, original.payload_hash);
+        assert_eq!(self.encoded_len, original.encoded_len);
+        assert_eq!(self.single_ed25519_key, original.single_ed25519_key);
+        assert_eq!(self.metadata_depths, original.metadata_depths);
+    }
+}
 /// Signed transaction decoded from a versioned Torii payload with reusable admission metadata.
 ///
 /// This is public only so Torii can pass the decoded transaction across crate boundaries without
@@ -1678,6 +1696,26 @@ impl<'tx> AcceptedTransaction<'tx> {
     /// Build reusable stateless metadata for a signed transaction.
     #[must_use]
     pub(crate) fn prepare_signed_metadata(tx: &SignedTransaction) -> PreparedTransactionMetadata {
+        // Without Norito accounting, the envelope length and digest, the signing message and
+        // the intent identity come from one payload serialization. Each equals its independent
+        // derivation below, whose codec work a metered caller retains. Installing the intent
+        // identity initializes the memo exactly as reading the intent hash does.
+        if !norito::core::decode_limits_active()
+            && !norito::core::encode_work_accounting_active()
+            && let Ok(identities) = tx.canonical_identities()
+        {
+            let entrypoint_hash = identities.entrypoint.hash();
+            identities.entrypoint.install();
+            return Self::signed_metadata_with_payload_hash(
+                tx,
+                entrypoint_hash,
+                identities.payload_hash,
+                Self::framed_encoded_payload_len::<SignedTransaction>(identities.envelope_len),
+                None,
+                None,
+                StatelessValidationCacheKey(identities.envelope_hash),
+            );
+        }
         let encoded_len = Self::framed_encoded_len(tx);
         let entrypoint_hash = tx.hash_as_entrypoint();
         Self::signed_metadata_with_caches(
@@ -1697,12 +1735,31 @@ impl<'tx> AcceptedTransaction<'tx> {
         entrypoint_bytes: Option<Arc<Vec<u8>>>,
         stateless_cache_key: StatelessValidationCacheKey,
     ) -> PreparedTransactionMetadata {
+        Self::signed_metadata_with_payload_hash(
+            tx,
+            entrypoint_hash,
+            HashOf::new(tx.payload()),
+            encoded_len,
+            signed_bytes,
+            entrypoint_bytes,
+            stateless_cache_key,
+        )
+    }
+    fn signed_metadata_with_payload_hash(
+        tx: &SignedTransaction,
+        entrypoint_hash: HashOf<TransactionEntrypoint>,
+        payload_hash: HashOf<iroha_data_model::transaction::signed::TransactionPayload>,
+        encoded_len: usize,
+        signed_bytes: Option<Arc<Vec<u8>>>,
+        entrypoint_bytes: Option<Arc<Vec<u8>>>,
+        stateless_cache_key: StatelessValidationCacheKey,
+    ) -> PreparedTransactionMetadata {
         let signed_hash = HashOf::from_untyped_unchecked(iroha_crypto::Hash::from(entrypoint_hash));
         PreparedTransactionMetadata {
             signed_hash,
             stateless_cache_key,
             entrypoint_hash,
-            payload_hash: HashOf::new(tx.payload()),
+            payload_hash,
             encoded_len,
             signed_bytes,
             entrypoint_bytes,

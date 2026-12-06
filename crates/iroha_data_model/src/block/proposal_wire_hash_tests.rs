@@ -441,7 +441,18 @@ fn checked_resultless_comparison_rejects_archive_cap_in_isolated_process() {
         larger.checked_resultless_proposal_eq(&small).is_err(),
         "count the original input before comparing fields"
     );
+    let exact = small.encode_wire().unwrap();
     norito::core::set_max_archive_len(u64::try_from(small_len - 1).unwrap());
+    for supplied in [&exact[..], &exact[..1]] {
+        for result in [
+            small.matches_original_proposal_wire(supplied),
+            small.matches_resultless_proposal_wire(supplied),
+        ] {
+            assert!(
+                matches!(result, Err(NoritoFrameError::ArchiveLengthExceeded { length, limit }) if length == small_len as u64 && limit == (small_len - 1) as u64)
+            );
+        }
+    }
     assert!(
         matches!(small.checked_resultless_proposal_eq(&small), Err(NoritoFrameError::ArchiveLengthExceeded { length, limit }) if length == small_len as u64 && limit == (small_len - 1) as u64)
     );
@@ -753,6 +764,97 @@ fn current_beacon_pulse_is_bound_by_header_payload_and_canonical_wire() {
     proposal.result = Some(BlockResult::default());
     proposal.set_global_beacon_pulse(None);
     assert!(proposal.is_resultless_proposal());
+}
+
+#[test]
+fn exact_proposal_comparison_uses_the_verified_length_only_after_a_complete_match() {
+    let block = complete_comparison_proposal();
+    let wire = block.encode_wire().unwrap();
+    let projection = proposal::Proposal::new(&block).unwrap();
+    assert!(
+        SignedBlock::matches_proposal_wire(&projection, &wire, || panic!(
+            "an exact match already measured the payload"
+        ))
+        .unwrap()
+    );
+    let mut changed = wire.clone();
+    for pos in [0, 1, norito::core::Header::SIZE, wire.len() - 1] {
+        changed[pos] ^= 1;
+        let result = SignedBlock::matches_proposal_wire(&projection, &changed, || {
+            Err(NoritoFrameError::LengthMismatch)
+        });
+        assert!(matches!(result, Err(NoritoFrameError::LengthMismatch)));
+        assert!(!block.matches_original_proposal_wire(&changed).unwrap());
+        changed[pos] ^= 1;
+    }
+    use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+    let result = with_bounded_encode_work(
+        EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        },
+        || {
+            SignedBlock::matches_proposal_wire(&projection, &wire, || {
+                Err(NoritoFrameError::LengthMismatch)
+            })
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(norito::core::BoundedEncodeWorkError::Codec(
+            NoritoFrameError::LengthMismatch
+        ))
+    ));
+}
+
+#[test]
+fn exact_proposal_comparison_keeps_its_verdicts_metered_and_unmetered() {
+    let block = complete_comparison_proposal();
+    let wire = block.encode_wire().unwrap();
+    let mut wires = vec![wire.clone()];
+    for pos in [
+        1,
+        1 + norito::core::Header::SIZE,
+        wire.len() / 2,
+        wire.len() - 1,
+    ] {
+        let mut changed = wire.clone();
+        changed[pos] ^= 1;
+        wires.push(changed);
+    }
+    wires.push(wire[..wire.len() - 1].to_vec());
+    let mut longer = wire.clone();
+    longer.push(0);
+    wires.push(longer);
+    let verdicts = || {
+        wires
+            .iter()
+            .map(|supplied| {
+                (
+                    block
+                        .matches_original_proposal_wire(supplied)
+                        .map_err(|error| error.to_string()),
+                    block
+                        .matches_resultless_proposal_wire(supplied)
+                        .map_err(|error| error.to_string()),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    // An exact frame matches without the counting preflight; any other frame differs.
+    let unmetered = verdicts();
+    assert_eq!(unmetered[0], (Ok(true), Ok(true)));
+    for verdict in &unmetered[1..] {
+        assert_eq!(*verdict, (Ok(false), Ok(false)));
+    }
+    // A codec meter runs the preflight and the comparison writer; the verdicts are the same.
+    let metered = norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        verdicts,
+    );
+    assert_eq!(metered, unmetered);
 }
 
 #[test]

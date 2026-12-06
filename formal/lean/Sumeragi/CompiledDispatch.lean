@@ -146,7 +146,7 @@ open NodeApplication NodeTiming CertifiedApply
 and configuration to the compiled Core handler. The callback then consumes
 that same restored notice using the actual configuration decoder. -/
 theorem timedDispatch {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
-    {f : VoteAuthentication.Formation h d} {s : Site f} {a : Available s}
+    {f : VoteOrigin.Formation h d} {s : Site f} {a : Available s}
     {p : AtSite s} {x : NativeApply.Session} {w : Work a x} {v : Projection a x.config p.live}
     {ts byTime} (done : AppliedWithin w v ts byTime) :
     ∃ run : Service a p x, run.toWork = w ∧ Completed run v ∧

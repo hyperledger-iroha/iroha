@@ -250,7 +250,7 @@ impl<'a> Encoder<'a> {
     ) -> Result<usize, Error> {
         // A counting encoder records lengths but never consumes them, even if a nested
         // exact scope forces the ordinary measured path for one of its children.
-        if !matches!(self.sink, EncoderSink::Writer(_)) {
+        if !matches!(self.sink, EncoderSink::Writer(_) | EncoderSink::Scratch(_)) {
             return super::encoded_payload_len(value);
         }
         let Some(lengths) = self.lengths.as_deref_mut() else {
@@ -501,7 +501,9 @@ impl<'a> Encoder<'a> {
             self.compare_framed_child(value, compact)?;
             return Ok(true);
         }
-        if self.limit.is_some() {
+        if self.limit.is_some()
+            || (matches!(self.sink, EncoderSink::Scratch(_)) && super::decode_limits_active())
+        {
             return Ok(false);
         }
         let reserved = if compact { 1 } else { FIXED_PREFIX_LEN };

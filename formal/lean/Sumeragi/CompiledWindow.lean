@@ -34,15 +34,15 @@ theorem lastWrite (s : State) (a : UInt64) (h : Nat) (xs : List (UInt64 × Slot)
   rw [run_eq]
   simp [install,List.foldl_append]
 
-def applyNotice (s : State) (hd : Headers) (valid : Config → Bool) (e : AppliedNotice.Event) :=
-  (CompiledApplied.firstWrite hd valid s e).map fun (applied, xs) => run s applied e.header xs
+def applyNotice (s : State) (hd : Headers) (e : AppliedNotice.Event) :=
+  (CompiledApplied.firstWrite hd s e).map fun (applied, xs) => run s applied e.header xs
 
 /-- Join the compiled guard's watermark and exact validator result to the
 compiled install loop. The returned header is the original event's header. -/
-theorem consume_eq (s : State) (hd : Headers) (valid : Config → Bool) (e : AppliedNotice.Event) :
-    applyNotice s hd valid e =
-      (consume hd valid s e).map (fun xs => (publish s e (some xs), e.header)) := by
+theorem consume_eq (s : State) (hd : Headers) (e : AppliedNotice.Event) :
+    applyNotice s hd e =
+      (consume hd CompiledValidateHeight.valid s e).map (fun xs => (publish s e (some xs), e.header)) := by
   rw [applyNotice, CompiledApplied.firstWrite_eq]
-  cases consume hd valid s e <;> simp [run_eq,publish]
+  cases consume hd CompiledValidateHeight.valid s e <;> simp [run_eq,publish]
 
 end Sumeragi.CompiledWindow

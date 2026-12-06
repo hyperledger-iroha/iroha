@@ -5802,6 +5802,49 @@
       ]
     },
     {
+      "id": "queue.transfer_benchmark_capacity",
+      "group": "queue",
+      "what": "Global and per-authority queue count when the 20k transfer profile selects its local limits.",
+      "unit": "count",
+      "value": 32768,
+      "source": "node_local",
+      "class": "local_defer",
+      "owner": {
+        "path": "crates/iroha_config/src/parameters/defaults.rs",
+        "symbol": "TRANSFER_BENCHMARK_CAPACITY",
+        "kind": "const",
+        "anchor": [
+          "pub mod queue {"
+        ],
+        "expr": "32_768"
+      },
+      "validity": false,
+      "on_exhaustion": "defer",
+      "note": "A full queue answers Error::Full: backpressure the client retries. The transaction is not marked invalid.",
+      "enforcement": [
+        {
+          "stage": "queue",
+          "path": "crates/iroha_core/src/queue.rs",
+          "contains": "} else if self.ordinary_active_len() >= self.capacity.get()"
+        },
+        {
+          "stage": "queue",
+          "path": "crates/iroha_core/src/queue.rs",
+          "contains": ".is_some_and(|count| *count >= self.capacity_per_user.get())"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_deploy/src/localnet/tests.rs",
+          "name": "transfer_benchmark_applies_its_capacity_in_signed_genesis"
+        },
+        {
+          "path": "crates/iroha_core/src/queue.rs",
+          "name": "retained_byte_budget_rejects_before_count_capacity_and_releases_on_remove"
+        }
+      ]
+    },
+    {
       "id": "queue.max_retained_bytes",
       "group": "queue",
       "what": "Estimated retained memory of the pending queue of one node.",
@@ -15442,6 +15485,16 @@
         "exprs": {
           "MAX_GOSSIP_RESEND_WINDOWS": "4",
           "GOSSIP_RESEND_PACING_QUANTUM_BYTES": "256 * 1024"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/gossiper.rs",
+        "reason": "Accepted inputs of one inbound gossip batch are admitted in order under one lane-lifecycle fence and committed view per chunk of this many. It bounds how long one batch holds that fence; every input is still admitted. It bounds no frame, transaction, queue entry or block.",
+        "symbols": [
+          "GOSSIP_ADMISSION_CHUNK"
+        ],
+        "exprs": {
+          "GOSSIP_ADMISSION_CHUNK": "64"
         }
       },
       {

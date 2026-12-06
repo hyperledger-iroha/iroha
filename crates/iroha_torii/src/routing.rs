@@ -10115,6 +10115,32 @@ fn push_accepted_transaction_for_ingress_with_routing(
             super::require_current_transaction_route(plan)?;
         }
     }
+    note_ingress_queue_pressure(queue, state, &accepted_tx);
+    let result = routing.dispatch(
+        accepted_tx,
+        |tx| queue.push_with_lane_with_state(tx, state.as_ref()),
+        |tx, plan| queue.push_with_lane_with_state_and_routing_plan(tx, state.as_ref(), plan),
+    );
+    ingress_push_outcome(queue, result)
+}
+/// [`push_accepted_transaction_for_ingress_with_routing_plan`] with a supplied plan, pushed
+/// through a shared admission's committed view and lifecycle fence.
+pub(crate) fn push_accepted_transaction_in_admission(
+    queue: &Arc<Queue>,
+    state: &Arc<CoreState>,
+    admission: &mut queue::IngressAdmission<'_, '_>,
+    accepted_tx: iroha_core::tx::AcceptedTransaction<'static>,
+    routing_plan: RoutingPlan,
+) -> Result<RoutingDecision> {
+    super::require_current_transaction_route(&routing_plan)?;
+    note_ingress_queue_pressure(queue, state, &accepted_tx);
+    ingress_push_outcome(queue, admission.push(accepted_tx, routing_plan))
+}
+fn note_ingress_queue_pressure(
+    queue: &Queue,
+    state: &CoreState,
+    accepted_tx: &iroha_core::tx::AcceptedTransaction<'static>,
+) {
     let pressure = {
         let block_time = state.sumeragi_block_cadence();
         queue.refresh_pressure_budget_from_block_time(block_time)
@@ -10129,11 +10155,11 @@ fn push_accepted_transaction_for_ingress_with_routing(
             "local queue is latency-saturated; keeping ingress open until capacity is exhausted"
         );
     }
-    let result = routing.dispatch(
-        accepted_tx,
-        |tx| queue.push_with_lane_with_state(tx, state.as_ref()),
-        |tx, plan| queue.push_with_lane_with_state_and_routing_plan(tx, state.as_ref(), plan),
-    );
+}
+fn ingress_push_outcome(
+    queue: &Queue,
+    result: std::result::Result<RoutingDecision, queue::Failure>,
+) -> Result<RoutingDecision> {
     result
         .map_err(|queue::Failure { tx, err }| {
             if matches!(err, queue::Error::Full) {

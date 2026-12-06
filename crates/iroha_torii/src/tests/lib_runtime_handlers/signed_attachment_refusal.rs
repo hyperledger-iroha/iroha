@@ -123,7 +123,7 @@ mod signed_attachment_refusal {
             // scope. A supplied boolean never substitutes for signature checking.
             let decoded = DecodedVersionedSignedTransaction::decode_versioned(&wire).unwrap();
             let mut prechecks =
-                precheck_transaction_batch_ed25519(std::slice::from_ref(&decoded), 8);
+                precheck_transaction_batch_ed25519(std::slice::from_ref(&decoded), 8, None);
             let precheck = prechecks.remove(0);
             assert!(precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none());
             let input = tx.clone();

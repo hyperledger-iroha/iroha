@@ -32,11 +32,12 @@
 //! ```compile_fail
 //! use iroha_zkp_poseidon::poseidon::poseidon2_params_width6;
 //! ```
-use halo2curves::{
-    bn256::Fr,
-    ff::{Field, PrimeField},
-};
+#[cfg(test)]
+use halo2curves::ff::Field;
+use halo2curves::{bn256::Fr, ff::PrimeField};
 use std::sync::OnceLock;
+#[path = "poseidon/bn254_limbs.rs"]
+mod bn254_limbs;
 #[path = "poseidon/bn254_v1.rs"]
 mod bn254_v1;
 #[cfg(test)]
@@ -47,6 +48,7 @@ mod bn254_v1_reference_vectors_tests;
 mod bn254_v1_tests;
 #[path = "poseidon/sparse_width3.rs"]
 mod sparse_width3;
+use bn254_limbs::Fe;
 use std::io::{self, Write};
 const FULL_ROUNDS: usize = 8;
 const FULL_ROUNDS_HALF: usize = FULL_ROUNDS / 2;
@@ -73,7 +75,7 @@ fn sbox(x: Fr) -> Fr {
     let x4 = x2.square();
     x4 * x
 }
-#[inline(always)]
+#[cfg(test)]
 fn apply_mds3(state: &mut [Fr; 3], mds: &[[Fr; 3]; 3]) {
     let s0 = state[0];
     let s1 = state[1];
@@ -88,11 +90,13 @@ fn apply_mds3(state: &mut [Fr; 3], mds: &[[Fr; 3]; 3]) {
     ];
 }
 #[inline(always)]
-fn full_round3(state: &mut [Fr; 3], rc: &[Fr; 3], mds: &[[Fr; 3]; 3]) {
-    state[0] = sbox(state[0] + rc[0]);
-    state[1] = sbox(state[1] + rc[1]);
-    state[2] = sbox(state[2] + rc[2]);
-    apply_mds3(state, mds);
+fn full_round3(state: &mut [Fe; 3], rc: &[Fe; 3], mds: &[[Fe; 3]; 3]) {
+    let mixed = [
+        state[0].add(rc[0]).pow5(),
+        state[1].add(rc[1]).pow5(),
+        state[2].add(rc[2]).pow5(),
+    ];
+    *state = mds.map(|row| Fe::dot3(row, mixed));
 }
 // Use the fixed four-limb constructor: generic integer conversion in the
 // selected field implementation collects its limbs into a temporary Vec.
@@ -101,9 +105,9 @@ fn fr_from_u64(value: u64) -> Fr {
     Fr::from_raw([value, 0, 0, 0])
 }
 #[inline(always)]
-fn fr_from_le_bytes(bytes: &[u8]) -> Fr {
+fn word_from_le_bytes(bytes: &[u8]) -> Fe {
     debug_assert!(bytes.len() >= 8);
-    fr_from_u64(u64::from_le_bytes([
+    Fe::from_u64(u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ]))
 }
@@ -212,21 +216,52 @@ fn poseidon6_params() -> &'static PoseidonConstants<6, WIDTH6_ROUNDS> {
     static CONSTS: OnceLock<PoseidonConstants<6, WIDTH6_ROUNDS>> = OnceLock::new();
     CONSTS.get_or_init(|| fixed_fields(bn254_v1::WIDTH6))
 }
-#[inline(always)]
-fn poseidon3_permute(state: &mut [Fr; 3]) {
-    let (round_constants, mds) = poseidon3_params();
-    for rc in &round_constants[..FULL_ROUNDS_HALF] {
-        full_round3(state, rc, mds);
-    }
-    let partial_end = FULL_ROUNDS_HALF + WIDTH3_PARTIAL_ROUNDS;
-    sparse_width3::permute_partial_rounds(state);
-    for rc in &round_constants[partial_end..partial_end + FULL_ROUNDS_HALF] {
-        full_round3(state, rc, mds);
-    }
+/// Width-three constants in the limb representation, derived once from the fixed V1 fields.
+struct Width3 {
+    first: [[Fe; 3]; FULL_ROUNDS_HALF],
+    partial: sparse_width3::PartialRounds,
+    last: [[Fe; 3]; FULL_ROUNDS_HALF],
+    mds: [[Fe; 3]; 3],
+}
+fn width3() -> &'static Width3 {
+    static CONSTS: OnceLock<Width3> = OnceLock::new();
+    CONSTS.get_or_init(|| {
+        let (round_constants, mds) = poseidon3_params();
+        let last = FULL_ROUNDS_HALF + WIDTH3_PARTIAL_ROUNDS;
+        Width3 {
+            first: std::array::from_fn(|round| round_constants[round].map(Fe::from_fr)),
+            partial: sparse_width3::PartialRounds::from_dense(),
+            last: std::array::from_fn(|round| round_constants[last + round].map(Fe::from_fr)),
+            mds: mds.map(|row| row.map(Fe::from_fr)),
+        }
+    })
 }
 #[inline(always)]
-fn hash2_field(a: u64, b: u64) -> Fr {
-    let mut state = [Fr::from_raw([0, 2, 0, 0]), fr_from_u64(a), fr_from_u64(b)];
+fn poseidon3_permute(state: &mut [Fe; 3]) {
+    let constants = width3();
+    for rc in &constants.first {
+        full_round3(state, rc, &constants.mds);
+    }
+    constants.partial.permute(state);
+    for rc in &constants.last {
+        full_round3(state, rc, &constants.mds);
+    }
+}
+/// The width-three permutation on field-crate elements, for reference tests.
+#[cfg(test)]
+fn permute3_fields(state: [Fr; 3]) -> [Fr; 3] {
+    let mut limbs = state.map(Fe::from_fr);
+    poseidon3_permute(&mut limbs);
+    limbs.map(Fe::to_fr)
+}
+#[inline(always)]
+fn hash2_field(a: u64, b: u64) -> Fe {
+    // Capacity tag `arity * 2^64`.
+    let mut state = [
+        Fe::from_canonical([0, 2, 0, 0]),
+        Fe::from_u64(a),
+        Fe::from_u64(b),
+    ];
     poseidon3_permute(&mut state);
     state[1]
 }
@@ -292,20 +327,20 @@ fn pack_bytes_to_fr_with_delimiter(bytes: &[u8]) -> Vec<Fr> {
     words.push(fr_from_u64(delimiter_word));
     words
 }
-fn hash_words_internal(words: &[Fr]) -> Fr {
-    let mut state = [Fr::ZERO; 3];
+fn hash_words_internal(words: &[Fr]) -> Fe {
+    let mut state = [Fe::ZERO; 3];
     let mut index = 0;
     while index + 1 < words.len() {
-        state[0] += words[index];
-        state[1] += words[index + 1];
+        state[0] += Fe::from_fr(words[index]);
+        state[1] += Fe::from_fr(words[index + 1]);
         poseidon3_permute(&mut state);
         index += 2;
     }
     if index == words.len() {
-        state[0] += Fr::ONE;
+        state[0] += bn254_limbs::one();
     } else {
-        state[0] += words[index];
-        state[1] += Fr::ONE;
+        state[0] += Fe::from_fr(words[index]);
+        state[1] += bn254_limbs::one();
     }
     poseidon3_permute(&mut state);
     state[0]
@@ -314,13 +349,13 @@ fn hash_words_internal(words: &[Fr]) -> Fr {
 /// All suffixes receive independent standard word-sponge padding. The prefix
 /// carries no byte delimiter or final padding of its own.
 #[derive(Clone, Copy)]
-pub struct PoseidonWordPrefix([Fr; 3]);
+pub struct PoseidonWordPrefix([Fe; 3]);
 
 impl PoseidonWordPrefix {
     /// Absorb a common prefix, in pairs of little-endian packed words.
     #[must_use]
     pub fn new(pairs: &[[u64; 2]]) -> Self {
-        Self([Fr::ZERO; 3]).extend(pairs)
+        Self([Fe::ZERO; 3]).extend(pairs)
     }
 
     /// Absorb further complete blocks while retaining the original prefix for other suffixes.
@@ -333,26 +368,26 @@ impl PoseidonWordPrefix {
     /// Hash the full prefix and suffix with the same output as [`hash_u64_words_bytes`].
     #[must_use]
     pub fn hash_suffix(&self, words: &[u64]) -> [u8; 32] {
-        field_to_bytes(finish_u64_words(self.0, words))
+        finish_u64_words(self.0, words).to_bytes()
     }
 }
 
 #[inline]
-fn absorb_u64_pairs(state: &mut [Fr; 3], pairs: &[[u64; 2]]) {
+fn absorb_u64_pairs(state: &mut [Fe; 3], pairs: &[[u64; 2]]) {
     for [first, second] in pairs {
-        state[0] += fr_from_u64(*first);
-        state[1] += fr_from_u64(*second);
+        state[0] += Fe::from_u64(*first);
+        state[1] += Fe::from_u64(*second);
         poseidon3_permute(state);
     }
 }
-fn finish_u64_words(mut state: [Fr; 3], words: &[u64]) -> Fr {
+fn finish_u64_words(mut state: [Fe; 3], words: &[u64]) -> Fe {
     let (pairs, remainder) = words.as_chunks::<2>();
     absorb_u64_pairs(&mut state, pairs);
     match remainder {
-        [] => state[0] += Fr::ONE,
+        [] => state[0] += bn254_limbs::one(),
         [word] => {
-            state[0] += fr_from_u64(*word);
-            state[1] += Fr::ONE;
+            state[0] += Fe::from_u64(*word);
+            state[1] += bn254_limbs::one();
         }
         _ => unreachable!("u64 pair chunks can leave at most one trailing word"),
     }
@@ -365,7 +400,7 @@ fn finish_u64_words(mut state: [Fr; 3], words: &[u64]) -> Fr {
 /// distinct byte strings distinct at the packing layer, including trailing-zero extensions.
 #[derive(Debug, Clone)]
 pub struct PoseidonByteHasher {
-    state: [Fr; 3],
+    state: [Fe; 3],
     rate_len: usize,
     pending_bytes: [u8; 8],
     pending_len: usize,
@@ -380,14 +415,14 @@ impl PoseidonByteHasher {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            state: [Fr::ZERO; 3],
+            state: [Fe::ZERO; 3],
             rate_len: 0,
             pending_bytes: [0; 8],
             pending_len: 0,
         }
     }
     #[inline(always)]
-    fn absorb_word(&mut self, word: Fr) {
+    fn absorb_word(&mut self, word: Fe) {
         self.state[self.rate_len] += word;
         self.rate_len += 1;
         if self.rate_len == 2 {
@@ -396,7 +431,7 @@ impl PoseidonByteHasher {
         }
     }
     #[inline(always)]
-    fn absorb_word_pair(&mut self, first: Fr, second: Fr) {
+    fn absorb_word_pair(&mut self, first: Fe, second: Fe) {
         debug_assert_eq!(self.rate_len, 0);
         self.state[0] += first;
         self.state[1] += second;
@@ -406,7 +441,7 @@ impl PoseidonByteHasher {
     #[inline(always)]
     pub fn update_u64_le_word(&mut self, word: u64) {
         if self.pending_len == 0 {
-            self.absorb_word(fr_from_u64(word));
+            self.absorb_word(Fe::from_u64(word));
         } else {
             self.update(&word.to_le_bytes());
         }
@@ -422,23 +457,23 @@ impl PoseidonByteHasher {
             self.pending_len += take;
             bytes = &bytes[take..];
             if self.pending_len == 8 {
-                self.absorb_word(fr_from_u64(u64::from_le_bytes(self.pending_bytes)));
+                self.absorb_word(Fe::from_u64(u64::from_le_bytes(self.pending_bytes)));
                 self.pending_len = 0;
             }
         }
         if self.rate_len == 1 && bytes.len() >= 8 {
-            self.absorb_word(fr_from_le_bytes(&bytes[..8]));
+            self.absorb_word(word_from_le_bytes(&bytes[..8]));
             bytes = &bytes[8..];
         }
         while bytes.len() >= 16 {
             self.absorb_word_pair(
-                fr_from_le_bytes(&bytes[..8]),
-                fr_from_le_bytes(&bytes[8..16]),
+                word_from_le_bytes(&bytes[..8]),
+                word_from_le_bytes(&bytes[8..16]),
             );
             bytes = &bytes[16..];
         }
         if bytes.len() >= 8 {
-            self.absorb_word(fr_from_le_bytes(&bytes[..8]));
+            self.absorb_word(word_from_le_bytes(&bytes[..8]));
             bytes = &bytes[8..];
         }
         if !bytes.is_empty() {
@@ -456,14 +491,14 @@ impl PoseidonByteHasher {
             partial_u64_from_le_bytes(&self.pending_bytes, self.pending_len)
                 | (1u64 << (self.pending_len * 8))
         };
-        self.absorb_word(fr_from_u64(delimiter_word));
+        self.absorb_word(Fe::from_u64(delimiter_word));
         match self.rate_len {
-            0 => self.state[0] += Fr::ONE,
-            1 => self.state[1] += Fr::ONE,
+            0 => self.state[0] += bn254_limbs::one(),
+            1 => self.state[1] += bn254_limbs::one(),
             _ => unreachable!("Poseidon byte hasher rate length cannot exceed the rate"),
         }
         poseidon3_permute(&mut self.state);
-        field_to_bytes(self.state[0])
+        self.state[0].to_bytes()
     }
 }
 impl Write for PoseidonByteHasher {
@@ -478,17 +513,17 @@ impl Write for PoseidonByteHasher {
 /// Hash an arbitrary list of BN254 field elements using Poseidon (rate 2).
 #[must_use]
 pub fn hash_words(words: &[Fr]) -> Fr {
-    hash_words_internal(words)
+    hash_words_internal(words).to_fr()
 }
 /// Hash an arbitrary list of BN254 field elements and return canonical bytes.
 #[must_use]
 pub fn hash_words_bytes(words: &[Fr]) -> [u8; 32] {
-    field_to_bytes(hash_words_internal(words))
+    hash_words_internal(words).to_bytes()
 }
 /// Hash already packed little-endian `u64` byte words using the Poseidon sponge.
 #[must_use]
 pub fn hash_u64_words_bytes(words: &[u64]) -> [u8; 32] {
-    field_to_bytes(finish_u64_words([Fr::ZERO; 3], words))
+    finish_u64_words([Fe::ZERO; 3], words).to_bytes()
 }
 /// Hash an arbitrary byte slice using the Poseidon sponge.
 ///
@@ -497,16 +532,16 @@ pub fn hash_u64_words_bytes(words: &[u64]) -> [u8; 32] {
 /// word when the input length is a multiple of eight.
 #[must_use]
 pub fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
-    let mut state = [Fr::ZERO; 3];
+    let mut state = [Fe::ZERO; 3];
     let mut bytes = bytes;
     while bytes.len() >= 16 {
-        state[0] += fr_from_le_bytes(&bytes[..8]);
-        state[1] += fr_from_le_bytes(&bytes[8..16]);
+        state[0] += word_from_le_bytes(&bytes[..8]);
+        state[1] += word_from_le_bytes(&bytes[8..16]);
         poseidon3_permute(&mut state);
         bytes = &bytes[16..];
     }
     let mut rate_len = if bytes.len() >= 8 {
-        state[0] += fr_from_le_bytes(&bytes[..8]);
+        state[0] += word_from_le_bytes(&bytes[..8]);
         bytes = &bytes[8..];
         1
     } else {
@@ -514,19 +549,19 @@ pub fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
     };
     debug_assert!(bytes.len() < 8);
     let delimiter_word = partial_u64_from_le_slice(bytes) | (1u64 << (bytes.len() * 8));
-    state[rate_len] += fr_from_u64(delimiter_word);
+    state[rate_len] += Fe::from_u64(delimiter_word);
     rate_len += 1;
     if rate_len == 2 {
         poseidon3_permute(&mut state);
         rate_len = 0;
     }
     match rate_len {
-        0 => state[0] += Fr::ONE,
-        1 => state[1] += Fr::ONE,
+        0 => state[0] += bn254_limbs::one(),
+        1 => state[1] += bn254_limbs::one(),
         _ => unreachable!("Poseidon byte hash rate length cannot exceed the rate"),
     }
     poseidon3_permute(&mut state);
-    field_to_bytes(state[0])
+    state[0].to_bytes()
 }
 fn field_to_bytes(f: Fr) -> [u8; 32] {
     f.to_repr().into()
@@ -541,7 +576,7 @@ fn field_to_u64(f: Fr) -> u64 {
 /// Hash two 64-bit limbs with Poseidon and return the resulting field element as bytes.
 #[must_use]
 pub fn hash2_bytes(a: u64, b: u64) -> [u8; 32] {
-    field_to_bytes(hash2_field(a, b))
+    hash2_field(a, b).to_bytes()
 }
 /// Hash six 64-bit limbs with Poseidon (width 6) and return the resulting bytes.
 #[must_use]
@@ -551,7 +586,7 @@ pub fn hash6_bytes(inputs: [u64; 6]) -> [u8; 32] {
 /// Hash two 64-bit limbs with Poseidon and return the low 64 bits.
 #[must_use]
 pub fn hash2_u64(a: u64, b: u64) -> u64 {
-    field_to_u64(hash2_field(a, b))
+    hash2_field(a, b).low_u64()
 }
 /// Hash six 64-bit limbs with Poseidon (width 6) and return the low 64 bits.
 #[must_use]
@@ -751,6 +786,118 @@ mod tests {
         assert_eq!(params6.round_constants.len(), 68,);
         assert_eq!(params6.mds.len(), 6);
         assert_eq!(params6.mds[0].len(), 6);
+    }
+}
+
+#[cfg(test)]
+mod limb_reference_tests {
+    use super::*;
+
+    fn xorshift(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    fn random_field(seed: &mut u64) -> Fr {
+        Fr::from_raw(std::array::from_fn(|_| xorshift(seed)))
+    }
+
+    /// All 65 width-three rounds evaluated densely in the field crate's arithmetic.
+    fn dense_permute3_reference(mut state: [Fr; 3]) -> [Fr; 3] {
+        let (round_constants, mds) = poseidon3_params();
+        let partial = FULL_ROUNDS_HALF..FULL_ROUNDS_HALF + WIDTH3_PARTIAL_ROUNDS;
+        for (round, rc) in round_constants.iter().enumerate() {
+            for (lane, value) in state.iter_mut().enumerate() {
+                *value += rc[lane];
+                if lane == 0 || !partial.contains(&round) {
+                    *value = sbox(*value);
+                }
+            }
+            apply_mds3(&mut state, mds);
+        }
+        state
+    }
+
+    /// The variable-length word sponge evaluated with the dense reference.
+    fn field_sponge_reference(words: &[Fr]) -> Fr {
+        let mut state = [Fr::ZERO; 3];
+        let mut pairs = words.chunks_exact(2);
+        for pair in &mut pairs {
+            state[0] += pair[0];
+            state[1] += pair[1];
+            state = dense_permute3_reference(state);
+        }
+        match pairs.remainder() {
+            [] => state[0] += Fr::ONE,
+            [word] => {
+                state[0] += *word;
+                state[1] += Fr::ONE;
+            }
+            _ => unreachable!("pairs leave at most one word"),
+        }
+        dense_permute3_reference(state)[0]
+    }
+
+    #[test]
+    fn limb_permutation_matches_the_dense_field_reference() {
+        let mut seed = 0x6a09_e667_f3bc_c908_u64;
+        let mut states = vec![
+            [Fr::ZERO; 3],
+            [-Fr::ONE; 3],
+            [Fr::ONE, Fr::ZERO, Fr::ZERO],
+            [Fr::ZERO, Fr::ONE, Fr::ZERO],
+            [Fr::ZERO, Fr::ZERO, Fr::ONE],
+            [Fr::from_raw([0, 2, 0, 0]), Fr::from(1), Fr::from(2)],
+        ];
+        states.extend((0..300).map(|_| std::array::from_fn(|_| random_field(&mut seed))));
+        for state in states {
+            assert_eq!(permute3_fields(state), dense_permute3_reference(state));
+        }
+    }
+
+    #[test]
+    fn every_width_three_sponge_matches_the_dense_field_reference() {
+        let mut seed = 0xbb67_ae85_84ca_a73b_u64;
+        for len in 0..24 {
+            for _ in 0..4 {
+                let words = (0..len).map(|_| xorshift(&mut seed)).collect::<Vec<_>>();
+                let fields = words.iter().copied().map(fr_from_u64).collect::<Vec<_>>();
+                let expected = field_sponge_reference(&fields);
+                assert_eq!(hash_u64_words_bytes(&words), field_to_bytes(expected));
+                assert_eq!(hash_words_bytes(&fields), field_to_bytes(expected));
+                assert_eq!(hash_words(&fields), expected);
+                let wide = (0..len)
+                    .map(|_| random_field(&mut seed))
+                    .collect::<Vec<_>>();
+                assert_eq!(hash_words(&wide), field_sponge_reference(&wide));
+            }
+        }
+        for len in [0_usize, 1, 7, 8, 9, 15, 16, 17, 33, 64] {
+            let input = (0..len).map(|i| (i * 29 + 1) as u8).collect::<Vec<_>>();
+            let expected = field_to_bytes(field_sponge_reference(
+                &pack_bytes_to_fr_with_delimiter(&input),
+            ));
+            assert_eq!(hash_bytes(&input), expected, "len {len}");
+            let mut hasher = PoseidonByteHasher::new();
+            hasher.update(&input);
+            assert_eq!(hasher.finalize(), expected, "len {len}");
+        }
+        for (a, b) in [
+            (0, 0),
+            (1, 2),
+            (u64::MAX, 7),
+            (0x43e1_f593_f000_0001, u64::MAX),
+        ] {
+            let reference = dense_permute3_reference([
+                Fr::from_raw([0, 2, 0, 0]),
+                fr_from_u64(a),
+                fr_from_u64(b),
+            ]);
+            assert_eq!(hash2_bytes(a, b), field_to_bytes(reference[1]));
+            assert_eq!(hash2_u64(a, b), field_to_u64(reference[1]));
+        }
     }
 }
 

@@ -214,6 +214,56 @@ fn changed_late_pop_refuses_exact_member_and_preserves_original_credential() {
 }
 
 #[test]
+fn retained_relations_admit_rotated_committees_with_original_custody_and_verdicts() {
+    let (members, signers) = fixture();
+    let demand = FundedBlsCommittee::allocation_demand(&members).unwrap();
+    let budget = AllocationBudget::new(demand * 2);
+    let first = FundedBlsCommittee::admit(&members, &budget).unwrap();
+    // Rotate one member: three exact retained relations and one fresh verification.
+    let rotated_pair = KeyPair::from_seed(vec![77; 32], Algorithm::BlsNormal);
+    let mut rotated = members.clone();
+    rotated[1] = ValidatorCommitteeMemberV1 {
+        validator: PeerId::new(rotated_pair.public_key().clone()),
+        proof_of_possession: bls_normal_pop_prove(rotated_pair.private_key()).unwrap(),
+    };
+    let mut rotated_signers: Vec<_> = signers.iter().collect();
+    let rotated_signer = KeyPairSigner::new(&rotated_pair).unwrap();
+    rotated_signers[1] = &rotated_signer;
+    for committee_members in [&members, &rotated] {
+        let signers = if std::ptr::eq(committee_members, &members) {
+            signers.iter().collect::<Vec<_>>()
+        } else {
+            rotated_signers.clone()
+        };
+        let (second, allocations) =
+            observed(|| FundedBlsCommittee::admit(committee_members, &budget).unwrap());
+        assert_eq!(allocations, committee_members.len() + 2);
+        assert!(second.belongs_to(&budget));
+        let keys: Vec<_> = signers.iter().map(|signer| signer.public_key()).collect();
+        let preimage = message(3);
+        let shares: Vec<_> = signers
+            .iter()
+            .map(|signer| signer.sign(&preimage).unwrap())
+            .collect();
+        let aggregate = BlsCrypto::new().aggregate(&shares).unwrap();
+        assert!(second.verify_aggregate(&keys, &preimage, &aggregate));
+        assert!(!second.verify_aggregate(&keys, &message(4), &aggregate));
+        drop(second);
+        assert_eq!(budget.reserved_bytes(), demand);
+    }
+    // A retained key with another member's proof still fails at its original position.
+    let mut swapped = members.clone();
+    swapped[2].proof_of_possession = members[0].proof_of_possession.clone();
+    assert!(matches!(
+        FundedBlsCommittee::admit(&swapped, &budget).err().unwrap(),
+        CommitteeAdmissionError::Proof { index: 2, .. }
+    ));
+    assert_eq!(budget.reserved_bytes(), demand);
+    drop(first);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
 fn partial_key_credential_and_complete_unwinds_refund_only_retired_candidate() {
     let (members, signers) = fixture();
     let demand = FundedBlsCommittee::allocation_demand(&members).unwrap();

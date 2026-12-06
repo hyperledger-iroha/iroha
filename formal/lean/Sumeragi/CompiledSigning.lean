@@ -148,17 +148,22 @@ theorem recordStep (i : RecordInput) {v : OwnVote} (issued : (recordVote i).vote
       ∃ old, i.safety = some old ∧
         (recordVote i).safety = some {old with signature := some v.signature, lock := i.high, highTc := i.highTc} ∧
         (recordVote i).effects = [.persist {old with signature := some v.signature, lock := i.high, highTc := i.highTc}]) := by
-  generalize run : recordVote i = out at issued ⊢
-  unfold recordVote at run
-  dsimp only at run
-  cases hr : i.safety <;> simp only [hr, Option.isSome, Option.map, persistImage] at run
+  let good (out : RecordResult) := ∀ v : OwnVote, out.vote = some v →
+    v.data = i.data ∧ v.memberIndex = i.memberIndex ∧
+    ((out.safety = i.safety ∧ out.effects = []) ∨ ∃ old, i.safety = some old ∧
+      out.safety = some {old with signature := some v.signature, lock := i.high, highTc := i.highTc} ∧
+      out.effects = [.persist {old with signature := some v.signature, lock := i.high, highTc := i.highTc}])
+  have branch {p : Prop} [Decidable p] {yes no : RecordResult}
+      (l : good yes) (r : good no) : good (if p then yes else no) := by
+    split <;> assumption
+  suffices ok : good (recordVote i) from ok v issued
+  unfold recordVote
+  dsimp only
+  repeat' apply branch
   all_goals
-    repeat' split at run
-    all_goals
-      subst out
-      cases issued
-      first | exact ⟨rfl, rfl, Or.inl ⟨rfl, rfl⟩⟩
-            | exact ⟨rfl, rfl, Or.inr ⟨_, rfl, rfl, rfl⟩⟩
+    intro returned matchVote
+    cases i.safety <;> cases matchVote <;> simp [persistImage, cloneSnapshot]
+
 
 /-- The returned order of the calls in cast_vote on a successful record_vote. -/
 theorem castOrder (recorded : RecordResult) {v : OwnVote} (issued : recorded.vote = some v) :
@@ -484,6 +489,8 @@ theorem routedPrepareStep (controls : PrepareInput) (base : RecordInput)
   cases original : base.safety with
   | none => simp [runPrepareCast, ← show i = prepareFromRecord controls base from rfl, path, original] at ran
   | some old =>
+    have permittedOld : old.prepare = some c ∨ Signer.Allowed s (.prepare c.view.toNat c.value) := by
+      simpa [i, prepareFromRecord, original] using permitted
     let snapshot : RecordImage := {old with
       prepare := (prepareStep i).previous
       signature := (prepareStep i).cached
@@ -506,7 +513,7 @@ theorem routedPrepareStep (controls : PrepareInput) (base : RecordInput)
       unfold signingImage prepareProjection
       simp only [p, k, t, locked]
       have ht : old.timeout.map Prod.fst = controls.timeout.map UInt64.toNat := by simpa [original] using timed
-      simpa only [ht]
+      simp only [ht, i, prepareFromRecord]
     have fresh (emitted : (recordVote j).effects ≠ []) (same : old.prepare = some c) :
         old.signature = none := by
       cases sig : old.signature with
@@ -522,14 +529,14 @@ theorem routedPrepareStep (controls : PrepareInput) (base : RecordInput)
           change (if (some c).all (fun old => old.view != c.view) then none else some bytes) = _
           simp
         have retainedSig : retained j = some bytes := by
-          simp [retained, j, prev, kept, cacheMatches]
+          simp [retained, j, prev, kept, cacheMatches, guard]
         have phase : j.data.phase = .prepare := rfl
         exact False.elim (emitted (by simp [recordVote, phase, retainedSig]))
     rcases possibilities with unchanged | ⟨prior, priorEq, afterEq, _⟩
-    · refine ⟨c, snapshot, snapshot, data, member, permitted, unchanged.1, proj snapshot rfl rfl rfl, order, fence, fresh⟩
+    · refine ⟨c, snapshot, snapshot, data, member, permittedOld, unchanged.1, proj snapshot rfl rfl rfl, order, fence, fresh⟩
     · have priorIs : snapshot = prior := Option.some.inj priorEq
       subst prior
-      refine ⟨c, snapshot, _, data, member, permitted, afterEq, proj _ rfl rfl rfl, order, fence, fresh⟩
+      refine ⟨c, snapshot, _, data, member, permittedOld, afterEq, proj _ rfl rfl rfl, order, fence, fresh⟩
 
 /-- The original-signature path can queue both writes before the vote is routed. -/
 example : let c : PrepareReservation.Vote := ⟨0, ⟨17, 31⟩⟩
@@ -779,5 +786,32 @@ example : let cell : TimeoutCell := ⟨true, none⟩
   apply Calls.next Calls.start
   exact OriginalStep.timeout _ 0 {} none ⟨1, 2, 3⟩ 0 0 (fun _ => some 42)
     ⟨1, 2, 3, 0, none, 0, 42⟩ rfl rfl rfl rfl rfl (fun q bad => by cases bad) (by decide)
+
+/-- Appending the bare helper's unchecked output really falsifies Follows, even
+when the starting record is the fold of a valid, empty history. -/
+theorem rawCalls_counterexample :
+    let h : Nat → Event := fun _ => .idle
+    let v : OwnVote := ⟨uncheckedCommit.data, 0, 42⟩
+    let event := Event.commit v.data.candidate.view.toNat v.data.candidate.value
+    Signer.Follows h ∧ (recordVote uncheckedCommit).vote = some v ∧
+      ¬ Signer.Follows (appendAt h 0 event) := by
+  refine ⟨fun _ => True.intro, rfl, ?_⟩
+  intro following
+  exact uncheckedCommit_counterexample.2.2 (following 0)
+
+/-- The retry can emit a different report from the lock at publication, even
+with a history that contains no previous original Timeout and a zero vote floor. -/
+theorem timeoutRetry_changedLock :
+    let x : Value := ⟨7, 11⟩
+    let cell : TimeoutCell := ⟨true, some ⟨0, x⟩⟩
+    let i : TimeoutInput := ⟨0, some 0, some (0, none), none, cell, cell, true, true⟩
+    let h : Nat → Event := fun n => if n = 0 then .learn 0 x else .idle
+    CTEffect.broadcastCall (.timeout 0 none) ∈ timeoutRun i 0 ∧
+      (Signer.before h 1).voteFloor = 0 ∧
+      ¬ Signer.Allowed (Signer.before h 1) (.timeout 0 none) := by
+  refine ⟨by decide, rfl, ?_⟩
+  intro allowed
+  have wrong : (none : Option Nat) = some 0 := allowed.2.1
+  cases wrong
 
 end Sumeragi.CompiledSigning

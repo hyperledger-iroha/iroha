@@ -5,8 +5,10 @@ import Sumeragi.FourValidatorExample
 top-level theorems. A four-validator committee with one faulty key signs
 Commit votes for one value at height two in views zero and one. The
 signature backend is an ideal oracle: it accepts exactly the logged
-signatures, so `Original` holds by construction. The committee's honest
-signing history is the one of `SafetyWitness`, restated for this value. -/
+signatures, so `Original` holds by construction and every event may count as
+reached (`VoteOrigin.honestOrigin_of_original`). `VoteOrigin.Witness` is an
+instance with a verifier that accepts every valid signature. The committee's
+honest signing history is the one of `SafetyWitness`, restated for this value. -/
 namespace Sumeragi.WitnessBase
 
 open VoteAuthentication VotePool FourValidatorExample
@@ -265,7 +267,7 @@ theorem formedAt (view : UInt64) (me t : Nat) (logged : ∀ key, key < 3 → log
   exact forms
 
 /-- View-zero CommitQC formed at node 0 on the share of signer 1, relayed by peer 1. -/
-noncomputable def formation0 : Formation history domain where
+noncomputable def formation0 : VoteOrigin.Formation history domain where
   tx := dispatch 0 0
   link := link 0 0
   nodes := fun _ => endpoint 0 0
@@ -280,18 +282,22 @@ noncomputable def formation0 : Formation history domain where
   backend := backend
   log := log
   usesBackend := rfl
-  original := original
+  reached := fun _ _ _ => True
+  origin := VoteOrigin.honestOrigin_of_original _ original
   recorded := recorded domain
   pool := pool 0
   agg := agg
   raiseStage := raise
   held := held 0 2 logged0 0
   reentry := fun _ _ h => h
+  seenHeld := VoteOrigin.seenAll _ (held 0 2 logged0 0)
+  seenReentry := fun _ _ _ kept => kept
+  arrival := fun _ _ _ _ => trivial
   qc := qc 0
   formed := formedAt 0 0 2 logged0 (by decide +kernel) served0 insert0
 
 /-- View-one CommitQC formed independently at node 2. -/
-noncomputable def formation1 : Formation history domain where
+noncomputable def formation1 : VoteOrigin.Formation history domain where
   tx := dispatch 1 2
   link := link 1 2
   nodes := fun _ => endpoint 1 2
@@ -306,17 +312,60 @@ noncomputable def formation1 : Formation history domain where
   backend := backend
   log := log
   usesBackend := rfl
-  original := original
+  reached := fun _ _ _ => True
+  origin := VoteOrigin.honestOrigin_of_original _ original
   recorded := recorded domain
   pool := pool 1
   agg := agg
   raiseStage := raise
   held := held 1 6 logged1 2
   reentry := fun _ _ h => h
+  seenHeld := VoteOrigin.seenAll _ (held 1 6 logged1 2)
+  seenReentry := fun _ _ _ kept => kept
+  arrival := fun _ _ _ _ => trivial
   qc := qc 1
   formed := formedAt 1 2 6 logged1 (by decide +kernel) served1 insert1
 
 example : formation0.qc.fields.view ≠ formation1.qc.fields.view := by decide
 example : formation0.qc.fields.value = formation1.qc.fields.value := rfl
+
+open CertifiedApply CommitInstall
+
+/-- Install site: the receiver's pre-install tip at height one, an empty
+FIFO and a store holding exactly the certified body. -/
+def installEnv : Env := ⟨fun _ => some (.valid value.result),fun _ => some [0,1,2,3],fun _ _ => true⟩
+def parentValue : Value := ⟨77,88⟩
+def tip1 : Tip := ⟨1,parentValue,none,true,none,none,none⟩
+def block : Body := ⟨value.blockHash,501,601,2,parentValue⟩
+def blocks : Store := fun k => if k = value.blockHash then some block else none
+def installState : State := ⟨tip1,[],blocks⟩
+
+def site0 : Site formation0 := ⟨installEnv,installState,rfl,rfl⟩
+def site1 : Site formation1 := ⟨installEnv,installState,rfl,rfl⟩
+
+theorem custody : Stored (· = block) blocks := by
+  intro k b found
+  unfold blocks at found
+  split at found
+  · rename_i eq
+    cases found
+    exact ⟨eq.symm, rfl⟩
+  · cases found
+
+theorem readyAt (q : VotePool.QC) (height : q.fields.height = 2) (hash : q.fields.value.blockHash = value.blockHash) :
+    Ready blocks ([] ++ [(Entry.forQC tip1 q,block)]) := by
+  refine ⟨by simp, ?_⟩
+  intro e b mem
+  simp only [List.nil_append, List.mem_singleton, Prod.mk.injEq] at mem
+  obtain ⟨rfl,rfl⟩ := mem
+  refine ⟨by simp [Entry.forQC, blocks, hash], ?_⟩
+  exact matchesHeader_iff.mpr ⟨by simp [Entry.forQC, block, height], rfl⟩
+
+/-- The body is authenticated by identity; only it is in the store. -/
+def avail0 : Available site0 :=
+  ⟨block,[],rfl,readyAt (qc 0) rfl rfl,(· = block),custody⟩
+def avail1 : Available site1 :=
+  ⟨block,[],rfl,readyAt (qc 1) rfl rfl,(· = block),custody⟩
+
 
 end Sumeragi.WitnessBase

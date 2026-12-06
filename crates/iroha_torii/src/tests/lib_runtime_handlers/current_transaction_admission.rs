@@ -470,7 +470,8 @@ mod committed_crypto_policy_admission {
                 state, decoded, &telemetry,
             );
         }
-        let mut prechecks = precheck_transaction_batch_ed25519(std::slice::from_ref(&decoded), 8);
+        let mut prechecks =
+            precheck_transaction_batch_ed25519(std::slice::from_ref(&decoded), 8, None);
         let precheck = prechecks.remove(0);
         assert!(precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none());
         routing::accept_decoded_signed_transaction_for_ingress_with_precheck(

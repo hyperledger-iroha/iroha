@@ -15209,6 +15209,8 @@ pub struct StateTransaction<'block, 'state> {
     /// Transaction-local operator-status updates, published only by [`Self::apply`].
     public_lane_staking_status_overlay: crate::status::PublicLaneStakingStatusOverlay,
     pub(crate) _curr_block: BlockHeader,
+    /// `_curr_block` and its hash as captured when this transaction opened.
+    curr_block_hash_cache: (BlockHeader, HashOf<BlockHeader>),
     /// `governance_due_applied` of this block's block-start pass (`specs/sccp.md` §4.7.2):
     /// whether a keepalive of this block is justified by Parliament's work (K2, K3).
     pub(crate) governance_due_applied: bool,
@@ -15595,6 +15597,18 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
     #[inline]
     pub(crate) const fn is_trigger_execution_active(&self) -> bool {
         self.active_trigger_execution_depth != 0
+    }
+    /// Hash of the executing block header, computed once when this transaction opened.
+    ///
+    /// Equal to `self._curr_block.hash()`; recomputed only if the header was replaced.
+    #[must_use]
+    pub(crate) fn curr_block_hash(&self) -> HashOf<BlockHeader> {
+        let (header, hash) = &self.curr_block_hash_cache;
+        if *header == self._curr_block {
+            *hash
+        } else {
+            self._curr_block.hash()
+        }
     }
     /// Block creation timestamp expressed as Unix epoch milliseconds.
     #[must_use]
@@ -33814,7 +33828,20 @@ impl State {
         &self,
         route: LaneAuthorityRoute,
     ) -> Result<LaneAuthorityCommittee, LaneAuthorityError> {
-        let view = self.view();
+        Self::resolve_route_authority_in_view(&self.view(), route)
+    }
+    /// [`Self::resolve_route_authority`] against an already acquired view of this State.
+    ///
+    /// The committee is a function of the view's world, Nexus catalogs, authenticated
+    /// schedule and height only, so an operation that holds one view resolves each route
+    /// once and reuses the answer for every input it evaluates against that same view.
+    ///
+    /// # Errors
+    /// As [`Self::resolve_route_authority`].
+    pub fn resolve_route_authority_in_view(
+        view: &StateView<'_>,
+        route: LaneAuthorityRoute,
+    ) -> Result<LaneAuthorityCommittee, LaneAuthorityError> {
         let authority_height = u64::try_from(view.height()).unwrap_or(u64::MAX);
         lane_authority::resolve_global_route(view.world(), route, view.nexus(), authority_height)
     }
@@ -40937,6 +40964,7 @@ impl<'state> StateBlock<'state> {
             public_lane_staking_status_overlay:
                 crate::status::begin_public_lane_staking_status_overlay(),
             _curr_block: fields._curr_block,
+            curr_block_hash_cache: (fields._curr_block, fields._curr_block.hash()),
             governance_due_applied: fields.governance_due_applied,
             #[cfg(feature = "zk-preverify")]
             zk_dedup: &mut fields.zk_dedup,
@@ -47534,6 +47562,8 @@ pub(crate) mod asset_uid;
 pub(crate) mod asset_uid_enrollment;
 #[path = "state/asset_uid_reader.rs"]
 pub(crate) mod asset_uid_reader;
+#[path = "state/canonical_text_digest.rs"]
+pub(crate) mod canonical_text_digest;
 #[cfg(test)]
 #[path = "state/retail_contract_state_snapshot.rs"]
 mod retail_contract_state_snapshot;

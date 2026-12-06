@@ -472,6 +472,68 @@ fn events_validate_the_complete_body_before_projecting_any_network_status() {
 }
 
 #[test]
+fn verified_output_reuse_is_refused_for_another_block_and_under_a_meter() {
+    use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+    let (tx, keypair) = event_signed_transaction(0x0C);
+    let route = ExternalExecutionContext::new(
+        tx.hash_as_entrypoint(),
+        LaneId::new(7),
+        DataSpaceId::new(70),
+    );
+    let mut outputs = vec![event_network_output(0, None)];
+    outputs.extend(internal_event_outputs());
+    let block = event_fixture_block(
+        vec![TransactionEntrypoint::External(tx)],
+        Some(vec![route]),
+        outputs,
+        &keypair,
+    );
+    let other = block.clone();
+    assert!(ValidBlock::outputs_verified_by(&block, &block));
+    assert!(
+        !ValidBlock::outputs_verified_by(&other, &block),
+        "an equal block at another allocation is not the verified one"
+    );
+    norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        || assert!(!ValidBlock::outputs_verified_by(&block, &block)),
+    );
+    with_bounded_encode_work(
+        EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        },
+        || {
+            assert!(!ValidBlock::outputs_verified_by(&block, &block));
+            Ok::<_, norito::Error>(())
+        },
+    )
+    .unwrap();
+    // On a body whose outputs validate, the reused check yields exactly the original events.
+    let valid = ValidBlock::new_unverified_for_tests(block.clone());
+    let original = valid.produce_events().collect::<Vec<_>>();
+    assert_eq!(original.len(), 2);
+    assert_eq!(
+        valid.events_with_verified_outputs(true).collect::<Vec<_>>(),
+        original
+    );
+    assert_eq!(
+        valid.events_with_verified_outputs(false).collect::<Vec<_>>(),
+        original
+    );
+    // Without reuse, a malformed body is still validated and projects nothing.
+    let malformed = mutate_event_body(&block, |wire| {
+        wire.result.as_mut().unwrap().output_merkle = iroha_crypto::MerkleTree::default();
+    });
+    assert!(malformed.validate_output_merkle_cache().is_err());
+    let malformed = ValidBlock::new_unverified_for_tests(malformed);
+    assert_eq!(malformed.events_with_verified_outputs(false).count(), 0);
+    assert_eq!(malformed.produce_events().count(), 0);
+}
+
+#[test]
 fn transaction_event_refuses_a_route_bound_to_the_inner_reveal_hash() {
     let (tx, keypair) = event_signed_transaction(0x0B);
     let wrong_hash = tx.hash_as_entrypoint();

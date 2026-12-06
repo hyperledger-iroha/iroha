@@ -44,7 +44,7 @@ theorem accepted (s : Held) (pending : List Entry) (body : Body) :
 the same pending entry. The admission helper is interpreted by its reviewed
 height, allocation pool, source and live-configuration checks. -/
 theorem late {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
-    {f : VoteAuthentication.Formation h d} {s : CertifiedApply.Site f} (l : Late s) :
+    {f : VoteOrigin.Formation h d} {s : CertifiedApply.Site f} (l : Late s) :
     let key := CompiledWanted.key l.authority l.held.wants l.native
     let obs := run l.held s.installed.result.pending l.body key
     obs.stored = [l.body] ∧ obs.held.wants l.body.hash = none ∧

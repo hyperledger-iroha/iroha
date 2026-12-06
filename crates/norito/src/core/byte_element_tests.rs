@@ -31,7 +31,18 @@ impl<T: SerializePayload> SerializePayload for ElementSequence<'_, T> {
     }
 }
 
-const LENGTHS: [usize; 11] = [0, 1, 2, 32, 64, 113, 114, 511, 513, 1952, 3309];
+/// Element-framed sequence held in one slice, encoded through `write_element_slice`.
+struct ElementSlice<'a, T>(&'a [T]);
+
+impl<T: SerializePayload> SerializePayload for ElementSlice<'_, T> {
+    fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+        write_element_slice::<T>(writer, self.0)
+    }
+}
+
+const LENGTHS: [usize; 17] = [
+    0, 1, 2, 32, 33, 40, 41, 64, 113, 114, 128, 129, 256, 511, 513, 1952, 3309,
+];
 
 fn sample(len: usize) -> Vec<u8> {
     (0..len).map(|index| (index * 37 + 11) as u8).collect()
@@ -78,6 +89,136 @@ fn byte_element_sequences_match_generic_framing_in_every_destination() {
             let (_, slow_flags) =
                 crate::codec::encode_with_header_flags(&ElementSequence(&wrapped));
             assert_eq!(fast_flags, slow_flags, "flags {flags:#x}, len {len}");
+        }
+    }
+}
+
+#[test]
+fn byte_element_slices_match_the_sequence_writer_in_every_destination() {
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        for len in LENGTHS {
+            let bytes = sample(len);
+            let wrapped = generic(&bytes);
+            // One-byte elements from a slice equal the iterator path in every layout.
+            let slice = encode_everywhere(&ElementSlice(&bytes));
+            assert_eq!(
+                slice,
+                encode_everywhere(&ElementSequence(&bytes)),
+                "flags {flags:#x}, len {len}"
+            );
+            // Other element types take the sequence writer itself.
+            let generic_slice = encode_everywhere(&ElementSlice(&wrapped));
+            assert_eq!(
+                generic_slice,
+                encode_everywhere(&ElementSequence(&wrapped)),
+                "flags {flags:#x}, len {len}"
+            );
+            // Element-framing layouts frame a byte exactly as a generic one-byte element; the
+            // dense layout writes byte elements raw after the count.
+            if is_dense_layout_code(flags) {
+                assert_eq!(slice.len(), generic_slice.len() - len);
+            } else {
+                assert_eq!(slice, generic_slice, "flags {flags:#x}, len {len}");
+            }
+            let (_, slice_flags) = crate::codec::encode_with_header_flags(&ElementSlice(&bytes));
+            let (_, sequence_flags) =
+                crate::codec::encode_with_header_flags(&ElementSequence(&bytes));
+            assert_eq!(slice_flags, sequence_flags, "flags {flags:#x}, len {len}");
+        }
+    }
+}
+
+#[test]
+fn byte_element_slices_keep_every_charge_and_refusal_of_the_sequence_writer() {
+    for flags in layouts() {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        for len in [0, 1, 2, 7, 40, 41, 300, 600] {
+            let bytes = sample(len);
+            let exact = encoded_payload_len(&ElementSlice(&bytes)).unwrap();
+            assert_eq!(
+                exact,
+                encoded_payload_len(&ElementSequence(&bytes)).unwrap()
+            );
+            // A bounded count takes the framer, so the allowance is consumed identically.
+            for maximum in [exact.saturating_sub(1), exact] {
+                let slice = encoded_payload_len_bounded(&ElementSlice(&bytes), maximum);
+                let sequence = encoded_payload_len_bounded(&ElementSequence(&bytes), maximum);
+                assert_eq!(format!("{slice:?}"), format!("{sequence:?}"), "len {len}");
+            }
+            let charged = |value: &dyn SerializePayload, maximum| {
+                let guard = encode_writers::CountBudgetGuard::enter(maximum);
+                let mut out = Vec::new();
+                let written = serialize_to_buffer(value, &mut out).is_ok();
+                (written && guard.check().is_ok()).then_some(out)
+            };
+            for maximum in [len.saturating_sub(1), len, len + 1] {
+                assert_eq!(
+                    charged(&ElementSlice(&bytes), maximum),
+                    charged(&ElementSequence(&bytes), maximum),
+                    "len {len}, maximum {maximum}"
+                );
+            }
+            // Bounded encode work reports the same verdict and usage for both writers.
+            let framed = |value: &dyn SerializePayload, byte_visits| {
+                let limits = EncodeWorkLimits {
+                    max_frame_bytes: usize::MAX,
+                    max_byte_visits: byte_visits,
+                    max_operations: usize::MAX,
+                    max_depth: 8,
+                };
+                format!(
+                    "{:?}",
+                    with_bounded_encode_work(limits, || {
+                        let mut out = Vec::new();
+                        serialize_to_buffer(value, &mut out).map(|()| out)
+                    })
+                )
+            };
+            for byte_visits in [0, len, 300 + 20 * len, usize::MAX] {
+                assert_eq!(
+                    framed(&ElementSlice(&bytes), byte_visits),
+                    framed(&ElementSequence(&bytes), byte_visits),
+                    "len {len}, byte visits {byte_visits}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn framed_byte_runs_refuse_a_run_longer_than_their_block() {
+    let run = sample(BYTE_ELEMENT_RUN);
+    for compact in [false, true] {
+        let stride = if compact { 2 } else { 9 };
+        let mut out = Vec::new();
+        // A block that cannot hold the run writes nothing.
+        let refused =
+            frame_byte_run::<8>(&mut Encoder::for_buffer(&mut out), &run[..5], compact).is_err();
+        assert_eq!((refused, out.len()), (true, 0));
+        for len in [0, 1, 40, 41, 128, 129, BYTE_ELEMENT_RUN] {
+            let mut framed = Vec::new();
+            write_framed_byte_run(&mut Encoder::for_buffer(&mut framed), &run[..len], compact)
+                .unwrap();
+            let mut expected = Vec::new();
+            for &byte in &run[..len] {
+                if compact {
+                    expected.push(1);
+                } else {
+                    expected.extend_from_slice(&1_u64.to_le_bytes());
+                }
+                expected.push(byte);
+            }
+            assert_eq!(framed, expected, "compact {compact}, len {len}");
+            // A counting destination is told the framed length without the framed bytes.
+            let mut counter = encode_writers::LengthCountingWriter::default();
+            write_framed_byte_run(
+                &mut Encoder::for_counting(&mut counter),
+                &run[..len],
+                compact,
+            )
+            .unwrap();
+            assert_eq!(counter.finish().unwrap(), len * stride);
         }
     }
 }

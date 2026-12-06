@@ -1,4 +1,4 @@
-import Sumeragi.VoteAuthentication
+import Sumeragi.VoteOrigin
 import Sumeragi.CompiledPoolProgram
 
 /-! Custody and formation at a fixed receiver. A prefix stops at the first
@@ -67,7 +67,7 @@ theorem voteBytes_eq (fields : VotePreimage.Fields) :
     cases fields.kind <;> rfl
   unfold CompiledPoolProgram.voteBytes
   rw [tag, kind]
-  rfl
+  simp only [List.append_assoc] <;> rfl
 
 theorem verifyBytes (backend : VoteAuthentication.Backend) (key : Nat)
     (fields : VotePreimage.Fields) (sig : Nat) :
@@ -83,7 +83,8 @@ theorem verifyVote_eq (c : ReceiveVote.Config) (x : Vote) :
   rw [ReceiveVote.verify_iff]
   by_cases ok : x.fields.instanceId = c.instanceId ∧ x.fields.epoch = c.epoch
   · cases h : c.committee[x.signer]? <;>
-      simp [CompiledPoolProgram.verifyVote, ReceiveVote.Valid, ok, h] <;> simp_all
+      simp [CompiledPoolProgram.verifyVote, ReceiveVote.Valid, ok, h]
+    rw [← ok.1, ← ok.2]
   · simp [CompiledPoolProgram.verifyVote, ok, ReceiveVote.Valid]
     exact fun hi he => False.elim (ok ⟨hi,he⟩)
 
@@ -215,6 +216,31 @@ private theorem priorHeld {r : Receiver} {agg : Aggregate} {raise : Raise}
       | none =>
         have custody := stepCustody (agg := agg) (peer := peer v) (x := v) held reentry
         exact ih after (by simpa [call] using custody) (by simpa [priorPool,call] using processed)
+
+/-- `priorHeld` for a second custody predicate held by every earlier vote. -/
+private theorem priorSeen {r : Receiver} {agg : Aggregate} {raise : Raise} {seen : Vote → Prop}
+    (reentry : ∀ p s, Custody r.config.committee.length p r.authentic →
+      Custody r.config.committee.length (raise p s).1 r.authentic)
+    (seenReentry : ∀ p s, Custody r.config.committee.length p r.authentic →
+      Custody r.config.committee.length p seen → Custody r.config.committee.length (raise p s).1 seen)
+    (peer : Vote → Nat) (before : List Vote) (p last : Pool)
+    (held : Custody r.config.committee.length p r.authentic)
+    (seenHeld : Custody r.config.committee.length p seen) (arrivals : ∀ v ∈ before, seen v)
+    (processed : priorPool (fun pool v => step r agg raise pool (peer v) v) p before = some last) :
+    Custody r.config.committee.length last seen := by
+  induction before generalizing p with
+  | nil => cases processed; exact seenHeld
+  | cons v vs ih =>
+    have both := VoteOrigin.stepSeen (agg := agg) (peer := peer v) (x := v) held seenHeld
+      (arrivals v (by simp)) reentry seenReentry
+    cases call : step r agg raise p (peer v) v with
+    | mk after out =>
+      rw [call] at both
+      cases out with
+      | some qc => simp [priorPool,call] at processed
+      | none =>
+        exact ih after (VoteOrigin.custodyLeft both) (VoteOrigin.custodyRight both)
+          (fun y m => arrivals y (by simp [m])) (by simpa [priorPool,call] using processed)
 
 private theorem freshLast (r : Receiver) (agg : Aggregate) (raise : Raise) (peer : Vote → Nat)
     (before : List Vote) (x : Vote) (fit : Fits r.config.committee.length (before ++ [x]) x.fields)
@@ -471,12 +497,14 @@ def BurstFormation (one : Receiver → Aggregate → Raise → Pool → Nat → 
     (x : Vote) (bytes : List UInt8) (turn : Nat) (_path : Passage tx link nodes dest sender x bytes turn)
     (_members : (nodes dest).core.config.committee = c.members) (_installed : domain (nodes dest).core = d)
     (backend : Backend) (log : Log) (_usesBackend : (nodes dest).core.config.verify = verify backend)
-    (_original : Original backend log) (_recorded : Recorded h d log) (agg : Aggregate)
+    (reached : VoteOrigin.Reached) (_origin : VoteOrigin.HonestOrigin c d backend log reached)
+    (_recorded : Recorded h d log) (agg : Aggregate)
     (peer : Vote → Nat) (before : List Vote)
     (_sender : peer x = sender)
     (_entries : (served (nodes dest) sender x).take turn = before.map (IngressQuorum.envelope peer))
     (_fit : Fits (nodes dest).core.config.committee.length (before ++ [x]) x.fields)
     (_valid : ∀ v ∈ before ++ [x], ReceiveVote.Valid (nodes dest).core.config v)
+    (_arrivals : ∀ v ∈ before ++ [x], VoteOrigin.Seen reached (nodes dest).core v)
     (_current : (nodes dest).core.halted = false ∧ (nodes dest).core.tip < x.fields.height ∧
       x.fields.height = (nodes dest).core.core.height ∧ (nodes dest).core.awaiting = false ∧
       ReceiveVote.near (nodes dest).core.core.view x.fields.view = true)
@@ -484,9 +512,9 @@ def BurstFormation (one : Receiver → Aggregate → Raise → Pool → Nat → 
       (nodes dest).core.core.myIndex = some ((nodes dest).core.core.proxy (nodes dest).core.core.view))
     (_active : blocked (nodes dest).core.site.high x = false)
     (_available : CanAggregate agg (before ++ [x])),
-    ∃ f : Formation h d, f.tx = tx ∧ f.link = link ∧ f.nodes = nodes ∧ f.dest = dest ∧
+    ∃ f : VoteOrigin.Formation h d, f.tx = tx ∧ f.link = link ∧ f.nodes = nodes ∧ f.dest = dest ∧
       f.sender = sender ∧ f.vote = x ∧ f.bytes = bytes ∧ f.turn = turn ∧
-      f.backend = backend ∧ f.log = log ∧ f.agg = agg ∧ f.raiseStage = raise ∧
+      f.backend = backend ∧ f.log = log ∧ f.reached = reached ∧ f.agg = agg ∧ f.raiseStage = raise ∧
       entryPool (one (nodes dest).core agg raise) empty ((served (nodes dest) sender x).take turn) = some f.pool ∧
       (one (nodes dest).core agg raise f.pool sender x).2 = some f.qc ∧ f.qc.fields = x.fields ∧
       Exact c.members.length (one (nodes dest).core agg raise f.pool sender x).1 (nodes dest).core.authentic agg x f.qc
@@ -496,10 +524,12 @@ private theorem assemble (one : Receiver → Aggregate → Raise → Pool → Na
     (eqStep : ∀ (r : Receiver) agg, (2 ≤ r.stage ∨ r.core.myIndex = some (r.core.proxy r.core.view)) →
       ∀ p j v, Custody r.config.committee.length p r.authentic → one r agg raise p j v = step r agg raise p j v)
     (reentry : ∀ (r : Receiver) p s, Custody r.config.committee.length p r.authentic →
-      Custody r.config.committee.length (raise p s).1 r.authentic) :
+      Custody r.config.committee.length (raise p s).1 r.authentic)
+    (seenReentry : ∀ (r : Receiver) (seen : Vote → Prop) p s, Custody r.config.committee.length p r.authentic →
+      Custody r.config.committee.length p seen → Custody r.config.committee.length (raise p s).1 seen) :
     BurstFormation one raise := by
-  intro c h d tx link nodes dest sender x bytes turn path members installed backend log uses original recorded
-    agg peer before senderEq entries fit valid current stage active available
+  intro c h d tx link nodes dest sender x bytes turn path members installed backend log uses reached origin recorded
+    agg peer before senderEq entries fit valid arrivals current stage active available
   let r := (nodes dest).core
   obtain ⟨p,qc,processed,final,same⟩ := freshLast r agg raise peer before x fit valid current stage active available
   rw [senderEq] at final
@@ -511,10 +541,17 @@ private theorem assemble (one : Receiver → Aggregate → Raise → Pool → Na
   have heldC : Custody c.members.length p r.authentic := by rw [← members]; exact kept
   have reentryC : ∀ p s, Custody c.members.length p r.authentic → Custody c.members.length (raise p s).1 r.authentic := by
     rw [← members]; exact reentry r
-  let f : Formation h d :=
-    ⟨tx,link,nodes,dest,sender,x,bytes,turn,path,members,installed,backend,log,uses,original,recorded,
-      p,agg,raise,heldC,reentryC,qc,cert⟩
-  refine ⟨f,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,?_,?_,same,?_⟩
+  have seenKept := priorSeen (reentry r) (seenReentry r _) peer before _ _ (emptyCustody _ _)
+    (emptyCustody _ _) (fun v m => arrivals v (List.mem_append_left _ m)) processed
+  have seenC : Custody c.members.length p (VoteOrigin.Seen reached r) := by rw [← members]; exact seenKept
+  have seenReentryC : ∀ p s, Custody c.members.length p r.authentic →
+      Custody c.members.length p (VoteOrigin.Seen reached r) →
+      Custody c.members.length (raise p s).1 (VoteOrigin.Seen reached r) := by
+    rw [← members]; exact seenReentry r _
+  let f : VoteOrigin.Formation h d :=
+    ⟨tx,link,nodes,dest,sender,x,bytes,turn,path,members,installed,backend,log,uses,reached,origin,recorded,
+      p,agg,raise,heldC,reentryC,seenC,seenReentryC,arrivals x (by simp),qc,cert⟩
+  refine ⟨f,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,?_,?_,same,?_⟩
   · rw [entries,entryPool_votes]
     exact iter.trans processed
   · rw [eqStep _ _ stage _ _ _ kept]
@@ -527,7 +564,7 @@ private theorem assemble (one : Receiver → Aggregate → Raise → Pool → Na
 certificate for the local-signing-quiescent projection. -/
 theorem formation : BurstFormation delivery quietRaise :=
   assemble delivery quietRaise (fun r agg _ p j v => delivery_eq r agg _ p j v)
-    (fun _ p s => quietReentry p s)
+    (fun _ p s => quietReentry p s) (fun _ _ p s _ kept => quietReentry p s kept)
 
 /-- The same prefix and QC are observed with arbitrary actual callbacks on
 a proxy or stage-two receiver. Formation uses its custody-preserving quiet
@@ -536,7 +573,7 @@ theorem stableFormation (actual : Raise) :
     BurstFormation (fun r agg _ => delivery r agg actual) quietRaise :=
   assemble (fun r agg _ => delivery r agg actual) quietRaise (fun r agg stage p j v held =>
     (stableDelivery r agg actual quietRaise p j v held stage).trans (delivery_eq r agg quietRaise p j v held))
-    (fun _ p s => quietReentry p s)
+    (fun _ p s => quietReentry p s) (fun _ _ p s _ kept => quietReentry p s kept)
 
 namespace Witness
 open VoteAuthentication VoteExchange VoteIngress
@@ -577,6 +614,9 @@ private def link : Link := fun _ _ _ _ => some (10, bytes)
 private theorem passage : Passage tx link nodes 100 10 (v 0) bytes 2 := by
   constructor <;> rfl
 
+/-- This backend is an ideal oracle: it accepts exactly the logged signatures.
+`VoteOrigin.Witness` is an instance with a verifier that accepts every valid
+signature. -/
 private theorem originals : Original backend log := by
   intro key wire sig ok
   simp only [backend, Bool.and_eq_true, beq_iff_eq] at ok
@@ -595,7 +635,7 @@ private theorem valid (i : Nat) (index : members.members[i]? = some i) : Receive
 /-- A full four-validator Formation with one forwarding peer and the last
 of three votes taken from an actual drain in shuffled signer order. -/
 theorem fourValidators :
-    ∃ f : Formation history (domain receiver), f.vote = v 0 ∧ f.turn = 2 ∧
+    ∃ f : VoteOrigin.Formation history (domain receiver), f.vote = v 0 ∧ f.turn = 2 ∧
       (delivery receiver agg quietRaise f.pool 10 (v 0)).2 = some f.qc ∧ f.qc.fields = fields := by
   have votes : ∀ y ∈ [v 3, v 2] ++ [v 0], ReceiveVote.Valid receiver.config y := by
     intro y h
@@ -609,10 +649,11 @@ theorem fourValidators :
     refine ⟨42, ?_⟩
     rw [sortedPerm perm (by decide), ordered]
     rfl
-  obtain ⟨f,_,_,_,_,_,hv,_,ht,_,_,_,_,_,output,fs,_⟩ :=
+  obtain ⟨f,_,_,_,_,_,hv,_,ht,_,_,_,_,_,_,output,fs,_⟩ :=
     formation history (domain receiver) tx link nodes 100 10 (v 0) bytes 2 passage rfl rfl
-      backend log rfl originals records agg relay [v 3,v 2] rfl rfl (by decide +kernel)
-      votes (by decide +kernel) (.inl (by decide)) rfl aggregate
+      backend log rfl (fun _ _ _ => True) (VoteOrigin.honestOrigin_of_original _ originals) records agg relay
+      [v 3,v 2] rfl rfl (by decide +kernel) votes (fun _ _ _ _ _ _ => trivial) (by decide +kernel)
+      (.inl (by decide)) rfl aggregate
   exact ⟨f,hv,ht,output,fs⟩
 
 /-- Without a same-domain callback contract an initially empty pool can acquire

@@ -186,12 +186,6 @@ theorem refines (c : Committee) (bound : c.members.length ≤ 1024) (d agg field
     rw [show ((ones bs) == (List.range c.members.length).filter (ones bs).contains) = true from beq_iff_eq.mpr shape]
     simp [Bool.and_assoc]
 
-theorem checked {c : Committee} {d : VotePoolAgreement.Domain} {h : History c} {fields bs sig digest agg log}
-    (bound : c.members.length ≤ 1024) (origin : Original agg log) (recorded : VoteAuthentication.Recorded h d log)
-    (height : fields.height = d.height) (ok : verify c d agg fields bs sig = true) :
-    Authenticated h d (packet c fields bs sig digest).qc :=
-  RouteCertificate.checked origin recorded height ((refines c bound d agg fields bs sig digest).symm ▸ ok)
-
 /-- The quorum check on returned public keys counts exactly the raw one bits. -/
 theorem lookup_size {c : Committee} {bs : Bytes} {ks : List Nat} (ok : lookup c bs = some ks) :
     ks.length = countOnes bs := by

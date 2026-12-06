@@ -2946,6 +2946,110 @@ fn capture_current_privacy_transaction_intent_kats() {
 }
 
 #[test]
+fn canonical_identities_equal_their_independent_derivations() {
+    let base = sample_signed_transaction();
+    let private_key: iroha_crypto::PrivateKey =
+        "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53"
+            .parse()
+            .unwrap();
+    let mut bundled = base.clone();
+    let member = MultisigSignature::new(
+        base.authority().try_signatory().unwrap().clone(),
+        base.signature().0.clone(),
+    );
+    bundled.set_multisig_signatures(MultisigSignatures::new(vec![member]));
+    let mut metadata = Metadata::default();
+    metadata.insert(
+        "note".parse().unwrap(),
+        iroha_primitives::json::Json::new("canonical identities"),
+    );
+    let annotated = TransactionBuilder::new(
+        test_network_id(0x11),
+        base.authority().clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "annotated".into())])
+    .with_metadata(metadata)
+    .sign(&private_key);
+    // More than 16 KiB of payload: multi-byte length prefixes at every framed level.
+    let large = TransactionBuilder::new(
+        test_network_id(0x11),
+        base.authority().clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions((0..2_000).map(|index| Log::new(Level::INFO, format!("entry {index}"))))
+    .sign(&private_key);
+    for signed in [base, bundled, annotated, large] {
+        let mut payload = Vec::new();
+        let payload_len = norito::codec::encode_adaptive_into(signed.payload(), &mut payload)
+            .expect("payload encodes");
+        let mut envelope = Vec::new();
+        let envelope_len =
+            norito::codec::encode_adaptive_into(&signed, &mut envelope).expect("envelope encodes");
+        assert_eq!(envelope.len(), envelope_len);
+        let cold = signed.clone();
+        let identities = cold.canonical_identities().expect("derive identities");
+        assert_eq!(identities.payload_hash, HashOf::new(signed.payload()));
+        assert_eq!(identities.envelope_hash, HashOf::new(&signed));
+        assert_eq!(identities.envelope_len, envelope_len);
+        assert!(identities.envelope_len > payload_len);
+        assert_eq!(identities.entrypoint.hash(), signed.hash_as_entrypoint());
+        assert!(identities.entrypoint.is_of(&cold));
+        assert!(
+            cold.entrypoint_hash.0.get().is_none(),
+            "derivation leaves the memo cold"
+        );
+        identities.entrypoint.install();
+        assert_eq!(
+            cold.entrypoint_hash.0.get(),
+            Some(&signed.hash_as_entrypoint())
+        );
+        // A warm memo is read, and the other identities are unchanged.
+        let warm = cold.canonical_identities().expect("derive warm identities");
+        assert_eq!(warm.entrypoint.hash(), signed.hash_as_entrypoint());
+        assert_eq!(warm.envelope_hash, identities.envelope_hash);
+        assert_eq!(warm.payload_hash, identities.payload_hash);
+    }
+}
+
+#[test]
+fn prepared_entrypoint_identity_leaves_a_cold_memo_cold_until_installed() {
+    let signed = sample_signed_transaction();
+    let expected = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(Hash::from(
+        HashOf::new(&ExternalEntrypointRef(signed.payload())),
+    ));
+    let identity = signed
+        .prepare_entrypoint_identity()
+        .expect("prepare identity");
+    assert_eq!(identity.hash(), expected);
+    assert!(
+        signed.entrypoint_hash.0.get().is_none(),
+        "preparation leaves the memo cold"
+    );
+    assert!(identity.is_of(&signed));
+    let clone = signed.clone();
+    assert!(
+        !identity.is_of(&clone),
+        "identity is bound to its own object"
+    );
+    assert!(clone.entrypoint_hash.0.get().is_none());
+    identity.install();
+    assert_eq!(signed.entrypoint_hash.0.get(), Some(&expected));
+    assert!(
+        clone.entrypoint_hash.0.get().is_none(),
+        "only its own memo is initialized"
+    );
+    // A warm memo is read and installing again keeps the equal value.
+    let warm = signed
+        .prepare_entrypoint_identity()
+        .expect("read warm identity");
+    assert_eq!(warm.hash(), expected);
+    warm.install();
+    assert_eq!(signed.hash_as_entrypoint(), expected);
+    assert_eq!(clone.hash_as_entrypoint(), expected);
+}
+
+#[test]
 fn entrypoint_identity_is_memoized_without_reaching_wire_or_equality() {
     let fresh = |tx: &SignedTransaction| {
         HashOf::<TransactionEntrypoint>::from_untyped_unchecked(Hash::from(HashOf::new(

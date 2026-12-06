@@ -340,68 +340,6 @@ def rustRules : List (String × String) := [
     } else if a.saturating_add(1) == self.height {
     self.maybe_execute();
     }"),
-  ("enterHeight", "pub(super) fn enter_height(&mut self, new_h: u64, late: bool) {
-    let Some(cfg) = self.config(new_h).cloned() else {
-    self.awaiting = true;
-    return;
-    };
-    if !cfg.epoch.contains(new_h)
-    || (cfg.epoch.first_height > self.genesis
-    && self.applied < cfg.epoch.first_height.saturating_sub(1))
-    {
-    self.awaiting = true;
-    return;
-    }
-    debug_assert!(
-    new_h <= self.applied.saturating_add(2),
-    \"entering height {new_h} with applied {}\",
-    self.applied
-    );
-    let reconstructed;
-    let parent = if self.topo.height() == self.tip.height {
-    Some(&self.topo)
-    } else {
-    reconstructed = self.topology_of(self.tip.height);
-    reconstructed.as_ref()
-    };
-    self.hint = parent.map_or(0, |p| initial_stage(p, self.tip.commit_qc.as_ref()));
-    self.awaiting = false;
-    self.height = new_h;
-    self.view = 0;
-    self.reset_view();
-    self.late_entry = late;
-    self.timeout_view = None;
-    self.proposal = None;
-    self.mine = Mine::default();
-    self.control_received.clear();
-    self.answered.clear();
-    self.votes = Pools::new(cfg.committee.n());
-    self.timeouts = vec![None; cfg.committee.n()];
-    self.high_pqc = None;
-    self.high_tc = None;
-    self.exec.clear();
-    self.cert_cache.reset(4 * cfg.committee.n());
-    self.reported.clear();
-    self.cfg = cfg;
-    if let Some(topo) = self.topology_of(new_h) {
-    self.topo = topo;
-    }
-    self.rnd = self.topo.round(0);
-    self.update_t_max();
-    let floor = self.tip.height.saturating_sub(1);
-    self.configs.retain(|height, _| *height >= floor);
-    self.prune_probe();
-    self.select_keys();
-    self.prune_bodies();
-    let restore = self.take_restore();
-    if self.halted.is_some() {
-    return;
-    }
-    match restore {
-    Some(record) => self.restore_round(record),
-    None => self.propose(),
-    }
-    }"),
   ("checkAnchoring", "pub(super) fn check_anchoring(&mut self) {
     if !self.any_unanchored() {
     return;

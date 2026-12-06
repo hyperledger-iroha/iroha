@@ -178,15 +178,18 @@ fn funded_network(pairs: usize, total: usize) -> Result<(NetworkBuilder, Vec<Pai
     let gossip_period_ms = i64::try_from(gossip_period_ms)?;
     let reshuffle_ms = i64::try_from(cadence_ms)?;
     let storage_budget = transfer_storage_budget(total)?;
+    let queue_capacity =
+        i64::from(iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_CAPACITY);
+    let queue_bytes =
+        i64::from(iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_RETAINED_BYTES);
     let mut network = builder(&accounts[0].payer, &accounts[0].payee)
         .with_block_cadence(Duration::from_millis(cadence_ms))
         .with_config_layer(|layer| {
             layer
                 .write(["nexus", "storage", "local_budget_bytes"], storage_budget)
-                .write(
-                    ["queue", "max_retained_bytes"],
-                    i64::from(iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_RETAINED_BYTES),
-                )
+                .write(["queue", "capacity"], queue_capacity)
+                .write(["queue", "capacity_per_user"], queue_capacity)
+                .write(["queue", "max_retained_bytes"], queue_bytes)
                 .write(
                     ["network", "transaction_gossip_period_ms"],
                     gossip_period_ms,
@@ -814,11 +817,17 @@ fn qualified_funding_genesis_applies_every_payer_and_payee_mint() -> Result<()> 
             })
             .last();
         assert_eq!(configured, Some(transfer_storage_budget(offers)?));
-        let queue_bytes = network
-            .config_layers_for_peer(peer)
-            .filter_map(|layer| layer.get("queue")?.get("max_retained_bytes")?.as_integer())
-            .last();
-        assert_eq!(queue_bytes, Some(256 * 1024 * 1024));
+        for (key, expected) in [
+            ("capacity", 32_768),
+            ("capacity_per_user", 32_768),
+            ("max_retained_bytes", 256 * 1024 * 1024),
+        ] {
+            let configured = network
+                .config_layers_for_peer(peer)
+                .filter_map(|layer| layer.get("queue")?.get(key)?.as_integer())
+                .last();
+            assert_eq!(configured, Some(expected), "queue.{key}");
+        }
     }
     let genesis = network.genesis().0;
     let (wire, selected) = pins(&network)?;

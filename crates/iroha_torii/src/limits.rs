@@ -791,7 +791,7 @@ impl RateLimiter {
     }
 
     /// Reserve every charge immediately; see [`Self::reserve_many_repeated`].
-    fn reserve_many_repeated_now<I, K>(&self, charges: I) -> Option<RateLimitReservation>
+    pub(crate) fn reserve_many_repeated_now<I, K>(&self, charges: I) -> Option<RateLimitReservation>
     where
         I: IntoIterator<Item = (K, usize)>,
         K: AsRef<str>,

@@ -346,6 +346,42 @@ impl SignedBlock {
         axt_transitioned_dataspaces: BTreeSet<iroha_model_base::topology::DataSpaceId>,
         limits: &output_budget::ExecutionOutputLimits,
     ) -> Result<(), SetExecutionOutputsError> {
+        self.set_execution_outputs_measured(
+            outputs,
+            committed_fragment_count,
+            fastpq_transcripts,
+            axt_envelopes,
+            axt_policy_snapshot,
+            axt_transitioned_dataspaces,
+            limits,
+        )
+        .map(drop)
+    }
+    /// [`Self::set_execution_outputs`], also returning the installed block's
+    /// [`Self::executed_block_wire_identity`] when the complete-wire check measured it.
+    ///
+    /// Unmetered callers size the certificate-free candidate with the immutable stream that
+    /// hashes it: its length is the counted frame plus the version byte, so every limit check
+    /// sees the same values in the same order, and its hash is the identity of the installed
+    /// block (the result moves in unchanged and its custody is not encoded). The stream holds
+    /// no complete payload or frame buffer. A refused traversal, a decode-limit scope or
+    /// bounded encode work keeps the original counting pass and returns `None`; the caller
+    /// then measures the identity itself.
+    ///
+    /// # Errors
+    /// Exactly those of [`Self::set_execution_outputs`], in the same order.
+    #[cfg(any(test, feature = "transparent_api"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_execution_outputs_measured(
+        &mut self,
+        outputs: Vec<ExecutionOutputV1>,
+        committed_fragment_count: u64,
+        fastpq_transcripts: BTreeMap<Hash, Vec<TransferTranscript>>,
+        axt_envelopes: Vec<crate::nexus::AxtEnvelopeRecord>,
+        axt_policy_snapshot: crate::nexus::AxtPolicySnapshot,
+        axt_transitioned_dataspaces: BTreeSet<iroha_model_base::topology::DataSpaceId>,
+        limits: &output_budget::ExecutionOutputLimits,
+    ) -> Result<Option<(u64, Hash)>, SetExecutionOutputsError> {
         self.validate_proposal_commitments()
             .map_err(SetExecutionOutputsError::InvalidProposal)?;
         self.validate_output_rows(&outputs, &fastpq_transcripts)
@@ -356,7 +392,7 @@ impl SignedBlock {
         limits
             .validate_outputs(&outputs)
             .map_err(SetExecutionOutputsError::InvalidLimits)?;
-        let output_merkle = outputs.iter().map(HashOf::new).collect();
+        let output_merkle = outputs.iter().map(payload::output_leaf_hash).collect();
         let result = BlockResult {
             outputs,
             output_merkle,
@@ -373,8 +409,18 @@ impl SignedBlock {
             result: Some(OutputFieldRef(&result)),
             commit_certificate: None,
         };
-        let frame_len = norito::canonical_frame_len(&candidate)
-            .map_err(|error| SetExecutionOutputsError::Encoding(error.to_string()))?;
+        let measured = (!norito::core::decode_limits_active()
+            && !norito::core::encode_work_accounting_active())
+        .then(|| Self::hash_immutable_block(&candidate, u64::MAX).ok())
+        .flatten();
+        let frame_len = match measured {
+            // The measured wire carries the version byte the counted frame omits.
+            Some((wire_len, _)) => usize::try_from(wire_len - 1).map_err(|_| {
+                SetExecutionOutputsError::Encoding("executed wire length overflows usize".into())
+            })?,
+            None => norito::canonical_frame_len(&candidate)
+                .map_err(|error| SetExecutionOutputsError::Encoding(error.to_string()))?,
+        };
         let actual = u64::try_from(frame_len)
             .ok()
             .and_then(|len| len.checked_add(1))
@@ -390,7 +436,7 @@ impl SignedBlock {
         enforce_payload_len_limit(frame_len.saturating_sub(norito::core::Header::SIZE))
             .map_err(|error| SetExecutionOutputsError::Encoding(error.to_string()))?;
         self.result = Some(result);
-        Ok(())
+        Ok(measured)
     }
     /// Revalidate exact complete executed wire at the publication/proof boundary.
     ///
@@ -682,7 +728,6 @@ impl SignedBlock {
     ) -> Result<(), NoritoFrameError> {
         let proposal = proposal::Proposal::new(self)?;
         if !norito::core::decode_limits_active() && !norito::core::encode_work_accounting_active() {
-            use std::io::Write as _;
             // The checksum pass already measures the complete immutable frame. Emit the
             // version only after its payload fits, then stream into the caller's own backing.
             let mut started = false;
@@ -723,14 +768,15 @@ impl SignedBlock {
         if !self.is_resultless_proposal() || wire.first() != Some(&Self::WIRE_VERSION) {
             return Ok(false);
         }
-        self.checked_raw_resultless_payload_len()?;
         let proposal = SignedBlockOutputCandidate {
             signatures: OutputFieldRef(&self.signatures),
             payload: OutputFieldRef(&self.payload),
             result: None,
             commit_certificate: None,
         };
-        Self::matches_preflighted_proposal(&proposal, wire)
+        Self::matches_proposal_wire(&proposal, wire, || {
+            self.checked_raw_resultless_payload_len()
+        })
     }
 
     /// Compare an execution block with its original signed proposal, projecting any lane
@@ -741,13 +787,13 @@ impl SignedBlock {
     /// when the offered bytes differ before the end of the proposal.
     pub fn matches_original_proposal_wire(&self, wire: &[u8]) -> Result<bool, NoritoFrameError> {
         let proposal = proposal::Proposal::new(self)?;
-        proposal.checked_payload_len()?;
-        Self::matches_preflighted_proposal(&proposal, wire)
+        Self::matches_proposal_wire(&proposal, wire, || proposal.checked_payload_len())
     }
 
-    fn matches_preflighted_proposal(
+    fn matches_proposal_wire(
         proposal: &impl norito::NoritoSerialize,
         wire: &[u8],
+        preflight: impl FnOnce() -> Result<usize, NoritoFrameError>,
     ) -> Result<bool, NoritoFrameError> {
         struct Compare<'a> {
             expected: &'a [u8],
@@ -770,18 +816,26 @@ impl SignedBlock {
         }
         let version_matches = wire.first() == Some(&Self::WIRE_VERSION);
         let expected = wire.get(1..).unwrap_or_default();
-        // A matching frame supplies each nested length as we check its actual bytes.
-        // On a mismatch the comparison may stop early, so finish the original writer
-        // below to surface any later serialization error. Metered callers retain all passes.
-        if version_matches
+        let compare_exact = version_matches
             && !norito::core::decode_limits_active()
-            && !norito::core::encode_work_accounting_active()
+            && !norito::core::encode_work_accounting_active();
+        let exact = compare_exact.then(|| norito::verify_exact_canonical_frame(proposal, expected));
+        if let Some(Ok(())) = exact {
+            // Every field, the header, padding, checksum and end of frame matched. The
+            // verified header therefore gives the actual payload size, even for a padded type.
+            let len = norito::core::Header::read(expected)?.length;
+            enforce_payload_len_limit(
+                usize::try_from(len).map_err(|_| NoritoFrameError::LengthMismatch)?,
+            )?;
+            return Ok(true);
+        }
+        // An early mismatch cannot vouch for later fields or the size. Preserve the
+        // original counting error and its priority; metered callers perform every pass.
+        preflight()?;
+        if let Some(Err(error)) = exact
+            && !matches!(error, NoritoFrameError::NonCanonicalEncoding)
         {
-            match norito::verify_exact_canonical_frame(proposal, expected) {
-                Ok(()) => return Ok(true),
-                Err(NoritoFrameError::NonCanonicalEncoding) => {}
-                Err(error) => return Err(error),
-            }
+            return Err(error);
         }
         let mut compare = Compare {
             expected,

@@ -85,6 +85,41 @@ fn borrowed_all_kinds_match_sole_owned_canonical_frame_in_every_layout() {
 }
 
 #[test]
+fn immutable_effect_digest_equals_the_stream_with_and_without_a_codec_meter() {
+    let tape = frames();
+    let limits =
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
+    for flags in [0, norito::core::default_encode_flags()] {
+        let _ambient = norito::core::DecodeFlagsGuard::enter(flags);
+        let effect_domain = b"fastpq:execution-effects:v1:effect|";
+        for effect in &tape.effects {
+            let borrowed = Effect::from(FastpqExecutionEffectRefV1::from(effect));
+            let streamed = canonical_effect_digest(effect_domain, &borrowed).unwrap();
+            assert_eq!(
+                immutable_effect_digest(effect_domain, &borrowed).unwrap(),
+                streamed
+            );
+            // A metered caller runs the stream itself and reaches the same digest.
+            let metered = norito::core::with_decode_limits_scope(limits, || {
+                assert!(norito::core::decode_limits_active());
+                immutable_effect_digest(effect_domain, &borrowed)
+            });
+            assert_eq!(metered.unwrap(), streamed);
+        }
+        let context_domain = b"fastpq:execution-effects:v1:context|";
+        let streamed = canonical_effect_digest(context_domain, &tape.context).unwrap();
+        assert_eq!(
+            immutable_effect_digest(context_domain, &tape.context).unwrap(),
+            streamed
+        );
+        let metered = norito::core::with_decode_limits_scope(limits, || {
+            immutable_effect_digest(context_domain, &tape.context)
+        });
+        assert_eq!(metered.unwrap(), streamed);
+    }
+}
+
+#[test]
 fn ordered_journal_matches_independent_owned_frames_at_every_prefix() {
     let mut tape = frames();
     let original = tape.effects.clone();

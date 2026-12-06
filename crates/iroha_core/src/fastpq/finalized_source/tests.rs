@@ -180,6 +180,25 @@ fn native_source_join_rejects_other_height_or_certified_block_identity() {
 }
 
 #[test]
+fn captured_witness_hash_is_computed_once_from_the_retained_original() {
+    let (_chain, mut joined, _, _) = original_source();
+    let fresh = iroha_crypto::HashOf::new(joined.witness.wire());
+    assert_eq!(joined.witness.hash(), fresh);
+    // A different witness yields a different hash; offered test bytes hash afresh.
+    joined
+        .witness
+        .offer_reconstructed_tamper_for_test(|offered| {
+            offered.fastpq_transcripts.pop();
+        });
+    let altered = iroha_crypto::HashOf::new(joined.witness.wire());
+    assert_ne!(altered, fresh);
+    assert_eq!(joined.witness.hash(), altered);
+    // An unchanged reconstruction returns to the original canonical hash.
+    joined.witness.offer_reconstructed_tamper_for_test(|_| {});
+    assert_eq!(joined.witness.hash(), fresh);
+}
+
+#[test]
 fn native_source_join_rejects_complete_inventory_substitution() {
     let (_, mut joined, _, _) = original_source();
     for mutation in 0..5 {

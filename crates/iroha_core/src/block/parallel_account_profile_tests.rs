@@ -327,7 +327,7 @@ impl AccountProfileValidationFixture {
         });
         let observer = Arc::new(AccountProfileValidationObserver::new(worker_discriminant));
         let observation = AccountProfileValidationObservationScope::enter(Arc::clone(&observer));
-        let prepared = ValidBlock::prepare_external_transactions(&block);
+        let prepared = ValidBlock::prepare_external_transactions(&block, None, None, Vec::new());
         assert_eq!(prepared.len(), 2);
         let committed = vec![None; 2];
         #[cfg(feature = "telemetry")]

@@ -49,6 +49,8 @@ use std::{
     vec::Vec,
 };
 mod comb;
+mod equation_evidence;
+pub use equation_evidence::Ed25519EquationEvidence;
 mod public_key;
 mod strict_point;
 pub(crate) use public_key::KeyRejection;
@@ -407,7 +409,7 @@ fn verify_ok_cache_key(pk: &PublicKey, message: &[u8], signature: &[u8]) -> [u8;
     h.update(signature);
     h.finalize().into()
 }
-fn remember_verify_ok(pk: &PublicKey, message: &[u8], signature: &[u8]) {
+pub(crate) fn remember_verify_ok(pk: &PublicKey, message: &[u8], signature: &[u8]) {
     VERIFY_OK_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if !cache.insert_exact_32(pk, message, signature) {

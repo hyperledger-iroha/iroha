@@ -513,7 +513,7 @@ impl SignedBlock {
             .map_err(MerkleError::InvalidLayout)?;
         result
             .output_merkle
-            .validate_leaves(result.outputs.iter().map(HashOf::new))
+            .validate_leaves(result.outputs.iter().map(output_leaf_hash))
     }
 
     /// Validate proposal commitments, output structure and every cached output node.
@@ -644,6 +644,18 @@ impl SignedBlock {
             .enumerate()
             .filter_map(|(i, result)| result.as_ref().err().map(|err| (i as u64, err)))
     }
+}
+/// Typed output-tree leaf, equal to [`HashOf::new`] of the same row.
+///
+/// Unmetered callers hash one buffered fixed-V1 bare encoding of the row; the
+/// bytes are the ones the streaming owner feeds its hasher, so the leaf is equal.
+/// A decode-limit scope or any bounded encode work/count scope keeps the
+/// original streaming owner, so its charges and refusals are unchanged.
+pub(super) fn output_leaf_hash(output: &ExecutionOutputV1) -> HashOf<ExecutionOutputV1> {
+    if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
+        return HashOf::new(output);
+    }
+    HashOf::from_untyped_unchecked(Hash::new(norito::codec::encode_adaptive(output)))
 }
 struct ExternalTransactionIterator<'a> {
     entrypoints: &'a [TransactionEntrypoint],

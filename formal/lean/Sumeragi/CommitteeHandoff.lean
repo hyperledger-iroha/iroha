@@ -9,7 +9,7 @@ namespace Sumeragi.CommitteeHandoff
 open NodeApplication CertifiedApply VotePool VoteAuthentication AppliedNotice
 
 variable {c : Committee} {h : History c} {d : VotePoolAgreement.Domain}
-  {f : Formation h d} {site : Site f} {a : Available site}
+  {f : VoteOrigin.Formation h d} {site : Site f} {a : Available site}
   {p : AtSite site} {session : NativeApply.Session}
 
 /-- Primitive inputs to the next height, including arrival of distinct votes
@@ -37,7 +37,6 @@ structure Burst (r : ReceivedQuorum.Receiver) where
   emptyQueue : queue.rows = []
   every : Nat
   capacity : quorum r.config.committee.length ≤ admission.cap
-  room : queue.sinceBulk + quorum r.config.committee.length < 2^32
 
 /-- The applied header stores an identity for the full context. Encoding the
 number and context uses precisely the verifier's signing-field projection. -/
@@ -75,8 +74,12 @@ theorem successor {w : Service a p session} {v : Projection a session.config p.l
     {nextCommittee : Committee} {nextHistory : History nextCommittee}
     (members : cfg.committee = nextCommittee.members)
     {backend log} (uses : base.config.verify = verify backend)
-    (auth : Original backend log)
+    {reached : VoteOrigin.Reached}
+    (origin : VoteOrigin.HonestOrigin nextCommittee
+      (domain (receiver base localState.tip.height target view cfg context)) backend log reached)
     (recorded : Recorded nextHistory (domain (receiver base localState.tip.height target view cfg context)) log)
+    (arrivals : ∀ y ∈ b.first :: b.more,
+      VoteOrigin.Seen reached (receiver base localState.tip.height target view cfg context) y)
     (height : b.first.fields.height = target) (atView : b.first.fields.view = view)
     (kind : b.first.fields.kind = .commit) :
     let rx := receiver base localState.tip.height target view cfg context
@@ -88,7 +91,7 @@ theorem successor {w : Service a p session} {v : Projection a session.config p.l
       ReceivedQuorum.run rx b.aggregate b.raiseStage b.peer 0 empty order = some (k,qc) ∧
       CommitInstall.commitHeight env localState rx.awaiting rx.core.height .formed false qc =
         some (CommitInstall.install env localState qc) ∧
-      Certified nextHistory (.commit qc.fields.view.toNat qc.fields.value) ∧
+      HonestCommitQC nextHistory qc.fields.view.toNat qc.fields.value ∧
       (∀ (other : EpochId) (ctx : VotePreimage.Hash32), other.context = byteIdentity ctx.toList →
         qc.fields.epoch = epochBytes other ctx → cfg.epoch.id = other) ∧
       TipWindow.Run (boot p) [] (TipWindow.afterCommit (updated a p v) localState.tip qc
@@ -102,15 +105,15 @@ theorem successor {w : Service a p session} {v : Projection a session.config p.l
     rw [height,← consecutive]
     omega
   obtain ⟨queued,order,qc,admitted,_,drained,formed,fields,cert⟩ :=
-    burstCertificate (receiver base localState.tip.height target view cfg context) members uses auth recorded b.aggregate b.raiseStage b.peer b.first b.more
-      b.fit b.valid ⟨awake,ahead,height,rfl,(ReceiveVote.near_iff _ _).mpr (by rw [atView]; exact ⟨by simp [receiver],by simp [receiver]⟩)⟩
-      b.eligible b.high b.canAggregate b.admission b.decode b.encode b.gates b.frames b.queue b.every b.emptyQueue b.capacity b.room
+    VoteOrigin.burstCertificate (receiver base localState.tip.height target view cfg context) members uses origin recorded
+      b.aggregate b.raiseStage b.peer b.first b.more b.fit b.valid arrivals ⟨awake,ahead,height,rfl,(ReceiveVote.near_iff _ _).mpr (by rw [atView]; exact ⟨by simp [receiver],by simp [receiver]⟩)⟩
+      b.eligible b.high b.canAggregate b.admission b.decode b.encode b.gates b.frames b.queue b.every b.emptyQueue b.capacity
   have qheight := congrArg Fields.height fields |>.trans height
   have qkind := congrArg Fields.kind fields |>.trans kind
   refine ⟨queued,order,qc,admitted,drained,formed,
     CommitInstall.commits_iff.mpr ⟨rfl,qkind,qheight,Or.inl rfl,rfl⟩,?_,?_,?_⟩
   · rw [fields]
-    simpa [VotePoolAgreement.event,kind] using cert
+    simpa [VotePoolAgreement.event,kind,HonestCommitQC] using cert
   · intro other ctx consistent equal
     have domainEq := (b.valid b.first (by simp)).2.1
     exact epochBound projected consistent ((congrArg Fields.epoch fields).trans domainEq |>.symm.trans equal)

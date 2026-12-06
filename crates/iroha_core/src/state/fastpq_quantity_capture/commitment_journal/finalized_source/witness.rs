@@ -20,6 +20,9 @@ use std::mem::ManuallyDrop;
 /// No raw extraction, Clone or mutable original-wire projection exists.
 pub struct CapturedExecWitness {
     wire: RetainedPayload<ExecWitness>,
+    /// Canonical hash of `wire`, computed once when the original is retained.
+    /// The payload has no mutable projection, so the hash cannot go stale.
+    hash: iroha_crypto::HashOf<ExecWitness>,
     source: ChargedShared<FinalizedQuantitySource>,
     /// Fixed identity calculated from this exact original during native R preparation.
     /// No public setter or caller-supplied root is accepted.
@@ -78,6 +81,17 @@ impl CapturedExecWitness {
             return offered;
         }
         self.wire.get()
+    }
+
+    /// Canonical hash of the retained original, computed once at capture.
+    /// An explicitly offered test wire is hashed afresh, so tampered bytes still
+    /// reach the unchanged production comparisons.
+    pub(crate) fn hash(&self) -> iroha_crypto::HashOf<ExecWitness> {
+        #[cfg(any(test, feature = "iroha-core-tests"))]
+        if let Some(offered) = self.offered_wire_for_test.as_ref() {
+            return iroha_crypto::HashOf::new(offered);
+        }
+        self.hash
     }
 
     /// Original finite execution pool; this creates no capacity or work reservation.
@@ -475,8 +489,10 @@ impl StateBlock<'_> {
                 .unwrap_or(QuantityCaptureIssue::InvalidFacts)),
         };
         let wire = assembly.finish(pool)?;
+        let hash = iroha_crypto::HashOf::new(wire.get());
         let retained = CapturedExecWitness {
             wire,
+            hash,
             source: source.clone(),
             native: None,
             archive,

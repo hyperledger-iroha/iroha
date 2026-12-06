@@ -503,6 +503,15 @@ impl PreparedSignedBlockSignaturesDecode {
         })
     }
 
+    /// Run `checks` inside one synchronous immutable borrow of the complete original
+    /// `input`: [`Self::decode`] and the `retained_*`/`retains_*` custody checks made on this
+    /// same borrow share one whole-input BLAKE2b identity instead of hashing it each time.
+    /// Every check still compares the original pool, address, length, span and content
+    /// identity; a different buffer, a later call or a retry authenticates its bytes anew.
+    pub fn with_input_borrow<T>(input: &ChargedBuffer<u8>, checks: impl FnOnce() -> T) -> T {
+        crate::block::prepared_source::with_borrow(input.as_slice(), checks)
+    }
+
     fn decode_borrowed(
         &mut self,
         input: &ChargedBuffer<u8>,

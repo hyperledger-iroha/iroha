@@ -316,7 +316,9 @@ impl Layout<'_> {
             )])),
         );
         let queue_capacity = match opts.perf_profile {
-            Some(LocalnetPerfProfile::Transfer20k) => 32_768,
+            Some(LocalnetPerfProfile::Transfer20k) => {
+                i64::from(iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_CAPACITY)
+            }
             Some(_) => PERF_QUEUE_CAPACITY,
             None => QUEUE_CAPACITY,
         };

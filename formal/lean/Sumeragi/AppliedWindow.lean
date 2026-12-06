@@ -277,7 +277,7 @@ theorem Plan.handoff {boundary : UInt64} {predecessor : EpochId} {old last n l :
     exact compatible
 
 variable {c : Committee} {history : History c} {d : VotePoolAgreement.Domain}
-  {f : VoteAuthentication.Formation history d} {s : Site f}
+  {f : VoteOrigin.Formation history d} {s : Site f}
 
 def delivery (a : Available s) (configId : Nat) (decode : Nat → Option Update) (update : Update)
     (config : decode configId = some update) (headers : Headers)

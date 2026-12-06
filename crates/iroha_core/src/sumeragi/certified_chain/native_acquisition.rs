@@ -210,6 +210,46 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
         .ok_or_else(|| self.unavailable().into())
     }
 
+    /// A second owner of this delivered body's original slot, for another preparation of the
+    /// same attempt that would otherwise read and decode the identical frame again.
+    ///
+    /// The adopter selects the current slot itself and is returned only when that slot is this
+    /// acquisition's original slot under the same storage owner, height, expected hash and
+    /// pool, so its later rechecks compare against its own selection exactly as after a decode.
+    /// It holds no raw bytes and decodes nothing: the caller pairs it with this acquisition's
+    /// delivered body. `None`, after which the caller decodes as before, when this acquisition
+    /// has not delivered, borrows its storage owner, or the slot cannot be selected or differs.
+    pub(crate) fn adopt_delivered(
+        &self,
+        maximum: usize,
+    ) -> Option<NativeCarrierAcquisition<'static>> {
+        if !self.delivered {
+            return None;
+        }
+        let KuraOwner::Owned(kura) = &self.kura else {
+            return None;
+        };
+        let Some(OriginalFrameSource::Owned(original)) = &self.source else {
+            return None;
+        };
+        let mut adopted = NativeCarrierAcquisition::new_owned(
+            Arc::clone(kura),
+            self.index,
+            self.expected,
+            self.budget.clone(),
+            maximum,
+        );
+        adopted.original_source().ok()?;
+        let Some(OriginalFrameSource::Owned(selected)) = &adopted.source else {
+            return None;
+        };
+        if !selected.same_original_slot(original) {
+            return None;
+        }
+        adopted.delivered = true;
+        Some(adopted)
+    }
+
     // A delivered body still owns its exact original raw acquisition. This checks only
     // current slot/object membership; it neither calls complete again nor rereads bytes.
     pub(crate) fn recheck_original_source(

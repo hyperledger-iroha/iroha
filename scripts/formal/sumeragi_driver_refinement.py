@@ -79,7 +79,6 @@ _RULES = {
     "delayedPrune": (MACHINE, "Core", "fn prune_bodies("),
     "feedbackTake": (EXEC, "ExecSched", "pub fn take_events("),
     "feedbackHalt": (MACHINE, "Core", "fn halt("),
-    "enterHeight": (ROUND, "Core", "pub(super) fn enter_height("),
     "checkAnchoring": (INTAKE, "Core", "pub(super) fn check_anchoring("),
     "maybeExecute": (PROPOSAL, "Core", "pub(super) fn maybe_execute("),
     "executorPrepareEntry": (EXECUTOR, "impl Executor for StateExecutor", "fn prepare( &mut self, block: &AvailableBody, commit_qc:"),

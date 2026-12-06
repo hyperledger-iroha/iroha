@@ -39,12 +39,21 @@ scheduled in those windows that reached authenticated finality by the drain.
 The `10k-permissioned` and `10k-npos` presets use the same reservation formula
 with 1,024 signed inputs per 100 ms, for a nominal 10,240 inputs per second.
 Both benchmark envelopes fit within the proposer's 4,096-candidate queue scan.
-Transaction gossip can select 500 queue entries per poll. To cover a full
-block arriving at one peer in 100 ms, the 20k profile polls every 20 ms
-(five batches) and the 10k profiles every 33 ms (three batches). Resends
-wait at least 100 ms and target selection reshuffles every 100 ms. These
-limits describe queue selection. Successful relay also depends on usable
-frame bytes, peer backpressure and the share of new entries in each batch.
+Transaction gossip can select 500 queue entries per poll. Kagami and the
+payment harness both take the 20k profile's setting from
+`benchmark_paid_transfer_gossip`. It fits the five batches of a full block
+into half the 100 ms cadence, leaving equal headroom for repair, so it polls
+every 10 ms and resends after 10 polls. That is 50,000 candidate slots per
+second before frame caps, retries and fanout. The 10k profiles poll every
+33 ms (three batches) and resend after four polls. Resends wait at least
+100 ms and target selection reshuffles every 100 ms. These limits describe
+queue selection; neither the timer nor the candidate slots measure remote
+queue acceptance. Successful relay also depends on usable frame bytes, peer
+backpressure and the share of new entries in each batch. An earlier pilot
+measured a 23.77 ms median interval between empty dispatches at a 20 ms
+setting, so the delivered poll rate can fall short of the configured one.
+The payment harness submits through one asynchronous stream per validator
+with up to 100 requests of 51 transfers in flight per validator.
 The seven-validator `Log` harness uses this 10k profile and measures approved
 transactions. The four-validator transfer harness below measures authenticated
 payments and reconciles fee receipts and balances. The ordinary localnet
@@ -413,3 +422,95 @@ TEST_NETWORK_BIN_IROHAD="$PWD/target/debug/iroha3d" \
 Use both executables from `target/release` for a release run. Both submitters
 and verifier need enough CPU on the shared host to keep up. A missed target here
 measures observed client-to-authenticated-result performance of that entire setup.
+
+## In-process pipeline benchmark
+
+`integration_tests/examples/transfer_pipeline_bench.rs` measures the CPU one validator spends
+in each phase of a block of independently signed, fee-paying transfers, and the serial
+throughput ceiling that implies. It runs one validator's Core path in a single process on
+`CertifiedTestChain`. There is no network, gossip, vote exchange or Core round. CPU time is
+therefore comparable across host load; wall time is not.
+
+The original signed genesis carries the `20k-transfers` block parameters (2,048 network inputs,
+100 ms cadence) and the paid benchmark's root fee policy: a base fee of one unit of the
+canonical fee asset, burned, with zero byte, instruction and gas rates. It registers and funds
+128 payer/payee pairs derived from the seeds `transfer_throughput.rs` uses. The `disjoint`
+workload has payer *i* pay payee *i*; the `shared` workload has all 128 payers pay payee 0.
+Each block holds N signed `Transfer::asset_quantity` of one principal unit, each with a
+one-unit Nexus fee limit. Payers rotate round-robin with increasing nonces. N defaults to
+1, 64, 512 and 2,048, and every size runs for both workloads.
+
+For every block the benchmark runs these phases in order:
+
+| Phase | Work |
+| --- | --- |
+| `qc_probe` | The fixture's three BLS Commit signatures and aggregation for this height, over placeholder hashes. A measurement aid, subtracted from `prepare`. |
+| `admission` | `AcceptedTransaction::accept_with_time_source` for each input: signature, limits and clock. Ingress work, reported but outside V and D. |
+| `assemble` | The production payload assembler (`payload::assemble`) over the accepted inputs. The node's proposer additionally selects from the Queue, rechecks progress, captures the payload lease and reuses the worker's funded parent source. |
+| `availability` | `author_proposal`: payload encoding and native RS16 availability authoring. |
+| `execute` | The `StateExecutor` thread executes the available body: pre-execution block validation, then the input loop. |
+| `prepare` | Commit certificate (fixture-signed) and certified preparation on the worker. |
+| `append` | Durable Kura append on the calling thread. |
+| `prepare_repeat` | The cached preparation that `publish` repeats. A measurement aid. |
+| `publish` | State publication on the worker, then the fixture's canonical-history receipt readback. |
+| `async_tail` | CPU of other threads after publication until every thread is idle. The calling thread's polling is excluded. |
+| `readback` | A second `committed(height)`, timing the diagnostic receipt readback alone. |
+
+Derived values: `prepare_net = prepare − qc_probe`; `publish_worker = publish − readback`
+(approximate, because the second read can find warmer caches);
+`V = assemble + availability + execute + qc_probe` (build start to certificate on one
+validator, without network or vote latency); `D = prepare_net + append + publish_worker +
+async_tail` (post-certificate preparation, durable append, publication and background work);
+`block_path = V + D`. The serial ceiling is N divided by the `block_path` process CPU. The
+summary also gives the ceiling with execution at its 50 µs/transfer budget (102.4 ms for 2,048
+inputs). Admission is reported separately because ingress runs off the block path.
+
+Each phase reports wall time, calling-thread CPU (`CLOCK_THREAD_CPUTIME_ID`), process CPU
+(`CLOCK_PROCESS_CPUTIME_ID`) and, on macOS, per-thread CPU from Mach `thread_info`, grouped by
+thread name. Process CPU includes every thread in the process, so a phase's process CPU is an
+upper bound for its own work. Execution, preparation and publication run on the executor
+thread; append and readback run on the calling thread. Other platforms report wall time only.
+Each phase also reports the process's major and minor page faults. Each block records the
+host's swap in use, free memory percentage and load. A block with at least 100 major faults
+is flagged `PAGING`: on a swapping host, page-ins inflate CPU time as well as wall time.
+
+After timing, the benchmark checks every block independently and panics on any mismatch:
+every signed input appears exactly once and its signature verifies; every output succeeded
+with a fee receipt for the input hash, height, fee asset, one unit, the payer's account and a
+burn; the canonical-history readback has identical wire bytes, core hash and result; every
+payer and payee balance, the fee supply after burns and the principal supply match an
+independent ledger.
+
+Build in release together with `iroha3d`, so feature unification matches the node:
+
+```bash
+cargo build --release -p irohad --bin iroha3d -p integration_tests --example transfer_pipeline_bench
+target/release/examples/transfer_pipeline_bench --json bench.jsonl
+```
+
+Output is a table per block and a `JSON {...}` line per block (`"kind":"block"`), then a
+summary table and a `"kind":"summary"` line. The summary gives the median per phase, size
+and workload, least-squares fixed (ms per block) and marginal (µs per transfer) costs, V, D and
+the ceilings. `--json PATH` appends the JSON lines to a file. `--help` lists the other flags.
+No environment variable affects the result.
+
+`--sample-dir DIR` runs `/usr/bin/sample` at a 10 ms interval during each selected phase of
+the 2,048-input blocks and writes one call graph per phase. Sampling suspends the process, so
+sampled runs are for attribution only. `scripts/transfer_pipeline_profile.py DIR` drops idle
+stacks and attributes the remaining leaf samples to the deepest matching pipeline frame (fee
+charging, transfer execution, quantity capture, events, Kura, ...) and to the leaf's mechanism
+(allocation, copying, hashing, curve arithmetic, Norito, B-tree, ...). It also lists the top
+self and inclusive frames. Inclusive shares overlap and do not predict the saving from removing
+a frame.
+
+`scripts/transfer_pipeline_ab.py --a BIN_A --b BIN_B [--pairs 7] [-- ARGS]` runs two prebuilt
+benchmark binaries alternately, A then B and B then A, for at least seven pairs. For each
+phase it reports the median and mean paired difference of the per-run median process CPU, the
+relative change, how many pairs favoured each binary and the exact two-sided sign-test
+p-value. Each run executes under `/usr/bin/time -l`. The report records its page faults and
+swaps, together with the host's load, swap in use and free memory percentage before and after
+the run. A run with at least 1,000 page faults is flagged `PAGING`.
+
+The benchmark does not measure ingress, gossip, queue selection, vote exchange, peer
+validation of a received block, or the network's finality. It bounds what one validator's
+serial block path permits. A four-validator run still decides qualification.

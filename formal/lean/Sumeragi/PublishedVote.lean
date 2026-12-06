@@ -71,8 +71,6 @@ structure Ready (s : Cast P) {dst} (r : Release dst) (n : Network P) (id : Nat) 
     a.gateOpen = true ∧ a.alive = true ∧ a.lockAcquired = true ∧ a.stillOpen = true ∧ a.stillAlive = true
   context : (s.project v).fields.instanceId = (n.nodes n.dest).admission.instanceId
   remote : n.sender ∉ (n.nodes n.dest).admission.own
-  room : let rx := n.nodes n.dest
-    rx.queue.sinceBulk + (queued rx n.sender (s.project v)).rows.length < 2^32
 
 private theorem served {s : Cast P} {dst} {r : Release dst} {n id v bytes} (ok : Ready s r n id v bytes)
     (read : s.source.read id = some v)
@@ -80,7 +78,7 @@ private theorem served {s : Cast P} {dst} {r : Release dst} {n id v bytes} (ok :
       (polls tx.pending tx.loads)[tx.opIndex]? = some (.send (recipients r.own dst.peers) id)) :
     ∃ turn, Passage (r.dispatch n.worker n.peerIndex) n.link n.nodes n.dest n.sender (s.project v) bytes turn :=
   exchanged s _ _ _ read polled ok.recipient n.width n.outer n.encode n.steps ok.earlier ok.selected
-    ok.entered ok.encoded ok.gate ok.normal ok.arrival ok.decoded ok.wireOpen ok.gates ok.context ok.remote ok.room
+    ok.entered ok.encoded ok.gate ok.normal ok.arrival ok.decoded ok.wireOpen ok.gates ok.context ok.remote
 
 /-- Authenticated Prepare from its actual fresh signing or matching cache,
 through the covering same-key record to the recipient's service ordinal. -/
