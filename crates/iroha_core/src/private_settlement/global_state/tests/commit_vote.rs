@@ -336,6 +336,44 @@ fn registered_prepare_repair_restores_commit_custody_only_from_the_registered_ba
     let share = vote().expect("repaired custody admits the Commit vote");
     assert_eq!(share.signer, fixture.validator);
 
+    // Torii authenticates the height before its deadline job and repairs in a later
+    // job through a fresh view. A block committed in between, here an Abort that
+    // releases the registration, moves that view past the authenticated height.
+    let raced = member_store("raced", true);
+    advance_to(height + 1);
+    let mut world = state.world.block();
+    for (key, _) in private_settlement_staged_lock_records_v1(&barrier, height).unwrap() {
+        world.private_settlement_staged_locks.remove(key);
+    }
+    world
+        .private_settlement_lock_counts
+        .remove(manifest.bundle_id);
+    world
+        .private_settlement_lock_expiries
+        .remove((manifest.expiry_height, manifest.bundle_id));
+    world.commit();
+    assert_eq!(
+        repair(&raced, &registered, height),
+        Err(PrivateSettlementPhaseErrorV1),
+        "a block committed after the height was authenticated"
+    );
+    assert_eq!(
+        repair(&raced, &registered, height + 1),
+        Err(PrivateSettlementPhaseErrorV1),
+        "the released registration at the new height"
+    );
+    let mut world = state.world.block();
+    for (key, row) in private_settlement_staged_lock_records_v1(&barrier, height).unwrap() {
+        world.private_settlement_staged_locks.insert(key, row);
+    }
+    world
+        .private_settlement_lock_counts
+        .insert(manifest.bundle_id, count);
+    world
+        .private_settlement_lock_expiries
+        .insert((manifest.expiry_height, manifest.bundle_id), ());
+    world.commit();
+
     // Past expiry nothing is repaired, even with the registered rows still in State.
     let late = member_store("late", true);
     let expired = manifest.expiry_height + 1;
