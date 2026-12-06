@@ -375,9 +375,22 @@ def _configuration_file_bytes(value: Mapping[str, Any]) -> bytes:
 
 
 def _same_json(actual: Any, expected: Any) -> bool:
-    """Compare decoded JSON with its types, so ``true`` never equals ``1`` or ``1.0``."""
+    """Compare decoded JSON with its types, so ``true`` never equals ``1`` or ``1.0``.
 
-    return runner.canonical_bytes(actual) == runner.canonical_bytes(expected)
+    A decoded string with no UTF-8 encoding (an escaped unpaired surrogate) is
+    unequal, so the caller reports its ordinary refusal instead of raising.
+    """
+
+    try:
+        return runner.canonical_bytes(actual) == runner.canonical_bytes(expected)
+    except UnicodeEncodeError:
+        return False
+
+
+def _exact_int(value: Any, expected: int) -> bool:
+    """Return whether ``value`` is the JSON integer ``expected``, never a float or Boolean."""
+
+    return isinstance(value, int) and not isinstance(value, bool) and value == expected
 
 
 def validate_request(value: Any) -> dict[str, Any]:
@@ -414,13 +427,15 @@ def validate_request(value: Any) -> dict[str, Any]:
             "request participant visibility profile is not the canonical release profile"
         )
     if (
-        request["validators_per_dataspace"] != runner.VALIDATORS_PER_DATASPACE
-        or request["global_validators"] != runner.GLOBAL_VALIDATORS
+        not _exact_int(request["validators_per_dataspace"], runner.VALIDATORS_PER_DATASPACE)
+        or not _exact_int(request["global_validators"], runner.GLOBAL_VALIDATORS)
         or request["quorum"] != runner.QUORUM
         or request["mandatory_signed_rs16_da_rbc"] is not True
         or request["authenticated_private_settlement_route_control"] is not True
-        or request["minimum_signed_rs16_da_observations"]
-        != runner.minimum_signed_rs16_da_observations(participants)
+        or not _exact_int(
+            request["minimum_signed_rs16_da_observations"],
+            runner.minimum_signed_rs16_da_observations(participants),
+        )
     ):
         raise HarnessError("request weakens the mandatory release topology")
     _require_sha(request["request_id"], "request_id")

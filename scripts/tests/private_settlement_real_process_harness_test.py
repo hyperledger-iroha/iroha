@@ -985,6 +985,36 @@ class RustHarnessWireContractTests(unittest.TestCase):
         with self.assertRaisesRegex(MODULE.HarnessError, "not the canonical release profile"):
             MODULE.validate_request(request)
 
+    def test_unencodable_strings_are_refused_not_raised(self) -> None:
+        # Strict JSON decodes an escaped unpaired surrogate, which has no UTF-8
+        # encoding; the typed comparison must report the ordinary refusal.
+        for label, place, message in (
+            ("fault payload", lambda r: r["payload"]["phase_cuts"], "canonical release matrix"),
+            ("configuration", lambda r: r["configuration"]["participant_visibilities"],
+             "not the canonical release profile"),
+        ):
+            with self.subTest(label=label):
+                request = fault_request()
+                place(request)[0] = "\ud800"
+                text = json.dumps(request)
+                self.assertIn("\\ud800", text)
+                decoded = MODULE._strict_json_loads(text, "harness request")
+                with self.assertRaisesRegex(MODULE.HarnessError, message):
+                    MODULE.validate_request(decoded)
+
+    def test_outer_topology_integers_keep_their_json_types(self) -> None:
+        # Norito decodes these outer fields as integers, so `4.0` is not `4`.
+        for field in (
+            "validators_per_dataspace",
+            "global_validators",
+            "minimum_signed_rs16_da_observations",
+        ):
+            with self.subTest(field=field):
+                request = fault_request()
+                request[field] = float(request[field])
+                with self.assertRaisesRegex(MODULE.HarnessError, "mandatory release topology"):
+                    MODULE.validate_request(request)
+
 
 if __name__ == "__main__":
     unittest.main()
