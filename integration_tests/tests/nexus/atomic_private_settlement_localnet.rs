@@ -5026,9 +5026,16 @@ fn component_measurement_inputs_fail_closed() {
     }
     assert!(component_fixture_path_v1(None).is_err());
     assert!(component_fixture_path_v1(Some("pair-001.aps-fixture".into())).is_err());
+    // An absolute path on every platform (`/fixtures/...` has no drive prefix on
+    // Windows, so it is not absolute there). The helper checks the form only and
+    // touches no file.
+    let absolute = std::env::current_dir()
+        .expect("current directory")
+        .join("pair-001.aps-fixture");
+    assert!(absolute.is_absolute());
     assert_eq!(
-        component_fixture_path_v1(Some("/fixtures/pair-001.aps-fixture".into())).unwrap(),
-        std::path::PathBuf::from("/fixtures/pair-001.aps-fixture")
+        component_fixture_path_v1(Some(absolute.clone().into())).unwrap(),
+        absolute
     );
 }
 
