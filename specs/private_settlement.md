@@ -1031,11 +1031,13 @@ material do not appear in the recovery read, so a read-only resume reports
 Prepare pending, not failed, when fewer than three members of a committee answer
 and the members that did not refuse admission can still form a quorum (at most
 one refuses); active continuation then repeats the journal-bound promotion before
-any vote. When a promotion, vote or handoff pass then falls short of quorum, the
-call returns an observed typed refusal chosen from that failed pass, if any; it
-need not be the refusal that decided the quorum. A strict recovery read with
-fewer than three bound replies likewise returns an observed refusal, if there is
-one, before any vote is sent. The two-refusal rule belongs to the read-only
+any vote. When a leg's promotion, vote or handoff pass then falls short of
+quorum, the call can return a typed refusal observed in that failed pass; it
+need not be the refusal that decided the quorum. A leg's initial strict recovery
+read with fewer than three bound replies likewise returns an observed refusal,
+if there is one, before that leg sends any vote. A later strict confirmation
+read can fail the same way after the leg's votes and handoff, and sibling legs
+proceed concurrently meanwhile. The two-refusal rule belongs to the read-only
 Prepare probe alone: with two refusals and fewer than three bound replies it
 returns the preferred refusal.
 Recovery to a replica missing the original provisional material is still being
@@ -1193,8 +1195,11 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    Every SDK Commit call that takes a separately supplied committee authority
    first requires it to equal the authority the barrier's catalog assigns to the
    leg and otherwise sends no request: another valid roster for the same route
-   must neither receive the registered Prepare QC nor certify a Commit QC. A
-   member votes Commit only with its own durable Prepare QC. Before collecting
+   must neither receive the registered Prepare QC nor certify a Commit QC.
+   Statements here about individual members assume that the caller supplies
+   the four endpoints in authenticated roster order; the SDK checks only that
+   they are valid and distinct. A member votes Commit only with its own durable
+   Prepare QC. Before collecting
    Commit votes, both SDK Commit collectors, the fresh one and the restart-safe
    one, read the leg's committee in one logical pass (one read per member, apart
    from request retries) and attempt to hand the registered barrier's Prepare QC
@@ -1203,10 +1208,12 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    The fresh collector sets none: after a failed or inconclusive read it still
    asks every member for a vote. The restart-safe collector first requires three
    valid bound replies, and it returns a Commit QC that three members already
-   report without repair or votes. The repair adds no acknowledgement threshold,
-   and the collectors do not report its failures. A failed read or repair does
-   not by itself exclude a member: one that already holds its Prepare QC still
-   votes, and a lost acknowledgement can follow a successful write. A successful
+   report without repair or votes. The repair adds no acknowledgement threshold.
+   The collectors do not report a member's failed read or repair, but a local
+   worker that cannot be created or joined is still returned as an error. A
+   failed read or repair does not by itself exclude a member: one that already
+   holds its Prepare QC may still vote, although holding it does not guarantee
+   a vote, and a lost acknowledgement can follow a successful write. A successful
    repair restores only that one prerequisite, subject to the member's current
    eligibility and every other check, and makes no Prepare vote. Forming a
    Commit QC still takes three exact roster-aligned votes, and completing the
@@ -1270,42 +1277,62 @@ quorum-equivalent: a coordinator restart cannot fork Commit digests merely
 because a different honest validator is unavailable. Certificate cryptography
 is still verified independently before the normalized digest is accepted.
 Participant nodes expose a sponsor-authenticated, leg-scoped recovery read for
-their locally durable Prepare and Commit QCs. Restart-safe clients query at
-least three committee members, canonically select any recovered equivalent QC,
-re-fan it out when fewer than three members report it, and verify that the
-certified body remains durably recoverable. A recovery report is one endpoint's
-observation under the authenticated roster mapping, not an independent proof
-of durable storage.
+their locally durable Prepare and Commit QCs. The restart-safe recover-or-certify
+methods read every committee member and require three bound replies; they
+canonically select any recovered equivalent QC, and when fewer than three
+members report it they collect votes, re-fan the QC out and read again to
+confirm that the certified body remains durably recoverable. A public recovery
+read alone sends no handoff, and the fresh Prepare collector returns on three
+exact handoff acknowledgements without a follow-up read. A recovery report is
+one endpoint's observation under the authenticated roster mapping, not an
+independent proof of durable storage.
 A genuine Prepare QC proves certification, not custody: Commit needs three
-members that each hold it, so Prepare completes only when three distinct members
-report an equivalent QC. A leg that three members already report is complete:
-the restart-safe collector returns its QC from the recovery read without new
-votes. A read-only resume reports a QC held by fewer members as pending; active
-continuation then promotes that leg, collects three votes and hands out the
+members that each hold it, so the restart-safe completion test for Prepare is
+three distinct members reporting an equivalent QC. A leg that three members
+already report is complete: the restart-safe collector returns its QC from the
+recovery read without new votes. A read-only resume reports a QC held by fewer
+members as pending, or returns a typed refusal under the two-refusal rule above.
+Active continuation reads such a leg again and promotes it only if it is still
+pending on that read; when three members now report the QC it skips promotion
+and votes. Otherwise it promotes the leg, collects three votes and hands out the
 recovered QC if its certification pass still recovers it, and otherwise a new
 equivalent aggregate of those votes.
-In the wallet, Commit is complete for a leg once three members answer and one
-reports a valid Commit QC; that QC is the leg's Finalize evidence. The
-standalone restart-safe Commit collector, and the restart-safe bundle call that
-delegates each leg to it, return a QC without repair, vote or handoff only when
-three members report it. With one or two reports they request votes and
-redistribute, so once that leg's Commit window has closed a direct bundle call
-can fail where the wallet's continuation succeeds.
-Active continuation reuses, without reading it again, every leg that the
-read-only probe it follows verified while a sibling was pending. It first checks
-the retained certificate again against the leg's exact statement, then reads the
-other legs again and promotes and certifies only those still pending. A closed
-window on such a leg therefore cannot block a sibling, even when a member that
-reported the leg omits it later. The carry is kept in memory only, because the
-journal has no place for partial certificates. A stop between the probe and the
-continuation loses it, and the next resume's probe reads the leg again. If a
-member whose report completed the leg then withholds it (the third Prepare
-report, or the only Commit QC report), the leg is pending again. With its window
-closed the leg cannot be certified again, and the settlement stays incomplete
-until that member reports again or the bundle expires. This residual affects
-liveness only: no certificate is used without verification, and the Expired
-Abort described above and the block-start expiry described below remain
-available and safe.
+In the wallet, Commit is complete for a leg once three members return bound
+answers and one of them reports a valid Commit QC; that QC is the leg's Finalize
+evidence. The standalone restart-safe Commit collector, and the restart-safe
+bundle call that delegates each leg to it, return a QC without repair, vote or
+handoff only when three members report it. With one or two reports, and only
+after their initial read reached three bound answers, they request votes and,
+when the vote pass succeeds, redistribute. Once that leg's Commit window has
+closed the vote pass fails, so a direct bundle call can fail where the wallet's
+continuation succeeds.
+The wallet keeps, in memory, every leg certificate that it verified for the
+current round of Prepare or Commit, bound to that round's identity and start
+ordinal, the exact statement the certificate signs and the bundle's leg count.
+Each leg is kept as soon as its own collector accepts it, so a sibling's failure
+in the same call does not discard it; that failure is still returned. Every
+later probe and retry of the round reuses the kept legs without reading them
+again: the active continuation within one call, a later public call on the same
+live operation, and every public call of the same live one-call wallet
+operation, which opens the prepared operation anew each time. Each reuse first
+checks the kept certificate again against the leg's exact statement, inside
+that leg's own task, so it is not ordered before a sibling's read. The other
+legs are read again, and only those still pending are promoted and certified. A
+closed window on a kept leg therefore cannot block a sibling, even when a member
+that reported the leg omits it later. A different round binding replaces the
+kept legs, the phase's durable completion discards them, and at most one
+certificate is held per leg and round phase. The journal has no place for
+partial certificates, so only the live process holds them: a process stop, or
+a new operation opened over the same request without the same evidence, loses
+them, and its next probe reads every leg again. If a member whose report
+completed a leg then withholds it (the third Prepare report, or the only Commit
+QC report), that leg is pending again and, with its window closed, cannot be
+certified again. The wallet may then stay pending until another holder reports
+an equivalent certificate, a peer coordinator finalizes, or the bundle expires.
+This residual affects liveness only: no certificate is used without
+verification, and the Expired Abort described above and the block-start expiry
+described below remain available and safe, subject to their own finality and
+admission conditions.
 The finalized carrier and receipt still retain the exact certificate bytes the
 sponsor presented; an authenticated coordinator transcript is the evidence for
 historical signer-subset collection when a deployment requires that provenance.

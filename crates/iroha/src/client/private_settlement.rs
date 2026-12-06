@@ -2543,12 +2543,15 @@ impl Client {
     /// reports no Prepare QC, and the registered barrier's certificate for this
     /// leg is handed to it. Unlike that collector, this one sets no read
     /// threshold: after a failed or inconclusive read it still asks every member
-    /// for a vote. The repair adds no acknowledgement threshold, and its failures
-    /// are not reported. A member whose read or repair failed still votes if it
-    /// already holds its Prepare QC, and a successful repair restores only that
+    /// for a vote. The repair adds no acknowledgement threshold. A member's
+    /// failed read or repair is not reported, but a local worker that cannot be
+    /// created or joined is an error. A member whose read or repair failed may
+    /// still vote if it already holds its Prepare QC, though holding it does not
+    /// guarantee a vote, and a successful repair restores only that
     /// prerequisite; Torii checks every other condition. Forming the QC still
     /// takes three exact roster-aligned votes, and completing the handoff three
-    /// exact acknowledgements.
+    /// exact acknowledgements. Statements about individual members assume the
+    /// endpoints are in authenticated roster order.
     ///
     /// # Errors
     ///
@@ -2591,19 +2594,21 @@ impl Client {
     /// A Commit QC that three distinct members already report holding is
     /// returned from the first read, without repair, votes or handoffs: past this
     /// leg's Commit deadline its members refuse new votes. A QC on fewer members
-    /// is redistributed as in [`Self::recover_or_certify_private_settlement_prepare_v1`].
+    /// is redistributed after a successful vote pass, as in
+    /// [`Self::recover_or_certify_private_settlement_prepare_v1`].
     ///
     /// A Commit vote needs the member's own durable Prepare QC. This collector
     /// first requires three valid bound replies to its read. Before asking for
     /// votes, every answering member that reports no Prepare QC (for example one
     /// whose Prepare handoff was lost after three others acknowledged) is handed
     /// the registered barrier's certificate for this leg. The repair adds no
-    /// acknowledgement threshold, and its failures are not reported; a member
-    /// whose repair failed still votes if it already holds its Prepare QC.
-    /// Torii accepts the repair past the Prepare deadline only inside the Commit
-    /// window and only for the exact registered certificate. Forming a new QC
-    /// still takes three exact votes, and completing the handoff three exact
-    /// acknowledgements.
+    /// acknowledgement threshold. A member's failed repair is not reported, but a
+    /// local worker that cannot be created or joined is an error; a member whose
+    /// repair failed may still vote if it already holds its Prepare QC. Torii
+    /// accepts the repair past the Prepare deadline only inside the Commit
+    /// window and only for a certificate quorum-equivalent to the leg's
+    /// registered one. Forming a new QC still takes three exact votes, and
+    /// completing the handoff three exact acknowledgements.
     ///
     /// # Errors
     ///
