@@ -6627,54 +6627,148 @@ fn ensure_route_fault_request_targets_armed_peer(
     Ok(())
 }
 
-/// One out-of-band route-loss request, classified as narrowly as the SDK reports it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RouteLossRequestOutcomeV1 {
+/// Torii's public code for one route-control loss refusal (HTTP 503).
+const ROUTE_CONTROLLED_LOSS_CODE: &str = "private_settlement_controlled_loss";
+
+/// Largest refusal body whose public code the route-loss probe reads, as the SDK's
+/// availability client bounds its own code extraction.
+const ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES: usize = 4096;
+
+/// What the test boundary observed for one out-of-band route-loss request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RouteLossResponseV1 {
     /// Admitted and answered.
     Passed,
-    /// Refused with the route control's loss response, Torii's
-    /// `503 private_settlement_controlled_loss`.
-    ControlledLoss,
+    /// Refused by Torii with this HTTP status and, when the response carried one,
+    /// this public code.
+    Refused {
+        status: u16,
+        public_code: Option<String>,
+    },
 }
 
-impl RouteLossRequestOutcomeV1 {
-    const fn symbol(self) -> char {
+impl RouteLossResponseV1 {
+    fn controlled_loss() -> Self {
+        Self::Refused {
+            status: 503,
+            public_code: Some(ROUTE_CONTROLLED_LOSS_CODE.to_owned()),
+        }
+    }
+
+    fn symbol(&self) -> char {
         match self {
             Self::Passed => 'P',
-            Self::ControlledLoss => 'L',
+            refused if *refused == Self::controlled_loss() => 'L',
+            Self::Refused { .. } => 'X',
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Passed => "passed".to_owned(),
+            Self::Refused {
+                status,
+                public_code,
+            } => format!(
+                "{status}/{}",
+                public_code.as_deref().unwrap_or("<no public code>")
+            ),
         }
     }
 }
 
-/// The SDK's whole report for Torii's controlled-loss refusal of one request in `phase`.
-///
-/// The availability-share client keeps the recognized public code. The Prepare and
-/// Commit vote clients report only the status; there `503` is the narrowest refusal
-/// they expose, and the acknowledgement counters must then attribute every such
-/// refusal to the route control.
-const fn route_controlled_loss_report(phase: PrivateSettlementRouteControlPhase) -> &'static str {
-    match phase {
-        PrivateSettlementRouteControlPhase::RestrictedDa => {
-            "http_status=503, public_code=Some(\"private_settlement_controlled_loss\")"
+/// Exact route-control acknowledgement counters of one trial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RouteControlCountsV1 {
+    matched: u64,
+    dropped: u64,
+    passed: u64,
+    held: u64,
+    released: u64,
+}
+
+impl RouteControlCountsV1 {
+    fn from_ack(ack: &iroha_test_network::PrivateSettlementRouteControlAck) -> Self {
+        Self {
+            matched: ack.matched,
+            dropped: ack.dropped,
+            passed: ack.passed,
+            held: ack.held,
+            released: ack.released,
         }
+    }
+}
+
+/// Parse the SDK availability client's complete HTTP report,
+/// `http_status=<status>, public_code=None|Some("<code>")`.
+fn parse_availability_http_report(report: &str) -> Option<RouteLossResponseV1> {
+    let rest = report.strip_prefix("http_status=")?;
+    let (status, code) = rest.split_once(", public_code=")?;
+    if status.is_empty() || !status.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let status = status.parse::<u16>().ok()?;
+    let public_code = if code == "None" {
+        None
+    } else {
+        let code = code.strip_prefix("Some(\"")?.strip_suffix("\")")?;
+        if code.is_empty()
+            || !code
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        {
+            return None;
+        }
+        Some(code.to_owned())
+    };
+    Some(RouteLossResponseV1::Refused {
+        status,
+        public_code,
+    })
+}
+
+/// Parse the Prepare or Commit vote client's complete status report. Those clients
+/// discard the response body, so the public code is unknown.
+fn parse_vote_status_report(
+    phase: PrivateSettlementRouteControlPhase,
+    report: &str,
+) -> Option<RouteLossResponseV1> {
+    let prefix = match phase {
+        PrivateSettlementRouteControlPhase::RestrictedDa => return None,
         PrivateSettlementRouteControlPhase::Prepare => {
-            "private-settlement Prepare vote failed: unexpected HTTP status 503 Service Unavailable; expected 200 OK"
+            "private-settlement Prepare vote failed: unexpected HTTP status "
         }
         PrivateSettlementRouteControlPhase::Commit => {
-            "private-settlement Commit vote failed: unexpected HTTP status 503 Service Unavailable; expected 200 OK"
+            "private-settlement Commit vote failed: unexpected HTTP status "
         }
+    };
+    let rest = report
+        .strip_prefix(prefix)?
+        .strip_suffix("; expected 200 OK")?;
+    let (status, reason) = rest.split_once(' ')?;
+    if status.len() != 3 || !status.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
     }
+    let status = status.parse::<u16>().ok()?;
+    let expected_reason = reqwest::StatusCode::from_u16(status)
+        .ok()?
+        .canonical_reason()?;
+    (reason == expected_reason && status != 200).then_some(RouteLossResponseV1::Refused {
+        status,
+        public_code: None,
+    })
 }
 
-/// Count a failed request as route-control loss only when it is the route control's
-/// refusal. A typed admission refusal, a client deadline, a transport failure or any
-/// other response fails the trial with its own error.
+/// Classify one SDK route-loss request as narrowly as the SDK reports it. A typed
+/// admission refusal, a client deadline, a transport failure or any other error fails
+/// the trial with its own error; an HTTP refusal keeps its status and, where the SDK
+/// retains it, its public code.
 fn classify_route_loss_request(
     phase: PrivateSettlementRouteControlPhase,
     result: &Result<()>,
-) -> Result<RouteLossRequestOutcomeV1> {
+) -> Result<RouteLossResponseV1> {
     let Err(error) = result else {
-        return Ok(RouteLossRequestOutcomeV1::Passed);
+        return Ok(RouteLossResponseV1::Passed);
     };
     if let Some(refusal) = error.downcast_ref::<iroha::client::PrivateSettlementAdmissionError>() {
         return Err(eyre!(
@@ -6682,8 +6776,20 @@ fn classify_route_loss_request(
             route_control_type(phase)
         ));
     }
-    if error.chain().count() == 1 && error.to_string() == route_controlled_loss_report(phase) {
-        return Ok(RouteLossRequestOutcomeV1::ControlledLoss);
+    if error.chain().count() == 1 {
+        let report = error.to_string();
+        let parsed = match phase {
+            PrivateSettlementRouteControlPhase::RestrictedDa => {
+                parse_availability_http_report(&report)
+            }
+            PrivateSettlementRouteControlPhase::Prepare
+            | PrivateSettlementRouteControlPhase::Commit => {
+                parse_vote_status_report(phase, &report)
+            }
+        };
+        if let Some(response) = parsed {
+            return Ok(response);
+        }
     }
     Err(eyre!(
         "{} route-loss request failed outside route control: {error:#}",
@@ -6691,11 +6797,325 @@ fn classify_route_loss_request(
     ))
 }
 
-fn route_loss_outcome_sequence(outcomes: &[RouteLossRequestOutcomeV1]) -> String {
-    outcomes.iter().map(|outcome| outcome.symbol()).collect()
+/// Classify one raw HTTP response to the harness's own authenticated vote request.
+///
+/// The public code is read, as the SDK's availability client reads it, from a
+/// single `x-iroha-reject-code` header or from the `code` field of a bounded JSON
+/// body; when both are present they must agree.
+fn classify_route_loss_http_response(
+    status: u16,
+    reject_code_headers: &[&str],
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<RouteLossResponseV1> {
+    if status == 200 {
+        return Ok(RouteLossResponseV1::Passed);
+    }
+    ensure!(
+        reject_code_headers.len() <= 1,
+        "route-loss refusal carries {} reject-code headers",
+        reject_code_headers.len()
+    );
+    let header_code = reject_code_headers.first().map(|code| (*code).to_owned());
+    let is_json = content_type.is_some_and(|value| {
+        value
+            .split(';')
+            .next()
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+    });
+    let body_code = if is_json && body.len() <= ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES {
+        norito::json::from_slice::<HarnessJsonValue>(body)
+            .ok()
+            .and_then(|value| value.get("code")?.as_str().map(str::to_owned))
+    } else {
+        None
+    };
+    if let (Some(header), Some(body)) = (&header_code, &body_code) {
+        ensure!(
+            header == body,
+            "route-loss refusal reject-code header {header} differs from body code {body}"
+        );
+    }
+    Ok(RouteLossResponseV1::Refused {
+        status,
+        public_code: body_code.or(header_code),
+    })
 }
 
-fn exercise_route_loss<F>(
+/// A request nonce in the SDK's shape (12 bytes, unpadded base64url), unique within
+/// this process: the wall-clock nanoseconds and a process-local counter.
+fn route_loss_probe_nonce() -> Result<String> {
+    static PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nanos = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .wrap_err("system clock precedes the Unix epoch")?
+            .as_nanos(),
+    )?;
+    let ordinal = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut bytes = [0_u8; 12];
+    bytes[..8].copy_from_slice(&nanos.to_be_bytes());
+    bytes[8..].copy_from_slice(&ordinal.to_be_bytes());
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Send one vote request exactly as the SDK builds it (sponsor-signed canonical V1
+/// request headers, the same route and the same JSON body) and keep Torii's status
+/// and public code, which the SDK's vote clients discard.
+fn send_route_loss_vote_probe(
+    client: &SdkClient,
+    runtime: &tokio::runtime::Runtime,
+    endpoint: &Url,
+    route: &str,
+    body: Vec<u8>,
+) -> Result<RouteLossResponseV1> {
+    use iroha_torii::{HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS};
+
+    ensure!(
+        endpoint.path().ends_with('/'),
+        "route-loss probe endpoint {endpoint} lacks a trailing slash"
+    );
+    let url = endpoint
+        .join(route)
+        .wrap_err("join the route-loss probe route")?;
+    let method = iroha::http::Method::POST;
+    let timestamp_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .wrap_err("system clock precedes the Unix epoch")?
+            .as_millis(),
+    )?;
+    let nonce = route_loss_probe_nonce()?;
+    let message = iroha::client::canonical_network_request_signature_message(
+        client.network_id(),
+        &method,
+        &url,
+        &body,
+        timestamp_ms,
+        &nonce,
+    )?;
+    let signature = iroha_crypto::Signature::try_new(client.key_pair().private_key(), &message)
+        .wrap_err("sign the route-loss probe")?;
+    let reserved = [
+        HEADER_ACCOUNT,
+        HEADER_SIGNATURE,
+        HEADER_TIMESTAMP_MS,
+        HEADER_NONCE,
+    ];
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in client.headers() {
+        if reserved
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+            || name.eq_ignore_ascii_case("x-iroha-witness")
+        {
+            continue;
+        }
+        headers.insert(
+            reqwest::header::HeaderName::from_bytes(name.as_bytes())?,
+            reqwest::header::HeaderValue::from_str(value)?,
+        );
+    }
+    let auth = [
+        (
+            HEADER_ACCOUNT,
+            iroha::client::canonical_request_account_header_value(client.account())?,
+        ),
+        (
+            HEADER_SIGNATURE,
+            iroha::client::canonical_request_signature_header_value(&signature)?,
+        ),
+        (
+            HEADER_TIMESTAMP_MS,
+            iroha::client::canonical_request_timestamp_header_value(timestamp_ms)?,
+        ),
+        (HEADER_NONCE, nonce),
+    ];
+    for (name, value) in auth {
+        headers.insert(
+            reqwest::header::HeaderName::from_static(name),
+            reqwest::header::HeaderValue::from_str(&value)?,
+        );
+    }
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(FAULT_CONTROL_TIMEOUT)
+        .build()
+        .wrap_err("build the route-loss probe HTTP client")?;
+    runtime.block_on(async {
+        let response = http
+            .post(url)
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .wrap_err("send the route-loss probe")?;
+        let status = response.status().as_u16();
+        let reject_codes = response
+            .headers()
+            .get_all("x-iroha-reject-code")
+            .iter()
+            .map(|value| value.to_str().map(str::to_owned))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .wrap_err("route-loss refusal reject-code header is not ASCII")?;
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let mut body = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .wrap_err("read the route-loss probe response")?
+        {
+            body.extend_from_slice(&chunk);
+            if body.len() > ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES {
+                break;
+            }
+        }
+        let reject_codes = reject_codes.iter().map(String::as_str).collect::<Vec<_>>();
+        classify_route_loss_http_response(status, &reject_codes, content_type.as_deref(), &body)
+    })
+}
+
+/// Probe one Prepare vote refusal with the exact SDK request.
+fn send_prepare_vote_route_loss_probe(
+    client: &SdkClient,
+    runtime: &tokio::runtime::Runtime,
+    endpoint: &Url,
+    manifest: &AtomicPrivateSettlementV1,
+    payload_digest: Hash,
+) -> Result<RouteLossResponseV1> {
+    let body = norito::json::to_vec(&iroha::client::PrivateSettlementPrepareVoteRequestV1 {
+        manifest: manifest.clone(),
+        payload_digest,
+    })?;
+    send_route_loss_vote_probe(
+        client,
+        runtime,
+        endpoint,
+        "v1/nexus/private-settlements/phases/prepare-votes",
+        body,
+    )
+}
+
+/// Probe one Commit vote refusal with the exact SDK request.
+fn send_commit_vote_route_loss_probe(
+    client: &SdkClient,
+    runtime: &tokio::runtime::Runtime,
+    endpoint: &Url,
+    payload_digest: Hash,
+    barrier: &iroha::data_model::nexus::PrivateSettlementPrepareBarrierV1,
+) -> Result<RouteLossResponseV1> {
+    let body = norito::json::to_vec(&iroha::client::PrivateSettlementCommitVoteRequestV1 {
+        payload_digest,
+        barrier: barrier.clone(),
+    })?;
+    send_route_loss_vote_probe(
+        client,
+        runtime,
+        endpoint,
+        "v1/nexus/private-settlements/phases/commit-votes",
+        body,
+    )
+}
+
+fn route_loss_outcome_sequence(responses: &[RouteLossResponseV1]) -> String {
+    responses.iter().map(RouteLossResponseV1::symbol).collect()
+}
+
+/// Every refusal with its ordinal, status and public code.
+fn route_loss_refusal_details(responses: &[RouteLossResponseV1]) -> String {
+    let refusals = responses
+        .iter()
+        .enumerate()
+        .filter(|(_, response)| **response != RouteLossResponseV1::Passed)
+        .map(|(index, response)| format!("{}:{}", index + 1, response.describe()))
+        .collect::<Vec<_>>();
+    format!("[{}]", refusals.join(","))
+}
+
+/// Require Torii's controlled-loss refusal (503, `private_settlement_controlled_loss`)
+/// on exactly ordinals `1..=drop_first` and a pass on every later request.
+fn ensure_route_loss_responses_exact(
+    phase: PrivateSettlementRouteControlPhase,
+    drop_first: u64,
+    responses: &[RouteLossResponseV1],
+) -> Result<()> {
+    ensure!(
+        u64::try_from(responses.len())? == FAULT_ROUTE_MATCHES,
+        "{} route-loss trial recorded {} responses, expected {FAULT_ROUTE_MATCHES}",
+        route_control_type(phase),
+        responses.len()
+    );
+    for (index, response) in responses.iter().enumerate() {
+        let ordinal = u64::try_from(index)? + 1;
+        let expected = if ordinal <= drop_first {
+            RouteLossResponseV1::controlled_loss()
+        } else {
+            RouteLossResponseV1::Passed
+        };
+        ensure!(
+            *response == expected,
+            "{} route-loss request {ordinal} of {FAULT_ROUTE_MATCHES} was {}, expected {} \
+             (drop_first={drop_first}, outcomes={}, refusals={})",
+            route_control_type(phase),
+            response.describe(),
+            expected.describe(),
+            route_loss_outcome_sequence(responses),
+            route_loss_refusal_details(responses)
+        );
+    }
+    Ok(())
+}
+
+/// Require the route control's own counters for the trial.
+fn ensure_route_loss_counts_exact(drop_first: u64, counts: RouteControlCountsV1) -> Result<()> {
+    ensure!(
+        counts
+            == RouteControlCountsV1 {
+                matched: FAULT_ROUTE_MATCHES,
+                dropped: drop_first,
+                passed: FAULT_ROUTE_MATCHES - drop_first,
+                held: 0,
+                released: 0,
+            },
+        "APS loss acknowledgement counters differ from the in-flight trial: {counts:?}"
+    );
+    Ok(())
+}
+
+/// A loss trial passes only when both the responses seen at the test boundary and the
+/// route control's independent counters are exact.
+fn ensure_route_loss_trial_exact(
+    phase: PrivateSettlementRouteControlPhase,
+    drop_first: u64,
+    responses: &[RouteLossResponseV1],
+    counts: RouteControlCountsV1,
+) -> Result<()> {
+    ensure_route_loss_responses_exact(phase, drop_first, responses)?;
+    ensure_route_loss_counts_exact(drop_first, counts)
+}
+
+/// Run one loss trial against the armed validator.
+///
+/// Requests `1..=drop_first`, which the route control must refuse, are sent by
+/// `refusal_probe`, which must keep Torii's status and public code; every later
+/// request and the healing request are sent by `request`, the SDK call, and must
+/// pass with the SDK's full response validation.
+#[allow(clippy::too_many_arguments)]
+fn exercise_route_loss<P, F>(
     network: &Network,
     runtime: &tokio::runtime::Runtime,
     observer: &mut FaultContinuousObserverV1,
@@ -6705,9 +7125,11 @@ fn exercise_route_loss<F>(
     bundle_id: Hash,
     seed: u64,
     loss_percent: u8,
+    mut refusal_probe: P,
     mut request: F,
 ) -> Result<(Vec<FaultControlOccurrenceV1>, FaultStateSnapshotV1)>
 where
+    P: FnMut(&Url) -> Result<RouteLossResponseV1>,
     F: FnMut(&Url) -> Result<()>,
 {
     observer.begin_phase(&format!("{}_loss", route_control_type(phase)), &[], false)?;
@@ -6732,47 +7154,50 @@ where
         drop_first,
         FAULT_ROUTE_MATCHES,
     )?;
-    let mut outcomes = Vec::new();
+    let mut responses = Vec::new();
     for ordinal in 1..=FAULT_ROUTE_MATCHES {
-        let outcome =
-            classify_route_loss_request(phase, &request(endpoint)).wrap_err_with(|| {
-                format!(
-                    "{} route-loss request {ordinal} of {FAULT_ROUTE_MATCHES} to peer {peer_index} \
+        let response = if ordinal <= drop_first {
+            refusal_probe(endpoint)
+        } else {
+            classify_route_loss_request(phase, &request(endpoint))
+        }
+        .wrap_err_with(|| {
+            format!(
+                "{} route-loss request {ordinal} of {FAULT_ROUTE_MATCHES} to peer {peer_index} \
                  (drop_first={drop_first}, outcomes before it={})",
-                    route_control_type(phase),
-                    route_loss_outcome_sequence(&outcomes)
-                )
-            })?;
-        outcomes.push(outcome);
+                route_control_type(phase),
+                route_loss_outcome_sequence(&responses)
+            )
+        })?;
+        responses.push(response);
     }
     let rejected = u64::try_from(
-        outcomes
+        responses
             .iter()
-            .filter(|outcome| **outcome == RouteLossRequestOutcomeV1::ControlledLoss)
+            .filter(|response| **response != RouteLossResponseV1::Passed)
             .count(),
     )?;
-    let sequence = route_loss_outcome_sequence(&outcomes);
+    let sequence = route_loss_outcome_sequence(&responses);
+    let refusals = route_loss_refusal_details(&responses);
     eprintln!(
         "aps-fault route-loss phase={} peer_index={peer_index} endpoint={endpoint} \
-         drop_first={drop_first} requests={FAULT_ROUTE_MATCHES} rejected={rejected} outcomes={sequence}",
+         drop_first={drop_first} requests={FAULT_ROUTE_MATCHES} rejected={rejected} outcomes={sequence} \
+         refusals={refusals}",
         route_control_type(phase)
     );
-    if rejected != drop_first {
+    if let Err(error) = ensure_route_loss_responses_exact(phase, drop_first, &responses) {
         let acknowledgement = match runtime.block_on(
             control.wait_for_private_settlement_route_control(&command, FAULT_CONTROL_TIMEOUT),
         ) {
-            Ok((_, ack)) => format!(
-                "matched={} dropped={} passed={} held={} released={}",
-                ack.matched, ack.dropped, ack.passed, ack.held, ack.released
-            ),
+            Ok((_, ack)) => format!("{:?}", RouteControlCountsV1::from_ack(&ack)),
             Err(error) => format!("unavailable ({error:#})"),
         };
-        return Err(eyre!(
-            "APS route control did not reject the exact configured loss count: phase={} \
-             peer_index={peer_index} endpoint={endpoint} drop_first={drop_first} \
-             rejected={rejected} outcomes={sequence} acknowledgement={acknowledgement}",
+        return Err(error.wrap_err(format!(
+            "APS route control did not refuse exactly the configured requests with its loss \
+             response: phase={} peer_index={peer_index} endpoint={endpoint} \
+             drop_first={drop_first} acknowledgement={acknowledgement}",
             route_control_type(phase)
-        ));
+        )));
     }
     let (loss_ack_bytes, loss_ack) = runtime.block_on(
         control.wait_for_private_settlement_route_control(&command, FAULT_CONTROL_TIMEOUT),
@@ -6787,14 +7212,12 @@ where
         loss_ack.held,
         loss_ack.released
     );
-    ensure!(
-        loss_ack.matched == FAULT_ROUTE_MATCHES
-            && loss_ack.dropped == drop_first
-            && loss_ack.passed == FAULT_ROUTE_MATCHES - drop_first
-            && loss_ack.held == 0
-            && loss_ack.released == 0,
-        "APS loss acknowledgement counters differ from the in-flight trial"
-    );
+    ensure_route_loss_trial_exact(
+        phase,
+        drop_first,
+        &responses,
+        RouteControlCountsV1::from_ack(&loss_ack),
+    )?;
     let loss_occurrence = fault_control_occurrence(
         route_control_type(phase),
         Some(peer_index),
@@ -7464,6 +7887,19 @@ fn run_fresh_route_fault_trial(
                 bundle.manifest.bundle_id,
                 request.seed,
                 percentage,
+                // The availability client keeps Torii's status and public code.
+                |endpoint| {
+                    classify_route_loss_request(
+                        PrivateSettlementRouteControlPhase::RestrictedDa,
+                        &sponsor
+                            .client()
+                            .request_private_settlement_availability_share_v1(
+                                endpoint,
+                                &bundle.materials[0],
+                            )
+                            .map(|_| ()),
+                    )
+                },
                 |endpoint| {
                     sponsor
                         .client()
@@ -7523,6 +7959,16 @@ fn run_fresh_route_fault_trial(
                 bundle.manifest.bundle_id,
                 request.seed,
                 percentage,
+                // The vote client discards the refusal body; probe with its exact request.
+                |endpoint| {
+                    send_prepare_vote_route_loss_probe(
+                        sponsor.client(),
+                        runtime,
+                        endpoint,
+                        &bundle.manifest,
+                        bundle.manifest.legs[0].payload_digest,
+                    )
+                },
                 |endpoint| {
                     sponsor
                         .client()
@@ -7614,6 +8060,16 @@ fn run_fresh_route_fault_trial(
                 bundle.manifest.bundle_id,
                 request.seed,
                 percentage,
+                // The vote client discards the refusal body; probe with its exact request.
+                |endpoint| {
+                    send_commit_vote_route_loss_probe(
+                        sponsor.client(),
+                        runtime,
+                        endpoint,
+                        bundle.manifest.legs[0].payload_digest,
+                        &barrier,
+                    )
+                },
                 |endpoint| {
                     sponsor
                         .client()
@@ -11080,6 +11536,22 @@ fn blocking_sdk_calls_from_async_harness_code_run_outside_the_runtime() {
     assert_eq!(failure.to_string(), "typed SDK failure");
 }
 
+/// The SDK's exact report of a 503 refusal in `phase`, as the clients format it.
+#[cfg(test)]
+fn sdk_route_refusal_report(phase: PrivateSettlementRouteControlPhase, code: &str) -> String {
+    match phase {
+        PrivateSettlementRouteControlPhase::RestrictedDa => {
+            format!("http_status=503, public_code=Some(\"{code}\")")
+        }
+        PrivateSettlementRouteControlPhase::Prepare => "private-settlement Prepare vote failed: \
+             unexpected HTTP status 503 Service Unavailable; expected 200 OK"
+            .to_owned(),
+        PrivateSettlementRouteControlPhase::Commit => "private-settlement Commit vote failed: \
+             unexpected HTTP status 503 Service Unavailable; expected 200 OK"
+            .to_owned(),
+    }
+}
+
 #[test]
 fn route_loss_classifier_counts_only_the_route_control_refusal() {
     let phases = [
@@ -11090,16 +11562,36 @@ fn route_loss_classifier_counts_only_the_route_control_refusal() {
     for phase in phases {
         assert_eq!(
             classify_route_loss_request(phase, &Ok(())).unwrap(),
-            RouteLossRequestOutcomeV1::Passed
+            RouteLossResponseV1::Passed
         );
-        assert_eq!(
-            classify_route_loss_request(
+        let refusal = classify_route_loss_request(
+            phase,
+            &Err(eyre::Report::msg(sdk_route_refusal_report(
                 phase,
-                &Err(eyre::Report::msg(route_controlled_loss_report(phase)))
-            )
-            .unwrap(),
-            RouteLossRequestOutcomeV1::ControlledLoss
-        );
+                ROUTE_CONTROLLED_LOSS_CODE,
+            ))),
+        )
+        .unwrap();
+        if phase == PrivateSettlementRouteControlPhase::RestrictedDa {
+            // The availability client keeps the public code.
+            assert_eq!(refusal, RouteLossResponseV1::controlled_loss());
+        } else {
+            // The vote clients keep only the status, which a loss trial never accepts as
+            // controlled loss.
+            assert_eq!(
+                refusal,
+                RouteLossResponseV1::Refused {
+                    status: 503,
+                    public_code: None
+                }
+            );
+            let mut responses = vec![refusal];
+            responses.resize(
+                usize::try_from(FAULT_ROUTE_MATCHES).unwrap(),
+                RouteLossResponseV1::Passed,
+            );
+            assert!(ensure_route_loss_responses_exact(phase, 1, &responses).is_err());
+        }
         let overloaded = classify_route_loss_request(
             phase,
             &Err(eyre::Report::new(
@@ -11130,7 +11622,10 @@ fn route_loss_classifier_counts_only_the_route_control_refusal() {
         );
         let wrapped = classify_route_loss_request(
             phase,
-            &Err(eyre::Report::msg(route_controlled_loss_report(phase)).wrap_err("context")),
+            &Err(
+                eyre::Report::msg(sdk_route_refusal_report(phase, ROUTE_CONTROLLED_LOSS_CODE))
+                    .wrap_err("context"),
+            ),
         )
         .unwrap_err();
         assert!(
@@ -11138,23 +11633,43 @@ fn route_loss_classifier_counts_only_the_route_control_refusal() {
             "{wrapped:#}"
         );
     }
+    // Another public code is a refusal the loss trial rejects, not controlled loss.
     let other_code = classify_route_loss_request(
         PrivateSettlementRouteControlPhase::RestrictedDa,
         &Err(eyre::Report::msg(
             "http_status=503, public_code=Some(\"private_settlement_overloaded\")",
         )),
     )
+    .unwrap();
+    assert_eq!(
+        other_code,
+        RouteLossResponseV1::Refused {
+            status: 503,
+            public_code: Some("private_settlement_overloaded".to_owned())
+        }
+    );
+    let mut responses = vec![other_code];
+    responses.resize(
+        usize::try_from(FAULT_ROUTE_MATCHES).unwrap(),
+        RouteLossResponseV1::Passed,
+    );
+    let rejected = ensure_route_loss_responses_exact(
+        PrivateSettlementRouteControlPhase::RestrictedDa,
+        1,
+        &responses,
+    )
     .unwrap_err();
     assert!(
-        other_code
+        rejected
             .to_string()
-            .contains("failed outside route control"),
-        "{other_code:#}"
+            .contains("private_settlement_overloaded"),
+        "{rejected:#}"
     );
     let other_phase = classify_route_loss_request(
         PrivateSettlementRouteControlPhase::RestrictedDa,
-        &Err(eyre::Report::msg(route_controlled_loss_report(
+        &Err(eyre::Report::msg(sdk_route_refusal_report(
             PrivateSettlementRouteControlPhase::Commit,
+            ROUTE_CONTROLLED_LOSS_CODE,
         ))),
     )
     .unwrap_err();
@@ -11164,14 +11679,196 @@ fn route_loss_classifier_counts_only_the_route_control_refusal() {
             .contains("failed outside route control"),
         "{other_phase:#}"
     );
+    let malformed_vote = classify_route_loss_request(
+        PrivateSettlementRouteControlPhase::Prepare,
+        &Err(eyre::Report::msg(
+            "private-settlement Prepare vote failed: unexpected HTTP status 503 Bad Gateway; \
+             expected 200 OK",
+        )),
+    )
+    .unwrap_err();
+    assert!(
+        malformed_vote
+            .to_string()
+            .contains("failed outside route control"),
+        "{malformed_vote:#}"
+    );
     assert_eq!(
         route_loss_outcome_sequence(&[
-            RouteLossRequestOutcomeV1::ControlledLoss,
-            RouteLossRequestOutcomeV1::Passed,
-            RouteLossRequestOutcomeV1::Passed,
+            RouteLossResponseV1::controlled_loss(),
+            RouteLossResponseV1::Refused {
+                status: 503,
+                public_code: Some("private_settlement_control_invalid".to_owned())
+            },
+            RouteLossResponseV1::Passed,
         ]),
-        "LPP"
+        "LXP"
     );
+}
+
+#[test]
+fn route_loss_trial_requires_the_loss_code_on_exactly_the_configured_ordinals() {
+    let phase = PrivateSettlementRouteControlPhase::Commit;
+    let matches = usize::try_from(FAULT_ROUTE_MATCHES).unwrap();
+    let with_refusals = |refusals: &[(usize, RouteLossResponseV1)]| {
+        let mut responses = vec![RouteLossResponseV1::Passed; matches];
+        for (ordinal, response) in refusals {
+            responses[ordinal - 1] = response.clone();
+        }
+        responses
+    };
+    let counts = |dropped: u64| RouteControlCountsV1 {
+        matched: FAULT_ROUTE_MATCHES,
+        dropped,
+        passed: FAULT_ROUTE_MATCHES - dropped,
+        held: 0,
+        released: 0,
+    };
+    let exact = with_refusals(&[
+        (1, RouteLossResponseV1::controlled_loss()),
+        (2, RouteLossResponseV1::controlled_loss()),
+    ]);
+    ensure_route_loss_trial_exact(phase, 2, &exact, counts(2)).unwrap();
+
+    // The controller counts a drop before publishing its acknowledgement; an
+    // acknowledgement I/O failure returns 503 `private_settlement_control_invalid`
+    // while later requests publish exact counters. The counters alone accept it.
+    let control_invalid = with_refusals(&[
+        (
+            1,
+            RouteLossResponseV1::Refused {
+                status: 503,
+                public_code: Some("private_settlement_control_invalid".to_owned()),
+            },
+        ),
+        (2, RouteLossResponseV1::controlled_loss()),
+    ]);
+    ensure_route_loss_counts_exact(2, counts(2)).unwrap();
+    let failure = ensure_route_loss_trial_exact(phase, 2, &control_invalid, counts(2)).unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("request 1 of 20 was 503/private_settlement_control_invalid"),
+        "{failure:#}"
+    );
+
+    // A refusal whose public code is unknown is not controlled loss.
+    let unknown_code = with_refusals(&[(
+        1,
+        RouteLossResponseV1::Refused {
+            status: 503,
+            public_code: None,
+        },
+    )]);
+    assert!(ensure_route_loss_trial_exact(phase, 1, &unknown_code, counts(1)).is_err());
+
+    // The right count at the wrong ordinal fails.
+    let late = with_refusals(&[(2, RouteLossResponseV1::controlled_loss())]);
+    let failure = ensure_route_loss_trial_exact(phase, 1, &late, counts(1)).unwrap_err();
+    assert!(
+        failure.to_string().contains("request 1 of 20 was passed"),
+        "{failure:#}"
+    );
+
+    // Exact responses with other counters fail.
+    let one = with_refusals(&[(1, RouteLossResponseV1::controlled_loss())]);
+    assert!(ensure_route_loss_trial_exact(phase, 1, &one, counts(2)).is_err());
+    let mut held = counts(1);
+    held.held = 1;
+    assert!(ensure_route_loss_trial_exact(phase, 1, &one, held).is_err());
+
+    // A short sequence fails.
+    assert!(ensure_route_loss_responses_exact(phase, 1, &one[..matches - 1]).is_err());
+}
+
+#[test]
+fn route_loss_http_probe_keeps_status_and_public_code() {
+    let loss_body =
+        br#"{"code":"private_settlement_controlled_loss","message":"Service Unavailable"}"#;
+    assert_eq!(
+        classify_route_loss_http_response(200, &[], Some("application/json"), b"{}").unwrap(),
+        RouteLossResponseV1::Passed
+    );
+    assert_eq!(
+        classify_route_loss_http_response(
+            503,
+            &[],
+            Some("application/json; charset=utf-8"),
+            loss_body
+        )
+        .unwrap(),
+        RouteLossResponseV1::controlled_loss()
+    );
+    assert_eq!(
+        classify_route_loss_http_response(
+            503,
+            &[ROUTE_CONTROLLED_LOSS_CODE],
+            Some("application/json"),
+            loss_body
+        )
+        .unwrap(),
+        RouteLossResponseV1::controlled_loss()
+    );
+    assert_eq!(
+        classify_route_loss_http_response(503, &[ROUTE_CONTROLLED_LOSS_CODE], None, b"").unwrap(),
+        RouteLossResponseV1::controlled_loss()
+    );
+    assert_eq!(
+        classify_route_loss_http_response(
+            503,
+            &[],
+            Some("application/json"),
+            br#"{"code":"private_settlement_control_invalid","message":"x"}"#
+        )
+        .unwrap(),
+        RouteLossResponseV1::Refused {
+            status: 503,
+            public_code: Some("private_settlement_control_invalid".to_owned())
+        }
+    );
+    assert!(
+        classify_route_loss_http_response(
+            503,
+            &["private_settlement_control_invalid"],
+            Some("application/json"),
+            loss_body
+        )
+        .is_err()
+    );
+    assert!(
+        classify_route_loss_http_response(
+            503,
+            &[ROUTE_CONTROLLED_LOSS_CODE, ROUTE_CONTROLLED_LOSS_CODE],
+            Some("application/json"),
+            loss_body
+        )
+        .is_err()
+    );
+    assert_eq!(
+        classify_route_loss_http_response(503, &[], Some("text/plain"), loss_body).unwrap(),
+        RouteLossResponseV1::Refused {
+            status: 503,
+            public_code: None
+        }
+    );
+    let mut oversized = loss_body.to_vec();
+    oversized.resize(ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES + 1, b' ');
+    assert_eq!(
+        classify_route_loss_http_response(503, &[], Some("application/json"), &oversized).unwrap(),
+        RouteLossResponseV1::Refused {
+            status: 503,
+            public_code: None
+        }
+    );
+    let first = route_loss_probe_nonce().unwrap();
+    let second = route_loss_probe_nonce().unwrap();
+    assert_eq!(first.len(), 16);
+    assert!(
+        first
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    );
+    assert_ne!(first, second);
 }
 
 #[test]
