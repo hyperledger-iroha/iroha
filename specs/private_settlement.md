@@ -1297,15 +1297,20 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    SDK operation, and the one-call wallet that runs it, therefore repeat their
    active Commit collection when every leg that failed in it fell short of three
    verified votes only by members that gave the uniform answer: that leg's
-   verified votes plus those members reach three, and no failed leg returned a
-   typed admission refusal or any other error. The rule is applied to every
-   failed leg of the joined collection before the leg fan-out selects the one
-   error it returns. That error is chosen by the fan-out's precedence: a known
-   admission policy refusal, then an ordinary failure before a transient
-   admission refusal, and otherwise the first failed leg in leg order. A
-   read-only probe, the standalone collectors and the direct bundle call make
-   one collection, subject to their per-request admission retries. Before each
-   repeat the operation waits one `poll_interval` of the caller's
+   verified votes plus those members reach three, no failed leg returned a typed
+   admission refusal or any other error, and no leg worker failed to start or
+   panicked. The rule is applied to every failed leg and every leg worker of the
+   joined collection before the leg fan-out selects the one error it returns, so
+   a later leg worker's failure prevents the repeat even when an earlier leg's
+   qualifying shortfall is returned. Among returned leg results that error is
+   chosen by the fan-out's precedence: a known admission policy refusal, then an
+   ordinary failure before a transient admission refusal, and otherwise the
+   first failed leg in leg order. A leg worker that could not start or panicked
+   returns no result: beside a policy refusal it takes precedence, beside a
+   transient refusal it ranks as an ordinary failure, and otherwise it ranks in
+   leg order. A read-only probe, the standalone collectors and the direct bundle
+   call make one collection, subject to their per-request admission retries.
+   Before each repeat the operation waits one `poll_interval` of the caller's
    `WorkflowRunOptions`. A repeat reuses every leg already verified for the
    round and reads every other leg under the wallet recovery rule below (three
    valid bound replies and one verified Commit QC) before it repairs, votes or
@@ -1321,9 +1326,10 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    execution evidence. Its height can trail the network's, which can allow work
    after actual expiry but never stops a wait early. A local failure of the
    check, such as a held lease, an unavailable worker, a corrupt checkpoint or a
-   failed binding verification, ends the call with that error and no further
-   request. The uniform answer names no cause, so a member that refuses for
-   good, for example past its own Commit deadline, is asked again until the same
+   failed binding verification, ends Commit collection with the local error and
+   sends no further Commit request. Normal terminal observation still runs. The
+   uniform answer names no cause, so a member that refuses for good, for example
+   past its own Commit deadline, is asked again until the same
    bounds end the wait. Unless the call independently verifies a terminal
    outcome, it then returns the last collection's selected error, the typed
    `PrivateSettlementPhaseQuorumError`, whose `phase_rejected_roster_indices`
@@ -1335,10 +1341,12 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    vote, and the voter's check is unchanged. Signing a repeated Commit vote
    reads the voter's restricted journal and does not mutate its WSV; a repeated
    repair hands the same registered Prepare QC to a member that reported none.
-   A uniform answer does not prove registration lag. Neither a Commit vote 404
-   from the route's configuration check, for example when the State height
-   changes during it, nor a Prepare vote shortfall is repeated. No real-network
-   run has established that the default budget lets a lagging voter catch up.
+   A uniform answer does not prove registration lag. A Commit vote 404 from the
+   route's configuration check, for example when the State height changes during
+   it, cannot justify a repeat; a qualifying collection may ask that member
+   again. A Prepare vote shortfall is never repeated: there is no full
+   Prepare-pass retry. No real-network run has established that the default
+   budget lets a lagging voter catch up.
 7. The sponsor signs and submits one carrier containing exactly one
    `FinalizeAtomicPrivateSettlementV1` instruction. The carrier binds the
    sponsor and exact public fee intent and carries the complete certified
