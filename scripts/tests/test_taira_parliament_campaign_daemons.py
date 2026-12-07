@@ -79,10 +79,10 @@ class FixtureIdentityTests(unittest.TestCase):
                 out.mkdir()
                 previous = os.umask(mask)
                 try:
-                    subprocess.run(["tar", "-xf", str(archive), "-C", str(out)], check=True)
+                    subprocess.run(["tar", "--no-same-permissions", "-xf", str(archive), "-C", str(out)], check=True)
                 finally:
                     os.umask(previous)
-                # The extracting process's umask reaches the exported modes, as in _populate.
+                # Ask for the umask explicitly: root would otherwise keep the archived modes.
                 self.assertEqual((out / "tool").stat().st_mode & 0o777, 0o755 & ~mask)
                 digests.append(inventory_digest(inventory(out)))
             self.assertEqual(digests[0], digests[1])
@@ -362,7 +362,7 @@ class StableSourceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid source migration history"), self.lease([self.b]):
                 self.fail("unverifiable physical source accepted")
 
-    def exercise_build(self, fresh=True, fail_fixture=False):
+    def exercise_build(self, fresh=True, fail_fixture=False, shown="iroha3d 2.0.0 (source local-fast-build)\n"):
         target = self.root / "target"
         (target / "release").mkdir(parents=True, exist_ok=True)
         output = self.root / ("out-" + str(len(list(self.root.glob("out-*")))))
@@ -371,6 +371,9 @@ class StableSourceTests(unittest.TestCase):
         def cargo(argv, *, cwd, env, stdout, **kwargs):
             self.assertIn("--release", argv)
             self.assertEqual(env["CARGO_INCREMENTAL"], "0")
+            # An export has no .git: both daemons need an identity irohad accepts at startup.
+            self.assertEqual(env["VERGEN_GIT_SHA"], "local-fast-build")
+            self.assertNotIn("IROHA_GIT_COMMIT_HASH", env)
             pins = cwd / PIN_FILE
             built.append((pins.read_bytes(), pins.stat().st_mtime_ns, cwd))
             if fail_fixture and len(built) == 2:
@@ -380,8 +383,10 @@ class StableSourceTests(unittest.TestCase):
                    "manifest_path":str(cwd / "crates/iroha_core/Cargo.toml")}
             stdout.write((json.dumps(msg) + "\n").encode())
         with patch.dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="6",
-                        TAIRA_PARLIAMENT_SOURCE_CACHE=str(self.cache)), patch.object(builder.subprocess, "run", side_effect=cargo):
+                        TAIRA_PARLIAMENT_SOURCE_CACHE=str(self.cache)), patch.object(builder.subprocess, "run", side_effect=cargo), \
+                patch.object(builder.subprocess, "check_output", return_value=shown) as version:
             builder.build(self.repo, output, self.commit, TEST_CHAIN, network, [])
+        self.assertEqual([call.args[0][1:] for call in version.call_args_list], [["--version"]] * 2)
         return output, built
 
     def test_release_always_recompiled_and_ordinary_pins_restored(self):
@@ -400,6 +405,16 @@ class StableSourceTests(unittest.TestCase):
             self.assertTrue(manifest["release_iroha_core_recompiled"])
             self.assertTrue(manifest["fixture_iroha_core_recompiled"])
             self.assertNotEqual(manifest["release_sha256"], manifest["fixture_sha256"])
+
+    def test_daemons_compile_the_explicit_local_identity_over_inherited_metadata(self):
+        with patch.dict(os.environ, VERGEN_GIT_SHA="ab" * 20, IROHA_GIT_COMMIT_HASH="ab" * 20):
+            out, _ = self.exercise_build()
+        manifest = json.loads((out / "source-manifest.json").read_bytes())
+        self.assertEqual(manifest["build_identity"], "local-fast-build")
+
+    def test_daemon_without_the_embedded_local_identity_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "does not embed the local-fast-build identity"):
+            self.exercise_build(shown="iroha3d 2.0.0 (source unknown)\n")
 
     def test_stale_core_and_failed_fixture_build_are_refused(self):
         with self.assertRaisesRegex(ValueError, "newly compiled iroha_core"):

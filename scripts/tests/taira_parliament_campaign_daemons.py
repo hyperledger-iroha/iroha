@@ -19,6 +19,10 @@ PIN_FILE = Path("crates/iroha_core/src/runtime/sorafs_repair.rs")
 TEST_CHAIN = "00000000-0000-0000-0000-000000000000"
 RELEASE_CHAIN = "fc56984b-2be7-431d-840e-21514d1883f0"
 RELEASE_NETWORK = "4978d0bd15fc32b834672b27bbd8a03653b1df060a1eee7e9374d29af3886d91"
+# Both daemons are local builds of a commit plus candidate patches, from an export without
+# .git, so build-support cannot read a revision and would compile "unknown", which irohad
+# refuses at startup. Name the explicit development identity instead of claiming the commit.
+LOCAL_BUILD_IDENTITY = "local-fast-build"
 
 
 def rebind(original: str, chain: str, network: str) -> str:
@@ -418,6 +422,13 @@ def _check_core_build(log: Path, source: Path):
     raise ValueError(f"Cargo did not record a newly compiled iroha_core from {source}; see {log}")
 
 
+def _check_identity(binary: Path):
+    """Refuse an executable whose embedded identity irohad would reject, before any validator starts."""
+    shown = subprocess.check_output([str(binary), "--version"], text=True, timeout=120)
+    if f"(source {LOCAL_BUILD_IDENTITY})" not in shown:
+        raise ValueError(f"{binary.name} does not embed the {LOCAL_BUILD_IDENTITY} identity: {shown.strip()!r}")
+
+
 def build(repo: Path, out: Path, commit: str, chain: str, network: str, patches: list[Path]) -> None:
     if not out.is_absolute() or not out.parent.is_dir() or out.exists():
         raise ValueError("choose a fresh absolute artifact directory under an existing private parent")
@@ -428,7 +439,9 @@ def build(repo: Path, out: Path, commit: str, chain: str, network: str, patches:
     cache = Path(os.environ["TAIRA_PARLIAMENT_SOURCE_CACHE"])
     out.mkdir(mode=0o700)
     env = dict(os.environ, RUSTC_WRAPPER="", CARGO_BUILD_RUSTC_WRAPPER="", CARGO_NET_OFFLINE="true",
-               CARGO_BUILD_JOBS=str(jobs), CARGO_INCREMENTAL="0")
+               CARGO_BUILD_JOBS=str(jobs), CARGO_INCREMENTAL="0", VERGEN_GIT_SHA=LOCAL_BUILD_IDENTITY)
+    # A sealed release marker cannot accompany the development identity.
+    env.pop("IROHA_GIT_COMMIT_HASH", None)
     command = ["nice", "-n", "10", "cargo", "build", "--locked", "--offline", "--release",
                "--message-format=json-render-diagnostics", "-p", "irohad", "--bin", "iroha3d"]
     with stable_source(repo, cache, commit, patches, "daemon") as source, _locked(cache / "daemon-build.lock"):
@@ -443,7 +456,8 @@ def build(repo: Path, out: Path, commit: str, chain: str, network: str, patches:
         expected[PIN_FILE.as_posix()] = [before[PIN_FILE.as_posix()][0], hashlib.sha256(fixture.encode()).hexdigest()]
         manifest = dict(commit=commit, candidate_patches=applied, chain=chain, network=network, command=command,
                         source=str(source), release_incremental=0, release_source_sha256=marked["source_sha256"],
-                        fixture_source_sha256=inventory_digest(expected), changed_path=str(PIN_FILE))
+                        fixture_source_sha256=inventory_digest(expected), changed_path=str(PIN_FILE),
+                        build_identity=LOCAL_BUILD_IDENTITY)
         try:
             for name, contents, wanted in [("release", release, before), ("fixture", fixture, expected)]:
                 _write_pin(pins, contents)
@@ -454,6 +468,7 @@ def build(repo: Path, out: Path, commit: str, chain: str, network: str, patches:
                 _check_tree(source, wanted)
                 binary = out / f"iroha3d-{name}"
                 shutil.copy2(target / "release/iroha3d", binary)
+                _check_identity(binary)
                 manifest[f"{name}_sha256"] = digest(binary)
                 manifest[f"{name}_iroha_core_recompiled"] = True
         finally:
