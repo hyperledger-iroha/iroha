@@ -2,7 +2,7 @@
 
 use super::*;
 use iroha_config_base::read::ConfigReader;
-use iroha_crypto::{KeyPair, Signature};
+use iroha_crypto::{Algorithm, KeyPair, Signature};
 use iroha_data_model::{
     isi::{governance::RegisterCitizen, taira_read_scope::ScheduleTairaReadScopeV1},
     parameter::{
@@ -477,6 +477,12 @@ fn advance_from_genesis(network: &Network, daemon: &Path, manifest: &Path) -> Re
     retain_predecessor(network, height)
 }
 
+fn dkg_genesis_owner() -> Result<KeyPair> {
+    // The native provisioning ceremony authenticates a single Ed25519 genesis owner.
+    KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+        .wrap_err("generating the disposable DKG genesis owner")
+}
+
 pub(super) fn predecessor() -> Result<Fixture> {
     predecessor_with_citizens::<CITIZENS>(requested_epoch()?)
 }
@@ -509,7 +515,7 @@ pub(super) fn predecessor_with_citizens<const N: usize>(epoch: u64) -> Result<Fi
     iroha_test_network::init_instruction_registry();
     let citizens: [KeyPair; N] = std::array::from_fn(|_| KeyPair::random());
     let escrow = AccountId::new(KeyPair::random().public_key().clone());
-    let genesis = KeyPair::random();
+    let genesis = dkg_genesis_owner()?;
     let (network, runtime) = builder(&citizens, &genesis, &escrow, epoch)?.build_blocking();
     let original = network.native_genesis_provisioning_bundle()?;
     let private = PrivateDirectory::open_or_create(network.env_dir().join("parliament-private"))?;
@@ -547,6 +553,14 @@ pub(super) fn predecessor_with_citizens<const N: usize>(epoch: u64) -> Result<Fi
         finality: Default::default(),
         _dkg: dkg,
     })
+}
+
+#[test]
+fn generated_genesis_owner_is_accepted_by_native_dkg() -> Result<()> {
+    let owner = dkg_genesis_owner()?;
+    let identity = provisioning::require_genesis_owner(owner.public_key(), &owner)?;
+    assert_eq!(identity, AccountId::new(owner.public_key().clone()));
+    Ok(())
 }
 
 #[test]

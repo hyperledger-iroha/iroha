@@ -412,11 +412,24 @@ pub fn validate_native_signatory_v1(authority: &AccountId) -> Result<(), Error> 
 pub fn native_signed_transaction_frame_attempt_v1(
     signed: &SignedTransaction,
 ) -> Result<Vec<u8>, crate::execution_attempt::ExecutionAttemptError<Error>> {
+    native_signed_transaction_frame_within_attempt_v1(
+        signed,
+        FINAL_PROMOTION_NATIVE_TRANSACTION_MAX_BYTES_V1,
+    )
+}
+
+/// The same sole native profile, canonical replay and outer signature for an owner whose reviewed
+/// instruction has its own larger structural bound. `max_bytes` bounds the complete External
+/// frame and the work spent on it; like the default ceiling, it grants no authority.
+pub(crate) fn native_signed_transaction_frame_within_attempt_v1(
+    signed: &SignedTransaction,
+    max_bytes: usize,
+) -> Result<Vec<u8>, crate::execution_attempt::ExecutionAttemptError<Error>> {
     validate_native_signed_profile_v1(signed)?;
-    let frame = bounded_frame_attempt(signed)?;
+    let frame = bounded_frame_attempt(signed, max_bytes)?;
     let owned = norito::decode_canonical::<SignedTransaction>(&frame)
         .map_err(native_codec_attempt_error)?;
-    native_signed_entry_frame_v1(&TransactionEntrypoint::External(owned))
+    native_signed_entry_frame_within_v1(&TransactionEntrypoint::External(owned), max_bytes)
 }
 
 fn validate_native_signed_profile_v1(
@@ -440,11 +453,18 @@ fn validate_native_signed_profile_v1(
 pub fn native_signed_entry_frame_v1(
     entry: &TransactionEntrypoint,
 ) -> Result<Vec<u8>, crate::execution_attempt::ExecutionAttemptError<Error>> {
+    native_signed_entry_frame_within_v1(entry, FINAL_PROMOTION_NATIVE_TRANSACTION_MAX_BYTES_V1)
+}
+
+fn native_signed_entry_frame_within_v1(
+    entry: &TransactionEntrypoint,
+    max_bytes: usize,
+) -> Result<Vec<u8>, crate::execution_attempt::ExecutionAttemptError<Error>> {
     let TransactionEntrypoint::External(signed) = entry else {
         return Err(Error::Transaction.into());
     };
     validate_native_signed_profile_v1(signed)?;
-    let bytes = bounded_frame_attempt(entry)?;
+    let bytes = bounded_frame_attempt(entry, max_bytes)?;
     let hash = HashOf::try_new(signed.payload()).map_err(native_codec_attempt_error)?;
     iroha_crypto::verify_signature_borrowed(
         &signed.signature().0,
@@ -469,15 +489,17 @@ pub fn bounded_entry(entry: &TransactionEntrypoint) -> Result<Vec<u8>, Error> {
 }
 
 fn bounded_frame<T: norito::NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
-    bounded_frame_attempt(value).map_err(|_| Error::Transaction)
+    bounded_frame_attempt(value, FINAL_PROMOTION_NATIVE_TRANSACTION_MAX_BYTES_V1)
+        .map_err(|_| Error::Transaction)
 }
 
 fn bounded_frame_attempt<T: norito::NoritoSerialize>(
     value: &T,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, crate::execution_attempt::ExecutionAttemptError<Error>> {
     let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
     let length = norito::core::encoded_frame_len(value).map_err(native_codec_attempt_error)?;
-    if length > FINAL_PROMOTION_NATIVE_TRANSACTION_MAX_BYTES_V1 {
+    if length > max_bytes {
         return Err(Error::Transaction.into());
     }
     norito::core::to_bytes_bounded(value, length).map_err(|error| {

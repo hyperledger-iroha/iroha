@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3624,
+  "proved": 3626,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -42306,6 +42306,32 @@
      "kind": "property",
      "status": "proved",
      "title": "(Iroha.Isi.Runtime.Obligation.retire Iroha.Isi.Runtime.Obligation.haltEnv Iroha.Isi.Runtime.Obligation.haltIds\n          [Iroha.Isi.Runtime.Obligation.anyone] Iroha.Isi.Runtime.Obligation.anyone 21).run\n      (Iroha.Isi.Runtime.Obligation.haltWorld Iroha.Isi.Runtime.Obligation.haltState) =\n    Except.ok ((), Iroha.Isi.Runtime.Obligation.haltWorld Iroha.Isi.Runtime.Obligation.retiredState) ∧\n  Iroha.Isi.Runtime.Obligation.blockStart Iroha.Isi.Runtime.Obligation.haltEnv [Iroha.Isi.Runtime.Obligation.anyone]\n        (have __src := Iroha.Isi.Runtime.Obligation.retiredState;\n        { height := 101, nowMs := 1001, canonical := __src.canonical, executing := __src.executing, defs := __src.defs,\n          records := __src.records, lifecycles := __src.lifecycles, instances := __src.instances,\n          subjects := __src.subjects, pendingHook := __src.pendingHook, manifests := __src.manifests,\n          retirementService := __src.retirementService, retirementStorage := __src.retirementStorage,\n          rows := __src.rows, custody := __src.custody, floors := __src.floors }) =\n      true ∧\n    (Iroha.Isi.Runtime.Obligation.register Iroha.Isi.Runtime.Obligation.haltEnv Iroha.Isi.Runtime.Obligation.anyone\n              Iroha.Isi.Runtime.Obligation.haltRequest).run\n          (Iroha.Isi.Runtime.Obligation.haltWorld Iroha.Isi.Runtime.Obligation.retiredState) =\n        Except.ok ((), Iroha.Isi.Runtime.Obligation.haltWorld Iroha.Isi.Runtime.Obligation.registeredState) ∧\n      Iroha.Isi.Runtime.Obligation.blockStart Iroha.Isi.Runtime.Obligation.haltEnv [Iroha.Isi.Runtime.Obligation.anyone]\n            (have __src := Iroha.Isi.Runtime.Obligation.registeredState;\n            { height := 101, nowMs := 1001, canonical := __src.canonical, executing := __src.executing,\n              defs := __src.defs, records := __src.records, lifecycles := __src.lifecycles,\n              instances := __src.instances, subjects := __src.subjects, pendingHook := __src.pendingHook,\n              manifests := __src.manifests, retirementService := __src.retirementService,\n              retirementStorage := __src.retirementStorage, rows := __src.rows, custody := __src.custody,\n              floors := __src.floors }) =\n          false ∧\n        Iroha.Isi.Runtime.Obligation.blockStart Iroha.Isi.Runtime.Obligation.haltEnv\n            [Iroha.Isi.Runtime.Obligation.anyone]\n            (have __src := Iroha.Isi.Runtime.Obligation.registeredState;\n            { height := 102, nowMs := 1999, canonical := __src.canonical, executing := __src.executing,\n              defs := __src.defs, records := __src.records, lifecycles := __src.lifecycles,\n              instances := __src.instances, subjects := __src.subjects, pendingHook := __src.pendingHook,\n              manifests := __src.manifests, retirementService := __src.retirementService,\n              retirementStorage := __src.retirementStorage, rows := __src.rows, custody := __src.custody,\n              floors := __src.floors }) =\n          false",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Obligation.retire_unpublished_witness",
+     "kind": "property",
+     "status": "proved",
+     "title": "Iroha.Isi.Runtime.Obligation.haltDefs 30 = none ∧\n  (Iroha.Isi.Runtime.Obligation.retire Iroha.Isi.Runtime.Obligation.haltEnv (30 :: Iroha.Isi.Runtime.Obligation.haltIds)\n            [Iroha.Isi.Runtime.Obligation.anyone] Iroha.Isi.Runtime.Obligation.anyone 30).run\n        (Iroha.Isi.Runtime.Obligation.haltWorld Iroha.Isi.Runtime.Obligation.identityState) =\n      Except.ok\n        ((),\n          Iroha.Isi.Runtime.Obligation.haltWorld\n            (Iroha.Isi.Runtime.Obligation.retireAfter 30 Iroha.Isi.Runtime.Obligation.identityState)) ∧\n    Option.any (fun r ↦ Option.any (fun q ↦ q.lastRequired.isNone && q.excludedAt == 100) r.receipt)\n        ((Iroha.Isi.Runtime.Obligation.retireAfter 30 Iroha.Isi.Runtime.Obligation.identityState).rows 30) =\n      true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Obligation.retire_unpublished_needs_exclusion",
+     "kind": "property",
+     "status": "proved",
+     "title": "Iroha.Isi.Runtime.Obligation.haltState.rows 31 = none ∧\n  ∀ (w' : Iroha.World Iroha.Isi.Runtime.Obligation.State),\n    (Iroha.Isi.Runtime.Obligation.retire Iroha.Isi.Runtime.Obligation.haltEnv Iroha.Isi.Runtime.Obligation.haltIds\n            [Iroha.Isi.Runtime.Obligation.anyone] Iroha.Isi.Runtime.Obligation.anyone 31).run\n        (Iroha.Isi.Runtime.Obligation.haltWorld Iroha.Isi.Runtime.Obligation.haltState) ≠\n      Except.ok ((), w')",
      "location": null,
      "axioms": [
       "Quot.sound",

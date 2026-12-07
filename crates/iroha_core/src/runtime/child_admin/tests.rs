@@ -265,42 +265,77 @@ fn policy_size_and_signed_rotation_envelope_have_independent_bounds() {
     exact.id().unwrap();
     assert!(matches!(oversized.id(), Err(ChildAdminErrorV1::TooLarge)));
 
-    // The original current administrators can sign this plan, but the enclosing
-    // signed transaction has its own 64 KiB ceiling before direct capture.
-    let instruction: InstructionBox = action(
+    // The current administrators sign a rotation to the largest policy. Its carrier is above
+    // the 64 KiB native envelope of other owners and within the certificate-sized carrier bound.
+    let rotate = action(
         &tx,
         &keys[..2],
-        ChildRuntimeAdminActionV1::RotatePolicy(exact),
-    )
-    .into();
-    let external = signed(&tx, vec![instruction.clone()]);
-    assert!(
-        norito::canonical_frame_len(&external).unwrap()
-            > crate::query::signer_check::FINAL_PROMOTION_NATIVE_TRANSACTION_MAX_BYTES_V1
+        ChildRuntimeAdminActionV1::RotatePolicy(exact.clone()),
     );
+    let instruction: InstructionBox = rotate.clone().into();
+    let external = signed(&tx, vec![instruction.clone()]);
+    let frame = norito::canonical_frame_len(&external).unwrap();
+    assert!(frame > crate::query::signer_check::FINAL_PROMOTION_NATIVE_TRANSACTION_MAX_BYTES_V1);
+    assert!(frame < direct::MAX_CHILD_ADMIN_CARRIER_BYTES_V1);
     assert!(matches!(
         crate::query::signer_check::native_signed_transaction_frame_attempt_v1(&external),
         Err(ExecutionAttemptError::Rejected(
             crate::query::signer_check::NativeCheckErrorV1::Transaction
         ))
     ));
-    bind(&mut tx, &external);
-    assert!(
-        capture_direct(&mut tx, &external, &ALICE_ID, &instruction, 0, true)
-            .unwrap()
-            .is_none()
+
+    // The carrier bound is the largest certificate and one native envelope, to the byte: the
+    // original transaction at the bound is a direct source and one byte more is not, whatever
+    // instruction it carries.
+    let bound = direct::MAX_CHILD_ADMIN_CARRIER_BYTES_V1;
+    assert_eq!(
+        bound,
+        iroha_data_model::runtime::child_admin::MAX_CHILD_ADMIN_CERTIFICATE_BYTES_V1
+            + crate::query::signer_check::FINAL_PROMOTION_NATIVE_TRANSACTION_MAX_BYTES_V1
     );
+    let network = *tx.network_id();
+    let carrier = |padding: usize| {
+        // One JSON value holds at most 1 MiB, so a fixed number of values shares the padding.
+        const VALUES: usize = 9;
+        let mut metadata = iroha_model_base::metadata::Metadata::default();
+        for value in 0..VALUES {
+            let length = padding / VALUES + usize::from(value < padding % VALUES);
+            metadata.insert(
+                format!("padding{value}").parse().unwrap(),
+                iroha_primitives::json::Json::new("a".repeat(length)),
+            );
+        }
+        let padded = TransactionBuilder::new(
+            network,
+            ALICE_ID.clone(),
+            FeePaymentIntent::authority(Vec::new(), core::num::NonZeroU64::new(50_000_000)),
+        )
+        .with_executable(Executable::Instructions(vec![instruction.clone()].into()))
+        .with_metadata(metadata)
+        .sign(ALICE_KEYPAIR.private_key());
+        let frame = norito::canonical_frame_len(
+            &iroha_data_model::transaction::TransactionEntrypoint::External(padded.clone()),
+        )
+        .unwrap();
+        (padded, frame)
+    };
+    let fitting = 2 * bound - carrier(bound).1;
+    for (padding, accepted) in [(fitting, true), (fitting + 1, false)] {
+        let (padded, frame) = carrier(padding);
+        assert_eq!(frame, bound + usize::from(!accepted));
+        bind(&mut tx, &padded);
+        assert_eq!(
+            capture_direct(&mut tx, &padded, &ALICE_ID, &instruction, 0, true)
+                .unwrap()
+                .is_some(),
+            accepted
+        );
+    }
     assert_eq!(tx.world.runtime_child_admin_state.get(), &before);
 
-    let encodable = candidate(28_000, None);
-    let rotate = action(
-        &tx,
-        &keys[..2],
-        ChildRuntimeAdminActionV1::RotatePolicy(encodable.clone()),
-    );
     execute(&mut tx, rotate.into()).unwrap();
     let committed = tx.world.runtime_child_admin_state.get().as_ref().unwrap();
-    assert_eq!(committed.policy, encodable);
+    assert_eq!(committed.policy, exact);
     assert_eq!(committed.next_nonce, 1);
 }
 

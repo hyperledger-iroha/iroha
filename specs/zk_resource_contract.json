@@ -12072,7 +12072,7 @@
           ]
         }
       ],
-      "test_note": "Policy identification accepts exactly 65,536 canonical bytes and refuses a valid sorted 65,537-byte shape. A current administrator threshold signs the exact policy\u2019s rotation plan. Its enclosing transaction exceeds the independent 64 KiB native External ceiling, so direct capture declines it. A smaller rotation with the same ten validated SM2 points executes and consumes one nonce."
+      "test_note": "Policy identification accepts exactly 65,536 canonical bytes and refuses a valid sorted 65,537-byte shape. A current administrator threshold signs the exact policy\u2019s rotation plan. Its enclosing transaction exceeds the 64 KiB native External ceiling of other owners and is within the child-administration carrier bound, so the rotation executes and consumes one nonce."
     },
     {
       "id": "transaction.child_admin_certificate_bytes",
@@ -12110,6 +12110,47 @@
         }
       ],
       "test_note": "A signed valid certificate round-trips. An exact-limit malformed buffer reaches canonical decoding; appending one byte to it instead returns the typed size refusal before decoding. The two encoder-side `check_size` sites are not driven with an exact-limit valid plan or certificate; that case remains open (N14)."
+    },
+    {
+      "id": "transaction.child_admin_carrier_bytes",
+      "group": "transaction",
+      "what": "Maximum complete canonical External frame of the original signed transaction that carries one child-administration instruction: the largest action certificate plus one 64 KiB native envelope. Direct capture declines a larger carrier, so its instruction has no administrative source; the committed transaction.max_tx_bytes applies before it.",
+      "unit": "bytes",
+      "value": 8454144,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_core/src/runtime/child_admin/direct.rs",
+        "symbol": "MAX_CHILD_ADMIN_CARRIER_BYTES_V1",
+        "kind": "const",
+        "expr": "MAX_CHILD_ADMIN_CERTIFICATE_BYTES_V1 + 64 * 1024"
+      },
+      "refs": {
+        "MAX_CHILD_ADMIN_CERTIFICATE_BYTES_V1": "transaction.child_admin_certificate_bytes"
+      },
+      "inclusive": true,
+      "framing": "Complete canonical Norito frame of the External entry around the signed transaction, including its header.",
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/runtime/child_admin/direct.rs",
+          "contains": "match native_signed_transaction_frame_within_attempt_v1( signed, MAX_CHILD_ADMIN_CARRIER_BYTES_V1, ) {"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_core/src/runtime/child_admin/tests.rs",
+          "name": "policy_size_and_signed_rotation_envelope_have_independent_bounds",
+          "features": [
+            "sm"
+          ]
+        },
+        {
+          "path": "crates/iroha_core/src/query/signer_check/tests/account_envelope.rs",
+          "name": "caller_owned_frame_ceiling_is_exact_and_keeps_the_profile_and_signature_checks"
+        }
+      ],
+      "test_note": "A genuinely signed transaction whose External frame is exactly the bound is a direct source and the same transaction one byte longer is not; State is unchanged by either. The shared frame owner accepts a frame at a caller ceiling, refuses it one byte below, and at any ceiling refuses a forged signature and a missing lifetime."
     },
     {
       "id": "transaction.child_foundation_bytes",

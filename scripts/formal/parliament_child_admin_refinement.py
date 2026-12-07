@@ -534,7 +534,10 @@ RULES = {
     {
         return Ok(None);
     }
-    match crate::query::signer_check::native_signed_transaction_frame_attempt_v1(signed) {
+    match native_signed_transaction_frame_within_attempt_v1(
+        signed,
+        MAX_CHILD_ADMIN_CARRIER_BYTES_V1,
+    ) {
         Ok(_) => {}
         Err(ExecutionAttemptError::Rejected(_)) => return Ok(None),
         Err(ExecutionAttemptError::Deferred(reason)) => return Err(state.defer_execution(reason)),

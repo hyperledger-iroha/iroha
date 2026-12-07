@@ -58,7 +58,11 @@ their original retry cause. Administrative signature preimages reserve their
 complete domain and frame in the original allocation scope.
 
 The new instruction must be the sole direct instruction of the original signed
-native transaction. Any ordinarily admitted payer can relay it; the certificate
+native transaction. That transaction's complete canonical frame is bounded at the
+largest action certificate plus 64 KiB, the envelope of every other native
+carrier, so each certificate the administrators can validly sign has a carrier,
+a service addition's publication among them; the root's committed `max_tx_bytes`
+applies first. Any ordinarily admitted payer can relay it; the certificate
 owns administrative authority. A private one-use source token binds the exact
 outer transaction and instruction. VM effects, callbacks, deferred instructions,
 captured obligations, substituted instructions and mixed instruction vectors do
@@ -72,6 +76,15 @@ block-start engine, both committed-time notice bounds, and support from every
 current validator. Rotation invalidates unsubmitted old-policy certificates;
 already scheduled changes retain their original approval and may be cancelled.
 Only a still-scheduled local change can be cancelled.
+
+A founded child also owns its own history instructions. Its committed selection
+installs the lifecycle State, so `RaiseRuntimeStartupFloorV1` has a private-root
+scope owner there, and `RetireRuntimeDefinitionV1` gains one when the child
+activates the retirement addition. Neither names a data space or takes authority
+from scope: a floor needs the statement of every current validator of the child
+over its own network and committed block, and a receipt needs the child's own
+governed exclusion and effective floor. A private root whose selection lacks
+that State refuses both, as before.
 
 `AttestChildRuntimeSupportV1` records validator release support through its own
 direct source. Administrator approval never substitutes for validator support,

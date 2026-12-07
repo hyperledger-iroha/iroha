@@ -332,7 +332,10 @@ fn ensure_private_instruction(
         }
         return Ok(());
     }
-    if target.dataspace == Some(dataspace) || is_reviewed_root_local_instruction(instruction) {
+    if target.dataspace == Some(dataspace)
+        || is_reviewed_root_local_instruction(instruction)
+        || is_selected_root_history_instruction(instruction, state)
+    {
         return Ok(());
     }
     // TODO: Extend this typed private-root profile only with an explicit scope owner
@@ -406,6 +409,28 @@ fn is_reviewed_root_local_instruction(instruction: &InstructionBox) -> bool {
             any.downcast_ref::<iroha_data_model::isi::UnregisterBox>(),
             Some(iroha_data_model::isi::UnregisterBox::Role(_))
         ))
+}
+
+/// A startup floor and a permanent retirement receipt are the executing root's own history:
+/// their instructions name no data space, so routing resolves no target for them. A private root
+/// owns each once its committed selection installs the State it writes, the lifecycle boundaries
+/// for a floor and the retirement producer for a receipt; until then it refuses them as before.
+/// This classifies scope only. A floor still needs the statement of every current validator of
+/// this root over its own network and committed block, and a receipt its governed exclusion,
+/// drained dependants and effective floor.
+fn is_selected_root_history_instruction(
+    instruction: &InstructionBox,
+    state: &StateTransaction<'_, '_>,
+) -> bool {
+    use iroha_data_model::isi::{
+        runtime_boundary::RaiseRuntimeStartupFloorV1, runtime_retirement::RetireRuntimeDefinitionV1,
+    };
+    let any = instruction.as_any();
+    let selection = state.world.runtime_selection.get();
+    (any.is::<RaiseRuntimeStartupFloorV1>()
+        && crate::runtime::migration::lifecycle_installed(selection))
+        || (any.is::<RetireRuntimeDefinitionV1>()
+            && crate::runtime::retirement::service_enabled(selection).unwrap_or(false))
 }
 
 fn denied(message: &'static str) -> ValidationFail {

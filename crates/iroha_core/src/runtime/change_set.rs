@@ -616,6 +616,7 @@ pub fn activate_due(
                         &*wtx,
                         &applied.selection,
                         &applied.published,
+                        &record.change_set.transitions,
                     ) {
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
                         return false;
@@ -882,9 +883,12 @@ pub fn lapse_reason(
         Ok(applied) => applied,
         Err(error) => return Some(format!("it no longer applies: {error}")),
     };
-    if let Err(reason) =
-        super::retirement::check_publication_capacity(wtx, &applied.selection, &applied.published)
-    {
+    if let Err(reason) = super::retirement::check_publication_capacity(
+        wtx,
+        &applied.selection,
+        &applied.published,
+        &record.change_set.transitions,
+    ) {
         return Some(reason.to_string());
     }
     if let Err(reason) =

@@ -243,7 +243,7 @@ RULES = {
 
 COMMON = """
     if let Err(reason) = super::retirement::check_publication_capacity(
-        &*wtx, &applied.selection, &applied.published,) {
+        &*wtx, &applied.selection, &applied.published, &record.change_set.transitions,) {
         iroha_logger::warn!(change_set = %id, %reason, $capacity_log:literal); return false; }
     if let Err(reason) = check_transition_support(&record.change_set, &current, &current, applied,
         &PublishedDefinitions(&wtx.runtime_definitions),) {

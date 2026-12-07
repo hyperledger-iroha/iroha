@@ -77,6 +77,31 @@ theorem register_halt_counterexample :
     blockStart haltEnv [anyone] { registeredState with height := 101, nowMs := 1001 } = false :=
   ⟨by decide, halt_register, ⟨_, _, rfl, rfl⟩, by decide⟩
 
+/-- Governance excluded identity 30 on a root that never published it: a history row, no descriptor. -/
+def identityState : State :=
+  { haltState with rows := fun d => if d = 30 then some ⟨2, none, some 5, none⟩ else haltRow d }
+
+/-- Anyone finalizes that exclusion. The receipt names no needed height, and the root still holds
+no descriptor of the excluded code. -/
+theorem retire_unpublished_witness :
+    haltDefs 30 = none ∧
+    (retire haltEnv (30 :: haltIds) [anyone] anyone 30).run (haltWorld identityState) =
+      .ok ((), haltWorld (retireAfter 30 identityState)) ∧
+    ((retireAfter 30 identityState).rows 30).any
+      (fun r => r.receipt.any (fun q => q.lastRequired.isNone && q.excludedAt == 100)) = true := by
+  refine ⟨by decide, ?_, by decide⟩
+  rw [retire, update_ok]
+  exact ⟨by decide, rfl⟩
+
+/-- Without a governed exclusion an unpublished identity has no row, and finalization is refused. -/
+theorem retire_unpublished_needs_exclusion :
+    haltState.rows 31 = none ∧
+    ∀ w', (retire haltEnv haltIds [anyone] anyone 31).run (haltWorld haltState) ≠ .ok ((), w') := by
+  refine ⟨by decide, fun w' h => ?_⟩
+  obtain ⟨r, _, hr, _⟩ := retire_authority h
+  rw [show (haltWorld haltState).fam.rows 31 = none from by decide] at hr
+  cases hr
+
 end Example
 
 isi "iroha.runtime.retirement.finalize.v1" where
@@ -91,7 +116,7 @@ isi "iroha.runtime.retirement.finalize.v1" where
   effects := [retire_within]
   authority := [retire_authority, retire_permissionless]
   invariant := [retire_receipt, retire_retires, retire_keeps_retired]
-  property := [retire_halt_counterexample]
+  property := [retire_halt_counterexample, retire_unpublished_witness, retire_unpublished_needs_exclusion]
 
 isi "iroha.runtime.obligation.register.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/runtime_obligation.rs::impl Execute for RegisterRuntimeObligationV1 {",

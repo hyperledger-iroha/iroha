@@ -67,11 +67,12 @@ def newReceipt (d : Nat) (s : State) (r : Row) : Receipt :=
   ⟨d, r.historyStarted, r.lastRequired, (r.receipt.map Receipt.excludedAt).getD s.height,
    (floorInForce s).getD 0, s.height⟩
 
-def isNative (s : State) (d : Nat) : Bool := (s.defs d).any fun f => f.kind == .implementation true
+/-- A descriptor this root published must be native code. An identity it never published has no
+descriptor: its governed exclusion row is then its whole history. -/
+def nativeIfPublished (s : State) (d : Nat) : Bool := (s.defs d).all fun f => f.kind == .implementation true
 
 def retireGuards (e : Env) (ids : List Nat) (owners : List AccountId) (d : Nat) (s : State) : Guards :=
-  [(s.retirementService, .closed), (persistent e ids s, .policy), ((s.defs d).isSome, .notFound),
-   (isNative s d, .policy),
+  [(s.retirementService, .closed), (persistent e ids s, .policy), (nativeIfPublished s d, .policy),
    (excluded s.executing d && (s.rows d).any (fun r => r.governedExcludedAt.isSome), .policy),
    ((selectedNeeded e s).any (fun n => !n.contains d) && (required e owners s).any (fun n => !n.contains d), .policy),
    ((floorInForce s).isSome, .policy), ((s.rows d).isSome, .notFound),
@@ -88,8 +89,7 @@ structure RetireOk (e : Env) (ids : List Nat) (owners : List AccountId) (d : Nat
     (s : State) : Prop where
   service : s.retirementService = true
   persistent : persistent e ids s = true
-  published : (s.defs d).isSome = true
-  native : isNative s d = true
+  native : nativeIfPublished s d = true
   excluded : excluded s.executing d = true
   governed : r.governedExcludedAt.isSome = true
   unneeded : ∃ n, selectedNeeded e s = some n ∧ d ∉ n
@@ -109,15 +109,15 @@ theorem retire_ok (e ids owners a d) (w w' : World State) :
   simp only [retireGuards, List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true,
     and_true, Bool.and_eq_true, Option.any_eq_true, not_contains, and_assoc]
   constructor
-  · rintro ⟨h1, h2, h3, h4, h5, ⟨r, hr, h6⟩, h7, h8, h9, _, h11, h12, rfl⟩
+  · rintro ⟨h1, h2, h4, h5, ⟨r, hr, h6⟩, h7, h8, h9, _, h11, h12, rfl⟩
     cases hf : floorInForce w.fam with
     | none => simp [hf] at h9
     | some f =>
       rw [hr] at h11 h12
-      refine ⟨⟨r, f, h1, h2, h3, h4, h5, h6, h7, h8, hf, hr, ?_, by simpa using h12⟩, rfl⟩
+      refine ⟨⟨r, f, h1, h2, h4, h5, h6, h7, h8, hf, hr, ?_, by simpa using h12⟩, rfl⟩
       intro l hl; simpa [hl, hf] using h11
   · rintro ⟨⟨r, f, k⟩, rfl⟩
-    refine ⟨k.service, k.persistent, k.published, k.native, k.excluded, ⟨r, k.row, k.governed⟩,
+    refine ⟨k.service, k.persistent, k.native, k.excluded, ⟨r, k.row, k.governed⟩,
       k.unneeded, k.idle, by simp [k.floor], by simp [k.row], ?_, by simpa [k.row] using k.receipt, rfl⟩
     rw [k.row]
     simp only [Option.all_some, k.floor, Option.getD_some, Option.all_eq_true, decide_eq_true_eq]

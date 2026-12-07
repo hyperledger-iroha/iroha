@@ -626,7 +626,10 @@ The checkpoint policy and the two certified facts about a root's history are com
     force: the policy's notice after the block that raises it, when its checkpoint must be at
     least the recovery window old. One raise waits out its notice at a time, and a raise drops
     the floors below the one in force, so the table holds the anchor, the floor in force and
-    the floor waiting.
+    the floor waiting. A floor is the executing root's own history and names no data space.
+    An independently signed data space root owns the instruction once its committed selection
+    installs the lifecycle State; before that it refuses it as an instruction without a
+    private-root scope owner.
 
 All `n` validators sign, never a quorum. A node derives the adoption record from its own store
 (`checkpoint::adoption_record`) and signs a record only after checking it against its own
@@ -807,24 +810,52 @@ completion closure needs it. Retained disabled descriptors alone do not advance 
 The table, its original rollback cut and its canonical complete-State proofs retain these rows.
 
 `RetireRuntimeDefinitionV1` (`iroha.runtime.retirement.finalize.v1`) can publish an ordinary-write
-receipt only for an already-published native implementation that governance has disabled, whose
-live execution and completion dependencies have drained, and whose effective startup floor is
-strictly above its last-required height. The census retains `governed_excluded_at` from the exact
-successful disable/deactivation transition, because deactivation removes the selection's transient
-restriction. A never-active published definition without that explicit authorization cannot be
-retired. Reactivation before finalization clears the pending authorization; the final receipt
+receipt only for a definition that governance has disabled, whose live execution and completion
+dependencies have drained, and whose effective startup floor is strictly above its last-required
+height. A definition the root published must be a native implementation. A receipt belongs to
+the executing root alone: an independently signed data space root owns the instruction once its
+committed selection selects this service and refuses it before that, so each registered child
+produces its own receipts (`executor::root_scope`). The census retains
+`governed_excluded_at` from the exact successful disable/deactivation transition, because
+deactivation removes the selection's transient restriction. A never-active published definition
+without that explicit authorization cannot be retired, and neither can an identity that no governed
+change named. Reactivation before finalization clears the pending authorization; the final receipt
 prevents later reactivation. The receipt binds the signed-genesis network, root scope,
 consensus instance, definition, history and exclusion heights, floor and carrier height. Its
 exclusion is permanent: a later change set cannot re-enable the definition or discard the history
 service/storage. A refresh preserves the exclusion and last-required height. Restoring either the
 current or rollback cut checks the receipt against the authenticated root and that cut's height.
 
+A root also excludes a definition it never published. Every service addition compiles one more
+copy of each native implementation per services profile, so one native owner has as many compiled
+copies as the release has services profiles, and a root publishes only the copies it may select.
+The same governed disable and deactivation, applied to an identity the root has not published,
+leave its selection unchanged and start a history row with no last-required height: the complete
+census shows that no height of this root needed that code. Finalization then waits only for an
+effective startup floor, and its receipt has `last_required: None`. The root never stores the
+descriptor. A change set that publishes a permanently excluded identity lapses; before the receipt
+the identity can still be published, and activating it clears the pending authorization like any
+other. An identity exclusion counts toward the 65,536-row history capacity exactly like a
+publication, and a change set that would exceed the capacity lapses before it writes a descriptor
+or a row.
+
+The change set that retires one native owner therefore carries 83 bytes for each compiled copy,
+its disable and its deactivation, instead of the copy's descriptor (about 44 KiB for the account
+signing-key handler), and fits one child-admin certificate
+([child_admin_v1.md](runtime/child_admin_v1.md)). The Core test
+`every_native_owner_retirement_fits_one_child_admin_certificate` checks this for every native owner
+of the release, with the retirement addition's own activation, 64 endorsements and 64 ML-DSA-87
+administrator signatures in the certificate. It also checks that the widest such certificate has
+room to exclude a whole history capacity of identities, so compiled copies added by further
+service additions cannot outgrow one certificate before they exhaust the history capacity.
+
 `runtime::retirement` verifies exact ordinary-write inclusion under native finality for the parent
 and every child in the parent's authenticated permanent private-root registry. A missing child
 receipt blocks coverage. A child proof must match the registry's original genesis authority and
 exact current certified cursor; a proof cannot nominate its own committee or root. This is
-statement coverage, not permission to remove source. The current producer does not emit claims
-about unknown definitions. The signed-genesis child-admin corridor is implemented in source;
+statement coverage, not permission to remove source. The producer makes a claim about a definition
+a root never published only after that root's governance excluded the identity; absence alone
+yields no receipt. The signed-genesis child-admin corridor is implemented in source;
 same-candidate execution and real-network qualification remain open. Existing children acquire no
 inferred authority or live initialization path. Stored-value codecs, checkpoint readers, proof
 verifiers and descriptors stay live.
@@ -864,7 +895,7 @@ future child views refuse the join. Genesis-only child state supplies no retirem
 The candidate streams the union of compiled and every root's retained aliases for each exact
 reviewed native owner, validates descriptor identities, and refuses retained migrations. Every
 alias needs its permanent current receipt on every root, including roots without a history claim
-for that alias. Each supplied proof must match its root's original certified carrier and ordinary
+for that alias, which exclude it by identity. Each supplied proof must match its root's original certified carrier and ordinary
 write inclusion. Source preimages are checked before and after the join, and their original file
 handles and root observations remain borrowed by the non-serializable result. This is scoped
 evidence, with no deletion flag or release verdict. Independent completeness of the reviewed

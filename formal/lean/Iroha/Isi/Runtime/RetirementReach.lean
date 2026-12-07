@@ -13,9 +13,12 @@ def census (e : Env) (owners : List AccountId) (ids : List Nat) (start : Nat) (s
       | some r => if ids.contains d && needed.contains d
           then some { r with lastRequired := some s.height, governedExcludedAt := none } else some r }
 
-/-- `record_governed_exclusions`: exclusion heights of rows change, receipts do not. -/
+/-- `record_governed_exclusions`: exclusion heights of rows change, receipts do not. An identity
+this root never published gets its first row here, with no needed height and no receipt. -/
 def Exclusions (s t : State) : Prop :=
-  ∀ d, (s.rows d = none ∧ t.rows d = none) ∨ ∃ r x, s.rows d = some r ∧ t.rows d = some { r with governedExcludedAt := x }
+  ∀ d, (s.rows d = none ∧ t.rows d = none) ∨
+    (s.rows d = none ∧ s.defs d = none ∧ ∃ start h, t.rows d = some ⟨start, none, some h, none⟩) ∨
+    ∃ r x, s.rows d = some r ∧ t.rows d = some { r with governedExcludedAt := x }
 
 inductive RetireStep (e : Env) : World State → World State → Prop
   | retire {w w' ids owners a d} : (retire e ids owners a d).run w = .ok ((), w') → RetireStep e w w'
@@ -46,7 +49,8 @@ theorem step_retired {e : Env} {d x : Nat} {w w' : World State} (p : Retired d x
         by simp only [census, hr, if_pos c], hq, hx⟩
     · exact ⟨r, q, by simp only [census, hr, if_neg c], hq, hx⟩
   | govern g =>
-    rcases g d with ⟨h, _⟩ | ⟨r', y, h1, h2⟩
+    rcases g d with ⟨h, _⟩ | ⟨h, _⟩ | ⟨r', y, h1, h2⟩
+    · rw [hr] at h; cases h
     · rw [hr] at h; cases h
     · rw [hr] at h1; cases h1; exact ⟨_, q, h2, hq, hx⟩
   | other h => exact ⟨r, q, by show _ = _; rw [h]; exact hr, hq, hx⟩

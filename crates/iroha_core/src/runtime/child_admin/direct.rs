@@ -9,13 +9,22 @@ use iroha_data_model::{
         child_runtime::{AttestChildRuntimeSupportV1, AuthorizeChildRuntimeActionV1},
         error::InstructionExecutionError,
     },
+    runtime::child_admin::MAX_CHILD_ADMIN_CERTIFICATE_BYTES_V1,
     transaction::{Executable, SignedTransaction},
 };
 
 use crate::{
     execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error},
+    query::signer_check::native_signed_transaction_frame_within_attempt_v1,
     state::{StateReadOnly, StateTransaction},
 };
+
+/// Largest original signed transaction that may carry one child instruction: the largest action
+/// certificate and 64 KiB, the complete envelope every other native carrier is held to. A
+/// smaller ceiling would refuse certificates the administrators may validly sign, every service
+/// addition among them. It bounds work only; the root's committed `max_tx_bytes` applies first.
+pub(crate) const MAX_CHILD_ADMIN_CARRIER_BYTES_V1: usize =
+    MAX_CHILD_ADMIN_CERTIFICATE_BYTES_V1 + 64 * 1024;
 
 /// This private constructor is called only at the original signed native-vector boundary.
 /// The fixed-size token is neither a World value nor a replayable policy flag.
@@ -78,7 +87,10 @@ pub(crate) fn capture_direct(
     {
         return Ok(None);
     }
-    match crate::query::signer_check::native_signed_transaction_frame_attempt_v1(signed) {
+    match native_signed_transaction_frame_within_attempt_v1(
+        signed,
+        MAX_CHILD_ADMIN_CARRIER_BYTES_V1,
+    ) {
         Ok(_) => {}
         Err(ExecutionAttemptError::Rejected(_)) => return Ok(None),
         Err(ExecutionAttemptError::Deferred(reason)) => return Err(state.defer_execution(reason)),

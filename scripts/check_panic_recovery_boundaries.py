@@ -253,6 +253,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor/root_scope/tests/amx_roles.rs",
         "executor/root_scope/tests/contract_permissions.rs",
         "executor/root_scope/tests/role_removal.rs",
+        "executor/root_scope/tests/runtime_history.rs",
         "executor/root_scope/tests/decode_refusal.rs",
         # Executor dispatch calls this State-owned unwind/restoration scope.
         # Method calls do not create a textual module edge from executor.rs.

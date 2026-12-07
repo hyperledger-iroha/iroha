@@ -341,7 +341,7 @@
   "crates/iroha_core/src/runtime/obligations/registry.rs::pub(crate) fn register_contract(": "eb2df140ce3d5e012285aaf59737fc9abf893cd0825ff830a6599f9e9f967228",
   "crates/iroha_core/src/runtime/restricted_dataspace_read.rs::pub(crate) fn selected_for(": "507cdda54fb6f27749ee35b2de9799a38b602f7fd8d3fc8468eb3d6dd1649906",
   "crates/iroha_core/src/runtime/retirement/producer.rs::fn selected_needed(": "5cdcd8b88000500015037767b766d1c01b1ed95564e82e90a413588655be46cd",
-  "crates/iroha_core/src/runtime/retirement/producer.rs::impl Execute for RetireRuntimeDefinitionV1 {": "58422685051c88fcbc61609b6eb735f1a49f03c24af44072ba76cfd32d207341",
+  "crates/iroha_core/src/runtime/retirement/producer.rs::impl Execute for RetireRuntimeDefinitionV1 {": "3e94477960b46c74d0b2ec3c908089a4a68ce4b6e0aa7bc35f7ebf4dbd124129",
   "crates/iroha_core/src/runtime/retirement/producer.rs::pub(crate) fn record_block(": "e621c6a9627dfa4fffeb67eb420436255b64949230ff82fb000663e2eb01cb36",
   "crates/iroha_core/src/runtime/retirement/producer.rs::pub(crate) fn validate_persistence(": "440fae9aa91a14a542f78f7a12f1f3fd8bcf72037ff4b51e50c8c3006a21799c",
   "crates/iroha_core/src/runtime/state_row_permission.rs::pub(crate) fn guard_account_change(": "03e8abba4cc2c033050b0381c99a9b8a355c4357c0cfcf1e9b49a09643b2915c",

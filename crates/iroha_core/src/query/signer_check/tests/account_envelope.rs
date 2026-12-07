@@ -284,6 +284,64 @@ fn native_signed_envelope_owner_uses_the_same_exact_complete_frame_ceiling() {
 }
 
 #[test]
+fn caller_owned_frame_ceiling_is_exact_and_keeps_the_profile_and_signature_checks() {
+    use crate::execution_attempt::ExecutionAttemptError;
+    fn rejected(result: Result<Vec<u8>, ExecutionAttemptError<Error>>) -> bool {
+        matches!(
+            result,
+            Err(ExecutionAttemptError::Rejected(Error::Transaction))
+        )
+    }
+    // A reviewed owner with a larger structural bound of its own carries a frame the default
+    // native ceiling refuses. The ceiling is the complete External frame, to the byte.
+    let large = payload(FINAL_PROMOTION_NATIVE_TRANSACTION_MAX_BYTES_V1 + 1);
+    let TransactionEntrypoint::External(signed) = real_entry(&large) else {
+        unreachable!()
+    };
+    let exact = norito::encode_canonical(&TransactionEntrypoint::External(signed.clone())).unwrap();
+    assert!(exact.len() > FINAL_PROMOTION_NATIVE_TRANSACTION_MAX_BYTES_V1);
+    assert!(rejected(native_signed_transaction_frame_attempt_v1(
+        &signed
+    )));
+    assert_eq!(
+        native_signed_transaction_frame_within_attempt_v1(&signed, exact.len()).unwrap(),
+        exact
+    );
+    assert!(rejected(native_signed_transaction_frame_within_attempt_v1(
+        &signed,
+        exact.len() - 1
+    )));
+    // The default owner is the same function at the default ceiling.
+    let TransactionEntrypoint::External(small) = real_entry(&payload(0)) else {
+        unreachable!()
+    };
+    assert_eq!(
+        native_signed_transaction_frame_within_attempt_v1(
+            &small,
+            FINAL_PROMOTION_NATIVE_TRANSACTION_MAX_BYTES_V1
+        )
+        .unwrap(),
+        native_signed_transaction_frame_attempt_v1(&small).unwrap()
+    );
+    // No ceiling admits another profile or a frame its authority did not sign.
+    let forged = TransactionBuilder::from_payload(large.clone())
+        .unwrap()
+        .build_with_signature(Signature::from_bytes(&[0; 64]));
+    let mut missing_ttl = TransactionBuilder::from_payload(large).unwrap();
+    missing_ttl.set_ttl(Duration::ZERO);
+    let signature =
+        Signature::try_new(key(4).private_key(), &missing_ttl.payload_hash_bytes()).unwrap();
+    let missing_ttl = missing_ttl.build_with_signature(signature);
+    missing_ttl.verify_signature().unwrap();
+    for other in [forged, missing_ttl] {
+        assert!(rejected(native_signed_transaction_frame_within_attempt_v1(
+            &other,
+            usize::MAX
+        )));
+    }
+}
+
+#[test]
 fn native_signed_envelope_rejects_genuinely_signed_genesis_and_missing_lifetime() {
     use crate::query::final_promotion_account_custody::observation::final_promotion_native_signed_entry_frame_v1;
     let original = payload(0);

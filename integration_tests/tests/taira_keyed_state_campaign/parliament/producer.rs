@@ -2,7 +2,7 @@
 
 use super::*;
 use iroha_core_zk::kagemusha_wallet_artifacts_v1::producer_inventory::spartan;
-use iroha_crypto::KeyPair;
+use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::kagemusha::kagemusha_wallet_v1::*;
 use iroha_fs::PrivateDirectory;
 use native::{Engine as _, ExactOperationWitness, HardwareAdvanceReceipt};
@@ -96,8 +96,13 @@ impl LocalWallet {
         };
         scheme.validate()?;
         Ok(Self {
-            account: KeyPair::random(),
-            beneficiary: AccountId::new(KeyPair::random().public_key().clone()),
+            // Native enrollment and charged Unload both require single Ed25519 account originals.
+            account: KeyPair::try_random_with_algorithm(Algorithm::Ed25519)?,
+            beneficiary: AccountId::new(
+                KeyPair::try_random_with_algorithm(Algorithm::Ed25519)?
+                    .public_key()
+                    .clone(),
+            ),
             payment: fresh_secret()?,
             artifact: Issuer::new(&root, &scheme, KagemushaWalletSignerRoleV1::Artifact, 1)?,
             enrollment: Issuer::new(&root, &scheme, KagemushaWalletSignerRoleV1::Enrollment, 2)?,
@@ -212,6 +217,11 @@ mod tests {
         };
         let a = LocalWallet::new(net(b"issuer a"))?;
         let b = LocalWallet::new(net(b"issuer b"))?;
+        assert_eq!(a.account.public_key().algorithm(), Algorithm::Ed25519);
+        assert_eq!(
+            a.beneficiary.try_signatory().map(|key| key.algorithm()),
+            Some(Algorithm::Ed25519)
+        );
         for c in [&a.artifact, &a.enrollment, &a.policy] {
             ensure!(
                 c.cert.body.scheme_id == a.scheme.scheme_id() && c.cert.body.key == public(&c.key)?,
