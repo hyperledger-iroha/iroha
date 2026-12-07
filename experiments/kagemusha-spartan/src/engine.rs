@@ -51,6 +51,11 @@ mod send_request;
 #[path = "native_transfers.rs"]
 mod transfers;
 pub use credit_status_wire::VerifiedCreditStatus;
+pub use credit_status_wire::{
+    AuthenticatedExchangeReport, ExchangeReportDelivery, ExchangeReportVerifier,
+    MAX_EXCHANGE_REPORT_CREDIT_STATUS_BYTES, MAX_EXCHANGE_REPORT_PAYMENT_BYTES,
+    MAX_EXCHANGE_REPORT_REQUEST_BYTES,
+};
 pub(super) use credit_status_wire::{MatrixQueryLayout, admit_common_program_geometry};
 pub use open_request_wire::{OpenRequestPeer, decode_open_request_peer, encode_open_request_peer};
 pub(super) use transfers::archive_sent::PreparedArchive;

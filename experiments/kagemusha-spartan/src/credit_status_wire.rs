@@ -9,12 +9,19 @@ use crate::{
 };
 use iroha_pasta::poseidon;
 use std::sync::LazyLock;
+#[path = "exchange_report.rs"]
+mod exchange_report;
 #[path = "credit_status_later_send.rs"]
 pub(super) mod later_send;
 #[path = "credit_proof_codec.rs"]
 mod proof_codec;
 #[path = "credit_status_identity.rs"]
 mod status_identity;
+pub use exchange_report::{
+    AuthenticatedExchangeReport, ExchangeReportDelivery, ExchangeReportVerifier,
+    MAX_EXCHANGE_REPORT_CREDIT_STATUS_BYTES, MAX_EXCHANGE_REPORT_PAYMENT_BYTES,
+    MAX_EXCHANGE_REPORT_REQUEST_BYTES,
+};
 
 const MAGIC: &[u8; 8] = b"KGSCST3\0";
 /// Wire v1 sections 2 and 6 allow 10,034 canonical bytes and 10,084 including IPM1 on NFC.

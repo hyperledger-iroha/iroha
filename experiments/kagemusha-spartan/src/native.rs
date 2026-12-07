@@ -18,6 +18,11 @@ use crate::{bootstrap, p256, request::CompletedRequest};
 #[path = "engine.rs"]
 pub(crate) mod engine;
 pub use engine::{
+    AuthenticatedExchangeReport, ExchangeReportDelivery, ExchangeReportVerifier,
+    MAX_EXCHANGE_REPORT_CREDIT_STATUS_BYTES, MAX_EXCHANGE_REPORT_PAYMENT_BYTES,
+    MAX_EXCHANGE_REPORT_REQUEST_BYTES,
+};
+pub use engine::{
     BootstrapActivationPackage, CredentialIssuerParameters, GovernedManifest,
     MAX_ACTIVATION_CLAIM_BYTES, MAX_UNLOAD_CLAIM_BYTES, NativeEngine, OpenRequestPeer,
     PARAMETER_MANIFEST_VERSION, ParameterManifest, SpartanWalletMap, SpartanWalletMaps,

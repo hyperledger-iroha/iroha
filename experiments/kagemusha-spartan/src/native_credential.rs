@@ -11,9 +11,9 @@ use iroha_data_model::kagemusha::{
 /// across enrollment requests.
 #[derive(Clone)]
 pub struct CredentialIssuerParameters {
-    scheme: [u8; 32],
-    root: p256::Point,
-    table: Arc<Gens<Eq>>,
+    pub(super) scheme: [u8; 32],
+    pub(super) root: p256::Point,
+    pub(super) table: Arc<Gens<Eq>>,
 }
 
 impl CredentialIssuerParameters {
