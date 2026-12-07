@@ -7,7 +7,8 @@
 //! vote, and a Commit vote requires the member's own durable equivalent Prepare QC. Past a
 //! configured Prepare deadline a Prepare QC handoff is admitted only as the registered barrier's
 //! certificate. A member marked as lagging has not yet applied the Register and refuses Commit
-//! votes with the uniform phase rejection. Votes and QCs are real BLS signatures; proofs, World
+//! votes with the uniform phase rejection. A faulted request fails with an error that panics
+//! where the leg worker drops it. Votes and QCs are real BLS signatures; proofs, World
 //! execution and the store's persistence are not. A scripted workflow clock can replace the
 //! system clock, so that a Commit wait's schedule is exact whatever the host's load.
 
@@ -63,6 +64,37 @@ pub(super) struct Sidecars {
     // another authorized coordinator's partial handoff leaves the leg's genuine Commit QC,
     // signed by members 0, 1 and 2 over the registered barrier, with this member only.
     late_commit: Mutex<Option<(usize, usize)>>,
+    // (stage, leg, member): that member's next such request fails with [`PanicsWhenDropped`].
+    leg_fault: Mutex<Option<(&'static str, usize, usize)>>,
+    // The name of each thread that dropped such a failure.
+    fault_drops: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+/// A failed request whose error panics where it is dropped, unless that thread is already
+/// unwinding. A leg's own worker drops a member's failed Commit vote while it counts the votes,
+/// so this makes that leg worker panic outside every committee request worker. Each drop
+/// records the dropping thread's name.
+#[derive(Debug)]
+struct PanicsWhenDropped(Arc<Mutex<Vec<Option<String>>>>);
+
+impl std::fmt::Display for PanicsWhenDropped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("simulated request failure that panics when dropped")
+    }
+}
+
+impl std::error::Error for PanicsWhenDropped {}
+
+impl Drop for PanicsWhenDropped {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(std::thread::current().name().map(str::to_owned));
+        if !std::thread::panicking() {
+            panic!("simulated leg worker panic");
+        }
+    }
 }
 
 fn refusal(status: StatusCode, code: &str) -> eyre::Result<Response<Vec<u8>>> {
@@ -149,6 +181,8 @@ impl Sidecars {
             registered: Mutex::new(None),
             lagging: Mutex::new(BTreeMap::new()),
             late_commit: Mutex::new(None),
+            leg_fault: Mutex::new(None),
+            fault_drops: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -340,6 +374,15 @@ impl Sidecars {
             return Err(eyre!(
                 "simulated coordinator stop: the request never arrived"
             ));
+        }
+        {
+            let mut fault = self.leg_fault.lock().unwrap();
+            if *fault == Some((stage, leg, member)) {
+                *fault = None;
+                return Err(eyre::Report::new(PanicsWhenDropped(
+                    self.fault_drops.clone(),
+                )));
+            }
         }
         if let Some(refusing) = self.refusing.lock().unwrap().get(&member).copied() {
             return refusing.answer();
@@ -1603,27 +1646,44 @@ async fn private_settlement_commit_does_not_repeat_a_typed_admission_refusal() {
     assert_stopped_in_commit(&open, &transport);
 }
 
+/// How the sibling of the lagging leg fails in the same Commit collection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SiblingFailure {
+    /// Two members of the sibling's committee answer account-busy: a typed admission refusal,
+    /// which the fan-out ranks below the lagging leg's ordinary failure.
+    Busy,
+    /// Two of the sibling's Commit votes never arrive.
+    Lost,
+    /// The sibling's leg worker panics while it counts the votes (member 0's failed vote
+    /// panics when the worker drops it) and is joined as a panicked thread.
+    Panicked,
+}
+
 /// A failed sibling leg that the uniform refusal does not explain vetoes the repeat, whichever
-/// leg's error the leg fan-out returns: a typed admission refusal (two members of the sibling's
-/// committee answer account-busy, which the fan-out ranks below the lagging leg's ordinary
-/// failure) or, with `lost`, two Commit votes that never arrive. The call returns exactly the
-/// error that one collection returned before repeats existed and asks each member once.
-async fn assert_sibling_failure_vetoes_the_repeat(lagging: usize, sibling: usize, lost: bool) {
+/// leg's error the leg fan-out returns. The call returns exactly the error that one collection
+/// returned before repeats existed and asks each member once.
+async fn assert_sibling_failure_vetoes_the_repeat(
+    lagging: usize,
+    sibling: usize,
+    failure: SiblingFailure,
+) {
     let (open, transport, sidecars, _) = sidecar_fixture();
     sidecars.lag(lagging, 2..4, usize::MAX);
-    if lost {
-        sidecars.cut_leg("commit-vote", sibling, 2..4);
-    } else {
-        sidecars
-            .leg_refusing
-            .lock()
-            .unwrap()
-            .extend((2..4).map(|member| (("commit-vote", sibling, member), Refusing::AccountBusy)));
+    match failure {
+        SiblingFailure::Busy => {
+            sidecars.leg_refusing.lock().unwrap().extend(
+                (2..4).map(|member| (("commit-vote", sibling, member), Refusing::AccountBusy)),
+            )
+        }
+        SiblingFailure::Lost => sidecars.cut_leg("commit-vote", sibling, 2..4),
+        SiblingFailure::Panicked => {
+            *sidecars.leg_fault.lock().unwrap() = Some(("commit-vote", sibling, 0));
+        }
     }
     let result = open().run(&lag_options(Duration::from_secs(20))).await;
     // An ordinary failure outranks a transient admission refusal, and otherwise the first
-    // failed leg in leg order decides.
-    let expected = if lost && sibling == 0 {
+    // failed leg in leg order decides; a later leg's panic is discarded.
+    let expected = if failure == SiblingFailure::Lost && sibling == 0 {
         (2, vec![])
     } else {
         (2, vec![2, 3])
@@ -1631,29 +1691,44 @@ async fn assert_sibling_failure_vetoes_the_repeat(lagging: usize, sibling: usize
     assert_eq!(quorum_shortfall(&result), expected);
     assert_commit_votes(&sidecars, 1, 1);
     assert_stopped_in_commit(&open, &transport);
+    if failure == SiblingFailure::Panicked {
+        assert_eq!(
+            *sidecars.fault_drops.lock().unwrap(),
+            vec![Some(format!("aps-leg-{sibling}"))],
+            "the sibling's own leg worker panicked, not a committee request worker"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_does_not_repeat_beside_a_later_busy_leg() {
-    assert_sibling_failure_vetoes_the_repeat(0, 1, false).await;
+    assert_sibling_failure_vetoes_the_repeat(0, 1, SiblingFailure::Busy).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_does_not_repeat_beside_an_earlier_busy_leg() {
-    assert_sibling_failure_vetoes_the_repeat(1, 0, false).await;
+    assert_sibling_failure_vetoes_the_repeat(1, 0, SiblingFailure::Busy).await;
 }
 
 /// The first failed leg's refused shortfall would be returned; the later leg's lost votes
 /// still veto the repeat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_does_not_repeat_beside_a_later_leg_with_lost_votes() {
-    assert_sibling_failure_vetoes_the_repeat(0, 1, true).await;
+    assert_sibling_failure_vetoes_the_repeat(0, 1, SiblingFailure::Lost).await;
 }
 
 /// A control: the earlier leg's lost votes decide, and that error never qualified.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_does_not_repeat_beside_an_earlier_leg_with_lost_votes() {
-    assert_sibling_failure_vetoes_the_repeat(1, 0, true).await;
+    assert_sibling_failure_vetoes_the_repeat(1, 0, SiblingFailure::Lost).await;
+}
+
+/// The first failed leg's refused shortfall is returned; the later leg's panicked worker, whose
+/// leg never reports an error of its own, still vetoes the repeat. An earlier panicked leg
+/// resumes its panic instead, as the leg fan-out's own tests show.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_does_not_repeat_beside_a_later_panicked_leg_worker() {
+    assert_sibling_failure_vetoes_the_repeat(0, 1, SiblingFailure::Panicked).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
