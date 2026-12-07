@@ -910,6 +910,165 @@ def compare_inventory_structure(
     return {"passed": not mismatches, "mismatches": mismatches}
 
 
+# Decision 2(i): the settlement carrier's shape. The harness records the carrier's encoded
+# lengths, fixed slots and signer counts in the restricted `carrier_shape` row; the public
+# block wire gives the carrier block's transaction count and each transaction's field lengths.
+CARRIER_SHAPE_SURFACE = "carrier_shape"
+BLOCK_WIRE_MAGIC = b"APSBLK1\0"
+NORITO_HEADER_MAGIC = b"NRT0"
+NORITO_HEADER_BYTES = 40
+
+
+def _leb128_at(data: bytes, offset: int, end: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    while True:
+        if offset >= end or shift > 63:
+            raise AuditInputError("block wire has a truncated or oversized length prefix")
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 0x7F) << shift
+        shift += 7
+        if byte < 0x80:
+            return value, offset
+
+
+def _norito_fields(data: bytes, start: int, end: int) -> list[tuple[int, int]]:
+    """Length-prefixed struct fields filling exactly `data[start:end]`."""
+
+    fields = []
+    offset = start
+    while offset < end:
+        length, body = _leb128_at(data, offset, end)
+        if body + length > end:
+            raise AuditInputError("block wire field escapes its record")
+        fields.append((body, length))
+        offset = body + length
+    return fields
+
+
+def carrier_block_wire_shape(path: Path) -> dict[str, Any]:
+    """Transaction count and per-transaction field lengths of the public carrier block."""
+
+    raw = _read_regular_file(path, "carrier block wire", DEFAULT_MAX_FILE_BYTES)
+    if len(raw) < 20 or raw[:8] != BLOCK_WIRE_MAGIC or int.from_bytes(raw[8:12], "little") != 1:
+        raise AuditInputError("carrier block wire has the wrong frame")
+    wire = raw[20:]
+    if len(wire) != int.from_bytes(raw[12:20], "little") or len(wire) < 1 + NORITO_HEADER_BYTES:
+        raise AuditInputError("carrier block wire frame length is false")
+    header = wire[1 : 1 + NORITO_HEADER_BYTES]
+    payload = wire[1 + NORITO_HEADER_BYTES :]
+    if header[:4] != NORITO_HEADER_MAGIC or int.from_bytes(header[23:31], "little") != len(payload):
+        raise AuditInputError("carrier block wire has a false Norito header")
+    top = _norito_fields(payload, 0, len(payload))
+    if len(top) != 4:
+        raise AuditInputError("carrier block is not a four-field signed block")
+    signatures_at, signatures_length = top[0]
+    if signatures_length < 8:
+        raise AuditInputError("carrier block signatures are truncated")
+    body_at, body_length = top[1]
+    body = _norito_fields(payload, body_at, body_at + body_length)
+    if len(body) < 2 or body[1][1] < 8:
+        raise AuditInputError("carrier block payload has no entrypoint list")
+    entry_at, entry_length = body[1]
+    entrypoint_count = int.from_bytes(payload[entry_at : entry_at + 8], "little")
+    entrypoints = _norito_fields(payload, entry_at + 8, entry_at + entry_length)
+    if len(entrypoints) != entrypoint_count:
+        raise AuditInputError("carrier block entrypoint count is false")
+    transactions = []
+    for at, length in entrypoints:
+        if length < 5 or payload[at : at + 4] != b"\0\0\0\0":
+            raise AuditInputError("carrier block entrypoint is not an external transaction")
+        transaction_length, transaction_at = _leb128_at(payload, at + 4, at + length)
+        if transaction_at + transaction_length != at + length:
+            raise AuditInputError("carrier block transaction does not fill its entrypoint")
+        fields = _norito_fields(payload, transaction_at, transaction_at + transaction_length)
+        nested = []
+        for field_at, field_length in fields:
+            try:
+                nested.append(
+                    [size for _at, size in _norito_fields(payload, field_at, field_at + field_length)]
+                )
+            except AuditInputError:
+                nested.append(None)
+        transactions.append(
+            {
+                "entrypoint_bytes": length,
+                "transaction_bytes": transaction_length,
+                "field_bytes": [size for _at, size in fields],
+                "nested_field_bytes": nested,
+            }
+        )
+    return {
+        "block_signature_count": int.from_bytes(
+            payload[signatures_at : signatures_at + 8], "little"
+        ),
+        "block_transaction_count": entrypoint_count,
+        "transactions": transactions,
+    }
+
+
+def _json_leaf_paths(value: Any, path: str = "$") -> dict[str, Any]:
+    if isinstance(value, dict):
+        leaves = {f"{path}": ("object", sorted(value))}
+        for key in sorted(value):
+            leaves.update(_json_leaf_paths(value[key], f"{path}.{key}"))
+        return leaves
+    if isinstance(value, list):
+        leaves = {f"{path}": ("list", len(value))}
+        for index, item in enumerate(value):
+            leaves.update(_json_leaf_paths(item, f"{path}[{index}]"))
+        return leaves
+    return {path: value}
+
+
+def _differing_paths(left: Any, right: Any) -> list[str]:
+    left_leaves = _json_leaf_paths(left)
+    right_leaves = _json_leaf_paths(right)
+    return sorted(
+        path
+        for path in set(left_leaves) | set(right_leaves)
+        if left_leaves.get(path) != right_leaves.get(path)
+    )
+
+
+def compare_carrier_shape(
+    left_record: bytes | None,
+    right_record: bytes | None,
+    left_wire: dict[str, Any],
+    right_wire: dict[str, Any],
+) -> dict[str, Any]:
+    """Decision 2(i): equal carrier encodings, slots, signer counts and block transaction count."""
+
+    mismatches: list[dict[str, Any]] = []
+    records = []
+    for side, raw in (("left", left_record), ("right", right_record)):
+        if raw is None:
+            mismatches.append({"part": "recorded", "side": side, "detail": "no carrier shape row"})
+            records.append(None)
+            continue
+        record = _strict_json_loads(raw, f"{side} carrier shape")
+        if not isinstance(record, dict) or record.get("version") != 1:
+            raise AuditInputError(f"{side} carrier shape has an unsupported layout")
+        records.append(record)
+    if records[0] is not None and records[1] is not None:
+        differing = _differing_paths(records[0], records[1])
+        if differing:
+            mismatches.append({"part": "recorded", "fields": differing})
+    differing = _differing_paths(left_wire, right_wire)
+    if differing:
+        mismatches.append({"part": "block_wire", "fields": differing})
+    for side, record, wire in (
+        ("left", records[0], left_wire),
+        ("right", records[1], right_wire),
+    ):
+        if record is not None and record.get("block_transaction_count") != wire[
+            "block_transaction_count"
+        ]:
+            mismatches.append({"part": "consistency", "side": side})
+    return {"passed": not mismatches, "block_wire": left_wire, "mismatches": mismatches}
+
+
 # Decision 2(iii): the four settlement subtrees of every snapshot generation, decoded by an
 # explicit schema. Strings compare by UTF-8 length, integers by decimal length, fixed-width
 # byte arrays by element count, lists by count; anything outside the schema fails.
@@ -1321,7 +1480,7 @@ def compare_paired_structure(left: Path, right: Path) -> dict[str, Any]:
     comparisons a raw byte-size rule cannot make, each with its own verdict.
     """
 
-    surfaces = frozenset({STORAGE_INVENTORY_SURFACE})
+    surfaces = frozenset({STORAGE_INVENTORY_SURFACE, CARRIER_SHAPE_SURFACE})
     left_rows = _restricted_rows(left, surfaces)
     right_rows = _restricted_rows(right, surfaces)
 
@@ -1354,7 +1513,17 @@ def compare_paired_structure(left: Path, right: Path) -> dict[str, Any]:
         snapshots(left, left_inventories, "left"),
         snapshots(right, right_inventories, "right"),
     )
-    checks = {"inventory_structure": inventory, "settlement_state_structure": settlement}
+    carrier = compare_carrier_shape(
+        left_rows.get((CARRIER_SHAPE_SURFACE, "carrier-shape.json")),
+        right_rows.get((CARRIER_SHAPE_SURFACE, "carrier-shape.json")),
+        carrier_block_wire_shape(left / "block-wire.bin"),
+        carrier_block_wire_shape(right / "block-wire.bin"),
+    )
+    checks = {
+        "carrier_shape": carrier,
+        "inventory_structure": inventory,
+        "settlement_state_structure": settlement,
+    }
     return {
         "version": STRUCTURE_REPORT_VERSION,
         "passed": all(check["passed"] for check in checks.values()),

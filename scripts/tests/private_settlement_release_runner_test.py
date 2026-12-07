@@ -278,6 +278,39 @@ def _write_restricted_archive(
     return {surface: _source_binding(sources) for surface, sources in grouped.items()}
 
 
+def _carrier_shape(participants: int = 3) -> dict[str, Any]:
+    """One canonical carrier-shape record (decision 2(i))."""
+
+    return {
+        "version": MODULE.LEAKAGE_CARRIER_SHAPE_VERSION,
+        "block_transaction_count": 1,
+        "transaction_encoded_bytes": 11_422,
+        "instruction_encoded_bytes": [11_057],
+        "bundle": {
+            "encoded_bytes": 11_000,
+            "manifest_encoded_bytes": 1_500,
+            "authority_catalog_encoded_bytes": 1_300,
+            "legs": [
+                {
+                    "delta_encoded_bytes": 1_900,
+                    "nullifier_slots": 2,
+                    "output_commitment_slots": 3,
+                    "encrypted_output_encoded_bytes": [260, 260, 260],
+                    "prepare_encoded_bytes": 700,
+                    "commit_encoded_bytes": 700,
+                    "prepare_signers": 3,
+                    "commit_signers": 3,
+                }
+                for _ in range(participants)
+            ],
+        },
+    }
+
+
+def _carrier_shape_document(shape: dict[str, Any] | None = None) -> bytes:
+    return json.dumps(_carrier_shape() if shape is None else shape, sort_keys=True).encode()
+
+
 _STORAGE_PRESENT_ROOTS = {
     "kura": "storage",
     "snapshot": "storage/snapshot",
@@ -646,6 +679,7 @@ def leakage_payload(job: dict[str, Any], evidence: Path) -> dict[str, Any]:
         ("atomicity_observation", f"peer-{index:03}.json", _atomicity_evidence(index, 3))
         for index in range(peer_count)
     )
+    restricted_rows.append(("carrier_shape", "carrier-shape.json", _carrier_shape_document()))
     restricted_path = evidence / MODULE.SURFACE_FILES["restricted_audit_source"]
     source_groups = _write_restricted_archive(restricted_path, restricted_rows)
     artifacts = []
@@ -3360,6 +3394,49 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
             source = Path(temporary)
             with self.assertRaisesRegex(MODULE.RunnerError, "outside"):
                 MODULE.require_external_output(source / "evidence", source)
+
+
+class LeakageCarrierShapeTests(unittest.TestCase):
+    """The restricted carrier-shape record is replayed strictly."""
+
+    def validate(self, document: bytes, path: str = "carrier-shape.json") -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "restricted.bin"
+            _write_restricted_archive(archive, [("carrier_shape", path, document)])
+            groups = MODULE._validate_restricted_leakage_source_archive(archive)
+            return MODULE._validate_leakage_carrier_shape(
+                archive, groups["carrier_shape"]["rows"], 3
+            )
+
+    def test_canonical_shape_replays(self) -> None:
+        self.assertEqual(self.validate(_carrier_shape_document()), _carrier_shape())
+
+    def test_false_or_extended_shapes_are_rejected(self) -> None:
+        def mutated(change: Any) -> bytes:
+            shape = _carrier_shape()
+            change(shape)
+            return _carrier_shape_document(shape)
+
+        cases = {
+            "participant leg": mutated(lambda shape: shape["bundle"]["legs"].pop()),
+            "must be an integer": mutated(
+                lambda shape: shape.update(block_transaction_count=True)
+            ),
+            "unknown=['fee']": mutated(lambda shape: shape.update(fee=1)),
+            "output slots": mutated(
+                lambda shape: shape["bundle"]["legs"][0]["encrypted_output_encoded_bytes"].pop()
+            ),
+            "one carrier instruction": mutated(
+                lambda shape: shape["instruction_encoded_bytes"].append(1)
+            ),
+        }
+        for message, document in cases.items():
+            with self.subTest(message=message):
+                with self.assertRaises(MODULE.RunnerError) as raised:
+                    self.validate(document)
+                self.assertIn(message, str(raised.exception))
+        with self.assertRaisesRegex(MODULE.RunnerError, "path is non-canonical"):
+            self.validate(_carrier_shape_document(), "shape.json")
 
 
 class LeakageStorageSchemaV2Tests(unittest.TestCase):

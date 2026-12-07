@@ -4927,6 +4927,86 @@ def derive_leakage_nonpacket_counts(evidence_dir: Path) -> dict[str, int]:
     }
 
 
+LEAKAGE_CARRIER_SHAPE_VERSION = 1
+LEAKAGE_CARRIER_SHAPE_LEG_FIELDS = (
+    "delta_encoded_bytes",
+    "nullifier_slots",
+    "output_commitment_slots",
+    "encrypted_output_encoded_bytes",
+    "prepare_encoded_bytes",
+    "commit_encoded_bytes",
+    "prepare_signers",
+    "commit_signers",
+)
+
+
+def _validate_leakage_carrier_shape(
+    archive: Path, rows: Sequence[Mapping[str, Any]], participants: int
+) -> dict[str, Any]:
+    """Validate the restricted carrier-shape record (decision 2(i)) and return it."""
+
+    if [row["relative_path"] for row in rows] != ["carrier-shape.json"]:
+        raise RunnerError("restricted carrier shape path is non-canonical")
+    label = "carrier shape"
+    try:
+        text = _read_restricted_archive_row(archive, rows[0]).decode("utf-8")
+    except UnicodeError as error:
+        raise RunnerError(f"{label} is not UTF-8") from error
+    document = exact_fields(
+        strict_json_loads(text, label),
+        {
+            "version",
+            "block_transaction_count",
+            "transaction_encoded_bytes",
+            "instruction_encoded_bytes",
+            "bundle",
+        },
+        label,
+    )
+    if bounded_integer(document["version"], 1, 1_000, f"{label}.version") != (
+        LEAKAGE_CARRIER_SHAPE_VERSION
+    ):
+        raise RunnerError(f"{label} has an unsupported version")
+    bound = leakage_audit.DEFAULT_MAX_FILE_BYTES
+    bounded_integer(
+        document["block_transaction_count"], 1, MAX_OBSERVATION_COUNT, f"{label}.block_transaction_count"
+    )
+    bounded_integer(document["transaction_encoded_bytes"], 1, bound, f"{label}.transaction_encoded_bytes")
+    instructions = document["instruction_encoded_bytes"]
+    if not isinstance(instructions, list) or len(instructions) != 1:
+        raise RunnerError(f"{label} must describe exactly the one carrier instruction")
+    bounded_integer(instructions[0], 1, bound, f"{label}.instruction_encoded_bytes[0]")
+    bundle = exact_fields(
+        document["bundle"],
+        {"encoded_bytes", "manifest_encoded_bytes", "authority_catalog_encoded_bytes", "legs"},
+        f"{label}.bundle",
+    )
+    for field in ("encoded_bytes", "manifest_encoded_bytes", "authority_catalog_encoded_bytes"):
+        bounded_integer(bundle[field], 1, bound, f"{label}.bundle.{field}")
+    legs = bundle["legs"]
+    if not isinstance(legs, list) or len(legs) != participants:
+        raise RunnerError(f"{label} does not describe every participant leg")
+    for index, item in enumerate(legs):
+        leg_label = f"{label}.bundle.legs[{index}]"
+        leg = exact_fields(item, set(LEAKAGE_CARRIER_SHAPE_LEG_FIELDS), leg_label)
+        for field in (
+            "delta_encoded_bytes",
+            "prepare_encoded_bytes",
+            "commit_encoded_bytes",
+        ):
+            bounded_integer(leg[field], 1, bound, f"{leg_label}.{field}")
+        for field in ("nullifier_slots", "output_commitment_slots"):
+            bounded_integer(leg[field], 0, MAX_OBSERVATION_COUNT, f"{leg_label}.{field}")
+        for field in ("prepare_signers", "commit_signers"):
+            bounded_integer(leg[field], 1, 4, f"{leg_label}.{field}")
+        outputs = leg["encrypted_output_encoded_bytes"]
+        if not isinstance(outputs, list) or len(outputs) != leg["output_commitment_slots"]:
+            raise RunnerError(f"{leg_label} encrypted outputs do not follow its output slots")
+        for position, size in enumerate(outputs):
+            bounded_integer(size, 1, bound, f"{leg_label}.encrypted_output_encoded_bytes[{position}]")
+    return document
+
+
 def _validate_retained_nonpacket_source_rows(
     evidence_dir: Path,
     archive: Path,
@@ -5314,6 +5394,7 @@ def validate_leakage_response(
         "coordinator_log",
         "storage_inventory",
         "atomicity_observation",
+        "carrier_shape",
     }
     if set(restricted_groups) != required_restricted_groups:
         raise RunnerError("restricted leakage source archive has an incomplete source inventory")
@@ -5353,6 +5434,11 @@ def validate_leakage_response(
         restricted_groups,
         PRIMARY_PARTICIPANTS,
         peer_count,
+    )
+    _validate_leakage_carrier_shape(
+        restricted_source,
+        restricted_groups["carrier_shape"]["rows"],
+        PRIMARY_PARTICIPANTS,
     )
     _validate_retained_nonpacket_source_rows(
         evidence_dir, restricted_source, restricted_groups

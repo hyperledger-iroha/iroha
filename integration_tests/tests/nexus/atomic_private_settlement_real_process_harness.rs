@@ -4967,6 +4967,71 @@ fn leakage_json_records(records: Vec<HarnessJsonValue>) -> Result<Vec<u8>> {
     }))
 }
 
+/// Encoded length, fixed slots and signer counts of one carrier leg.
+#[derive(Clone, Debug, PartialEq, Eq, norito::JsonSerialize)]
+struct LeakageCarrierLegShapeV1 {
+    delta_encoded_bytes: usize,
+    nullifier_slots: usize,
+    output_commitment_slots: usize,
+    encrypted_output_encoded_bytes: Vec<usize>,
+    prepare_encoded_bytes: usize,
+    commit_encoded_bytes: usize,
+    prepare_signers: u32,
+    commit_signers: u32,
+}
+
+/// Encoded lengths of one carrier's committee-certified bundle.
+#[derive(Clone, Debug, PartialEq, Eq, norito::JsonSerialize)]
+struct LeakageCarrierBundleShapeV1 {
+    encoded_bytes: usize,
+    manifest_encoded_bytes: usize,
+    authority_catalog_encoded_bytes: usize,
+    legs: Vec<LeakageCarrierLegShapeV1>,
+}
+
+/// The restricted `carrier_shape` record (decision 2(i)): at matched public parameters the
+/// carrier's encoded lengths, field and slot lengths, signer counts and the carrier block's
+/// transaction count must be equal across a left/right pair.
+#[derive(Clone, Debug, PartialEq, Eq, norito::JsonSerialize)]
+struct LeakageCarrierShapeV1 {
+    version: u32,
+    block_transaction_count: usize,
+    transaction_encoded_bytes: usize,
+    instruction_encoded_bytes: Vec<usize>,
+    bundle: LeakageCarrierBundleShapeV1,
+}
+
+/// The bare Norito lengths of a carrier bundle and of each part of it.
+fn leakage_carrier_bundle_shape(
+    bundle: &PrivateSettlementCommitBundleV1,
+) -> LeakageCarrierBundleShapeV1 {
+    use norito::codec::Encode as _;
+    LeakageCarrierBundleShapeV1 {
+        encoded_bytes: bundle.encoded_len(),
+        manifest_encoded_bytes: bundle.manifest.encoded_len(),
+        authority_catalog_encoded_bytes: bundle.authority_catalog.encoded_len(),
+        legs: bundle
+            .legs
+            .iter()
+            .map(|leg| LeakageCarrierLegShapeV1 {
+                delta_encoded_bytes: leg.delta.encoded_len(),
+                nullifier_slots: leg.delta.nullifiers.len(),
+                output_commitment_slots: leg.delta.output_commitments.len(),
+                encrypted_output_encoded_bytes: leg
+                    .delta
+                    .encrypted_outputs
+                    .iter()
+                    .map(|output| output.encoded_len())
+                    .collect(),
+                prepare_encoded_bytes: leg.prepare.encoded_len(),
+                commit_encoded_bytes: leg.commit.encoded_len(),
+                prepare_signers: leg.prepare.signers_bitmap.count_ones(),
+                commit_signers: leg.commit.signers_bitmap.count_ones(),
+            })
+            .collect(),
+    }
+}
+
 fn leakage_block_wire(block: &iroha::data_model::block::SignedBlock) -> Result<Vec<u8>> {
     let wire = block
         .encode_wire()
@@ -12588,12 +12653,17 @@ fn run_real_process_leakage_campaign(
             commit,
         })
         .collect();
-    let carrier = FinalizeAtomicPrivateSettlementV1::new(PrivateSettlementCommitBundleV1 {
+    let bundle = PrivateSettlementCommitBundleV1 {
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         manifest: final_manifest.clone(),
         authority_catalog: barrier.authority_catalog.clone(),
         legs,
-    });
+    };
+    let bundle_shape = leakage_carrier_bundle_shape(&bundle);
+    let instruction_encoded_bytes = bundle
+        .canonical_carrier_bytes_len()
+        .map_err(|error| eyre!("measure the leakage carrier instruction: {error}"))?;
+    let carrier = FinalizeAtomicPrivateSettlementV1::new(bundle);
     let transaction = {
         let account = sponsor.account_client();
         account
@@ -12606,6 +12676,7 @@ fn run_real_process_leakage_campaign(
     }
     .wrap_err("build integration-test transaction")?;
     let entrypoint_hash = transaction.hash_as_entrypoint();
+    let transaction_encoded_bytes = norito::codec::Encode::encoded_len(&transaction);
     let submit = PrivateSettlementBundleSubmitRequestV1 {
         transaction: transaction.clone(),
     };
@@ -12682,6 +12753,13 @@ fn run_real_process_leakage_campaign(
     // `network.client()` (the sponsor) is the first process's client.
     let carrier_block = leakage_carrier_block(process_peer(&network, 0), entrypoint_hash)?;
     let block_wire = leakage_block_wire(&carrier_block)?;
+    let carrier_shape = canonical_harness_json_bytes(&LeakageCarrierShapeV1 {
+        version: 1,
+        block_transaction_count: carrier_block.external_entrypoint_count(),
+        transaction_encoded_bytes,
+        instruction_encoded_bytes: vec![instruction_encoded_bytes],
+        bundle: bundle_shape,
+    })?;
     let (query_records, query_sources) =
         leakage_query_records(&network, final_manifest.bundle_id, &receipt)?;
     let (telemetry_records, telemetry_sources) = leakage_telemetry_records(&network, &runtime)?;
@@ -12870,6 +12948,11 @@ fn run_real_process_leakage_campaign(
             bytes: row.bytes,
         });
     }
+    restricted_sources.push(LeakageRestrictedSourceRefV2 {
+        surface: "carrier_shape",
+        relative_path: "carrier-shape.json".to_owned(),
+        bytes: &carrier_shape,
+    });
     for (surface, sources) in [
         ("storage_inventory", &storage_inventories),
         ("atomicity_observation", &atomicity_observation_sources),
@@ -15951,6 +16034,81 @@ fn leakage_storage_refuses_external_and_mixed_hard_links() {
         format!("{failure:#}").contains("both key material and exportable content"),
         "{failure:#}"
     );
+}
+
+#[test]
+fn leakage_carrier_shape_record_has_exactly_the_replayed_fields() {
+    let leg = LeakageCarrierLegShapeV1 {
+        delta_encoded_bytes: 1_500,
+        nullifier_slots: 2,
+        output_commitment_slots: 3,
+        encrypted_output_encoded_bytes: vec![400, 400, 400],
+        prepare_encoded_bytes: 300,
+        commit_encoded_bytes: 300,
+        prepare_signers: 3,
+        commit_signers: 3,
+    };
+    let record = canonical_harness_json_bytes(&LeakageCarrierShapeV1 {
+        version: 1,
+        block_transaction_count: 1,
+        transaction_encoded_bytes: 11_422,
+        instruction_encoded_bytes: vec![11_000],
+        bundle: LeakageCarrierBundleShapeV1 {
+            encoded_bytes: 10_900,
+            manifest_encoded_bytes: 2_000,
+            authority_catalog_encoded_bytes: 900,
+            legs: vec![leg.clone(), leg],
+        },
+    })
+    .unwrap();
+    let value: HarnessJsonValue =
+        norito::json::from_slice(&record).expect("carrier shape record is JSON");
+    fn keys(value: &HarnessJsonValue) -> BTreeSet<&str> {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+    // `scripts/private_settlement_release_runner.py::_validate_leakage_carrier_shape`.
+    assert_eq!(
+        keys(&value),
+        BTreeSet::from([
+            "version",
+            "block_transaction_count",
+            "transaction_encoded_bytes",
+            "instruction_encoded_bytes",
+            "bundle",
+        ])
+    );
+    let bundle = &value.as_object().unwrap()["bundle"];
+    assert_eq!(
+        keys(bundle),
+        BTreeSet::from([
+            "encoded_bytes",
+            "manifest_encoded_bytes",
+            "authority_catalog_encoded_bytes",
+            "legs",
+        ])
+    );
+    let legs = bundle.as_object().unwrap()["legs"].as_array().unwrap();
+    assert_eq!(legs.len(), 2);
+    for leg in legs {
+        assert_eq!(
+            keys(leg),
+            BTreeSet::from([
+                "delta_encoded_bytes",
+                "nullifier_slots",
+                "output_commitment_slots",
+                "encrypted_output_encoded_bytes",
+                "prepare_encoded_bytes",
+                "commit_encoded_bytes",
+                "prepare_signers",
+                "commit_signers",
+            ])
+        );
+    }
 }
 
 #[test]
