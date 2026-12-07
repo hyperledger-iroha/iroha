@@ -6,6 +6,7 @@ import base64
 import hashlib
 import importlib.util
 import json
+import re
 import struct
 import sys
 import tempfile
@@ -493,18 +494,20 @@ def _inventory_file(
     }
 
 
-def _inventory_document(lane: str, extra: list[dict[str, object]] | None = None) -> bytes:
+def _inventory_document(
+    lane: str, extra: list[dict[str, object]] | None = None, kura_root: str = "storage"
+) -> bytes:
     files = [
         _inventory_file(
             "kura", f"lanes/{lane}/00000000000000000003.frame",
-            f"storage/lanes/{lane}/00000000000000000003.frame", "lane_frame", b"frame",
+            f"{kura_root}/lanes/{lane}/00000000000000000003.frame", "lane_frame", b"frame",
         ),
         _inventory_file(
-            "kura", f"lanes/{lane}/.custody.lock", f"storage/lanes/{lane}/.custody.lock",
+            "kura", f"lanes/{lane}/.custody.lock", f"{kura_root}/lanes/{lane}/.custody.lock",
             "lane_frame_custody_lock", b"",
         ),
         _inventory_file(
-            "sccp_keeper_key", "keeper.key", "storage/sccp/keeper-key/keeper.key",
+            "sccp_keeper_key", "keeper.key", f"{kura_root}/sccp/keeper-key/keeper.key",
             "sccp_keeper_key", b"key", "secret",
         ),
     ] + (extra or [])
@@ -515,7 +518,11 @@ def _inventory_document(lane: str, extra: list[dict[str, object]] | None = None)
             "participant_committee_member": False,
             "roots": [
                 {"id": "kura", "config_key": "kura.store_dir", "kind": "directory",
-                 "path": "storage", "present": True},
+                 "path": kura_root, "present": True},
+                {"id": "sumeragi_records", "config_key": "sumeragi.records_dir",
+                 "kind": "directory", "path": "storage-sumeragi-records", "present": True},
+                {"id": "sccp_keeper_key", "config_key": "sccp.keeper.key_dir",
+                 "kind": "directory", "path": f"{kura_root}/sccp/keeper-key", "present": True},
             ],
             "files": files,
             "components": [
@@ -596,6 +603,61 @@ class PairedStructureTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(MODULE.AuditInputError, "declared fields"):
                 MODULE.compare_paired_structure(left, right)
+
+
+def _safety_record(directory: str, basename: str) -> dict[str, object]:
+    return _inventory_file(
+        "sumeragi_records", f"{directory}/{basename}.record",
+        f"storage-sumeragi-records/{directory}/{basename}.record", "sumeragi_safety_record",
+        b"record",
+    )
+
+
+class InventoryNameGroupingTests(unittest.TestCase):
+    """CX1u: equal digest names and their grouping compare up to one consistent renaming."""
+
+    directories = [f"{index:02x}" * 32 for index in (1, 2, 3, 4)]
+    shared = "ee" * 32
+
+    def document(self, basenames: list[str], kura_root: str = "storage") -> bytes:
+        records = [
+            _safety_record(directory, basename)
+            for directory, basename in zip(self.directories, basenames)
+        ]
+        return _inventory_document("ab" * 32, records, kura_root)
+
+    @staticmethod
+    def compare(left: bytes, right: bytes) -> dict[str, object]:
+        return MODULE.compare_inventory_structure(
+            {"peer-000.json": left}, {"peer-000.json": right}
+        )
+
+    def test_one_more_distinct_basename_fails(self) -> None:
+        # The real inventories hold four safety records sharing one basename; changing one
+        # basename to another valid digest keeps every count and width but adds a name.
+        left = self.document([self.shared] * 4)
+        right = self.document([self.shared] * 3 + ["ef" * 32])
+        report = self.compare(left, right)
+        self.assertFalse(report["passed"], report)
+
+    def test_consistent_relabeling_passes(self) -> None:
+        left = self.document([self.shared] * 4)
+        right = re.sub(
+            r"[0-9a-f]{64}",
+            lambda match: hashlib.sha256(match.group(0).encode()).hexdigest(),
+            left.decode(),
+        ).encode()
+        self.assertNotEqual(left, right)
+        report = self.compare(left, right)
+        self.assertEqual(report, {"passed": True, "mismatches": []})
+
+    def test_configured_root_paths_compare_literally(self) -> None:
+        # A configured root string is not a writer-defined digest slot.
+        left = self.document([self.shared] * 4, "storage-" + "aa" * 32)
+        right = self.document([self.shared] * 4, "storage-" + "bb" * 32)
+        report = self.compare(left, right)
+        self.assertFalse(report["passed"], report)
+        self.assertIn("roots", [item["part"] for item in report["mismatches"]])
 
 
 
