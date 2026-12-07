@@ -13210,7 +13210,7 @@
     "family": "rust",
     "path": "crates/iroha/src/client/private_settlement/leg_fanout.rs",
     "product": "atomic_settlement",
-    "symbols": ["collect_private_settlement_leg_results_v1", "collect_private_settlement_legs_v1"]
+    "symbols": ["collect_private_settlement_leg_results_observed_v1", "collect_private_settlement_leg_results_v1", "collect_private_settlement_legs_v1"]
    },
    {
     "family": "rust",
