@@ -6941,8 +6941,11 @@ fn classify_route_loss_request(
 /// Classify one raw HTTP response to the harness's own authenticated vote request.
 ///
 /// The public code is read, as the SDK's availability client reads it, from a
-/// single `x-iroha-reject-code` header or from the `code` field of a bounded JSON
-/// body; when both are present they must agree.
+/// single `x-iroha-reject-code` header or from the `code` field of a JSON body;
+/// when both are present they must agree. A refusal body longer than
+/// `ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES`, or a JSON body that does not parse or whose
+/// `code` is not a string, fails: such a body could carry a conflicting code that
+/// was never checked, so a matching header alone does not identify the refusal.
 fn classify_route_loss_http_response(
     status: u16,
     reject_code_headers: &[&str],
@@ -6952,6 +6955,10 @@ fn classify_route_loss_http_response(
     if status == 200 {
         return Ok(RouteLossResponseV1::Passed);
     }
+    ensure!(
+        body.len() <= ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES,
+        "route-loss refusal body exceeds {ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES} bytes"
+    );
     ensure!(
         reject_code_headers.len() <= 1,
         "route-loss refusal carries {} reject-code headers",
@@ -6964,10 +6971,17 @@ fn classify_route_loss_http_response(
             .next()
             .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
     });
-    let body_code = if is_json && body.len() <= ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES {
-        norito::json::from_slice::<HarnessJsonValue>(body)
-            .ok()
-            .and_then(|value| value.get("code")?.as_str().map(str::to_owned))
+    let body_code = if is_json {
+        let value = norito::json::from_slice::<HarnessJsonValue>(body)
+            .map_err(|error| eyre!("route-loss refusal JSON body does not parse: {error}"))?;
+        match value.get("code") {
+            None => None,
+            Some(code) => Some(
+                code.as_str()
+                    .ok_or_else(|| eyre!("route-loss refusal JSON code is not a string"))?
+                    .to_owned(),
+            ),
+        }
     } else {
         None
     };
@@ -6981,6 +6995,15 @@ fn classify_route_loss_http_response(
         status,
         public_code: body_code.or(header_code),
     })
+}
+
+/// Append one response chunk to a refusal body, copying at most one byte beyond
+/// `ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES`. Returns `true` once the body is over the bound,
+/// which the classifier then refuses.
+fn append_bounded_route_loss_body(body: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    let room = (ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES + 1).saturating_sub(body.len());
+    body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    body.len() > ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES
 }
 
 /// A request nonce in the SDK's shape (12 bytes, unpadded base64url), unique within
@@ -7135,8 +7158,7 @@ fn send_route_loss_vote_probe(
             .await
             .wrap_err("read the route-loss probe response")?
         {
-            body.extend_from_slice(&chunk);
-            if body.len() > ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES {
+            if append_bounded_route_loss_body(&mut body, &chunk) {
                 break;
             }
         }
@@ -12020,13 +12042,59 @@ fn route_loss_http_probe_keeps_status_and_public_code() {
     );
     let mut oversized = loss_body.to_vec();
     oversized.resize(ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES + 1, b' ');
-    assert_eq!(
-        classify_route_loss_http_response(503, &[], Some("application/json"), &oversized).unwrap(),
-        RouteLossResponseV1::Refused {
-            status: 503,
-            public_code: None
-        }
+    assert!(
+        classify_route_loss_http_response(503, &[], Some("application/json"), &oversized).is_err()
     );
+    // A matching header must not stand in for an oversized body that carries another code.
+    let mut oversized_conflict =
+        br#"{"code":"private_settlement_control_invalid","message":""#.to_vec();
+    oversized_conflict.resize(ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES + 1, b'x');
+    oversized_conflict.extend_from_slice(br#""}"#);
+    assert!(
+        classify_route_loss_http_response(
+            503,
+            &[ROUTE_CONTROLLED_LOSS_CODE],
+            Some("application/json"),
+            &oversized_conflict
+        )
+        .is_err()
+    );
+    assert!(
+        classify_route_loss_http_response(
+            503,
+            &[ROUTE_CONTROLLED_LOSS_CODE],
+            Some("text/plain"),
+            &oversized_conflict
+        )
+        .is_err()
+    );
+    // Nor for a JSON body that does not parse or whose code is not a string.
+    assert!(
+        classify_route_loss_http_response(
+            503,
+            &[ROUTE_CONTROLLED_LOSS_CODE],
+            Some("application/json"),
+            br#"{"code":"private_settlement_control_invalid""#
+        )
+        .is_err()
+    );
+    assert!(
+        classify_route_loss_http_response(
+            503,
+            &[ROUTE_CONTROLLED_LOSS_CODE],
+            Some("application/json"),
+            br#"{"code":7}"#
+        )
+        .is_err()
+    );
+    let mut body = Vec::new();
+    assert!(!append_bounded_route_loss_body(&mut body, &[b'a'; 4000]));
+    assert!(!append_bounded_route_loss_body(&mut body, &[b'b'; 96]));
+    assert_eq!(body.len(), ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES);
+    assert!(append_bounded_route_loss_body(&mut body, &[b'c'; 1 << 20]));
+    assert_eq!(body.len(), ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES + 1);
+    assert!(append_bounded_route_loss_body(&mut body, b"d"));
+    assert_eq!(body.len(), ROUTE_LOSS_REFUSAL_BODY_MAX_BYTES + 1);
     let first = route_loss_probe_nonce().unwrap();
     let second = route_loss_probe_nonce().unwrap();
     assert_eq!(first.len(), 16);
