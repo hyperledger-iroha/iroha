@@ -2081,13 +2081,15 @@ At the measured revision `447cb721aa` neither real-process harness could
 produce a passing run. They had the defects below. Each except the last was
 repaired in harness code alone; the last is open. No validator, SDK, Torii or
 core source changed. The repairs corrected several expected outcomes and added
-checks, and three of them changed what the harness accepts or exercises: the
-repair of defect 6 deliberately waits for the replicated registration before
-requesting Commit votes, the repair of defect 9 replaced the mandatory refusal
-of an exact retry with the acknowledgement checks, and the repair of defect 10
-replaced one-shot startup readiness with a bounded retry of named transient
-responses. An independent review found no changed settlement predicate and no
-loosened quorum threshold:
+checks, and several of them changed what the harness accepts or exercises. For
+example, the repair of defect 6 deliberately waits for the replicated
+registration before requesting Commit votes, the repair of defect 9 replaced
+the mandatory refusal of an exact retry with the acknowledgement checks, and
+the repair of defect 10 replaced one-shot startup readiness with a bounded
+retry of named transient responses; the repair of defect 5 also changed which
+Commit signer bitmaps pass, and the repair of defect 11 changed where the
+carrier block evidence is read. An independent review found no changed
+settlement predicate and no loosened quorum threshold:
 
 1. The parent created the coordinator runtime root below the default macOS
    TMPDIR, whose `/var` prefix is a symlink to `/private/var`, and the
@@ -2143,23 +2145,39 @@ Defects 6-8 were found by three fault runs and defects 9-13 by five `left`
 leakage runs of the partly repaired harness, each run stopping at one defect.
 
 The independent review of these repairs found that the repair of defect 3
-still accepted any HTTP 503 from the Prepare and Commit vote clients, which
-discard the response body. The route controller counts a drop before it
-publishes its acknowledgement, and an acknowledgement I/O failure returns
-`private_settlement_control_invalid`, also with HTTP 503, while the counts that
-later requests publish still match. The harness now sends each configured
-refusal request itself, with the sponsor's canonical request signature over the
-same body the SDK vote client sends, and keeps each refusal's HTTP status and
-public error code. Each route-loss trial must refuse exactly ordinals 1 through
-its configured count with HTTP 503 and `private_settlement_controlled_loss`,
-and every later request, sent by the SDK client, must succeed; the controller
-counts are still checked independently, and a test supplying the right counts
-with a wrong code fails. Following the same review, every fault trial's balance
-from before its registration to after finalization must fall by exactly its
-carrier fees (two, or three in the restart trial) in addition to the
-per-window checks, the leakage needles include the printable canonical
-hexadecimal account string, and each startup readiness status request is
-bounded by the remaining startup budget.
+still accepted a generic status-only HTTP 503 from the vote client, which
+discards the response body; it already rejected typed admission errors. The
+route controller counts a drop before it publishes its acknowledgement, and an
+acknowledgement I/O failure returns `private_settlement_control_invalid`, also
+with HTTP 503, while the counts that later requests publish still match. The
+route-loss trials now send their requests on three paths:
+
+- The restricted DA trial sends every ordinal with the SDK share client, which
+  keeps Torii's HTTP status and public error code.
+- The Prepare and Commit trials send each expected refusal ordinal with the
+  harness's own probe, which carries the sponsor's canonical request signature
+  over the same body the SDK vote client sends and keeps each refusal's HTTP
+  status and public error code. The probe fails on a refusal body over 4,096
+  bytes, a JSON body that does not parse or a JSON code that is not a string,
+  so a matching reject-code header cannot stand in for an unread body.
+- Their later ordinals and the healing request are sent by the SDK vote
+  clients, which verify the returned vote.
+
+Each route-loss trial must refuse exactly ordinals 1 through its configured
+count with HTTP 503 and `private_settlement_controlled_loss`, and every later
+request must succeed; the controller counts are still checked independently,
+and a test supplying the right counts with a wrong code fails. The networks run
+after this repair therefore verify Torii's vote refusal codes and the SDK's
+subsequent success, not how the SDK vote methods handle those refusals. Only
+the four earlier networks exercised the stock SDK vote failure path under
+injected loss, and that path accepted a generic status-only HTTP 503. Neither
+design injects loss into the wallet's fan-out to several committee members.
+Following the same review, every fault trial's balance from before its first
+Prepare registration to after finalization must fall by exactly its net carrier
+fees (two, or three in the restart trial) in addition to the per-window checks,
+the leakage needles include the printable canonical hexadecimal account string,
+and each startup readiness status request is bounded by the remaining startup
+budget.
 
 Repaired-harness runs on 2026-12-06 (UTC). The test executable was rebuilt in
 release mode, with the measured build's features, from `447cb721aa` plus the
@@ -2189,19 +2207,22 @@ without an override; every test network lived below it.
 
 - Fault harness, N=3, after the review repairs: two more fresh networks, seeds
   4 and 5, passed all thirteen trials, 26 trials in all, with a test executable
-  rebuilt from `447cb721aa` plus every harness repair above. In each network
-  the share, Prepare-vote and Commit-vote route-loss trials refused exactly
-  ordinals 1 through 1, 2 or 4 of their 20 requests, each refusal with HTTP 503
-  and public code `private_settlement_controlled_loss` (21 refusals per
-  network), every later request succeeded, and the controller counts matched.
-  The restart bitmaps again named exactly the three running validators of each
-  committee, every trial's whole-trial carrier fee check passed, and the two
-  networks reported 0 partial-visible, 0 partial-spendable and 0 aborted
-  private state changes over 44,294 and 29,621 continuous atomicity checks,
-  with empty crash-recovery lists. Not counted: a seed-4 run that stopped on a
-  defect of the new refusal request (it built header names in a form that
-  panics on Torii's mixed-case names) before its first vote refusal, and a
-  seed-5 run during which the host slept.
+  rebuilt from `447cb721aa` plus every harness repair above except the probe's
+  failure on an oversized or unparsed refusal body, which was added after these
+  runs. In each network the share, Prepare-vote and Commit-vote route-loss
+  trials refused exactly ordinals 1 through 1, 2 or 4 of their 20 requests,
+  each refusal with HTTP 503 and public code
+  `private_settlement_controlled_loss` (21 refusals per network), every later
+  request succeeded, and the controller counts matched. The restart bitmaps
+  again named exactly the three running validators of each committee, every
+  trial's net carrier fees from its first Prepare registration through
+  finalization matched exactly, and the two networks reported 0
+  partial-visible, 0 partial-spendable and 0 aborted private state changes over
+  44,294 and 29,621 continuous atomicity checks, with empty crash-recovery
+  lists. Not counted: a seed-4 run that stopped on a defect of the new refusal
+  request (it built header names in a form that panics on Torii's mixed-case
+  names) before its first vote refusal, and a seed-5 run during which the host
+  slept.
 
 - Leakage harness, N=3: no run passed. The furthest `left` run scanned seven
   non-packet source classes (carrier block wire, carrier event, receipt
