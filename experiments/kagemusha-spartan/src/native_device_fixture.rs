@@ -975,6 +975,250 @@ mod tests {
         two_wallet_round_trip(Flow::Plain);
     }
 
+    /// Public test vectors for a service that verifies offline exchange reports
+    /// (`ExchangeReportVerifier`): the first leg of the two-wallet round trip,
+    /// with A enrolled for the release's registered asset and a canonical account.
+    ///
+    /// `KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS` names the output folder of
+    /// `qualify_wallet_program_release_from_compiled_bundle` (it also holds the
+    /// device-bundle files). A loads 100 and sends 10 to B; B verifies the
+    /// Payment and receives it. `KAGEMUSHA_SPARTAN_TEST_OUTPUT`, a new folder,
+    /// receives B's open Request, the Payment and B's CreditStatus exactly as
+    /// the wallets hold them, both parties' Taira I105 account literals and the
+    /// release's public scheme, asset scope and World installation. Each
+    /// finalization runs under a fixed entropy, as in the measured round trips.
+    /// Before anything is written, the vectors must pass the service verifier
+    /// built from that World installation alone.
+    #[test]
+    #[ignore = "requires a signed five-kind release folder; writes exchange report vectors"]
+    fn exports_one_exchange_for_report_verifiers() {
+        use crate::native::{
+            CredentialIssuerParameters, ExchangeReportDelivery, ExchangeReportVerifier,
+            ProgramProfileV2, engine::test_schedule,
+        };
+        use iroha_data_model::{
+            account::AccountId, isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1,
+        };
+        let env = |name: &str| {
+            std::path::PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name}")))
+        };
+        let release = env("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS");
+        let output = env("KAGEMUSHA_SPARTAN_TEST_OUTPUT");
+        let read = |name: &str| std::fs::read(release.join(name)).expect(name);
+
+        // The release's public originals: the fixture scheme, the shared
+        // vectors' asset scope and the World installation of this bundle.
+        let scheme = scheme();
+        let scope = vector_asset();
+        let asset = scope.asset_digest();
+        let world_original = read("selected-world-install.norito");
+        let world: InstallKagemushaSpartanProgramsV1 = norito::decode_from_bytes_with_limits(
+            &world_original,
+            norito::canonical_decode_limits(world_original.len()),
+        )
+        .unwrap();
+        assert_eq!(
+            read("registered-scheme.norito"),
+            scheme.to_canonical_bytes().unwrap()
+        );
+        assert_eq!(
+            read("asset-scope.norito"),
+            norito::encode_canonical(&scope).unwrap()
+        );
+        assert_eq!(
+            (world.scheme, world.asset),
+            (scheme.scheme_id(), asset),
+            "the World installation's scope"
+        );
+        assert!(
+            world.programs == read("program-bundle.norito"),
+            "the World programs"
+        );
+        assert_eq!(world.manifest, read("parameter-manifest.norito"));
+        assert_eq!(world.signature.as_slice(), read("parameter-signature.bin"));
+        assert_eq!(
+            world.manifest_digest.as_slice(),
+            read("world-manifest-digest.bin")
+        );
+
+        let wallet_a = install_test_bundle(&release).unwrap();
+        let wallet_b = install_test_bundle(&release).unwrap();
+        let (engine_a, engine_b) = (NativeEngine::default(), NativeEngine::default());
+        let advance = |engine: &NativeEngine,
+                       parameters: &AuthenticatedParameters,
+                       sign: &dyn Fn(&PreparedOperation) -> Result<HardwareAdvanceReceipt>,
+                       head: &VerifiedWalletHead,
+                       witness: &ExactOperationWitness,
+                       entropy: &[u8]| {
+            let prepared = engine.prepare(witness, head, parameters).unwrap();
+            let receipt = sign(&prepared).unwrap();
+            test_schedule::fix_next_entropy(*blake3::hash(entropy).as_bytes());
+            engine
+                .finalize_selected(prepared, &receipt, parameters)
+                .unwrap()
+        };
+
+        // A: the payer, enrolled for the registered asset and a canonical
+        // account (RFC 8032 test 1 public key; B holds the test 2 key).
+        let payer = AccountId::new(
+            "ed0120D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A"
+                .parse()
+                .unwrap(),
+        );
+        let receiver = Counterparty::software_account();
+        let (a_key, a_bootstrap, a_marker) = registered_bootstrap(&wallet_a, &scope, &payer);
+        let a_sign = |prepared: &PreparedOperation| {
+            sign_selected(
+                prepared,
+                &a_key.d,
+                "installed Activation fixture wallet receipt",
+            )
+        };
+        let ExactOperationWitness::Bootstrap(a_input) = &a_bootstrap else {
+            unreachable!()
+        };
+        let a_origin = engine_a
+            .enrollment_origin(a_input, a_marker, &wallet_a)
+            .unwrap();
+        let (_, a_enrolled) = advance(
+            &engine_a,
+            &wallet_a,
+            &a_sign,
+            &a_origin,
+            &a_bootstrap,
+            b"report vectors A Bootstrap",
+        );
+        let a_load = load100(&a_bootstrap).unwrap();
+        let (_, a_loaded) = advance(
+            &engine_a,
+            &wallet_a,
+            &a_sign,
+            a_enrolled.head(),
+            &a_load,
+            b"report vectors A Load100",
+        );
+
+        // B: the receiver under A's scheme and asset makes the Request; A pays it.
+        let b = Counterparty::new(&wallet_b, a_bootstrap.credential()).unwrap();
+        let b_sign = |prepared: &PreparedOperation| b.sign(prepared);
+        let b_origin = b.origin(&engine_b, &wallet_b).unwrap();
+        let (_, b_enrolled) = advance(
+            &engine_b,
+            &wallet_b,
+            &b_sign,
+            &b_origin,
+            b.bootstrap(),
+            b"report vectors B Bootstrap",
+        );
+        let request = request_to(&a_load, b.credential()).unwrap();
+        let request_signature = b.sign_request(&request).unwrap();
+        let send = send10_to(&a_load, b.credential(), request_signature).unwrap();
+        let (_, sent) = advance(
+            &engine_a,
+            &wallet_a,
+            &a_sign,
+            a_loaded.head(),
+            &send,
+            b"report vectors A Send10 to B",
+        );
+        let payment_original = sent.completion().output_part(1).unwrap();
+
+        // B verifies the exact Payment, receives it and releases its CreditStatus.
+        let payment = engine_b
+            .verify_payment(&payment_original, &wallet_b)
+            .unwrap();
+        let receive = receive_from(
+            b.bootstrap(),
+            b.bootstrap(),
+            b_enrolled.head().profile(),
+            &payment,
+        )
+        .unwrap();
+        let (b_receive, received) = advance(
+            &engine_b,
+            &wallet_b,
+            &b_sign,
+            b_enrolled.head(),
+            &receive,
+            b"report vectors B Receive",
+        );
+        let open = b.open_request_wire(&request, request_signature).unwrap();
+        let status = engine_b
+            .encode_credit_status_peer(
+                b_receive.capsule(),
+                received.completion(),
+                &open,
+                &payment,
+                &wallet_b,
+            )
+            .unwrap();
+
+        // The service verifier built from the World installation alone
+        // authenticates both reports and their signed facts.
+        let header = ProgramProfileV2::authenticate_manifest_header(
+            &world.manifest,
+            &world.signature,
+            &world.manifest_digest,
+            &scheme,
+        )
+        .unwrap();
+        let issuer = CredentialIssuerParameters::from_five_manifest(&header, &scheme).unwrap();
+        let verifier =
+            ExchangeReportVerifier::from_five_programs(&issuer, &header, &scheme, &world.programs)
+                .unwrap();
+        let receipt = verifier
+            .verify(&asset, &open, &payment_original, Some(&status))
+            .unwrap();
+        let account = |id: &AccountId| kagemusha_wallet_account_digest_v1(id).unwrap();
+        assert_eq!(
+            receipt.delivery(),
+            ExchangeReportDelivery::ReceiverSignedReceive
+        );
+        assert_eq!((receipt.amount(), receipt.fee()), (10, 0));
+        assert_eq!(receipt.payer_account_digest(), &account(&payer));
+        assert_eq!(receipt.receiver_account_digest(), &account(&receiver));
+        assert_eq!(receipt.receiver_account(), &receiver);
+        let paid = verifier
+            .verify(&asset, &open, &payment_original, None)
+            .unwrap();
+        assert_eq!(paid.delivery(), ExchangeReportDelivery::NotReported);
+        assert_eq!(paid.credit_id(), receipt.credit_id());
+
+        std::fs::create_dir_all(&output).unwrap();
+        for (name, bytes) in [
+            ("request.bin", open),
+            ("payment.bin", payment_original),
+            ("credit-status.bin", status),
+            (
+                "payer-account.txt",
+                payer.to_i105_for_discriminant(369).unwrap().into_bytes(),
+            ),
+            (
+                "receiver-account.txt",
+                receiver.to_i105_for_discriminant(369).unwrap().into_bytes(),
+            ),
+            (
+                "registered-scheme.norito",
+                scheme.to_canonical_bytes().unwrap(),
+            ),
+            (
+                "asset-scope.norito",
+                norito::encode_canonical(&scope).unwrap(),
+            ),
+            ("selected-world-install.norito", world_original),
+        ] {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create_new(output.join(name)).expect(name);
+            file.write_all(&bytes).unwrap();
+            file.sync_all().unwrap();
+            eprintln!(
+                "report vector {name}: {} B, blake3 {}",
+                bytes.len(),
+                blake3::hash(&bytes).to_hex()
+            );
+        }
+    }
+
     /// Two wallets at once on one installation's programs, each through its
     /// Bootstrap and its Load: a Load wires while the other may have let
     /// the installed tapes go, and every operation releases the bytes it
