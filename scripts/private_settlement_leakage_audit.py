@@ -1395,15 +1395,37 @@ def compare_carrier_shape(
 
 
 # Decision 2(iii): the four settlement subtrees of every snapshot generation, decoded by an
-# explicit schema. Strings compare by UTF-8 length, integers by decimal length, fixed-width
-# byte arrays by element count, lists by count; anything outside the schema fails.
+# explicit schema. Fixed-width fields must hold their canonical absolute width and form
+# (digest newtypes, BLS signatures and keys, hash literals, tree hexes); variable strings
+# compare by UTF-8 length, integers by decimal length, variable byte lists and lists by
+# count; anything outside the schema fails.
 SETTLEMENT_STATE_SUBTREES = (
     "private_settlement_pools",
     "private_settlement_outputs",
     "private_settlement_staged_locks",
     "private_settlement_receipts",
 )
+# The other four of today's eight settlement tables (`crates/iroha_core/src/state/tiered.rs`,
+# `tiered_segment_table!`) have raw-only content coverage: only the raw size rule and the
+# inventory structure cover them. A world holding any other settlement table fails, so a
+# future table cannot acquire coverage by implication.
+SETTLEMENT_STATE_RAW_ONLY_TABLES = (
+    "private_settlement_governance",
+    "private_settlement_roots",
+    "private_settlement_nullifiers",
+    "private_settlement_aborts",
+)
 _STR, _INT, _NULL, _BYTES = "str", "int", "null", "bytes"
+# `PRIVATE_SETTLEMENT_BLS_BYTES_V1` (`crates/iroha_data_model/src/nexus/private_settlement.rs`).
+PRIVATE_SETTLEMENT_BLS_BYTES = 96
+_CANONICAL_STRINGS = {
+    # A checksummed Iroha hash literal.
+    "hash_literal": re.compile(r"hash:[0-9A-F]{64}#[0-9A-F]{4}"),
+    # A frontier node of the pool's note tree.
+    "tree_hex": re.compile(r"[0-9A-F]{64}"),
+    # A BLS-normal validator public key as its multihash string.
+    "bls_public_key": re.compile(r"ea0130[0-9A-F]{96}"),
+}
 
 
 def _list_of(item: Any) -> tuple[str, Any]:
@@ -1414,8 +1436,24 @@ def _optional(item: Any) -> tuple[str, Any]:
     return ("optional", item)
 
 
-_ROUTE = {"dataspace_id": _INT, "lane_id": _INT, "lane_incarnation": _STR}
-_FIXED = _list_of(_BYTES)  # a fixed-width digest newtype: one byte array in a list
+def _fixed_bytes(width: int) -> tuple[str, int]:
+    return ("fixed_bytes", width)
+
+
+def _exactly(count: int, item: Any) -> tuple[str, int, Any]:
+    return ("exactly", count, item)
+
+
+def _canonical(form: str) -> tuple[str, str]:
+    return ("canonical", form)
+
+
+_HASH = _canonical("hash_literal")
+_TREE_HEX = _canonical("tree_hex")
+_BLS = _fixed_bytes(PRIVATE_SETTLEMENT_BLS_BYTES)
+_ROUTE = {"dataspace_id": _INT, "lane_id": _INT, "lane_incarnation": _HASH}
+# A 32-byte privacy digest newtype (`define_privacy_digest!`): one byte array in a list.
+_FIXED = _exactly(1, _fixed_bytes(32))
 _ENCRYPTED_OUTPUT = {
     "recipient": _FIXED,
     "ephemeral_public_key": _FIXED,
@@ -1424,11 +1462,11 @@ _ENCRYPTED_OUTPUT = {
 }
 _DELTA = {
     "version": _INT,
-    "bundle_id": _STR,
+    "bundle_id": _HASH,
     "leg_ordinal": _INT,
     "route": _ROUTE,
     "pool_id": _FIXED,
-    "asset_binding_commitment": _STR,
+    "asset_binding_commitment": _HASH,
     "old_root": _FIXED,
     "new_root": _FIXED,
     "old_epoch": _INT,
@@ -1436,21 +1474,21 @@ _DELTA = {
     "nullifiers": _list_of(_FIXED),
     "output_commitments": _list_of(_FIXED),
     "encrypted_outputs": _list_of(_ENCRYPTED_OUTPUT),
-    "statement_digest": _STR,
-    "proof_digest": _STR,
-    "capsule_digest": _STR,
-    "audit_policy_digest": _STR,
+    "statement_digest": _HASH,
+    "proof_digest": _HASH,
+    "capsule_digest": _HASH,
+    "audit_policy_digest": _HASH,
     "audit_key_epoch": _INT,
 }
 _CERTIFICATE = {
     "body": {
         "phase": {"phase": _STR, "value": _NULL},
-        "network_id": _STR,
-        "bundle_id": _STR,
-        "manifest_digest": _STR,
-        "prepared_bundle_digest": _STR,
-        "delta_digest": _STR,
-        "authority_digest": _STR,
+        "network_id": _HASH,
+        "bundle_id": _HASH,
+        "manifest_digest": _HASH,
+        "prepared_bundle_digest": _HASH,
+        "delta_digest": _HASH,
+        "authority_digest": _HASH,
         "leg_ordinal": _INT,
         "route": _ROUTE,
         "authority_context_height": _INT,
@@ -1458,18 +1496,22 @@ _CERTIFICATE = {
     },
     "authority_catalog_index": _INT,
     "signers_bitmap": _INT,
-    "aggregate_signature": _BYTES,
+    "aggregate_signature": _BLS,
 }
 _CATALOG = {
     "rosters": _list_of(
-        {"validator_set_hash": _STR, "validators": _list_of(_STR), "validator_pops": _list_of(_BYTES)}
+        {
+            "validator_set_hash": _HASH,
+            "validators": _list_of(_canonical("bls_public_key")),
+            "validator_pops": _list_of(_BLS),
+        }
     ),
     "leg_roster_indices": _BYTES,
 }
 _MANIFEST = {
     "version": _INT,
-    "network_id": _STR,
-    "bundle_id": _STR,
+    "network_id": _HASH,
+    "bundle_id": _HASH,
     "authority_context_height": _INT,
     "expiry_height": _INT,
     "sponsor": _STR,
@@ -1478,11 +1520,11 @@ _MANIFEST = {
             "ordinal": _INT,
             "route": _ROUTE,
             "pool_id": _FIXED,
-            "asset_binding_commitment": _STR,
-            "audit_policy_digest": _STR,
-            "availability_certificate_digest": _STR,
-            "delta_digest": _STR,
-            "payload_digest": _STR,
+            "asset_binding_commitment": _HASH,
+            "audit_policy_digest": _HASH,
+            "availability_certificate_digest": _HASH,
+            "delta_digest": _HASH,
+            "payload_digest": _HASH,
         }
     ),
     "public_fee_intent": {
@@ -1498,26 +1540,26 @@ _MANIFEST = {
             "gas_limit": _optional(_INT),
         },
     },
-    "fee_intent_digest": _STR,
+    "fee_intent_digest": _HASH,
     "reimbursement_leg_ordinal": _INT,
-    "reimbursement_terms_commitment": _STR,
+    "reimbursement_terms_commitment": _HASH,
 }
 _SETTLEMENT_ROW_SCHEMAS: dict[str, Any] = {
     "private_settlement_pools": {
         "version": _INT,
         "route": _ROUTE,
         "pool_id": _FIXED,
-        "restricted_pool_policy_digest": _STR,
+        "restricted_pool_policy_digest": _HASH,
         "epoch": _INT,
         "root": _FIXED,
-        "leaf": _STR,
-        "ommers": _list_of(_STR),
+        "leaf": _TREE_HEX,
+        "ommers": _list_of(_TREE_HEX),
         "tree_size": _INT,
     },
     "private_settlement_outputs": {
         "reference": {
-            "bundle_id": _STR,
-            "receipt_digest": _STR,
+            "bundle_id": _HASH,
+            "receipt_digest": _HASH,
             "leg_ordinal": _INT,
             "finalized_height": _INT,
         },
@@ -1539,11 +1581,11 @@ _STAGED_LOCK_RECORDS = {
             "authority_catalog": _CATALOG,
             "deltas": _list_of(_DELTA),
             "prepare_certificates": _list_of(_CERTIFICATE),
-            "prepared_bundle_digest": _STR,
+            "prepared_bundle_digest": _HASH,
         },
         "registered_at_height": _INT,
     },
-    "Resource": {"bundle_id": _STR, "prepared_bundle_digest": _STR, "leg_ordinal": _INT},
+    "Resource": {"bundle_id": _HASH, "prepared_bundle_digest": _HASH, "leg_ordinal": _INT},
 }
 # `PrivateSettlementStagedLockKeyV1` discriminants, in declaration order
 # (`crates/iroha_core/src/private_settlement/global_state.rs:127`).
@@ -1568,13 +1610,25 @@ def _state_signature(value: Any, schema: Any, path: str, out: list[tuple[str, st
         if value is not None:
             raise AuditInputError(f"settlement state {path} is not null")
         out.append((path, "n", 0))
-    elif schema == _BYTES:
+    elif schema == _BYTES or (isinstance(schema, tuple) and schema[0] == "fixed_bytes"):
         if not isinstance(value, list) or any(
             isinstance(item, bool) or not isinstance(item, int) or not 0 <= item <= 255
             for item in value
         ):
             raise AuditInputError(f"settlement state {path} is not a byte array")
+        if schema != _BYTES and len(value) != schema[1]:
+            raise AuditInputError(f"settlement state {path} is not {schema[1]} bytes")
         out.append((path, "b", len(value)))
+    elif isinstance(schema, tuple) and schema[0] == "canonical":
+        if not isinstance(value, str) or _CANONICAL_STRINGS[schema[1]].fullmatch(value) is None:
+            raise AuditInputError(f"settlement state {path} is not a canonical {schema[1]}")
+        out.append((path, "s", len(value)))
+    elif isinstance(schema, tuple) and schema[0] == "exactly":
+        if not isinstance(value, list) or len(value) != schema[1]:
+            raise AuditInputError(f"settlement state {path} does not hold exactly {schema[1]}")
+        out.append((path, "l", len(value)))
+        for index, item in enumerate(value):
+            _state_signature(item, schema[2], f"{path}[{index}]", out)
     elif isinstance(schema, tuple) and schema[0] == "list":
         if not isinstance(value, list):
             raise AuditInputError(f"settlement state {path} is not a list")
@@ -1634,6 +1688,9 @@ def settlement_state_rows(world: Any, label: str) -> Counter[tuple[Any, ...]]:
 
     if not isinstance(world, dict):
         raise AuditInputError(f"{label} world is not an object")
+    tables = {key for key in world if key.startswith("private_settlement_")}
+    if tables != {*SETTLEMENT_STATE_SUBTREES, *SETTLEMENT_STATE_RAW_ONLY_TABLES}:
+        raise AuditInputError(f"{label} world does not hold exactly the eight settlement tables")
     rows: Counter[tuple[Any, ...]] = Counter()
     live: dict[str, dict[str, tuple[Any, ...]]] = {}
     deltas: dict[tuple[str, int], list[Any]] = {}
@@ -1714,7 +1771,10 @@ def _snapshot_generation_rows(
 def compare_settlement_state_structure(
     left: dict[str, list[bytes]], right: dict[str, list[bytes]]
 ) -> dict[str, Any]:
-    """Decision 2(iii): compare the decoded settlement subtrees generation by generation."""
+    """Decision 2(iii): compare the decoded settlement subtrees generation by generation.
+
+    Every validator must have at least one generation compared.
+    """
 
     def generations(documents: list[bytes], label: str) -> dict[int, Any]:
         by_height: dict[int, Any] = {}
@@ -1743,6 +1803,14 @@ def compare_settlement_state_structure(
                     "part": "generation_heights",
                     "left": sorted(left_generations),
                     "right": sorted(right_generations),
+                }
+            )
+        if not set(left_generations) & set(right_generations):
+            mismatches.append(
+                {
+                    "peer": peer,
+                    "part": "generations",
+                    "detail": "no snapshot generation was compared",
                 }
             )
         for height in sorted(set(left_generations) & set(right_generations)):

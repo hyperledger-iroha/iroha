@@ -797,8 +797,15 @@ class DigestNameGroupingSearchTests(unittest.TestCase):
 
 
 
+_SAMPLE_CANONICAL = {
+    "hash_literal": "hash:" + "AB" * 32 + "#CDEF",
+    "tree_hex": "0F" * 32,
+    "bls_public_key": "ea0130" + "A1" * 48,
+}
+
+
 def _sample_state(schema: object) -> object:
-    """One value of a settlement-state schema node, with fixed sample widths."""
+    """One value of a settlement-state schema node, with canonical or fixed sample widths."""
 
     if schema == MODULE._STR:
         return "s" * 74
@@ -809,6 +816,12 @@ def _sample_state(schema: object) -> object:
     if schema == MODULE._BYTES:
         return [1] * 32
     if isinstance(schema, tuple):
+        if schema[0] == "fixed_bytes":
+            return [1] * schema[1]
+        if schema[0] == "canonical":
+            return _SAMPLE_CANONICAL[schema[1]]
+        if schema[0] == "exactly":
+            return [_sample_state(schema[2]) for _ in range(schema[1])]
         return [_sample_state(schema[1])] if schema[0] == "list" else None
     assert isinstance(schema, dict)
     return {field: _sample_state(node) for field, node in schema.items()}
@@ -871,7 +884,9 @@ class SettlementStateStructureTests(unittest.TestCase):
         right = _sample_world()
         pool = next(iter(right["private_settlement_pools"]["blocks"].values()))  # type: ignore[union-attr]
         pool["root"] = [[255] * 32]
-        pool["leaf"] = "t" * 74
+        pool["leaf"] = "F0" * 32
+        receipt = next(iter(right["private_settlement_receipts"]["blocks"].values()))  # type: ignore[union-attr]
+        receipt["manifest"]["bundle_id"] = "hash:" + "12" * 32 + "#3456"
         report = self.compare(left, right)
         self.assertTrue(report["passed"], report)
         self.assertEqual(report["generations_compared"], 1)
@@ -959,13 +974,19 @@ class SettlementStateStructureTests(unittest.TestCase):
 
     def test_byte_array_of_different_width_fails(self) -> None:
         right = _sample_world()
-        pool = next(iter(right["private_settlement_pools"]["blocks"].values()))  # type: ignore[union-attr]
-        pool["pool_id"] = [[1] * 31]
+        receipt = next(iter(right["private_settlement_receipts"]["blocks"].values()))  # type: ignore[union-attr]
+        receipt["authority_catalog"]["leg_roster_indices"] = [0, 1]
         report = self.compare(_sample_world(), right)
         self.assertFalse(report["passed"])
         self.assertIn(
-            "private_settlement_pools.blocks.pool_id[0]", report["mismatches"][0]["fields"]
+            "private_settlement_receipts.blocks.authority_catalog.leg_roster_indices",
+            report["mismatches"][0]["fields"],
         )
+        # A fixed-width digest of another width is refused on either side.
+        pool = next(iter(right["private_settlement_pools"]["blocks"].values()))  # type: ignore[union-attr]
+        pool["pool_id"] = [[1] * 31]
+        with self.assertRaisesRegex(MODULE.AuditInputError, "pool_id\\[0\\] is not 32 bytes"):
+            self.compare(_sample_world(), right)
 
     def test_unknown_field_fails_closed(self) -> None:
         right = _sample_world()
