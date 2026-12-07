@@ -1163,11 +1163,19 @@ async fn private_settlement_cancelled_phase_retains_shared_dispatch_capacity() {
         finality,
     );
     let original_journal = journal.clone();
-    let active = tokio::spawn(async move { phases.run(COMMIT, original_journal, false).await });
+    let active = tokio::spawn(async move {
+        phases
+            .run(COMMIT, original_journal, PhasePass::Active)
+            .await
+            .result
+    });
     entered.await.unwrap();
     active.abort();
     assert!(active.await.unwrap_err().is_cancelled());
-    let reopened_error = reopened.run(COMMIT, journal, false).await;
+    let reopened_error = reopened
+        .run(COMMIT, journal, PhasePass::Active)
+        .await
+        .result;
     assert!(
         matches!(
             ledger.dispatch(&bytes, &identity(&transaction)).await,

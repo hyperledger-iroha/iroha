@@ -1,14 +1,15 @@
 //! Reuse the certificate owners on a bounded worker without persisting restricted artifacts.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) trait SettlementPhases: Send + Sync {
     fn run(
         &self,
         phase: usize,
         journal: WorkflowJournalV1,
-        read_only: bool,
-    ) -> WorkflowFuture<'_, std::result::Result<Option<Vec<u8>>, PrivateSettlementError>>;
+        pass: PhasePass,
+    ) -> WorkflowFuture<'_, PhaseRun>;
 
     /// Drop in-memory phase evidence that this journal no longer needs.
     fn forget_settled(
@@ -16,6 +17,44 @@ pub(super) trait SettlementPhases: Send + Sync {
         _journal: &WorkflowJournalV1,
     ) -> std::result::Result<(), PrivateSettlementError> {
         Ok(())
+    }
+}
+
+/// How one round-phase collection reads its committees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PhasePass {
+    /// A read-only probe: it reads committee custody and never repairs, votes or hands off.
+    Probe,
+    /// A driver call's first active collection: a first start, or the continuation of a round
+    /// recorded as waiting.
+    Active,
+    /// A repeat of the call's active Commit collection. Like a continuation, it first reads
+    /// every leg not kept under the wallet recovery rule (three valid bound replies and one
+    /// verified Commit QC) and certifies only a leg that this read does not complete. Other
+    /// phases treat it as [`Self::Active`].
+    Repeat,
+}
+
+/// One round-phase collection.
+pub(super) struct PhaseRun {
+    /// The transcript, `None` while a probed phase is pending, or the leg fan-out's selected
+    /// error.
+    pub(super) result: std::result::Result<Option<Vec<u8>>, PrivateSettlementError>,
+    /// Whether the driver may repeat this collection: it is a failed active Commit collection,
+    /// and every leg that failed in it fell short of three verified votes only by members that
+    /// answered the uniform phase rejection. No failed leg returned a typed admission refusal or
+    /// any other error. Each leg's failure is classified before the leg fan-out selects one
+    /// error and discards the others.
+    pub(super) repeatable: bool,
+}
+
+impl From<std::result::Result<Option<Vec<u8>>, PrivateSettlementError>> for PhaseRun {
+    /// A collection that is never repeated.
+    fn from(result: std::result::Result<Option<Vec<u8>>, PrivateSettlementError>) -> Self {
+        Self {
+            result,
+            repeatable: false,
+        }
     }
 }
 
@@ -57,30 +96,35 @@ impl SettlementPhases for OnlinePhases {
         &self,
         phase: usize,
         journal: WorkflowJournalV1,
-        read_only: bool,
-    ) -> WorkflowFuture<'_, std::result::Result<Option<Vec<u8>>, PrivateSettlementError>> {
+        pass: PhasePass,
+    ) -> WorkflowFuture<'_, PhaseRun> {
         Box::pin(async move {
-            let permit = self
-                .worker
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| PrivateSettlementError::Capacity)?;
-            let lease = self
-                .storage
-                .acquire_runner(&self.lease_id)
-                .map_err(PrivateSettlementError::Custody)?;
-            let client = self.client.clone();
-            let request = self.request.clone();
-            let evidence = self.evidence.clone();
-            // The original join owner keeps this durable lease through OS TLS
-            // teardown, panic and cancelled result cleanup, including when the
-            // operation is dropped and another instance reopens the same store.
-            let (result, original_lease) = run_native_worker(permit, lease, move || {
-                run_with_evidence(&client, &request, phase, &journal, read_only, &evidence)
-            })
-            .await?;
-            drop(original_lease);
-            result
+            let collection = async {
+                let permit = self
+                    .worker
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| PrivateSettlementError::Capacity)?;
+                let lease = self
+                    .storage
+                    .acquire_runner(&self.lease_id)
+                    .map_err(PrivateSettlementError::Custody)?;
+                let client = self.client.clone();
+                let request = self.request.clone();
+                let evidence = self.evidence.clone();
+                // The original join owner keeps this durable lease through OS TLS
+                // teardown, panic and cancelled result cleanup, including when the
+                // operation is dropped and another instance reopens the same store.
+                let (collection, original_lease) = run_native_worker(permit, lease, move || {
+                    run_with_evidence(&client, &request, phase, &journal, pass, &evidence)
+                })
+                .await?;
+                drop(original_lease);
+                Ok(collection)
+            };
+            collection
+                .await
+                .unwrap_or_else(|error| PhaseRun::from(Err(error)))
         })
     }
 
@@ -101,6 +145,22 @@ fn encode<T: norito::NoritoSerialize>(
     }
     Ok(Some(bytes))
 }
+// A Commit leg that fell short of three verified votes only by members that answered the
+// uniform phase rejection: the typed phase quorum error (never a typed admission refusal, which
+// the collector reports instead when one was observed) whose verified votes and phase
+// rejections together reach three. Torii's rejection names no cause, so this also matches a leg
+// whose members refuse for good; the driver's bounds end that wait.
+fn refused_commit_shortfall(error: &eyre::Report) -> bool {
+    error
+        .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+        .is_some_and(PrivateSettlementPhaseQuorumError::refusals_could_complete_quorum)
+}
+
+// `refused_commit_shortfall` for a collection's selected error.
+fn commit_shortfall_is_refused(error: &PrivateSettlementError) -> bool {
+    matches!(error, PrivateSettlementError::Protocol(report) if refused_commit_shortfall(report))
+}
+
 // Active continuation follows a read-only probe that found the phase pending and was
 // recorded as a waiting round; a first start has no such round.
 fn continues_waiting_round(journal: &WorkflowJournalV1, phase: usize) -> bool {
@@ -278,14 +338,20 @@ pub(super) fn run(
     journal: &WorkflowJournalV1,
     read_only: bool,
 ) -> std::result::Result<Option<Vec<u8>>, PrivateSettlementError> {
+    let pass = if read_only {
+        PhasePass::Probe
+    } else {
+        PhasePass::Active
+    };
     run_with_evidence(
         client,
         request,
         phase,
         journal,
-        read_only,
+        pass,
         &PrivateSettlementLegEvidence::default(),
     )
+    .result
 }
 
 fn run_with_evidence(
@@ -293,10 +359,43 @@ fn run_with_evidence(
     request: &PrivateSettlementRequest,
     phase: usize,
     journal: &WorkflowJournalV1,
-    read_only: bool,
+    pass: PhasePass,
     evidence: &PrivateSettlementLegEvidence,
+) -> PhaseRun {
+    // Set by any leg of a Commit collection that failed other than by a refused shortfall.
+    let unexplained = AtomicBool::new(false);
+    let result = collect_phase(
+        client,
+        request,
+        phase,
+        journal,
+        pass,
+        evidence,
+        &unexplained,
+    );
+    // The selected error must qualify too: it can come from no leg, such as a leg worker that
+    // could not start or a bundle check after every leg completed.
+    let repeatable = phase == COMMIT
+        && pass != PhasePass::Probe
+        && !unexplained.into_inner()
+        && result
+            .as_ref()
+            .err()
+            .is_some_and(commit_shortfall_is_refused);
+    PhaseRun { result, repeatable }
+}
+
+fn collect_phase(
+    client: &Client,
+    request: &PrivateSettlementRequest,
+    phase: usize,
+    journal: &WorkflowJournalV1,
+    pass: PhasePass,
+    evidence: &PrivateSettlementLegEvidence,
+    unexplained: &AtomicBool,
 ) -> std::result::Result<Option<Vec<u8>>, PrivateSettlementError> {
     let legs = request.0.materials.len();
+    let read_only = pass == PhasePass::Probe;
     if phase == AVAILABILITY {
         // A missing local certificate checkpoint has never authorized promotion. Provisional
         // uploads may exist, so report Waiting rather than inventing external absence.
@@ -482,15 +581,17 @@ fn run_with_evidence(
             barrier.prepared_bundle_digest,
         );
         let kept = evidence.kept(COMMIT, round, statement, legs)?;
-        // A continuation follows a read-only probe that found Commit pending. Every run reuses
-        // each kept leg (three bound replies and a verified Commit QC) without reading it
-        // again. A probe or continuation then takes every other leg its own read accepts,
-        // without repair, vote or handoff: that leg's own Commit window may have closed while
-        // a sibling's is still open. A first start reads no committee before certifying.
-        let continuing = !read_only && continues_waiting_round(journal, COMMIT);
-        // The registered barrier is final. Each committee votes Commit on its own leg; the
-        // legs overlap within the bounded leg fan-out and all join before any is used.
-        let recovered = collect_private_settlement_leg_results_v1(legs, |leg| {
+        // A continuation follows a read-only probe that found Commit pending, and a repeat
+        // follows this call's failed active collection of the round. Every run reuses each kept
+        // leg (three bound replies and a verified Commit QC) without reading it again. A probe,
+        // continuation or repeat then takes every other leg its own read accepts (three valid
+        // bound replies and one verified Commit QC), without repair, vote or handoff: that
+        // leg's own Commit window may have closed while a sibling's is still open, and another
+        // authorized coordinator's partial handoff may have left its QC with fewer than three
+        // members. A first start reads no committee before certifying.
+        let continuing =
+            pass == PhasePass::Repeat || (!read_only && continues_waiting_round(journal, COMMIT));
+        let certify = |leg: usize| -> eyre::Result<Option<PrivateSettlementPhaseCertificateV1>> {
             let (material, endpoints) = (&request.0.materials[leg], &request.0.endpoints[leg]);
             if let Some(certificate) = &kept[leg] {
                 // Checked again before it is reused.
@@ -529,6 +630,19 @@ fn run_with_evidence(
                 evidence.keep(COMMIT, round, statement, (leg, legs), certificate)?;
             }
             Ok(certificate)
+        };
+        // The registered barrier is final. Each committee votes Commit on its own leg; the
+        // legs overlap within the bounded leg fan-out and all join before any is used. Each
+        // leg's failure is classified here, before the fan-out selects one error.
+        let recovered = collect_private_settlement_leg_results_v1(legs, |leg| {
+            let outcome = certify(leg);
+            if outcome
+                .as_ref()
+                .is_err_and(|error| !refused_commit_shortfall(error))
+            {
+                unexplained.store(true, Ordering::Relaxed);
+            }
+            outcome
         })
         .map_err(PrivateSettlementError::from_protocol)?;
         // Only a read-only probe leaves a leg pending; every leg it accepted stays kept.

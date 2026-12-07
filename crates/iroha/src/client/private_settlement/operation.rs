@@ -23,7 +23,7 @@ mod observation;
 mod phases;
 use observation::SettlementLedger;
 pub use phases::PrivateSettlementLegEvidence;
-use phases::{OnlinePhases, SettlementPhases};
+use phases::{OnlinePhases, PhasePass, PhaseRun, SettlementPhases};
 
 const AVAILABILITY: usize = 0;
 const PREPARE: usize = 1;
@@ -263,16 +263,25 @@ pub struct PrivateSettlementRunOptions {
     /// Existing durable workflow observation and exact-byte retransmission policy.
     ///
     /// Its `observation_timeout` and `poll_interval` also bound the wait for Commit voters
-    /// whose State has not yet applied the Register. When a call's Commit collection leaves
-    /// a leg with fewer than three verified votes but those votes and the members that
-    /// answered `400 private_settlement_phase_rejected` together reach three, the call
-    /// collects again after one `poll_interval`, reusing every leg already verified. No repeat
-    /// starts later than `observation_timeout` after the first collection started, a call
-    /// repeats at most 64 times, and it stops once the locally authenticated height leaves no
-    /// Finalize inclusion height. When a bound ends the wait, the call returns the last
-    /// collection's [`PrivateSettlementPhaseQuorumError`]; a collection that fails otherwise
-    /// ends it with its own error. Either way nothing is journaled for the failure, no Abort is
-    /// sent, and a later call resumes the Commit round.
+    /// whose State has not yet applied the Register. Only the operation's active Commit
+    /// collection repeats; Prepare and the standalone collectors do not. A failed collection
+    /// is repeated only when every leg that failed in it fell short of three verified votes
+    /// only by members that answered the Commit signer's uniform `400
+    /// private_settlement_phase_rejected`: its verified votes and those members reach three,
+    /// and no failed leg returned a typed admission refusal or any other error. That answer
+    /// names no cause, so a member refusing for good is asked again too. The call waits one
+    /// `poll_interval` before each repeat. A repeat reuses every leg already verified and reads
+    /// every other leg under the wallet recovery rule (three valid bound replies and one
+    /// verified Commit QC) before certifying it. No repeat starts later than
+    /// `observation_timeout` after the first collection started, though the last collection
+    /// can end later; a call repeats at most 64 times; and it stops once the locally
+    /// authenticated height, compared without fetching a new proof, leaves no Finalize
+    /// inclusion height. A failed local height check ends the call with its own error. When a
+    /// bound ends the wait, the call returns the last collection's selected error, the typed
+    /// [`PrivateSettlementPhaseQuorumError`], unless it independently verifies a terminal
+    /// outcome. A collection that fails otherwise ends the wait with its own error. Either way
+    /// the failed collection journals nothing and sends no Abort, and a later call resumes the
+    /// Commit round.
     pub workflow: WorkflowRunOptions,
     /// Maximum new finality HTTP reads, including authenticated-prefix catch-up.
     /// Zero permits authenticated cached recovery without acquiring another proof.
@@ -849,17 +858,22 @@ impl SettlementDriver {
             None => RoundReport::Waiting(status),
         })
     }
-    // Run one round phase once, except that a Commit collection that started a round or
-    // continues a waiting one is repeated while its error is a refused shortfall
-    // (`commit_shortfall_is_refused`). Before each repeat it waits one `poll_interval` of the
-    // call's options. It waits only while all of these hold: one more `poll_interval` fits in
-    // `observation_timeout` measured from the first collection's start, fewer than
-    // `MAX_COMMIT_COLLECTION_REPEATS` repeats have run, and the locally authenticated height
-    // still leaves the Finalize inclusion height (a failed check counts as closed). After the
-    // wait it repeats only if `observation_timeout` has still not passed, so no repeat starts
-    // later. Each repeat reuses every leg already verified and kept in this round. Otherwise
-    // the last collection's result is returned unchanged: the error of a refused shortfall is
-    // the typed phase quorum error, nothing is journaled, and no Abort is sent.
+    // Run one round phase once, except that a failed Commit collection that started a round or
+    // continues a waiting one is repeated while the collection is repeatable
+    // (`PhaseRun::repeatable`: every leg that failed fell short of three verified votes only by
+    // members that answered the uniform phase rejection). Before each repeat it waits one
+    // `poll_interval` of the call's options, and it waits only while fewer than
+    // `MAX_COMMIT_COLLECTION_REPEATS` repeats have run and one more `poll_interval` fits in
+    // `observation_timeout` measured from the first collection's start. After the wait it
+    // compares the locally authenticated height with the Finalize inclusion height, fetching no
+    // new proof: a closed window ends the wait, and a failed check ends the call with that local
+    // error and no further request. Immediately before a repeat starts it checks that
+    // `observation_timeout` has not passed, so no repeat starts later; the last collection can
+    // still end later. Each repeat reuses every leg already verified and kept in this round and
+    // reads every other leg under the wallet recovery rule before certifying it
+    // (`PhasePass::Repeat`). Otherwise the last collection's result is returned unchanged: for
+    // a refused shortfall, the typed phase quorum error that the leg fan-out selected. Nothing is
+    // journaled for a failed collection, and no Abort is sent.
     async fn collect(
         &self,
         step: usize,
@@ -871,16 +885,20 @@ impl SettlementDriver {
         } else {
             None
         };
+        let pass = if read_only {
+            PhasePass::Probe
+        } else {
+            PhasePass::Active
+        };
         let started = self.clock.now_unix_ms();
-        let mut result = self.phases.run(step, journal.clone(), read_only).await;
+        let mut collection = self.phases.run(step, journal.clone(), pass).await;
         let Some(options) = options else {
-            return result;
+            return collection.result;
         };
         let timeout = u64::try_from(options.observation_timeout.as_millis()).unwrap_or(u64::MAX);
         let interval = u64::try_from(options.poll_interval.as_millis()).unwrap_or(u64::MAX);
         let mut repeats = 0;
-        while let Err(error) = &result
-            && commit_shortfall_is_refused(error)
+        while repeatable(&collection)
             && repeats < MAX_COMMIT_COLLECTION_REPEATS
             && self
                 .clock
@@ -888,38 +906,34 @@ impl SettlementDriver {
                 .saturating_sub(started)
                 .saturating_add(interval)
                 <= timeout
-            && !self
-                .ledger
-                .inclusion_window_closed(FINALIZE_INCLUSION_HEIGHTS)
-                .await
-                .unwrap_or(true)
         {
             self.clock.sleep(options.poll_interval).await;
-            // A late timer never starts a repeat past the budget.
+            // Sampled after the wait. As for Register, a local failure is returned as it is.
+            if self
+                .ledger
+                .inclusion_window_closed(FINALIZE_INCLUSION_HEIGHTS)
+                .await?
+            {
+                break;
+            }
+            // Last, so that neither a late timer nor a slow height check starts a repeat past
+            // the budget.
             if self.clock.now_unix_ms().saturating_sub(started) > timeout {
                 break;
             }
             repeats += 1;
-            result = self.phases.run(step, journal.clone(), read_only).await;
+            collection = self
+                .phases
+                .run(step, journal.clone(), PhasePass::Repeat)
+                .await;
         }
-        result
+        collection.result
     }
 }
 
-// A Commit collection that fell short of three verified votes on some leg only by members
-// that answered the uniform phase rejection: the typed phase quorum error (never a typed
-// admission refusal, which the collector reports instead when one was observed) whose
-// verified votes and phase rejections together reach three. Torii's rejection names no
-// cause, so this also matches a leg whose members refuse for good; the bounds of `collect`
-// end that wait.
-fn commit_shortfall_is_refused(error: &PrivateSettlementError) -> bool {
-    matches!(
-        error,
-        PrivateSettlementError::Protocol(report)
-            if report
-                .downcast_ref::<PrivateSettlementPhaseQuorumError>()
-                .is_some_and(PrivateSettlementPhaseQuorumError::refusals_could_complete_quorum)
-    )
+// A failed collection that the driver may repeat.
+fn repeatable(collection: &PhaseRun) -> bool {
+    collection.repeatable && collection.result.is_err()
 }
 
 impl WorkflowDriver for SettlementDriver {

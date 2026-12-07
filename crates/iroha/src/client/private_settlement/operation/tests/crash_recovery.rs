@@ -1122,7 +1122,8 @@ struct ScriptedCommit {
     // The numbered sleep during which the driver loses its public context, so that the next
     // local height check fails with a binding error.
     lose_context: Option<usize>,
-    starts: Mutex<Vec<u64>>,
+    // Start and pass of every active Commit collection.
+    starts: Mutex<Vec<(u64, PhasePass)>>,
     sleeps: AtomicUsize,
 }
 
@@ -1173,10 +1174,22 @@ impl ScriptedCommit {
         operation
     }
 
-    /// When each active Commit collection started, in milliseconds after the first one.
+    /// When each active Commit collection started, in milliseconds after the first one. Only
+    /// the first is the call's active pass; every later one is a repeat.
     fn starts(&self) -> Vec<u64> {
         let starts = self.starts.lock().unwrap();
-        starts.iter().map(|start| start - starts[0]).collect()
+        for (number, (_, pass)) in starts.iter().enumerate() {
+            let expected = if number == 0 {
+                PhasePass::Active
+            } else {
+                PhasePass::Repeat
+            };
+            assert_eq!(*pass, expected, "collection {number}");
+        }
+        starts
+            .iter()
+            .map(|(start, _)| start - starts[0].0)
+            .collect()
     }
 }
 
@@ -1204,22 +1217,22 @@ impl SettlementPhases for ScriptedCommit {
         &self,
         phase: usize,
         journal: WorkflowJournalV1,
-        read_only: bool,
-    ) -> WorkflowFuture<'_, std::result::Result<Option<Vec<u8>>, PrivateSettlementError>> {
+        pass: PhasePass,
+    ) -> WorkflowFuture<'_, PhaseRun> {
         Box::pin(async move {
             let phases = self.phases.get().unwrap();
-            if phase != COMMIT || read_only {
-                return phases.run(phase, journal, read_only).await;
+            if phase != COMMIT || pass == PhasePass::Probe {
+                return phases.run(phase, journal, pass).await;
             }
-            let collection = {
+            let number = {
                 let mut starts = self.starts.lock().unwrap();
-                starts.push(self.now_unix_ms());
+                starts.push((self.now_unix_ms(), pass));
                 starts.len() - 1
             };
-            let result = phases.run(phase, journal, read_only).await;
-            let took = self.durations.get(&collection).copied().unwrap_or(0);
+            let collection = phases.run(phase, journal, pass).await;
+            let took = self.durations.get(&number).copied().unwrap_or(0);
             self.now.fetch_add(took, Ordering::SeqCst);
-            result
+            collection
         })
     }
 

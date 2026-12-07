@@ -42,16 +42,11 @@ struct OriginalPhaseFailure(usize);
 struct FailingPhases(AtomicUsize);
 
 impl SettlementPhases for FailingPhases {
-    fn run(
-        &self,
-        _: usize,
-        _: WorkflowJournalV1,
-        _: bool,
-    ) -> WorkflowFuture<'_, std::result::Result<Option<Vec<u8>>, PrivateSettlementError>> {
+    fn run(&self, _: usize, _: WorkflowJournalV1, _: PhasePass) -> WorkflowFuture<'_, PhaseRun> {
         Box::pin(async move {
-            Err(PrivateSettlementError::Protocol(eyre::Report::new(
+            PhaseRun::from(Err(PrivateSettlementError::Protocol(eyre::Report::new(
                 OriginalPhaseFailure(self.0.fetch_add(1, Ordering::SeqCst)),
-            )))
+            ))))
         })
     }
 }
@@ -344,6 +339,20 @@ struct Phases {
 }
 impl SettlementPhases for Phases {
     fn run(
+        &self,
+        phase: usize,
+        journal: WorkflowJournalV1,
+        pass: PhasePass,
+    ) -> WorkflowFuture<'_, PhaseRun> {
+        Box::pin(async move {
+            self.scripted(phase, journal, pass == PhasePass::Probe)
+                .await
+                .into()
+        })
+    }
+}
+impl Phases {
+    fn scripted(
         &self,
         phase: usize,
         journal: WorkflowJournalV1,
