@@ -5222,14 +5222,48 @@ fn leakage_query_records(
     Ok((rows, sources))
 }
 
+/// Bound for the leakage telemetry's status reads. Torii answers `status` with a typed
+/// transient refusal such as `status_state_busy` while State is being published, which the
+/// snapshot writer enabled on this network does every two seconds. As for the startup
+/// inventory (`smoke_inventory_health_v1`), such a refusal is retried until this bound, and
+/// any other error fails at once.
+const LEAKAGE_TELEMETRY_STATUS_DEADLINE: Duration = Duration::from_secs(120);
+
+/// One status read, retrying only a typed transient refusal, strictly before `deadline`.
+fn leakage_status_retrying_transient<T>(
+    deadline: Instant,
+    now: impl FnMut() -> Instant,
+    sleep: impl FnMut(Duration),
+    mut status: impl FnMut() -> std::result::Result<T, iroha::Error>,
+) -> Result<T> {
+    leakage_poll_until(deadline, POLL_INTERVAL, now, sleep, || match status() {
+        Ok(value) => Ok(LeakagePollV1::Ready(value)),
+        Err(error) if smoke_inventory_transient_status_v1(&error) => Ok(LeakagePollV1::Pending(
+            format!("transient status refusal: {error}"),
+        )),
+        Err(error) => Err(eyre::Report::from(error)),
+    })
+}
+
 fn leakage_telemetry_records(
     network: &Network,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<(Vec<HarnessJsonValue>, Vec<Vec<u8>>)> {
+    let deadline = Instant::now()
+        .checked_add(LEAKAGE_TELEMETRY_STATUS_DEADLINE)
+        .ok_or_else(|| eyre!("telemetry deadline exceeds the monotonic clock range"))?;
     let sources = network
         .all_peers()
-        .map(|peer| {
-            let status = peer.client().status().get()?;
+        .enumerate()
+        .map(|(peer_index, peer)| {
+            let client = peer.client();
+            let status = leakage_status_retrying_transient(
+                deadline,
+                Instant::now,
+                std::thread::sleep,
+                || client.status().get(),
+            )
+            .wrap_err_with(|| format!("leakage telemetry status of validator {peer_index}"))?;
             let status = norito::encode_canonical(&status)?;
             let metrics_url = peer.client().client().endpoint().join("metrics")?;
             let metrics = runtime.block_on(async {
@@ -16109,6 +16143,47 @@ fn leakage_carrier_shape_record_has_exactly_the_replayed_fields() {
             ])
         );
     }
+}
+
+#[test]
+fn leakage_telemetry_status_retries_only_typed_transient_refusals_before_its_deadline() {
+    use std::cell::Cell;
+    let busy = || iroha::Error::StatusUnavailable {
+        reason: Some(iroha::StatusFailureReason::StateBusy),
+        retry_after: None,
+    };
+    let start = Instant::now();
+    let clock = Cell::new(start);
+    let deadline = start + Duration::from_secs(10);
+    let now = || clock.get();
+    let sleep = |pause: Duration| clock.set(clock.get() + pause);
+    // A busy refusal while State is published is retried, and the later status is returned.
+    let mut polls = 0;
+    let value = leakage_status_retrying_transient(deadline, now, sleep, || {
+        polls += 1;
+        if polls < 3 { Err(busy()) } else { Ok(7_u8) }
+    })
+    .unwrap();
+    assert_eq!((value, polls), (7, 3));
+    // Any other refusal fails at once.
+    let mut polls = 0;
+    let failure = leakage_status_retrying_transient(deadline, now, sleep, || {
+        polls += 1;
+        Err::<u8, _>(iroha::Error::StatusUnavailable {
+            reason: Some(iroha::StatusFailureReason::JournalMismatch),
+            retry_after: None,
+        })
+    })
+    .unwrap_err();
+    assert_eq!(polls, 1, "{failure:#}");
+    // A refusal that persists to the deadline fails with the last observation.
+    let failure = leakage_status_retrying_transient(deadline, now, sleep, || Err::<u8, _>(busy()))
+        .unwrap_err();
+    assert!(clock.get() >= deadline);
+    assert!(
+        format!("{failure:#}").contains("transient status refusal"),
+        "{failure:#}"
+    );
 }
 
 #[test]
