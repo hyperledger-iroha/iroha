@@ -427,8 +427,15 @@ impl SettlementLedger {
     /// that Torii admits only while `heights` inclusion heights remain.
     ///
     /// Register needs two (`height + 2 <= expiry`) and Finalize one (`height + 1 <= expiry`).
-    /// This reads no proof: a stale local cursor can only under-report. A Register identity
-    /// created then is covered by the Expired close-out strictly past expiry.
+    /// This fetches no new proof: it loads the local finality checkpoints and can verify their
+    /// pinned execution evidence, and it compares the authenticated local height, which can
+    /// trail the network's. A stale local cursor can only under-report, so it can allow work
+    /// after actual expiry but never closes a window early. A Register identity created then is
+    /// covered by the Expired close-out strictly past expiry.
+    ///
+    /// # Errors
+    /// A held finality lease, an unavailable local worker, a checkpoint that fails to load or a
+    /// failed binding verification; callers return it rather than guess the window.
     pub(in super::super) async fn inclusion_window_closed(
         &self,
         heights: u64,

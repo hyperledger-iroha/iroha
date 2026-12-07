@@ -1066,12 +1066,13 @@ read can fail the same way after the leg's votes and handoff, and sibling legs
 proceed concurrently meanwhile. The two-refusal rule belongs to the read-only
 Prepare probe alone: with two refusals and fewer than three bound replies it
 returns the preferred refusal.
-A Commit vote pass whose shortfall the members answering the uniform phase
-rejection could close, as voters whose State has not yet applied the Register
-answer, is collected again within the caller's `observation_timeout`; step 6
-of the lifecycle states the condition, the bounds and what the call returns
-when they end the wait. The SDK does not repeat a Prepare vote pass within a
-call.
+The prepared operation's active Commit collection, whose every failed leg fell
+short only by members answering the Commit signer's uniform phase rejection,
+as voters whose State has not yet applied the Register answer, is collected
+again within the caller's `observation_timeout`; step 6 of the lifecycle states
+the condition, the bounds and what the call returns when they end the wait.
+The SDK does not repeat a Prepare vote pass, a read-only probe or a standalone
+collector's collection within a call.
 Recovery to a replica missing the original provisional material is still being
 qualified. The new SDK tests use
 synthetic outputs with real certificates; genuine localnet integration remains an
@@ -1286,32 +1287,58 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    certificate. The repair creates no vote.
    A voter checks the registered lock set in its own State at its own
    authoritative height, so the sponsor's verified `Applied` Register does not
-   mean that every voter's State has applied it yet. A voter that has not
-   refuses the Commit vote with the uniform `400
-   private_settlement_phase_rejected`, the same answer as for every other Commit
-   refusal, including one past that member's Commit deadline. Two such voters in
-   one committee leave fewer than three votes. The prepared SDK operation, and
-   the one-call wallet that runs it, therefore collect Commit again when the
-   error that decides a collection (the first failed leg's, in leg order) is a
-   vote shortfall in which no typed admission refusal was observed and the
-   leg's verified votes plus its members that answered the uniform rejection
-   reach three. Before each repeat they wait one `poll_interval` of the caller's
-   `WorkflowRunOptions`, and each repeat reuses every leg already verified for
-   the round. No repeat starts later than `observation_timeout` after the
-   call's first such collection started, a call repeats at most 64 times, and
-   it stops once its locally authenticated height leaves no Finalize inclusion
-   height (`height + 1 > expiry`). That check reads no proof, so a stale local
-   height can leave a repeat allowed but never stops one early. With the default
-   30 s and 500 ms at most 60 repeats start. The rejection names no cause, so a
-   leg refused for good is collected again until the same bounds end the call.
-   The call then returns the last collection's
+   mean that every voter's State has applied it yet. The Commit signer of a
+   voter that has not refuses the vote with the uniform `400
+   private_settlement_phase_rejected`. The signer gives that answer for every
+   failed phase check, and the route gives it for a malformed barrier and past
+   that member's Commit deadline. Earlier gates of the route keep their own
+   answers, including 403, 404, 429 and 503. Two voters refusing with the
+   uniform answer in one committee leave fewer than three votes. The prepared
+   SDK operation, and the one-call wallet that runs it, therefore repeat their
+   active Commit collection when every leg that failed in it fell short of three
+   verified votes only by members that gave the uniform answer: that leg's
+   verified votes plus those members reach three, and no failed leg returned a
+   typed admission refusal or any other error. The rule is applied to every
+   failed leg of the joined collection before the leg fan-out selects the one
+   error it returns. That error is chosen by the fan-out's precedence: a known
+   admission policy refusal, then an ordinary failure before a transient
+   admission refusal, and otherwise the first failed leg in leg order. A
+   read-only probe, the standalone collectors and the direct bundle call make
+   one collection, subject to their per-request admission retries. Before each
+   repeat the operation waits one `poll_interval` of the caller's
+   `WorkflowRunOptions`. A repeat reuses every leg already verified for the
+   round and reads every other leg under the wallet recovery rule below (three
+   valid bound replies and one verified Commit QC) before it repairs, votes or
+   hands off. A QC that another authorized coordinator left with one or two
+   members therefore completes the leg after the leg's voting has closed. No
+   repeat starts later than `observation_timeout` after the call's first active
+   collection started, but the last collection can finish after the deadline
+   for starting repeats. A call repeats at most 64 times; with the default 30 s
+   and 500 ms at most 60 repeats start. After each wait and before the repeat,
+   the operation stops once its locally authenticated height leaves no Finalize
+   inclusion height (`height + 1 > expiry`). The height check fetches no new
+   proof: it loads the local finality checkpoints and can verify their pinned
+   execution evidence. Its height can trail the network's, which can allow work
+   after actual expiry but never stops a wait early. A local failure of the
+   check, such as a held lease, an unavailable worker, a corrupt checkpoint or a
+   failed binding verification, ends the call with that error and no further
+   request. The uniform answer names no cause, so a member that refuses for
+   good, for example past its own Commit deadline, is asked again until the same
+   bounds end the wait. Unless the call independently verifies a terminal
+   outcome, it then returns the last collection's selected error, the typed
    `PrivateSettlementPhaseQuorumError`, whose `phase_rejected_roster_indices`
-   names the refusing roster positions; any other failure ends the wait with its
-   own error. The call journals nothing for the failure and sends no Abort, and
-   a later call resumes the journaled Commit round. A refusal is never counted as
-   a vote, and the voter's check is unchanged. Signing a repeated Commit vote
+   names the refusing roster positions; a collection that fails otherwise ends
+   the wait with its own error. The failed collection journals no failure or new
+   intent, though earlier steps of the same call may have journaled progress. No
+   Abort is sent, and a later call resumes the journaled Commit round with a
+   read-only probe before its active collection. A refusal is never counted as a
+   vote, and the voter's check is unchanged. Signing a repeated Commit vote
    reads the voter's restricted journal and does not mutate its WSV; a repeated
    repair hands the same registered Prepare QC to a member that reported none.
+   A uniform answer does not prove registration lag. Neither a Commit vote 404
+   from the route's configuration check, for example when the State height
+   changes during it, nor a Prepare vote shortfall is repeated. No real-network
+   run has established that the default budget lets a lagging voter catch up.
 7. The sponsor signs and submits one carrier containing exactly one
    `FinalizeAtomicPrivateSettlementV1` instruction. The carrier binds the
    sponsor and exact public fee intent and carries the complete certified
@@ -1398,10 +1425,12 @@ after their initial read reached three bound answers, they request votes and,
 when the vote pass succeeds, redistribute. Once that leg's Commit window has
 closed the vote pass fails, so a direct bundle call can fail where the wallet's
 continuation succeeds.
-The wallet collects a Commit vote pass again, within the bounds of step 6, when
-the members that answered the uniform phase rejection could close its shortfall.
-The standalone collectors and the direct bundle call make one pass and return
-its error.
+The wallet repeats its active Commit collection, within the bounds of step 6,
+when the members that answered the uniform phase rejection could close the
+shortfall of every leg that failed in it. Each repeat reads every leg it has not
+kept under the rule above, so a QC that one or two members report completes the
+leg without votes. The standalone collectors and the direct bundle call make one
+pass and return its error.
 The wallet keeps, in memory, the certificate of every leg that it accepted as
 complete for the current round of Prepare or Commit (one or two valid holder
 reports of a Prepare QC do not complete a leg), bound to that round's identity

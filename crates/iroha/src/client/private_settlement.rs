@@ -177,11 +177,15 @@ impl PrivateSettlementPhaseQuorumError {
     }
 
     /// Zero-based roster indices whose endpoint refused its Commit vote with
-    /// the uniform `400 private_settlement_phase_rejected`. Torii gives every
-    /// refused Commit vote that answer, so it names no cause: a member whose
-    /// State has not yet applied the Register answers it, and so does a member
-    /// past its Commit deadline or one refusing the barrier for another reason.
-    /// A refusal is never counted as a vote. Always empty for Prepare.
+    /// the uniform `400 private_settlement_phase_rejected`. The member's Commit
+    /// signer gives that answer for every failed phase check, and the route
+    /// gives it for a malformed barrier and past the member's Commit deadline,
+    /// so it names no cause: a member whose State has not yet applied the
+    /// Register answers it, and so does a member past its Commit deadline or
+    /// one refusing the barrier for another reason. Earlier gates of the route
+    /// answer otherwise (for example 403, 404, 429 or 503), and such a member is
+    /// not listed here. A refusal is never counted as a vote. Always empty for
+    /// Prepare.
     #[must_use]
     pub fn phase_rejected_roster_indices(&self) -> &[usize] {
         &self.detail.phase_rejected_roster
@@ -239,8 +243,10 @@ impl std::error::Error for PrivateSettlementPhaseQuorumDetailV1 {}
 
 /// One Commit voter's uniform `400 private_settlement_phase_rejected` answer.
 ///
-/// Torii answers every refused Commit vote alike, so this names no cause. It is
-/// never counted as a vote.
+/// The Commit signer answers every failed phase check alike, as the route does a
+/// malformed barrier and a vote past the member's Commit deadline, so this names
+/// no cause. Earlier gates of the route answer otherwise. It is never counted as
+/// a vote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PrivateSettlementCommitVoteRejectedV1;
 
