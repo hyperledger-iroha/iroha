@@ -5250,27 +5250,44 @@ fn leakage_query_records(
     Ok((rows, sources))
 }
 
-/// Bound for the leakage telemetry's status reads. Torii answers `status` with a typed
-/// transient refusal such as `status_state_busy` while State is being published, which the
-/// snapshot writer enabled on this network does every two seconds. As for the startup
-/// inventory (`smoke_inventory_health_v1`), such a refusal is retried until this bound, and
-/// any other error fails at once.
+/// Shared bound for the leakage telemetry's status reads. Torii answers `status` with the
+/// typed `status_state_busy` refusal while State is being published, which the snapshot
+/// writer enabled on this network does every two seconds. Only that refusal is retried, until
+/// this bound, and each request is capped by the time that remains. A local timeout without
+/// an HTTP answer, every other named refusal and any other error fail at once.
 const LEAKAGE_TELEMETRY_STATUS_DEADLINE: Duration = Duration::from_secs(120);
 
-/// One status read, retrying only a typed transient refusal, strictly before `deadline`.
-fn leakage_status_retrying_transient<T>(
+/// One status read, retrying only the typed StateBusy refusal, strictly before `deadline`.
+/// Each `status` request receives the time remaining before `deadline` and must not wait
+/// longer.
+fn leakage_status_retrying_state_busy<T>(
     deadline: Instant,
     now: impl FnMut() -> Instant,
     sleep: impl FnMut(Duration),
-    mut status: impl FnMut() -> std::result::Result<T, iroha::Error>,
+    mut status: impl FnMut(Duration) -> std::result::Result<T, iroha::Error>,
 ) -> Result<T> {
-    leakage_poll_until(deadline, POLL_INTERVAL, now, sleep, || match status() {
-        Ok(value) => Ok(LeakagePollV1::Ready(value)),
-        Err(error) if smoke_inventory_transient_status_v1(&error) => Ok(LeakagePollV1::Pending(
-            format!("transient status refusal: {error}"),
-        )),
-        Err(error) => Err(eyre::Report::from(error)),
-    })
+    let now = std::cell::RefCell::new(now);
+    leakage_poll_until(
+        deadline,
+        POLL_INTERVAL,
+        || (*now.borrow_mut())(),
+        sleep,
+        || {
+            let remaining = deadline.saturating_duration_since((*now.borrow_mut())());
+            match status(remaining) {
+                Ok(value) => Ok(LeakagePollV1::Ready(value)),
+                Err(
+                    error @ iroha::Error::StatusUnavailable {
+                        reason: Some(iroha::StatusFailureReason::StateBusy),
+                        ..
+                    },
+                ) => Ok(LeakagePollV1::Pending(format!(
+                    "StateBusy status refusal: {error}"
+                ))),
+                Err(error) => Err(eyre::Report::from(error)),
+            }
+        },
+    )
 }
 
 fn leakage_telemetry_records(
@@ -5285,11 +5302,19 @@ fn leakage_telemetry_records(
         .enumerate()
         .map(|(peer_index, peer)| {
             let client = peer.client();
-            let status = leakage_status_retrying_transient(
+            let status = leakage_status_retrying_state_busy(
                 deadline,
                 Instant::now,
                 std::thread::sleep,
-                || client.status().get(),
+                |remaining| {
+                    runtime.block_on(async {
+                        tokio::time::timeout(remaining, client.client().status().get())
+                            .await
+                            .unwrap_or(Err(iroha::Error::Timeout {
+                                operation: "diagnostic.status",
+                            }))
+                    })
+                },
             )
             .wrap_err_with(|| format!("leakage telemetry status of validator {peer_index}"))?;
             let status = norito::encode_canonical(&status)?;
@@ -16208,7 +16233,7 @@ fn leakage_telemetry_status_propagates_a_local_timeout_and_other_named_refusals(
     let sleep = |pause: Duration| clock.set(clock.get() + pause);
     // A local timeout carries no HTTP answer from Torii and fails at once.
     let mut polls = 0;
-    let failure = leakage_status_retrying_transient(deadline, now, sleep, || {
+    let failure = leakage_status_retrying_state_busy(deadline, now, sleep, |_| {
         polls += 1;
         Err::<u8, _>(iroha::Error::Timeout {
             operation: "diagnostic.status",
@@ -16216,14 +16241,16 @@ fn leakage_telemetry_status_propagates_a_local_timeout_and_other_named_refusals(
     })
     .unwrap_err();
     assert_eq!(polls, 1, "{failure:#}");
-    // Every named transient reason other than StateBusy fails at once.
+    // Every named refusal other than StateBusy fails at once, including the other reasons the
+    // startup inventory treats as transient.
     for reason in [
         iroha::StatusFailureReason::DeadlineElapsed,
         iroha::StatusFailureReason::MailboxUnavailable,
         iroha::StatusFailureReason::CheckpointChanged,
+        iroha::StatusFailureReason::JournalMismatch,
     ] {
         let mut polls = 0;
-        let failure = leakage_status_retrying_transient(deadline, now, sleep, || {
+        let failure = leakage_status_retrying_state_busy(deadline, now, sleep, |_| {
             polls += 1;
             Err::<u8, _>(iroha::Error::StatusUnavailable {
                 reason: Some(reason),
@@ -16233,10 +16260,11 @@ fn leakage_telemetry_status_propagates_a_local_timeout_and_other_named_refusals(
         .unwrap_err();
         assert_eq!(polls, 1, "{reason:?}: {failure:#}");
     }
+    assert_eq!(clock.get(), start, "no propagated refusal waits");
 }
 
 #[test]
-fn leakage_telemetry_status_retries_only_typed_transient_refusals_before_its_deadline() {
+fn leakage_telemetry_status_retries_state_busy_within_the_shared_deadline() {
     use std::cell::Cell;
     let busy = || iroha::Error::StatusUnavailable {
         reason: Some(iroha::StatusFailureReason::StateBusy),
@@ -16247,31 +16275,43 @@ fn leakage_telemetry_status_retries_only_typed_transient_refusals_before_its_dea
     let deadline = start + Duration::from_secs(10);
     let now = || clock.get();
     let sleep = |pause: Duration| clock.set(clock.get() + pause);
-    // A busy refusal while State is published is retried, and the later status is returned.
-    let mut polls = 0;
-    let value = leakage_status_retrying_transient(deadline, now, sleep, || {
-        polls += 1;
-        if polls < 3 { Err(busy()) } else { Ok(7_u8) }
+    // StateBusy while State is published is retried, the later status is returned, and each
+    // request is offered only the time remaining before the shared deadline.
+    let mut offered = Vec::new();
+    let value = leakage_status_retrying_state_busy(deadline, now, sleep, |remaining| {
+        offered.push(remaining);
+        if offered.len() < 3 {
+            Err(busy())
+        } else {
+            Ok(7_u8)
+        }
     })
     .unwrap();
-    assert_eq!((value, polls), (7, 3));
-    // Any other refusal fails at once.
-    let mut polls = 0;
-    let failure = leakage_status_retrying_transient(deadline, now, sleep, || {
-        polls += 1;
-        Err::<u8, _>(iroha::Error::StatusUnavailable {
-            reason: Some(iroha::StatusFailureReason::JournalMismatch),
-            retry_after: None,
-        })
+    assert_eq!(value, 7);
+    assert_eq!(
+        offered,
+        [0, 1, 2].map(|polls| Duration::from_secs(10) - POLL_INTERVAL * polls)
+    );
+    // A StateBusy refusal that persists to the deadline fails with the last observation, and
+    // the last request is offered no more than what remained.
+    let start = clock.get();
+    let deadline = start + Duration::from_secs(10);
+    let mut offered = Vec::new();
+    let failure = leakage_status_retrying_state_busy(deadline, now, sleep, |remaining| {
+        offered.push(remaining);
+        Err::<u8, _>(busy())
     })
     .unwrap_err();
-    assert_eq!(polls, 1, "{failure:#}");
-    // A refusal that persists to the deadline fails with the last observation.
-    let failure = leakage_status_retrying_transient(deadline, now, sleep, || Err::<u8, _>(busy()))
-        .unwrap_err();
     assert!(clock.get() >= deadline);
     assert!(
-        format!("{failure:#}").contains("transient status refusal"),
+        offered
+            .iter()
+            .all(|remaining| *remaining <= Duration::from_secs(10)),
+        "{offered:?}"
+    );
+    assert_eq!(offered.last(), Some(&POLL_INTERVAL));
+    assert!(
+        format!("{failure:#}").contains("StateBusy status refusal"),
         "{failure:#}"
     );
 }
