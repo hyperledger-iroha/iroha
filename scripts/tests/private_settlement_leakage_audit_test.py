@@ -844,7 +844,12 @@ def _sample_world() -> dict[str, object]:
             "blocks": {"hash:" + "A" * 64 + "#ABCD": receipt},
             "revert": {},
         },
+        # The four raw-only settlement tables are outside the decoded comparison.
+        "private_settlement_governance": {"blocks": {}, "revert": {}},
         "private_settlement_roots": {"blocks": {"FF": "outside the compared subtrees"}},
+        "private_settlement_nullifiers": {"blocks": {}, "revert": {}},
+        "private_settlement_aborts": {"blocks": {}, "revert": {}},
+        "settlement_receipts": {"blocks": {}, "revert": {}},
     }
 
 
@@ -877,6 +882,59 @@ class SettlementStateStructureTests(unittest.TestCase):
             {"peer-000.json": []}, {"peer-000.json": []}
         )
         self.assertFalse(report["passed"])
+
+    def test_every_validator_needs_a_compared_generation(self) -> None:
+        document = json.dumps({"block_hashes": ["h"] * 9, "world": _sample_world()}).encode()
+        sides = {"peer-000.json": [document], "peer-001.json": []}
+        report = MODULE.compare_settlement_state_structure(sides, dict(sides))
+        self.assertFalse(report["passed"], report)
+
+    def test_equally_malformed_fixed_fields_fail(self) -> None:
+        # Each change is applied to both sides alike, so only an absolute width, wrapper
+        # cardinality or canonical form can catch it.
+        def pool(world: dict[str, object]) -> dict[str, object]:
+            return next(iter(world["private_settlement_pools"]["blocks"].values()))  # type: ignore[union-attr]
+
+        def receipt(world: dict[str, object]) -> dict[str, object]:
+            return next(iter(world["private_settlement_receipts"]["blocks"].values()))  # type: ignore[union-attr]
+
+        def roster(world: dict[str, object]) -> dict[str, object]:
+            return receipt(world)["authority_catalog"]["rosters"][0]  # type: ignore[index]
+
+        cases = {
+            "31-byte pool id": lambda world: pool(world).update(pool_id=[[1] * 31]),
+            "two wrapped pool ids": lambda world: pool(world).update(
+                pool_id=[[1] * 32, [1] * 32]
+            ),
+            "95-byte aggregate signature": lambda world: receipt(world)["legs"][0][  # type: ignore[index]
+                "commit"
+            ].update(aggregate_signature=[1] * 95),
+            "95-byte proof of possession": lambda world: roster(world).update(
+                validator_pops=[[1] * 95]
+            ),
+            "non-literal bundle id": lambda world: receipt(world)["manifest"].update(  # type: ignore[union-attr]
+                bundle_id="s" * 74
+            ),
+            "non-hex pool leaf": lambda world: pool(world).update(leaf="t" * 64),
+            "non-key validator": lambda world: roster(world).update(validators=["x" * 102]),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                left, right = _sample_world(), _sample_world()
+                change(left)
+                change(right)
+                with self.assertRaises(MODULE.AuditInputError):
+                    self.compare(left, right)
+
+    def test_settlement_tables_are_exactly_the_eight_known(self) -> None:
+        unknown = _sample_world()
+        unknown["private_settlement_ledger"] = {"blocks": {}, "revert": {}}
+        missing = _sample_world()
+        del missing["private_settlement_aborts"]
+        for name, world in (("unknown table", unknown), ("missing raw-only table", missing)):
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(MODULE.AuditInputError, "settlement tables"):
+                    self.compare(world, world)
 
     def test_extra_row_fails(self) -> None:
         right = _sample_world()
