@@ -13673,6 +13673,9 @@ fn set_smoke_registration_count(
         .insert(field.to_owned(), HarnessJsonValue::from(count));
 }
 
+/// Give `observation` one participant leg's local Prepare plane. Only a participant-committee
+/// validator holds one: peers 0-3 are the global committee and participant committee `c` is
+/// peers `4 + 4c` through `7 + 4c`, so the commitment names the committee.
 fn set_smoke_registration_local_leg(observation: &mut FaultStateObservationV1) {
     for (field, count) in [
         ("staged_pool_heads", 1),
@@ -13682,7 +13685,11 @@ fn set_smoke_registration_local_leg(observation: &mut FaultStateObservationV1) {
     ] {
         set_smoke_registration_count(observation, field, count);
     }
-    let committee = (observation.peer_index - 4) / 4;
+    let committee = observation
+        .peer_index
+        .checked_sub(4)
+        .expect("only a participant-committee validator (peer 4 or above) holds a local leg")
+        / 4;
     observation.staged_lock_commitment = (committee + 5).to_string().repeat(64);
 }
 
@@ -13892,11 +13899,16 @@ fn smoke_prepare_registration_requires_empty_baseline_and_exact_inventory() {
 
 #[test]
 fn fault_continuous_observer_tracks_local_reconciliation_without_partial_financial_state() {
-    let baseline = fault_observation_fixture(0, 'a', 0);
-    let finalized = fault_observation_fixture(0, 'b', 2);
+    // Local reconciliation happens on a participant-committee validator: peer 4 is the first
+    // validator of participant committee 0 (peers 0-3 are the global committee).
+    let observer = 4;
+    let baseline = fault_observation_fixture(observer, 'a', 0);
+    let finalized = fault_observation_fixture(observer, 'b', 2);
     let mut pending = finalized.clone();
     set_smoke_registration_local_leg(&mut pending);
-    let mut accumulator = FaultContinuousObservationAccumulatorV1::new(0, [9; Hash::LENGTH], true);
+    assert_eq!(pending.staged_lock_commitment, "5".repeat(64));
+    let mut accumulator =
+        FaultContinuousObservationAccumulatorV1::new(observer, [9; Hash::LENGTH], true);
     accumulator.checkpoint_phase(0, &[]).unwrap();
     accumulator.record(&baseline, &baseline, 2, 0).unwrap();
     accumulator.record(&baseline, &pending, 2, 0).unwrap();
@@ -13924,7 +13936,8 @@ fn fault_continuous_observer_tracks_local_reconciliation_without_partial_financi
             .is_err()
     );
     accumulator.finish().unwrap();
-    let mut stranded = FaultContinuousObservationAccumulatorV1::new(0, [9; Hash::LENGTH], true);
+    let mut stranded =
+        FaultContinuousObservationAccumulatorV1::new(observer, [9; Hash::LENGTH], true);
     stranded.checkpoint_phase(0, &[]).unwrap();
     stranded.record(&baseline, &baseline, 2, 0).unwrap();
     stranded.record(&baseline, &pending, 2, 0).unwrap();
