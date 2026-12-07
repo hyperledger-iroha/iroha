@@ -74,7 +74,7 @@ class PrivateSettlementLeakageAuditTests(unittest.TestCase):
         self, path: Path, rows: list[tuple[str, str, bytes]]
     ) -> Path:
         rows.sort(key=lambda row: (row[0], row[1]))
-        body = bytearray(MODULE.RESTRICTED_SOURCE_DOMAIN_V1)
+        body = bytearray(MODULE.RESTRICTED_SOURCE_DOMAIN_V2)
         body.extend(struct.pack("<I", len(rows)))
         for ordinal, (surface, relative, source) in enumerate(rows):
             encoded_surface = surface.encode("ascii")

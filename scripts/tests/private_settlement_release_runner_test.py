@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import stat
 import struct
 import sys
@@ -258,7 +259,7 @@ def _write_restricted_archive(
     path: Path, rows: list[tuple[str, str, bytes]]
 ) -> dict[str, dict[str, Any]]:
     rows.sort(key=lambda row: (row[0], row[1]))
-    body = bytearray(MODULE.LEAKAGE_RESTRICTED_SOURCE_DOMAIN_V1)
+    body = bytearray(MODULE.LEAKAGE_RESTRICTED_SOURCE_DOMAIN_V2)
     body.extend(struct.pack("<I", len(rows)))
     grouped: dict[str, list[bytes]] = {}
     for ordinal, (surface, relative, source) in enumerate(rows):
@@ -275,6 +276,219 @@ def _write_restricted_archive(
     path.write_bytes(bytes(body))
     path.chmod(0o600)
     return {surface: _source_binding(sources) for surface, sources in grouped.items()}
+
+
+_STORAGE_PRESENT_ROOTS = {
+    "kura": "storage",
+    "snapshot": "storage/snapshot",
+    "tiered_state_cold": "storage/tiered_state",
+    "da_replay_cache": "storage/da_replay",
+    "sumeragi_records": "storage-sumeragi-records",
+    "sumeragi_installation_log": "storage-sumeragi-installation.log",
+    "sumeragi_bodies": "storage-sumeragi-bodies",
+    "sccp_keeper_key": "storage/sccp/keeper-key",
+}
+
+
+def _storage_component(component: str) -> tuple[str, str, str]:
+    for candidate, _root, _pattern, group, klass, requirement in MODULE.LEAKAGE_STORAGE_COMPONENTS:
+        if candidate == component:
+            return group, klass, requirement
+    raise AssertionError(component)
+
+
+def _storage_inventory_document(
+    peer_index: int,
+    committee_member: bool,
+    files: list[tuple[str, str, str, bytes]],
+) -> tuple[list[tuple[str, str, bytes]], dict[str, Any]]:
+    """One validator's inventory record and its exported archive rows."""
+
+    rows: list[tuple[str, str, bytes]] = []
+    records = []
+    ordinals: dict[str, int] = {}
+    counts: dict[str, list[int]] = {}
+    for root, path, component, content in files:
+        group, klass, _requirement = _storage_component(component)
+        counts.setdefault(component, [0, 0])[0] += 1
+        archive_path = None
+        digest = None
+        if not content:
+            disposition = "empty"
+        elif klass == "secret":
+            disposition = "withheld_secret"
+        else:
+            disposition = "exported"
+            ordinal = ordinals.get(component, 0)
+            ordinals[component] = ordinal + 1
+            archive_path = f"{component}/peer-{peer_index:03}/{ordinal:06}"
+            digest = hashlib.sha256(content).hexdigest()
+            counts[component][1] += 1
+            rows.append((group, archive_path, content))
+        prefix = _STORAGE_PRESENT_ROOTS[root]
+        records.append(
+            {
+                "root": root,
+                "path": path,
+                "peer_path": prefix if path.startswith("@") else f"{prefix}/{path}",
+                "component": component,
+                "group": group,
+                "class": klass,
+                "disposition": disposition,
+                "bytes": len(content),
+                "sha256": digest,
+                "archive_path": archive_path,
+            }
+        )
+    seen: list[str] = []
+    for component, *_rest in MODULE.LEAKAGE_STORAGE_COMPONENTS:
+        if component not in seen:
+            seen.append(component)
+    document = {
+        "version": MODULE.LEAKAGE_STORAGE_INVENTORY_VERSION,
+        "peer_index": peer_index,
+        "participant_committee_member": committee_member,
+        "roots": [
+            {
+                "id": root,
+                "config_key": config_key,
+                "kind": kind,
+                "path": _STORAGE_PRESENT_ROOTS.get(root),
+                "present": root in _STORAGE_PRESENT_ROOTS,
+            }
+            for root, config_key, kind in MODULE.LEAKAGE_STORAGE_ROOTS
+        ],
+        "files": records,
+        "components": [
+            {
+                "id": component,
+                "group": _storage_component(component)[0],
+                "class": _storage_component(component)[1],
+                "requirement": _storage_component(component)[2],
+                "files": counts.get(component, [0, 0])[0],
+                "exported": counts.get(component, [0, 0])[1],
+            }
+            for component in seen
+        ],
+    }
+    return rows, document
+
+
+def _storage_peer_files(
+    peer_index: int, committee_member: bool, marker: bytes
+) -> list[tuple[str, str, str, bytes]]:
+    """Every mandatory storage component of one validator, plus withheld key material."""
+
+    lane = "ab" * 32
+    generation = "cd" * 32
+    height = f"{3:020}"
+
+    def body(name: str) -> bytes:
+        return f"opaque-{name}-{peer_index:03}-".encode() + marker
+
+    files = [
+        ("kura", "blocks/canonical/blocks.data", "canonical_block_data", body("blocks")),
+        ("kura", "blocks/canonical/blocks.index", "canonical_block_index", b""),
+        ("kura", "blocks/canonical/blocks.hashes", "canonical_block_hashes", b""),
+        ("kura", "blocks/canonical/blocks.count.norito", "canonical_block_count", b""),
+        ("kura", f"blocks/instances/{lane}/blocks.data", "lane_block_data", b""),
+        ("kura", f"blocks/instances/{lane}/blocks.index", "lane_block_index", b""),
+        ("kura", f"blocks/instances/{lane}/blocks.hashes", "lane_block_hashes", b""),
+        ("kura", f"blocks/instances/{lane}/blocks.count.norito", "lane_block_count", b""),
+        (
+            "kura",
+            f"blocks/instances/{lane}/.lane-incarnation.norito",
+            "lane_block_incarnation",
+            b"",
+        ),
+        ("kura", f"lanes/{lane}/{height}.frame", "lane_frame", body("frame")),
+        ("kura", "da-shard-cursors.norito", "da_shard_cursor_journal", b""),
+        ("kura", "lane_geometry_journal.norito", "lane_geometry_journal", b""),
+        ("kura", "query-index-status.norito", "query_index_status", b""),
+        ("kura", f"native-contexts/{height}-{lane}.nrt", "native_context", body("context")),
+        (
+            "kura",
+            "private-settlement-sidecars-v1/.inventory-size",
+            "private_settlement_sidecar_inventory_size",
+            b"",
+        ),
+        ("snapshot", "current", "snapshot_current_pointer", f"{generation}\n".encode()),
+        ("tiered_state_cold", f"{height}/manifest.json", "tiered_state_cold_manifest", b""),
+        ("sccp_keeper_key", "keeper.key", "sccp_keeper_key", b"withheld-key"),
+        ("da_replay_cache", "replay_cursors.journal", "da_replay_cursor_journal", b""),
+        ("sumeragi_records", "store_id", "sumeragi_record_store_id", b""),
+        (
+            "sumeragi_records",
+            f"{lane}/{generation}.record",
+            "sumeragi_safety_record",
+            body("record"),
+        ),
+        ("sumeragi_installation_log", "@file", "sumeragi_installation_log", body("log")),
+        (
+            "sumeragi_bodies",
+            f"bodies/{lane}/.custody.lock",
+            "sumeragi_body_custody_lock",
+            b"",
+        ),
+    ]
+    files.extend(
+        ("snapshot", f"generations/{generation}/{name}", "snapshot_generation", body(name))
+        for name in sorted(MODULE.LEAKAGE_SNAPSHOT_GENERATION_FILES)
+    )
+    if committee_member:
+        files.append(
+            (
+                "kura",
+                f"private-settlement-sidecars-v1/{lane}.aps1",
+                "private_settlement_sidecar_record",
+                body("sidecar"),
+            )
+        )
+    return files
+
+
+def _storage_fixture(
+    peer_count: int, marker: bytes
+) -> tuple[list[tuple[str, str, bytes]], list[bytes]]:
+    """Exported storage rows and canonical inventory records of every validator."""
+
+    rows: list[tuple[str, str, bytes]] = []
+    documents: list[bytes] = []
+    for peer_index in range(peer_count):
+        committee_member = peer_index >= MODULE.VALIDATORS_PER_DATASPACE
+        peer_rows, document = _storage_inventory_document(
+            peer_index,
+            committee_member,
+            _storage_peer_files(peer_index, committee_member, marker),
+        )
+        rows.extend(peer_rows)
+        documents.append(
+            json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
+        )
+    return rows, documents
+
+
+def _storage_frames(rows: list[tuple[str, str, bytes]]) -> dict[str, bytes]:
+    """Public v2 digest frame of each storage group, in archive order."""
+
+    frames = {}
+    for surface, kind in MODULE.LEAKAGE_STORAGE_GROUP_KINDS.items():
+        group_rows = sorted(
+            (path, content) for group, path, content in rows if group == surface
+        )
+        frame = bytearray(MODULE.LEAKAGE_ARTIFACT_FRAME_DOMAIN_V2)
+        frame.extend(struct.pack("<H", len(kind)))
+        frame.extend(kind.encode())
+        frame.extend(struct.pack("<I", len(group_rows)))
+        for ordinal, (path, content) in enumerate(group_rows):
+            component = path.split("/")[0].encode()
+            frame.extend(struct.pack("<IH", ordinal, len(component)))
+            frame.extend(component)
+            frame.extend(hashlib.sha256(path.encode()).digest())
+            frame.extend(struct.pack("<Q", len(content)))
+            frame.extend(hashlib.sha256(content).digest())
+        frames[surface] = bytes(frame)
+    return frames
 
 
 def leakage_payload(job: dict[str, Any], evidence: Path) -> dict[str, Any]:
@@ -393,24 +607,9 @@ def leakage_payload(job: dict[str, Any], evidence: Path) -> dict[str, Any]:
             json.dumps({"version": 1, "records": records}, sort_keys=True),
             encoding="utf-8",
         )
-    derivative_sources: dict[str, bytes] = {}
-    for surface, kind in (
-        ("kura_artifact", "kura"),
-        ("merge_artifact", "merge"),
-        ("snapshot_artifact", "snapshot"),
-    ):
-        source = f"opaque-source-{surface}-".encode() + variant_marker
-        derivative_sources[surface] = source
-        (evidence / MODULE.SURFACE_FILES[surface]).write_bytes(
-            MODULE.LEAKAGE_ARTIFACT_FRAME_DOMAIN_V1
-            + struct.pack("<H", len(kind))
-            + kind.encode()
-            + struct.pack("<I", 1)
-            + struct.pack("<I", 0)
-            + hashlib.sha256(f"path-{surface}".encode()).digest()
-            + struct.pack("<Q", len(source))
-            + hashlib.sha256(source).digest()
-        )
+    storage_rows, storage_inventories = _storage_fixture(peer_count, variant_marker)
+    for surface, frame in _storage_frames(storage_rows).items():
+        (evidence / MODULE.SURFACE_FILES[surface]).write_bytes(frame)
     restricted_rows: list[tuple[str, str, bytes]] = [
         ("block_wire_capture", "carrier-block-wire.bin", (evidence / MODULE.SURFACE_FILES["block_wire_capture"]).read_bytes()),
         ("event_capture", "event-000.norito", event_sources[0]),
@@ -419,7 +618,6 @@ def leakage_payload(job: dict[str, Any], evidence: Path) -> dict[str, Any]:
             "coordinator-000/stdout-stderr.log",
             b"coordinator-log",
         ),
-        ("confidential_da", "sidecar-000.bin", b"opaque-confidential-sidecar"),
     ]
     restricted_rows.extend(
         ("query_capture", f"peer-{index:03}.norito", source)
@@ -433,8 +631,11 @@ def leakage_payload(job: dict[str, Any], evidence: Path) -> dict[str, Any]:
         ("telemetry_capture", f"peer-{index:03}.status-metrics", source)
         for index, source in enumerate(telemetry_sources)
     )
-    for surface, source in derivative_sources.items():
-        restricted_rows.append((surface, f"path-{surface}", source))
+    restricted_rows.extend(storage_rows)
+    restricted_rows.extend(
+        ("storage_inventory", f"peer-{index:03}.json", document)
+        for index, document in enumerate(storage_inventories)
+    )
     restricted_rows.extend(
         ("atomicity_observation", f"peer-{index:03}.json", _atomicity_evidence(index, 3))
         for index in range(peer_count)
@@ -3153,6 +3354,241 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
             source = Path(temporary)
             with self.assertRaisesRegex(MODULE.RunnerError, "outside"):
                 MODULE.require_external_output(source / "evidence", source)
+
+
+class LeakageStorageSchemaV2Tests(unittest.TestCase):
+    """Schema version 2 of the validator storage evidence."""
+
+    HARNESS = (
+        Path(__file__).resolve().parents[2]
+        / "integration_tests/tests/nexus/atomic_private_settlement_real_process_harness.rs"
+    )
+
+    def test_component_and_root_tables_mirror_the_harness(self) -> None:
+        source = self.HARNESS.read_text(encoding="utf-8")
+        groups = {
+            "Kura": "kura_artifact",
+            "Merge": "merge_artifact",
+            "Snapshot": "snapshot_artifact",
+        }
+        requirements = {
+            "Optional": "optional",
+            "Present": "present",
+            "Exported": "exported",
+            "CommitteeExported": "committee_exported",
+        }
+        components = tuple(
+            (component, root, pattern, groups[group], klass.lower(), requirements[requirement])
+            for component, root, pattern, group, klass, requirement in re.findall(
+                r'leakage_storage_component\(\s*"([a-z_]+)",\s*"([a-z_]+)",\s*"([^"]+)",'
+                r"\s*(Kura|Merge|Snapshot),\s*(Content|Marker|Secret),"
+                r"\s*(Optional|Present|Exported|CommitteeExported),?\s*\)",
+                source,
+            )
+        )
+        self.assertEqual(components, MODULE.LEAKAGE_STORAGE_COMPONENTS)
+        root_block = source[source.index("const LEAKAGE_STORAGE_ROOT_IDS_V2") :]
+        root_block = root_block[: root_block.index("];")]
+        declared = source[source.index("fn leakage_storage_roots_from_config(") :]
+        declared = declared[: declared.index("ensure!(")]
+        kinds = dict(re.findall(r'\(\s*"([a-z_]+)",\s*(Directory|File),', declared))
+        self.assertEqual(
+            tuple(
+                (root, key, kinds[root].lower())
+                for root, key in re.findall(r'\(\s*"([a-z_]+)",\s*"([^"]+)",?\s*\)', root_block)
+            ),
+            MODULE.LEAKAGE_STORAGE_ROOTS,
+        )
+        generation = re.search(
+            r"const LEAKAGE_SNAPSHOT_GENERATION_FILES: \[&str; 5\] = \[(.*?)\];",
+            source,
+            re.S,
+        )
+        assert generation is not None
+        self.assertEqual(
+            frozenset(re.findall(r'"([^"]+)"', generation.group(1))),
+            MODULE.LEAKAGE_SNAPSHOT_GENERATION_FILES,
+        )
+        self.assertIn('b"iroha:aps-leakage-artifact:v2\\0"', source)
+        self.assertIn('b"APSRAW2\\0"', source)
+        self.assertIn("const LEAKAGE_STORAGE_INVENTORY_VERSION: u32 = 2;", source)
+
+    def build(
+        self,
+        directory: Path,
+        files_hook: Any = None,
+        document_hook: Any = None,
+        rows_hook: Any = None,
+    ) -> tuple[Path, dict[str, dict[str, Any]]]:
+        rows: list[tuple[str, str, bytes]] = []
+        documents = []
+        for peer in range(16):
+            committee = peer >= MODULE.VALIDATORS_PER_DATASPACE
+            files = _storage_peer_files(peer, committee, b"L")
+            if files_hook is not None:
+                files = files_hook(peer, files)
+            peer_rows, document = _storage_inventory_document(peer, committee, files)
+            if document_hook is not None:
+                document_hook(peer, document)
+            rows.extend(peer_rows)
+            documents.append(
+                json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
+            )
+        if rows_hook is not None:
+            rows = rows_hook(rows)
+        path = directory / "restricted-audit-sources.bin"
+        _write_restricted_archive(
+            path,
+            list(rows)
+            + [
+                ("storage_inventory", f"peer-{index:03}.json", document)
+                for index, document in enumerate(documents)
+            ],
+        )
+        return path, MODULE._validate_restricted_leakage_source_archive(path)
+
+    def assert_rejected(self, pattern: str, **hooks: Any) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path, groups = self.build(Path(temporary), **hooks)
+            with self.assertRaisesRegex(MODULE.RunnerError, pattern):
+                MODULE._validate_leakage_storage_inventories(path, groups, 3, 16)
+
+    def test_storage_inventory_replays_and_binds_every_exported_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path, groups = self.build(Path(temporary))
+            totals = MODULE._validate_leakage_storage_inventories(path, groups, 3, 16)
+        self.assertEqual(totals["withheld_secret"], 16)
+        self.assertEqual(totals["empty"], 16 * 16)
+        self.assertEqual(totals["exported"], 16 * 11 + 12)
+        self.assertEqual(
+            totals["files"], totals["exported"] + totals["empty"] + totals["withheld_secret"]
+        )
+
+    def test_storage_inventory_rejects_missing_or_empty_mandatory_components(self) -> None:
+        def without(component: str, peer_index: int) -> Any:
+            return lambda peer, files: [
+                file for file in files if peer != peer_index or file[2] != component
+            ]
+
+        def emptied(component: str) -> Any:
+            return lambda peer, files: [
+                (root, path, name, b"" if peer == 2 and name == component else content)
+                for root, path, name, content in files
+            ]
+
+        for component in (
+            "lane_frame",
+            "canonical_block_data",
+            "snapshot_current_pointer",
+            "sumeragi_safety_record",
+            "lane_block_count",
+            "da_replay_cursor_journal",
+            "tiered_state_cold_manifest",
+        ):
+            with self.subTest(component=component):
+                self.assert_rejected(component, files_hook=without(component, 2))
+        self.assert_rejected("lane_frame", files_hook=emptied("lane_frame"))
+        self.assert_rejected(
+            "private_settlement_sidecar_record",
+            files_hook=without("private_settlement_sidecar_record", 5),
+        )
+
+    def test_storage_inventory_rejects_false_records(self) -> None:
+        def add_undeclared(peer: int, files: list[Any]) -> list[Any]:
+            return files + [("kura", "merge_ledger/0.log", "lane_frame", b"retired")]
+
+        self.assert_rejected("does not classify", files_hook=add_undeclared)
+
+        def claim_committee(peer: int, document: dict[str, Any]) -> None:
+            if peer == 0:
+                document["participant_committee_member"] = True
+
+        self.assert_rejected("committee membership", document_hook=claim_committee)
+
+        def export_secret(peer: int, document: dict[str, Any]) -> None:
+            for record in document["files"]:
+                if record["component"] == "sccp_keeper_key":
+                    record["disposition"] = "exported"
+
+        self.assert_rejected("false disposition", document_hook=export_secret)
+
+        def below_absent_root(peer: int, document: dict[str, Any]) -> None:
+            for root in document["roots"]:
+                if root["id"] == "sccp_keeper_key":
+                    root["present"] = False
+                    root["path"] = None
+
+        self.assert_rejected("absent storage root", document_hook=below_absent_root)
+
+        def false_summary(peer: int, document: dict[str, Any]) -> None:
+            document["components"][0]["files"] += 1
+
+        self.assert_rejected("summary is false", document_hook=false_summary)
+        self.assert_rejected(
+            "differ from the validators' storage inventories",
+            rows_hook=lambda rows: [row for row in rows if row[0] != "merge_artifact"]
+            + [row for row in rows if row[0] == "merge_artifact"][1:],
+        )
+
+    def test_storage_inventory_requires_a_complete_pointed_snapshot(self) -> None:
+        self.assert_rejected(
+            "snapshot store is incomplete",
+            files_hook=lambda peer, files: [
+                file
+                for file in files
+                if peer != 3 or not file[1].endswith("/snapshot.sig")
+            ],
+        )
+        self.assert_rejected(
+            "names no retained generation",
+            files_hook=lambda peer, files: [
+                (root, path, name, f"{'ef' * 32}\n".encode() if name == "snapshot_current_pointer" else content)
+                for root, path, name, content in files
+            ],
+        )
+
+    def test_old_layout_and_misgrouped_components_are_rejected(self) -> None:
+        rows, _documents = _storage_fixture(16, b"L")
+        frames = _storage_frames(rows)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            frame_path = root / "merge.bin"
+            frame_path.write_bytes(frames["merge_artifact"])
+            count, _bytes, parsed = MODULE._validate_leakage_digest_derivative(
+                frame_path, "merge"
+            )
+            self.assertEqual(count, len(parsed))
+            self.assertTrue(all(row["component"] for row in parsed))
+            frame_path.write_bytes(
+                b"iroha:aps-leakage-artifact:v1\0"
+                + frames["merge_artifact"][len(MODULE.LEAKAGE_ARTIFACT_FRAME_DOMAIN_V2) :]
+            )
+            with self.assertRaisesRegex(MODULE.RunnerError, "wrong domain"):
+                MODULE._validate_leakage_digest_derivative(frame_path, "merge")
+            misgrouped = _storage_frames(
+                [("merge_artifact", "native_context/peer-000/000000", b"context")]
+            )["merge_artifact"]
+            frame_path.write_bytes(misgrouped)
+            with self.assertRaisesRegex(MODULE.RunnerError, "outside its group"):
+                MODULE._validate_leakage_digest_derivative(frame_path, "merge")
+            archive = root / "restricted-audit-sources.bin"
+            _write_restricted_archive(archive, [("query_capture", "peer-000.norito", b"a")])
+            archive.write_bytes(b"APSRAW1\0" + archive.read_bytes()[8:])
+            with self.assertRaisesRegex(MODULE.RunnerError, "wrong domain"):
+                MODULE._validate_restricted_leakage_source_archive(archive)
+        self.assertEqual(
+            MODULE._leakage_storage_archive_component(
+                "lane_frame/peer-004/000001", "merge_artifact"
+            ),
+            "lane_frame",
+        )
+        for path, surface in (
+            ("lane_frame/peer-004/000001", "kura_artifact"),
+            ("path-merge_artifact", "merge_artifact"),
+            ("unknown/peer-000/000000", "kura_artifact"),
+        ):
+            with self.subTest(path=path), self.assertRaises(MODULE.RunnerError):
+                MODULE._leakage_storage_archive_component(path, surface)
 
 
 class PrivateSettlementFailureRetentionTests(unittest.TestCase):

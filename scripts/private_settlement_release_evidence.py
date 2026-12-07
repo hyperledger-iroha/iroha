@@ -127,6 +127,11 @@ REQUIRED_TRAFFIC_COUNT_CHANNELS = (
     "log_records",
     "telemetry_records",
 )
+# `kura_artifact`, `merge_artifact` and `snapshot_artifact` name validator storage
+# groups. Their evidence is schema version 2: each public frame row names its storage
+# component, the restricted archive (`APSRAW2`) retains each exported file and every
+# validator's storage inventory, and the replayed release runner rejects any other
+# layout.
 REQUIRED_LEAKAGE_ARTIFACT_KINDS = (
     "block_wire_capture",
     "event_capture",

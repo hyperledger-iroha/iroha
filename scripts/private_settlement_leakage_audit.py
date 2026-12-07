@@ -53,11 +53,10 @@ REQUIRED_COUNT_CHANNELS = (
 RESTRICTED_DIFFERENTIAL_SIZE_EXEMPT = frozenset(
     {"restricted-audit-sources.bin", "raw-loopback.pcap"}
 )
-RESTRICTED_SOURCE_DOMAIN_V1 = b"APSRAW1\0"
+RESTRICTED_SOURCE_DOMAIN_V2 = b"APSRAW2\0"
 RESTRICTED_FIXED_SHAPE_GROUPS = frozenset(
     {
         "block_wire_capture",
-        "confidential_da",
         "event_capture",
         "kura_artifact",
         "merge_artifact",
@@ -638,7 +637,7 @@ def restricted_source_archive_shape(path: Path) -> list[tuple[str, str, int]]:
     rows: list[tuple[str, str, int]] = []
     try:
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
-            if read_exact(stream, len(RESTRICTED_SOURCE_DOMAIN_V1), "domain") != RESTRICTED_SOURCE_DOMAIN_V1:
+            if read_exact(stream, len(RESTRICTED_SOURCE_DOMAIN_V2), "domain") != RESTRICTED_SOURCE_DOMAIN_V2:
                 raise AuditInputError("restricted source archive has the wrong domain")
             count = struct.unpack("<I", read_exact(stream, 4, "count"))[0]
             if count == 0 or count > MAX_ARTIFACT_FILES:
