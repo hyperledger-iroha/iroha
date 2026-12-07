@@ -284,6 +284,7 @@ def _carrier_shape(participants: int = 3) -> dict[str, Any]:
     return {
         "version": MODULE.LEAKAGE_CARRIER_SHAPE_VERSION,
         "block_transaction_count": 1,
+        "carrier_transaction_ordinal": 0,
         "transaction_encoded_bytes": 11_422,
         "instruction_encoded_bytes": [11_057],
         "bundle": {
@@ -3429,6 +3430,13 @@ class LeakageCarrierShapeTests(unittest.TestCase):
             "one carrier instruction": mutated(
                 lambda shape: shape["instruction_encoded_bytes"].append(1)
             ),
+            "carrier_transaction_ordinal": mutated(
+                lambda shape: shape.update(carrier_transaction_ordinal=1)
+            ),
+            "missing=['carrier_transaction_ordinal']": mutated(
+                lambda shape: shape.pop("carrier_transaction_ordinal")
+            ),
+            "unsupported version": mutated(lambda shape: shape.update(version=1)),
         }
         for message, document in cases.items():
             with self.subTest(message=message):
@@ -3437,6 +3445,35 @@ class LeakageCarrierShapeTests(unittest.TestCase):
                 self.assertIn(message, str(raised.exception))
         with self.assertRaisesRegex(MODULE.RunnerError, "path is non-canonical"):
             self.validate(_carrier_shape_document(), "shape.json")
+
+    def test_a_later_carrier_ordinal_replays_within_its_block(self) -> None:
+        shape = _carrier_shape()
+        shape.update(block_transaction_count=3, carrier_transaction_ordinal=2)
+        self.assertEqual(self.validate(_carrier_shape_document(shape)), shape)
+
+    def test_structure_side_needs_the_carrier_record_and_every_inventory(self) -> None:
+        job = {"variant": "left", "canary_names": [], "canary_commitments": {}}
+        with tempfile.TemporaryDirectory() as temporary:
+            evidence = Path(temporary)
+            leakage_payload(job, evidence)
+            self.assertEqual(MODULE.validate_leakage_structure_side(evidence), _carrier_shape())
+            archive = evidence / MODULE.SURFACE_FILES["restricted_audit_source"]
+            storage_rows, inventories = _storage_fixture(16, b"L")
+            kept = [
+                ("storage_inventory", f"peer-{index:03}.json", document)
+                for index, document in enumerate(inventories)
+            ] + storage_rows
+            _write_restricted_archive(archive, list(kept))
+            with self.assertRaisesRegex(
+                MODULE.RunnerError, "lacks a structure source: carrier_shape"
+            ):
+                MODULE.validate_leakage_structure_side(evidence)
+            _write_restricted_archive(
+                archive,
+                kept[1:] + [("carrier_shape", "carrier-shape.json", _carrier_shape_document())],
+            )
+            with self.assertRaisesRegex(MODULE.RunnerError, "does not cover every validator"):
+                MODULE.validate_leakage_structure_side(evidence)
 
 
 class LeakageStoragePathSlotsTests(unittest.TestCase):

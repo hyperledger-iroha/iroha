@@ -4977,7 +4977,15 @@ def derive_leakage_nonpacket_counts(evidence_dir: Path) -> dict[str, int]:
     }
 
 
-LEAKAGE_CARRIER_SHAPE_VERSION = 1
+LEAKAGE_CARRIER_SHAPE_VERSION = 2
+LEAKAGE_CARRIER_SHAPE_FIELDS = (
+    "version",
+    "block_transaction_count",
+    "carrier_transaction_ordinal",
+    "transaction_encoded_bytes",
+    "instruction_encoded_bytes",
+    "bundle",
+)
 LEAKAGE_CARRIER_SHAPE_LEG_FIELDS = (
     "delta_encoded_bytes",
     "nullifier_slots",
@@ -4990,36 +4998,36 @@ LEAKAGE_CARRIER_SHAPE_LEG_FIELDS = (
 )
 
 
-def _validate_leakage_carrier_shape(
-    archive: Path, rows: Sequence[Mapping[str, Any]], participants: int
-) -> dict[str, Any]:
-    """Validate the restricted carrier-shape record (decision 2(i)) and return it."""
+def validate_leakage_carrier_shape_record(raw: bytes, participants: int) -> dict[str, Any]:
+    """Validate one restricted carrier-shape record's exact typed layout and return it.
 
-    if [row["relative_path"] for row in rows] != ["carrier-shape.json"]:
-        raise RunnerError("restricted carrier shape path is non-canonical")
+    Shared with the paired structure check (`private_settlement_leakage_audit`), so a
+    stand-alone pair comparison applies exactly this layout to each side.
+    """
+
     label = "carrier shape"
     try:
-        text = _read_restricted_archive_row(archive, rows[0]).decode("utf-8")
+        text = raw.decode("utf-8")
     except UnicodeError as error:
         raise RunnerError(f"{label} is not UTF-8") from error
     document = exact_fields(
-        strict_json_loads(text, label),
-        {
-            "version",
-            "block_transaction_count",
-            "transaction_encoded_bytes",
-            "instruction_encoded_bytes",
-            "bundle",
-        },
-        label,
+        strict_json_loads(text, label), set(LEAKAGE_CARRIER_SHAPE_FIELDS), label
     )
     if bounded_integer(document["version"], 1, 1_000, f"{label}.version") != (
         LEAKAGE_CARRIER_SHAPE_VERSION
     ):
         raise RunnerError(f"{label} has an unsupported version")
     bound = leakage_audit.DEFAULT_MAX_FILE_BYTES
-    bounded_integer(
+    transactions = bounded_integer(
         document["block_transaction_count"], 1, MAX_OBSERVATION_COUNT, f"{label}.block_transaction_count"
+    )
+    # The carrier's position among the block's external entrypoints, which are the
+    # transactions of the public block wire in order.
+    bounded_integer(
+        document["carrier_transaction_ordinal"],
+        0,
+        transactions - 1,
+        f"{label}.carrier_transaction_ordinal",
     )
     bounded_integer(document["transaction_encoded_bytes"], 1, bound, f"{label}.transaction_encoded_bytes")
     instructions = document["instruction_encoded_bytes"]
@@ -5055,6 +5063,47 @@ def _validate_leakage_carrier_shape(
         for position, size in enumerate(outputs):
             bounded_integer(size, 1, bound, f"{leg_label}.encrypted_output_encoded_bytes[{position}]")
     return document
+
+
+def _validate_leakage_carrier_shape(
+    archive: Path, rows: Sequence[Mapping[str, Any]], participants: int
+) -> dict[str, Any]:
+    """Validate the restricted carrier-shape record (decision 2(i)) and return it."""
+
+    if [row["relative_path"] for row in rows] != ["carrier-shape.json"]:
+        raise RunnerError("restricted carrier shape path is non-canonical")
+    return validate_leakage_carrier_shape_record(
+        _read_restricted_archive_row(archive, rows[0]), participants
+    )
+
+
+def validate_leakage_structure_side(evidence_dir: Path) -> dict[str, Any]:
+    """Validate one side's inputs to the paired structure checks; return its carrier record.
+
+    Shared with `private_settlement_leakage_audit.compare_paired_structure`, which reports
+    no paired check before both sides pass: the retained archive must replay, hold the one
+    canonical carrier-shape record and every validator's storage inventory, and each
+    inventory must replay against the declared components and the retained storage rows.
+    """
+
+    archive = regular_file_under(
+        evidence_dir,
+        PurePosixPath(SURFACE_FILES["restricted_audit_source"]),
+        "restricted leakage source archive",
+    )
+    groups = _validate_restricted_leakage_source_archive(archive)
+    required = {"storage_inventory", "carrier_shape", *LEAKAGE_STORAGE_GROUP_KINDS}
+    if not required <= set(groups):
+        raise RunnerError(
+            "restricted leakage source archive lacks a structure source: "
+            + ", ".join(sorted(required - set(groups)))
+        )
+    peer_count = (PRIMARY_PARTICIPANTS + 1) * VALIDATORS_PER_DATASPACE
+    carrier = _validate_leakage_carrier_shape(
+        archive, groups["carrier_shape"]["rows"], PRIMARY_PARTICIPANTS
+    )
+    _validate_leakage_storage_inventories(archive, groups, PRIMARY_PARTICIPANTS, peer_count)
+    return carrier
 
 
 def _validate_retained_nonpacket_source_rows(

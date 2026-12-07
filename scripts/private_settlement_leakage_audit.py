@@ -1126,12 +1126,54 @@ def compare_inventory_structure(
 
 
 # Decision 2(i): the settlement carrier's shape. The harness records the carrier's encoded
-# lengths, fixed slots and signer counts in the restricted `carrier_shape` row; the public
-# block wire gives the carrier block's transaction count and each transaction's field lengths.
+# lengths, fixed slots, signer counts and position in the restricted `carrier_shape` row; the
+# public block wire gives the carrier block's transaction count and each transaction's
+# schema-checked field lengths.
 CARRIER_SHAPE_SURFACE = "carrier_shape"
 BLOCK_WIRE_MAGIC = b"APSBLK1\0"
+BLOCK_WIRE_VERSION = 1
 NORITO_HEADER_MAGIC = b"NRT0"
 NORITO_HEADER_BYTES = 40
+# The canonical block wire's Norito header: version 0.0, no compression, and only the
+# compact-length layout flag.
+NORITO_COMPACT_LEN_FLAGS = 0x02
+_OPAQUE = "opaque"
+
+
+def _fixed_field(width: int) -> tuple[str, int]:
+    return ("fixed", width)
+
+
+def _option_field(inner: Any) -> tuple[str, Any]:
+    return ("option", inner)
+
+
+def _struct_fields(*fields: tuple[str, Any]) -> tuple[str, tuple[tuple[str, Any], ...]]:
+    return ("struct", fields)
+
+
+# `SignedTransaction` as an external entrypoint of the block wire carries it
+# (`crates/iroha_data_model/src/transaction/signed.rs`). Every struct field is length-prefixed;
+# an `Option` is one tag byte, followed for `Some` by one length-prefixed body. Opaque fields
+# are checked only for their framing and keep their lengths.
+CARRIER_TRANSACTION_LAYOUT = _struct_fields(
+    ("signature", _struct_fields(("signature", _OPAQUE))),
+    (
+        "payload",
+        _struct_fields(
+            ("domain", _OPAQUE),
+            ("authority", _OPAQUE),
+            ("creation_time_ms", _fixed_field(8)),
+            ("instructions", _OPAQUE),
+            ("time_to_live_ms", _option_field(_fixed_field(8))),
+            ("nonce", _option_field(_fixed_field(4))),
+            ("fee_payment", _OPAQUE),
+            ("metadata", _OPAQUE),
+            ("attachments", _option_field(_OPAQUE)),
+        ),
+    ),
+    ("multisig_signatures", _option_field(_OPAQUE)),
+)
 
 
 def _leb128_at(data: bytes, offset: int, end: int) -> tuple[int, int]:
@@ -1162,6 +1204,46 @@ def _norito_fields(data: bytes, start: int, end: int) -> list[tuple[int, int]]:
     return fields
 
 
+def _carrier_layout_shape(
+    data: bytes, start: int, end: int, layout: Any, path: str
+) -> list[int]:
+    """Check `data[start:end]` against one layout node; return its nested shape.
+
+    A struct's shape is its field lengths and an option's is its tag followed, for `Some`,
+    by its body's length. Opaque and fixed fields have no nested shape. Anything that does
+    not decode as its layout fails.
+    """
+
+    if layout == _OPAQUE:
+        return []
+    kind = layout[0]
+    if kind == "fixed":
+        if end - start != layout[1]:
+            raise AuditInputError(f"carrier transaction {path} is not {layout[1]} bytes")
+        return []
+    if kind == "option":
+        if end <= start or data[start] not in (0, 1):
+            raise AuditInputError(f"carrier transaction {path} has no option tag")
+        if data[start] == 0:
+            if end - start != 1:
+                raise AuditInputError(f"carrier transaction {path} is None with a body")
+            return [0]
+        fields = _norito_fields(data, start + 1, end)
+        if len(fields) != 1:
+            raise AuditInputError(f"carrier transaction {path} is not one optional body")
+        body_at, body_length = fields[0]
+        _carrier_layout_shape(data, body_at, body_at + body_length, layout[1], path)
+        return [1, body_length]
+    fields = _norito_fields(data, start, end)
+    if len(fields) != len(layout[1]):
+        raise AuditInputError(
+            f"carrier transaction {path} does not hold exactly its {len(layout[1])} fields"
+        )
+    for (name, node), (at, length) in zip(layout[1], fields):
+        _carrier_layout_shape(data, at, at + length, node, f"{path}.{name}")
+    return [length for _at, length in fields]
+
+
 def carrier_block_wire_shape(path: Path) -> dict[str, Any]:
     """Transaction count and per-transaction field lengths of the public carrier block."""
 
@@ -1173,8 +1255,15 @@ def carrier_block_wire_shape(path: Path) -> dict[str, Any]:
         raise AuditInputError("carrier block wire frame length is false")
     header = wire[1 : 1 + NORITO_HEADER_BYTES]
     payload = wire[1 + NORITO_HEADER_BYTES :]
-    if header[:4] != NORITO_HEADER_MAGIC or int.from_bytes(header[23:31], "little") != len(payload):
-        raise AuditInputError("carrier block wire has a false Norito header")
+    if (
+        wire[0] != BLOCK_WIRE_VERSION
+        or header[:4] != NORITO_HEADER_MAGIC
+        or header[4:6] != b"\0\0"
+        or header[22] != 0
+        or header[39] != NORITO_COMPACT_LEN_FLAGS
+        or int.from_bytes(header[23:31], "little") != len(payload)
+    ):
+        raise AuditInputError("carrier block wire has a false version or Norito header")
     top = _norito_fields(payload, 0, len(payload))
     if len(top) != 4:
         raise AuditInputError("carrier block is not a four-field signed block")
@@ -1198,20 +1287,24 @@ def carrier_block_wire_shape(path: Path) -> dict[str, Any]:
         if transaction_at + transaction_length != at + length:
             raise AuditInputError("carrier block transaction does not fill its entrypoint")
         fields = _norito_fields(payload, transaction_at, transaction_at + transaction_length)
-        nested = []
-        for field_at, field_length in fields:
-            try:
-                nested.append(
-                    [size for _at, size in _norito_fields(payload, field_at, field_at + field_length)]
-                )
-            except AuditInputError:
-                nested.append(None)
+        _carrier_layout_shape(
+            payload,
+            transaction_at,
+            transaction_at + transaction_length,
+            CARRIER_TRANSACTION_LAYOUT,
+            "transaction",
+        )
         transactions.append(
             {
                 "entrypoint_bytes": length,
                 "transaction_bytes": transaction_length,
                 "field_bytes": [size for _at, size in fields],
-                "nested_field_bytes": nested,
+                "nested_field_bytes": [
+                    _carrier_layout_shape(payload, field_at, field_at + size, node, name)
+                    for (name, node), (field_at, size) in zip(
+                        CARRIER_TRANSACTION_LAYOUT[1], fields
+                    )
+                ],
             }
         )
     return {
@@ -1247,29 +1340,38 @@ def _differing_paths(left: Any, right: Any) -> list[str]:
     )
 
 
+def _validated_carrier_record(raw: bytes | None, side: str) -> dict[str, Any]:
+    """One side's carrier-shape record under the release runner's exact typed layout."""
+
+    if raw is None:
+        raise AuditInputError(f"{side} side has no carrier shape record")
+    runner = _release_runner()
+    try:
+        return runner.validate_leakage_carrier_shape_record(raw, runner.PRIMARY_PARTICIPANTS)
+    except runner.RunnerError as error:
+        raise AuditInputError(f"{side} carrier shape record is malformed: {error}") from error
+
+
 def compare_carrier_shape(
     left_record: bytes | None,
     right_record: bytes | None,
     left_wire: dict[str, Any],
     right_wire: dict[str, Any],
 ) -> dict[str, Any]:
-    """Decision 2(i): equal carrier encodings, slots, signer counts and block transaction count."""
+    """Decision 2(i): equal carrier encodings, slots, signer counts and block transaction count.
+
+    Each record must hold the release runner's exact layout, and its transaction count and
+    carrier transaction size must agree with its own side's wire at the recorded ordinal.
+    """
 
     mismatches: list[dict[str, Any]] = []
-    records = []
-    for side, raw in (("left", left_record), ("right", right_record)):
-        if raw is None:
-            mismatches.append({"part": "recorded", "side": side, "detail": "no carrier shape row"})
-            records.append(None)
-            continue
-        record = _strict_json_loads(raw, f"{side} carrier shape")
-        if not isinstance(record, dict) or record.get("version") != 1:
-            raise AuditInputError(f"{side} carrier shape has an unsupported layout")
-        records.append(record)
-    if records[0] is not None and records[1] is not None:
-        differing = _differing_paths(records[0], records[1])
-        if differing:
-            mismatches.append({"part": "recorded", "fields": differing})
+    records = [
+        _validated_carrier_record(left_record, "left"),
+        _validated_carrier_record(right_record, "right"),
+    ]
+    differing = _differing_paths(records[0], records[1])
+    if differing:
+        mismatches.append({"part": "recorded", "fields": differing})
     differing = _differing_paths(left_wire, right_wire)
     if differing:
         mismatches.append({"part": "block_wire", "fields": differing})
@@ -1277,10 +1379,18 @@ def compare_carrier_shape(
         ("left", records[0], left_wire),
         ("right", records[1], right_wire),
     ):
-        if record is not None and record.get("block_transaction_count") != wire[
-            "block_transaction_count"
+        fields = []
+        if record["block_transaction_count"] != wire["block_transaction_count"]:
+            fields.append("block_transaction_count")
+        ordinal = record["carrier_transaction_ordinal"]
+        if ordinal >= len(wire["transactions"]):
+            fields.append("carrier_transaction_ordinal")
+        elif wire["transactions"][ordinal]["transaction_bytes"] != record[
+            "transaction_encoded_bytes"
         ]:
-            mismatches.append({"part": "consistency", "side": side})
+            fields.append("transaction_encoded_bytes")
+        if fields:
+            mismatches.append({"part": "consistency", "side": side, "fields": fields})
     return {"passed": not mismatches, "block_wire": left_wire, "mismatches": mismatches}
 
 
@@ -1688,13 +1798,29 @@ def _restricted_rows(root: Path, surfaces: frozenset[str]) -> dict[tuple[str, st
     return contents
 
 
+def _validate_structure_side(root: Path, side: str) -> None:
+    """The release runner's single-side validation of one side's structure inputs."""
+
+    runner = _release_runner()
+    try:
+        runner.validate_leakage_structure_side(root)
+    except runner.RunnerError as error:
+        raise AuditInputError(
+            f"{side} evidence fails its single-side validation: {error}"
+        ) from error
+
+
 def compare_paired_structure(left: Path, right: Path) -> dict[str, Any]:
     """Structural checks of one paired experiment, reported separately from the raw rule.
 
     The raw differential stays as `compare_capture_roots` reports it; these checks add the
-    comparisons a raw byte-size rule cannot make, each with its own verdict.
+    comparisons a raw byte-size rule cannot make, each with its own verdict. No check is
+    reported unless each side first passes the release runner's single-side validation:
+    the one canonical carrier-shape record and every validator's replayed storage inventory.
     """
 
+    for side, root in (("left", left), ("right", right)):
+        _validate_structure_side(root, side)
     surfaces = frozenset({STORAGE_INVENTORY_SURFACE, CARRIER_SHAPE_SURFACE})
     left_rows = _restricted_rows(left, surfaces)
     right_rows = _restricted_rows(right, surfaces)

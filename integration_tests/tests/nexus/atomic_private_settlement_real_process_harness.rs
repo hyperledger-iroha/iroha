@@ -4989,13 +4989,20 @@ struct LeakageCarrierBundleShapeV1 {
     legs: Vec<LeakageCarrierLegShapeV1>,
 }
 
+/// Version of the restricted `carrier_shape` record
+/// (`scripts/private_settlement_release_runner.py::LEAKAGE_CARRIER_SHAPE_VERSION`).
+const LEAKAGE_CARRIER_SHAPE_VERSION: u32 = 2;
+
 /// The restricted `carrier_shape` record (decision 2(i)): at matched public parameters the
 /// carrier's encoded lengths, field and slot lengths, signer counts and the carrier block's
-/// transaction count must be equal across a left/right pair.
+/// transaction count must be equal across a left/right pair. The carrier's ordinal among
+/// the block's external entrypoints locates its transaction in the public block wire, whose
+/// length there must equal `transaction_encoded_bytes`.
 #[derive(Clone, Debug, PartialEq, Eq, norito::JsonSerialize)]
-struct LeakageCarrierShapeV1 {
+struct LeakageCarrierShapeV2 {
     version: u32,
     block_transaction_count: usize,
+    carrier_transaction_ordinal: usize,
     transaction_encoded_bytes: usize,
     instruction_encoded_bytes: Vec<usize>,
     bundle: LeakageCarrierBundleShapeV1,
@@ -5030,6 +5037,27 @@ fn leakage_carrier_bundle_shape(
             })
             .collect(),
     }
+}
+
+/// The carrier's position among its block's external entrypoints
+/// (`SignedBlock::network_input_hashes`), which are the transactions of the block wire in
+/// order.
+fn leakage_carrier_ordinal(
+    network_input_hashes: impl Iterator<Item = HashOf<TransactionEntrypoint>>,
+    entrypoint: HashOf<TransactionEntrypoint>,
+) -> Result<usize> {
+    let mut positions = network_input_hashes
+        .enumerate()
+        .filter(|(_, hash)| *hash == entrypoint)
+        .map(|(position, _)| position);
+    let ordinal = positions
+        .next()
+        .ok_or_else(|| eyre!("the carrier block does not hold the carrier entrypoint"))?;
+    ensure!(
+        positions.next().is_none(),
+        "the carrier block holds the carrier entrypoint twice"
+    );
+    Ok(ordinal)
 }
 
 fn leakage_block_wire(block: &iroha::data_model::block::SignedBlock) -> Result<Vec<u8>> {
@@ -12787,9 +12815,13 @@ fn run_real_process_leakage_campaign(
     // `network.client()` (the sponsor) is the first process's client.
     let carrier_block = leakage_carrier_block(process_peer(&network, 0), entrypoint_hash)?;
     let block_wire = leakage_block_wire(&carrier_block)?;
-    let carrier_shape = canonical_harness_json_bytes(&LeakageCarrierShapeV1 {
-        version: 1,
+    let carrier_shape = canonical_harness_json_bytes(&LeakageCarrierShapeV2 {
+        version: LEAKAGE_CARRIER_SHAPE_VERSION,
         block_transaction_count: carrier_block.external_entrypoint_count(),
+        carrier_transaction_ordinal: leakage_carrier_ordinal(
+            carrier_block.network_input_hashes(),
+            entrypoint_hash,
+        )?,
         transaction_encoded_bytes,
         instruction_encoded_bytes: vec![instruction_encoded_bytes],
         bundle: bundle_shape,
@@ -16071,6 +16103,25 @@ fn leakage_storage_refuses_external_and_mixed_hard_links() {
 }
 
 #[test]
+fn leakage_carrier_ordinal_is_the_unique_position_of_the_carrier_entrypoint() {
+    let hash =
+        |label: &[u8]| HashOf::<TransactionEntrypoint>::from_untyped_unchecked(Hash::new(label));
+    let carrier = hash(b"carrier");
+    let others = [hash(b"first"), carrier, hash(b"third")];
+    assert_eq!(
+        leakage_carrier_ordinal(others.into_iter(), carrier).unwrap(),
+        1
+    );
+    let absent = leakage_carrier_ordinal([hash(b"first")].into_iter(), carrier).unwrap_err();
+    assert!(
+        format!("{absent:#}").contains("does not hold"),
+        "{absent:#}"
+    );
+    let twice = leakage_carrier_ordinal([carrier, carrier].into_iter(), carrier).unwrap_err();
+    assert!(format!("{twice:#}").contains("twice"), "{twice:#}");
+}
+
+#[test]
 fn leakage_carrier_shape_record_has_exactly_the_replayed_fields() {
     let leg = LeakageCarrierLegShapeV1 {
         delta_encoded_bytes: 1_500,
@@ -16082,9 +16133,10 @@ fn leakage_carrier_shape_record_has_exactly_the_replayed_fields() {
         prepare_signers: 3,
         commit_signers: 3,
     };
-    let record = canonical_harness_json_bytes(&LeakageCarrierShapeV1 {
-        version: 1,
-        block_transaction_count: 1,
+    let record = canonical_harness_json_bytes(&LeakageCarrierShapeV2 {
+        version: LEAKAGE_CARRIER_SHAPE_VERSION,
+        block_transaction_count: 2,
+        carrier_transaction_ordinal: 1,
         transaction_encoded_bytes: 11_422,
         instruction_encoded_bytes: vec![11_000],
         bundle: LeakageCarrierBundleShapeV1 {
@@ -16105,12 +16157,13 @@ fn leakage_carrier_shape_record_has_exactly_the_replayed_fields() {
             .map(String::as_str)
             .collect()
     }
-    // `scripts/private_settlement_release_runner.py::_validate_leakage_carrier_shape`.
+    // `scripts/private_settlement_release_runner.py::validate_leakage_carrier_shape_record`.
     assert_eq!(
         keys(&value),
         BTreeSet::from([
             "version",
             "block_transaction_count",
+            "carrier_transaction_ordinal",
             "transaction_encoded_bytes",
             "instruction_encoded_bytes",
             "bundle",
