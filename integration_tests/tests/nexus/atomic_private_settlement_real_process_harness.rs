@@ -5253,41 +5253,49 @@ fn leakage_query_records(
 /// Shared bound for the leakage telemetry's status reads. Torii answers `status` with the
 /// typed `status_state_busy` refusal while State is being published, which the snapshot
 /// writer enabled on this network does every two seconds. Only that refusal is retried, until
-/// this bound, and each request is capped by the time that remains. A local timeout without
-/// an HTTP answer, every other named refusal and any other error fail at once.
+/// this bound, and each request's timer is the bound's absolute instant itself. A local
+/// timeout without an HTTP answer, every other named refusal and any other error fail at once.
 const LEAKAGE_TELEMETRY_STATUS_DEADLINE: Duration = Duration::from_secs(120);
 
 /// One status read, retrying only the typed StateBusy refusal, strictly before `deadline`.
-/// Each `status` request receives the time remaining before `deadline` and must not wait
-/// longer.
+/// Each `status` request receives the shared absolute `deadline` as its cutoff, so time lost
+/// before a request starts never extends it.
 fn leakage_status_retrying_state_busy<T>(
     deadline: Instant,
     now: impl FnMut() -> Instant,
     sleep: impl FnMut(Duration),
-    mut status: impl FnMut(Duration) -> std::result::Result<T, iroha::Error>,
+    mut status: impl FnMut(Instant) -> std::result::Result<T, iroha::Error>,
 ) -> Result<T> {
-    let now = std::cell::RefCell::new(now);
-    leakage_poll_until(
-        deadline,
-        POLL_INTERVAL,
-        || (*now.borrow_mut())(),
-        sleep,
-        || {
-            let remaining = deadline.saturating_duration_since((*now.borrow_mut())());
-            match status(remaining) {
-                Ok(value) => Ok(LeakagePollV1::Ready(value)),
-                Err(
-                    error @ iroha::Error::StatusUnavailable {
-                        reason: Some(iroha::StatusFailureReason::StateBusy),
-                        ..
-                    },
-                ) => Ok(LeakagePollV1::Pending(format!(
-                    "StateBusy status refusal: {error}"
-                ))),
-                Err(error) => Err(eyre::Report::from(error)),
-            }
-        },
-    )
+    leakage_poll_until(deadline, POLL_INTERVAL, now, sleep, || {
+        match status(deadline) {
+            Ok(value) => Ok(LeakagePollV1::Ready(value)),
+            Err(
+                error @ iroha::Error::StatusUnavailable {
+                    reason: Some(iroha::StatusFailureReason::StateBusy),
+                    ..
+                },
+            ) => Ok(LeakagePollV1::Pending(format!(
+                "StateBusy status refusal: {error}"
+            ))),
+            Err(error) => Err(eyre::Report::from(error)),
+        }
+    })
+}
+
+/// One status request, cancelled at the absolute `cutoff`. The timer is the instant itself
+/// (`timeout_at`), not a duration sampled earlier; a request still pending at the cutoff
+/// becomes the local `diagnostic.status` timeout, which is not retried. How late a loaded
+/// scheduler observes the elapsed timer is not bounded here: the caller's acceptance check
+/// refuses any answer observed at or after the deadline.
+async fn leakage_status_request_until<T>(
+    cutoff: Instant,
+    request: impl std::future::Future<Output = std::result::Result<T, iroha::Error>>,
+) -> std::result::Result<T, iroha::Error> {
+    tokio::time::timeout_at(tokio::time::Instant::from_std(cutoff), request)
+        .await
+        .unwrap_or(Err(iroha::Error::Timeout {
+            operation: "diagnostic.status",
+        }))
 }
 
 fn leakage_telemetry_records(
@@ -5306,14 +5314,11 @@ fn leakage_telemetry_records(
                 deadline,
                 Instant::now,
                 std::thread::sleep,
-                |remaining| {
-                    runtime.block_on(async {
-                        tokio::time::timeout(remaining, client.client().status().get())
-                            .await
-                            .unwrap_or(Err(iroha::Error::Timeout {
-                                operation: "diagnostic.status",
-                            }))
-                    })
+                |cutoff| {
+                    runtime.block_on(leakage_status_request_until(
+                        cutoff,
+                        client.client().status().get(),
+                    ))
                 },
             )
             .wrap_err_with(|| format!("leakage telemetry status of validator {peer_index}"))?;
