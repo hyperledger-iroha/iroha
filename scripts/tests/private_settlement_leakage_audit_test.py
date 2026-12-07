@@ -601,6 +601,17 @@ class PairedStructureTests(unittest.TestCase):
             parts = {item["part"] for item in report["inventory_structure"]["mismatches"]}
             self.assertEqual(parts, {"files", "disposition_counts"})
 
+    def test_equally_incomplete_sides_are_refused(self) -> None:
+        # Each side holds one validator's inventory of the sixteen a run must retain; equal
+        # incompleteness must not compare as a structural pass.
+        lane = "ab" * 32
+        with tempfile.TemporaryDirectory() as temporary:
+            left, right = self.write_pair(
+                Path(temporary), _inventory_document(lane), _inventory_document(lane)
+            )
+            with self.assertRaises(MODULE.AuditInputError):
+                MODULE.compare_paired_structure(left, right)
+
     def test_unknown_inventory_field_fails_closed(self) -> None:
         lane = "ab" * 32
         document = json.loads(_inventory_document(lane))
@@ -932,11 +943,43 @@ class CarrierShapeTests(unittest.TestCase):
     def test_equal_carrier_shapes_pass(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             left_wire, right_wire = self.wires(Path(temporary), [b"s" * 8, b"p" * 40], [b"t" * 8, b"q" * 40])
-            report = MODULE.compare_carrier_shape(
-                _carrier_record(), _carrier_record(), left_wire, right_wire
-            )
+            # Two framed fields of 8 and 40 bytes: the record agrees with its wire.
+            record = _carrier_record(transaction_encoded_bytes=50)
+            self.assertEqual(left_wire["transactions"][0]["transaction_bytes"], 50)
+            report = MODULE.compare_carrier_shape(record, record, left_wire, right_wire)
             self.assertTrue(report["passed"], report)
             self.assertEqual(left_wire["transactions"][0]["field_bytes"], [8, 40])
+
+    def test_equally_malformed_records_are_refused(self) -> None:
+        # The reviewer's case: JSON `true` as the version, no bundle and an unexpected field,
+        # identical on both sides and agreeing with the wire's transaction count.
+        malformed = json.dumps(
+            {"version": True, "block_transaction_count": 1, "unexpected": 1}
+        ).encode()
+        with tempfile.TemporaryDirectory() as temporary:
+            left_wire, right_wire = self.wires(Path(temporary), [b"s" * 8], [b"s" * 8])
+            with self.assertRaises(MODULE.AuditInputError):
+                MODULE.compare_carrier_shape(malformed, malformed, left_wire, right_wire)
+
+    def test_unparseable_transaction_field_body_is_refused(self) -> None:
+        # A signature field whose body is not one length-prefixed field must fail the wire
+        # decode instead of becoming an unknown nested shape that equals its counterpart.
+        with tempfile.TemporaryDirectory() as temporary:
+            wire = _block_wire(Path(temporary) / "wire.bin", [b"\xff", b"\x00"])
+            with self.assertRaises(MODULE.AuditInputError):
+                MODULE.carrier_block_wire_shape(wire)
+
+    def test_recorded_size_disagreeing_with_the_wire_fails(self) -> None:
+        # Both records claim a 120-byte carrier transaction; both wires hold a 9-byte one.
+        record = _carrier_record(transaction_encoded_bytes=120)
+        with tempfile.TemporaryDirectory() as temporary:
+            left_wire, right_wire = self.wires(Path(temporary), [b"s" * 8], [b"s" * 8])
+            self.assertEqual(left_wire["transactions"][0]["transaction_bytes"], 9)
+            report = MODULE.compare_carrier_shape(record, record, left_wire, right_wire)
+        self.assertFalse(report["passed"], report)
+        self.assertEqual(
+            {item["part"] for item in report["mismatches"]}, {"consistency"}
+        )
 
     def test_recorded_signer_count_difference_fails(self) -> None:
         bundle = json.loads(_carrier_record())["bundle"]
