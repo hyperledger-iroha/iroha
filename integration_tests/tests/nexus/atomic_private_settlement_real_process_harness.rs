@@ -3642,12 +3642,79 @@ fn classify_leakage_storage_file_v2(
     Ok(component)
 }
 
+/// Device, inode and link count of one enumerated storage file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LeakageStorageInodeV2 {
+    dev: u64,
+    ino: u64,
+    nlink: u64,
+}
+
+impl LeakageStorageInodeV2 {
+    #[cfg(unix)]
+    fn of(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            nlink: metadata.nlink(),
+        }
+    }
+}
+
 /// One file found below a storage root.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct LeakageStorageFoundV2 {
     root: &'static str,
     relative_path: String,
     absolute: PathBuf,
+    inode: LeakageStorageInodeV2,
+}
+
+/// Every name of an inventoried file must be one of this validator's in-scope names: a
+/// file whose link count exceeds its names below the storage roots is also reachable
+/// outside the capture boundary, and is refused before anything is exported. Key material
+/// may share an inode only with other key material. In-tree sharing, such as the tiered
+/// writer linking an unchanged manifest chunk or cold payload into the next snapshot
+/// (`crates/iroha_core/src/state/tiered.rs:2192,2634`), keeps every name in scope.
+#[cfg(unix)]
+fn ensure_leakage_storage_links_v2(
+    classified: &[(LeakageStorageFoundV2, &'static LeakageStorageComponentV2)],
+) -> Result<()> {
+    let mut inodes =
+        BTreeMap::<(u64, u64), Vec<&(LeakageStorageFoundV2, &LeakageStorageComponentV2)>>::new();
+    for item in classified {
+        inodes
+            .entry((item.0.inode.dev, item.0.inode.ino))
+            .or_default()
+            .push(item);
+    }
+    for names in inodes.values() {
+        let first = &names[0].0;
+        let nlink = first.inode.nlink;
+        ensure!(
+            names.iter().all(|(found, _)| found.inode.nlink == nlink),
+            "storage file {} changed its link count during enumeration",
+            first.absolute.display()
+        );
+        ensure!(
+            u64::try_from(names.len())? == nlink,
+            "storage file {} has {nlink} hard links but {} name(s) below this validator's \
+             storage roots; a link outside the capture boundary is refused",
+            first.absolute.display(),
+            names.len()
+        );
+        let secret = names
+            .iter()
+            .filter(|(_, component)| component.class == LeakageStorageClassV2::Secret)
+            .count();
+        ensure!(
+            secret == 0 || secret == names.len(),
+            "storage file {} is linked as both key material and exportable content",
+            first.absolute.display()
+        );
+    }
+    Ok(())
 }
 
 /// Every file below the roots that exist. A root nested inside another root is walked as
@@ -3691,7 +3758,7 @@ fn walk_leakage_storage_roots(
             }
         }
     }
-    let mut files = BTreeSet::new();
+    let mut files = BTreeMap::new();
     let mut visited = 0_usize;
     for directory in &present_directories {
         if present_directories
@@ -3711,7 +3778,8 @@ fn walk_leakage_storage_roots(
                     visited <= LEAKAGE_MAX_SOURCE_FILES,
                     "storage inventory exceeds its entry bound"
                 );
-                let file_type = fs::symlink_metadata(&path)?.file_type();
+                let metadata = fs::symlink_metadata(&path)?;
+                let file_type = metadata.file_type();
                 if file_type.is_symlink() {
                     return Err(eyre!(
                         "storage tree holds a symbolic link at {}",
@@ -3720,7 +3788,7 @@ fn walk_leakage_storage_roots(
                 } else if file_type.is_dir() {
                     stack.push(path);
                 } else if file_type.is_file() {
-                    files.insert(path);
+                    files.insert(path, LeakageStorageInodeV2::of(&metadata));
                 } else {
                     return Err(eyre!(
                         "storage tree holds a non-regular file at {}",
@@ -3752,14 +3820,14 @@ fn walk_leakage_storage_roots(
                         "storage file {} is not a regular file",
                         candidate.display()
                     );
-                    files.insert(candidate);
+                    files.insert(candidate, LeakageStorageInodeV2::of(&metadata));
                 }
             }
         }
     }
     files
         .into_iter()
-        .map(|absolute| leakage_storage_owner_v2(roots, absolute))
+        .map(|(absolute, inode)| leakage_storage_owner_v2(roots, absolute, inode))
         .collect()
 }
 
@@ -3768,6 +3836,7 @@ fn walk_leakage_storage_roots(
 fn leakage_storage_owner_v2(
     roots: &[LeakageStorageRootV2],
     absolute: PathBuf,
+    inode: LeakageStorageInodeV2,
 ) -> Result<LeakageStorageFoundV2> {
     for root in roots
         .iter()
@@ -3779,6 +3848,7 @@ fn leakage_storage_owner_v2(
                 root: root.id,
                 relative_path: "@file".to_owned(),
                 absolute,
+                inode,
             });
         }
         for suffix in root.companions {
@@ -3789,6 +3859,7 @@ fn leakage_storage_owner_v2(
                     root: root.id,
                     relative_path: format!("@file{suffix}"),
                     absolute,
+                    inode,
                 });
             }
         }
@@ -3818,6 +3889,7 @@ fn leakage_storage_owner_v2(
         root: root.id,
         relative_path,
         absolute,
+        inode,
     })
 }
 
@@ -3982,15 +4054,26 @@ fn inventory_leakage_peer_storage_v2(
             .collect::<Vec<_>>()
             .join(", ")
     );
+    ensure_leakage_storage_links_v2(&classified)
+        .wrap_err_with(|| format!("validator {peer_index} storage links"))?;
     let mut files = Vec::with_capacity(classified.len());
     let mut total = 0_usize;
     for (item, component) in classified {
-        let content = read_stable_leakage_source(&item.absolute).wrap_err_with(|| {
-            format!(
-                "read storage file {}:{} of validator {peer_index}",
-                item.root, item.relative_path
-            )
-        })?;
+        let content = read_stable_leakage_source(&item.absolute)
+            .and_then(|content| {
+                let reopened = LeakageStorageInodeV2::of(&fs::symlink_metadata(&item.absolute)?);
+                ensure!(
+                    reopened == item.inode,
+                    "storage file changed its inode or link count after enumeration"
+                );
+                Ok(content)
+            })
+            .wrap_err_with(|| {
+                format!(
+                    "read storage file {}:{} of validator {peer_index}",
+                    item.root, item.relative_path
+                )
+            })?;
         total = total
             .checked_add(content.len())
             .ok_or_else(|| eyre!("storage byte count overflow"))?;
@@ -15371,6 +15454,74 @@ fn leakage_storage_inventory_walks_classifies_and_fails_closed() {
         .unwrap()
         .path = Some(kura.clone());
     assert!(ensure_leakage_storage_roots_distinct(&duplicate).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn leakage_storage_refuses_external_and_mixed_hard_links() {
+    let temporary = tempfile::tempdir().unwrap();
+    let peer = temporary.path().canonicalize().unwrap();
+    let roots = leakage_storage_test_tree(&peer);
+    let kura = peer.join("storage");
+    let n = "00000000000000000003";
+    // The tiered writer's in-tree sharing: one chunk linked into the next snapshot.
+    leakage_storage_test_write(
+        &kura.join(format!("tiered_state/{n}/manifest/a.json")),
+        b"chunk",
+    );
+    fs::create_dir_all(kura.join("tiered_state/00000000000000000004/manifest")).unwrap();
+    fs::hard_link(
+        kura.join(format!("tiered_state/{n}/manifest/a.json")),
+        kura.join("tiered_state/00000000000000000004/manifest/a.json"),
+    )
+    .unwrap();
+    let storage = inventory_leakage_peer_storage_v2(3, true, &peer, roots.clone(), &[]).unwrap();
+    assert_eq!(
+        storage
+            .files
+            .iter()
+            .filter(|file| file.component.id == "tiered_state_cold_manifest_chunk")
+            .count(),
+        2
+    );
+    // A content file with a second name outside every storage root is refused.
+    fs::hard_link(
+        kura.join("lane_geometry_journal.norito"),
+        peer.join("outside"),
+    )
+    .unwrap();
+    let failure =
+        inventory_leakage_peer_storage_v2(3, true, &peer, roots.clone(), &[]).unwrap_err();
+    assert!(
+        format!("{failure:#}").contains("outside the capture boundary"),
+        "{failure:#}"
+    );
+    fs::remove_file(peer.join("outside")).unwrap();
+    // So is key material with an outside name, before anything is exported.
+    fs::hard_link(
+        kura.join("sccp/keeper-key/keeper.key"),
+        peer.join("key-copy"),
+    )
+    .unwrap();
+    let failure =
+        inventory_leakage_peer_storage_v2(3, true, &peer, roots.clone(), &[]).unwrap_err();
+    assert!(
+        format!("{failure:#}").contains("outside the capture boundary"),
+        "{failure:#}"
+    );
+    fs::remove_file(peer.join("key-copy")).unwrap();
+    // Key material linked to an exportable in-scope name is refused.
+    fs::remove_file(kura.join("tiered_state/00000000000000000004/manifest/a.json")).unwrap();
+    fs::hard_link(
+        kura.join("sccp/keeper-key/keeper.key"),
+        kura.join("tiered_state/00000000000000000004/manifest/a.json"),
+    )
+    .unwrap();
+    let failure = inventory_leakage_peer_storage_v2(3, true, &peer, roots, &[]).unwrap_err();
+    assert!(
+        format!("{failure:#}").contains("both key material and exportable content"),
+        "{failure:#}"
+    );
 }
 
 #[test]
