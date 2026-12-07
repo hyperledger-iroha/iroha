@@ -2673,6 +2673,39 @@ evidence.
   single-side validation and the paired structural checks are refused for
   them.
 
+- Leakage harness, N=3, on 2026-12-07, after the fixes to the structural
+  checks and to defect 14 described above: one `left` run (run 24) and one
+  `right` run (run 25) on fresh networks with one test executable, a harness
+  rebuild from `447cb721aa` plus every harness repair above, not the measured
+  test executable. Each passed its in-process canary scan of every source
+  class above, with the same inventory counts as runs 17 and 18, and each side
+  passed the release runner's single-side validation of its version 2 carrier
+  record and its 16 inventory records. Its separate Python postchecks used
+  the same plain-cargo native extension. Like the earlier pairs, it ran no
+  packet capture, no production wheel qualification and no complete release
+  campaign. The four predeclared results of the pair, each reported on its
+  own:
+
+  1. Raw rule: FAILED. `block-wire.bin` had 25,041 and 24,983 bytes. The
+     carrier transaction had equal lengths, and the 58 bytes lie in the signed
+     block's fourth top-level field; in runs 17 and 18 a 58-byte difference
+     was one skipped-leader public key in the block's consensus certificate,
+     and the cause in this pair was not established. `operator.json` had 3,575
+     and 3,573 bytes, because four validators' stdout byte counts crossed
+     100,000. 651 restricted rows differed in length: the carrier block wire,
+     10 SoraNet ticket-revocation files, 32 Sumeragi safety records, 16
+     tiered-state manifests, 496 tiered-state chunks, 16 canonical block
+     stores, 48 lane frames and 32 snapshot generations. Each validator's
+     safety-record and lane-frame size multisets were equal on both sides.
+  2. Carrier shape: passed, with no mismatch.
+  3. Inventory structure: passed, with no mismatch, including the grouping of
+     digest names.
+  4. Settlement-state structure: passed, with no mismatch in 32 snapshot
+     generations and 1,808 rows.
+
+  The raw rule is the specified criterion, so this pair is also a failed
+  differential, and the three structural passes do not cancel that failure.
+
 At this revision no paired real-process leakage differential has passed, and
 the release criterion is unmet.
 
