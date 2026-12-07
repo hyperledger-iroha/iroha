@@ -16288,11 +16288,14 @@ fn leakage_telemetry_status_retries_state_busy_within_the_shared_deadline() {
     let deadline = start + Duration::from_secs(10);
     let now = || clock.get();
     let sleep = |pause: Duration| clock.set(clock.get() + pause);
-    // StateBusy while State is published is retried, the later status is returned, and each
-    // request is offered only the time remaining before the shared deadline.
+    // StateBusy while State is published is retried, the later status is returned, and every
+    // request is bound to the one shared absolute deadline however far the clock has moved,
+    // never to a duration sampled before the request starts.
     let mut offered = Vec::new();
-    let value = leakage_status_retrying_state_busy(deadline, now, sleep, |remaining| {
-        offered.push(remaining);
+    let mut started = Vec::new();
+    let value = leakage_status_retrying_state_busy(deadline, now, sleep, |cutoff| {
+        offered.push(cutoff);
+        started.push(clock.get());
         if offered.len() < 3 {
             Err(busy())
         } else {
@@ -16301,32 +16304,83 @@ fn leakage_telemetry_status_retries_state_busy_within_the_shared_deadline() {
     })
     .unwrap();
     assert_eq!(value, 7);
+    assert_eq!(offered, [deadline; 3]);
     assert_eq!(
-        offered,
-        [0, 1, 2].map(|polls| Duration::from_secs(10) - POLL_INTERVAL * polls)
+        started,
+        [0, 1, 2].map(|polls| start + POLL_INTERVAL * polls)
     );
-    // A StateBusy refusal that persists to the deadline fails with the last observation, and
-    // the last request is offered no more than what remained.
+    // A StateBusy refusal that persists to the deadline fails with the last observation; every
+    // request carried the same cutoff, and the last started with one poll interval left.
     let start = clock.get();
     let deadline = start + Duration::from_secs(10);
     let mut offered = Vec::new();
-    let failure = leakage_status_retrying_state_busy(deadline, now, sleep, |remaining| {
-        offered.push(remaining);
+    let mut started = Vec::new();
+    let failure = leakage_status_retrying_state_busy(deadline, now, sleep, |cutoff| {
+        offered.push(cutoff);
+        started.push(clock.get());
         Err::<u8, _>(busy())
     })
     .unwrap_err();
     assert!(clock.get() >= deadline);
     assert!(
-        offered
-            .iter()
-            .all(|remaining| *remaining <= Duration::from_secs(10)),
+        !offered.is_empty() && offered.iter().all(|cutoff| *cutoff == deadline),
         "{offered:?}"
     );
-    assert_eq!(offered.last(), Some(&POLL_INTERVAL));
+    assert!(started.iter().all(|at| *at < deadline), "{started:?}");
+    assert_eq!(
+        started
+            .last()
+            .map(|at| deadline.saturating_duration_since(*at)),
+        Some(POLL_INTERVAL)
+    );
     assert!(
         format!("{failure:#}").contains("StateBusy status refusal"),
         "{failure:#}"
     );
+}
+
+#[test]
+fn leakage_status_request_stops_at_the_shared_absolute_cutoff() {
+    // On tokio's paused clock: the cutoff is fixed, then four seconds pass before the request
+    // starts (the time a retry loop or a busy scheduler can lose). A relative ten-second timer
+    // sampled before that gap would fire at fourteen seconds; the request must stop at the
+    // cutoff itself. The paused clock cannot model how late a loaded scheduler observes an
+    // elapsed timer, so this does not bound that delay; the outer acceptance check, which
+    // refuses any answer observed at or after the deadline, covers it.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .expect("paused current-thread runtime");
+    runtime.block_on(async {
+        let fixed = tokio::time::Instant::now();
+        let cutoff = fixed + Duration::from_secs(10);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let refused = leakage_status_request_until(
+            cutoff.into_std(),
+            std::future::pending::<std::result::Result<u8, iroha::Error>>(),
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(iroha::Error::Timeout {
+                    operation: "diagnostic.status"
+                })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(tokio::time::Instant::now(), cutoff);
+        // An answer that arrives before the cutoff is returned when it arrives.
+        let cutoff = tokio::time::Instant::now() + Duration::from_secs(10);
+        let answered = leakage_status_request_until(cutoff.into_std(), async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok::<u8, iroha::Error>(5)
+        })
+        .await;
+        assert!(matches!(answered, Ok(5)), "{answered:?}");
+        assert_eq!(tokio::time::Instant::now() + Duration::from_secs(7), cutoff);
+    });
 }
 
 #[test]
