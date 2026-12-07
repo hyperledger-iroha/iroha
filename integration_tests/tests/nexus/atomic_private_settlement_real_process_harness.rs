@@ -4414,6 +4414,50 @@ fn leakage_latest_published_snapshot_height(log: &[u8]) -> Option<u64> {
         .max()
 }
 
+/// One observation of a bounded wait: the awaited value, or a description of the state
+/// that is still pending.
+enum LeakagePollV1<T> {
+    Ready(T),
+    Pending(String),
+}
+
+/// Poll until `poll` is ready, strictly before `deadline`. The deadline is checked before
+/// every poll and again before a ready value is accepted, so an observation made after the
+/// deadline is refused; each sleep is capped to the budget that remains.
+fn leakage_poll_until<T>(
+    deadline: Instant,
+    interval: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+    mut poll: impl FnMut() -> Result<LeakagePollV1<T>>,
+) -> Result<T> {
+    let mut last = None::<String>;
+    loop {
+        ensure!(
+            now() < deadline,
+            "deadline elapsed before the next poll; last observation: {}",
+            last.as_deref().unwrap_or("none")
+        );
+        match poll()? {
+            LeakagePollV1::Ready(value) => {
+                ensure!(
+                    now() < deadline,
+                    "the awaited state was observed only after the deadline"
+                );
+                return Ok(value);
+            }
+            LeakagePollV1::Pending(observation) => last = Some(observation),
+        }
+        let remaining = deadline.saturating_duration_since(now());
+        ensure!(
+            !remaining.is_zero(),
+            "deadline elapsed; last observation: {}",
+            last.as_deref().unwrap_or("none")
+        );
+        sleep(interval.min(remaining));
+    }
+}
+
 /// Wait, within [`LEAKAGE_SNAPSHOT_DEADLINE`], until every validator's log reports a
 /// published snapshot at or above `minimum_height`, so the snapshot surface holds the
 /// settlement before shutdown. Returns each validator's latest published height.
@@ -4422,39 +4466,48 @@ fn wait_for_leakage_snapshots(network: &Network, minimum_height: u64) -> Result<
     let deadline = Instant::now()
         .checked_add(LEAKAGE_SNAPSHOT_DEADLINE)
         .ok_or_else(|| eyre!("snapshot deadline exceeds the monotonic clock range"))?;
-    loop {
-        let snapshots = network.startup_snapshot();
-        ensure!(
-            snapshots.len() == network.all_peers().count(),
-            "snapshot wait log view omitted a validator"
-        );
-        let mut heights = Vec::with_capacity(snapshots.len());
-        for snapshot in snapshots {
-            let path = snapshot
-                .logs
-                .stdout_log
-                .ok_or_else(|| eyre!("validator log snapshot lacks stdout source"))?;
-            let mut log = Vec::new();
-            File::open(&path)
-                .wrap_err_with(|| format!("open validator log {}", path.display()))?
-                .take(u64::try_from(LEAKAGE_MAX_SOURCE_BYTES)?)
-                .read_to_end(&mut log)?;
-            heights.push(leakage_latest_published_snapshot_height(&log));
-        }
-        if heights
-            .iter()
-            .all(|height| height.is_some_and(|height| height >= minimum_height))
-        {
-            return Ok(heights.into_iter().flatten().collect());
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "validators did not publish a snapshot at height {minimum_height} within {}s; \
-             latest published heights: {heights:?}",
+    leakage_poll_until(
+        deadline,
+        Duration::from_secs(1),
+        Instant::now,
+        std::thread::sleep,
+        || {
+            let snapshots = network.startup_snapshot();
+            ensure!(
+                snapshots.len() == network.all_peers().count(),
+                "snapshot wait log view omitted a validator"
+            );
+            let mut heights = Vec::with_capacity(snapshots.len());
+            for snapshot in snapshots {
+                let path = snapshot
+                    .logs
+                    .stdout_log
+                    .ok_or_else(|| eyre!("validator log snapshot lacks stdout source"))?;
+                let mut log = Vec::new();
+                File::open(&path)
+                    .wrap_err_with(|| format!("open validator log {}", path.display()))?
+                    .take(u64::try_from(LEAKAGE_MAX_SOURCE_BYTES)?)
+                    .read_to_end(&mut log)?;
+                heights.push(leakage_latest_published_snapshot_height(&log));
+            }
+            Ok(
+                if heights
+                    .iter()
+                    .all(|height| height.is_some_and(|height| height >= minimum_height))
+                {
+                    LeakagePollV1::Ready(heights.into_iter().flatten().collect())
+                } else {
+                    LeakagePollV1::Pending(format!("latest published heights {heights:?}"))
+                },
+            )
+        },
+    )
+    .wrap_err_with(|| {
+        format!(
+            "validators did not publish a snapshot at height {minimum_height} within {}s",
             LEAKAGE_SNAPSHOT_DEADLINE.as_secs()
-        );
-        std::thread::sleep(Duration::from_secs(1));
-    }
+        )
+    })
 }
 
 struct LeakageRestrictedSourceRefV2<'a> {
@@ -15522,6 +15575,81 @@ fn leakage_storage_refuses_external_and_mixed_hard_links() {
         format!("{failure:#}").contains("both key material and exportable content"),
         "{failure:#}"
     );
+}
+
+#[test]
+fn leakage_poll_until_checks_the_deadline_before_polling_and_accepting() {
+    use std::cell::{Cell, RefCell};
+    let start = Instant::now();
+    let clock = Cell::new(Duration::ZERO);
+    let sleeps = RefCell::new(Vec::new());
+    let now = || start + clock.get();
+    let sleep = |duration: Duration| {
+        sleeps.borrow_mut().push(duration);
+        clock.set(clock.get() + duration);
+    };
+    let deadline = start + Duration::from_millis(2_500);
+    // Ready on the third poll, inside the budget.
+    let polls = Cell::new(0_u32);
+    let value = leakage_poll_until(deadline, Duration::from_secs(1), now, sleep, || {
+        polls.set(polls.get() + 1);
+        Ok(if polls.get() == 3 {
+            LeakagePollV1::Ready(7_u64)
+        } else {
+            LeakagePollV1::Pending(format!("poll {}", polls.get()))
+        })
+    })
+    .unwrap();
+    assert_eq!(value, 7);
+    assert_eq!(*sleeps.borrow(), vec![Duration::from_secs(1); 2]);
+    // Never ready: the last sleep is capped to the remaining 500 ms and no poll runs at or
+    // after the deadline.
+    clock.set(Duration::ZERO);
+    sleeps.borrow_mut().clear();
+    polls.set(0);
+    let error = leakage_poll_until(deadline, Duration::from_secs(1), now, sleep, || {
+        polls.set(polls.get() + 1);
+        Ok(LeakagePollV1::<u64>::Pending(format!(
+            "poll {}",
+            polls.get()
+        )))
+    })
+    .unwrap_err();
+    assert_eq!(polls.get(), 3);
+    assert_eq!(
+        *sleeps.borrow(),
+        vec![
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_millis(500)
+        ]
+    );
+    assert!(
+        format!("{error:#}").contains("last observation: poll 3"),
+        "{error:#}"
+    );
+    // A ready value observed only after the deadline is refused.
+    clock.set(Duration::ZERO);
+    let error = leakage_poll_until(deadline, Duration::from_secs(1), now, sleep, || {
+        clock.set(Duration::from_secs(3));
+        Ok(LeakagePollV1::Ready(1_u64))
+    })
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("only after the deadline"),
+        "{error:#}"
+    );
+    // An exhausted budget polls nothing.
+    clock.set(Duration::from_secs(3));
+    polls.set(0);
+    assert!(
+        leakage_poll_until(deadline, Duration::from_secs(1), now, sleep, || {
+            polls.set(polls.get() + 1);
+            Ok(LeakagePollV1::Ready(1_u64))
+        })
+        .is_err()
+    );
+    assert_eq!(polls.get(), 0);
 }
 
 #[test]
