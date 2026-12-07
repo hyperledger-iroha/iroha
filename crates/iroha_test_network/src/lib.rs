@@ -8026,6 +8026,9 @@ struct PeerStartContext {
     kura_store_dir_key: String,
     kura_store_dir: PathBuf,
     kura_store_dir_value: String,
+    /// Whether the daemon was started with `--sora`, which the configuration loader also
+    /// receives.
+    sora_profile: bool,
 }
 fn parameter_origin_to_string(origin: &ParameterOrigin) -> String {
     match origin {
@@ -8267,6 +8270,7 @@ impl NetworkPeer {
             *probe = PeerStartupProbe::default();
         }
         let config_layers: Vec<Table> = storage_layers;
+        let use_sora_profile = config_requires_sora_profile(&config_layers);
         let config_path = self
             .write_run_config(
                 config_layers.iter().map(Cow::Borrowed),
@@ -8296,9 +8300,9 @@ impl NetworkPeer {
                 kura_store_dir_key: storage_dir_key,
                 kura_store_dir: storage_dir.clone(),
                 kura_store_dir_value: storage_dir_value,
+                sora_profile: use_sora_profile,
             });
         }
-        let use_sora_profile = config_requires_sora_profile(&config_layers);
         let irohad = self.program.resolve_async().await?;
         let irohad =
             revalidate_release_prebuilt_binary(self.program.release_prebuilt_binary(), &irohad)?
@@ -9163,6 +9167,16 @@ impl NetworkPeer {
     /// Torii HTTP URL for this peer, e.g. `http://127.0.0.1:8080`.
     pub fn torii_url(&self) -> String {
         format!("http://{}", self.api_address())
+    }
+    /// Configuration file of this peer's latest start and whether that start passed
+    /// `--sora`, so a test can load the configuration the daemon loaded. `None` before
+    /// the first start.
+    pub fn latest_start_config(&self) -> Option<(PathBuf, bool)> {
+        self.start_context.lock().ok().and_then(|context| {
+            context
+                .as_ref()
+                .map(|context| (context.config_path.clone(), context.sora_profile))
+        })
     }
     /// Path to this peer's Kura store directory.
     ///
@@ -11892,10 +11906,15 @@ mod tests {
                 kura_store_dir_key: "kura.store_dir".to_string(),
                 kura_store_dir: custom_storage_dir.clone(),
                 kura_store_dir_value: custom_storage_dir.display().to_string(),
+                sora_profile: true,
             });
         }
         assert!(peer.has_committed_block(1));
         assert!(!peer.has_committed_block(2));
+        assert_eq!(
+            peer.latest_start_config(),
+            Some((peer.dir.join("run-1-config.toml"), true))
+        );
     }
     #[test]
     fn detect_block_height_ignores_uncommitted_lane_pipeline_index() {
