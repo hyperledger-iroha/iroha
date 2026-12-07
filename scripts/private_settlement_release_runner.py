@@ -5082,8 +5082,9 @@ def validate_leakage_structure_side(evidence_dir: Path) -> dict[str, Any]:
 
     Shared with `private_settlement_leakage_audit.compare_paired_structure`, which reports
     no paired check before both sides pass: the retained archive must replay, hold the one
-    canonical carrier-shape record and every validator's storage inventory, and each
-    inventory must replay against the declared components and the retained storage rows.
+    canonical carrier-shape record, the one retained carrier block that the public block
+    wire equals, and every validator's storage inventory, and each inventory must replay
+    against the declared components and the retained storage rows.
     """
 
     archive = regular_file_under(
@@ -5092,12 +5093,18 @@ def validate_leakage_structure_side(evidence_dir: Path) -> dict[str, Any]:
         "restricted leakage source archive",
     )
     groups = _validate_restricted_leakage_source_archive(archive)
-    required = {"storage_inventory", "carrier_shape", *LEAKAGE_STORAGE_GROUP_KINDS}
+    required = {
+        "storage_inventory",
+        "carrier_shape",
+        "block_wire_capture",
+        *LEAKAGE_STORAGE_GROUP_KINDS,
+    }
     if not required <= set(groups):
         raise RunnerError(
             "restricted leakage source archive lacks a structure source: "
             + ", ".join(sorted(required - set(groups)))
         )
+    _validate_retained_block_wire(evidence_dir, groups)
     peer_count = (PRIMARY_PARTICIPANTS + 1) * VALIDATORS_PER_DATASPACE
     carrier = _validate_leakage_carrier_shape(
         archive, groups["carrier_shape"]["rows"], PRIMARY_PARTICIPANTS
@@ -5106,14 +5113,15 @@ def validate_leakage_structure_side(evidence_dir: Path) -> dict[str, Any]:
     return carrier
 
 
-def _validate_retained_nonpacket_source_rows(
-    evidence_dir: Path,
-    archive: Path,
-    groups: Mapping[str, Mapping[str, Any]],
+def _validate_retained_block_wire(
+    evidence_dir: Path, groups: Mapping[str, Mapping[str, Any]]
 ) -> None:
-    """Bind every public source-digest row to exact retained source bytes."""
+    """Bind the public block wire to the one canonical retained carrier block row.
 
-    peer_count = (PRIMARY_PARTICIPANTS + 1) * VALIDATORS_PER_DATASPACE
+    The replayed archive row carries its source length and SHA-256; the public copy must
+    equal both, so neither a different retained row nor a stale public copy passes.
+    """
+
     block_path = regular_file_under(
         evidence_dir,
         PurePosixPath(SURFACE_FILES["block_wire_capture"]),
@@ -5128,6 +5136,17 @@ def _validate_retained_nonpacket_source_rows(
         or block_rows[0]["source_bytes"] != block_binding["bytes"]
     ):
         raise RunnerError("public block-wire artifact differs from its retained raw source")
+
+
+def _validate_retained_nonpacket_source_rows(
+    evidence_dir: Path,
+    archive: Path,
+    groups: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Bind every public source-digest row to exact retained source bytes."""
+
+    peer_count = (PRIMARY_PARTICIPANTS + 1) * VALIDATORS_PER_DATASPACE
+    _validate_retained_block_wire(evidence_dir, groups)
     specifications = {
         "event_capture": (
             "leakage events",
