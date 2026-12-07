@@ -4110,6 +4110,15 @@ fn inventory_leakage_peer_storage_v2(
             archive_path: None,
         });
     }
+    // Canonical order, replayed by the release runner: component-wise by the recorded
+    // daemon-relative path, which also fixes each exported file's archive ordinal.
+    files.sort_by(|left, right| left.peer_path.split('/').cmp(right.peer_path.split('/')));
+    ensure!(
+        files
+            .windows(2)
+            .all(|pair| pair[0].peer_path != pair[1].peer_path),
+        "validator {peer_index} storage lists one path twice"
+    );
     let observed = files
         .iter()
         .map(|file| (file.component, file.bytes))
@@ -15384,6 +15393,12 @@ fn leakage_storage_inventory_walks_classifies_and_fails_closed() {
     let peer = temporary.path().canonicalize().unwrap();
     let roots = leakage_storage_test_tree(&peer);
     let storage = inventory_leakage_peer_storage_v2(3, true, &peer, roots.clone(), &[]).unwrap();
+    assert!(storage.files.windows(2).all(|pair| {
+        pair[0]
+            .peer_path
+            .split('/')
+            .lt(pair[1].peer_path.split('/'))
+    }));
     let find = |id: &str| {
         storage
             .files

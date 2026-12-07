@@ -308,6 +308,13 @@ def _storage_inventory_document(
     records = []
     ordinals: dict[str, int] = {}
     counts: dict[str, list[int]] = {}
+
+    def peer_path(root: str, path: str) -> str:
+        prefix = _STORAGE_PRESENT_ROOTS[root]
+        return prefix + path[len("@file") :] if path.startswith("@") else f"{prefix}/{path}"
+
+    # The harness lists files component-wise by daemon-relative path.
+    files = sorted(files, key=lambda file: peer_path(file[0], file[1]).split("/"))
     for root, path, component, content in files:
         group, klass, _requirement = _storage_component(component)
         counts.setdefault(component, [0, 0])[0] += 1
@@ -325,12 +332,11 @@ def _storage_inventory_document(
             digest = hashlib.sha256(content).hexdigest()
             counts[component][1] += 1
             rows.append((group, archive_path, content))
-        prefix = _STORAGE_PRESENT_ROOTS[root]
         records.append(
             {
                 "root": root,
                 "path": path,
-                "peer_path": prefix if path.startswith("@") else f"{prefix}/{path}",
+                "peer_path": peer_path(root, path),
                 "component": component,
                 "group": group,
                 "class": klass,
@@ -3524,6 +3530,53 @@ class LeakageStorageSchemaV2Tests(unittest.TestCase):
             document["components"][0]["files"] += 1
 
         self.assert_rejected("summary is false", document_hook=false_summary)
+
+        def boolean_count(peer: int, document: dict[str, Any]) -> None:
+            for entry in document["components"]:
+                if entry["id"] == "sccp_keeper_key":
+                    self.assertEqual(entry["files"], 1)
+                    entry["files"] = True
+
+        self.assert_rejected("summary is false", document_hook=boolean_count)
+
+        def moved_peer_path(peer: int, document: dict[str, Any]) -> None:
+            for record in document["files"]:
+                if record["component"] == "sccp_keeper_key":
+                    record["peer_path"] = "outside/keeper.key"
+
+        self.assert_rejected("does not follow from its root", document_hook=moved_peer_path)
+
+        def outer_root_claims_nested_file(peer: int, document: dict[str, Any]) -> None:
+            # A deeper declared root now owns Kura's block files.
+            for root in document["roots"]:
+                if root["id"] == "streaming_sessions":
+                    root["path"] = "storage/blocks"
+
+        self.assert_rejected(
+            "does not follow from its root", document_hook=outer_root_claims_nested_file
+        )
+
+        def shared_root_path(peer: int, document: dict[str, Any]) -> None:
+            for root in document["roots"]:
+                if root["id"] == "streaming_sessions":
+                    root["path"] = "storage/snapshot"
+
+        self.assert_rejected("resolve to the same path", document_hook=shared_root_path)
+
+        def non_normal_root(peer: int, document: dict[str, Any]) -> None:
+            for root in document["roots"]:
+                if root["id"] == "streaming_sessions":
+                    root["path"] = "storage/../streaming"
+
+        self.assert_rejected("is not canonical", document_hook=non_normal_root)
+
+        def reordered(peer: int, document: dict[str, Any]) -> None:
+            document["files"][0], document["files"][1] = (
+                document["files"][1],
+                document["files"][0],
+            )
+
+        self.assert_rejected("canonical path order", document_hook=reordered)
         self.assert_rejected(
             "differ from the validators' storage inventories",
             rows_hook=lambda rows: [row for row in rows if row[0] != "merge_artifact"]

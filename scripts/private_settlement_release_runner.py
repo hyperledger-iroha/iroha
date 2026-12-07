@@ -3783,6 +3783,55 @@ def _leakage_tiered_payload_order_holds(path: str) -> bool:
     return int(name.split("-", 1)[0]) <= int(snapshot)
 
 
+def _leakage_storage_root_path_canonical(path: str) -> bool:
+    """A displayed root path: relative to the daemon directory, or absolute, lexically normal."""
+
+    parts = path[1:].split("/") if path.startswith("/") else path.split("/")
+    return all(part not in ("", ".", "..") for part in parts)
+
+
+def _leakage_storage_file_companions(root_id: str) -> tuple[str, ...]:
+    """Companion suffixes a file root's declared components name, such as `.lock`."""
+
+    return tuple(
+        pattern[len("@file") :]
+        for _component, root, pattern, *_rest in LEAKAGE_STORAGE_COMPONENTS
+        if root == root_id and pattern.startswith("@file") and pattern != "@file"
+    )
+
+
+def _leakage_storage_owner(
+    roots: Sequence[tuple[str, str, str | None]], peer_path: str
+) -> tuple[str, str] | None:
+    """The harness's owner rule: a file root or companion, else the deepest directory root."""
+
+    for root_id, kind, path in roots:
+        if kind != "file" or path is None:
+            continue
+        if peer_path == path:
+            return root_id, "@file"
+        for suffix in _leakage_storage_file_companions(root_id):
+            if peer_path == path + suffix:
+                return root_id, f"@file{suffix}"
+    owners = [
+        (len(path.split("/")), root_id, path)
+        for root_id, kind, path in roots
+        if kind == "directory" and path is not None and peer_path.startswith(path + "/")
+    ]
+    if not owners:
+        return None
+    _depth, root_id, path = max(owners)
+    return root_id, peer_path[len(path) + 1 :]
+
+
+def _leakage_storage_peer_path(kind: str, root_path: str, path: str) -> str | None:
+    """The daemon-relative path of one file from its recorded root, kind and name."""
+
+    if kind == "file":
+        return root_path + path[len("@file") :] if path.startswith("@file") else None
+    return f"{root_path}/{path}"
+
+
 def _validate_leakage_storage_inventories(
     archive: Path,
     groups: Mapping[str, Mapping[str, Any]],
@@ -3852,6 +3901,7 @@ def _validate_leakage_storage_inventories(
         if not isinstance(roots, list) or len(roots) != len(LEAKAGE_STORAGE_ROOTS):
             raise RunnerError(f"{label} does not list every storage root")
         present_roots: set[str] = set()
+        root_paths: list[tuple[str, str, str | None]] = []
         for (root_id, config_key, kind), item in zip(LEAKAGE_STORAGE_ROOTS, roots):
             root = exact_fields(
                 item, {"id", "config_key", "kind", "path", "present"}, f"{label}.roots"
@@ -3860,12 +3910,24 @@ def _validate_leakage_storage_inventories(
             if (
                 (root["id"], root["config_key"], root["kind"]) != (root_id, config_key, kind)
                 or not isinstance(root["present"], bool)
-                or (path is not None and (not isinstance(path, str) or not path))
+                or (
+                    path is not None
+                    and (
+                        not isinstance(path, str)
+                        or not path
+                        or not _leakage_storage_root_path_canonical(path)
+                    )
+                )
                 or (root["present"] and path is None)
             ):
                 raise RunnerError(f"{label} storage root {root_id} is not canonical")
             if root["present"]:
                 present_roots.add(root_id)
+            root_paths.append((root_id, kind, path))
+        resolved = [path for _root_id, _kind, path in root_paths if path is not None]
+        if len(set(resolved)) != len(resolved):
+            raise RunnerError(f"{label} storage roots resolve to the same path")
+        root_entries = {root_id: (kind, path) for root_id, kind, path in root_paths}
         files = document["files"]
         if not isinstance(files, list) or not files or len(files) > MAX_OBSERVATION_COUNT:
             raise RunnerError(f"{label} file list is empty or outside its bound")
@@ -3874,6 +3936,7 @@ def _validate_leakage_storage_inventories(
         counts = {component: [0, 0] for component in components}
         generations: dict[str, set[str]] = {}
         pointer_path: str | None = None
+        previous_order: tuple[str, ...] | None = None
         for file_index, item in enumerate(files):
             file_label = f"{label}.files[{file_index}]"
             file = exact_fields(
@@ -3912,10 +3975,22 @@ def _validate_leakage_storage_inventories(
                 isinstance(file["peer_path"], str) and file["peer_path"]
             ):
                 raise RunnerError(f"{file_label} misstates its component")
+            root_kind, root_path = root_entries[file["root"]]
+            if (
+                root_path is None
+                or file["peer_path"] != _leakage_storage_peer_path(root_kind, root_path, file["path"])
+                or _leakage_storage_owner(root_paths, file["peer_path"])
+                != (file["root"], file["path"])
+            ):
+                raise RunnerError(f"{file_label} peer path does not follow from its root")
             identity = (file["root"], file["path"])
             if identity in seen:
                 raise RunnerError(f"{file_label} is listed twice")
             seen.add(identity)
+            order = tuple(file["peer_path"].split("/"))
+            if previous_order is not None and order <= previous_order:
+                raise RunnerError(f"{file_label} is out of canonical path order")
+            previous_order = order
             size = bounded_integer(
                 file["bytes"], 0, leakage_audit.DEFAULT_MAX_FILE_BYTES, f"{file_label}.bytes"
             )
@@ -3962,7 +4037,10 @@ def _validate_leakage_storage_inventories(
                 {"id", "group", "class", "requirement", "files", "exported"},
                 f"{label}.components",
             )
-            if entry != {
+            if any(
+                isinstance(entry[count], bool) or not isinstance(entry[count], int)
+                for count in ("files", "exported")
+            ) or entry != {
                 "id": component,
                 "group": group,
                 "class": klass,
