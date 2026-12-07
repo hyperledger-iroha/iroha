@@ -16,10 +16,12 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import stat
 import struct
 import sys
-from collections.abc import Iterable, Iterator, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -64,6 +66,35 @@ RESTRICTED_FIXED_SHAPE_GROUPS = frozenset(
         "snapshot_artifact",
     }
 )
+STRUCTURE_REPORT_VERSION = 1
+STRUCTURE_MISMATCH_EXAMPLES = 8
+STORAGE_INVENTORY_SURFACE = "storage_inventory"
+STORAGE_INVENTORY_FIELDS = frozenset(
+    {"version", "peer_index", "participant_committee_member", "roots", "files", "components"}
+)
+STORAGE_ROOT_FIELDS = frozenset({"id", "config_key", "kind", "path", "present"})
+STORAGE_FILE_FIELDS = frozenset(
+    {
+        "root",
+        "path",
+        "peer_path",
+        "component",
+        "group",
+        "class",
+        "disposition",
+        "bytes",
+        "sha256",
+        "archive_path",
+    }
+)
+STORAGE_COMPONENT_FIELDS = frozenset(
+    {"id", "group", "class", "requirement", "files", "exported"}
+)
+STORAGE_DISPOSITIONS = ("empty", "exported", "withheld_secret")
+# Run-specific cryptographic names in storage paths (lane ids, generation digests, record and
+# payload hashes) are exactly 64 lowercase hex digits; each becomes one typed, fixed-width
+# placeholder. Every other name part stays literal, and every length is kept.
+_HEX64_NAME = re.compile(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
 
 
 class AuditInputError(ValueError):
@@ -623,6 +654,17 @@ def compare_capture_roots(
 def restricted_source_archive_shape(path: Path) -> list[tuple[str, str, int]]:
     """Read only canonical source identities and lengths from a restricted archive."""
 
+    rows, _contents = read_restricted_source_archive(path, lambda _surface, _path: False)
+    return rows
+
+
+def read_restricted_source_archive(
+    path: Path,
+    wanted: Callable[[str, str], bool],
+    max_row_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> tuple[list[tuple[str, str, int]], dict[tuple[str, str], bytes]]:
+    """Replay a restricted archive's canonical rows and return the bytes of wanted rows."""
+
     descriptor, before = _open_regular_nofollow(path, "restricted source archive")
     if before.st_size > DEFAULT_MAX_FILE_BYTES:
         os.close(descriptor)
@@ -635,6 +677,7 @@ def restricted_source_archive_shape(path: Path) -> list[tuple[str, str, int]]:
         return value
 
     rows: list[tuple[str, str, int]] = []
+    contents: dict[tuple[str, str], bytes] = {}
     try:
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
             if read_exact(stream, len(RESTRICTED_SOURCE_DOMAIN_V2), "domain") != RESTRICTED_SOURCE_DOMAIN_V2:
@@ -686,7 +729,15 @@ def restricted_source_archive_shape(path: Path) -> list[tuple[str, str, int]]:
                 total += source_bytes
                 if total > DEFAULT_MAX_TOTAL_BYTES:
                     raise AuditInputError("restricted source archive exceeds its total bound")
-                if stream.seek(source_bytes, os.SEEK_CUR) > before.st_size:
+                if wanted(surface, relative):
+                    if source_bytes > max_row_bytes:
+                        raise AuditInputError(
+                            f"restricted source row {surface}:{relative} exceeds its read bound"
+                        )
+                    contents[identity] = read_exact(
+                        stream, source_bytes, f"row {index} source"
+                    )
+                elif stream.seek(source_bytes, os.SEEK_CUR) > before.st_size:
                     raise AuditInputError("restricted source row escapes its archive")
                 rows.append((surface, relative, source_bytes))
             if stream.read(1):
@@ -696,7 +747,201 @@ def restricted_source_archive_shape(path: Path) -> list[tuple[str, str, int]]:
         os.close(descriptor)
     if not _stable_metadata(before, after):
         raise AuditInputError("restricted source archive changed during shape replay")
-    return rows
+    return rows, contents
+
+
+def _storage_name_template(name: str) -> str:
+    return _HEX64_NAME.sub("{hex64}", name)
+
+
+def _exact_object(value: Any, fields: frozenset[str], label: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != fields:
+        raise AuditInputError(f"{label} does not hold exactly its declared fields")
+    return value
+
+
+def _typed(value: Any, kinds: tuple[type, ...], label: str) -> Any:
+    if isinstance(value, bool) and bool not in kinds:
+        raise AuditInputError(f"{label} has the wrong type")
+    if not isinstance(value, kinds):
+        raise AuditInputError(f"{label} has the wrong type")
+    return value
+
+
+def storage_inventory_structure(raw: bytes, label: str) -> dict[str, Any]:
+    """The structural view of one validator's restricted storage inventory.
+
+    Paths keep their template (run-specific 64-hex names as one fixed-width placeholder),
+    their length and their final name's length; empty, withheld and exported files are all
+    counted, and any field outside the declared record fails.
+    """
+
+    document = _exact_object(_strict_json_loads(raw, label), STORAGE_INVENTORY_FIELDS, label)
+    roots = []
+    for index, item in enumerate(_typed(document["roots"], (list,), f"{label}.roots")):
+        root = _exact_object(item, STORAGE_ROOT_FIELDS, f"{label}.roots[{index}]")
+        path = root["path"]
+        if path is not None:
+            _typed(path, (str,), f"{label}.roots[{index}].path")
+        roots.append(
+            (
+                _typed(root["id"], (str,), f"{label}.roots[{index}].id"),
+                _typed(root["config_key"], (str,), f"{label}.roots[{index}].config_key"),
+                _typed(root["kind"], (str,), f"{label}.roots[{index}].kind"),
+                None if path is None else _storage_name_template(path),
+                None if path is None else len(path.encode("utf-8")),
+                _typed(root["present"], (bool,), f"{label}.roots[{index}].present"),
+            )
+        )
+    files: Counter[tuple[Any, ...]] = Counter()
+    dispositions: Counter[tuple[str, str]] = Counter()
+    for index, item in enumerate(_typed(document["files"], (list,), f"{label}.files")):
+        file_label = f"{label}.files[{index}]"
+        record = _exact_object(item, STORAGE_FILE_FIELDS, file_label)
+        for field in ("root", "path", "peer_path", "component", "group", "class", "disposition"):
+            _typed(record[field], (str,), f"{file_label}.{field}")
+        size = _typed(record["bytes"], (int,), f"{file_label}.bytes")
+        disposition = record["disposition"]
+        if disposition not in STORAGE_DISPOSITIONS or size < 0:
+            raise AuditInputError(f"{file_label} has an unknown disposition or size")
+        exported = disposition == "exported"
+        for field in ("sha256", "archive_path"):
+            if (record[field] is None) == exported:
+                raise AuditInputError(f"{file_label}.{field} does not follow its disposition")
+            if exported:
+                _typed(record[field], (str,), f"{file_label}.{field}")
+        path = record["path"]
+        files[
+            (
+                record["root"],
+                record["component"],
+                record["group"],
+                record["class"],
+                disposition,
+                _storage_name_template(path),
+                len(path.encode("utf-8")),
+                len(path.rsplit("/", 1)[-1].encode("utf-8")),
+                _storage_name_template(record["peer_path"]),
+                len(record["peer_path"].encode("utf-8")),
+                # Exported sizes are the raw rule's; empty and withheld files keep theirs here.
+                None if exported else size,
+            )
+        ] += 1
+        dispositions[(record["component"], disposition)] += 1
+    components = []
+    for index, item in enumerate(
+        _typed(document["components"], (list,), f"{label}.components")
+    ):
+        entry = _exact_object(item, STORAGE_COMPONENT_FIELDS, f"{label}.components[{index}]")
+        for field in ("id", "group", "class", "requirement"):
+            _typed(entry[field], (str,), f"{label}.components[{index}].{field}")
+        for field in ("files", "exported"):
+            _typed(entry[field], (int,), f"{label}.components[{index}].{field}")
+        components.append(tuple(entry[field] for field in sorted(STORAGE_COMPONENT_FIELDS)))
+    return {
+        "header": (
+            _typed(document["version"], (int,), f"{label}.version"),
+            _typed(document["peer_index"], (int,), f"{label}.peer_index"),
+            _typed(
+                document["participant_committee_member"],
+                (bool,),
+                f"{label}.participant_committee_member",
+            ),
+        ),
+        "roots": roots,
+        "files": files,
+        "dispositions": dispositions,
+        "components": components,
+    }
+
+
+def _multiset_examples(counter: Counter[Any]) -> list[Any]:
+    return [list(item) for item in sorted(counter.elements(), key=repr)][
+        :STRUCTURE_MISMATCH_EXAMPLES
+    ]
+
+
+def compare_inventory_structure(
+    left: dict[str, bytes], right: dict[str, bytes]
+) -> dict[str, Any]:
+    """Decision 2(ii): compare the validators' storage inventories structurally."""
+
+    mismatches: list[dict[str, Any]] = []
+    if sorted(left) != sorted(right) or not left:
+        mismatches.append(
+            {
+                "part": "peers",
+                "left": sorted(left),
+                "right": sorted(right),
+            }
+        )
+    for peer in sorted(set(left) & set(right)):
+        left_view = storage_inventory_structure(left[peer], f"left {peer}")
+        right_view = storage_inventory_structure(right[peer], f"right {peer}")
+        for part in ("header", "roots", "components"):
+            if left_view[part] != right_view[part]:
+                mismatches.append({"peer": peer, "part": part})
+        if left_view["dispositions"] != right_view["dispositions"]:
+            mismatches.append(
+                {
+                    "peer": peer,
+                    "part": "disposition_counts",
+                    "left_only": _multiset_examples(
+                        left_view["dispositions"] - right_view["dispositions"]
+                    ),
+                    "right_only": _multiset_examples(
+                        right_view["dispositions"] - left_view["dispositions"]
+                    ),
+                }
+            )
+        if left_view["files"] != right_view["files"]:
+            left_only = left_view["files"] - right_view["files"]
+            right_only = right_view["files"] - left_view["files"]
+            mismatches.append(
+                {
+                    "peer": peer,
+                    "part": "files",
+                    "left_only_count": sum(left_only.values()),
+                    "right_only_count": sum(right_only.values()),
+                    "left_only": _multiset_examples(left_only),
+                    "right_only": _multiset_examples(right_only),
+                }
+            )
+    return {"passed": not mismatches, "mismatches": mismatches}
+
+
+def _restricted_rows(root: Path, surfaces: frozenset[str]) -> dict[tuple[str, str], bytes]:
+    archive = root / "restricted-audit-sources.bin"
+    _rows, contents = read_restricted_source_archive(
+        archive, lambda surface, _path: surface in surfaces
+    )
+    return contents
+
+
+def compare_paired_structure(left: Path, right: Path) -> dict[str, Any]:
+    """Structural checks of one paired experiment, reported separately from the raw rule.
+
+    The raw differential stays as `compare_capture_roots` reports it; these checks add the
+    comparisons a raw byte-size rule cannot make, each with its own verdict.
+    """
+
+    surfaces = frozenset({STORAGE_INVENTORY_SURFACE})
+    left_rows = _restricted_rows(left, surfaces)
+    right_rows = _restricted_rows(right, surfaces)
+
+    def by_surface(rows: dict[tuple[str, str], bytes], surface: str) -> dict[str, bytes]:
+        return {path: raw for (row_surface, path), raw in rows.items() if row_surface == surface}
+
+    inventory = compare_inventory_structure(
+        by_surface(left_rows, STORAGE_INVENTORY_SURFACE),
+        by_surface(right_rows, STORAGE_INVENTORY_SURFACE),
+    )
+    checks = {"inventory_structure": inventory}
+    return {
+        "version": STRUCTURE_REPORT_VERSION,
+        "passed": all(check["passed"] for check in checks.values()),
+        **checks,
+    }
 
 
 def load_traffic_counts(path: Path) -> dict[str, int]:
@@ -864,6 +1109,11 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--max-file-bytes", type=int, default=DEFAULT_MAX_FILE_BYTES)
     parser.add_argument("--max-total-bytes", type=int, default=DEFAULT_MAX_TOTAL_BYTES)
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--structure-output",
+        type=Path,
+        help="write the paired structural checks (requires the differential roots)",
+    )
     return parser.parse_args(argv)
 
 
@@ -885,10 +1135,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout.write(rendered)
         else:
             args.output.write_text(rendered, encoding="utf-8")
+        structure = None
+        if args.structure_output is not None:
+            if args.differential_left is None or args.differential_right is None:
+                raise AuditInputError("structural checks require both differential roots")
+            structure = compare_paired_structure(
+                args.differential_left, args.differential_right
+            )
+            args.structure_output.write_text(
+                json.dumps(structure, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
     except (AuditInputError, OSError) as error:
         print(f"private-settlement leakage audit input error: {error}", file=sys.stderr)
         return 2
-    return 0 if report["passed"] else 1
+    return 0 if report["passed"] and (structure is None or structure["passed"]) else 1
 
 
 if __name__ == "__main__":

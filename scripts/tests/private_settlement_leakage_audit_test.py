@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import importlib.util
 import json
 import struct
@@ -21,6 +22,25 @@ assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
+
+
+def write_restricted_archive(path: Path, rows: list[tuple[str, str, bytes]]) -> Path:
+    """Write one canonical APSRAW2 restricted source archive."""
+
+    rows.sort(key=lambda row: (row[0], row[1]))
+    body = bytearray(MODULE.RESTRICTED_SOURCE_DOMAIN_V2)
+    body.extend(struct.pack("<I", len(rows)))
+    for ordinal, (surface, relative, source) in enumerate(rows):
+        encoded_surface = surface.encode("ascii")
+        encoded_relative = relative.encode("utf-8")
+        body.extend(struct.pack("<IH", ordinal, len(encoded_surface)))
+        body.extend(encoded_surface)
+        body.extend(struct.pack("<I", len(encoded_relative)))
+        body.extend(encoded_relative)
+        body.extend(struct.pack("<Q", len(source)))
+        body.extend(source)
+    path.write_bytes(bytes(body))
+    return path
 
 
 class PrivateSettlementLeakageAuditTests(unittest.TestCase):
@@ -73,20 +93,7 @@ class PrivateSettlementLeakageAuditTests(unittest.TestCase):
     def write_restricted_archive(
         self, path: Path, rows: list[tuple[str, str, bytes]]
     ) -> Path:
-        rows.sort(key=lambda row: (row[0], row[1]))
-        body = bytearray(MODULE.RESTRICTED_SOURCE_DOMAIN_V2)
-        body.extend(struct.pack("<I", len(rows)))
-        for ordinal, (surface, relative, source) in enumerate(rows):
-            encoded_surface = surface.encode("ascii")
-            encoded_relative = relative.encode("utf-8")
-            body.extend(struct.pack("<IH", ordinal, len(encoded_surface)))
-            body.extend(encoded_surface)
-            body.extend(struct.pack("<I", len(encoded_relative)))
-            body.extend(encoded_relative)
-            body.extend(struct.pack("<Q", len(source)))
-            body.extend(source)
-        path.write_bytes(bytes(body))
-        return path
+        return write_restricted_archive(path, rows)
 
     def test_finds_canaries_across_chunk_boundaries_without_disclosing_values(
         self,
@@ -465,6 +472,129 @@ class PrivateSettlementLeakageAuditTests(unittest.TestCase):
             (artifacts / "linked").symlink_to(outside, target_is_directory=True)
             with self.assertRaisesRegex(MODULE.AuditInputError, "symlink"):
                 MODULE.run_audit(manifest, [artifacts])
+
+
+
+def _inventory_file(
+    root: str, path: str, peer_path: str, component: str, content: bytes, klass: str = "content"
+) -> dict[str, object]:
+    exported = bool(content) and klass != "secret"
+    return {
+        "root": root,
+        "path": path,
+        "peer_path": peer_path,
+        "component": component,
+        "group": "kura_artifact",
+        "class": klass,
+        "disposition": "exported" if exported else ("empty" if not content else "withheld_secret"),
+        "bytes": len(content),
+        "sha256": hashlib.sha256(content).hexdigest() if exported else None,
+        "archive_path": f"{component}/peer-000/000000" if exported else None,
+    }
+
+
+def _inventory_document(lane: str, extra: list[dict[str, object]] | None = None) -> bytes:
+    files = [
+        _inventory_file(
+            "kura", f"lanes/{lane}/00000000000000000003.frame",
+            f"storage/lanes/{lane}/00000000000000000003.frame", "lane_frame", b"frame",
+        ),
+        _inventory_file(
+            "kura", f"lanes/{lane}/.custody.lock", f"storage/lanes/{lane}/.custody.lock",
+            "lane_frame_custody_lock", b"",
+        ),
+        _inventory_file(
+            "sccp_keeper_key", "keeper.key", "storage/sccp/keeper-key/keeper.key",
+            "sccp_keeper_key", b"key", "secret",
+        ),
+    ] + (extra or [])
+    return json.dumps(
+        {
+            "version": 2,
+            "peer_index": 0,
+            "participant_committee_member": False,
+            "roots": [
+                {"id": "kura", "config_key": "kura.store_dir", "kind": "directory",
+                 "path": "storage", "present": True},
+            ],
+            "files": files,
+            "components": [
+                {"id": "lane_frame", "group": "kura_artifact", "class": "content",
+                 "requirement": "exported", "files": 1, "exported": 1},
+            ],
+        }
+    ).encode()
+
+
+class PairedStructureTests(unittest.TestCase):
+    """Decision 2(ii): paired inventory structure beyond the raw size rule."""
+
+    def write_pair(self, root: Path, left: bytes, right: bytes) -> tuple[Path, Path]:
+        sides = []
+        for name, document in (("left", left), ("right", right)):
+            side = root / name
+            side.mkdir()
+            write_restricted_archive(
+                side / "restricted-audit-sources.bin",
+                [
+                    ("storage_inventory", "peer-000.json", document),
+                    ("kura_artifact", "lane_frame/peer-000/000000", b"frame"),
+                ],
+            )
+            sides.append(side)
+        return sides[0], sides[1]
+
+    def test_fixed_width_cryptographic_names_compare_equal(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            left, right = self.write_pair(
+                Path(temporary), _inventory_document("ab" * 32), _inventory_document("cd" * 32)
+            )
+            report = MODULE.compare_paired_structure(left, right)
+            self.assertTrue(report["passed"], report)
+            self.assertEqual(report["inventory_structure"], {"passed": True, "mismatches": []})
+
+    def test_shape_changing_rename_fails_structure(self) -> None:
+        lane = "ab" * 32
+        renamed = _inventory_document(lane).replace(
+            b"00000000000000000003.frame", b"0000000000000000003.frame"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            left, right = self.write_pair(Path(temporary), _inventory_document(lane), renamed)
+            # The raw rule pairs archive rows by ordinal and sees equal sizes.
+            raw = MODULE.compare_capture_roots(left, right, MODULE.DEFAULT_MAX_FILE_BYTES)
+            self.assertFalse(any(raw[key] for key in raw if key != "size_mismatches"))
+            report = MODULE.compare_paired_structure(left, right)
+            self.assertFalse(report["passed"])
+            parts = [item["part"] for item in report["inventory_structure"]["mismatches"]]
+            self.assertEqual(parts, ["files"])
+
+    def test_extra_empty_file_fails_structure_but_not_the_raw_rule(self) -> None:
+        lane = "ab" * 32
+        extra = _inventory_file(
+            "kura", "da-shard-cursors.norito", "storage/da-shard-cursors.norito",
+            "da_shard_cursor_journal", b"",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            left, right = self.write_pair(
+                Path(temporary), _inventory_document(lane), _inventory_document(lane, [extra])
+            )
+            raw = MODULE.compare_capture_roots(left, right, MODULE.DEFAULT_MAX_FILE_BYTES)
+            self.assertFalse(raw["json_shape_mismatches"])
+            report = MODULE.compare_paired_structure(left, right)
+            self.assertFalse(report["passed"])
+            parts = {item["part"] for item in report["inventory_structure"]["mismatches"]}
+            self.assertEqual(parts, {"files", "disposition_counts"})
+
+    def test_unknown_inventory_field_fails_closed(self) -> None:
+        lane = "ab" * 32
+        document = json.loads(_inventory_document(lane))
+        document["files"][0]["mtime"] = 1
+        with tempfile.TemporaryDirectory() as temporary:
+            left, right = self.write_pair(
+                Path(temporary), _inventory_document(lane), json.dumps(document).encode()
+            )
+            with self.assertRaisesRegex(MODULE.AuditInputError, "declared fields"):
+                MODULE.compare_paired_structure(left, right)
 
 
 if __name__ == "__main__":
