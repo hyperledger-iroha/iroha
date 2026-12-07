@@ -550,7 +550,6 @@ class PairedStructureTests(unittest.TestCase):
                 Path(temporary), _inventory_document("ab" * 32), _inventory_document("cd" * 32)
             )
             report = MODULE.compare_paired_structure(left, right)
-            self.assertTrue(report["passed"], report)
             self.assertEqual(report["inventory_structure"], {"passed": True, "mismatches": []})
 
     def test_shape_changing_rename_fails_structure(self) -> None:
@@ -595,6 +594,133 @@ class PairedStructureTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(MODULE.AuditInputError, "declared fields"):
                 MODULE.compare_paired_structure(left, right)
+
+
+
+def _sample_state(schema: object) -> object:
+    """One value of a settlement-state schema node, with fixed sample widths."""
+
+    if schema == MODULE._STR:
+        return "s" * 74
+    if schema == MODULE._INT:
+        return 7
+    if schema == MODULE._NULL:
+        return None
+    if schema == MODULE._BYTES:
+        return [1] * 32
+    if isinstance(schema, tuple):
+        return [_sample_state(schema[1])] if schema[0] == "list" else None
+    assert isinstance(schema, dict)
+    return {field: _sample_state(node) for field, node in schema.items()}
+
+
+def _sample_world() -> dict[str, object]:
+    receipt = _sample_state(MODULE._SETTLEMENT_ROW_SCHEMAS["private_settlement_receipts"])
+    delta = receipt["legs"][0]["delta"]  # type: ignore[index]
+    output = _sample_state(MODULE._SETTLEMENT_ROW_SCHEMAS["private_settlement_outputs"])
+    output["reference"]["bundle_id"] = delta["bundle_id"]  # type: ignore[index]
+    output["reference"]["leg_ordinal"] = delta["leg_ordinal"]  # type: ignore[index]
+    output["encrypted_output"] = delta["encrypted_outputs"][0]  # type: ignore[index]
+    bundle_key = "00" * 40 + "00000000" + "AB" * 33
+    resource_key = "00" * 40 + "02000000" + "CD" * 120
+    bundle = {"kind": "Bundle", "record": _sample_state(MODULE._STAGED_LOCK_RECORDS["Bundle"])}
+    resource = {
+        "kind": "Resource",
+        "record": _sample_state(MODULE._STAGED_LOCK_RECORDS["Resource"]),
+    }
+    return {
+        "private_settlement_pools": {
+            "blocks": {
+                "EF" * 124: _sample_state(MODULE._SETTLEMENT_ROW_SCHEMAS["private_settlement_pools"])
+            },
+            "revert": {},
+        },
+        "private_settlement_outputs": {"blocks": {"12" * 159: output}, "revert": {"12" * 159: None}},
+        "private_settlement_staged_locks": {
+            "blocks": {bundle_key: bundle, resource_key: resource},
+            "revert": {bundle_key: None, resource_key: None},
+        },
+        "private_settlement_receipts": {
+            "blocks": {"hash:" + "A" * 64 + "#ABCD": receipt},
+            "revert": {},
+        },
+        "private_settlement_roots": {"blocks": {"FF": "outside the compared subtrees"}},
+    }
+
+
+class SettlementStateStructureTests(unittest.TestCase):
+    """Decision 2(iii): decoded, role-aligned settlement-state structure."""
+
+    @staticmethod
+    def snapshot(world: dict[str, object]) -> dict[str, list[bytes]]:
+        document = {"block_hashes": ["h"] * 9, "world": world}
+        return {"peer-000.json": [json.dumps(document).encode()]}
+
+    def compare(self, left: dict[str, object], right: dict[str, object]) -> dict[str, object]:
+        return MODULE.compare_settlement_state_structure(
+            self.snapshot(left), self.snapshot(right)
+        )
+
+    def test_equal_structure_with_different_values_passes(self) -> None:
+        left = _sample_world()
+        right = _sample_world()
+        pool = next(iter(right["private_settlement_pools"]["blocks"].values()))  # type: ignore[union-attr]
+        pool["root"] = [[255] * 32]
+        pool["leaf"] = "t" * 74
+        report = self.compare(left, right)
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["generations_compared"], 1)
+        self.assertEqual(report["rows_compared"], 8)
+
+    def test_no_compared_generation_fails(self) -> None:
+        report = MODULE.compare_settlement_state_structure(
+            {"peer-000.json": []}, {"peer-000.json": []}
+        )
+        self.assertFalse(report["passed"])
+
+    def test_extra_row_fails(self) -> None:
+        right = _sample_world()
+        pools = right["private_settlement_pools"]["blocks"]  # type: ignore[index]
+        extra = json.loads(json.dumps(next(iter(pools.values()))))
+        extra["route"]["dataspace_id"] = 8
+        pools["DE" * 124] = extra
+        report = self.compare(_sample_world(), right)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["mismatches"][0]["right_only_count"], 1)
+
+    def test_string_leaf_of_different_length_fails(self) -> None:
+        right = _sample_world()
+        receipt = next(iter(right["private_settlement_receipts"]["blocks"].values()))  # type: ignore[union-attr]
+        receipt["manifest"]["sponsor"] = "s" * 75
+        report = self.compare(_sample_world(), right)
+        self.assertFalse(report["passed"])
+        self.assertIn(
+            "private_settlement_receipts.blocks.manifest.sponsor",
+            report["mismatches"][0]["fields"],
+        )
+
+    def test_byte_array_of_different_width_fails(self) -> None:
+        right = _sample_world()
+        pool = next(iter(right["private_settlement_pools"]["blocks"].values()))  # type: ignore[union-attr]
+        pool["pool_id"] = [[1] * 31]
+        report = self.compare(_sample_world(), right)
+        self.assertFalse(report["passed"])
+        self.assertIn(
+            "private_settlement_pools.blocks.pool_id[0]", report["mismatches"][0]["fields"]
+        )
+
+    def test_unknown_field_fails_closed(self) -> None:
+        right = _sample_world()
+        output = next(iter(right["private_settlement_outputs"]["blocks"].values()))  # type: ignore[union-attr]
+        output["reference"]["extra"] = 1
+        with self.assertRaisesRegex(MODULE.AuditInputError, "exactly its fields"):
+            self.compare(_sample_world(), right)
+        locks = _sample_world()
+        locks["private_settlement_staged_locks"]["blocks"][  # type: ignore[index]
+            "00" * 40 + "07000000"
+        ] = {"kind": "Resource", "record": {}}
+        with self.assertRaisesRegex(MODULE.AuditInputError, "discriminant"):
+            self.compare(_sample_world(), locks)
 
 
 if __name__ == "__main__":

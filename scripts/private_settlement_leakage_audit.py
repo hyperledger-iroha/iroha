@@ -910,6 +910,402 @@ def compare_inventory_structure(
     return {"passed": not mismatches, "mismatches": mismatches}
 
 
+# Decision 2(iii): the four settlement subtrees of every snapshot generation, decoded by an
+# explicit schema. Strings compare by UTF-8 length, integers by decimal length, fixed-width
+# byte arrays by element count, lists by count; anything outside the schema fails.
+SETTLEMENT_STATE_SUBTREES = (
+    "private_settlement_pools",
+    "private_settlement_outputs",
+    "private_settlement_staged_locks",
+    "private_settlement_receipts",
+)
+_STR, _INT, _NULL, _BYTES = "str", "int", "null", "bytes"
+
+
+def _list_of(item: Any) -> tuple[str, Any]:
+    return ("list", item)
+
+
+def _optional(item: Any) -> tuple[str, Any]:
+    return ("optional", item)
+
+
+_ROUTE = {"dataspace_id": _INT, "lane_id": _INT, "lane_incarnation": _STR}
+_FIXED = _list_of(_BYTES)  # a fixed-width digest newtype: one byte array in a list
+_ENCRYPTED_OUTPUT = {
+    "recipient": _FIXED,
+    "ephemeral_public_key": _FIXED,
+    "commitment": _FIXED,
+    "ciphertext": _STR,
+}
+_DELTA = {
+    "version": _INT,
+    "bundle_id": _STR,
+    "leg_ordinal": _INT,
+    "route": _ROUTE,
+    "pool_id": _FIXED,
+    "asset_binding_commitment": _STR,
+    "old_root": _FIXED,
+    "new_root": _FIXED,
+    "old_epoch": _INT,
+    "new_epoch": _INT,
+    "nullifiers": _list_of(_FIXED),
+    "output_commitments": _list_of(_FIXED),
+    "encrypted_outputs": _list_of(_ENCRYPTED_OUTPUT),
+    "statement_digest": _STR,
+    "proof_digest": _STR,
+    "capsule_digest": _STR,
+    "audit_policy_digest": _STR,
+    "audit_key_epoch": _INT,
+}
+_CERTIFICATE = {
+    "body": {
+        "phase": {"phase": _STR, "value": _NULL},
+        "network_id": _STR,
+        "bundle_id": _STR,
+        "manifest_digest": _STR,
+        "prepared_bundle_digest": _STR,
+        "delta_digest": _STR,
+        "authority_digest": _STR,
+        "leg_ordinal": _INT,
+        "route": _ROUTE,
+        "authority_context_height": _INT,
+        "expiry_height": _INT,
+    },
+    "authority_catalog_index": _INT,
+    "signers_bitmap": _INT,
+    "aggregate_signature": _BYTES,
+}
+_CATALOG = {
+    "rosters": _list_of(
+        {"validator_set_hash": _STR, "validators": _list_of(_STR), "validator_pops": _list_of(_BYTES)}
+    ),
+    "leg_roster_indices": _BYTES,
+}
+_MANIFEST = {
+    "version": _INT,
+    "network_id": _STR,
+    "bundle_id": _STR,
+    "authority_context_height": _INT,
+    "expiry_height": _INT,
+    "sponsor": _STR,
+    "legs": _list_of(
+        {
+            "ordinal": _INT,
+            "route": _ROUTE,
+            "pool_id": _FIXED,
+            "asset_binding_commitment": _STR,
+            "audit_policy_digest": _STR,
+            "availability_certificate_digest": _STR,
+            "delta_digest": _STR,
+            "payload_digest": _STR,
+        }
+    ),
+    "public_fee_intent": {
+        "payer": _STR,
+        "value": {
+            "charge_limits": _list_of(
+                {
+                    "asset_definition_id": _STR,
+                    "kind": {"kind": _STR, "value": _NULL},
+                    "max_amount": _STR,
+                }
+            ),
+            "gas_limit": _optional(_INT),
+        },
+    },
+    "fee_intent_digest": _STR,
+    "reimbursement_leg_ordinal": _INT,
+    "reimbursement_terms_commitment": _STR,
+}
+_SETTLEMENT_ROW_SCHEMAS: dict[str, Any] = {
+    "private_settlement_pools": {
+        "version": _INT,
+        "route": _ROUTE,
+        "pool_id": _FIXED,
+        "restricted_pool_policy_digest": _STR,
+        "epoch": _INT,
+        "root": _FIXED,
+        "leaf": _STR,
+        "ommers": _list_of(_STR),
+        "tree_size": _INT,
+    },
+    "private_settlement_outputs": {
+        "reference": {
+            "bundle_id": _STR,
+            "receipt_digest": _STR,
+            "leg_ordinal": _INT,
+            "finalized_height": _INT,
+        },
+        "encrypted_output": _ENCRYPTED_OUTPUT,
+    },
+    "private_settlement_receipts": {
+        "version": _INT,
+        "manifest": _MANIFEST,
+        "authority_catalog": _CATALOG,
+        "legs": _list_of({"delta": _DELTA, "prepare": _CERTIFICATE, "commit": _CERTIFICATE}),
+        "finalized_height": _INT,
+    },
+}
+_STAGED_LOCK_RECORDS = {
+    "Bundle": {
+        "barrier": {
+            "version": _INT,
+            "manifest": _MANIFEST,
+            "authority_catalog": _CATALOG,
+            "deltas": _list_of(_DELTA),
+            "prepare_certificates": _list_of(_CERTIFICATE),
+            "prepared_bundle_digest": _STR,
+        },
+        "registered_at_height": _INT,
+    },
+    "Resource": {"bundle_id": _STR, "prepared_bundle_digest": _STR, "leg_ordinal": _INT},
+}
+# `PrivateSettlementStagedLockKeyV1` discriminants, in declaration order
+# (`crates/iroha_core/src/private_settlement/global_state.rs:127`).
+_STAGED_LOCK_KEY_VARIANTS = ("Bundle", "PoolHead", "Nullifier", "Output", "Recipient")
+# Map keys: Norito-framed keys in uppercase hex, and receipt keys as a checksummed hash literal.
+_STATE_KEY = re.compile(r"(?:[0-9A-F]{2})+")
+_RECEIPT_KEY = re.compile(r"hash:[0-9A-F]{64}#[0-9A-F]{4}")
+
+
+def _state_signature(value: Any, schema: Any, path: str, out: list[tuple[str, str, int]]) -> None:
+    """Append the structural signature of one decoded value; anything unrecognised fails."""
+
+    if schema == _STR:
+        if not isinstance(value, str):
+            raise AuditInputError(f"settlement state {path} is not a string")
+        out.append((path, "s", len(value.encode("utf-8"))))
+    elif schema == _INT:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise AuditInputError(f"settlement state {path} is not an integer")
+        out.append((path, "i", len(str(value))))
+    elif schema == _NULL:
+        if value is not None:
+            raise AuditInputError(f"settlement state {path} is not null")
+        out.append((path, "n", 0))
+    elif schema == _BYTES:
+        if not isinstance(value, list) or any(
+            isinstance(item, bool) or not isinstance(item, int) or not 0 <= item <= 255
+            for item in value
+        ):
+            raise AuditInputError(f"settlement state {path} is not a byte array")
+        out.append((path, "b", len(value)))
+    elif isinstance(schema, tuple) and schema[0] == "list":
+        if not isinstance(value, list):
+            raise AuditInputError(f"settlement state {path} is not a list")
+        out.append((path, "l", len(value)))
+        for index, item in enumerate(value):
+            _state_signature(item, schema[1], f"{path}[{index}]", out)
+    elif isinstance(schema, tuple) and schema[0] == "optional":
+        out.append((path, "o", 0 if value is None else 1))
+        if value is not None:
+            _state_signature(value, schema[1], path, out)
+    elif isinstance(schema, dict):
+        if not isinstance(value, dict) or set(value) != set(schema):
+            raise AuditInputError(f"settlement state {path} does not hold exactly its fields")
+        for field, field_schema in schema.items():
+            _state_signature(value[field], field_schema, f"{path}.{field}", out)
+    else:  # pragma: no cover - schema construction error
+        raise AuditInputError(f"settlement state schema at {path} is malformed")
+
+
+def _staged_lock_variant(key: str) -> str:
+    if len(key) < 88:
+        raise AuditInputError("staged lock key is too short to hold its discriminant")
+    discriminant = int.from_bytes(bytes.fromhex(key[80:88]), "little")
+    if discriminant >= len(_STAGED_LOCK_KEY_VARIANTS):
+        raise AuditInputError("staged lock key has an unknown discriminant")
+    return _STAGED_LOCK_KEY_VARIANTS[discriminant]
+
+
+def _settlement_row(
+    subtree: str, key: str, value: Any, path: str
+) -> tuple[tuple[Any, ...], list[tuple[str, str, int]]]:
+    """Return one live row's role and structural signature."""
+
+    signature: list[tuple[str, str, int]] = []
+    if subtree == "private_settlement_staged_locks":
+        if not isinstance(value, dict) or set(value) != {"kind", "record"}:
+            raise AuditInputError(f"settlement state {path} is not a tagged lock")
+        kind = value["kind"]
+        variant = _staged_lock_variant(key)
+        if kind not in _STAGED_LOCK_RECORDS or (kind == "Bundle") != (variant == "Bundle"):
+            raise AuditInputError(f"settlement state {path} has an unknown or mismatched lock")
+        signature.append((f"{path}.kind", "s", len(kind)))
+        _state_signature(value["record"], _STAGED_LOCK_RECORDS[kind], f"{path}.record", signature)
+        if kind == "Bundle":
+            return ("barrier",), signature
+        return ("resource", variant, value["record"]["leg_ordinal"]), signature
+    _state_signature(value, _SETTLEMENT_ROW_SCHEMAS[subtree], path, signature)
+    if subtree == "private_settlement_pools":
+        return ("pool", value["route"]["dataspace_id"]), signature
+    if subtree == "private_settlement_receipts":
+        return ("receipt",), signature
+    return ("output",), signature
+
+
+def settlement_state_rows(world: Any, label: str) -> Counter[tuple[Any, ...]]:
+    """Role-aligned structural rows of the four settlement subtrees of one generation."""
+
+    if not isinstance(world, dict):
+        raise AuditInputError(f"{label} world is not an object")
+    rows: Counter[tuple[Any, ...]] = Counter()
+    live: dict[str, dict[str, tuple[Any, ...]]] = {}
+    deltas: dict[tuple[str, int], list[Any]] = {}
+    decoded: list[tuple[str, str, str, tuple[Any, ...], list[Any], Any]] = []
+    for subtree in SETTLEMENT_STATE_SUBTREES:
+        sections = world.get(subtree)
+        if not isinstance(sections, dict) or set(sections) != {"blocks", "revert"}:
+            raise AuditInputError(f"{label} {subtree} does not hold exactly blocks and revert")
+        live[subtree] = {}
+        for section in ("blocks", "revert"):
+            entries = sections[section]
+            if not isinstance(entries, dict):
+                raise AuditInputError(f"{label} {subtree}.{section} is not a map")
+            for key, entry in entries.items():
+                key_pattern = (
+                    _RECEIPT_KEY if subtree == "private_settlement_receipts" else _STATE_KEY
+                )
+                if not isinstance(key, str) or key_pattern.fullmatch(key) is None:
+                    raise AuditInputError(f"{label} {subtree} has a non-canonical key")
+                path = f"{subtree}.{section}"
+                if section == "revert":
+                    if entry is None:
+                        decoded.append((subtree, section, key, ("absent",), [], None))
+                        continue
+                    if not isinstance(entry, dict) or set(entry) != {"value"}:
+                        raise AuditInputError(f"{label} {path} entry is not a revert value")
+                    entry = entry["value"]
+                role, signature = _settlement_row(subtree, key, entry, path)
+                decoded.append((subtree, section, key, role, signature, entry))
+                if section == "blocks":
+                    live[subtree][key] = role
+                record = entry
+                if subtree == "private_settlement_staged_locks" and role == ("barrier",):
+                    for delta in record["record"]["barrier"]["deltas"]:
+                        deltas.setdefault((delta["bundle_id"], delta["leg_ordinal"]), []).append(delta)
+                if subtree == "private_settlement_receipts":
+                    for leg in record["legs"]:
+                        delta = leg["delta"]
+                        deltas.setdefault((delta["bundle_id"], delta["leg_ordinal"]), []).append(delta)
+    for subtree, section, key, role, signature, entry in decoded:
+        if role == ("absent",):
+            if key not in live[subtree]:
+                raise AuditInputError(f"{label} {subtree} reverts a key it does not hold")
+            role = ("absent", *live[subtree][key])
+        elif role == ("output",):
+            reference = entry["reference"]
+            candidates = deltas.get((reference["bundle_id"], reference["leg_ordinal"]), [])
+            positions = {
+                index
+                for delta in candidates
+                for index, output in enumerate(delta["encrypted_outputs"])
+                if output == entry["encrypted_output"]
+            }
+            if len(positions) != 1:
+                raise AuditInputError(f"{label} output row matches no unique delta position")
+            role = ("output", reference["leg_ordinal"], positions.pop())
+        rows[(subtree, section, role, len(key), tuple(signature))] += 1
+    return rows
+
+
+def _snapshot_generation_rows(
+    inventory: bytes, label: str
+) -> list[str]:
+    """Archive paths of one validator's exported `snapshot.data` artifacts."""
+
+    document = _strict_json_loads(inventory, label)
+    paths = []
+    for record in document["files"]:
+        if (
+            record["component"] == "snapshot_generation"
+            and record["path"].endswith("/snapshot.data")
+            and record["disposition"] == "exported"
+        ):
+            paths.append(record["archive_path"])
+    return paths
+
+
+def compare_settlement_state_structure(
+    left: dict[str, list[bytes]], right: dict[str, list[bytes]]
+) -> dict[str, Any]:
+    """Decision 2(iii): compare the decoded settlement subtrees generation by generation."""
+
+    def generations(documents: list[bytes], label: str) -> dict[int, Any]:
+        by_height: dict[int, Any] = {}
+        for raw in documents:
+            snapshot = _strict_json_loads(raw, label)
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get("block_hashes"), list):
+                raise AuditInputError(f"{label} snapshot has no block hash list")
+            height = len(snapshot["block_hashes"])
+            if height in by_height:
+                raise AuditInputError(f"{label} holds two generations at height {height}")
+            by_height[height] = snapshot.get("world")
+        return by_height
+
+    mismatches: list[dict[str, Any]] = []
+    compared_generations = 0
+    compared_rows = 0
+    if sorted(left) != sorted(right) or not left:
+        mismatches.append({"part": "peers", "left": sorted(left), "right": sorted(right)})
+    for peer in sorted(set(left) & set(right)):
+        left_generations = generations(left[peer], f"left {peer}")
+        right_generations = generations(right[peer], f"right {peer}")
+        if sorted(left_generations) != sorted(right_generations):
+            mismatches.append(
+                {
+                    "peer": peer,
+                    "part": "generation_heights",
+                    "left": sorted(left_generations),
+                    "right": sorted(right_generations),
+                }
+            )
+        for height in sorted(set(left_generations) & set(right_generations)):
+            left_rows = settlement_state_rows(left_generations[height], f"left {peer} h{height}")
+            right_rows = settlement_state_rows(
+                right_generations[height], f"right {peer} h{height}"
+            )
+            compared_generations += 1
+            compared_rows += sum(left_rows.values())
+            if left_rows == right_rows:
+                continue
+            left_only = left_rows - right_rows
+            right_only = right_rows - left_rows
+            classes = sorted(
+                {(item[0], item[1], repr(item[2])) for item in (left_only + right_only)}
+            )
+            fields = sorted(
+                {
+                    entry[0]
+                    for side_only, other in ((left_only, right_rows), (right_only, left_rows))
+                    for item in side_only
+                    for counterpart in other
+                    if counterpart[:4] == item[:4]
+                    for entry in set(item[4]) ^ set(counterpart[4])
+                }
+            )
+            mismatches.append(
+                {
+                    "peer": peer,
+                    "height": height,
+                    "part": "rows",
+                    "left_only_count": sum(left_only.values()),
+                    "right_only_count": sum(right_only.values()),
+                    "classes": [list(item) for item in classes][:STRUCTURE_MISMATCH_EXAMPLES],
+                    "fields": fields[: 4 * STRUCTURE_MISMATCH_EXAMPLES],
+                }
+            )
+    if compared_generations == 0:
+        mismatches.append({"part": "generations", "detail": "no snapshot generation was compared"})
+    return {
+        "passed": not mismatches,
+        "generations_compared": compared_generations,
+        "rows_compared": compared_rows,
+        "mismatches": mismatches,
+    }
+
+
 def _restricted_rows(root: Path, surfaces: frozenset[str]) -> dict[tuple[str, str], bytes]:
     archive = root / "restricted-audit-sources.bin"
     _rows, contents = read_restricted_source_archive(
@@ -932,11 +1328,33 @@ def compare_paired_structure(left: Path, right: Path) -> dict[str, Any]:
     def by_surface(rows: dict[tuple[str, str], bytes], surface: str) -> dict[str, bytes]:
         return {path: raw for (row_surface, path), raw in rows.items() if row_surface == surface}
 
-    inventory = compare_inventory_structure(
-        by_surface(left_rows, STORAGE_INVENTORY_SURFACE),
-        by_surface(right_rows, STORAGE_INVENTORY_SURFACE),
+    left_inventories = by_surface(left_rows, STORAGE_INVENTORY_SURFACE)
+    right_inventories = by_surface(right_rows, STORAGE_INVENTORY_SURFACE)
+    inventory = compare_inventory_structure(left_inventories, right_inventories)
+
+    def snapshots(root: Path, inventories: dict[str, bytes], label: str) -> dict[str, list[bytes]]:
+        wanted = {
+            peer: _snapshot_generation_rows(raw, f"{label} {peer}")
+            for peer, raw in inventories.items()
+        }
+        paths = {path for peer_paths in wanted.values() for path in peer_paths}
+        _rows, contents = read_restricted_source_archive(
+            root / "restricted-audit-sources.bin",
+            lambda surface, path: surface == "snapshot_artifact" and path in paths,
+        )
+        try:
+            return {
+                peer: [contents[("snapshot_artifact", path)] for path in peer_paths]
+                for peer, peer_paths in wanted.items()
+            }
+        except KeyError as error:
+            raise AuditInputError(f"{label} snapshot artifact {error} is not retained") from error
+
+    settlement = compare_settlement_state_structure(
+        snapshots(left, left_inventories, "left"),
+        snapshots(right, right_inventories, "right"),
     )
-    checks = {"inventory_structure": inventory}
+    checks = {"inventory_structure": inventory, "settlement_state_structure": settlement}
     return {
         "version": STRUCTURE_REPORT_VERSION,
         "passed": all(check["passed"] for check in checks.values()),
