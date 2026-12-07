@@ -740,8 +740,10 @@ fn verified_authority_reservation_now_charges_one_input_per_authority() {
     let authority = AccountId::new(key.public_key().clone());
     let held = reserve_verified_transaction_authority_now(&limiter, Some(&authority))
         .expect("first input fits the burst");
-    let refused = reserve_verified_transaction_authority_now(&limiter, Some(&authority))
-        .expect_err("the burst is held");
+    let Err(refused) = reserve_verified_transaction_authority_now(&limiter, Some(&authority))
+    else {
+        panic!("the burst is held");
+    };
     assert_eq!(
         refused.into_response().status(),
         transaction_rate_limit_error().into_response().status()

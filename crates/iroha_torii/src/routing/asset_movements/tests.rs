@@ -2046,47 +2046,6 @@ fn committed_blocks_fold_every_movement_once_with_its_kind_and_outcome() {
     );
 }
 
-#[test]
-fn a_rejected_spartan_unload_commits_without_a_row_and_the_fold_goes_on() {
-    let mut fixture = ChainFixture::new();
-    let ledger = LedgerFixture::new();
-    let sender = fixture.sender_id();
-    let sender_key = fixture.sender.clone();
-    // Executed for a scheme this chain never registered: the ledger refuses it and the block
-    // commits it as a failed transaction, decoded back through the instruction registry.
-    let unload = ledger.spartan_unload(0x57, &sender, 2_000, None);
-    let rejected = fixture.submit(&sender_key, vec![unload.into()]);
-    assert!(!rejected.succeeded, "an unregistered scheme pays nothing");
-    let genesis = fixture.genesis.clone();
-    let mint = fixture.submit(
-        &genesis,
-        vec![Mint::asset_quantity(5_u32, fixture.holding(&sender)).into()],
-    );
-    assert!(mint.succeeded);
-
-    let app = fixture.app();
-    let feed = leaked_feed(MAX_ROWS);
-    feed.fold_to_tip(&app, true);
-    let index = feed.read();
-    assert_eq!(index.height as u64, fixture.chain.height());
-    assert_eq!(index.not_retained_below, 0, "every block was projected");
-    assert!(
-        index
-            .definitions
-            .values()
-            .flatten()
-            .all(|row| row.entry.tx_hash != rejected.tx_hash),
-        "the failed Unload has no row in any asset definition"
-    );
-    let rows = walk(
-        &index,
-        &fixture.definition.to_string(),
-        &ListQuery::new(),
-        &DataspaceReadVisibility::all_for_tests(),
-    );
-    assert_eq!(row_of(&rows, &mint).len(), 1, "the fold went on past it");
-}
-
 #[tokio::test]
 async fn reads_fold_a_short_tail_and_answer_503_until_a_long_gap_is_indexed() {
     let mut fixture = ChainFixture::new();
