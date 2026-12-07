@@ -85,7 +85,7 @@ def patch_inputs(patches):
 
 
 def _populate(repo: Path, source: Path, commit: str, inputs):
-    with subprocess.Popen(["git", "archive", "--format=tar", commit], cwd=repo,
+    with subprocess.Popen(["git", "--no-replace-objects", "archive", "--format=tar", commit], cwd=repo,
                           stdout=subprocess.PIPE) as archive:
         subprocess.run(["tar", "-xf", "-", "-C", str(source)], stdin=archive.stdout, check=True)
         if archive.wait() != 0:
@@ -126,15 +126,62 @@ def _read_marker(path, selection):
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"incomplete source cache at {path}")
     record = json.loads(path.read_bytes())
-    if (set(record) != {*selection, "source_sha256"}
-            or any(record[key] != selection[key] for key in ("commit", "format", "kind"))
+    _validate_marker(record, selection, path)
+    return record
+
+
+def _validate_marker(record, selection, path):
+    if (not isinstance(record, dict) or set(record) != {*selection, "source_sha256"}
+            or any(record[key] != selection[key] for key in ("format", "kind"))
+            or not isinstance(record["commit"], str) or not re.fullmatch("[a-f0-9]{40}", record["commit"])
             or not isinstance(record["ordered_patch_sha256"], list)
             or any(not isinstance(h, str) or not re.fullmatch("[a-f0-9]{64}", h)
                    for h in record["ordered_patch_sha256"])
             or not isinstance(record["source_sha256"], str)
             or not re.fullmatch("[a-f0-9]{64}", record["source_sha256"])):
         raise ValueError(f"source marker mismatch at {path}")
-    return record
+
+
+def _verify_physical_directory(directory, harness, selection):
+    """Trace a migrated harness to its initial commit- and patch-addressed directory."""
+    cache = directory.parent
+    def original(record):
+        return _source_directory(cache, record["commit"], record["ordered_patch_sha256"]) == directory
+
+    if original(harness):
+        return
+    parents = {}
+    for path in directory.glob("harness-history-*.json"):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("invalid source migration history")
+        event = json.loads(path.read_bytes())
+        if (path.name != f"harness-history-{inventory_digest(event)}.json"
+                or event.get("physical_source") != str(directory / "harness")):
+            raise ValueError("invalid source migration history")
+        before, after = event["before"], event["after"]
+        _validate_marker(before, selection, path)
+        _validate_marker(after, selection, path)
+        parents.setdefault(inventory_digest(after), []).append(before)
+    queue, seen = [harness], set()
+    while queue:
+        record = queue.pop()
+        if original(record):
+            return
+        key = inventory_digest(record)
+        if key not in seen:
+            seen.add(key)
+            queue.extend(parents.get(key, []))
+    raise ValueError("no authenticated source history connects the marker to the physical directory")
+
+
+def _verify_base(repo, old, new):
+    if old == new:
+        return
+    if os.environ.get("TAIRA_PARLIAMENT_REUSE_BASE") != old:
+        raise ValueError("base migration requires TAIRA_PARLIAMENT_REUSE_BASE to match the previous commit")
+    cmd = ["git", "--no-replace-objects", "merge-base", "--is-ancestor", old, new]
+    if subprocess.run(cmd, cwd=repo, check=False).returncode:
+        raise ValueError(f"requested commit {new} is not a verified Git descendant of {old}")
 
 
 def _old_inputs(identities):
@@ -207,16 +254,15 @@ def _transition(repo, source, marker, selection, inputs):
         raise ValueError("invalid source migration journal")
     pending = json.loads(journal_path.read_bytes()) if journal_path.exists() else None
     old = pending["before"] if pending else live
-    if (old.get("commit") != selection["commit"] or old.get("kind") != selection["kind"]
-            or old.get("format") != selection["format"]):
-        raise ValueError("source migration cannot cross a base commit or build kind")
+    _validate_marker(old, selection, marker)
+    _verify_base(repo, old["commit"], selection["commit"])
     previous_inputs = _old_inputs(old["ordered_patch_sha256"])
     with tempfile.TemporaryDirectory(prefix=".migration-", dir=directory) as tmp:
         work = Path(tmp)
         previous, proposed = work / "previous", work / "proposed"
         previous.mkdir()
         proposed.mkdir()
-        _populate(repo, previous, selection["commit"], previous_inputs)
+        _populate(repo, previous, old["commit"], previous_inputs)
         old_rows = inventory(previous)
         if inventory_digest(old_rows) != old["source_sha256"]:
             raise ValueError("previous independently staged source differs from marker")
@@ -272,7 +318,7 @@ def _materialize(repo, source, marker, selection, inputs, migrate):
             raise ValueError(f"incomplete source cache at {source}")
         marked = _read_marker(marker, selection)
         pending = os.path.lexists(directory / f"{source.name}-transition.json")
-        if pending or marked["ordered_patch_sha256"] != selection["ordered_patch_sha256"]:
+        if pending or any(marked[k] != v for k, v in selection.items()):
             if not migrate:
                 raise ValueError(f"source marker mismatch at {source}")
             return _transition(repo, source, marker, selection, inputs)["source_sha256"]
@@ -306,7 +352,7 @@ def stable_source(repo: Path, cache: Path, commit: str, patches: list[Path], kin
     if reuse:
         directory = Path(reuse)
         if (directory.parent != cache or directory.is_symlink() or not directory.is_dir()
-                or not re.fullmatch(commit[:12] + r"-[a-f0-9]{12}", directory.name)):
+                or not re.fullmatch(r"[a-f0-9]{12}-[a-f0-9]{12}", directory.name)):
             raise ValueError("expected an existing physical candidate directly inside the source cache")
     else:
         directory.mkdir(mode=0o700, exist_ok=True)
@@ -314,9 +360,12 @@ def stable_source(repo: Path, cache: Path, commit: str, patches: list[Path], kin
     marker = directory / f"{kind}.json"
     selection = dict(format=1, commit=commit, ordered_patch_sha256=identities, kind=kind)
     with _locked(directory / f"{kind}.lock"):
+        if reuse:
+            harness_selection = dict(selection, kind="harness")
+            harness = _read_marker(directory / "harness.json", harness_selection)
+            _verify_physical_directory(directory, harness, harness_selection)
         if reuse and kind == "daemon":
-            harness = _read_marker(directory / "harness.json", dict(selection, kind="harness"))
-            if (harness["ordered_patch_sha256"] != identities
+            if (harness["commit"] != commit or harness["ordered_patch_sha256"] != identities
                     or os.path.lexists(directory / "harness-transition.json")):
                 raise ValueError("select the corrected harness before the paired daemon")
         if reuse and kind == "harness":
@@ -325,10 +374,14 @@ def stable_source(repo: Path, cache: Path, commit: str, patches: list[Path], kin
             with _locked(directory / "daemon.lock"):
                 wanted = _materialize(repo, source, marker, selection, inputs, True)
                 if os.path.lexists(directory / "daemon") or os.path.lexists(directory / "daemon.json"):
-                    _materialize(repo, directory / "daemon", directory / "daemon.json",
-                                 dict(selection, kind="daemon"), inputs, True)
+                    daemon = _materialize(repo, directory / "daemon", directory / "daemon.json",
+                                          dict(selection, kind="daemon"), inputs, True)
+                    if daemon != wanted:
+                        raise ValueError("paired daemon source differs from the selected harness")
         else:
             wanted = _materialize(repo, source, marker, selection, inputs, False)
+            if reuse and kind == "daemon" and wanted != harness["source_sha256"]:
+                raise ValueError("paired daemon source differs from the selected harness")
         try:
             yield source
         finally:

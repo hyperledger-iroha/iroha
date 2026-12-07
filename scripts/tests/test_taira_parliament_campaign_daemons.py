@@ -76,9 +76,13 @@ class StableSourceTests(unittest.TestCase):
         self.a.write_bytes(b"A")
         self.b.write_bytes(b"B")
         self.created = []
+        self.descendant = "f0" * 20
 
         def populate(repo, source, commit, inputs):
-            self.assertEqual((repo, commit), (self.repo, self.commit))
+            self.assertEqual(repo, self.repo)
+            self.assertIn(commit, (self.commit, self.descendant))
+            if commit == self.descendant:
+                (source / "upstream").write_text("committed upstream content")
             self.created.append(source)
             (source / PIN_FILE).parent.mkdir(parents=True)
             (source / PIN_FILE).write_bytes((ROOT / PIN_FILE).read_bytes())
@@ -217,7 +221,7 @@ class StableSourceTests(unittest.TestCase):
     def test_refuse_unselected_parent_and_different_base(self):
         source, scope = self.frozen_reuse()
         with scope:
-            with self.assertRaisesRegex(ValueError, "directly inside"), builder.stable_source(
+            with self.assertRaisesRegex(ValueError, "TAIRA_PARLIAMENT_REUSE_BASE"), builder.stable_source(
                     self.repo, self.cache, "76" * 20, [self.b], "harness"):
                 self.fail("foreign base selected")
             link = self.cache / (self.commit[:12] + "-" + "f" * 12)
@@ -225,6 +229,85 @@ class StableSourceTests(unittest.TestCase):
             with patch.dict(os.environ, TAIRA_PARLIAMENT_REUSE_SOURCE=str(link)):
                 with self.assertRaisesRegex(ValueError, "directly inside"), self.lease([self.b]):
                     self.fail("symlinked cache source selected")
+
+    def descendant_lease(self, patches, kind="harness"):
+        return builder.stable_source(self.repo, self.cache, self.descendant, patches, kind)
+
+    def test_descendant_transition_checks_ancestry_and_preserves_paired_history(self):
+        source, scope = self.frozen_reuse("daemon")
+        fixed_stamp = (source / PIN_FILE).stat().st_mtime_ns
+        with scope:
+            # First migrate within the old base, as entry 19 did. The physical
+            # directory still has the digest of this source's initial patch list.
+            with self.lease([self.b]):
+                pass
+            first_history = next(source.parent.glob("harness-history-*.json"))
+            first_bytes = first_history.read_bytes()
+            frozen = self.root / "previous"
+            (frozen / "b.patch").write_bytes(self.b.read_bytes())
+            (frozen / "SHA256SUMS").write_text(f"{builder.digest(self.b)}  b.patch\n")
+            ancestry = subprocess.CompletedProcess([], 0)
+            with patch.dict(os.environ, TAIRA_PARLIAMENT_REUSE_BASE=self.commit), patch.object(
+                    builder.subprocess, "run", return_value=ancestry) as check:
+                with self.descendant_lease([]) as current, self.descendant_lease([], "daemon") as daemon:
+                    self.assertEqual(current, source)
+                    self.assertEqual(daemon.parent, source.parent)
+                    self.assertEqual((source / PIN_FILE).stat().st_mtime_ns, fixed_stamp)
+                    self.assertEqual((current / "upstream").read_text(), "committed upstream content")
+                    harness = json.loads((source.parent / "harness.json").read_bytes())
+                    paired = json.loads((source.parent / "daemon.json").read_bytes())
+                    self.assertEqual(harness["commit"], self.descendant)
+                    self.assertEqual(harness["source_sha256"], paired["source_sha256"])
+                    self.assertEqual(harness["ordered_patch_sha256"], [])
+                self.assertEqual(check.call_count, 2)
+                check.assert_called_with(["git", "--no-replace-objects", "merge-base", "--is-ancestor",
+                                          self.commit, self.descendant], cwd=self.repo, check=False)
+            self.assertEqual(first_history.read_bytes(), first_bytes)
+            self.assertEqual(len(list(source.parent.glob("harness-history-*.json"))), 2)
+            self.assertEqual(len(list(source.parent.glob("daemon-history-*.json"))), 2)
+
+    def test_decline_non_descendant_and_incorrect_previous_commit_before_mutation(self):
+        source, scope = self.frozen_reuse()
+        marker = source.parent / "harness.json"
+        old = marker.read_bytes()
+        with scope:
+            with patch.dict(os.environ, TAIRA_PARLIAMENT_REUSE_BASE=self.descendant):
+                with self.assertRaisesRegex(ValueError, "match the previous commit"), self.descendant_lease([]):
+                    self.fail("wrong previous commit allowed")
+            with patch.dict(os.environ, TAIRA_PARLIAMENT_REUSE_BASE=self.commit), patch.object(
+                    builder.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)):
+                with self.assertRaisesRegex(ValueError, "not a verified Git descendant"), self.descendant_lease([]):
+                    self.fail("non-descendant granted")
+        self.assertEqual(old, marker.read_bytes())
+        self.assertFalse((source / "upstream").exists())
+        self.assertEqual(len(self.created), 1)
+
+    def test_resume_interrupted_descendant_migration(self):
+        source, scope = self.frozen_reuse()
+        replace = builder._replace_entry
+        def interrupt(*args):
+            replace(*args)
+            raise InterruptedError("after a genuine source change")
+        with scope, patch.dict(os.environ, TAIRA_PARLIAMENT_REUSE_BASE=self.commit), patch.object(
+                builder.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+            with patch.object(builder, "_replace_entry", side_effect=interrupt):
+                with self.assertRaises(InterruptedError), self.descendant_lease([]):
+                    self.fail("interrupted descendant migration granted")
+            self.assertTrue((source.parent / "harness-transition.json").is_file())
+            with self.descendant_lease([]) as completed:
+                self.assertEqual(completed, source)
+                self.assertEqual((completed / "upstream").read_text(), "committed upstream content")
+            self.assertFalse((source.parent / "harness-transition.json").exists())
+
+    def test_history_must_link_physical_parent_to_selected_original(self):
+        source, scope = self.frozen_reuse()
+        with scope:
+            with self.lease([self.b]):
+                pass
+            history = next(source.parent.glob("harness-history-*.json"))
+            history.rename(history.with_name("harness-history-" + "0" * 64 + ".json"))
+            with self.assertRaisesRegex(ValueError, "invalid source migration history"), self.lease([self.b]):
+                self.fail("unverifiable physical source accepted")
 
     def exercise_build(self, fresh=True, fail_fixture=False):
         target = self.root / "target"
