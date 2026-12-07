@@ -8,10 +8,12 @@
 //! configured Prepare deadline a Prepare QC handoff is admitted only as the registered barrier's
 //! certificate. A member marked as lagging has not yet applied the Register and refuses Commit
 //! votes with the uniform phase rejection. Votes and QCs are real BLS signatures; proofs, World
-//! execution and the store's persistence are not.
+//! execution and the store's persistence are not. A scripted workflow clock can replace the
+//! system clock, so that a Commit wait's schedule is exact whatever the host's load.
 
 use super::*;
 use iroha_torii_shared::private_settlement_api::PrivateSettlementLegUploadDispositionV1;
+use std::sync::{OnceLock, atomic::AtomicU64};
 
 /// One member's local record of one leg.
 #[derive(Clone, Debug, Default)]
@@ -35,6 +37,8 @@ pub(super) struct Sidecars {
     leg_cut: Mutex<BTreeSet<(&'static str, usize, usize)>>,
     // Members whose Torii refuses every sponsor request, and how.
     refusing: Mutex<BTreeMap<usize, Refusing>>,
+    // As `refusing`, for one route of one leg only: (stage, leg, member) -> how.
+    leg_refusing: Mutex<BTreeMap<(&'static str, usize, usize), Refusing>>,
     // Routes whose window has passed for one leg: every member rejects (stage, leg).
     closed: Mutex<BTreeSet<(&'static str, usize)>>,
     // Members retaining different material under this leg's identity.
@@ -55,6 +59,10 @@ pub(super) struct Sidecars {
     // Members whose State has not yet applied that Register: each refuses this many more
     // Commit votes of its leg with the uniform phase rejection. (leg, member) -> refusals.
     lagging: Mutex<BTreeMap<(usize, usize), usize>>,
+    // (leg, member): once four Commit votes of the leg were requested (one full vote pass),
+    // another authorized coordinator's partial handoff leaves the leg's genuine Commit QC,
+    // signed by members 0, 1 and 2 over the registered barrier, with this member only.
+    late_commit: Mutex<Option<(usize, usize)>>,
 }
 
 fn refusal(status: StatusCode, code: &str) -> eyre::Result<Response<Vec<u8>>> {
@@ -131,6 +139,7 @@ impl Sidecars {
             cut: Mutex::new(BTreeSet::new()),
             leg_cut: Mutex::new(BTreeSet::new()),
             refusing: Mutex::new(BTreeMap::new()),
+            leg_refusing: Mutex::new(BTreeMap::new()),
             closed: Mutex::new(BTreeSet::new()),
             conflicting: Mutex::new(BTreeSet::new()),
             fickle: Mutex::new(BTreeMap::new()),
@@ -139,6 +148,7 @@ impl Sidecars {
             prepare_deadline: Mutex::new(None),
             registered: Mutex::new(None),
             lagging: Mutex::new(BTreeMap::new()),
+            late_commit: Mutex::new(None),
         })
     }
 
@@ -334,6 +344,15 @@ impl Sidecars {
         if let Some(refusing) = self.refusing.lock().unwrap().get(&member).copied() {
             return refusing.answer();
         }
+        if let Some(refusing) = self
+            .leg_refusing
+            .lock()
+            .unwrap()
+            .get(&(stage, leg, member))
+            .copied()
+        {
+            return refusing.answer();
+        }
         if self.retired.load(Ordering::Relaxed) {
             return unavailable();
         }
@@ -348,6 +367,28 @@ impl Sidecars {
             *refusals -= 1;
             return rejected();
         }
+        // The partial handoff lands between the leg's first vote pass and its next read.
+        let handed = stage == "recover"
+            && *self.late_commit.lock().unwrap() == Some((leg, member))
+            && self
+                .leg_stages_from(0, leg)
+                .iter()
+                .filter(|(sent, _)| *sent == "commit-vote")
+                .count()
+                >= 4;
+        let late_commit = if handed {
+            self.registered.lock().unwrap().as_ref().map(|barrier| {
+                phase_certificates(
+                    &self.request,
+                    &barrier.manifest,
+                    PrivateSettlementPhaseV1::Commit,
+                    barrier.prepared_bundle_digest,
+                )
+                .remove(leg)
+            })
+        } else {
+            None
+        };
         let material = &self.request.0.materials[leg];
         let payload_digest = material.payload_digest()?;
         let conflicting = self.conflicting.lock().unwrap().contains(&member);
@@ -433,6 +474,9 @@ impl Sidecars {
                 )
             }
             "recover" => {
+                if record.commit.is_none() {
+                    record.commit = late_commit;
+                }
                 // The sponsor read consults only certified (promoted) records.
                 let Some(manifest) = &record.manifest else {
                     return unavailable();
@@ -623,6 +667,20 @@ fn sidecar_fixture_with_peer() -> (
     Arc<Sidecars>,
     Client,
 ) {
+    sidecar_fixture_with_clock(None)
+}
+
+/// As [`sidecar_fixture_with_peer`]; every operation opened uses `clock`, when given, for both
+/// its workflow engine and its driver instead of the system clock.
+fn sidecar_fixture_with_clock(
+    clock: Option<Arc<dyn WorkflowClock>>,
+) -> (
+    impl Fn() -> PrivateSettlementOperation,
+    impl Fn() -> PrivateSettlementOperation,
+    Arc<Transport>,
+    Arc<Sidecars>,
+    Client,
+) {
     let native = NativeFinalityFixture::start("private-settlement-prepare-crash-recovery");
     let verifier = native.verifier();
     let mut client = client_with_base_url(base_url());
@@ -652,11 +710,12 @@ fn sidecar_fixture_with_peer() -> (
     let sponsor = client.clone();
     let dir = Arc::new(tempfile::tempdir().unwrap());
     let coordinator = |name: &'static str| {
-        let (account, request, verifier, dir) = (
+        let (account, request, verifier, dir, clock) = (
             account.clone(),
             request.clone(),
             verifier.clone(),
             dir.clone(),
+            clock.clone(),
         );
         move || {
             let storage = Arc::new(
@@ -671,9 +730,20 @@ fn sidecar_fixture_with_peer() -> (
                 )
                 .unwrap(),
             );
-            account
-                .private_settlement(request.clone(), storage, finality, verifier.clone())
-                .unwrap()
+            match &clock {
+                Some(clock) => account.settlement_with_clock(
+                    request.clone(),
+                    storage,
+                    finality,
+                    verifier.clone(),
+                    &PrivateSettlementLegEvidence::default(),
+                    clock.clone(),
+                ),
+                None => {
+                    account.private_settlement(request.clone(), storage, finality, verifier.clone())
+                }
+            }
+            .unwrap()
         }
     };
     (
@@ -1026,12 +1096,146 @@ async fn private_settlement_commit_waits_for_two_voters_that_do_not_yet_see_the_
     }
 }
 
-/// A 5 s observation timeout and a 500 ms poll interval: a Commit wait starts at most ten
-/// repeats, none later than 4.5 s after the call's first Commit collection started.
+/// A 5 s observation timeout and a 500 ms poll interval.
 fn short_wait_options() -> PrivateSettlementRunOptions {
     let mut options = lag_options(Duration::from_secs(5));
     options.workflow.poll_interval = Duration::from_millis(500);
     options
+}
+
+/// Scripted time for a Commit wait.
+///
+/// As an operation's workflow clock it moves only when the call sleeps (by the requested
+/// duration plus that sleep's scripted lateness) or when a scripted Commit collection takes
+/// time, so a wait's schedule is exact whatever the host's load. Wrapped around the
+/// operation's own phase owner, it records when each active Commit collection starts and runs
+/// every collection unchanged against the simulated committees.
+struct ScriptedCommit {
+    now: AtomicU64,
+    phases: OnceLock<Arc<dyn SettlementPhases>>,
+    context: OnceLock<Arc<Mutex<Option<PublicContext>>>>,
+    // Milliseconds that the active Commit collection with this number (from 0) takes.
+    durations: BTreeMap<usize, u64>,
+    // Milliseconds by which the sleep with this number wakes late. Only sleeps after the first
+    // active Commit collection started are numbered, from 0.
+    late: BTreeMap<usize, u64>,
+    // The numbered sleep during which the driver loses its public context, so that the next
+    // local height check fails with a binding error.
+    lose_context: Option<usize>,
+    starts: Mutex<Vec<u64>>,
+    sleeps: AtomicUsize,
+}
+
+impl ScriptedCommit {
+    fn new(
+        durations: &[(usize, u64)],
+        late: &[(usize, u64)],
+        lose_context: Option<usize>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            now: AtomicU64::new(SystemWorkflowClock::new().now_unix_ms()),
+            phases: OnceLock::new(),
+            context: OnceLock::new(),
+            durations: durations.iter().copied().collect(),
+            late: late.iter().copied().collect(),
+            lose_context,
+            starts: Mutex::new(Vec::new()),
+            sleeps: AtomicUsize::new(0),
+        })
+    }
+
+    /// Collections take no time and every sleep wakes on time.
+    fn instantaneous() -> Arc<Self> {
+        Self::new(&[], &[], None)
+    }
+
+    /// A sidecar fixture whose every operation runs on this clock.
+    fn fixture(
+        self: &Arc<Self>,
+    ) -> (
+        impl Fn() -> PrivateSettlementOperation,
+        Arc<Transport>,
+        Arc<Sidecars>,
+    ) {
+        let clock: Arc<dyn WorkflowClock> = self.clone();
+        let (open, _, transport, sidecars, _) = sidecar_fixture_with_clock(Some(clock));
+        (open, transport, sidecars)
+    }
+
+    /// `operation`, its own phase owner wrapped by this script.
+    fn wrap(
+        self: &Arc<Self>,
+        mut operation: PrivateSettlementOperation,
+    ) -> PrivateSettlementOperation {
+        assert!(self.phases.set(operation.driver.phases.clone()).is_ok());
+        assert!(self.context.set(operation.driver.state.clone()).is_ok());
+        Arc::get_mut(&mut operation.driver).unwrap().phases = self.clone();
+        operation
+    }
+
+    /// When each active Commit collection started, in milliseconds after the first one.
+    fn starts(&self) -> Vec<u64> {
+        let starts = self.starts.lock().unwrap();
+        starts.iter().map(|start| start - starts[0]).collect()
+    }
+}
+
+impl WorkflowClock for ScriptedCommit {
+    fn now_unix_ms(&self) -> u64 {
+        self.now.load(Ordering::SeqCst)
+    }
+
+    fn sleep(&self, duration: Duration) -> WorkflowFuture<'_, ()> {
+        let mut milliseconds = u64::try_from(duration.as_millis()).unwrap();
+        if !self.starts.lock().unwrap().is_empty() {
+            let sleep = self.sleeps.fetch_add(1, Ordering::SeqCst);
+            milliseconds += self.late.get(&sleep).copied().unwrap_or(0);
+            if self.lose_context == Some(sleep) {
+                *self.context.get().unwrap().lock().unwrap() = None;
+            }
+        }
+        self.now.fetch_add(milliseconds, Ordering::SeqCst);
+        Box::pin(async {})
+    }
+}
+
+impl SettlementPhases for ScriptedCommit {
+    fn run(
+        &self,
+        phase: usize,
+        journal: WorkflowJournalV1,
+        read_only: bool,
+    ) -> WorkflowFuture<'_, std::result::Result<Option<Vec<u8>>, PrivateSettlementError>> {
+        Box::pin(async move {
+            let phases = self.phases.get().unwrap();
+            if phase != COMMIT || read_only {
+                return phases.run(phase, journal, read_only).await;
+            }
+            let collection = {
+                let mut starts = self.starts.lock().unwrap();
+                starts.push(self.now_unix_ms());
+                starts.len() - 1
+            };
+            let result = phases.run(phase, journal, read_only).await;
+            let took = self.durations.get(&collection).copied().unwrap_or(0);
+            self.now.fetch_add(took, Ordering::SeqCst);
+            result
+        })
+    }
+
+    fn forget_settled(
+        &self,
+        journal: &WorkflowJournalV1,
+    ) -> std::result::Result<(), PrivateSettlementError> {
+        self.phases.get().unwrap().forget_settled(journal)
+    }
+}
+
+/// One start every `interval` milliseconds from 0 through `last`.
+fn every(interval: u64, last: u64) -> Vec<u64> {
+    (0..=last / interval)
+        .map(|start| start * interval)
+        .collect()
 }
 
 /// The typed phase quorum error of a run, its verified votes and its phase-rejected members.
@@ -1086,33 +1290,37 @@ fn first_commit_vote(sidecars: &Sidecars) -> usize {
         .expect("a Commit vote was requested")
 }
 
+/// Every member of leg 0 was asked for `leg0` Commit votes and every member of leg 1 for `leg1`.
+fn assert_commit_votes(sidecars: &Sidecars, leg0: usize, leg1: usize) {
+    for member in 0..4 {
+        assert_eq!(
+            sidecars.commit_votes_from(0, 0, member),
+            leg0,
+            "leg 0 member {member}"
+        );
+        assert_eq!(
+            sidecars.commit_votes_from(0, 1, member),
+            leg1,
+            "leg 1 member {member}"
+        );
+    }
+}
+
 /// Two voters of leg 0 never see the Register within the call's budget. The call repeats the
 /// Commit collection only within its observation timeout and then returns the typed phase
 /// quorum error; a later call resumes the journaled round and settles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_wait_ends_with_the_typed_shortfall_and_a_later_call_resumes() {
-    let (open, transport, sidecars, _) = sidecar_fixture();
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
     sidecars.lag(0, 2..4, usize::MAX);
-    let options = short_wait_options();
-    let started = std::time::Instant::now();
-    let result = open().run(&options).await;
-    let elapsed = started.elapsed();
-    let (verified, rejected) = quorum_shortfall(&result);
-    assert_eq!((verified, rejected.as_slice()), (2, &[2, 3][..]));
-    // Only a repeat that would start later than 4.5 s after the first collection stops it.
-    assert!(elapsed >= Duration::from_millis(4500), "{elapsed:?}");
-    eprintln!(
-        "persistent two-member shortfall ended after {elapsed:?} with {:?} Commit votes per member",
-        (0..4)
-            .map(|member| sidecars.commit_votes_from(0, 0, member))
-            .collect::<Vec<_>>()
-    );
-    for member in 0..4 {
-        let votes = sidecars.commit_votes_from(0, 0, member);
-        // At most one first collection and one repeat per poll interval of the budget.
-        assert!((2..=11).contains(&votes), "member {member}: {votes}");
-        assert_eq!(sidecars.commit_votes_from(0, 1, member), 1);
-    }
+    let result = scripted.wrap(open()).run(&short_wait_options()).await;
+    assert_eq!(quorum_shortfall(&result), (2, vec![2, 3]));
+    // Collections that take no time start every 500 ms through exactly 5 s, and none later.
+    assert_eq!(scripted.starts(), every(500, 5_000));
+    // Each collection asked every member of leg 0 once; leg 1 completed in the first and was
+    // kept.
+    assert_commit_votes(&sidecars, 11, 1);
     assert_stopped_in_commit(&open, &transport);
     let records = sidecars.records();
     for member in 0..4 {
@@ -1150,23 +1358,13 @@ async fn private_settlement_commit_wait_ends_with_the_typed_shortfall_and_a_late
 /// quorum error. It sends no QC handoff or other write for that leg, no Finalize and no Abort.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_wait_never_outlasts_its_budget_for_an_invalid_leg() {
-    let (open, transport, sidecars, _) = sidecar_fixture();
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
     sidecars.closed.lock().unwrap().insert(("commit-vote", 0));
-    let started = std::time::Instant::now();
-    let (verified, rejected) = quorum_shortfall(&open().run(&short_wait_options()).await);
-    let elapsed = started.elapsed();
-    assert_eq!((verified, rejected.as_slice()), (0, &[0, 1, 2, 3][..]));
-    assert!(elapsed >= Duration::from_millis(4500), "{elapsed:?}");
-    eprintln!(
-        "refused leg ended after {elapsed:?} with {:?} Commit votes per member",
-        (0..4)
-            .map(|member| sidecars.commit_votes_from(0, 0, member))
-            .collect::<Vec<_>>()
-    );
-    for member in 0..4 {
-        let votes = sidecars.commit_votes_from(0, 0, member);
-        assert!((2..=11).contains(&votes), "member {member}: {votes}");
-    }
+    let result = scripted.wrap(open()).run(&short_wait_options()).await;
+    assert_eq!(quorum_shortfall(&result), (0, vec![0, 1, 2, 3]));
+    assert_eq!(scripted.starts(), every(500, 5_000));
+    assert_commit_votes(&sidecars, 11, 1);
     let stages = sidecars.leg_stages_from(first_commit_vote(&sidecars), 0);
     assert!(
         stages
@@ -1180,6 +1378,164 @@ async fn private_settlement_commit_wait_never_outlasts_its_budget_for_an_invalid
             .records()
             .iter()
             .all(|((leg, _), record)| *leg != 0 || record.commit.is_none())
+    );
+}
+
+/// A timer that wakes late moves every later start. A wake past the budget starts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_starts_no_collection_after_a_late_wake() {
+    for (late, starts) in [
+        // The tenth sleep, due to end at exactly 5 s, wakes 1 ms late: nothing starts then.
+        ((9, 1), every(500, 4_500)),
+        // The third sleep wakes 250 ms late; starts follow its wake until one more poll
+        // interval no longer fits.
+        (
+            (2, 250),
+            vec![
+                0, 500, 1_000, 1_750, 2_250, 2_750, 3_250, 3_750, 4_250, 4_750,
+            ],
+        ),
+    ] {
+        let scripted = ScriptedCommit::new(&[], &[late], None);
+        let (open, transport, sidecars) = scripted.fixture();
+        sidecars.lag(0, 2..4, usize::MAX);
+        let result = scripted.wrap(open()).run(&short_wait_options()).await;
+        assert_eq!(quorum_shortfall(&result), (2, vec![2, 3]), "{late:?}");
+        assert_eq!(scripted.starts(), starts, "{late:?}");
+        assert_commit_votes(&sidecars, starts.len(), 1);
+        assert_stopped_in_commit(&open, &transport);
+    }
+}
+
+/// The budget runs from the first collection's start. A first collection that leaves less than
+/// one poll interval of it is not repeated; one that leaves exactly one is repeated once, at
+/// the budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_counts_the_first_collection_against_its_budget() {
+    for (took, starts) in [(4_501, vec![0]), (4_500, vec![0, 5_000])] {
+        let scripted = ScriptedCommit::new(&[(0, took)], &[], None);
+        let (open, transport, sidecars) = scripted.fixture();
+        sidecars.lag(0, 2..4, usize::MAX);
+        let result = scripted.wrap(open()).run(&short_wait_options()).await;
+        assert_eq!(quorum_shortfall(&result), (2, vec![2, 3]), "{took}");
+        assert_eq!(scripted.starts(), starts, "{took}");
+        assert_commit_votes(&sidecars, starts.len(), 1);
+        assert_stopped_in_commit(&open, &transport);
+    }
+}
+
+/// The budget bounds when a collection may start, not when it ends. The last one starts at
+/// exactly 5 s, forms the QC and returns 3 s later, and the call settles with its result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_keeps_a_last_collection_that_ends_after_the_budget() {
+    let scripted = ScriptedCommit::new(&[(10, 3_000)], &[], None);
+    let (open, transport, sidecars) = scripted.fixture();
+    // Members 2 and 3 of leg 0 refuse the votes of the first ten collections, then vote.
+    sidecars.lag(0, 2..4, 10);
+    let settled = match scripted.wrap(open()).run(&short_wait_options()).await {
+        Ok(settled) => settled,
+        Err(error) => panic!("the last permitted collection's QC must settle: {error:?}"),
+    };
+    assert_eq!(
+        settled
+            .outcome
+            .settled_receipt()
+            .expect("verified settlement")
+            .receipt()
+            .finalized_height,
+        3
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    assert_eq!(scripted.starts(), every(500, 5_000));
+    assert_commit_votes(&sidecars, 11, 1);
+    let records = sidecars.records();
+    for leg in 0..2 {
+        let commit = records[&(leg, 0)].commit.clone().expect("Commit QC");
+        assert_eq!(commit.signers_bitmap, 0b0111);
+        for member in 0..4 {
+            assert_eq!(records[&(leg, member)].commit.as_ref(), Some(&commit));
+        }
+    }
+}
+
+/// However long the budget, one call starts at most 64 repeats of its Commit collection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_starts_at_most_sixty_four_repeats() {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.lag(0, 2..4, usize::MAX);
+    let mut options = short_wait_options();
+    options.workflow.observation_timeout = Duration::from_secs(3_600);
+    let result = scripted.wrap(open()).run(&options).await;
+    assert_eq!(quorum_shortfall(&result), (2, vec![2, 3]));
+    assert_eq!(scripted.starts(), every(500, 32_000));
+    assert_eq!(
+        scripted.starts().len(),
+        1 + MAX_COMMIT_COLLECTION_REPEATS as usize
+    );
+    assert_commit_votes(&sidecars, 65, 1);
+    assert_stopped_in_commit(&open, &transport);
+}
+
+/// The local height check before a repeat runs after the poll delay, and its own local failure
+/// ends the call with that failure and no further request. Here the driver loses its public
+/// context during the first delay, which fails the check's binding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_returns_a_failed_local_height_check() {
+    let scripted = ScriptedCommit::new(&[], &[], Some(0));
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.lag(0, 2..4, usize::MAX);
+    match scripted.wrap(open()).run(&short_wait_options()).await {
+        Err(PrivateSettlementError::Binding) => {}
+        other => panic!("the local height check's own failure, not {other:?}"),
+    }
+    assert_eq!(scripted.starts(), vec![0]);
+    assert_commit_votes(&sidecars, 1, 1);
+    assert_stopped_in_commit(&open, &transport);
+}
+
+/// Voting on leg 0 has closed (every member refuses its Commit vote) when another authorized
+/// coordinator's partial handoff leaves the leg's genuine Commit QC with one member. The repeat
+/// reads the leg as the wallet's continuation does (three bound replies and one verified Commit
+/// QC) instead of asking for votes again, and the same call settles while Finalize is still
+/// admissible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_takes_a_commit_qc_that_one_member_reports_late() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    sidecars.closed.lock().unwrap().insert(("commit-vote", 0));
+    *sidecars.late_commit.lock().unwrap() = Some((0, 0));
+    let settled = match open().run(&lag_options(Duration::from_secs(20))).await {
+        Ok(settled) => settled,
+        Err(error) => panic!("a verified Commit QC at one member must settle the call: {error:?}"),
+    };
+    assert_eq!(
+        settled
+            .outcome
+            .settled_receipt()
+            .expect("verified settlement")
+            .receipt()
+            .finalized_height,
+        3
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    let records = sidecars.records();
+    let commit = records[&(0, 0)]
+        .commit
+        .clone()
+        .expect("the handed Commit QC");
+    assert_eq!(commit.signers_bitmap, 0b0111);
+    for member in 1..4 {
+        assert!(records[&(0, member)].commit.is_none(), "member {member}");
+    }
+    // Only the first collection asked leg 0 for votes; leg 1 completed then and was kept.
+    assert_commit_votes(&sidecars, 1, 1);
+    // After its refused votes leg 0 was only read: no repair, vote or QC handoff.
+    let stages = sidecars.leg_stages_from(first_commit_vote(&sidecars), 0);
+    assert!(
+        stages
+            .iter()
+            .all(|(stage, _)| ["commit-vote", "recover"].contains(stage)),
+        "{stages:?}"
     );
 }
 
@@ -1232,6 +1588,59 @@ async fn private_settlement_commit_does_not_repeat_a_typed_admission_refusal() {
         );
     }
     assert_stopped_in_commit(&open, &transport);
+}
+
+/// A failed sibling leg that the uniform refusal does not explain vetoes the repeat, whichever
+/// leg's error the leg fan-out returns: a typed admission refusal (two members of the sibling's
+/// committee answer account-busy, which the fan-out ranks below the lagging leg's ordinary
+/// failure) or, with `lost`, two Commit votes that never arrive. The call returns exactly the
+/// error that one collection returned before repeats existed and asks each member once.
+async fn assert_sibling_failure_vetoes_the_repeat(lagging: usize, sibling: usize, lost: bool) {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    sidecars.lag(lagging, 2..4, usize::MAX);
+    if lost {
+        sidecars.cut_leg("commit-vote", sibling, 2..4);
+    } else {
+        sidecars
+            .leg_refusing
+            .lock()
+            .unwrap()
+            .extend((2..4).map(|member| (("commit-vote", sibling, member), Refusing::AccountBusy)));
+    }
+    let result = open().run(&lag_options(Duration::from_secs(20))).await;
+    // An ordinary failure outranks a transient admission refusal, and otherwise the first
+    // failed leg in leg order decides.
+    let expected = if lost && sibling == 0 {
+        (2, vec![])
+    } else {
+        (2, vec![2, 3])
+    };
+    assert_eq!(quorum_shortfall(&result), expected);
+    assert_commit_votes(&sidecars, 1, 1);
+    assert_stopped_in_commit(&open, &transport);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_does_not_repeat_beside_a_later_busy_leg() {
+    assert_sibling_failure_vetoes_the_repeat(0, 1, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_does_not_repeat_beside_an_earlier_busy_leg() {
+    assert_sibling_failure_vetoes_the_repeat(1, 0, false).await;
+}
+
+/// The first failed leg's refused shortfall would be returned; the later leg's lost votes
+/// still veto the repeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_does_not_repeat_beside_a_later_leg_with_lost_votes() {
+    assert_sibling_failure_vetoes_the_repeat(0, 1, true).await;
+}
+
+/// A control: the earlier leg's lost votes decide, and that error never qualified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_does_not_repeat_beside_an_earlier_leg_with_lost_votes() {
+    assert_sibling_failure_vetoes_the_repeat(1, 0, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

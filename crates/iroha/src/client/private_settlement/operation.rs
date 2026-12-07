@@ -482,6 +482,27 @@ impl AccountClient {
         verifier: SumeragiFinalityVerifier,
         evidence: &PrivateSettlementLegEvidence,
     ) -> std::result::Result<PrivateSettlementOperation, PrivateSettlementError> {
+        self.settlement_with_clock(
+            request,
+            storage,
+            finality,
+            verifier,
+            evidence,
+            Arc::new(SystemWorkflowClock::new()),
+        )
+    }
+
+    // `clock` times and paces both the workflow engine and the driver's repeated Commit
+    // collection.
+    fn settlement_with_clock(
+        &self,
+        request: PrivateSettlementRequest,
+        storage: Arc<dyn WorkflowStorage>,
+        finality: Arc<FilePrivateSettlementFinality>,
+        verifier: SumeragiFinalityVerifier,
+        evidence: &PrivateSettlementLegEvidence,
+        clock: Arc<dyn WorkflowClock>,
+    ) -> std::result::Result<PrivateSettlementOperation, PrivateSettlementError> {
         if storage.durability() != WorkflowStorageDurability::Durable
             || self.authority() != &request.manifest().sponsor
             || self.network_id() != &request.manifest().network_id
@@ -513,7 +534,6 @@ impl AccountClient {
             storage.clone(),
             finality,
         ));
-        let clock: Arc<dyn WorkflowClock> = Arc::new(SystemWorkflowClock::new());
         let driver = Arc::new(SettlementDriver {
             account: self.clone(),
             request: request.clone(),
