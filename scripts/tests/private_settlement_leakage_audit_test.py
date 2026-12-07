@@ -554,13 +554,15 @@ def _structure_side(
     *,
     retained: Callable[[bytes], bytes | None] = lambda wire: wire,
     public_transaction: list[bytes] | None = None,
+    extra_files: dict[int, list[tuple[str, str, str, bytes]]] | None = None,
 ) -> Path:
     """One side the release runner's single-side validation accepts: sixteen replayable
     storage inventories whose snapshots hold the sample settlement state, one carrier
     record, and the public carrier block retained as its one canonical archive row.
 
     `retained` maps the public block bytes to the retained row (None omits the row);
-    `public_transaction` afterwards replaces the public copy with another block."""
+    `public_transaction` afterwards replaces the public copy with another block;
+    `extra_files` adds storage files to the named validators' inventories."""
 
     fixtures = _runner_test_fixtures()
     snapshot = json.dumps({"block_hashes": ["h"] * 9, "world": _sample_world()}).encode()
@@ -570,7 +572,7 @@ def _structure_side(
         files = [
             (owner, path, component, snapshot if path.endswith("/snapshot.data") else content)
             for owner, path, component, content in fixtures._storage_peer_files(peer, member, b"M")
-        ]
+        ] + (extra_files or {}).get(peer, [])
         peer_rows, document = fixtures._storage_inventory_document(peer, member, files)
         rows.extend(peer_rows)
         rows.append(
@@ -685,6 +687,45 @@ class PairedStructureTests(unittest.TestCase):
             right = _structure_side(root / "right-malformed", malformed, carrier)
             with self.assertRaisesRegex(MODULE.AuditInputError, "left evidence.*carrier shape"):
                 MODULE.compare_paired_structure(left, right)
+
+    def test_one_permissible_empty_file_fails_inventory_and_the_combined_verdict(self) -> None:
+        # CX1v: two sides that each pass single-side validation and differ by one empty
+        # optional marker file in one validator's inventory.
+        carrier = _transaction(8, 40)
+        record = _carrier_record(transaction_encoded_bytes=_transaction_bytes(carrier))
+        lock = ("kura", ".kura.lock", "kura_store_lock", b"")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            left = _structure_side(root / "left", record, carrier)
+            right = _structure_side(root / "right", record, carrier, extra_files={5: [lock]})
+            runner = MODULE._release_runner()
+            for side in (left, right):
+                self.assertEqual(
+                    runner.validate_leakage_structure_side(side),
+                    json.loads(record),
+                )
+            report = MODULE.compare_paired_structure(left, right)
+        inventory = report["inventory_structure"]
+        self.assertFalse(inventory["passed"], inventory)
+        parts = {item["part"]: item for item in inventory["mismatches"]}
+        self.assertEqual(
+            {(item["peer"], item["part"]) for item in inventory["mismatches"]},
+            {
+                ("peer-005.json", "components"),
+                ("peer-005.json", "disposition_counts"),
+                ("peer-005.json", "files"),
+            },
+        )
+        self.assertEqual(parts["disposition_counts"]["right_only"], [["kura_store_lock", "empty"]])
+        self.assertEqual(
+            (parts["files"]["left_only_count"], parts["files"]["right_only_count"]), (0, 1)
+        )
+        self.assertIn(".kura.lock", parts["files"]["right_only"][0])
+        self.assertTrue(report["carrier_shape"]["passed"], report["carrier_shape"])
+        self.assertTrue(
+            report["settlement_state_structure"]["passed"], report["settlement_state_structure"]
+        )
+        self.assertFalse(report["passed"], report)
 
     def test_the_public_block_must_be_the_retained_carrier_block(self) -> None:
         # CX1v: the carrier check reads the public `block-wire.bin`, so each side must bind
