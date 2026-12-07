@@ -130,12 +130,14 @@ theorem tracedR : Traced B D (RestartSigning.lost raw 5) 5 sR ev := by
   | k + 6 => exact etrace_idle_from (lost_idle raw 5) tr (k + 6) (by show 6 ≤ k + 6; omega)
 
 open CompiledRulesRestoredWitness in
-/-- **Key 0 restarted on `xR`**: `Entry.restored`'s premises of `entryR`, the stream traced from
-the restored entry, and `restore_round`'s record `rR` read `xR`'s timeout. -/
+/-- **Key 0 restarted on `xR`**: `Entry.restored`'s premises of `entryR` (the record `recordR`
+the compiled `take_restore` returned names `xR`) and the stream traced from the restored
+entry. -/
 theorem restart0 : RestartRead B D ev xR :=
-  RestartRead.intro entry raw preRun 5 R rR s true true false (some 0) 0 σpre uncheckedCommit ctx ctx 0 0 sign
-    summary (CompiledRestoreView.reads_signalsOf _ _) (CompiledRestoreView.images_imageOf _ _ _) rfl rfl rfl
-    (by show Traced B D (RestartSigning.lost raw 5) 5 start ev; rw [start_eq]; exact tracedR) rfl
+  RestartRead.intro (denote := fun _ => xR) entry raw preRun 5 R inputsR cfg 5 envR recordR foundR coreR slotsR
+    tipR.symm rinR.setting true true false (some 0) 0 σpre uncheckedCommit ctx ctx 0 0 sign summary
+    (by rw [signals_eq]; exact CompiledRestoreView.reads_signalsOf _ _) (CompiledRestoreView.images_imageOf _ _ _)
+    (by rw [signals_eq]; show Traced B D (RestartSigning.lost raw 5) 5 start ev; rw [start_eq]; exact tracedR)
 
 /-- The restart is key 0's run. -/
 theorem restart0_run : Run B D ev := restart0.run
@@ -166,13 +168,9 @@ theorem pool_restoredV : Ev B D (.poolStep 0 (CompiledTimeoutPoolProgram.freshPo
       exact durableRead0)
 
 /-- **The `record` observation is definitional for the decoded record's projection**: with
-`Entry.restored`'s record tied to the decoded record `x` through `EntryCases.recOf` (the
-`entries` substitution), `RestartRead.record` and `DurableRead.record` hold by `rfl`. -/
+`Entry.restored`'s record tied to the decoded record `x` through `EntryCases.recOf`,
+`DurableRead.record` holds by `rfl` (`RestartRead` has no `record` premise). -/
 theorem record_recOf (x : SafetyRecord) : (EntryCases.recOf x).timeout = x.timeout.map reservationOf := rfl
-
-/-- The same for the restored witness's projection, which `restart0` uses. -/
-theorem record_witness_recOf (x : SafetyRecord) :
-    (CompiledRulesRestoredWitness.recOf x).timeout = x.timeout.map reservationOf := rfl
 
 /-- `durable`, derived for this instance. -/
 theorem durable0 : CompiledTimeoutPool.RestoredDurable C4 H tv0 :=

@@ -8225,13 +8225,35 @@ impl NetworkPeer {
         genesis: Option<&GenesisBlock>,
     ) -> Result<()> {
         let genesis = PreparedPeerGenesis::prepare_optional(genesis).await?;
-        self.start_prepared(config_layers, genesis.as_ref()).await
+        self.start_prepared(config_layers, genesis.as_ref(), None)
+            .await
+    }
+
+    /// Restart this stopped development seat with an independently built daemon on its retained ports.
+    /// The ordinary peer, provider broker and local consensus-custody startup rules still apply.
+    ///
+    /// # Errors
+    /// A release invocation, fresh or running seat, invalid executable or process startup fails.
+    pub async fn restart_with_development_daemon<T: AsRef<Table>>(
+        &self,
+        config_layers: impl Iterator<Item = T>,
+        daemon: &Path,
+    ) -> Result<()> {
+        if self.is_running() || self.runs_count.load(Ordering::Relaxed) == 0 {
+            return Err(eyre!(
+                "a comparison daemon requires a stopped, previously started seat"
+            ));
+        }
+        let program = resolve_development_binary(daemon)?;
+        self.start_prepared(config_layers, None, Some(program))
+            .await
     }
 
     async fn start_prepared<T: AsRef<Table>>(
         &self,
         config_layers: impl Iterator<Item = T>,
         genesis: Option<&PreparedPeerGenesis>,
+        comparison: Option<ResolvedProgram>,
     ) -> Result<()> {
         let storage_layers: Vec<Table> =
             config_layers.map(|layer| layer.as_ref().clone()).collect();
@@ -8299,10 +8321,14 @@ impl NetworkPeer {
             });
         }
         let use_sora_profile = config_requires_sora_profile(&config_layers);
-        let irohad = self.program.resolve_async().await?;
-        let irohad =
-            revalidate_release_prebuilt_binary(self.program.release_prebuilt_binary(), &irohad)?
-                .unwrap_or(irohad);
+        let explicit_comparison = comparison.is_some();
+        let irohad = if let Some(program) = comparison {
+            program
+        } else {
+            let program = self.program.resolve_async().await?;
+            revalidate_release_prebuilt_binary(self.program.release_prebuilt_binary(), &program)?
+                .unwrap_or(program)
+        };
         #[cfg(unix)]
         let broker_child = self
             .spawn_disposable_runtime_provider_broker(run_num)
@@ -8362,7 +8388,11 @@ impl NetworkPeer {
         };
         let mut child = match make_irohad_command(&irohad)?.spawn_async() {
             Ok(child) => child,
-            Err(err) if err.kind() == ErrorKind::NotFound && !irohad.is_release() => {
+            Err(err)
+                if err.kind() == ErrorKind::NotFound
+                    && !irohad.is_release()
+                    && !explicit_comparison =>
+            {
                 warn!(
                     binary = %irohad.diagnostic_path()?.display(),
                     "cached `iroha3d` path vanished before spawn; rebuilding and retrying once"
@@ -8955,7 +8985,7 @@ impl NetworkPeer {
     ) -> Result<()> {
         let mut events = self.events();
         let has_genesis = genesis.is_some();
-        self.start_prepared(config_layers, genesis).await?;
+        self.start_prepared(config_layers, genesis, None).await?;
         let context = self
             .startup_context_summary()
             .unwrap_or_else(|| "<startup context not initialized>".to_string());

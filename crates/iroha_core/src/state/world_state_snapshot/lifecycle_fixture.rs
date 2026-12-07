@@ -30,11 +30,11 @@ impl State {
             .runtime_definitions()
             .get(&selection.services_profile)
             .ok_or("lifecycle fixture services profile is absent")?;
-        let (implementation_id, _) = iroha_data_model::runtime::lifecycle_binding_owners(selection)
+        let owners = iroha_data_model::runtime::lifecycle_binding_owners(selection)
             .ok_or("lifecycle fixture binding owners are unsupported")?;
         let implementation = world
             .runtime_definitions()
-            .get(&implementation_id)
+            .get(&owners.lifecycle)
             .ok_or("lifecycle fixture implementation is absent")?;
         let runtime_proof = proof.proof();
         let witness = norito::json!({

@@ -112,15 +112,15 @@ impl ActivationWitness {
             .next()
             .is_some_and(|service| service.reference_closure == closure)
             && lifecycle.next().is_none();
-        let supported_owners =
-            lifecycle_binding_owners(&self.selection).is_some_and(|(owner, parliament)| {
-                owner == implementation_id
-                    && SUPPORTED_LIFECYCLE_PAIRS.contains(&(
-                        services_id.0,
-                        owner.0,
-                        parliament.map(|id| id.0),
-                    ))
-            });
+        let supported_owners = lifecycle_binding_owners(&self.selection).is_some_and(|owners| {
+            owners.lifecycle == implementation_id
+                && SUPPORTED_LIFECYCLE_PAIRS.contains(&(
+                    services_id.0,
+                    owners.lifecycle.0,
+                    owners.parliament.map(|id| id.0),
+                    owners.spartan.map(|id| id.0),
+                ))
+        });
         if self.selection.services_profile != services_id
             || implementation.services_profile != services_id
             || !supported_owners
@@ -248,14 +248,14 @@ pub(super) fn merged_selections_for_testing() -> [RootSelectionV1; 2] {
 }
 
 #[cfg(test)]
-pub(super) fn with_parliament_for_testing(selection: &RootSelectionV1) -> RootSelectionV1 {
+pub(super) fn activate_for_testing(module: &str, selection: &RootSelectionV1) -> RootSelectionV1 {
     let catalog = iroha_core::runtime::release_catalog().unwrap();
     let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
         Hash::new(b"SDK post-bootstrap lifecycle selection"),
     ));
     catalog
         .activation(
-            "iroha.governance.parliament.anonymous.v1",
+            module,
             selection,
             &catalog.definitions,
             network,
@@ -275,7 +275,7 @@ mod tests {
     fn witness_for_selection(selection: RootSelectionV1) -> ActivationWitness {
         let catalog = iroha_core::runtime::release_catalog().unwrap();
         let services = catalog.definitions[&selection.services_profile].clone();
-        let (owner, _) = lifecycle_binding_owners(&selection).unwrap();
+        let owner = lifecycle_binding_owners(&selection).unwrap().lifecycle;
         let implementation = catalog.definitions[&owner].clone();
         let selected = selection.id().unwrap();
         ActivationWitness {
@@ -425,33 +425,41 @@ mod tests {
         let catalog = iroha_core::runtime::release_catalog().unwrap();
         let [time_then_ironwood, ironwood_then_time] = merged_selections_for_testing();
         let pair = |selection: &RootSelectionV1| {
-            let (owner, parliament) = lifecycle_binding_owners(selection).unwrap();
+            let owners = lifecycle_binding_owners(selection).unwrap();
             (
                 selection.services_profile.0,
-                owner.0,
-                parliament.map(|id| id.0),
+                owners.lifecycle.0,
+                owners.parliament.map(|id| id.0),
+                owners.spartan.map(|id| id.0),
             )
         };
+        let post_lifecycle = activate_for_testing(
+            "iroha.governance.parliament.anonymous.v1",
+            &catalog.lifecycle,
+        );
+        let post_combined = activate_for_testing(
+            "iroha.governance.parliament.anonymous.v1",
+            &time_then_ironwood,
+        );
+        let spartan_lifecycle = activate_for_testing("iroha.kagemusha.spartan.v1", &post_lifecycle);
+        let spartan_combined = activate_for_testing("iroha.kagemusha.spartan.v1", &post_combined);
+        assert_eq!(time_then_ironwood, ironwood_then_time);
+        let selections = [
+            catalog.lifecycle.clone(),
+            time_then_ironwood,
+            post_lifecycle,
+            post_combined,
+            spartan_lifecycle,
+            spartan_combined,
+        ];
         assert_eq!(
             SUPPORTED_LIFECYCLE_PAIRS,
-            [
-                pair(&catalog.lifecycle),
-                pair(&time_then_ironwood),
-                pair(&with_parliament_for_testing(&catalog.lifecycle)),
-                pair(&with_parliament_for_testing(&time_then_ironwood)),
-            ]
+            selections.each_ref().map(pair).as_slice()
         );
-        for (index, pair) in SUPPORTED_LIFECYCLE_PAIRS.iter().enumerate() {
-            assert!(!SUPPORTED_LIFECYCLE_PAIRS[..index].contains(pair));
+        for (index, profile) in SUPPORTED_LIFECYCLE_PAIRS.iter().enumerate() {
+            assert!(!SUPPORTED_LIFECYCLE_PAIRS[..index].contains(profile));
         }
-        assert_eq!(time_then_ironwood, ironwood_then_time);
-        for selection in [
-            catalog.lifecycle.clone(),
-            with_parliament_for_testing(&catalog.lifecycle),
-            with_parliament_for_testing(&time_then_ironwood),
-            time_then_ironwood,
-            ironwood_then_time,
-        ] {
+        for selection in selections.into_iter().chain([ironwood_then_time]) {
             selection.check_closure(&catalog.definitions).unwrap();
             assert!(catalog.unsupported(&selection).is_none());
             let witness = witness_for_selection(selection);
@@ -502,17 +510,57 @@ mod tests {
             scoped.id().unwrap(),
             iroha_data_model::runtime::taira_read_scope::SCOPED_SUCCESSOR
         );
-        let bootstrapped = with_parliament_for_testing(&scoped);
+        let bootstrapped =
+            activate_for_testing("iroha.governance.parliament.anonymous.v1", &scoped);
         assert_ne!(bootstrapped.services_profile, combined.services_profile);
         let witness = witness_for_selection(bootstrapped.clone());
         assert_eq!(
             witness.selected_identity().unwrap(),
             bootstrapped.id().unwrap()
         );
-        let (owner, family) = lifecycle_binding_owners(&bootstrapped).unwrap();
-        let family = family.unwrap();
+        let owners = lifecycle_binding_owners(&bootstrapped).unwrap();
+        let owner = owners.lifecycle;
+        let family = owners.parliament.unwrap();
         assert_ne!(family, owner);
 
+        // A complete four-wire group taken from another valid Spartan composition
+        // still has a different predecessor and therefore a different authorized owner.
+        let spartan = activate_for_testing("iroha.kagemusha.spartan.v1", &bootstrapped);
+        let scoped_owners = lifecycle_binding_owners(&spartan).unwrap();
+        assert_eq!(
+            witness_for_selection(spartan.clone())
+                .selected_identity()
+                .unwrap(),
+            spartan.id().unwrap()
+        );
+        let mut crossed = witness_for_selection(spartan.clone());
+        let standalone = activate_for_testing(
+            "iroha.governance.parliament.anonymous.v1",
+            &catalog.lifecycle,
+        );
+        let other = activate_for_testing("iroha.kagemusha.spartan.v1", &standalone);
+        let foreign = lifecycle_binding_owners(&other).unwrap().spartan.unwrap();
+        let expected = scoped_owners.spartan.unwrap();
+        assert_ne!(expected, foreign);
+        for binding in &mut crossed.selection.bindings {
+            if binding.implementation == expected {
+                binding.implementation = foreign;
+            }
+        }
+        *crossed
+            .selection
+            .active
+            .iter_mut()
+            .find(|id| **id == expected)
+            .unwrap() = foreign;
+        crossed.selection.active.sort_unstable();
+        assert!(lifecycle_binding_owners(&crossed.selection).is_some());
+        assert!(crossed.selected_identity().is_err());
+        let mut partial = witness_for_selection(spartan);
+        partial.selection.bindings.retain(|binding| {
+            binding.wire_id != iroha_data_model::runtime::KAGEMUSHA_SPARTAN_WIRE_IDS[0]
+        });
+        assert!(partial.selected_identity().is_err());
         // A different implementation owning exactly the four family wires still lacks the pin.
         let mut impostor = witness_for_selection(bootstrapped.clone());
         let foreign = catalog.lifecycle.bindings[0].implementation;
@@ -531,7 +579,10 @@ mod tests {
         impostor.selection.active.sort_unstable();
         assert_eq!(
             lifecycle_binding_owners(&impostor.selection),
-            Some((owner, Some(foreign)))
+            Some(iroha_data_model::runtime::LifecycleBindingOwners {
+                parliament: Some(foreign),
+                ..owners
+            })
         );
         assert!(impostor.selected_identity().is_err());
         // An unrelated binding moved to the family's owner.

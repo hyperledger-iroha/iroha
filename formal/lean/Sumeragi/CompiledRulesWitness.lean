@@ -1,5 +1,6 @@
 import Sumeragi.CompiledSafety
 import Sumeragi.VerifierContractsWitness
+import Sumeragi.TmoEncoder
 
 /-! # A four-validator instance of `CompiledRules.Compiled`
 
@@ -19,7 +20,8 @@ Every key's history is the stream of one compiled run (`run_witness`):
 | 5     | `.prepare 1 x`       | `try_prepare` at view 1 for the proposal accepted by `on_proposal` with `rawTc` as its justification, verified by the same `verify_tc_cached` call (`EStep.prepare`, `CAccepted.received`) |
 
 The run starts from the **compiled fresh entry** (`Entry.fresh`): `select_keys` picks the
-configured key 0 of committee `[0, 1, 2, 3]`, and no record is due. The derived settings use
+configured key 0 of committee `[0, 1, 2, 3]`, no record is due, and the compiled `take_restore`
+returns none (`noneTaken`). The derived settings use
 the derived logs; the explicit logs `log`/`tlog` only witness the two origin premises they
 are used for (`routeOrigin_of`, `timeoutOrigin_of`). The derived `HonestMemberRules` and
 `CompiledSafety.commitAgreement` are applied at the end.
@@ -31,8 +33,11 @@ of height 4 and a verified QC of height 5), `Ev.stepQc` (at both heights), `Ev.r
 exercised here: `Entry.restored` (`CompiledRulesRestoredWitness`), `Entry.general`;
 `EStep.other`; `Ev.stepTc`, `Ev.enteredOnTc`, `Ev.enteredFormTc`, `Ev.routeTimeout`,
 `Ev.routeTc`, `Ev.routeFormed`, `Ev.formedTc`, `Ev.reach*`, `Ev.pool*`, `Ev.lockStored`;
-`CAccepted.own`, `CWrite`/`CHead`; `FormedQc`. `B.signatureOrigin` holds vacuously (`verify`
-refuses everything). -/
+`CAccepted.own`, `CWrite`/`CHead`; `FormedQc`. The settings use the compiled `tmo_preimage`
+(`Base` has no other encoder); neither timeout origin premise is vacuous: the receiver reached
+a multi-aggregate verification (`treached`) and a single-signature verification (`vreachedT`)
+over the compiled bytes of `a0`, and `verifyT` accepts the latter. Both premises hold because
+the compiled encoder is injective. -/
 namespace Sumeragi.CompiledRulesWitness
 
 open CompiledSigningProgram CompiledSigning CompiledSigningTraceProgram CompiledSigningTrace
@@ -42,7 +47,8 @@ open CompiledVerifierProgram CompiledTcVerifierProgram CompiledVerifier Compiled
 open CompiledJustify (Tc TcSound QcSound Digests Sound)
 open CompiledJustify.Example (C4)
 open RouteOrigin.Witness (aggSign backend)
-open VerifierContractsWitness (hash0 blockHash result v0 multiSign multi groups0)
+open VerifierContractsWitness (hash0 blockHash result v0 multiSign multi)
+open TmoEncoderProgram (tmoBytes)
 open SigningRefinement (View)
 
 /-! ## The history -/
@@ -98,27 +104,40 @@ theorem logRecorded : VoteAuthentication.Recorded H (domain v0 5) log := by
     rfl
   · simp [log, ht] at logged
 
-/-- `tmo_preimage`'s bytes, as far as this witness distinguishes them. -/
-def tmo (a : TmoArgs) : List UInt8 := if (a.view, a.hq) = ((0 : UInt64), some (0 : UInt64)) then [1] else [0]
+/-- The timeout of the history: instance and context `hash0`, epoch 0, height 5, view 0,
+carrying view 0. -/
+def a0 : TmoArgs := ⟨hash0, 0, hash0, 5, 0, some 0⟩
+
+/-- The group keys 0, 1, 2 signed the compiled `tmo_preimage` bytes of `a0`. -/
+def groupsT : List (List Nat × List UInt8) := [([0, 1, 2], tmoBytes a0)]
 
 /-- The multi-aggregate verification the receiver ran. -/
 def treached : List (List Nat × List UInt8) → Nat → Prop := fun groups sig =>
-  groups = groups0 ∧ sig = multiSign groups0
+  groups = groupsT ∧ sig = multiSign groupsT
+
+/-- `Crypto::verify`: a committee key's signature 77 over the compiled bytes of `a0`. -/
+def verifyT : CompiledFormTcProgram.Verify := fun pk m sig => decide (pk < 4) && m == tmoBytes a0 && sig == 77
+
+/-- The single-signature verifications the receiver ran: over the bytes of `a0`. -/
+def vreachedT : Nat → List UInt8 → Nat → Prop := fun _ m _ => m = tmoBytes a0
 
 /-- An explicit timeout log: each key's timeout of view 0 with `hq = 0`, at index 2. -/
 def tlog : Nat → Nat → Option (Nat × Option Nat) := fun _ s => if s = 2 then some (0, some 0) else none
 
-theorem tlogOrigin : TimeoutOrigin C4 v0 5 tmo multi treached tlog := by
+/-- The premise holds because the compiled encoder is injective (`TmoEncoder.tmo_injective`):
+only `a0` has `a0`'s bytes. -/
+theorem tlogOrigin : TimeoutOrigin C4 v0 5 tmoBytes multi treached tlog := by
   intro groups sig seen _ ks a mem _ _ _ _ key _ _ _
   obtain ⟨rfl, _⟩ := seen
-  simp only [groups0, List.mem_cons, List.mem_nil_iff, or_false, Prod.mk.injEq] at mem
+  simp only [groupsT, List.mem_cons, List.mem_nil_iff, or_false, Prod.mk.injEq] at mem
   obtain ⟨_, bytes⟩ := mem
-  by_cases hit : (a.view, a.hq) = ((0 : UInt64), some (0 : UInt64))
-  · simp only [Prod.mk.injEq] at hit
-    obtain ⟨hv, hh⟩ := hit
-    refine ⟨2, ?_⟩
-    simp [tlog, hv, hh]
-  · simp [tmo, hit] at bytes
+  obtain rfl := TmoEncoder.tmo_injective bytes
+  exact ⟨2, rfl⟩
+
+theorem sigOrigin : CompiledFormTc.SignatureOrigin C4 v0 5 tmoBytes verifyT vreachedT tlog := by
+  intro pk a sig seen _ _ _ _ _ _ _
+  obtain rfl := TmoEncoder.tmo_injective seen
+  exact ⟨2, rfl⟩
 
 theorem tlogRecorded : ∀ p s w r, tlog p s = some (w, r) → C4.Honest p → ∃ s', H.events p s' = .timeout w r := by
   intro p s w r logged _
@@ -141,12 +160,11 @@ def B : Base C4 H where
   sigs := fun _ _ => 0
   origin := routeOrigin_of _ logRecorded logOrigin
   multi := multi
-  tmo := tmo
   treached := treached
   timeoutOrigin := timeoutOrigin_of tlogRecorded tlogOrigin
-  verify := fun _ _ _ => false
-  vreached := fun _ _ _ => False
-  signatureOrigin := fun _ _ _ _ ok => absurd ok Bool.false_ne_true
+  verify := verifyT
+  vreached := vreachedT
+  signatureOrigin := signatureOrigin_of tlogRecorded sigOrigin
 
 /-- Digests of the runs' height 5 that never bind a sound and an unsound certificate together
 and commit to the height. -/
@@ -185,12 +203,12 @@ theorem qc_accepts : Accepts B.ctx B.agg (reachedAt B.height B.reached) (toQC ra
 def entries : List TcEntry := [⟨0, some 0⟩, ⟨1, some 0⟩, ⟨2, some 0⟩]
 
 def rawTc : CompiledTcVerifierProgram.TimeoutCert :=
-  ⟨hash0, 0, hash0, 5, 0, entries, multiSign groups0, some rawQc⟩
+  ⟨hash0, 0, hash0, 5, 0, entries, multiSign groupsT, some rawQc⟩
 
 theorem scan_rawTc : scan v0.members rawTc.view none [] rawTc.entries = .ok [(some 0, [0, 1, 2])] := by
   rfl
 
-theorem groups_rawTc : tmoGroups tmo rawTc [(some 0, [0, 1, 2])] = groups0 := by
+theorem groups_rawTc : tmoGroups tmoBytes rawTc [(some 0, [0, 1, 2])] = groupsT := by
   rfl
 
 theorem highCheck_rawTc : highCheck v0 backend rawTc true = .ok () := by
@@ -201,7 +219,7 @@ theorem highCheck_rawTc : highCheck v0 backend rawTc true = .ok () := by
   rw [if_neg (by simp [rawQc, fx, epochEq]), if_neg (by simp [qc_ok, isOk])]
 
 /-- The compiled `verify_tc` accepts the TC. -/
-theorem tc_ok : verifyTcInner v0 backend multi tmo rawTc true = .ok () := by
+theorem tc_ok : verifyTcInner v0 backend multi tmoBytes rawTc true = .ok () := by
   unfold verifyTcInner
   rw [if_neg (by simp [rawTc, v0]), if_neg (by simp [rawTc, v0, epochEq]),
     if_neg (by decide), if_neg (by decide), scan_rawTc]
@@ -213,7 +231,7 @@ noncomputable def tW : Tc := denote C4.members rawTc true
 
 theorem den : Denotes C4.members rawTc tW := denote_denotes C4.unique (by decide) true
 
-theorem seenTc : SeenTc (reachedAt 5 reached) treached tmo v0 rawTc true := by
+theorem seenTc : SeenTc (reachedAt 5 reached) treached tmoBytes v0 rawTc true := by
   refine ⟨fun g sc => ?_, fun _ qc hq => ?_⟩
   · rw [scan_rawTc] at sc
     cases sc
@@ -258,6 +276,9 @@ def inputs : CompiledEnter.Inputs where
 
 theorem noneDue : CompiledEnter.dueRecords (CompiledEnter.pruneKeys inputs.keys 5) 5 = [] := by decide
 
+/-- The compiled `take_restore` returns no record. -/
+theorem noneTaken : (CompiledEnter.taken inputs cfg 5).2.2 = none := by decide
+
 theorem selected_eq : CompiledEnter.selected inputs cfg 5 = (some ⟨0, 0, true⟩, some 0, false) := by decide
 
 /-- A stale signer state of the previous height. -/
@@ -274,7 +295,7 @@ theorem entry_state :
 
 /-- **The compiled fresh entry.** -/
 theorem entry : Entry B D (fun _ => .idle) 0 s₀ := by
-  have e := Entry.fresh (B := B) (D := D) inputs cfg 5 0 σpre noneDue
+  have e := Entry.fresh (B := B) (D := D) inputs cfg 5 0 σpre noneTaken
   rw [entry_state] at e
   exact e
 

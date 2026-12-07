@@ -22,7 +22,8 @@ Also here: `Released` holds for the own vote (`released_own`); the commit-phase 
 `RetainedLogged` (`commit_refuted`, `commit_fresh`, `commit_kept'`), and the theorem
 `retained_commit_refuted` instantiated at the derived log (`commit_refuted_voteLog`); and
 `FreshLogged` of an untrimmed call failing although `Step.own'` applies (`fresh_overstrong`,
-`stepTwo`). -/
+`stepTwo`); a Prepare cache hit as `CStep.ownPrepareHit` with `RetainedSignature` satisfied
+(`stepHit`). -/
 namespace Sumeragi.VotePoolSharesWitness
 
 open CompiledSigningProgram (RecordInput RecordImage OwnVote recordVote retained PrepareInput prepareStep)
@@ -30,7 +31,8 @@ open CompiledSigning (runPrepareCast prepareFromRecord appendAt)
 open CompiledSigningTrace (voteEvent prepareEvent)
 open CompiledViewInvariant (VState)
 open CompiledRules (Base Entry ETrace EStep voteLog FormedQc voteOrigin_of)
-open FormationReentry (Context State Call ownShare dataFields Logged RetainedLogged FreshLogged)
+open FormationReentry (Context State Call ownShare dataFields Logged RetainedLogged FreshLogged RetainedLogged'
+  retainedLogged'_commit)
 open VotePoolShares
 open VotePool (Vote put)
 open CompiledRulesWitness (fx x H B D s₀ entry controls0 c0 base0 log logRecorded)
@@ -196,8 +198,10 @@ theorem inserted2 : CompiledOnVoteProgram.reachesInsert (CompiledPoolProgram.ver
 /-! ## 4. The chain, the call and the formed QC -/
 
 /-- Step 1: the receiver's own Prepare share. -/
+theorem fresh0' : retained iOwn = none := by decide
+
 theorem stepOwn : CStep C4.members.length B xw st0 st1 :=
-  .ownPrepare iOwn vOwn issued0 rfl rfl rfl rfl rfl domain0 rfl rfl own0 ev0 rfl
+  .ownPrepare iOwn vOwn issued0 rfl fresh0' rfl rfl rfl rfl domain0 rfl rfl own0 ev0 rfl
 
 /-- Step 2: `on_vote(v1)`'s insert. -/
 theorem stepRemote : CStep C4.members.length B xw st1 st2 :=
@@ -298,7 +302,31 @@ theorem fresh_overstrong : ¬ FreshLogged xw iTwo := by
   exact absurd five (by decide)
 
 theorem stepTwo : CStep C4.members.length B xw st0 st1 :=
-  .ownPrepare iTwo vOwn two_issued rfl rfl (by rw [show recordVote iTwo = recordVote iOwn by decide]; rfl) rfl rfl
+  .ownPrepare iTwo vOwn two_issued rfl (by decide) rfl
+    (by rw [show recordVote iTwo = recordVote iOwn by decide]; rfl) rfl rfl
     domain0 rfl rfl (⟨rfl, rfl, ⟨fx, rfl⟩⟩ : OwnKey B iTwo 0) ev0 rfl
+
+/-! ## 7. A Prepare cache hit -/
+
+/-- The same Prepare call on a record that already holds the reservation `c0` with signature 0:
+`record_vote` returns the retained signature. -/
+def iHit : RecordInput := {iOwn with safety := some {prepare := some c0, signature := some 0}}
+
+theorem hit_issued : (recordVote iHit).vote = some vOwn := by decide
+
+theorem hit_retained : retained iHit = some vOwn.signature := by decide
+
+def stHit0 : State := {st0 with record := iHit.safety}
+def stHit1 : State := {st1 with record := (recordVote iHit).safety}
+
+/-- **[rust] `RetainedSignature`, here satisfied**: the retained signature 0 is the one returned at
+index 0 of key 0's history (`B.sigs = fun _ _ => 0`), where the reservation's event is
+(`ev0`). -/
+theorem retainedSig0 : RetainedSignature B 0 0 vOwn.signature := rfl
+
+/-- **`CStep.ownPrepareHit`**: the cache hit's own share, with its event and the named premise. -/
+theorem stepHit : CStep C4.members.length B xw stHit0 stHit1 :=
+  .ownPrepareHit iHit vOwn hit_issued rfl hit_retained rfl rfl rfl rfl domain0 rfl rfl
+    (⟨rfl, rfl, ⟨fx, rfl⟩⟩ : OwnKey B iHit 0) ev0 retainedSig0
 
 end Sumeragi.VotePoolSharesWitness

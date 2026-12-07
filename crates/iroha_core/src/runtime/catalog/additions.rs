@@ -164,11 +164,7 @@ fn install_child_admin_initial(
 /// same segregated reserve from acquiring a second verifier family.
 pub const KAGEMUSHA_SPARTAN: Addition = Addition {
     module: "iroha.kagemusha.spartan.v1",
-    instructions: &[
-        iroha_data_model::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1::WIRE_ID,
-        iroha_data_model::isi::kagemusha_wallet::spartan::ActivateKagemushaSpartanV1::WIRE_ID,
-        iroha_data_model::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1::WIRE_ID,
-    ],
+    instructions: &iroha_data_model::runtime::KAGEMUSHA_SPARTAN_WIRE_IDS,
     rebinds: &[iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID],
     storage: &[StorageAddition::Table("world.kagemusha_spartan_programs")],
 };

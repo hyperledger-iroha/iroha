@@ -839,3 +839,7 @@ fn four_peers_take_both_keyed_state_steps_and_keep_a_restorable_keyed_snapshot()
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[path = "taira_keyed_state_campaign/parliament.rs"]
+mod parliament;

@@ -105,19 +105,17 @@ theorem event_proj {i : TimeoutInput} {safety : Option SafetyRecord} {lock : Opt
 
 /-! ## 2. The run's position and `lockView` -/
 
-/-- **Every entry satisfies the view invariant**: the fresh entry by `inv_fresh`, the restored
+/-- **Every entry satisfies the view invariant**: the fresh entry by `unrestored_inv`, the restored
 one by `RestoredViewInvariant.restoredEntry_inv`, the general one by its premise. -/
 theorem entry_inv {B : Base C H} {D : Digests H} {base : Nat → Event} {cut : Nat} {s₀ : VState}
     (e : Entry B D base cut s₀) : Inv s₀ := by
   cases e with
-  | fresh i c t other σ noneDue =>
-    show Inv ⟨_, 0⟩
-    rw [SigningTraceEntry.compiled_entry i c t other σ noneDue]
-    exact inv_fresh _
-  | restored pre raw preRun d R r s same topo conflict key other σ₀ call before after slot member sign sum
-      reads images agree signs entered =>
+  | fresh i c t other σ none => exact unrestored_inv i c t other σ none
+  | restored pre raw preRun d R i c t env record found core denote slots tipLink setting same topo conflict key
+      other σ₀ call before after slot member sign sum reads images =>
     exact RestoredViewInvariant.restoredEntry_inv same topo conflict key other σ₀ call before after slot member
-      sign reads images agree signs entered
+      sign reads images (EntryCases.entrySignals_matches env found) (EntryCases.entrySignals_signer env found)
+      (EntryCases.entrySignals_oldView i c t env record)
   | general _ _ _ _ _ inv₀ _ => exact inv₀
 
 /-- **The run's position of one `sign_timeout(w)` call** whose `map_or_else` read the raw lock
@@ -194,41 +192,48 @@ theorem traced_below {B : Base C H} {D : Digests H} {base : Nat → Event} {cut 
   obtain ⟨h, n, s, rel, run, agree⟩ := tr (t + 1)
   exact (agree t (by omega)).symm.trans ((etrace_below run).2 t lt)
 
-/-- **A run that entered through `Entry.restored` on the record `restore_round` read**: the
-premises of `Entry.restored` (the pre-crash run `raw` from an entry, the store's
-`Summarises` of its durable prefix `d`, the restore program's reads and images, the record
-check, the key signs, the entry left view zero), the stream `g` traced from the restored entry
-(`run`), and [obs] that the restore program's record `r` read the timeout of the raw record
-`x` (`record`). `RestartRead.run`: it is a `Run`. -/
-inductive RestartRead (B : Base C H) (D : Digests H) (g : Nat → Event) (x : SafetyRecord) : Prop where
+/-- **A run that entered through `Entry.restored` on a decoded record `x`**: the premises of
+`Entry.restored` (the pre-crash run `raw` from an entry, the record `take_restore` returned,
+which names `x`, the store's `Summarises` of its durable prefix `d`, the restore program's
+reads and images), and the stream `g` traced from the restored entry (`run`). The restore
+program reads `x` through `EntryCases.recOf`, so its timeout is `x`'s
+(`RestartRead.toDurable`'s `record` is `rfl`). `RestartRead.run`: it is a `Run`. -/
+inductive RestartRead (B : Base C H) (D : Digests H) (g : Nat → Event) : SafetyRecord → Prop where
   | intro {base₀ : Nat → Event} {cut₀ : Nat} {s₀₀ : VState} (pre : Entry B D base₀ cut₀ s₀₀)
       (raw : Nat → Event) (preRun : Traced B D base₀ cut₀ s₀₀ raw)
-      (d : Nat) (R : RecordImage) (r : Rec) (s : CompiledEnter.RestoreSignals)
+      (d : Nat) (R : RecordImage) (i : CompiledEnter.Inputs) (c : AppliedNotice.Config) (t : UInt64)
+      {α : Type} (env : CompiledEnter.Recovery α) (record : CompiledEnter.Record)
+      (found : (CompiledEnter.taken i c t).2.2 = some record)
+      (core : CompiledRestore.CoreView SafetyRecord) (denote : CompiledEnter.Record → SafetyRecord)
+      (slots : ∀ k ∈ i.probe.rawKeys, ∀ r, k.restore = some r → EntryCases.Slot denote r)
+      (tipLink : i.matchesTip record = CompiledRestore.matchesTip core (CompiledRecordCheck.toRestore (denote record)))
+      (setting : core.height = B.height)
       (same topo conflict : Bool) (key : Option Nat) (other : Nat) (σ₀ : Sig) (call : RecordInput)
       (before after : TimeoutBuildContext) (slot : Nat) (member : UInt32)
       (sign : TimeoutSignerArgs → Option Nat)
-      (sum : RestartSigning.Summarises raw d R (timeoutViewAfter r))
-      (reads : CompiledRestoreView.Reads r s) (images : CompiledRestoreView.Images R r)
-      (agree : s.«matches» = true) (signs : s.signer = true) (entered : s.oldView = 0)
+      (sum : RestartSigning.Summarises raw d R (timeoutViewAfter (EntryCases.recOf (denote record))))
+      (reads : CompiledRestoreView.Reads (EntryCases.recOf (denote record)) (EntryCases.entrySignals i c t env record))
+      (images : CompiledRestoreView.Images R (EntryCases.recOf (denote record)))
       (run : Traced B D (RestartSigning.lost raw d) d
         (RestoredViewInvariant.restoredEntry same topo conflict key other σ₀ call before after slot member
-          sign R r s) g)
-      (record : r.timeout = x.timeout.map reservationOf)
+          sign R (EntryCases.recOf (denote record)) (EntryCases.entrySignals i c t env record)) g) :
+      RestartRead B D g (denote record)
 
 /-- The restart is the run's entry. -/
 theorem RestartRead.run {B : Base C H} {D : Digests H} {g : Nat → Event} {x : SafetyRecord}
     (rr : RestartRead B D g x) : Run B D g := by
-  obtain ⟨pre, raw, preRun, d, R, r, s, same, topo, conflict, key, other, σ₀, call, before, after, slot,
-    member, sign, sum, reads, images, agree, signs, entered, run, _⟩ := rr
-  exact ⟨_, _, _, Entry.restored pre raw preRun d R r s same topo conflict key other σ₀ call before after slot
-    member sign sum reads images agree signs entered, run⟩
+  obtain ⟨pre, raw, preRun, d, R, i, c, t, env, record, found, core, denote, slots, tipLink, setting, same, topo,
+    conflict, key, other, σ₀, call, before, after, slot, member, sign, sum, reads, images, run⟩ := rr
+  exact ⟨_, _, _, Entry.restored pre raw preRun d R i c t env record found core denote slots tipLink setting same
+    topo conflict key other σ₀ call before after slot member sign sum reads images, run⟩
 
 /-- **The restarted history agrees with the pre-crash stream below the cut** (`traced_below`). -/
 theorem RestartRead.toDurable {B : Base C H} {D : Digests H} {g : Nat → Event} {x : SafetyRecord}
     (rr : RestartRead B D g x) : DurableRead g x := by
-  obtain ⟨_, raw, _, d, R, r, _, _, _, _, _, _, _, _, _, _, _, _, _, sum, _, images, _, _, _, run, record⟩ := rr
+  obtain ⟨_, raw, _, d, R, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, sum, _, images,
+    run⟩ := rr
   have below := traced_below run
-  refine ⟨raw, d, R, r, sum, images, fun t lt => ?_, record⟩
+  refine ⟨raw, d, R, _, sum, images, fun t lt => ?_, rfl⟩
   rw [below t lt]
   unfold RestartSigning.lost
   rw [if_pos lt]

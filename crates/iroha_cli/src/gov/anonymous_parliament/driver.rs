@@ -2,6 +2,7 @@
 
 mod decision;
 mod plan;
+mod policy_votes;
 pub use plan::Plan;
 
 use std::{
@@ -59,6 +60,14 @@ pub struct Drive {
     /// Choice authorized for each seated binding juror.
     #[arg(long, value_enum)]
     vote: Vote,
+    /// Private file with one aye, nay, abstain or withhold per sealed Policy seat, in ascending
+    /// assignment-ID order. Confirmation seats use --vote. Reuse the identical plan on restart.
+    #[arg(long)]
+    policy_votes: Option<PathBuf>,
+    /// Signed original genesis for a campaign with a different citizen roster. All private configs
+    /// must match its complete registered membership and the selected network's genesis identity.
+    #[arg(long)]
+    citizen_genesis: Option<PathBuf>,
     #[command(flatten)]
     tools: wallet::WalletTools,
 }
@@ -86,7 +95,11 @@ struct Citizen {
     public: Client,
 }
 
-fn read_citizens(dir: &Path, operator: &Client) -> Result<BTreeMap<AccountId, Citizen>> {
+fn read_citizens(
+    dir: &Path,
+    operator: &Client,
+    genesis: Option<&Path>,
+) -> Result<BTreeMap<AccountId, Citizen>> {
     let directory = PrivateDirectory::open(dir)?;
     let mut citizens = BTreeMap::new();
     for entry in std::fs::read_dir(directory.path())? {
@@ -129,18 +142,40 @@ fn read_citizens(dir: &Path, operator: &Client) -> Result<BTreeMap<AccountId, Ci
             "duplicate citizen authority in {name}"
         );
     }
-    ensure!(
-        citizens.len() == 16,
-        "expected the 16 distinct genesis citizen configs in {}, found {}",
-        dir.display(),
-        citizens.len()
-    );
+    if let Some(path) = genesis {
+        let expected = policy_votes::genesis_roster(path, operator.network_id())?;
+        ensure!(
+            !expected.is_empty() && citizens.keys().eq(expected.iter()),
+            "private citizen configs differ from the network's signed genesis roster"
+        );
+    } else {
+        ensure!(
+            citizens.len() == 16,
+            "expected the 16 distinct genesis citizen configs in {}, found {}",
+            dir.display(),
+            citizens.len()
+        );
+    }
     Ok(citizens)
 }
 
-fn fix_intent(dir: &PrivateDirectory, root: &[u8; 32], vote: BallotChoiceV1) -> Result<()> {
+fn fix_intent(
+    dir: &PrivateDirectory,
+    root: &[u8; 32],
+    vote: BallotChoiceV1,
+    policy_votes: Option<&[Option<BallotChoiceV1>]>,
+) -> Result<()> {
     let mut intent = root.to_vec();
     intent.push(vote.proof_code());
+    if let Some(votes) = policy_votes {
+        // The historical one-choice journal is exactly 33 bytes. An explicit plan always
+        // appends at least one choice and is therefore distinct, including an all-Aye plan.
+        intent.extend(
+            votes
+                .iter()
+                .map(|value| value.map_or(u8::MAX, BallotChoiceV1::proof_code)),
+        );
+    }
     if let Some(saved) = dir.read_optional("decision", intent.len())? {
         ensure!(
             saved.as_slice() == intent,
@@ -185,7 +220,7 @@ impl Run for Drive {
         let payer = BlockingClient::from_client(operator.clone())?;
         let fee = context.transaction_fee_payment()?;
         let metadata = context.transaction_metadata().cloned().unwrap_or_default();
-        let citizens = read_citizens(&self.citizens, &operator)?;
+        let citizens = read_citizens(&self.citizens, &operator, self.citizen_genesis.as_deref())?;
         let public = &citizens
             .first_key_value()
             .expect("nonempty citizen map")
@@ -196,6 +231,11 @@ impl Run for Drive {
         lock.try_lock()
             .wrap_err("another driver holds this attempt's journal")?;
         let vote = self.vote.into();
+        let policy_votes = self
+            .policy_votes
+            .as_deref()
+            .map(policy_votes::load)
+            .transpose()?;
         let mut last_stage = None;
         let mut last_height = None;
         loop {
@@ -205,7 +245,7 @@ impl Run for Drive {
                 "drive requires a RuntimeUpgrade attempt"
             );
             if last_stage.is_none() && !state.is_terminal() {
-                fix_intent(&root, &self.finding_root, vote)?;
+                fix_intent(&root, &self.finding_root, vote, policy_votes.as_deref())?;
             }
             let status = state.attempt();
             if last_stage != Some((status.stage, status.status)) {
@@ -277,6 +317,20 @@ impl Run for Drive {
                         )?
                     }
                     Action::Ballot { body, seat } => {
+                        let selected = if body == ParliamentBody::PolicyJury
+                            && let Some(votes) = policy_votes.as_deref()
+                        {
+                            let jury = state
+                                .body(body)
+                                .ok_or_else(|| eyre::eyre!("Policy Jury has not sealed"))?;
+                            let Some(choice) = policy_votes::for_seat(votes, jury.seats(), seat)?
+                            else {
+                                continue;
+                            };
+                            choice
+                        } else {
+                            vote
+                        };
                         let dir = root.open_child(seat.assignment_id.to_hex())?;
                         sent_ballot |= wallet::cast(
                             &citizen.public,
@@ -284,7 +338,7 @@ impl Run for Drive {
                             body,
                             seat,
                             dir.path(),
-                            vote,
+                            selected,
                             &citizen.config_path,
                             &self.tools,
                         )?;
@@ -372,7 +426,7 @@ mod tests {
             std::fs::Permissions::from_mode(0o644),
         )?;
         let operator = Client::builder(crate::fallback_config()).build()?;
-        let error = read_citizens(root.path(), &operator)
+        let error = read_citizens(root.path(), &operator, None)
             .err()
             .expect("private source required");
         assert!(error.to_string().contains("reading private citizen config"));
@@ -421,9 +475,10 @@ mod tests {
     fn restart_preserves_the_authorized_vote_and_finding() {
         let dir = tempfile::tempdir().unwrap();
         let root = PrivateDirectory::open_or_create(dir.path().join("private")).unwrap();
-        fix_intent(&root, &[1; 32], BallotChoiceV1::Aye).unwrap();
-        fix_intent(&root, &[1; 32], BallotChoiceV1::Aye).unwrap();
-        assert!(fix_intent(&root, &[2; 32], BallotChoiceV1::Aye).is_err());
-        assert!(fix_intent(&root, &[1; 32], BallotChoiceV1::Nay).is_err());
+        fix_intent(&root, &[1; 32], BallotChoiceV1::Aye, None).unwrap();
+        fix_intent(&root, &[1; 32], BallotChoiceV1::Aye, None).unwrap();
+        assert!(fix_intent(&root, &[2; 32], BallotChoiceV1::Aye, None).is_err());
+        assert!(fix_intent(&root, &[1; 32], BallotChoiceV1::Nay, None).is_err());
+        assert!(fix_intent(&root, &[1; 32], BallotChoiceV1::Aye, Some(&[None])).is_err());
     }
 }

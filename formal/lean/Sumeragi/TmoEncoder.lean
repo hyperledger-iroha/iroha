@@ -23,9 +23,9 @@ each passes the arguments that `CompiledTcVerifierProgram.tmoGroups`,
 * `tmo_ne_vote`, `tmo_ne_prop`, `tmo_ne_echo`: the byte after `TAG_SIG` (index 12) is 4, and the
   vote, proposal and echo encoders write 2/3, 1 and 5 there. `tmo_ne_availability`: the byte at
   index 9 is `'s'` and the availability statement prefix has `'a'`, whatever follows.
-* `TmoBase`: the fields of `CompiledRules.Base` except `tmo`, with the two timeout origin
-  premises stated against `tmoBytes`; `TmoBase.toBase` sets `tmo := tmoBytes`. `ofBase` and
-  `toBase_ofBase` show that every `Base` with the compiled encoder arises this way.
+* `base_tmo`: `CompiledRules.Base` has no `tmo` field; its two timeout origin premises are stated
+  against `tmoBytes`, and `Base.tmo` abbreviates it. `TmoBase` is `Base` itself (`toBase` and
+  `ofBase` are identities, `toBase_ofBase` is `rfl`).
 * `origins_disjoint`, `timeout_origins_agree`: no byte string is both a vote preimage (read by
   `Base.origin`) and a timeout preimage (read by `timeoutOrigin` and `signatureOrigin`), and the
   two timeout premises applied to one byte string conclude the same log entry. -/
@@ -177,88 +177,28 @@ theorem preimage_injective {t u : CompiledFormTcProgram.TimeoutVote}
   simp only [TmoArgs.mk.injEq] at h
   exact h
 
-/-! ## The `Base` builder -/
+/-! ## `Base` uses the compiled encoder -/
 
 variable {C : Committee} {H : History C}
 
-/-- **`CompiledRules.Base` with the compiled `tmo_preimage`.** Every field but `tmo`; the
-timeout origin premises are stated against `tmoBytes`. -/
-structure TmoBase (C : Committee) (H : History C) where
-  /-- **[obs]** -/
-  height : UInt64
-  /-- **[obs]** -/
-  ctx : UInt64 → CompiledVerifierProgram.Verifier
-  /-- **[obs]** -/
-  members : ∀ h, (ctx h).members = C.members
-  /-- **[obs]** -/
-  bound : C.members.length ≤ 1024
-  /-- **[obs]** -/
-  agg : CompiledVerifierProgram.Aggregate
-  /-- **[obs]** -/
-  reached : RouteOrigin.Reached
-  /-- **[obs]** -/
-  sigs : Nat → Nat → Nat
-  /-- **[crypto]** -/
-  origin : RouteOrigin.HonestOrigin C (CompiledVerifier.domain (ctx height) height) agg
-    (voteLog C H (CompiledVerifier.domain (ctx height) height) sigs) reached
-  /-- **[obs]** -/
-  multi : CompiledTcVerifierProgram.MultiAggregate
-  /-- **[obs]** -/
-  treached : List (List Nat × List UInt8) → Nat → Prop
-  /-- **[crypto]** `TimeoutOrigin` over the compiled `tmo_preimage`. -/
-  timeoutOrigin : VerifierContracts.TimeoutOrigin C (ctx height) height tmoBytes multi treached (timeoutLog C H)
-  /-- **[obs]** -/
-  verify : CompiledFormTcProgram.Verify
-  /-- **[obs]** -/
-  vreached : Nat → List UInt8 → Nat → Prop
-  /-- **[crypto]** `SignatureOrigin` over the compiled `tmo_preimage`. -/
-  signatureOrigin : CompiledFormTc.SignatureOrigin C (ctx height) height tmoBytes verify vreached (timeoutLog C H)
+/-- **Every `CompiledRules.Base` uses the compiled `tmo_preimage`.** `Base` has no `tmo`
+field: its two timeout origin premises are stated against `tmoBytes`, and `Base.tmo` is
+`tmoBytes`. -/
+theorem base_tmo (B : Base C H) : B.tmo = tmoBytes := rfl
 
-/-- The settings, with `tmo` the compiled encoder. -/
-def TmoBase.toBase (T : TmoBase C H) : Base C H where
-  height := T.height
-  ctx := T.ctx
-  members := T.members
-  bound := T.bound
-  agg := T.agg
-  reached := T.reached
-  sigs := T.sigs
-  origin := T.origin
-  multi := T.multi
-  tmo := tmoBytes
-  treached := T.treached
-  timeoutOrigin := T.timeoutOrigin
-  verify := T.verify
-  vreached := T.vreached
-  signatureOrigin := T.signatureOrigin
+/-- `CompiledRules.Base` itself: `Base` no longer has a `tmo` field, so the settings with the
+compiled encoder are exactly `Base`. Kept as the name the instances cite. -/
+abbrev TmoBase (C : Committee) (H : History C) := Base C H
+
+/-- The settings, with `tmo` the compiled encoder: the identity. -/
+def TmoBase.toBase (T : TmoBase C H) : Base C H := T
 
 @[simp] theorem TmoBase.toBase_tmo (T : TmoBase C H) : T.toBase.tmo = tmoBytes := rfl
 
-/-- A `Base` whose `tmo` is the compiled encoder. -/
-def TmoBase.ofBase (B : Base C H) (compiled : B.tmo = tmoBytes) : TmoBase C H where
-  height := B.height
-  ctx := B.ctx
-  members := B.members
-  bound := B.bound
-  agg := B.agg
-  reached := B.reached
-  sigs := B.sigs
-  origin := B.origin
-  multi := B.multi
-  treached := B.treached
-  timeoutOrigin := compiled ▸ B.timeoutOrigin
-  verify := B.verify
-  vreached := B.vreached
-  signatureOrigin := compiled ▸ B.signatureOrigin
+/-- A `Base` as a `TmoBase`: the identity (every `Base` uses the compiled encoder). -/
+def TmoBase.ofBase (B : Base C H) : TmoBase C H := B
 
-theorem TmoBase.toBase_ofBase (B : Base C H) (compiled : B.tmo = tmoBytes) :
-    (TmoBase.ofBase B compiled).toBase = B := by
-  cases B with
-  | mk height ctx members bound agg reached sigs origin multi tmo treached timeoutOrigin verify vreached
-      signatureOrigin =>
-    dsimp only at compiled
-    subst compiled
-    rfl
+theorem TmoBase.toBase_ofBase (B : Base C H) : (TmoBase.ofBase B).toBase = B := rfl
 
 /-! ## The three origin premises do not constrain one signature twice -/
 

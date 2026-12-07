@@ -173,13 +173,13 @@ fn supported_pairs_source() -> String {
     // Both lifecycle roots after the release's activation of the anonymous Parliament family,
     // as Taira's bootstrap certificate schedules it: the family's four wires gain their own
     // owner and the lifecycle bundle is replaced under the composed services.
-    let with_parliament = |selection: &RootSelectionV1| {
+    let activate = |module: &str, selection: &RootSelectionV1| {
         let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
             iroha_crypto::Hash::new(b"lifecycle SDK catalog pins"),
         ));
         builder
             .activation(
-                catalog::additions::PARLIAMENT_ANONYMOUS.module,
+                module,
                 selection,
                 &builder.definitions,
                 network,
@@ -194,35 +194,53 @@ fn supported_pairs_source() -> String {
     // The deployed lineage has the same services and bundle as the combined root, with
     // a different kernel, keyed State and scoped permission. Pin that exact predecessor.
     let (scoped, _) = catalog::parliament_runtime_enactment::tests::taira_scoped(catalog);
-    let post_scoped = with_parliament(&scoped);
-    let post_combined = with_parliament(&combined);
+    let parliament = catalog::additions::PARLIAMENT_ANONYMOUS.module;
+    let spartan = catalog::additions::KAGEMUSHA_SPARTAN.module;
+    let post_lifecycle = activate(parliament, &catalog.lifecycle);
+    let post_scoped = activate(parliament, &scoped);
+    let post_combined = activate(parliament, &combined);
     let owners = iroha_data_model::runtime::lifecycle_binding_owners;
     assert_eq!(post_scoped.services_profile, post_combined.services_profile);
     assert_eq!(owners(&post_scoped), owners(&post_combined));
+    let spartan_scoped = activate(spartan, &post_scoped);
+    assert_eq!(
+        owners(&spartan_scoped),
+        owners(&activate(spartan, &post_combined))
+    );
+    let spartan_lifecycle = activate(spartan, &post_lifecycle);
     let selections = [
         catalog.lifecycle.clone(),
-        combined.clone(),
-        with_parliament(&catalog.lifecycle),
+        combined,
+        post_lifecycle,
         post_scoped,
+        spartan_lifecycle,
+        spartan_scoped,
     ];
     let mut source = String::from(
         "// Generated from the release catalog by regenerate_merged_lifecycle_supported_pairs.\n\
-         // Each services/lifecycle pair pins its optional Parliament binding owner.\n\
-         // Changing these exact pairs requires requalification of activation and continuation.\n\
+         // Rows pin services, lifecycle implementation, Parliament owner and Spartan owner.\n\
+         type LifecyclePair = ([u8; 32], [u8; 32], Option<[u8; 32]>, Option<[u8; 32]>);\n\
          #[rustfmt::skip]\n\
-         const SUPPORTED_LIFECYCLE_PAIRS: [([u8; 32], [u8; 32], Option<[u8; 32]>); 4] = [\n",
+         const SUPPORTED_LIFECYCLE_PAIRS: &[LifecyclePair] = &[\n",
     );
     for selection in &selections {
-        let (owner, parliament) = owners(selection).expect("one lifecycle bundle");
+        let owners = owners(selection).expect("complete lifecycle binding groups");
         assert_eq!(
-            parliament,
+            owners.parliament,
             catalog.parliament_binding_owner(selection.services_profile)
         );
+        if let Some(spartan) = owners.spartan {
+            assert_eq!(
+                catalog.spartan_predecessors[&owners.lifecycle].implementation,
+                spartan
+            );
+        }
         source.push_str(&format!(
-            "    ({:?}, {:?}, {:?}),\n",
+            "    ({:?}, {:?}, {:?}, {:?}),\n",
             selection.services_profile.0,
-            owner.0,
-            parliament.map(|id| id.0)
+            owners.lifecycle.0,
+            owners.parliament.map(|id| id.0),
+            owners.spartan.map(|id| id.0)
         ));
     }
     source.push_str("];\n");

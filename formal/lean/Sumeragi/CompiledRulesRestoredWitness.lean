@@ -13,8 +13,10 @@ and restarts; keys 1, 2 and 3 run `run_witness` from the fresh entry.
   index 4 (`d = 5`), and the Prepare and the Timeout were released after the record holding
   their reservations was acknowledged (`driverInterface`, which gives `summary`).
 * **The restart** (`entryR`, `Entry.restored` nested over `Entry.fresh`): `enter_height` on the
-  restore branch from a stale signer state, then `restore_round` on `rR`, the fields of `xR`
-  that `restore_round`'s generated program reads (`recOf`). It resumes at view 1 (the TC's view
+  restore branch from a stale signer state, where the compiled `take_restore` returns key 0's
+  record `recordR` (`foundR`), which names `xR` (`slotsR`), then `restore_round` on `rR`, the
+  fields of `xR` that `restore_round`'s generated program reads (`EntryCases.recOf`), with the
+  signals the compiled entry passes (`signals_eq`). It resumes at view 1 (the TC's view
   plus one), installs the lock of view 0, rebuilds the Timeout of view 0 through the compiled
   `build_timeout`, and does not re-sign the Prepare of view 0, whose view is not the resumed
   view (`start_eq`). The same record's restored lock, timeout reservation, cache insertions and
@@ -42,22 +44,9 @@ open SigningRefinement (View)
 
 /-! ## The record `restore_round` reads -/
 
-/-- The fields of a `SafetyRecord` that `restore_round`'s generated program reads
-(`CompiledRestoreView.Rec`): the proposal's view, the Prepare reservation (`view`,
-`block_hash`, `result`, as a `Value` the way `VoteAuthentication.project` reads a vote) and its
-signature, the recorded timeout (`view`, `high_pqc`), the lock, and the high TC's view. -/
-def recOf (r : SafetyRecord) : Rec where
-  proposal := r.proposal.map (·.view)
-  prepare := r.prepare.map fun v =>
-    ⟨v.view, ⟨VoteAuthentication.byteIdentity v.blockHash.toList,
-      VoteAuthentication.byteIdentity v.result.toList⟩⟩
-  signature := r.prepareSignature
-  timeout := r.timeout.map fun t => (t.view.toFin, t.highPqc.map fun q => candOf (toQC q))
-  lock := r.lock.map fun q => candOf (toQC q)
-  highTc := r.highTc.map (·.view)
-
-/-- `restore_round`'s reading of `xR`. -/
-def rR : Rec := recOf xR
+/-- `restore_round`'s reading of `xR`: the compiled projection `EntryCases.recOf` (the fields of
+the generated `Rec` read from the generated `SafetyRecord`). -/
+def rR : Rec := EntryCases.recOf xR
 
 /-- It is the signed Prepare reservation of view 0 for `x`, the timeout of view 0 carrying the
 lock of view 0 for `x`, that lock, and the TC of view 0. -/
@@ -153,10 +142,49 @@ theorem start_eq : start = sR := by
   rw [start, s, RestoredViewInvariant.restoredEntry_eq _ _ _ _ _ _ _ _ _ _ _ _ (reads_signalsOf _ _) rfl rfl rfl]
   rfl
 
-/-- **The restored entry**, after the pre-crash run from the fresh entry. -/
-theorem entryR : Entry B D (RestartSigning.lost raw 5) 5 start :=
-  Entry.restored entry raw preRun 5 R rR s true true false (some 0) 0 σpre uncheckedCommit ctx ctx 0 0 sign
-    summary (reads_signalsOf _ _) (images_imageOf _ _ _) rfl rfl rfl
+/-! ### The compiled entry on the restore branch -/
+
+/-- The record identity in key 0's slot: height 5. -/
+def recordR : CompiledEnter.Record := ⟨5, 0⟩
+
+/-- Key 0 holds it. -/
+def keyR : CompiledEnter.Key := ⟨0, true, 0, false, some recordR⟩
+
+/-- The restart's entry inputs: `CompiledRulesWitness.inputs` with key 0's slot holding `recordR`,
+which matches the tip. -/
+def inputsR : CompiledEnter.Inputs :=
+  {inputs with
+    probe := ⟨[keyR], [], fun _ => none, none, fun _ _ _ _ => false⟩
+    matchesTip := fun _ => true}
+
+/-- `restore_round`'s record reads are those of the witness (`signalsOf rR controls`). -/
+def envR : CompiledEnter.Recovery Unit :=
+  ⟨fun _ => s, fun _ => 0, fun _ _ rx => (rx, [])⟩
+
+/-- **The compiled `take_restore` returns key 0's record.** -/
+theorem foundR : (CompiledEnter.taken inputsR cfg 5).2.2 = some recordR := by decide
+
+/-- The signals the compiled entry passes are the witness's. -/
+theorem signals_eq : EntryCases.entrySignals inputsR cfg 5 envR recordR = s := by
+  decide
+
+/-- Key 0's slot names `xR`, which the compiled `decode` returned. -/
+theorem slotsR : ∀ k ∈ inputsR.probe.rawKeys, ∀ r, k.restore = some r → EntryCases.Slot (fun _ => xR) r := by
+  intro k mk r hr
+  simp only [inputsR, List.mem_singleton] at mk
+  subst mk
+  cases hr
+  exact ⟨⟨chkAll, _, _, _, 0, xR_decodes⟩, rfl⟩
+
+/-- **The restored entry**, after the pre-crash run from the fresh entry: the record the compiled
+`take_restore` returned (`foundR`) names `xR` (`slotsR`), whose tip check is the compiled
+`record_matches_tip` (`tipR`). -/
+theorem entryR : Entry B D (RestartSigning.lost raw 5) 5 start := by
+  have e := Entry.restored entry raw preRun 5 R inputsR cfg 5 envR recordR foundR coreR (fun _ => xR) slotsR
+    tipR.symm rinR.setting true true false (some 0) 0 σpre uncheckedCommit ctx ctx 0 0 sign summary
+    (by rw [signals_eq]; exact reads_signalsOf _ _) (images_imageOf _ _ _)
+  rw [signals_eq] at e
+  exact e
 
 theorem entryR' : Entry B D (RestartSigning.lost raw 5) 5 sR := start_eq ▸ entryR
 

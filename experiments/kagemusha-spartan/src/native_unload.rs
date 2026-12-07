@@ -135,6 +135,34 @@ impl NativeEngine {
         }
         Ok(Some((wallet, claim.destinations.account)))
     }
+
+    /// Read the public payout terms of an exact canonical Unload claim original without its
+    /// proofs: `(digest, nullifier, amount, destinations)`, where the claim digest, nullifier and
+    /// face amount are the values [`Self::verify_unload_claim`] returns for the same bytes.
+    ///
+    /// DATA for read-side projections such as an asset movement index, never payout authority: a
+    /// reader matches these terms against the World's insert-only payout record, which the ledger
+    /// writes only after verifying the claim.
+    ///
+    /// # Errors
+    /// Refuses a non-canonical frame or statement, a statement of another kind, a zero nullifier
+    /// or a face amount outside `u128`. Each check is one `verify_unload_claim` also applies, so
+    /// every claim it accepts passes.
+    pub fn unload_payout_terms(
+        bytes: &[u8],
+    ) -> Result<([u8; 32], [u8; 32], u128, UnloadDestinations)> {
+        let claim = Claim::decode_original(bytes).map_err(claim_error)?;
+        let statement = fields::<26>(&claim.statement)?;
+        if statement[16] != Fp::from(6) || statement[17] == Fp::ZERO {
+            return Err(Error::AuthorityMismatch("Unload statement kind/nullifier"));
+        }
+        Ok((
+            crate::payment::byte_digest(u64::from_le_bytes(*b"kgwuclm1"), bytes).to_repr(),
+            statement[17].to_repr(),
+            amount(statement[19])?,
+            claim.destinations,
+        ))
+    }
 }
 
 /// Payout terms exposed only after the full proof pair and originals authenticate.

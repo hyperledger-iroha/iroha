@@ -518,8 +518,11 @@ committed block once into a local index, so a page costs the same at any chain l
   transactions add an `OFFLINE_LOAD` row (payer to reserve) when the immutable issuance record
   names the transaction, and an `OFFLINE_UNLOAD` row (reserve to the unloading account) or an
   `OFFLINE_FEE` row (reserve to the fee beneficiary) when the immutable payout record names it.
-  A quoted online charge is its own `OFFLINE_CHARGE` row after the leg it belongs to: payer to the
-  charge beneficiary for a Load, reserve to the charge beneficiary for an Unload. An Unload whose
+  A top-level Spartan Unload (`iroha.kagemusha.spartan.unload.v1`) settles through the same
+  payout record and adds the same rows as an original-family Unload; Spartan program installation
+  and Activate move no value. A quoted online charge is its own `OFFLINE_CHARGE` row after the
+  leg it belongs to: payer to the charge beneficiary for a Load, reserve to the charge beneficiary
+  for an Unload. An Unload whose
   whole value is its charge has only its `OFFLINE_CHARGE` row, and a retry that finds an earlier
   payout moved nothing and has no row. Amounts are the registered atomic units at the registered
   scale.

@@ -267,3 +267,80 @@ fn four_validators_activate_the_anonymous_ballot_family_through_parliament() -> 
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "T4 requires four disposable validators and the signed candidate-only genesis"]
+fn candidate_genesis_alone_cannot_admit_a_runtime_vote_or_schedule_an_addition() -> Result<()> {
+    use iroha_data_model::{
+        governance::anonymous_ballot::{
+            AnonymousRuntimeUpgradeRequestV1, CreateAnonymousRuntimeUpgradeAttemptV1,
+            ParliamentCandidateTestingPolicyV1, authenticate_parliament_candidate_genesis_v1,
+        },
+        runtime::lifecycle::RuntimeUpgradeActionV1,
+    };
+
+    let context = "parliament_candidate_only_t4";
+    let (network, runtime) = sandbox::start_network_blocking_or_skip(
+        anonymous_ballot::genesis(builder(context)?)?,
+        context,
+    )?
+    .ok_or_else(|| eyre!("candidate-only control requires real localhost sockets"))?;
+    runtime.block_on(network.ensure_blocks(1))?;
+    ensure!(network.validators().len() == 4, "four validators required");
+    let (_, original) =
+        authenticate_parliament_candidate_genesis_v1(&network.genesis().0, &network.network_id())?;
+    let original = original.ok_or_else(|| eyre!("signed genesis omitted candidate testing"))?;
+    ensure!(
+        original.policy() == &ParliamentCandidateTestingPolicyV1::CANDIDATE_V1,
+        "signed genesis selected another policy"
+    );
+    let parameter = original.policy().to_custom_parameter()?;
+    let before = harness::runtime_view(&network.peers()[0])?;
+    let client = network.client();
+    let height = harness::tip(&client)? + LEAD_BLOCKS;
+    let draft = harness::draft_on_every_validator(
+        &network,
+        harness::PARLIAMENT_ANONYMOUS,
+        height,
+        [0x37; 32],
+    )?;
+
+    // Submit the genuine source-bound creator against the release's own draft. A diagnostic
+    // about funding, signing, notice or proposal policy would prove nothing about installation.
+    let refusal = harness::submit_applied(
+        &client,
+        CreateAnonymousRuntimeUpgradeAttemptV1 {
+            request: AnonymousRuntimeUpgradeRequestV1::Initial {
+                action: RuntimeUpgradeActionV1::Schedule(draft.change_set),
+                provenance: Vec::new(),
+            },
+        }
+        .into(),
+    )
+    .expect_err("a candidate genesis cannot authorize an unbound instruction");
+    let reason = format!("{refusal:?}");
+    ensure!(
+        reason.contains(CreateAnonymousRuntimeUpgradeAttemptV1::WIRE_ID)
+            && (reason.contains("definition_inactive")
+                || reason.contains("DefinitionInactive")
+                || reason.contains("No active interface answers wire ID")),
+        "unexpected refusal for the unselected candidate creator: {reason}"
+    );
+    harness::carry_to_height(
+        &network,
+        &client,
+        height + 1,
+        "candidate-only negative control",
+    )?;
+    for peer in network.validators() {
+        let view = harness::runtime_view(peer)?;
+        let parameters = peer.client().client().get_parameters()?;
+        ensure!(
+            parameters.custom().get(parameter.id()) == Some(&parameter)
+                && view.selection_id_hex == before.selection_id_hex
+                && view.records.is_empty(),
+            "candidate-only policy changed the founded selection or recorded a schedule"
+        );
+    }
+    Ok(())
+}

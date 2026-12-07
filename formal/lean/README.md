@@ -471,7 +471,7 @@ site has a verdict with a class and its Lean theorems in
 `formal/lean/Sumeragi`. A verdict that rests on a MIR shape (that two
 lengths are the same vector's, that operands are constants, which programs
 read an item) is re-established at each of its sites. The table lists 191
-sites in 665 items read by the 36 reducer programs and 2 sites in 11
+sites in 665 items read by the 39 reducer programs and 2 sites in 11
 `iroha_core` items read by the node translators, and no site is without a
 verdict. After that work:
 

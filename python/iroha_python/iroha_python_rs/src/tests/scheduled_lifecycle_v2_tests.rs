@@ -306,11 +306,15 @@ seiyaku LifecycleObservation {
 }
 
 #[test]
-fn lifecycle_v2_merged_and_parliament_selections_authenticate_registration_and_continuation() {
+fn lifecycle_v2_merged_parliament_and_spartan_authenticate_registration_and_continuation() {
     let selections = activation::merged_selections_for_testing();
     assert_eq!(selections[0], selections[1]);
-    let bootstrapped = activation::with_parliament_for_testing(&selections[0]);
-    for selection in selections.into_iter().chain([bootstrapped]) {
+    let bootstrapped = activation::activate_for_testing(
+        "iroha.governance.parliament.anonymous.v1",
+        &selections[0],
+    );
+    let spartan = activation::activate_for_testing("iroha.kagemusha.spartan.v1", &bootstrapped);
+    for selection in selections.into_iter().chain([bootstrapped, spartan]) {
         // The production builders derive each selection above. Runtime installation is
         // explicit fixture setup; every following contract call, witness and QC is real.
         let f = V2Fixture::with_runtime(false, false, false, None, Some(&selection));

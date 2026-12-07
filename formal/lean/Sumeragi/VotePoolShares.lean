@@ -3,37 +3,33 @@ import Sumeragi.CompiledRules
 
 /-! # The share premises of `FormationReentry.Step`, from compiled calls and the run
 
-`CompiledRules.FormedQc` derives vote-pool custody from a `FormationReentry.Reentry` chain.
-Three premises of its steps were statements about the Rust: `own.fresh : FreshLogged x i`,
-`own.kept : RetainedLogged x i` and `remote.verified : Remote x v`. In a `FormedQc` the log is
-the derived one, `x.log = voteLog C H B.dom B.sigs`.
+`CompiledRules.FormedQc` derives vote-pool custody from a chain of derived steps
+(`VotePoolShares.CReentry`, stated in `CompiledRules` §4a with `OwnKey`, `logged_of_event`,
+`issued_logged`, `RetainedSignature`, `Step.own'`, `Reentry.ownCommit'` and `Step.remote'`). In a
+`FormedQc` the log is the derived one, `x.log = voteLog C H B.dom B.sigs`.
+`FormationReentry.Step.own` has one signer-side premise, `logged`: the issued signature is
+logged for the call's fields under the key at its member index.
 
-* **Logged from the history** (`logged_of_event`). Under the derived log, a signature is logged
-  for fields `g` under the key at member index `m` as soon as the honest key's history has
-  `g`'s event at some index `u` and `B.sigs key u` is that signature.
-* **FreshLogged** (`fresh_trim`). `FreshLogged` quantifies over every signature the signer
-  primitives *could* return to the call, for both execution flags. Only the returned vote's
-  signature is ever used: `trim i v` restricts the primitives to that signature, and
-  `recordVote_trim` proves `record_vote` returns the same result on the trimmed input. The
-  trimmed input satisfies `FreshLogged` exactly when the issued signature is logged.
-* **RetainedLogged for a Prepare** (`kept_trim`). On a Prepare cache hit `record_vote` returns
-  the retained signature itself (`retained_issued`), so `RetainedLogged` is again the issued
-  signature being logged.
-* **RetainedLogged for a Commit is refuted** (`retained_commit_refuted`). The Commit branch of
+* **Logged from the history** (`logged_of_event`, `issued_logged`). Under the derived log, a
+  signature is logged for fields `g` under the key at member index `m` as soon as the honest
+  key's history has `g`'s event at some index `u` and `B.sigs key u` is that signature.
+* **Only the issued signature matters** (`recordVote_trim`, `fresh_trim`, `kept_trim`).
+  `FreshLogged` quantifies over every signature the signer primitives *could* return to the
+  call, for both execution flags; `trim i v` restricts them to the issued signature, and
+  `record_vote` returns the same result on the trimmed input. This is why `Step.own` asks only
+  for the issued signature (`FormationReentry.issuedLogged'` derives it from `FreshLogged` and
+  `RetainedLogged'`).
+* **`RetainedLogged` for a Commit is refuted** (`retained_commit_refuted`). The Commit branch of
   `record_vote` never reads the retained signature, but `retained i` still reads the Prepare
-  reservation, which matches a Commit's candidate in the ordinary run (the node prepared the
-  block it commits). Under the derived log `RetainedLogged` then asks that the *Prepare*
-  signature be the signature of a *Commit* event. `RetainedLogged'` (guarded by the Prepare
-  phase), `issuedSignature'`, `issuedLogged'` and `ownCast'` are the interface fix for package
-  `join`; `own_inv'` shows the custody step still goes through. Under the current interface a
-  Commit cast is discharged by `Reentry.ownCommit'`, which uses that `Step.keep` does not
-  constrain `State.record` (finding in the report).
+  reservation, which matches a Commit's candidate in the ordinary run. Under the derived log
+  `RetainedLogged` then asks that the *Prepare* signature be the signature of a *Commit* event.
+  `Step.own` no longer takes `RetainedLogged`, and an own Commit cast is a single plain
+  `Step.own` (`Reentry.ownCommit'`).
 * **The event of the issued vote** (`written_event`, `prepare_written`, `commit_written`,
   `released_event`). The stretch that calls `record_vote` writes the vote's event at its own
-  index when it writes a new reservation or a Commit; otherwise the vote's event is earlier and
-  is found by `follows`'s release clause (`entry_released`).
-* **Derived constructors**: `FormationReentry.Step.own'`, `Step.ownPrepare'`,
-  `Reentry.ownCommit'`, `Step.remote'`; the chain `CReentry` of derived steps and
+  index when it writes a new reservation or a Commit; otherwise (a Prepare cache hit) the vote's
+  event is earlier and is found by `follows`'s release clause (`entry_released`).
+* **Derived constructors**: `FormationReentry.Step.ownPrepare'`, `callRemote`, and
   `CompiledRules.FormedQc.ofCompiled`.
 
 Hypothesis classes as in the report: [obs] an input or result of one compiled call, [fault]
@@ -44,7 +40,7 @@ open CompiledSigningProgram (RecordInput RecordResult OwnVote VoteData Phase rec
   persistImage prepareStep PrepareInput PrepCall castEffects)
 open CompiledSigning (runPrepareCast prepareFromRecord commitCallee commitData appendAt)
 open CompiledSigningTrace (voteEvent prepareEvent)
-open CompiledViewInvariant (VState extend Neutral fresh_follows follows')
+open CompiledViewInvariant (VState extend Neutral follows')
 open CompiledRules (Base Entry ETrace EStep voteLog fields_unique FormedQc)
 open FormationReentry (Context Logged FreshLogged RetainedLogged Step Reentry State dataFields ownShare
   admission Own Counted Remote Call Inv)
@@ -55,30 +51,7 @@ open CompiledJustify (Digests QcSound)
 
 variable {C : Committee} {H : History C}
 
-/-! ## 1. A signing of the history is logged -/
-
-theorem voteEvent_eq (v : OwnVote) : voteEvent v = event (dataFields v.data) := by
-  obtain ⟨⟨phase, _, _, _, _⟩, _, _⟩ := v
-  cases phase <;> rfl
-
-/-- **Logged from the history.** Under the derived log, the committee key at index `m` signed
-`g` with signature `sig` if that key is honest, `g` is in the domain and has a byte preimage,
-the key's history has `g`'s event at index `u`, and `B.sigs key u = sig`. -/
-theorem logged_of_event {B : Base C H} (x : Context C B.dom) (log : x.log = voteLog C H B.dom B.sigs)
-    {m key u sig : Nat} {g : VotePool.Fields} (slot : C.members[m]? = some key) (honest : C.Honest key)
-    (dm : B.dom.matches g) (bytes : ∃ f, project f = g) (ev : H.events key u = event g)
-    (signed : B.sigs key u = sig) : Logged x m g sig := by
-  obtain ⟨f, rfl⟩ := bytes
-  have hc : C.Honest key ∧ ∃ f', B.dom.matches (project f') ∧ event (project f') = H.events key u :=
-    ⟨honest, f, dm, ev.symm⟩
-  have spec := Classical.choose_spec hc.2
-  refine ⟨key, slot, u, Classical.choose hc.2, ?_, ?_⟩
-  · rw [log]
-    unfold voteLog
-    rw [@dif_pos _ (Classical.propDecidable _) hc, signed]
-  · rw [fields_unique spec.1 dm (spec.2.trans ev)]
-
-/-! ## 2. Only the issued signature matters -/
+/-! ## 1. Only the issued signature matters -/
 
 /-- The call with both signer primitives answering the issued signature. -/
 def trim (i : RecordInput) (v : OwnVote) : RecordInput :=
@@ -150,45 +123,7 @@ theorem kept_trim {d : Domain} (x : Context C d) (i : RecordInput) {v : OwnVote}
   rw [retained_issued i issued phase r]
   exact logged
 
-/-- A Commit vote's signature is the one the Commit signer returned. -/
-theorem commit_vote (i : RecordInput) {v : OwnVote} (issued : (recordVote i).vote = some v)
-    (phase : i.data.phase = .commit) : i.signCommit i.slot i.data = some v.signature := by
-  unfold recordVote at issued
-  have other : (Phase.commit == Phase.prepare) = false := rfl
-  simp only [phase, other, Bool.false_eq_true, if_false] at issued
-  split at issued
-  · next reply =>
-    simp only [Option.some.injEq] at issued
-    rw [← issued]
-    cases o : i.signCommit i.slot i.data with
-    | none => simp [o] at reply
-    | some y => rfl
-  · cases issued
-
-/-! ## 3. The receiver's key, and the issued signature logged -/
-
-/-- The receiver's own key at one `record_vote` call. -/
-structure OwnKey (B : Base C H) (i : RecordInput) (key : Nat) : Prop where
-  /-- [obs] The selected signing key is the committee key at the call's member index
-  (`select_keys`; the signer slot and the member index agree). -/
-  slot : C.members[i.memberIndex.toNat]? = some key
-  /-- [fault] The receiver is honest. -/
-  honest : C.Honest key
-  /-- [obs] The call's vote fields are the projection of the bytes it signs (`vote_preimage`). -/
-  bytes : ∃ f, project f = dataFields i.data
-
-/-- **The issued signature is logged** once the key's history has the issued vote's event at
-an index `u` whose signature (`B.sigs key u`) is the issued one. -/
-theorem issued_logged {B : Base C H} {x : Context C B.dom} (log : x.log = voteLog C H B.dom B.sigs)
-    (i : RecordInput) {v : OwnVote} (issued : (recordVote i).vote = some v)
-    (domain : i.data.instanceId = B.dom.instanceId ∧ i.data.epoch = B.dom.epoch ∧ i.data.height = B.dom.height)
-    {key u : Nat} (own : OwnKey B i key) (ev : H.events key u = voteEvent v) (signed : B.sigs key u = v.signature) :
-    Logged x i.memberIndex.toNat (dataFields i.data) v.signature := by
-  obtain ⟨data, _, _⟩ := CompiledSigning.recordStep i issued
-  refine logged_of_event x log own.slot own.honest domain own.bytes ?_ signed
-  rw [ev, voteEvent_eq, data]
-
-/-! ## 4. The Commit phase -/
+/-! ## 2. The Commit phase under the old interface -/
 
 /-- **`RetainedLogged` is refuted** for a call whose record retains a signature `sig` (for a
 Commit call: the Prepare signature of the reservation the Commit's candidate matches) unless
@@ -205,81 +140,7 @@ theorem retained_commit_refuted {B : Base C H} (x : Context C B.dom) (log : x.lo
   rw [same] at ev
   exact distinct key u ev.symm signed.symm
 
-/-- **The proposed interface** (for package `join`): the retained signature is read only by a
-Prepare call, so only a Prepare call owes it. -/
-def RetainedLogged' {d : Domain} (x : Context C d) (i : RecordInput) : Prop :=
-  i.data.phase = .prepare → RetainedLogged x i
-
-theorem retainedLogged'_of {d : Domain} {x : Context C d} {i : RecordInput} (kept : RetainedLogged x i) :
-    RetainedLogged' x i := fun _ => kept
-
-theorem retainedLogged'_commit {d : Domain} (x : Context C d) {i : RecordInput}
-    (phase : i.data.phase = .commit) : RetainedLogged' x i := by
-  intro p
-  rw [phase] at p
-  cases p
-
-/-- `FormationReentry.issuedSignature` with the retained case guarded by the Prepare phase. -/
-theorem issuedSignature' (i : RecordInput) {v : OwnVote} (issued : (recordVote i).vote = some v) :
-    (i.data.phase = .prepare ∧ retained i = some v.signature) ∨
-      (∃ b, i.signPrepare i.slot i.data b (admission i) = some v.signature) ∨
-      i.signCommit i.slot i.data = some v.signature := by
-  cases hp : i.data.phase with
-  | commit => exact .inr (.inr (commit_vote i issued hp))
-  | prepare =>
-    rcases FormationReentry.issuedSignature i issued with r | p | m
-    · exact .inl ⟨rfl, r⟩
-    · exact .inr (.inl p)
-    · exact .inr (.inr m)
-
-theorem issuedLogged' {d : Domain} (x : Context C d) (i : RecordInput) {v : OwnVote}
-    (issued : (recordVote i).vote = some v) (fresh : FreshLogged x i) (kept : RetainedLogged' x i) :
-    Logged x i.memberIndex.toNat (dataFields i.data) v.signature := by
-  rcases issuedSignature' i issued with ⟨p, r⟩ | ⟨b, s⟩ | m
-  · exact kept p _ r
-  · exact fresh.1 b _ s
-  · exact fresh.2 _ m
-
-/-- `FormationReentry.ownCast` with `RetainedLogged'`. -/
-theorem ownCast' {d : Domain} (x : Context C d) (i : RecordInput) {v : OwnVote}
-    (issued : (recordVote i).vote = some v) (fresh : FreshLogged x i) (kept : RetainedLogged' x i)
-    (domain : i.data.instanceId = d.instanceId ∧ i.data.epoch = d.epoch ∧ i.data.height = d.height) :
-    castEffects (recordVote i) = (recordVote i).effects ++ [.route v, .pool v] ∧ Own x (ownShare v) := by
-  obtain ⟨data, index, _⟩ := CompiledSigning.recordStep i issued
-  have logged := issuedLogged' x i issued fresh kept
-  refine ⟨CompiledSigning.castOrder _ issued, ?_, ?_⟩
-  · show (dataFields v.data).instanceId = d.instanceId ∧ (dataFields v.data).epoch = d.epoch ∧
-      (dataFields v.data).height = d.height
-    rw [data]
-    exact domain
-  · show Logged x v.memberIndex.toNat (dataFields v.data) v.signature
-    rw [data, index]
-    exact logged
-
-/-- With `RetainedLogged'` in place of `RetainedLogged`, an own step still preserves custody
-(the `own` case of `FormationReentry.Step.inv`). -/
-theorem own_inv' {n : Nat} {d : Domain} {x : Context C d} {s t : State} (i : RecordInput) (v : OwnVote)
-    (issued : (recordVote i).vote = some v)
-    (domain : i.data.instanceId = d.instanceId ∧ i.data.epoch = d.epoch ∧ i.data.height = d.height)
-    (fresh : FreshLogged x i) (kept : RetainedLogged' x i)
-    (height : t.site.height = s.site.height) (pool : t.pool = put n s.pool (ownShare v)) (hold : Inv n x s) :
-    Inv n x t := by
-  refine ⟨by rw [height]; exact hold.1, fun current => ?_⟩
-  rw [pool]
-  exact VotePool.putCustody (hold.2 (height.symm.trans current)) (.inr (ownCast' x i issued fresh kept domain).2)
-
-/-- The call with the record cleared. -/
-def clear (i : RecordInput) : RecordInput := {i with safety := none}
-
-/-- A Commit call returns the same vote on the cleared record, and the cleared record. -/
-theorem recordVote_clear (i : RecordInput) (phase : i.data.phase = .commit) :
-    recordVote (clear i) = {recordVote i with safety := none} := by
-  have other : (Phase.commit == Phase.prepare) = false := rfl
-  unfold recordVote
-  by_cases reply : (i.signCommit i.slot i.data).isSome = true <;>
-    simp [clear, phase, other, reply]
-
-/-! ## 5. The event of the issued vote in the run -/
+/-! ## 3. The event of the issued vote in the run -/
 
 /-- The input of the `record_vote` call inside a Prepare stretch (`runPrepareCast`): the
 reservation and cleared or kept signature from `try_prepare`, persisted, and the Prepare data of
@@ -371,12 +232,16 @@ theorem entry_released {B : Base C H} {D : Digests H} {base : Nat → Event} {cu
     (e : Entry B D base cut s₀) {h : Nat → Event} {n : Nat} {s : VState} {rel : List (Event × Nat)}
     (tr : ETrace B D base cut s₀ h n s rel) : ∀ y k, (y, k) ∈ rel → ∃ u ≤ k, h u = y := by
   cases e with
-  | fresh i c t other σ noneDue => exact (fresh_follows i c t other σ noneDue tr.vtrace).2.2.1
-  | restored pre raw preRun d R r sig same topo conflict key other σ₀ call before after slot member sign sum
-      reads images agree signs entered =>
+  | fresh i c t other σ none =>
+    exact (follows' CompiledRules.idle_follows (CompiledRules.unrestored_matches i c t other σ none)
+      (CompiledRules.unrestored_inv i c t other σ none) tr.vtrace).2.2.1
+  | restored pre raw preRun d R i c t env record found core denote slots tipLink setting same topo conflict key
+      other σ₀ call before after slot member sign sum reads images =>
     have pr := CompiledRules.traced_sound pre.sound.1 pre.sound.2 preRun
     exact (RestoredViewInvariant.entered_restored_follows same topo conflict key other σ₀ call before after slot
-      member sign pr.1 sum reads images agree signs entered tr.vtrace).2.2.1
+      member sign pr.1 sum reads images (EntryCases.entrySignals_matches env found)
+      (EntryCases.entrySignals_signer env found) (EntryCases.entrySignals_oldView i c t env record)
+      tr.vtrace).2.2.1
   | general _ _ _ initial entry inv₀ _ => exact (follows' initial entry inv₀ tr.vtrace).2.2.1
 
 /-- **[obs] link** The run releases vote `v` at index `k`: an evidenced trace from a compiled
@@ -410,24 +275,7 @@ theorem prepare_releases {controls : PrepareInput} {base : RecordInput} {out : R
   rw [run_cast run link, issued]
   exact List.mem_singleton_self _
 
-/-! ## 6. Derived constructors -/
-
-/-- **`Step.own` for a Prepare call**, from the issued vote's event in the key's history and
-its signature. `FreshLogged` and `RetainedLogged` hold for the trimmed call (`fresh_trim`,
-`kept_trim`), which `record_vote` answers exactly as the actual call (`recordVote_trim`). -/
-theorem _root_.Sumeragi.FormationReentry.Step.own' {n : Nat} {B : Base C H} {x : Context C B.dom}
-    (log : x.log = voteLog C H B.dom B.sigs) {s t : State} (i : RecordInput) (v : OwnVote)
-    (issued : (recordVote i).vote = some v) (phase : i.data.phase = .prepare)
-    (record : s.record = i.safety) (recorded : t.record = (recordVote i).safety)
-    (signer : s.signer = some i.memberIndex.toNat) (keepsSigner : t.signer = s.signer)
-    (domain : i.data.instanceId = B.dom.instanceId ∧ i.data.epoch = B.dom.epoch ∧ i.data.height = B.dom.height)
-    (height : t.site.height = s.site.height) (pool : t.pool = put n s.pool (ownShare v))
-    {key u : Nat} (own : OwnKey B i key) (ev : H.events key u = voteEvent v) (signed : B.sigs key u = v.signature) :
-    Step n x s t := by
-  have logged := issued_logged log i issued domain own ev signed
-  have same := recordVote_trim i issued
-  exact .own (trim i v) v (by rw [same]; exact issued) record (by rw [same]; exact recorded) signer keepsSigner
-    domain (fresh_trim x i v logged) (kept_trim x i issued phase logged) height pool
+/-! ## 4. Derived constructors -/
 
 /-- **`Step.own` for a fresh Prepare stretch**, from compiled-call results and observations
 only: `try_prepare`'s calls, the `record_vote` input inside the stretch (`link`), its result,
@@ -446,41 +294,9 @@ theorem _root_.Sumeragi.FormationReentry.Step.ownPrepare' {n : Nat} {B : Base C 
     {key m : Nat} (own : OwnKey B i key)
     (written : H.events key m = prepareEvent (base.safety.bind (·.prepare)) c)
     (signed : B.sigs key m = v.signature) : Step n x s t := by
-  obtain ⟨ev, phase⟩ := prepare_written calls link issued fresh
-  exact FormationReentry.Step.own' log i v issued phase record recorded signer keepsSigner domain height pool own
+  obtain ⟨ev, _⟩ := prepare_written calls link issued fresh
+  exact FormationReentry.Step.own' log i v issued record recorded signer keepsSigner domain height pool own
     (written.trans ev) signed
-
-/-- **An own Commit cast under the current interface.** The Commit branch of `record_vote`
-never reads the retained signature; the call on the cleared record (`clear`) issues the same
-vote with no retained signature, and `Step.keep`, which does not constrain `State.record`,
-moves the record field to and from the cleared one. -/
-theorem _root_.Sumeragi.FormationReentry.Reentry.ownCommit' {n : Nat} {B : Base C H} {x : Context C B.dom}
-    (log : x.log = voteLog C H B.dom B.sigs) {s t : State} (i : RecordInput) (v : OwnVote)
-    (issued : (recordVote i).vote = some v) (phase : i.data.phase = .commit)
-    (signer : s.signer = some i.memberIndex.toNat) (keepsSigner : t.signer = s.signer)
-    (domain : i.data.instanceId = B.dom.instanceId ∧ i.data.epoch = B.dom.epoch ∧ i.data.height = B.dom.height)
-    (height : t.site.height = s.site.height) (pool : t.pool = put n s.pool (ownShare v))
-    {key u : Nat} (own : OwnKey B i key) (ev : H.events key u = voteEvent v) (signed : B.sigs key u = v.signature) :
-    Reentry n x s t := by
-  have logged := issued_logged log i issued domain own ev signed
-  have cleared : recordVote (clear (trim i v)) = {recordVote i with safety := none} := by
-    rw [recordVote_clear (trim i v) phase, recordVote_trim i issued]
-  have toCleared : Step n x s {s with record := none} := .keep (fun _ _ _ _ slot => slot) rfl rfl
-  have fromCleared : Step n x {t with record := none} t := .keep (fun _ _ _ _ slot => slot) rfl rfl
-  have own : Step n x {s with record := none} {t with record := none} :=
-    .own (clear (trim i v)) v (by rw [cleared]; exact issued) rfl (by rw [cleared]) signer keepsSigner domain
-      (fresh_trim x i v logged) (fun _ r => nomatch r) height pool
-  exact .step toCleared (.step own (.single fromCleared))
-
-/-- **`Step.remote` from the compiled `on_vote`** (`CompiledOnVote.remote`). -/
-theorem _root_.Sumeragi.FormationReentry.Step.remote' {n : Nat} {c : Committee} {d : Domain}
-    {x : Context c d} {s t : State} (core : ReceiveVote.Core) (v : Vote)
-    (inserted : CompiledOnVoteProgram.reachesInsert (CompiledPoolProgram.verifyVote x.config) core
-      x.config.committee.length v = true)
-    (atHeight : core.height = d.height) (observed : CompiledOnVote.Observed x core v)
-    (height : t.site.height = s.site.height) (signer : t.signer = s.signer) (pool : t.pool = put n s.pool v) :
-    Step n x s t :=
-  .remote v (CompiledOnVote.remote x core v inserted atHeight observed) height signer pool
 
 /-- `Call.insert` of a share the compiled `on_vote` passes to `pool_insert`. -/
 theorem callRemote {n : Nat} {c : Committee} {d : Domain} {x : Context c d} {pool : VotePool.Pool}
@@ -495,68 +311,16 @@ theorem callRemote {n : Nat} {c : Committee} {d : Domain} {x : Context c d} {poo
     (formed : (VotePool.insert n agg raise site pool vote).2 = some qc) : Call n x pool agg vote qc :=
   .insert site raise (CompiledOnVote.counted x core vote inserted atHeight observed) reentered formed
 
-/-! ## 7. Chains of derived steps and the derived `FormedQc` builder -/
+/-! ## 5. The derived `FormedQc` builder -/
 
-/-- One derived step. Its premises are compiled-call results, observations, the fault model,
-and the issued vote's event in the history (`ev`, derived by `written_event`,
-`prepare_written`, `commit_written` or `released_event` from the run). -/
-inductive CStep (n : Nat) (B : Base C H) (x : Context C B.dom) : State → State → Prop where
-  | keep {s t : State} (sub : ∀ k w i v, t.pool k w i = some v → s.pool k w i = some v)
-      (height : t.site.height = s.site.height) (signer : t.signer = s.signer) : CStep n B x s t
-  | ownPrepare {s t : State} (i : RecordInput) (v : OwnVote) (issued : (recordVote i).vote = some v)
-      (phase : i.data.phase = .prepare) (record : s.record = i.safety) (recorded : t.record = (recordVote i).safety)
-      (signer : s.signer = some i.memberIndex.toNat) (keepsSigner : t.signer = s.signer)
-      (domain : i.data.instanceId = B.dom.instanceId ∧ i.data.epoch = B.dom.epoch ∧ i.data.height = B.dom.height)
-      (height : t.site.height = s.site.height) (pool : t.pool = put n s.pool (ownShare v))
-      {key u : Nat} (own : OwnKey B i key) (ev : H.events key u = voteEvent v)
-      (signed : B.sigs key u = v.signature) : CStep n B x s t
-  | ownCommit {s t : State} (i : RecordInput) (v : OwnVote) (issued : (recordVote i).vote = some v)
-      (phase : i.data.phase = .commit)
-      (signer : s.signer = some i.memberIndex.toNat) (keepsSigner : t.signer = s.signer)
-      (domain : i.data.instanceId = B.dom.instanceId ∧ i.data.epoch = B.dom.epoch ∧ i.data.height = B.dom.height)
-      (height : t.site.height = s.site.height) (pool : t.pool = put n s.pool (ownShare v))
-      {key u : Nat} (own : OwnKey B i key) (ev : H.events key u = voteEvent v)
-      (signed : B.sigs key u = v.signature) : CStep n B x s t
-  | remote {s t : State} (core : ReceiveVote.Core) (v : Vote)
-      (inserted : CompiledOnVoteProgram.reachesInsert (CompiledPoolProgram.verifyVote x.config) core
-        x.config.committee.length v = true)
-      (atHeight : core.height = B.dom.height) (observed : CompiledOnVote.Observed x core v)
-      (height : t.site.height = s.site.height) (signer : t.signer = s.signer) (pool : t.pool = put n s.pool v) :
-      CStep n B x s t
-  | later {s t : State} (beyond : B.dom.height.toNat < t.site.height.toNat) : CStep n B x s t
-
-/-- A finite chain of derived steps. -/
-inductive CReentry (n : Nat) (B : Base C H) (x : Context C B.dom) : State → State → Prop where
-  | refl (s : State) : CReentry n B x s s
-  | step {s t u : State} (first : CStep n B x s t) (rest : CReentry n B x t u) : CReentry n B x s u
-
-theorem CStep.reentry {n : Nat} {B : Base C H} {x : Context C B.dom} (log : x.log = voteLog C H B.dom B.sigs)
-    {s t : State} (st : CStep n B x s t) : Reentry n x s t := by
-  cases st with
-  | keep sub height signer => exact .single (.keep sub height signer)
-  | ownPrepare i v issued phase record recorded signer keepsSigner domain height pool own ev signed =>
-    exact .single (FormationReentry.Step.own' log i v issued phase record recorded signer keepsSigner domain height
-      pool own ev signed)
-  | ownCommit i v issued phase signer keepsSigner domain height pool own ev signed =>
-    exact FormationReentry.Reentry.ownCommit' log i v issued phase signer keepsSigner domain height pool own ev signed
-  | remote core v inserted atHeight observed height signer pool =>
-    exact .single (FormationReentry.Step.remote' core v inserted atHeight observed height signer pool)
-  | later beyond => exact .single (.later beyond)
-
-theorem CReentry.reentry {n : Nat} {B : Base C H} {x : Context C B.dom} (log : x.log = voteLog C H B.dom B.sigs)
-    {s t : State} (run : CReentry n B x s t) : Reentry n x s t := by
-  induction run with
-  | refl s => exact .refl s
-  | step first _ ih => exact (first.reentry log).trans ih
-
-/-- **The derived `FormedQc` builder.** `CompiledRules.FormedQc.mk` with its `steps` premise a
-chain of derived steps. -/
+/-- **The derived `FormedQc` builder**: `CompiledRules.FormedQc.mk`, whose `steps` premise is a
+chain of derived steps (`CReentry`). -/
 theorem _root_.Sumeragi.CompiledRules.FormedQc.ofCompiled {B : Base C H} {q : VotePool.QC}
     (x : Context C B.dom) (log : x.log = voteLog C H B.dom B.sigs)
     (origin : VoteOrigin.HonestOrigin C B.dom x.backend x.log x.reached)
     (start : State) (fresh : start.pool = VotePool.empty) (entered : start.site.height = B.dom.height)
     (s : State) (steps : CReentry C.members.length B x start s) (current : s.site.height = B.dom.height)
     (agg : VotePool.Aggregate) (vote : Vote) (call : Call C.members.length x s.pool agg vote q) : FormedQc B q :=
-  .mk x log origin start fresh entered s (steps.reentry log) current agg vote call
+  .mk x log origin start fresh entered s steps current agg vote call
 
 end Sumeragi.VotePoolShares

@@ -92,3 +92,9 @@ Core checks this implementation against its compiled composition when producing 
 witness. The Python verifier checks the services profile, lifecycle bundle and Parliament owner
 against the corresponding compiled identities. The two original single-owner combinations
 remain valid for their historical cuts.
+
+After Parliament enacts Spartan and all validators activate it, the wallet ledger and the
+three Spartan instructions share a third native owner. Core checks the compiled successor
+of the original ledger bundle, its services profile, and all four interface bindings.
+The Python verifier pins the complete owner combination and authenticates each cut against
+the same selection throughout a trigger's registration and continuation witness.

@@ -39,7 +39,9 @@ repository Rust not derived here. O: the observation itself.
 * `held`, `current` R: pool custody and the formation height at the call.
 * `FreshLogged` R (signer primitive returns are logged signings by the key at
   the member index); `RetainedLogged` R (the reused signature was such a
-  signing), replaced by `RestoredSignature` R for restored records.
+  signing), replaced by `RestoredSignature` R for restored records. Together
+  they give `FormationReentry.Step.own`'s single premise, that the issued
+  signature is logged (`FormationReentry.issuedLogged'`).
 * `record`, `signer`, `domain` R: record_vote reads the Core's record, signing
   identity and current instance, epoch and height.
 * `raised`, `consumed` R: the stage callback and the certificate consumer are
@@ -87,13 +89,14 @@ theorem ownFormation (x : Context c d) (origin : VoteOrigin.HonestOrigin c d x.b
     ∃ f : Formation h d, f.ctx = x ∧ f.pool = s.pool ∧ f.vote = ownShare v ∧ f.qc = qc ∧ Own x f.vote ∧
       Step c.members.length x s
         {s with record := (recordVote i).safety, pool := put c.members.length s.pool (ownShare v)} := by
-  have own := (ownCast x i issued fresh kept domain).2
+  have logged := issuedLogged' x i issued fresh (retainedLogged'_of kept)
+  have own := (ownCast x i issued logged domain).2
   rw [CompiledPool.insert_eq held] at formed
   have premise := insertReentered (s := {s with record := (recordVote i).safety}) raise current held
     (.inr own) raised
   exact ⟨⟨x, origin, recorded, s.pool, held, agg, ownShare v, qc,
     .insert s.site (liftAt raise {s with record := (recordVote i).safety}) (.inr own) premise formed⟩,
-    rfl, rfl, rfl, rfl, own, .own i v issued record rfl signer rfl domain fresh kept rfl rfl⟩
+    rfl, rfl, rfl, rfl, own, .own i v issued record rfl signer rfl domain logged rfl rfl⟩
 
 /-- The state-level `pool_insert` tail (`FormationReentry.formAfter`) forms the
 compiled `pool_insert`'s certificate and hands it to the consumer, at the
@@ -370,6 +373,10 @@ theorem kept : RetainedLogged ctx input := by
   intro sig hit
   simp [CompiledSigningProgram.retained, input] at hit
 
+/-- The issued signature is logged (`issuedLogged'`): `Step.own`'s premise. -/
+theorem logged : Logged ctx input.memberIndex.toNat (dataFields input.data) own.signature :=
+  issuedLogged' ctx input issued fresh (retainedLogged'_of kept)
+
 def site0 : Site := {height := 9, view := 0, stage := 2, mine := some 0, proxy := 0, high := none}
 
 /-- Keys 1 and 2's verified Commit X shares: one short of the quorum of 3. -/
@@ -418,10 +425,10 @@ theorem refused : (CompiledPoolProgram.insert (fun n => CompiledPoolProgram.form
   exact ⟨by decide +kernel, rfl⟩
 
 theorem castStep : Reentry 4 ctx before afterCast :=
-  .single (.own input own issued rfl rfl rfl rfl ⟨rfl, rfl, rfl⟩ fresh kept rfl rfl)
+  .single (.own input own issued rfl rfl rfl rfl ⟨rfl, rfl, rfl⟩ logged rfl rfl)
 
 theorem held3 : Custody 4 pool3 (Counted ctx) :=
-  VotePool.putCustody held2 (.inr ((ownCast ctx input issued fresh kept ⟨rfl, rfl, rfl⟩).2))
+  VotePool.putCustody held2 (.inr ((ownCast ctx input issued logged ⟨rfl, rfl, rfl⟩).2))
 
 /-- The slot vector of (view 0, Commit) in the pool. -/
 def rows : List (List (Option Vote)) := [[some (share fx 0), some (share fx 1), some (share fx 2), none]]
@@ -497,7 +504,8 @@ theorem innerForms : (CompiledPoolProgram.insert (fun n => CompiledPoolProgram.f
   decide +kernel
 
 theorem commitChain : Reentry 4 ctx bumped (commitCast bumped) := by
-  refine castReentry rfl rfl ⟨rfl, rfl, rfl⟩ fresh kept ?_ ?_
+  refine castReentry rfl rfl ⟨rfl, rfl, rfl⟩ (fun _ hv => issuedLogged' ctx input hv fresh (retainedLogged'_of kept))
+    ?_ ?_
   · intro v hv spread
     rw [issued] at hv
     obtain rfl := Option.some.inj hv
