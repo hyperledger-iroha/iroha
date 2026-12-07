@@ -43,8 +43,9 @@ pub(super) struct PhaseRun {
     /// Whether the driver may repeat this collection: it is a failed active Commit collection,
     /// and every leg that failed in it fell short of three verified votes only by members that
     /// answered the uniform phase rejection. No failed leg returned a typed admission refusal or
-    /// any other error. Each leg's failure is classified before the leg fan-out selects one
-    /// error and discards the others.
+    /// any other error, and no leg worker failed to start or panicked. Each leg's failure, and
+    /// each joined window's worker failures, are noted before the leg fan-out selects one error
+    /// and discards the others.
     pub(super) repeatable: bool,
 }
 
@@ -362,7 +363,8 @@ fn run_with_evidence(
     pass: PhasePass,
     evidence: &PrivateSettlementLegEvidence,
 ) -> PhaseRun {
-    // Set by any leg of a Commit collection that failed other than by a refused shortfall.
+    // Set by any leg of a Commit collection that failed other than by a refused shortfall, and
+    // by the leg fan-out for any leg worker that could not start or panicked.
     let unexplained = AtomicBool::new(false);
     let result = collect_phase(
         client,
@@ -373,8 +375,8 @@ fn run_with_evidence(
         evidence,
         &unexplained,
     );
-    // The selected error must qualify too: it can come from no leg, such as a leg worker that
-    // could not start or a bundle check after every leg completed.
+    // The selected error must qualify too: it can come from no leg, such as a bundle check
+    // after every leg completed.
     let repeatable = phase == COMMIT
         && pass != PhasePass::Probe
         && !unexplained.into_inner()
@@ -588,7 +590,8 @@ fn collect_phase(
         // bound replies and one verified Commit QC), without repair, vote or handoff: that
         // leg's own Commit window may have closed while a sibling's is still open, and another
         // authorized coordinator's partial handoff may have left its QC with fewer than three
-        // members. A first start reads no committee before certifying.
+        // members. A first start skips that wallet recovery probe; its restart-safe collector
+        // still reads committee custody before it asks for votes.
         let continuing =
             pass == PhasePass::Repeat || (!read_only && continues_waiting_round(journal, COMMIT));
         let certify = |leg: usize| -> eyre::Result<Option<PrivateSettlementPhaseCertificateV1>> {
@@ -633,18 +636,21 @@ fn collect_phase(
         };
         // The registered barrier is final. Each committee votes Commit on its own leg; the
         // legs overlap within the bounded leg fan-out and all join before any is used. Each
-        // leg's failure is classified here, before the fan-out selects one error.
-        let recovered = collect_private_settlement_leg_results_v1(legs, |leg| {
-            let outcome = certify(leg);
-            if outcome
-                .as_ref()
-                .is_err_and(|error| !refused_commit_shortfall(error))
-            {
-                unexplained.store(true, Ordering::Relaxed);
-            }
-            outcome
-        })
-        .map_err(PrivateSettlementError::from_protocol)?;
+        // leg's failure is classified here, and the fan-out notes a leg worker that could not
+        // start or panicked, before the fan-out selects one error: such a worker never returns
+        // to this classification, and an earlier leg's error can decide before it is examined.
+        let recovered =
+            collect_private_settlement_leg_results_observed_v1(legs, unexplained, |leg| {
+                let outcome = certify(leg);
+                if outcome
+                    .as_ref()
+                    .is_err_and(|error| !refused_commit_shortfall(error))
+                {
+                    unexplained.store(true, Ordering::Relaxed);
+                }
+                outcome
+            })
+            .map_err(PrivateSettlementError::from_protocol)?;
         // Only a read-only probe leaves a leg pending; every leg it accepted stays kept.
         let Some(certificates) = recovered else {
             return Ok(None);

@@ -65,7 +65,10 @@ use iroha_torii_shared::private_settlement_api::{
     validate_private_settlement_auditor_identity_v1,
     validate_private_settlement_committee_proof_response_v1,
 };
-use leg_fanout::{collect_private_settlement_leg_results_v1, collect_private_settlement_legs_v1};
+use leg_fanout::{
+    collect_private_settlement_leg_results_observed_v1, collect_private_settlement_leg_results_v1,
+    collect_private_settlement_legs_v1,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum decoded HTTP response size for private-settlement certificate and carrier reads.
