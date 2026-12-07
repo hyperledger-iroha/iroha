@@ -3530,6 +3530,93 @@ class LeakageStorageSchemaV2Tests(unittest.TestCase):
             + [row for row in rows if row[0] == "merge_artifact"][1:],
         )
 
+    def test_storage_patterns_accept_only_written_names(self) -> None:
+        h = "0123456789abcdef" * 4
+        n = f"{7:020}"
+        matchers: dict[tuple[str, str], list[Any]] = {}
+        for component, root, pattern, *_rest in MODULE.LEAKAGE_STORAGE_COMPONENTS:
+            matchers.setdefault((component, root), []).append(
+                MODULE._leakage_storage_pattern_regex(pattern)
+            )
+
+        def classify(root: str, path: str) -> list[str]:
+            return [
+                component
+                for (component, candidate), patterns in matchers.items()
+                if candidate == root and any(pattern.fullmatch(path) for pattern in patterns)
+            ]
+
+        services = (
+            "pdp-provider",
+            "potr-receipts",
+            "proof-outcome-forwarder",
+            "repair-transaction-forwarder",
+            "orderbook-transaction-forwarder",
+            "reserve-transaction-forwarder",
+            "appeal-finance-transaction-forwarder",
+        )
+        accepted = [
+            ("tiered_state_cold", f"{n}/manifest/a.json", "tiered_state_cold_manifest_chunk"),
+            ("tiered_state_cold", f"{n}/manifest/0f.json", "tiered_state_cold_manifest_chunk"),
+            ("tiered_state_cold", f"{n}/manifest/fff.json", "tiered_state_cold_manifest_chunk"),
+            ("tiered_state_cold", f"{n}/accounts/7-{h}.bin", "tiered_state_cold_payload"),
+            (
+                "tiered_state_cold",
+                f"{n}/private_settlement_receipts/0-{h}.bin",
+                "tiered_state_cold_payload",
+            ),
+            (
+                "kura",
+                "private-settlement-sidecars-v1/.inventory/0",
+                "private_settlement_sidecar_inventory",
+            ),
+            ("snapshot", "checkpoints/40-1700000000000/snapshot.sig", "snapshot_checkpoint"),
+        ] + [
+            ("sorafs_storage", f"{service}/{service}-state.lock", "sorafs_service_state_lock")
+            for service in services
+        ]
+        for root, path, component in accepted:
+            with self.subTest(path=path):
+                self.assertEqual(classify(root, path), [component])
+        self.assertTrue(MODULE._leakage_tiered_payload_order_holds(f"{n}/accounts/7-{h}.bin"))
+        # Plausible names no writer produces.
+        for root, path in (
+            ("tiered_state_cold", f"{n}/manifest/abcd.json"),
+            ("tiered_state_cold", f"{n}/manifest/A.json"),
+            ("tiered_state_cold", f"{n}/manifest/.json"),
+            ("sorafs_storage", "potr-receipts/pdp-provider-state.lock"),
+            ("sorafs_storage", "unknown-service/unknown-service-state.lock"),
+            ("sorafs_storage", "potr-receipts/potr-receipts-state.lock.tmp"),
+            ("tiered_state_cold", f"{n}/world_accounts/7-{h}.bin"),
+            ("tiered_state_cold", f"{n}/accounts/07-{h}.bin"),
+            ("tiered_state_cold", "99999999999999999999/manifest.json"),
+            ("kura", "private-settlement-sidecars-v1/.inventory/01"),
+            ("kura", "private-settlement-sidecars-v1/.inventory/18446744073709551616"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(classify(root, path), [])
+        self.assertFalse(MODULE._leakage_tiered_payload_order_holds(f"{n}/accounts/8-{h}.bin"))
+        source = self.HARNESS.read_text(encoding="utf-8")
+        segments = source[source.index("const LEAKAGE_TIERED_SEGMENT_DIRS") :]
+        segments = segments[: segments.index("];")]
+        self.assertEqual(
+            tuple(re.findall(r'"([a-z_0-9]+)"', segments)), MODULE.LEAKAGE_TIERED_SEGMENT_DIRS
+        )
+        self.assertIn("const LEAKAGE_TIERED_MANIFEST_CHUNK_MAX_DIGITS: usize = 3;", source)
+
+        def add(name: str, path: str) -> Any:
+            return lambda peer, files: files + [("tiered_state_cold", path, name, b"x")]
+
+        height = f"{3:020}"
+        self.assert_rejected(
+            "does not classify",
+            files_hook=add("tiered_state_cold_manifest_chunk", f"{height}/manifest/abcd.json"),
+        )
+        self.assert_rejected(
+            "does not classify",
+            files_hook=add("tiered_state_cold_payload", f"{height}/accounts/9-{h}.bin"),
+        )
+
     def test_storage_inventory_requires_a_complete_pointed_snapshot(self) -> None:
         self.assert_rejected(
             "snapshot store is incomplete",

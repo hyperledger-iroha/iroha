@@ -2569,10 +2569,12 @@ impl LeakageStorageRequirementV2 {
 /// One declared kind of file below one storage root.
 ///
 /// `pattern` is a `/`-separated path relative to the root whose segments may contain the
-/// tokens `{hex64}` (64 lowercase hex digits), `{hex}` (one or more), `{dec20}` (20
-/// decimal digits), `{dec}` (one or more) and `{label}` (one or more of `[a-z0-9_-]`). A
-/// pattern starting with `@file` names a file root itself (`@file`) or its companion
-/// (`@file` and the companion suffix).
+/// tokens `{hex64}` (64 lowercase hex digits), `{chunkhex}` (one to
+/// [`LEAKAGE_TIERED_MANIFEST_CHUNK_MAX_DIGITS`] lowercase hex digits), `{dec20}` (20 decimal
+/// digits of a `u64`), `{dec}` (a `u64` in canonical decimal, without leading zeros) and
+/// `{segment}` (one of [`LEAKAGE_TIERED_SEGMENT_DIRS`]). Every token holds only values its
+/// writer produces. A pattern starting with `@file` names a file root itself (`@file`) or
+/// its companion (`@file` and the companion suffix).
 #[derive(Debug)]
 struct LeakageStorageComponentV2 {
     id: &'static str,
@@ -2902,7 +2904,7 @@ const LEAKAGE_STORAGE_COMPONENTS_V2: &[LeakageStorageComponentV2] = {
         leakage_storage_component(
             "tiered_state_cold_manifest_chunk",
             "tiered_state_cold",
-            "{dec20}/manifest/{hex}.json",
+            "{dec20}/manifest/{chunkhex}.json",
             Kura,
             Content,
             Optional,
@@ -2910,7 +2912,7 @@ const LEAKAGE_STORAGE_COMPONENTS_V2: &[LeakageStorageComponentV2] = {
         leakage_storage_component(
             "tiered_state_cold_payload",
             "tiered_state_cold",
-            "{dec20}/{label}/{dec}-{hex64}.bin",
+            "{dec20}/{segment}/{dec}-{hex64}.bin",
             Kura,
             Content,
             Optional,
@@ -2931,10 +2933,65 @@ const LEAKAGE_STORAGE_COMPONENTS_V2: &[LeakageStorageComponentV2] = {
             Content,
             Optional,
         ),
+        // Each SoraFS checkpoint store locks `<service>/<service>-state.lock` below the
+        // storage data directory: the directories at `crates/sorafs_node/src/lib.rs:5820,
+        // 5862,5878,5902,5928,5957` and `crates/iroha_torii/src/lib.rs:35504`, the lock names
+        // at `crates/sorafs_node/src/{pdp_provider.rs:55,potr.rs:43,
+        // proof_outcome_forwarder.rs:47,repair_transaction_forwarder.rs:51,
+        // orderbook_transaction_forwarder.rs:49,reserve_transaction_forwarder.rs:55,
+        // appeal_finance_transaction_forwarder.rs:55}`.
         leakage_storage_component(
             "sorafs_service_state_lock",
             "sorafs_storage",
-            "{label}/{label}-state.lock",
+            "pdp-provider/pdp-provider-state.lock",
+            Kura,
+            Marker,
+            Optional,
+        ),
+        leakage_storage_component(
+            "sorafs_service_state_lock",
+            "sorafs_storage",
+            "potr-receipts/potr-receipts-state.lock",
+            Kura,
+            Marker,
+            Optional,
+        ),
+        leakage_storage_component(
+            "sorafs_service_state_lock",
+            "sorafs_storage",
+            "proof-outcome-forwarder/proof-outcome-forwarder-state.lock",
+            Kura,
+            Marker,
+            Optional,
+        ),
+        leakage_storage_component(
+            "sorafs_service_state_lock",
+            "sorafs_storage",
+            "repair-transaction-forwarder/repair-transaction-forwarder-state.lock",
+            Kura,
+            Marker,
+            Optional,
+        ),
+        leakage_storage_component(
+            "sorafs_service_state_lock",
+            "sorafs_storage",
+            "orderbook-transaction-forwarder/orderbook-transaction-forwarder-state.lock",
+            Kura,
+            Marker,
+            Optional,
+        ),
+        leakage_storage_component(
+            "sorafs_service_state_lock",
+            "sorafs_storage",
+            "reserve-transaction-forwarder/reserve-transaction-forwarder-state.lock",
+            Kura,
+            Marker,
+            Optional,
+        ),
+        leakage_storage_component(
+            "sorafs_service_state_lock",
+            "sorafs_storage",
+            "appeal-finance-transaction-forwarder/appeal-finance-transaction-forwarder-state.lock",
             Kura,
             Marker,
             Optional,
@@ -3404,13 +3461,111 @@ fn leakage_canonical_storage_path(working_dir: &Path, path: &Path) -> Result<Pat
     Ok(canonical)
 }
 
-fn leakage_storage_token_matches(token: &[u8], byte: u8) -> Option<bool> {
+/// Most hex digits of a tiered manifest chunk name (`MANIFEST_CHUNK_MAX_DIGITS`,
+/// `crates/iroha_core/src/state/tiered.rs:47`; the name is `manifest_chunk_prefix`, :2748).
+const LEAKAGE_TIERED_MANIFEST_CHUNK_MAX_DIGITS: usize = 3;
+
+/// Directory names of the tiered-state segments, in the order of `tiered_segment_table!`
+/// (`crates/iroha_core/src/state/tiered.rs:4429`). A cold payload lives at
+/// `<snapshot>/<segment directory>/<written snapshot>-<key hash>.bin` (`relative_payload_path`,
+/// :4722).
+const LEAKAGE_TIERED_SEGMENT_DIRS: &[&str] = &[
+    "domains",
+    "accounts",
+    "account_rekey_records",
+    "account_recovery_policies",
+    "account_recovery_requests",
+    "asset_definitions",
+    "asset_definition_alias_bindings",
+    "assets",
+    "asset_metadata",
+    "axt_policies",
+    "axt_handle_counters",
+    "axt_asset_incarnations",
+    "asset_definition_direct_homes",
+    "axt_replay_ledger",
+    "axt_spend_nonce_ledger",
+    "axt_source_transfer_replay_ledger",
+    "axt_handle_budget_ledger",
+    "nfts",
+    "rwas",
+    "roles",
+    "account_permissions",
+    "account_roles",
+    "tx_sequences",
+    "verifying_keys",
+    "runtime_change_sets",
+    "privacy_protocol_policies",
+    "privacy_pgc_accounts",
+    "privacy_pgc_pool_invariants",
+    "privacy_nullifiers",
+    "privacy_commitments",
+    "privacy_roots",
+    "privacy_root_heads",
+    "kagemusha_wallet_ledger",
+    "private_settlement_governance",
+    "private_settlement_pools",
+    "private_settlement_roots",
+    "private_settlement_nullifiers",
+    "private_settlement_outputs",
+    "private_settlement_staged_locks",
+    "private_settlement_receipts",
+    "private_settlement_aborts",
+    "proofs",
+    "proof_tags",
+    "proofs_by_tag",
+    "contract_manifests",
+    "contract_code",
+    "contract_code_uploads",
+    "contract_code_upload_chunks",
+    "contract_instances",
+    "contract_subject_bindings",
+    "contract_alias_bindings",
+    "smart_contract_state",
+    "zk_assets",
+    "elections",
+    "ministry_agenda_proposals",
+    "governance_proposals",
+    "governance_referenda",
+    "governance_locks",
+    "governance_slashes",
+    "parliament_attempts",
+    "tle_key_sessions",
+    "tle_key_session_rosters",
+    "tle_key_session_lifecycles",
+    "tle_active_key_session",
+    "timed_ovn_evidence",
+    "validator_committee_transitions",
+    "global_beacon_dkg",
+    "global_beacon_key_sessions",
+    "global_beacon_active_session",
+    "global_beacon_latest_pulse",
+    "global_beacon_pulses",
+];
+
+/// Whether `value` is one complete value of a pattern token in its writer's domain, or
+/// `None` for an unknown token.
+fn leakage_storage_token_value_matches(token: &[u8], value: &[u8]) -> Option<bool> {
+    let lower_hex = |byte: &u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte);
+    let decimal_u64 = |digits: &[u8]| {
+        !digits.is_empty()
+            && digits.iter().all(u8::is_ascii_digit)
+            && std::str::from_utf8(digits)
+                .ok()
+                .and_then(|text| text.parse::<u64>().ok())
+                .is_some()
+    };
     Some(match token {
-        b"hex64" | b"hex" => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
-        b"dec20" | b"dec" => byte.is_ascii_digit(),
-        b"label" => {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        b"hex64" => value.len() == 64 && value.iter().all(lower_hex),
+        b"chunkhex" => {
+            (1..=LEAKAGE_TIERED_MANIFEST_CHUNK_MAX_DIGITS).contains(&value.len())
+                && value.iter().all(lower_hex)
         }
+        b"dec20" => value.len() == 20 && decimal_u64(value),
+        b"dec" => decimal_u64(value) && (value == b"0" || value[0] != b'0'),
+        b"segment" => LEAKAGE_TIERED_SEGMENT_DIRS
+            .iter()
+            .any(|name| name.as_bytes() == value),
         _ => return None,
     })
 }
@@ -3428,21 +3583,27 @@ fn leakage_storage_segment_matches(pattern: &[u8], name: &[u8]) -> bool {
     };
     let token = &pattern[1..close];
     let after = &pattern[close + 1..];
-    let mut run = 0;
-    while run < name.len() {
-        match leakage_storage_token_matches(token, name[run]) {
-            Some(true) => run += 1,
-            Some(false) => break,
-            None => return false,
-        }
-    }
-    match token {
-        b"hex64" => run >= 64 && leakage_storage_segment_matches(after, &name[64..]),
-        b"dec20" => run >= 20 && leakage_storage_segment_matches(after, &name[20..]),
-        _ => (1..=run)
-            .rev()
-            .any(|taken| leakage_storage_segment_matches(after, &name[taken..])),
-    }
+    (1..=name.len()).any(|taken| {
+        leakage_storage_token_value_matches(token, &name[..taken]) == Some(true)
+            && leakage_storage_segment_matches(after, &name[taken..])
+    })
+}
+
+/// A reused cold payload keeps the name of the snapshot that wrote it
+/// (`crates/iroha_core/src/state/tiered.rs:672-677`), so its written snapshot can never be
+/// later than the snapshot directory holding it.
+fn ensure_leakage_tiered_payload_snapshot_order(relative_path: &str) -> Result<()> {
+    let mut parts = relative_path.split('/');
+    let snapshot = parts.next().and_then(|text| text.parse::<u64>().ok());
+    let written = parts
+        .nth(1)
+        .and_then(|name| name.split('-').next())
+        .and_then(|text| text.parse::<u64>().ok());
+    ensure!(
+        matches!((snapshot, written), (Some(snapshot), Some(written)) if written <= snapshot),
+        "tiered payload {relative_path} names a snapshot after the one holding it"
+    );
+    Ok(())
 }
 
 fn leakage_storage_pattern_matches(pattern: &str, relative_path: &str) -> bool {
@@ -3475,6 +3636,9 @@ fn classify_leakage_storage_file_v2(
         matches.next().is_none(),
         "storage file {root}:{relative_path} matches more than one declared component"
     );
+    if component.id == "tiered_state_cold_payload" {
+        ensure_leakage_tiered_payload_snapshot_order(relative_path)?;
+    }
     Ok(component)
 }
 
@@ -14455,6 +14619,43 @@ fn leakage_storage_components_are_consistent_and_rooted() {
             group.surface()
         );
     }
+    // Every pattern token has a writer domain.
+    for component in LEAKAGE_STORAGE_COMPONENTS_V2 {
+        for token in component
+            .pattern
+            .split('{')
+            .skip(1)
+            .filter_map(|part| part.split_once('}').map(|(token, _)| token))
+        {
+            assert!(
+                leakage_storage_token_value_matches(token.as_bytes(), b"0").is_some(),
+                "{} uses the unknown token {{{token}}}",
+                component.id
+            );
+        }
+    }
+}
+
+/// The declared segment directories are exactly the tiered writer's, in its order.
+#[test]
+fn leakage_tiered_segment_dirs_follow_the_writer_table() {
+    let source = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/iroha_core/src/state/tiered.rs"),
+    )
+    .unwrap();
+    let table = source
+        .split_once("macro_rules! tiered_segment_table")
+        .unwrap()
+        .1
+        .split_once("\n}\n")
+        .unwrap()
+        .0;
+    let writer = table
+        .lines()
+        .filter_map(|line| line.split('"').nth(1))
+        .collect::<Vec<_>>();
+    assert_eq!(writer, LEAKAGE_TIERED_SEGMENT_DIRS);
+    assert!(source.contains("const MANIFEST_CHUNK_MAX_DIGITS: u8 = 3;"));
 }
 
 #[test]
@@ -14599,7 +14800,22 @@ fn leakage_storage_classifies_the_observed_layout() {
         ),
         (
             "tiered_state_cold",
-            format!("{n}/world_accounts/12-{h}.bin"),
+            format!("{n}/manifest/0f.json"),
+            "tiered_state_cold_manifest_chunk",
+        ),
+        (
+            "tiered_state_cold",
+            format!("{n}/manifest/fff.json"),
+            "tiered_state_cold_manifest_chunk",
+        ),
+        (
+            "tiered_state_cold",
+            format!("{n}/accounts/7-{h}.bin"),
+            "tiered_state_cold_payload",
+        ),
+        (
+            "tiered_state_cold",
+            format!("{n}/private_settlement_receipts/0-{h}.bin"),
             "tiered_state_cold_payload",
         ),
         (
@@ -14615,6 +14831,17 @@ fn leakage_storage_classifies_the_observed_layout() {
         (
             "sorafs_storage",
             "potr-receipts/potr-receipts-state.lock".to_owned(),
+            "sorafs_service_state_lock",
+        ),
+        (
+            "sorafs_storage",
+            "pdp-provider/pdp-provider-state.lock".to_owned(),
+            "sorafs_service_state_lock",
+        ),
+        (
+            "sorafs_storage",
+            "appeal-finance-transaction-forwarder/appeal-finance-transaction-forwarder-state.lock"
+                .to_owned(),
             "sorafs_service_state_lock",
         ),
         (
@@ -14684,6 +14911,40 @@ fn leakage_storage_classifies_the_observed_layout() {
         ("snapshot", format!("generations/{h}/snapshot.data.tmp")),
         ("snapshot", ".snapshot-current-abc".to_owned()),
         ("tiered_state_cold", format!("{n}/manifest.json.tmp")),
+        // Plausible names no writer produces: a chunk prefix wider than the writer's three
+        // digits or in upper case, a service lock in another service's directory or of an
+        // unknown service, a payload of an unknown segment, written after its snapshot or
+        // with a non-canonical index, and numbers outside `u64` or with leading zeros.
+        ("tiered_state_cold", format!("{n}/manifest/abcd.json")),
+        ("tiered_state_cold", format!("{n}/manifest/A.json")),
+        ("tiered_state_cold", format!("{n}/manifest/.json")),
+        (
+            "sorafs_storage",
+            "potr-receipts/pdp-provider-state.lock".to_owned(),
+        ),
+        (
+            "sorafs_storage",
+            "unknown-service/unknown-service-state.lock".to_owned(),
+        ),
+        (
+            "sorafs_storage",
+            "potr-receipts/potr-receipts-state.lock.tmp".to_owned(),
+        ),
+        ("tiered_state_cold", format!("{n}/world_accounts/7-{h}.bin")),
+        ("tiered_state_cold", format!("{n}/accounts/8-{h}.bin")),
+        ("tiered_state_cold", format!("{n}/accounts/07-{h}.bin")),
+        (
+            "tiered_state_cold",
+            "99999999999999999999/manifest.json".to_owned(),
+        ),
+        (
+            "kura",
+            "private-settlement-sidecars-v1/.inventory/01".to_owned(),
+        ),
+        (
+            "kura",
+            "private-settlement-sidecars-v1/.inventory/18446744073709551616".to_owned(),
+        ),
         ("sccp_keeper_key", "other.key".to_owned()),
         ("sumeragi_installation_log", "@file.lock".to_owned()),
         ("unknown_root", "current".to_owned()),

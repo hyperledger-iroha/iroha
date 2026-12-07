@@ -176,9 +176,11 @@ LEAKAGE_STORAGE_GROUP_KINDS: Mapping[str, str] = {
 }
 # The harness's declared validator storage components (`LEAKAGE_STORAGE_COMPONENTS_V2`):
 # id, storage root, path pattern, archive group, class and requirement. Patterns use the
-# tokens {hex64}, {hex}, {dec20}, {dec} and {label}; `@file` names a file root itself and
-# `@file<suffix>` its companion. Each validator's storage inventory is replayed against
-# this table.
+# tokens {hex64} (64 lowercase hex digits), {chunkhex} (one to three lowercase hex digits,
+# the tiered writer's `MANIFEST_CHUNK_MAX_DIGITS`), {dec20} (20 digits of a u64), {dec} (a
+# u64 in canonical decimal) and {segment} (one of LEAKAGE_TIERED_SEGMENT_DIRS); `@file`
+# names a file root itself and `@file<suffix>` its companion. Each validator's storage
+# inventory is replayed against this table.
 LEAKAGE_STORAGE_COMPONENTS: tuple[tuple[str, str, str, str, str, str], ...] = (
     ("kura_store_lock", "kura", ".kura.lock", "kura_artifact", "marker", "optional"),
     ("canonical_block_data", "kura", "blocks/canonical/blocks.data", "merge_artifact", "content", "exported"),
@@ -216,11 +218,17 @@ LEAKAGE_STORAGE_COMPONENTS: tuple[tuple[str, str, str, str, str, str], ...] = (
     ("snapshot_checkpoint", "snapshot", "checkpoints/{dec}-{dec}/snapshot.fast.norito", "snapshot_artifact", "content", "optional"),
     ("snapshot_checkpoint", "snapshot", "checkpoints/{dec}-{dec}/snapshot.merkle.json", "snapshot_artifact", "content", "optional"),
     ("tiered_state_cold_manifest", "tiered_state_cold", "{dec20}/manifest.json", "kura_artifact", "content", "present"),
-    ("tiered_state_cold_manifest_chunk", "tiered_state_cold", "{dec20}/manifest/{hex}.json", "kura_artifact", "content", "optional"),
-    ("tiered_state_cold_payload", "tiered_state_cold", "{dec20}/{label}/{dec}-{hex64}.bin", "kura_artifact", "content", "optional"),
+    ("tiered_state_cold_manifest_chunk", "tiered_state_cold", "{dec20}/manifest/{chunkhex}.json", "kura_artifact", "content", "optional"),
+    ("tiered_state_cold_payload", "tiered_state_cold", "{dec20}/{segment}/{dec}-{hex64}.bin", "kura_artifact", "content", "optional"),
     ("sccp_keeper_key", "sccp_keeper_key", "keeper.key", "kura_artifact", "secret", "optional"),
     ("soracloud_runtime_snapshot", "soracloud_runtime", "runtime_snapshot.json", "kura_artifact", "content", "optional"),
-    ("sorafs_service_state_lock", "sorafs_storage", "{label}/{label}-state.lock", "kura_artifact", "marker", "optional"),
+    ("sorafs_service_state_lock", "sorafs_storage", "pdp-provider/pdp-provider-state.lock", "kura_artifact", "marker", "optional"),
+    ("sorafs_service_state_lock", "sorafs_storage", "potr-receipts/potr-receipts-state.lock", "kura_artifact", "marker", "optional"),
+    ("sorafs_service_state_lock", "sorafs_storage", "proof-outcome-forwarder/proof-outcome-forwarder-state.lock", "kura_artifact", "marker", "optional"),
+    ("sorafs_service_state_lock", "sorafs_storage", "repair-transaction-forwarder/repair-transaction-forwarder-state.lock", "kura_artifact", "marker", "optional"),
+    ("sorafs_service_state_lock", "sorafs_storage", "orderbook-transaction-forwarder/orderbook-transaction-forwarder-state.lock", "kura_artifact", "marker", "optional"),
+    ("sorafs_service_state_lock", "sorafs_storage", "reserve-transaction-forwarder/reserve-transaction-forwarder-state.lock", "kura_artifact", "marker", "optional"),
+    ("sorafs_service_state_lock", "sorafs_storage", "appeal-finance-transaction-forwarder/appeal-finance-transaction-forwarder-state.lock", "kura_artifact", "marker", "optional"),
     ("soranet_ticket_revocations", "soranet_ticket_revocations", "@file", "kura_artifact", "content", "optional"),
     ("soranet_ticket_revocations_lock", "soranet_ticket_revocations", "@file.lock", "kura_artifact", "marker", "optional"),
     ("da_replay_cursor_journal", "da_replay_cache", "replay_cursors.journal", "kura_artifact", "content", "present"),
@@ -256,6 +264,81 @@ LEAKAGE_STORAGE_ROOTS: tuple[tuple[str, str, str], ...] = (
     ("sumeragi_installation_log", "sumeragi.installation_log", "file"),
     ("sumeragi_bodies", "derived:<kura.store_dir>-sumeragi-bodies", "directory"),
     ("sccp_keeper_key", "sccp.keeper.key_dir", "directory"),
+)
+# The harness's tiered-state segment directories (`LEAKAGE_TIERED_SEGMENT_DIRS`, the tiered
+# writer's `tiered_segment_table!`).
+LEAKAGE_TIERED_SEGMENT_DIRS: tuple[str, ...] = (
+    "domains",
+    "accounts",
+    "account_rekey_records",
+    "account_recovery_policies",
+    "account_recovery_requests",
+    "asset_definitions",
+    "asset_definition_alias_bindings",
+    "assets",
+    "asset_metadata",
+    "axt_policies",
+    "axt_handle_counters",
+    "axt_asset_incarnations",
+    "asset_definition_direct_homes",
+    "axt_replay_ledger",
+    "axt_spend_nonce_ledger",
+    "axt_source_transfer_replay_ledger",
+    "axt_handle_budget_ledger",
+    "nfts",
+    "rwas",
+    "roles",
+    "account_permissions",
+    "account_roles",
+    "tx_sequences",
+    "verifying_keys",
+    "runtime_change_sets",
+    "privacy_protocol_policies",
+    "privacy_pgc_accounts",
+    "privacy_pgc_pool_invariants",
+    "privacy_nullifiers",
+    "privacy_commitments",
+    "privacy_roots",
+    "privacy_root_heads",
+    "kagemusha_wallet_ledger",
+    "private_settlement_governance",
+    "private_settlement_pools",
+    "private_settlement_roots",
+    "private_settlement_nullifiers",
+    "private_settlement_outputs",
+    "private_settlement_staged_locks",
+    "private_settlement_receipts",
+    "private_settlement_aborts",
+    "proofs",
+    "proof_tags",
+    "proofs_by_tag",
+    "contract_manifests",
+    "contract_code",
+    "contract_code_uploads",
+    "contract_code_upload_chunks",
+    "contract_instances",
+    "contract_subject_bindings",
+    "contract_alias_bindings",
+    "smart_contract_state",
+    "zk_assets",
+    "elections",
+    "ministry_agenda_proposals",
+    "governance_proposals",
+    "governance_referenda",
+    "governance_locks",
+    "governance_slashes",
+    "parliament_attempts",
+    "tle_key_sessions",
+    "tle_key_session_rosters",
+    "tle_key_session_lifecycles",
+    "tle_active_key_session",
+    "timed_ovn_evidence",
+    "validator_committee_transitions",
+    "global_beacon_dkg",
+    "global_beacon_key_sessions",
+    "global_beacon_active_session",
+    "global_beacon_latest_pulse",
+    "global_beacon_pulses",
 )
 LEAKAGE_SNAPSHOT_GENERATION_FILES = frozenset(
     {
@@ -3645,27 +3728,59 @@ def _leakage_storage_archive_component(relative_path: str, surface: str) -> str:
     return match.group(1)
 
 
-def _leakage_storage_pattern_regex(pattern: str) -> re.Pattern[str]:
-    """Regular expression of one declared storage path pattern."""
+U64_MAX = (1 << 64) - 1
 
-    if pattern.startswith("@"):
-        return re.compile(re.escape(pattern))
-    tokens = {
+
+class _LeakageStoragePattern:
+    """One declared storage path pattern whose tokens hold only their writers' values."""
+
+    _TOKENS = {
         "{hex64}": "[0-9a-f]{64}",
-        "{hex}": "[0-9a-f]+",
+        "{chunkhex}": "[0-9a-f]{1,3}",
         "{dec20}": "[0-9]{20}",
-        "{dec}": "[0-9]+",
-        "{label}": "[a-z0-9_-]+",
+        "{dec}": "(?:0|[1-9][0-9]*)",
+        "{segment}": "(?:"
+        + "|".join(re.escape(name) for name in LEAKAGE_TIERED_SEGMENT_DIRS)
+        + ")",
     }
-    expression = []
-    for part in re.split(r"(\{[a-z0-9]+\})", pattern):
-        if part.startswith("{"):
-            if part not in tokens:
-                raise RunnerError(f"storage pattern {pattern} has an unknown token")
-            expression.append(tokens[part])
-        else:
-            expression.append(re.escape(part))
-    return re.compile("".join(expression))
+
+    def __init__(self, pattern: str) -> None:
+        self.numeric_groups: list[int] = []
+        if pattern.startswith("@"):
+            self.expression = re.compile(re.escape(pattern))
+            return
+        expression = []
+        group = 0
+        for part in re.split(r"(\{[a-z0-9]+\})", pattern):
+            if part.startswith("{"):
+                if part not in self._TOKENS:
+                    raise RunnerError(f"storage pattern {pattern} has an unknown token")
+                group += 1
+                if part in ("{dec20}", "{dec}"):
+                    self.numeric_groups.append(group)
+                expression.append(f"({self._TOKENS[part]})")
+            else:
+                expression.append(re.escape(part))
+        self.expression = re.compile("".join(expression))
+
+    def fullmatch(self, path: str) -> bool:
+        match = self.expression.fullmatch(path)
+        return match is not None and all(
+            int(match.group(group)) <= U64_MAX for group in self.numeric_groups
+        )
+
+
+def _leakage_storage_pattern_regex(pattern: str) -> _LeakageStoragePattern:
+    """Matcher of one declared storage path pattern."""
+
+    return _LeakageStoragePattern(pattern)
+
+
+def _leakage_tiered_payload_order_holds(path: str) -> bool:
+    """A reused cold payload keeps its writing snapshot's name, never a later one."""
+
+    snapshot, _segment, name = path.split("/")
+    return int(name.split("-", 1)[0]) <= int(snapshot)
 
 
 def _validate_leakage_storage_inventories(
@@ -3690,7 +3805,7 @@ def _validate_leakage_storage_inventories(
         raise RunnerError("restricted storage inventory does not cover every validator")
     committee = set(range(VALIDATORS_PER_DATASPACE, expected_peers))
     components: dict[str, tuple[str, str, str]] = {}
-    patterns: list[tuple[str, str, re.Pattern[str]]] = []
+    patterns: list[tuple[str, str, _LeakageStoragePattern]] = []
     for component, root, pattern, group, klass, requirement in LEAKAGE_STORAGE_COMPONENTS:
         if components.setdefault(component, (group, klass, requirement)) != (
             group,
@@ -3786,7 +3901,10 @@ def _validate_leakage_storage_inventories(
                 for candidate, root, expression in patterns
                 if root == file["root"] and expression.fullmatch(file["path"])
             ]
-            if matches != [component]:
+            if matches != [component] or (
+                component == "tiered_state_cold_payload"
+                and not _leakage_tiered_payload_order_holds(file["path"])
+            ):
                 raise RunnerError(f"{file_label} path does not classify as {component}")
             if file["root"] not in present_roots:
                 raise RunnerError(f"{file_label} lies below an absent storage root")
