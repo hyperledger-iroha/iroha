@@ -2125,15 +2125,17 @@ shutdown to have exited and been reaped, within 30 seconds:
   installation log, the Sumeragi body store that `iroha3d` derives from the
   Kura store, and the SCCP keeper key directory. A root the harness cannot
   resolve fails the run.
-- Every file below a root is classified as one declared storage component
+- Every file below a root must match the validator's declared filename
+  grammars, and it is classified as exactly one declared storage component
   with a descriptive id, such as `lane_frame`, `native_context`,
   `private_settlement_sidecar_record`, `snapshot_generation` or
-  `sumeragi_safety_record`. A declaration names only what the validator
-  writes: the seven SoraFS lock files by exact path, tiered manifest chunks
-  with the writer's prefix of at most three lowercase hex digits, cold payload
-  directories from the writer's segment table, and snapshot indexes as
-  canonical integers no later than their snapshot. The run fails on an
-  undeclared file, including a plausible name the validator does not write, a
+  `sumeragi_safety_record`. A declaration follows the names the validator's
+  writers produce: the seven SoraFS lock files by exact path, tiered manifest
+  chunks with the writer's prefix of at most three lowercase hex digits, cold
+  payload directories from the writer's segment table, and snapshot indexes as
+  canonical integers no later than their snapshot. A filename that matches a
+  grammar does not show that the validator wrote the file. The run fails on an
+  undeclared file, including a plausible name no declared grammar admits, a
   symbolic link or other non-regular file, an unreadable file, or a missing
   mandatory component. A component whose requirement is `exported` needs a
   non-empty file on every validator, and sidecar records need one on every
@@ -2150,9 +2152,16 @@ shutdown to have exited and been reaped, within 30 seconds:
   snapshots stay inside the roots. Each file is opened relative to its root,
   one directory at a time, without following links, and must match its
   manifest entry when opened and after it is read. The manifest is taken again
-  after the last read and must be unchanged. Exported bytes are charged, before
-  each file is read, against one budget shared by the whole network: the
-  2 GiB restricted-archive bound less the other restricted sources.
+  after the last read and must be unchanged. Exported storage bytes are
+  charged, before each file is read, against one pre-read budget shared by the
+  whole network: the 2 GiB restricted-archive bound less the restricted
+  sources already held (the carrier block wire and the event, query,
+  telemetry, operator-log, coordinator and atomicity-observation sources). That
+  budget covers exported storage bytes only. The `carrier_shape` record, the
+  per-validator inventory records generated after acquisition and the
+  archive's row framing are outside it. The archive writer enforces the final
+  2 GiB cap after appending each row, so it refuses an oversized archive but
+  does not bound the memory used before that refusal.
 - Block stores and lane frames form the `merge_artifact` group, and the
   snapshot pointer and generations form the `snapshot_artifact` group. Every
   other component is in the `kura_artifact` group, sidecar records included,
@@ -2161,12 +2170,16 @@ shutdown to have exited and been reaped, within 30 seconds:
   the test network commits none.
 - The leakage network alone enables the snapshot writer, through the test
   network's per-peer configuration layer (`snapshot.mode = "read_write"`,
-  `snapshot.create_every_ms = 2000`). Before shutdown the run waits, for at
-  most 300 seconds, until every validator logs a published snapshot at or
-  above the settlement's finalized height; it checks the deadline before each
-  poll and again before accepting a successful one, and never sleeps past it.
-  Each validator's snapshot pointer must name a generation holding exactly the
-  five canonical artifacts.
+  `snapshot.create_every_ms = 2000`). Before shutdown the run waits until
+  every validator logs a published snapshot at or above the settlement's
+  finalized height. Its 300-second deadline is an acceptance deadline, not a
+  hard wall-time limit: the deadline is checked before each poll and again
+  before a successful observation is accepted, so the last acceptable
+  observation is one that completes before the deadline, and each requested
+  sleep is capped at the time that remains. A synchronous log read begun
+  before the deadline, or a late operating-system wakeup, can finish after it,
+  and such an observation is refused. Each validator's snapshot pointer must
+  name a generation holding exactly the five canonical artifacts.
 
 The storage evidence is schema version 2. Version 2 changed group and path
 identity: sidecar records moved from the separate `confidential_da` restricted
@@ -2190,45 +2203,86 @@ booleans. It binds the exported files to the retained rows and rejects any other
 layout.
 
 The restricted archive also holds one `carrier_shape` record
-(`carrier-shape.json`). It gives the bare Norito lengths of the carrier
-transaction, its one instruction, the committee-certified bundle, its manifest
-and authority catalog, and of each leg's delta, encrypted outputs and Prepare
-and Commit certificates, each leg's nullifier and output-commitment slot counts
-and signer counts, and the carrier block's transaction count. The release
-runner requires exactly these fields, version 1 and one leg per participant.
+(`carrier-shape.json`), version 2. It gives the bare Norito lengths of the
+carrier transaction, its one instruction, the committee-certified bundle, its
+manifest and authority catalog, and of each leg's delta, encrypted outputs and
+Prepare and Commit certificates, each leg's nullifier and output-commitment
+slot counts and signer counts, the carrier block's transaction count, and the
+carrier's ordinal among that block's transactions, found from its signed
+transaction entrypoint hash. The release runner requires exactly these fields,
+version 2, one leg per participant and an ordinal below the block's
+transaction count. A version 1 record, which has no ordinal, does not pass.
 
 The audit's paired differential keeps the raw rule: equal public file sets,
 sizes and JSON shapes, and equal lengths for every row of the restricted
 fixed-shape groups. With `--structure-output` it also reports three
 predeclared structural checks, each with its own verdict, and fails if the raw
-rule or any of them fails:
+rule or any of them fails. Before it reports any structural check, each side
+must pass, on its own, the release runner's single-side validation, which the
+audit calls instead of reimplementing it: the side must hold the one canonical
+`carrier_shape` record, valid under the runner's typed layout, and the full set
+of validated per-validator inventory records with their storage groups. Two
+equally malformed or equally incomplete sides therefore fail instead of
+comparing equal.
 
-1. Carrier shape: the two `carrier_shape` records must be equal field by field.
-   The public `block-wire.bin` of each side is read to its field boundaries;
-   the block signature count, the transaction count and every transaction's
-   field and nested field lengths must be equal, and each side's transaction
-   count must equal its record's.
-2. Inventory structure: per validator, the inventory header, roots, component
-   summary and per-component disposition counts must be equal, and so must the
-   multiset of files keyed by root, component, group, class, disposition,
-   relative and peer path template, path length, final-name length and, for
-   empty and withheld files, size. A template keeps every path character
-   except each run of exactly 64 lowercase hexadecimal digits, a digest-named
-   file or directory, which becomes one placeholder; a different digest alone
-   is expected.
+1. Carrier shape: the two validated `carrier_shape` records must be equal field
+   by field. The public `block-wire.bin` of each side is read to its field
+   boundaries: its frame and Norito header, the block signature count, the
+   transaction count and every transaction. Each transaction is decoded one
+   level further against the current signed-transaction layout: the signature
+   and payload structs must hold exactly their fields, the creation time, time
+   to live and nonce must have their fixed widths, every option (time to live,
+   nonce, attachments and multisignatures) must carry a valid tag and, when
+   present, exactly one body, and a field that does not decode fails. Fields
+   the layout leaves opaque at that level (the signature bytes, domain,
+   authority, instructions, fee payment, metadata, attachments and
+   multisignatures) are checked only for their framing and compared by length;
+   no nested semantic type, signer identity or signature is validated. The
+   block signature count, the transaction count and every transaction's field
+   and nested field lengths must be equal on both sides. On each side the
+   record's transaction count must equal the wire's, its ordinal must name a
+   transaction of the block, and that transaction's encoded length must equal
+   the record's `transaction_encoded_bytes`.
+2. Inventory structure: per validator, the inventory header, the roots
+   (compared literally), the component summary and the per-component
+   disposition counts must be equal. Each file's `peer_path` must follow from
+   its root and relative path, and the relative path must match its
+   component's declared grammar. The files must be equal as a multiset keyed by
+   root, component, group, class, disposition, path skeleton, path length,
+   final-name length and, for empty and withheld files, size. The skeleton
+   replaces only the writer-defined 64-hex digest slots of the declared
+   grammar, never text in a root string or elsewhere in a path. When those
+   multisets agree, the equality partition of digest names, that is which
+   slots in which files and directories hold the same name, must also agree up
+   to one consistent renaming over all of the validator's slots. Roles, lengths
+   and multiplicities are kept, and no digest value is compared between runs.
+   The search for that renaming is bounded (10,000 refinement steps), and an
+   undecided search fails.
 3. Settlement-state structure: in every snapshot generation, matched by
    validator and height, the `private_settlement_pools`,
    `private_settlement_outputs`, `private_settlement_staged_locks` and
    `private_settlement_receipts` subtrees are decoded with an explicit schema.
-   Strings compare by UTF-8 length, integers by decimal length, fixed-width
-   byte arrays by element count, lists by count and staged locks by key
-   variant; the row multisets must be equal. An unknown field or lock variant
-   fails, and so does a pair with no generation to compare.
+   Fixed-width fields must hold their canonical absolute width and form:
+   32-byte digests with their one-element wrapper, 96-byte BLS aggregates,
+   checksummed hash literals, 64-digit tree hexes and BLS public-key strings.
+   Variable strings compare by UTF-8 length, integers by decimal length,
+   variable byte lists and lists by count, and staged locks by key variant; the
+   row multisets must be equal. An unknown field or lock variant, or a
+   malformed fixed field, fails even when both sides share it, and so does any
+   validator with no generation to compare. The World must hold exactly
+   today's eight settlement tables (`crates/iroha_core/src/state/tiered.rs:4465-4472`):
+   these four, and `private_settlement_governance`, `private_settlement_roots`,
+   `private_settlement_nullifiers` and `private_settlement_aborts`, whose
+   contents are covered only by the raw rule. A ninth settlement table fails,
+   so a future table gains no coverage by implication.
 
-Every other snapshot subtree, tiered state and every other storage component
-are covered only by the raw rule. A same-side difference neither cancels a
-pair's raw failure nor rules out a smaller systematic signal; any revised
-release criterion must be specified before its runs and reported separately.
+Contents outside the four decoded tables have no additional state-structure
+check; the inventory-structure check still covers their paths and file
+multiplicities. Tiered-state contents and every other storage component's
+contents are covered only by the raw rule. A same-side difference neither
+cancels a pair's raw failure nor rules out a smaller systematic signal; any
+revised release criterion must be specified before its runs and reported
+separately.
 
 The N=3 smoke and cold one-call tests stop and restart every validator, one at a
 time, after finality; the cold one-call test runs each SDK continuation in a
@@ -2333,8 +2387,12 @@ settlement predicate and no loosened quorum threshold:
     below each validator's resolved storage roots, as described above.
 14. After finality, the leakage run read each validator's status once for its
     telemetry record and failed on the typed retryable `status_state_busy`
-    response of defect 10. That read now retries only this response, for at
-    most 120 seconds.
+    response of defect 10. That read now retries only the typed `StateBusy`
+    status refusal, within one 120-second deadline shared by every
+    validator's read. Each request is bounded by the time remaining before
+    that deadline. A local request timeout without an HTTP answer, every other
+    named refusal and every other error propagate at once, and a sustained
+    `StateBusy` refusal fails at the deadline.
 
 Defects 1-4 were found by earlier diagnostic runs and defect 5 by reading.
 Defects 6-8 were found by three fault runs and defects 9-13 by five `left`
@@ -2518,13 +2576,11 @@ lengths of every key, hash string, decimal string and base64 ciphertext were
 equal. The only leaves of different length were such arrays: 32-byte roots,
 nullifiers, output commitments and encrypted-output commitments, ephemeral keys
 and recipients, and 96-byte Prepare and Commit BLS aggregates. Aligned by role
-(receipt, barrier, pool by data space, output by leg and position), no value
-among 14,496 leaves was equal in the two `left` runs and different in the
-`right` run: every value that changed between the pair also changed between the
-two same-side runs. Structurally, a digest that is a deterministic function of a
-secret, with no fresh randomness, would give a secret-dependent snapshot size
-under this rendering; these runs observed none, which does not exclude it. The
-carrier itself carries values of these kinds: each
+(receipt, barrier, pool by data space, output by leg and position), 14,496
+leaves were compared. The three-run comparison found no leaf value stable
+across both left runs alone. Some fixture openings are derived from public
+context, so this comparison does not establish size independence from the
+planted amount or asset. The carrier itself carries values of these kinds: each
 `PrivateSettlementLegReceiptV1` row of the Finalize bundle holds the leg's
 `PrivateSettlementDeltaV1` with `old_root`, `new_root`, `nullifiers`,
 `output_commitments` and `encrypted_outputs` (recipient, ephemeral key,
@@ -2534,6 +2590,36 @@ commitment and ciphertext), and its Prepare and Commit
 4851-4859, 5060-5066 and 5092-5100, and
 `crates/iroha_data_model/src/privacy/credentials.rs:487-501`). These runs do not
 establish that each snapshot leaf equals a carrier value.
+
+Open limitation of the product representation, which predates the harness and
+tooling repairs described here: the state JSON writes every fixed-width privacy
+value as a list of decimal byte values
+(`crates/iroha_data_model/src/json_helpers.rs:203,218`). A nullifier is a
+stable public value derived from the spending secret, with no fresh per-spend
+randomness
+(`crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/relation.rs:1049-1069`),
+so each stored nullifier contributes a number of digits that depends on its
+value. A reader who sees only storage sizes is in scope
+(`specs/private_settlement_threat_model.md:100-114,157-164`). The same nullifier
+is public on the carrier. No extra disclosure of an honest user's amount was
+demonstrated. This document claims neither that this representation discloses a
+private value nor that it does not, and the limitation stays open (APS-T13).
+
+Disclosure of the leakage fixture: its secret openings are not independently
+sampled. The asset-opening salt is fixed by leg ordinal
+(`integration_tests/tests/nexus/atomic_private_settlement_localnet.rs:1337`).
+The funded-note openings (spending authority, rho, blinding and memo digest)
+are derived from the network id, the pool's governance digest and ordinals
+(:1483-1539, used at :1586), and the reimbursement commitment's salt is derived
+from public context (:1723,
+`crates/iroha_data_model/src/nexus/private_settlement.rs:266,1645`); the
+real-process harness selects the private leg at
+`integration_tests/tests/nexus/atomic_private_settlement_real_process_harness.rs:12524`.
+Given that public context, the old root and the nullifiers depend
+deterministically on the selected private input, and the fresh
+output-encryption and capsule randomness does not re-randomize the funded leaf.
+A prospective claim about honest-wallet privacy needs independently sampled
+secret openings. The fixture is unchanged.
 
 An independent review of runs 17 and 18 found harness and tooling gaps, which
 were then repaired in harness and script code alone. The paired audit compared
@@ -2551,11 +2637,17 @@ evidence.
 
 - Leakage harness, N=3, on 2026-12-07, after the review fixes and the repair
   of defect 14: one `left` run (run 22) and one `right` run (run 23) on fresh
-  networks with one rebuilt test executable. Each passed its in-process canary
-  scan of every source class above, with the same inventory counts as runs 17
-  and 18, and the release runner's replay of each network's 16 inventory
-  records and of its carrier shape record passed. The four predeclared results
-  of the pair, each reported on its own:
+  networks with one test executable, a harness rebuild from `447cb721aa` plus
+  the harness repairs, not the measured test executable. Each passed its
+  in-process canary scan of every source class above, with the same inventory
+  counts as runs 17 and 18, and the release runner's replay of each network's
+  16 inventory records and of its carrier shape record passed. The separate
+  Python postchecks of runs 20, 22 and 23 and the Python test suites run for
+  these repairs used a native extension built with plain cargo, not the
+  project's maturin build, and are engineering evidence; the byte-only pair
+  comparison needs no native extension. The pair ran no packet capture, no
+  production wheel qualification and no complete release campaign. The four
+  predeclared results of the pair, each reported on its own:
 
   1. Raw rule: FAILED. `operator.json` had 3,573 and 3,574 bytes, because five
      validators' stdout byte counts crossed 100,000, and 635 restricted rows
@@ -2575,11 +2667,47 @@ evidence.
   one pair cannot rule out a smaller systematic signal. Two earlier runs with
   the same fixes except the repair of defect 14 are not part of the pair: its
   `left` run (run 20) passed, and its `right` run (run 21) stopped before a
-  scan verdict on defect 14.
+  scan verdict on defect 14. These results were produced by the tools at
+  `22775493de` and stand as recorded. The stored records of this pair are
+  version 1 carrier records, so with this revision's tools they fail the
+  single-side validation and the paired structural checks are refused for
+  them.
 
-TODO: run randomized, interleaved repetitions of `left` and `right` networks
-under a release criterion specified before they run. No paired real-process
-leakage differential has passed.
+At this revision no paired real-process leakage differential has passed, and
+the release criterion is unmet.
+
+Open work, not an adopted criterion: a prospective leakage criterion as an
+independent review proposed it. Adopting a release criterion is the owner's
+decision. The proposal:
+
+- Four results, each reported separately: the raw rule, carrier shape,
+  inventory structure and settlement-state structure.
+- Exact length equality only for format-proved fixed fields and frames under
+  equal public parameters: fixed-width digest and signature encodings, fixed
+  output slots and padded envelope classes, fixed-width storage descriptor
+  frames for the same entry identities and count, and fixed-schema event and
+  query projections where the writer guarantees the lengths; that guarantee is
+  established before any other row is added. A carrier transaction's length
+  can be required for matched topology, leg count, instruction and encoding
+  profile. Whole signed blocks, journals, ticket lists, variable-width operator
+  JSON, full decimal snapshots and tiered chunks have no such guarantee.
+- Raw differences kept and reported for every class, with the complete raw
+  length distributions and per-role lengths.
+- A size-only observer pre-registered before the runs, with its features, the
+  public covariates and the allowable effect size.
+- Independently seeded `left`, `right` and same-side networks, randomized
+  within interleaved host and time blocks, with matched route and public
+  workload and recorded block composition.
+- Production-quality, independently sampled secret openings.
+- Networks as the independent unit of analysis.
+- Blocked permutation tests of label association, and a prespecified
+  equivalence interval or held-out distinguishing-advantage bound, with
+  adequate power and multiplicity control. A failure to reject an association
+  is not equivalence. If conditioning on public context is claimed, what an
+  observer of lengths alone can infer is reported as well.
+- Deterministic tests of exact invariants kept separate from that statistical
+  result. Neither a same-side control nor the structural passes changes either
+  historical failed verdict.
 
 These runs show route-loss, hold and restart behaviour on real processes for
 N=3 only. They include no persistence-cut, abort or expiry trial, no Commit
