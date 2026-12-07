@@ -3459,10 +3459,15 @@ class LeakageCarrierShapeTests(unittest.TestCase):
             self.assertEqual(MODULE.validate_leakage_structure_side(evidence), _carrier_shape())
             archive = evidence / MODULE.SURFACE_FILES["restricted_audit_source"]
             storage_rows, inventories = _storage_fixture(16, b"L")
-            kept = [
-                ("storage_inventory", f"peer-{index:03}.json", document)
-                for index, document in enumerate(inventories)
-            ] + storage_rows
+            block = (evidence / MODULE.SURFACE_FILES["block_wire_capture"]).read_bytes()
+            kept = (
+                [
+                    ("storage_inventory", f"peer-{index:03}.json", document)
+                    for index, document in enumerate(inventories)
+                ]
+                + storage_rows
+                + [("block_wire_capture", "carrier-block-wire.bin", block)]
+            )
             _write_restricted_archive(archive, list(kept))
             with self.assertRaisesRegex(
                 MODULE.RunnerError, "lacks a structure source: carrier_shape"
@@ -3473,6 +3478,44 @@ class LeakageCarrierShapeTests(unittest.TestCase):
                 kept[1:] + [("carrier_shape", "carrier-shape.json", _carrier_shape_document())],
             )
             with self.assertRaisesRegex(MODULE.RunnerError, "does not cover every validator"):
+                MODULE.validate_leakage_structure_side(evidence)
+
+    def test_structure_side_binds_the_public_block_to_its_retained_row(self) -> None:
+        # CX1v: the paired carrier check reads the public block wire, so the structure side
+        # applies the release replay's single-row binding (length and SHA-256).
+        job = {"variant": "left", "canary_names": [], "canary_commitments": {}}
+        with tempfile.TemporaryDirectory() as temporary:
+            evidence = Path(temporary)
+            leakage_payload(job, evidence)
+            archive = evidence / MODULE.SURFACE_FILES["restricted_audit_source"]
+            block_path = evidence / MODULE.SURFACE_FILES["block_wire_capture"]
+            block = block_path.read_bytes()
+            _rows, contents = MODULE.leakage_audit.read_restricted_source_archive(
+                archive, lambda _surface, _path: True
+            )
+            others = [
+                (surface, path, raw)
+                for (surface, path), raw in contents.items()
+                if surface != "block_wire_capture"
+            ]
+            self.assertEqual(len(others) + 1, len(contents))
+            changed = block[:-1] + bytes([block[-1] ^ 1])
+            _write_restricted_archive(archive, list(others))
+            with self.assertRaisesRegex(
+                MODULE.RunnerError, "lacks a structure source: block_wire_capture"
+            ):
+                MODULE.validate_leakage_structure_side(evidence)
+            _write_restricted_archive(
+                archive, others + [("block_wire_capture", "carrier-block-wire.bin", changed)]
+            )
+            with self.assertRaisesRegex(MODULE.RunnerError, "differs from its retained raw source"):
+                MODULE.validate_leakage_structure_side(evidence)
+            _write_restricted_archive(
+                archive, others + [("block_wire_capture", "carrier-block-wire.bin", block)]
+            )
+            self.assertEqual(MODULE.validate_leakage_structure_side(evidence), _carrier_shape())
+            block_path.write_bytes(changed)
+            with self.assertRaisesRegex(MODULE.RunnerError, "differs from its retained raw source"):
                 MODULE.validate_leakage_structure_side(evidence)
 
 

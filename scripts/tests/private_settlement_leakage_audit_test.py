@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "private_settlement_leakage_audit.py"
@@ -547,9 +547,20 @@ def _runner_test_fixtures() -> Any:
     return sys.modules[name]
 
 
-def _structure_side(root: Path, record: bytes, transaction: list[bytes]) -> Path:
+def _structure_side(
+    root: Path,
+    record: bytes,
+    transaction: list[bytes],
+    *,
+    retained: Callable[[bytes], bytes | None] = lambda wire: wire,
+    public_transaction: list[bytes] | None = None,
+) -> Path:
     """One side the release runner's single-side validation accepts: sixteen replayable
-    storage inventories whose snapshots hold the sample settlement state, and one carrier."""
+    storage inventories whose snapshots hold the sample settlement state, one carrier
+    record, and the public carrier block retained as its one canonical archive row.
+
+    `retained` maps the public block bytes to the retained row (None omits the row);
+    `public_transaction` afterwards replaces the public copy with another block."""
 
     fixtures = _runner_test_fixtures()
     snapshot = json.dumps({"block_hashes": ["h"] * 9, "world": _sample_world()}).encode()
@@ -571,8 +582,12 @@ def _structure_side(root: Path, record: bytes, transaction: list[bytes]) -> Path
         )
     rows.append(("carrier_shape", "carrier-shape.json", record))
     root.mkdir()
+    retained_wire = retained(_block_wire(root / "block-wire.bin", [transaction]).read_bytes())
+    if retained_wire is not None:
+        rows.append(("block_wire_capture", "carrier-block-wire.bin", retained_wire))
     fixtures._write_restricted_archive(root / "restricted-audit-sources.bin", rows)
-    _block_wire(root / "block-wire.bin", [transaction])
+    if public_transaction is not None:
+        _block_wire(root / "block-wire.bin", [public_transaction])
     return root
 
 
@@ -670,6 +685,57 @@ class PairedStructureTests(unittest.TestCase):
             right = _structure_side(root / "right-malformed", malformed, carrier)
             with self.assertRaisesRegex(MODULE.AuditInputError, "left evidence.*carrier shape"):
                 MODULE.compare_paired_structure(left, right)
+
+    def test_the_public_block_must_be_the_retained_carrier_block(self) -> None:
+        # CX1v: the carrier check reads the public `block-wire.bin`, so each side must bind
+        # it to its one canonical retained carrier row by length and SHA-256.
+        carrier = _transaction(8, 40)
+        record = _carrier_record(transaction_encoded_bytes=_transaction_bytes(carrier))
+
+        def flipped(wire: bytes) -> bytes:
+            return wire[:-1] + bytes([wire[-1] ^ 1])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            right = _structure_side(root / "right", record, carrier)
+            cases = {
+                "absent": (
+                    {"retained": lambda _wire: None},
+                    "lacks a structure source: block_wire_capture",
+                ),
+                "same-length retained row": (
+                    {"retained": flipped},
+                    "public block-wire artifact differs from its retained raw source",
+                ),
+                "stale public copy": (
+                    {"public_transaction": _transaction(8, 40, b"z")},
+                    "public block-wire artifact differs from its retained raw source",
+                ),
+            }
+            for name, (options, message) in cases.items():
+                with self.subTest(case=name):
+                    left = _structure_side(root / name, record, carrier, **options)
+                    public = (left / "block-wire.bin").read_bytes()
+                    if name != "absent":
+                        _rows, contents = MODULE.read_restricted_source_archive(
+                            left / "restricted-audit-sources.bin",
+                            lambda surface, _path: surface == "block_wire_capture",
+                        )
+                        kept = root / f"{name}.retained.bin"
+                        kept.write_bytes(
+                            contents[("block_wire_capture", "carrier-block-wire.bin")]
+                        )
+                        # Equal length and equal carrier shape: only the binding can tell.
+                        self.assertEqual(len(public), kept.stat().st_size)
+                        self.assertNotEqual(public, kept.read_bytes())
+                        self.assertEqual(
+                            MODULE.carrier_block_wire_shape(left / "block-wire.bin"),
+                            MODULE.carrier_block_wire_shape(kept),
+                        )
+                    with self.assertRaisesRegex(
+                        MODULE.AuditInputError, f"left evidence fails its single-side.*{message}"
+                    ):
+                        MODULE.compare_paired_structure(left, right)
 
     def test_unknown_inventory_field_fails_closed(self) -> None:
         lane = "ab" * 32
