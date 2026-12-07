@@ -16273,13 +16273,14 @@ fn leakage_storage_acquisition_certifies_an_unchanged_tree() {
     // A file rewritten after the first manifest is not the entry it lists.
     let (_temporary, peer, roots) = fresh();
     let journal = peer.join("storage/lane_geometry_journal.norito");
+    let mut budget = usize::MAX;
     let failure = inventory_leakage_peer_storage_observed_v2(
         3,
         true,
         &peer,
         roots,
         &[],
-        &mut usize::MAX,
+        &mut budget,
         &mut |index| {
             if index == 0 {
                 fs::write(&journal, b"rewritten-geometry")?;
@@ -16295,13 +16296,14 @@ fn leakage_storage_acquisition_certifies_an_unchanged_tree() {
     // A directory swapped for a symbolic link is never followed.
     let (_temporary, peer, roots) = fresh();
     let kura = peer.join("storage");
+    let mut budget = usize::MAX;
     let failure = inventory_leakage_peer_storage_observed_v2(
         3,
         true,
         &peer,
         roots,
         &[],
-        &mut usize::MAX,
+        &mut budget,
         &mut |index| {
             if index == 0 {
                 fs::rename(kura.join("blocks"), peer.join("blocks-moved"))?;
@@ -16322,13 +16324,14 @@ fn leakage_storage_acquisition_certifies_an_unchanged_tree() {
         .files
         .len();
     let late = peer.join("storage/tiered_state/00000000000000000003/manifest/b.json");
+    let mut budget = usize::MAX;
     let failure = inventory_leakage_peer_storage_observed_v2(
         3,
         true,
         &peer,
         roots,
         &[],
-        &mut usize::MAX,
+        &mut budget,
         &mut |index| {
             if index == count {
                 leakage_storage_test_write(&late, b"late");
