@@ -2031,11 +2031,56 @@ The ignored, release-only test
 `atomic_private_settlement_real_process_leakage_harness` starts one N=3
 network for one `left` or `right` variant and settles one bundle. It scans the
 carrier block, carrier events, receipt queries, telemetry, continuous atomicity
-observations, coordinator and operator logs, Kura, the merge ledger, WSV
-checkpoints and confidential DA for canaries. It writes nine non-packet
-artifacts. It captures no packets and compares no variants: the one-shot driver
-owns the loopback packet capture, and the left/right differential belongs to
+observations, coordinator and operator logs, and every file of every
+validator's storage for canaries. It writes nine non-packet artifacts. It
+captures no packets and compares no variants: the one-shot driver owns the
+loopback packet capture, and the left/right differential belongs to
 `scripts/private_settlement_leakage_audit.py`.
+
+After shutdown the leakage run inventories each validator's storage:
+
+- The storage roots come from the configuration the validator's latest start
+  loaded, read the way `iroha3d` reads it: the node file, the `--sora` profile
+  when that start used it, no `data_dir`. They are the node's state paths
+  (`iroha_config::parameters::defaults::data_dir::STATE_PATHS` and
+  `ENABLED_SERVICE_STATE_PATHS`), the Sumeragi record directory and
+  installation log, the Sumeragi body store that `iroha3d` derives from the
+  Kura store, and the SCCP keeper key directory. A root the harness cannot
+  resolve fails the run.
+- Every file below a root is classified as one declared storage component
+  with a descriptive id, such as `lane_frame`, `native_context`,
+  `private_settlement_sidecar_record`, `snapshot_generation` or
+  `sumeragi_safety_record`. The run fails on an undeclared file, a symbolic
+  link or other non-regular file, an unreadable file, or a missing mandatory
+  component. Exported components need a non-empty file on every validator;
+  sidecar records need one on every participant-committee validator. An empty
+  file counts as present but is not exported. The SCCP keeper key is
+  classified as a secret: it is scanned in memory and is neither exported nor
+  hashed.
+- Block stores and lane frames form the `merge_artifact` group, and the
+  snapshot pointer and generations form the `snapshot_artifact` group. Every
+  other component is in the `kura_artifact` group, sidecar records included,
+  so there is no separate confidential-DA group. Snapshot checkpoints are
+  optional: a root produces them only under a committed checkpoint policy, and
+  the test network commits none.
+- The leakage network alone enables the snapshot writer, through the test
+  network's per-peer configuration layer (`snapshot.mode = "read_write"`,
+  `snapshot.create_every_ms = 2000`). Before shutdown the run waits, for at
+  most 300 seconds, until every validator logs a published snapshot at or
+  above the settlement's finalized height. Each validator's snapshot pointer
+  must name a generation holding exactly the five canonical artifacts.
+
+The storage evidence is schema version 2. Each storage group's public frame
+(`iroha:aps-leakage-artifact:v2`) lists, for every exported file in archive
+order, its component id, the digest of its archive path, its size and its
+digest. The restricted archive (`APSRAW2`) retains each exported file at
+`<component>/peer-<index>/<ordinal>` under its group, and one `storage_inventory`
+record per validator (`peer-<index>.json`). That record lists the validator's
+roots, every file with its component, disposition (`exported`, `empty` or
+`withheld_secret`), size and digest, and a per-component summary. The release
+runner replays each record against its mirror of the declared components. It
+binds the exported files to the retained rows and rejects any other layout.
+The audit's paired differential is unchanged.
 
 The N=3 smoke and cold one-call tests stop and restart every validator, one at a
 time, after finality; the cold one-call test runs each SDK continuation in a
@@ -2133,12 +2178,11 @@ settlement predicate and no loosened quorum threshold:
     validator's canonical block journal.
 12. The leakage canary inventory hex-decoded the canonical account rendering
     without removing its `0x` prefix.
-13. Open: the leakage run scans merge-ledger (`merge_ledger/**/*.log`) and
-    WSV-checkpoint (`wsv_checkpoints/**/*.norito`) files. The validator at this
-    revision writes neither and refuses both as retired storage, so the
-    harness's source inventory is empty. Choosing their replacements changes
-    two leakage capture surfaces that the release evidence tooling names, so
-    it is not done here.
+13. The leakage run scanned merge-ledger (`merge_ledger/**/*.log`) and
+    WSV-checkpoint (`wsv_checkpoints/**/*.norito`) files. The validator at
+    this revision writes neither and refuses both as retired storage, so the
+    harness's source inventory was empty. The run now inventories every file
+    below each validator's resolved storage roots, as described above.
 
 Defects 1-4 were found by earlier diagnostic runs and defect 5 by reading.
 Defects 6-8 were found by three fault runs and defects 9-13 by five `left`
